@@ -1,27 +1,28 @@
 ---
 name: speech_asr
 applies_to: modality=speech_asr
-description: Authoring instructions for synthetic speech and ASR transcription environments. Read whenever the contract says the modality is speech_asr.
+description: Authoring instructions for synthetic speech, multi-speaker telephony dialogues, and spoken entity extraction environments. Read whenever the contract says the modality is speech_asr.
 ---
 
 # Authoring a synthetic speech & ASR transcription environment
 
-A `speech_asr` environment flows through the **unified design → scenario → materialize → seal** pipeline. Instead of building a SQLite chat world (`create_schema`, `seed`, `define_tool`, `save_world`) or writing conversational `simulator_prompt.md` files, you plan diverse, human-readable, named edge-case spoken utterance scenarios and materialize each one deterministically through `fi.alk.synth.materialize` (`asr_error_rate.v1`).
+A `speech_asr` environment flows through the **unified design → scenario → materialize → seal** pipeline. Instead of building a SQLite chat world (`create_schema`, `seed`, `define_tool`, `save_world`) or writing conversational `simulator_prompt.md` files, you plan diverse, human-readable, named edge-case spoken utterances and multi-speaker telephony dialogues and materialize each one deterministically through `fi.alk.synth.materialize` (`asr_error_rate.v1` or `spoken_entities.v1`).
 
 ## Authoring workflow
 
 1. **Inspect the connected repository and style-only samples (INV-1).**
-   - Read the repository's ASR client configuration, expected sample rate / encoding, domain vocabulary or prompt hints, normalization rules, and supported locales.
+   - Read the repository's ASR client configuration, expected sample rate / encoding, domain vocabulary or prompt hints, normalization rules, entity extraction schema, and supported locales.
    - If the person uploaded `.wav` samples, inspect ONLY style-only sample metadata (sample rate, channels, duration, format). **Never** copy, embed, or reference raw customer audio files, local paths, or real caller PII in `materialization_config.json` or `materialization.spec`.
 
 2. **Propose the design (`propose_design`) with distinct edge-case `use_cases`.**
-   - Group scenarios into 3–6 crisp use cases (e.g. `"Clean Domain Readback"`, `"Self-Corrections & Hesitations"`, `"Code-Switching & Accents"`, `"Noisy Street & Call-Center Audio"`, `"Telephony & VoIP Degradations"`).
+   - Group scenarios into 3–6 crisp use cases covering both single utterances and realistic multi-speaker calls (e.g. `"Clean Domain Readback"`, `"Multi-Speaker Barge-In & Self-Repairs"`, `"Spelled GSTIN / PAN / IFSC & Lakh-Crore Amounts"`, `"Code-Switching & Script-Gated Accents"`, `"Telephony G.711 / RIR / AGC / PLC & Crosstalk Traps"`).
    - Set `modality: "speech_asr"` with a clear `modality_reason`.
 
 3. **Configure the materialization backend (`configure_materialization`).**
    - Call `configure_materialization` with:
      - `domain`: built-in domain (`"clinic_intake"`, `"pharmacy_refill"`, `"banking_ivr"`, `"logistics"`, `"hinglish_support"`) or custom domain + `field_schema` / vocabulary hints.
-     - `languages`: e.g. `["en"]`, `["hi"]`, `["hinglish"]`, or multi-language lists.
+     - `languages`: e.g. `["en-IN"]`, `["hi-IN"]`, `["hinglish"]`, or multi-language lists.
+     - **Script-aware voice gating**: Latin text is **never** sent to `ta-IN`, `bn-IN`, `te-IN`, or `kn-IN` Standard voices — Latin text for those regional locales automatically routes to `en-IN` regional voices unless the text itself is in native Tamil/Bengali/Telugu/Kannada script.
      - `default_acoustic_profile`: from `SYNTH_ACOUSTIC_PROFILES` (`"clean"`, `"studio"`, `"office"`, `"noisy_street"`, `"telephony_8k"`, `"call_center"`, `"whisper_low_snr"`).
      - `tts_backend`:
        - **ElevenLabs and hosted OpenAI TTS are strictly forbidden and will be rejected.** Never specify `"elevenlabs"` or `"openai"`.
@@ -30,16 +31,32 @@ A `speech_asr` environment flows through the **unified design → scenario → m
    - Inspect the returned `mutation_catalog`.
 
 4. **Plan diverse, named edge-case scenarios across EVERY approved `use_case`.**
-   - Every scenario MUST populate a human-readable Title Case `name` (e.g. `"Hinglish OTP Self-Correction Over 8kHz PSTN"`), a concise `brief` explaining the acoustic & linguistic challenge (without leaking test-split transcripts), `use_case`, `tags`, **2–4 specific `sub_goals`** (never empty!), `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "utterance", "spec": {...}}`).
-   - Author natural, realistic domain utterances paired with exact normalized `written_form` ground truth and composable acoustic mutations:
-     - **Utterance realism**: mid-utterance self-corrections (*"four seven— wait, sorry, four eight two nine"*), Hinglish/Indic code-switching, hesitations and fillers, medical dosages, OTPs, account/order alphanumerics, and rapid list readbacks. Author these directly in `text` / `written_form` / `slot_overrides`, never inside `mutations: []`.
-     - **Acoustic mutations**: `telephony_8k`, `street_horn_burst`, `call_center_crosstalk`, `fast_speech_rate`, `clipping_distortion`, `packet_loss_jitter`, `whisper_low_snr`, plus background acoustic profiles (`studio`, `office`, `noisy_street`, `telephony_8k`, `call_center`, `whisper_low_snr`).
-   - Define clear sub-goals covering WER/CER thresholds and critical entity/OTP/dosage preservation.
+   - Every scenario MUST populate a human-readable Title Case `name` (e.g. `"Hinglish GSTIN & OTP Self-Repair Over 8kHz PSTN Barge-In"`), a concise `brief` explaining the acoustic & linguistic challenge (without leaking test-split transcripts or entity values), `use_case`, `tags`, **2–4 specific `sub_goals`** (never empty!), `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "utterance", "spec": {...}}`).
+   - **Multi-speaker dialogues & negative `gap_ms` barge-in (`fi.alk.synth.speech.dialogue`)**:
+     - Model realistic 4–10 turn calls lasting 15–45 seconds using `DialogueTurn(speaker, voice, text, gap_ms)`.
+     - Use **negative `gap_ms`** (e.g. `-250` to `-550` ms) to create exact sample-aligned barge-in / overlapping speech between caller and agent.
+     - Keep per-speaker channels physically separate until mixing: caller audio runs through the telephony chain (shoebox RIR + 300–3400 Hz 4th-order Butterworth bandpass + 5 ms/300 ms ±12 dB AGC + ITU-T G.711 μ-law/A-law + Appendix I pitch-repetition PLC), while the agent uses a clean headset chain; mixing happens **after** per-channel processing with exact pre-mix clean target and noise stems for calibrated voiced-frame SNR.
+   - **Telephony DSP physics & time-varying soundscapes**:
+     - Built-in acoustic profiles (`studio`, `office`, `noisy_street`, `telephony_8k`, `call_center`, `whisper_low_snr`) and composable mutations (`telephony_8k`, `street_horn_burst`, `call_center_crosstalk`, `fast_speech_rate`, `clipping_distortion`, `packet_loss_jitter`, `whisper_low_snr`, plus `room_rir` presets `call_center_hall` RT60≈0.6s / `car_cabin` RT60≈0.12s / `corridor` RT60≈1.1s, `butterworth_bandpass`, `agc`, `modulated_traffic`, `doppler_passby`, `mains_hum`, and `soundscape`).
+     - Note that G.711 Appendix I PLC fills erased 20 ms bursts with pitch-period repetition and progressive fade instead of dead zero cutouts, and AGC produces authentic noise-floor pumping on pauses.
+   - **Hard spoken content (`scripts.py` + `indic_numbers.py`)**:
+     - **Spelled IDs**: valid Mod-36 checksum 15-char GSTINs, 10-char PANs (`AAAAA9999A`), 11-char IFSCs (`AAAA0XXXXXX`), and spoken emails (`"r dot sharma at the rate gmail dot com"`).
+     - **Indian numbering**: lakh/crore amounts in both Hindi/Hinglish (`"ek lakh baavan hazaar paanch sau"` → `152500`) and English (`"two lakh forty thousand"`, `"1.5 crore"`).
+     - **Mid-sentence self-repairs**: e.g. `"no wait, not 4821, make it 4871"` — ground truth `entities` always holds ONLY the final post-repair value, while `written_form`, `spoken_form`, and `romanized_form` track the full target-speaker utterance (never leaking phonetic code-switch spellings like `"akaunt"` into reference transcripts).
+     - **Crosstalk traps**: a background speaker reads a *conflicting* OTP or amount at −6 to −12 dB relative to the target speaker so the model must attend to the target speaker only.
+   - **Verifiers**:
+     - Use **`asr_error_rate.v1`** for verbatim/normalized target-speaker transcription (WER ≤ 0.10 default across `spoken_form` / `written_form` / `romanized_form`).
+     - Use **`spoken_entities.v1`** (`fi.alk.harness.corpora._verdict_speech.spoken_entities_verifier`) for structured entity extraction from speech/dialogues — canonicalizes Hindi/English lakh-crore amounts, spelled GSTIN/PAN/IFSC/emails/OTPs, supports `pass_threshold` and `critical_fields`, and strictly enforces INV-2 (never leaks reference values in reasons).
 
-5. **Materialize and verify quality gates.**
-   - Optionally iterate with `preview_materialization`, then render your planned suite via **`materialize_batch`** (or `materialize_scenario` for individual items).
-   - Ensure every scenario passes its audio/SNR/duration quality gates (`quality.passed == true`).
-   - **Held-out split isolation (INV-2):** include both `"train"` and `"test"` scenarios; never echo raw `test`-split reference transcripts in `brief`, `scenario.json`, or chat replies. On `"test"` split, `text`, `written_form`, and `slot_overrides` are archived privately under `private/specs/<key>.json` and redacted from public `scenario.json`.
+5. **Materialize and verify quality gates & audio critic.**
+   - Optionally iterate with `preview_materialization`, then render your planned suite via **`materialize_batch`** (or `materialize_scenario` / `materialize_dialogue` for individual items).
+   - Verify both basic audio gates (`quality.passed == true`) and the audio critic (`critique_audio`):
+     - Duration: 15–45 s for dialogues, 3–15 s for single utterances.
+     - Integrated loudness: ITU-R BS.1770 K-weighted LUFS in `[-26, -16]`.
+     - Exact pre-mix voiced-stem SNR within ±2 dB of target.
+     - Clipped-sample ratio ≤ 1e-4 (unless `clipping_distortion` is intentionally active).
+     - Energy VAD speech activity ratio in `[0.4, 0.9]` and dialogue overlap ratio inside the requested band.
+   - **Held-out split isolation (INV-2):** include both `"train"` and `"test"` scenarios; never echo raw `test`-split reference transcripts or entity values in `brief`, `scenario.json`, or chat replies. On `"test"` split, `text`, `written_form`, and `slot_overrides` are archived privately under `private/specs/<key>.json` and redacted from public `scenario.json`.
 
 6. **Validate and seal (`check_design` → `finish_design`).**
    - Run `check_design` to verify WAV SHA-256 digests, `ground_truth_digest`, quality gates, TTS policy compliance, and INV-1/INV-2 isolation, then call `finish_design`.

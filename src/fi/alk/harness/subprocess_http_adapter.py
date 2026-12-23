@@ -28,10 +28,22 @@ from typing import Any
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _ARGV_MESSAGE_PLACEHOLDER = re.compile(
-    r"\{\{user_message\}\}|\{\{new_message_content\}\}|\{user_message\}|\$\{ALK_USER_MESSAGE\}|\$ALK_USER_MESSAGE(?![A-Za-z0-9_])"
+    r"\{\{user_message\}\}|\{\{new_message_content\}\}|\{user_message\}|\{ALK_USER_MESSAGE\}|\$\{ALK_USER_MESSAGE\}|\$ALK_USER_MESSAGE(?![A-Za-z0-9_])"
+)
+_ARGV_MEDIA_PLACEHOLDER = re.compile(
+    r"\{\{ALK_MEDIA_PATH\}\}|\{ALK_MEDIA_PATH\}|\{\{media_path\}\}|\{media_path\}|\$\{ALK_MEDIA_PATH\}|\$ALK_MEDIA_PATH(?![A-Za-z0-9_])"
 )
 _ARGV_ENV_PLACEHOLDER = re.compile(
-    r"\$\{([A-Z][A-Z0-9_]*)\}|\$([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])"
+    r"\$\{(?P<env_braced>[A-Z][A-Z0-9_]*)\}|\$(?P<env_bare>[A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])"
+)
+_ARGV_TOKEN_PLACEHOLDER = re.compile(
+    f"(?P<msg>{_ARGV_MESSAGE_PLACEHOLDER.pattern})"
+    f"|(?P<media>{_ARGV_MEDIA_PLACEHOLDER.pattern})"
+    f"|(?P<env>{_ARGV_ENV_PLACEHOLDER.pattern})"
+)
+_STATIC_TOKEN_PLACEHOLDER = re.compile(
+    f"(?P<media>{_ARGV_MEDIA_PLACEHOLDER.pattern})"
+    f"|(?P<env>{_ARGV_ENV_PLACEHOLDER.pattern})"
 )
 DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 110.0
 SURFACE_SUBPROCESS_TIMEOUT_SECONDS = 540.0
@@ -180,25 +192,112 @@ def _format_streams(stdout: bytes | str | None, stderr: bytes | str | None) -> s
     )
 
 
+def _extract_utterance(new_message: dict[str, Any], messages: list[Any]) -> str:
+    def _text_from_content(value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            parts: list[str] = []
+            for item in value:
+                if isinstance(item, str):
+                    if item:
+                        parts.append(item)
+                elif isinstance(item, dict):
+                    if isinstance(item.get("text"), str) and item["text"]:
+                        parts.append(item["text"])
+                    elif isinstance(item.get("content"), str) and item["content"]:
+                        parts.append(item["content"])
+            return "\n".join(parts)
+        return str(value)
+
+    utterance = _text_from_content(new_message.get("content"))
+    if utterance:
+        return utterance
+    for item in reversed(messages):
+        if (
+            isinstance(item, dict)
+            and str(item.get("role") or "").lower() == "user"
+            and item.get("content") is not None
+        ):
+            utterance = _text_from_content(item.get("content"))
+            if utterance:
+                return utterance
+    return ""
+
+
+def _extract_media(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, dict):
+        return "", []
+    raw_media = metadata.get("media")
+    if isinstance(raw_media, dict):
+        entries = [dict(raw_media)]
+    elif isinstance(raw_media, (list, tuple)):
+        entries = [dict(item) for item in raw_media if isinstance(item, dict)]
+    else:
+        entries = []
+    first_path = ""
+    for entry in entries:
+        path = entry.get("path")
+        if isinstance(path, str) and path.strip():
+            first_path = path.strip()
+            break
+    return first_path, entries
+
+
+def _expand_static_token(
+    token: str,
+    media_path: str,
+    environment: dict[str, str],
+) -> str:
+    if "$" not in token and "{" not in token:
+        return token
+
+    def _replace(match: re.Match[str]) -> str:
+        if match.group("media") is not None:
+            return media_path
+        env_name = match.group("env_braced") or match.group("env_bare")
+        if env_name is not None:
+            return environment.get(env_name, match.group(0))
+        return match.group(0)
+
+    return _STATIC_TOKEN_PLACEHOLDER.sub(_replace, token)
+
+
 def _expand_command(
     command: list[str],
     utterance: str,
     environment: dict[str, str] | None = None,
+    *,
+    media_path: str | None = None,
 ) -> tuple[list[str], bool]:
     substituted = False
     expanded: list[str] = []
     env_map = environment if environment is not None else os.environ
+    resolved_media = (
+        media_path if media_path is not None else env_map.get("ALK_MEDIA_PATH", "")
+    )
     for token in command:
-        value = token
-        if _ARGV_MESSAGE_PLACEHOLDER.search(value):
-            substituted = True
-            value = _ARGV_MESSAGE_PLACEHOLDER.sub(lambda _match: utterance, value)
-        if "$" in value:
-            value = _ARGV_ENV_PLACEHOLDER.sub(
-                lambda m: env_map.get(m.group(1) or m.group(2), m.group(0)),
-                value,
-            )
-        expanded.append(value)
+        if "$" not in token and "{" not in token:
+            expanded.append(token)
+            continue
+
+        def _replace(match: re.Match[str]) -> str:
+            nonlocal substituted
+            if match.group("msg") is not None:
+                substituted = True
+                return utterance
+            if match.group("media") is not None:
+                substituted = True
+                return resolved_media
+            env_name = match.group("env_braced") or match.group("env_bare")
+            if env_name is not None:
+                return env_map.get(env_name, match.group(0))
+            return match.group(0)
+
+        expanded.append(_ARGV_TOKEN_PLACEHOLDER.sub(_replace, token))
     return expanded, substituted
 
 
@@ -216,7 +315,8 @@ def _invoke(
     messages = messages if isinstance(messages, list) else []
     new_message = payload.get("new_message")
     new_message = new_message if isinstance(new_message, dict) else {}
-    utterance = str(new_message.get("content") or "")
+    utterance = _extract_utterance(new_message, messages)
+    media_path, media_entries = _extract_media(payload)
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     environment = {
         **os.environ,
@@ -224,6 +324,10 @@ def _invoke(
         "ALK_USER_MESSAGE": utterance,
         "ALK_MESSAGES_JSON": json.dumps(
             messages, separators=(",", ":"), ensure_ascii=False
+        ),
+        "ALK_MEDIA_PATH": media_path,
+        "ALK_MEDIA_JSON": json.dumps(
+            media_entries, separators=(",", ":"), ensure_ascii=False
         ),
     }
     bin_dir = os.path.dirname(sys.executable)
@@ -248,12 +352,7 @@ def _invoke(
             os.chmod(input_path, 0o600)
             insert_index = INPUT_SPEC["arg_index"] - 1
             static_args = [
-                _ARGV_ENV_PLACEHOLDER.sub(
-                    lambda m: environment.get(m.group(1) or m.group(2), m.group(0)),
-                    token,
-                )
-                if "$" in token
-                else token
+                _expand_static_token(token, media_path, environment)
                 for token in COMMAND_ARGS
             ]
             command_args = [
@@ -266,12 +365,7 @@ def _invoke(
         elif mode is InputMode.ARGV:
             insert_index = INPUT_SPEC["arg_index"] - 1
             static_args = [
-                _ARGV_ENV_PLACEHOLDER.sub(
-                    lambda m: environment.get(m.group(1) or m.group(2), m.group(0)),
-                    token,
-                )
-                if "$" in token
-                else token
+                _expand_static_token(token, media_path, environment)
                 for token in COMMAND_ARGS
             ]
             command_args = [
@@ -282,10 +376,14 @@ def _invoke(
             argv = [EXECUTABLE, *command_args]
             stdin_data = ""
         elif mode is InputMode.STDIN_TEXT:
-            argv, _ = _expand_command(COMMAND, utterance, environment)
+            argv, _ = _expand_command(
+                COMMAND, utterance, environment, media_path=media_path
+            )
             stdin_data = utterance
         else:
-            argv, _ = _expand_command(COMMAND, utterance, environment)
+            argv, _ = _expand_command(
+                COMMAND, utterance, environment, media_path=media_path
+            )
             stdin_mode = os.environ.get("ALK_SUBPROCESS_STDIN_MODE", "").strip().lower()
             stdin_data = (utterance + "\n") if stdin_mode == "plain" else (encoded + "\n")
 

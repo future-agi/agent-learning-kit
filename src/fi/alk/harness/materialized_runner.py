@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import inspect
 import json
 import logging
 import math
+import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -194,6 +196,363 @@ def is_materialized_bundle(bundle_dir: Path) -> bool:
 
 
 @dataclass(frozen=True)
+class MediaInput:
+    """First-turn multimodal input prepared by the controller for a materialized scenario."""
+
+    content: str | list[dict[str, Any]]
+    transcript_text: str
+    media: tuple[dict[str, Any], ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "content": self.content,
+            "transcript_text": self.transcript_text,
+            "media": [dict(item) for item in self.media],
+        }
+
+
+def has_private_ground_truth(bundle_dir: Path, source_key: str) -> bool:
+    """Return True iff controller-only ``private/ground_truth/<source_key>.json`` exists."""
+    if not source_key or "/" in source_key or "\\" in source_key or ".." in source_key:
+        return False
+    path = Path(bundle_dir) / PRIVATE_GROUND_TRUTH_REL / f"{source_key}.json"
+    return not path.is_symlink() and path.is_file()
+
+
+def stage_scenario_media(
+    bundle_dir: Path,
+    work_directory: Path,
+    source_key: str,
+    *,
+    scenario_doc: Mapping[str, Any] | None = None,
+    world_index: int | None = None,
+    user_resolver: Callable[[str], Any] | None = None,
+    chown: Callable[[Path, int, int], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Copy ONLY ``scenarios/<key>/media.*`` into read-only ``<work_directory>/inputs/<key>/``.
+
+    Never exposes ``private/`` or ``bundle_dir/scenarios/`` to the agent user. Under
+    ``PER_USER`` isolation, the staged directory and file are owned by the controller and
+    group-readable (``0550`` / ``0440``) by ``svc-agent`` so the agent can read the input media
+    without modifying it or traversing other scenarios.
+    """
+    if not source_key or "/" in source_key or "\\" in source_key or ".." in source_key:
+        raise ValueError(f"unsafe scenario key for media staging: {source_key!r}")
+    root = Path(bundle_dir)
+    doc = dict(scenario_doc) if scenario_doc is not None else _load_scenario_doc(root, source_key)
+    media_kind = str(doc.get("media_kind") or "").strip().lower()
+    media_path = str(doc.get("media_path") or "").strip()
+    media_mime = str(doc.get("media_mime") or "").strip().lower()
+    if media_kind not in ("image", "audio") or not media_path:
+        return []
+    rel = Path(media_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe media_path: {media_path!r}")
+    src_path = root / rel
+    if src_path.is_symlink() or not src_path.is_file():
+        raise FileNotFoundError(f"scenario media file missing: {media_path!r}")
+    raw_bytes = src_path.read_bytes()
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    if media_kind == "image":
+        mime = media_mime or "image/png"
+    else:
+        mime = media_mime or f"audio/{_audio_format_for(media_mime, media_path)}"
+
+    inputs_root = Path(work_directory) / "inputs"
+    inputs_root.mkdir(parents=True, exist_ok=True)
+    scenario_dir = inputs_root / source_key
+    if scenario_dir.exists():
+        try:
+            scenario_dir.chmod(0o700)
+        except OSError:
+            pass
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = scenario_dir / rel.name
+    if dest_path.exists():
+        try:
+            dest_path.chmod(0o600)
+        except OSError:
+            pass
+    dest_path.write_bytes(raw_bytes)
+
+    from . import user_files
+    from .bundle_v2 import ProcessUser
+    from .privilege import IsolationMode, isolation_mode
+    from .process_runtime import _resolve_process_user, default_user_resolver
+
+    chown_fn = chown or user_files.chown_no_follow
+    if isolation_mode() is IsolationMode.PER_USER:
+        uid = os.geteuid()
+        inputs_root.chmod(0o711)
+        resolved = _resolve_process_user(
+            ProcessUser.SVC_AGENT,
+            resolver=user_resolver or default_user_resolver,
+            require=False,
+            process_name="media-stage",
+            stage="running",
+            domain=FailureDomain.INFRASTRUCTURE,
+            world_index=world_index,
+        )
+        if resolved is not None:
+            chown_fn(scenario_dir, uid, resolved.pw_gid)
+            scenario_dir.chmod(0o550)
+            chown_fn(dest_path, uid, resolved.pw_gid)
+            dest_path.chmod(0o440)
+        else:
+            scenario_dir.chmod(0o555)
+            dest_path.chmod(0o444)
+    else:
+        inputs_root.chmod(0o755)
+        scenario_dir.chmod(0o555)
+        dest_path.chmod(0o444)
+
+    return [
+        {
+            "path": str(dest_path),
+            "mime": mime,
+            "sha256": sha256_hex,
+            "bytes": len(raw_bytes),
+        }
+    ]
+
+
+def prepare_scenario_media_input(
+    bundle_dir: Path,
+    work_directory: Path,
+    source_key: str,
+    *,
+    world_index: int | None = None,
+    user_resolver: Callable[[str], Any] | None = None,
+    chown: Callable[[Path, int, int], None] | None = None,
+) -> MediaInput | None:
+    """Prepare ``MediaInput`` (multimodal content parts + agent-readable staged file path)."""
+    root = Path(bundle_dir)
+    try:
+        scenario_doc = _load_scenario_doc(root, source_key)
+    except (FileNotFoundError, ValueError):
+        return None
+    prompt = _scenario_prompt(scenario_doc)
+    content, transcript_text = _build_multimodal_user_content(root, scenario_doc, prompt)
+    staged_media = stage_scenario_media(
+        root,
+        work_directory,
+        source_key,
+        scenario_doc=scenario_doc,
+        world_index=world_index,
+        user_resolver=user_resolver,
+        chown=chown,
+    )
+    if not staged_media and not isinstance(content, list):
+        return None
+    return MediaInput(
+        content=content,
+        transcript_text=transcript_text,
+        media=tuple(staged_media),
+    )
+
+
+def _extract_json_object_for_mapping(answer: str) -> dict[str, Any] | None:
+    text = answer.strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        try:
+            parsed = json.loads(fenced.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    return None
+
+
+def _lookup_dot_path(data: Mapping[str, Any], key: str) -> tuple[bool, Any]:
+    if key in data:
+        return True, data[key]
+    if "." not in key:
+        return False, None
+    current: Any = data
+    for part in key.split("."):
+        if isinstance(current, Mapping) and part in current:
+            current = current[part]
+        else:
+            return False, None
+    return True, current
+
+
+def apply_answer_mapping(
+    answer: str, answer_mapping: Mapping[str, str] | None
+) -> str:
+    """Remap customer assistant JSON output keys onto oracle ``field_schema`` keys.
+
+    Strictly operates on the assistant's output text; NEVER reads or exposes ground truth.
+    """
+    if not answer_mapping or not isinstance(answer, str) or not answer.strip():
+        return answer
+    parsed = _extract_json_object_for_mapping(answer)
+    if parsed is None:
+        return answer
+    remapped = dict(parsed)
+    for src_key, dst_key in answer_mapping.items():
+        src = str(src_key or "").strip()
+        dst = str(dst_key or "").strip()
+        if not src or not dst:
+            continue
+        found, value = _lookup_dot_path(parsed, src)
+        if found:
+            remapped[dst] = value
+            if src != dst and src in remapped:
+                del remapped[src]
+    return json.dumps(remapped, ensure_ascii=False)
+
+
+def load_bundle_answer_mapping(
+    bundle_dir: Path, scenario_doc: Mapping[str, Any] | None = None
+) -> dict[str, str]:
+    """Load optional ``answer_mapping`` from manifest metadata, contract.json, or scenario.json."""
+    mapping: dict[str, str] = {}
+    root = Path(bundle_dir)
+
+    def _merge(candidate: Any) -> None:
+        if not isinstance(candidate, Mapping):
+            return
+        for k, v in candidate.items():
+            sk = str(k or "").strip()
+            sv = str(v or "").strip()
+            if sk and sv:
+                mapping[sk] = sv
+
+    manifest_path = root / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            body = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            body = None
+        if isinstance(body, Mapping) and isinstance(body.get("metadata"), Mapping):
+            mi = body["metadata"].get("media_input")
+            if isinstance(mi, Mapping):
+                _merge(mi.get("answer_mapping"))
+
+    contract_path = root / "contract.json"
+    if contract_path.is_file():
+        try:
+            contract_doc = json.loads(contract_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            contract_doc = None
+        if isinstance(contract_doc, Mapping):
+            mi = contract_doc.get("media_input")
+            if isinstance(mi, Mapping):
+                _merge(mi.get("answer_mapping"))
+            rt = contract_doc.get("runtime")
+            if isinstance(rt, Mapping) and isinstance(rt.get("media_input"), Mapping):
+                _merge(rt["media_input"].get("answer_mapping"))
+
+    if isinstance(scenario_doc, Mapping):
+        mi = scenario_doc.get("media_input")
+        if isinstance(mi, Mapping):
+            _merge(mi.get("answer_mapping"))
+        _merge(scenario_doc.get("answer_mapping"))
+
+    return mapping
+
+
+def build_materialized_verdict_parts(
+    grade: MaterializedGrade,
+    *,
+    declared_goals: Sequence[Any] = (),
+    has_calls: bool = False,
+) -> tuple[tuple[SubGoalResult, ...], tuple[Evaluation, ...]]:
+    """Build per-check ``SubGoalResult``s and ``Evaluation``s from a ``MaterializedGrade``.
+
+    Shared by both ``MaterializedSuiteRunner`` and ``HostedScheduler``'s post-call
+    ``OracleVerdict`` step so P2-2 per-field sub-goals and INV-2 redaction stay identical.
+    """
+    evidence: tuple[str, ...] = (
+        ("transcript", "tool_calls") if has_calls else ("transcript",)
+    )
+    goals_list = list(declared_goals or ())
+    if goals_list:
+        assembled: list[SubGoalResult] = []
+        for goal in goals_list:
+            matched_check = _match_check_for_goal(goal.name, grade.checks)
+            if matched_check is not None:
+                assembled.append(
+                    SubGoalResult(
+                        name=goal.name,
+                        held=matched_check.held,
+                        reason=matched_check.reason,
+                        judged=False,
+                        evidence=evidence,
+                    )
+                )
+            else:
+                assembled.append(
+                    SubGoalResult(
+                        name=goal.name,
+                        held=grade.passed,
+                        reason=grade.reason,
+                        judged=False,
+                        evidence=("overall",),
+                    )
+                )
+        sub_goals = tuple(assembled)
+    else:
+        default_name = _default_sub_goal_name(grade.verifier_id)
+        assembled = [
+            SubGoalResult(
+                name=chk.name,
+                held=chk.held,
+                reason=chk.reason,
+                judged=False,
+                evidence=evidence,
+            )
+            for chk in grade.checks
+            if chk.name != default_name
+        ]
+        assembled.append(
+            SubGoalResult(
+                name=default_name,
+                held=grade.passed,
+                reason=grade.reason,
+                judged=False,
+                evidence=evidence,
+            )
+        )
+        sub_goals = tuple(assembled)
+
+    evaluations = (
+        Evaluation(
+            name=f"{grade.verifier_id}_score",
+            kind="metric",
+            score=float(grade.score),
+            reason=grade.reason,
+        ),
+        Evaluation(
+            name=grade.verifier_id,
+            kind="checkpoint",
+            passed=bool(grade.passed),
+            reason=grade.reason,
+        ),
+    )
+    return sub_goals, evaluations
+
+
+@dataclass(frozen=True)
 class MaterializedCheck:
     """One deterministic check result inside a :class:`MaterializedGrade`."""
 
@@ -344,7 +703,7 @@ def _format_decision_reason(
     if not isinstance(details, Mapping):
         details = {}
 
-    if verifier_id in ("document_fields.v1", "document_fields_with_damage.v1"):
+    if verifier_id in ("document_fields.v1", "document_fields_with_damage.v1", "spoken_entities.v1"):
         matched = details.get("matched_fields")
         total = details.get("total_fields")
         if details.get("parsed_ok") is False:
@@ -355,6 +714,25 @@ def _format_decision_reason(
         if isinstance(hallucinated, Sequence) and hallucinated:
             extra = f"; hallucinated occluded fields: {', '.join(str(k) for k in hallucinated)}"
         return f"{verifier_id}: matched {matched}/{total} fields (score={score:.3f}){extra}"
+
+    if verifier_id == "table_qa.v1":
+        if details.get("parsed_ok") is False:
+            why = details.get("reason") or "invalid_json"
+            return f"{verifier_id}: could not parse table cells ({why}); score={score:.3f}"
+        matched = details.get("matched_cells")
+        total = details.get("total_cells")
+        return f"{verifier_id}: matched {matched}/{total} cells (score={score:.3f})"
+
+    if verifier_id == "bbox_grounding.v1":
+        if details.get("parsed_ok") is False:
+            why = details.get("reason") or "invalid_prediction_format"
+            return f"{verifier_id}: could not parse coordinates ({why}); score={score:.3f}"
+        status_label = "grounded" if decision.status is Status.PASSED else "missed target"
+        return f"{verifier_id}: {status_label} (score={score:.3f})"
+
+    if verifier_id == "sqlfix_result.v1":
+        code = str(details.get("status_code") or ("match" if decision.status is Status.PASSED else "mismatch"))
+        return f"{verifier_id}: {code} (score={score:.3f})"
 
     if verifier_id in ("asr_error_rate.v1", "fleurs_asr.v1", "ocr_cer.v1", "multilingual_ocr.v1"):
         err = details.get("error_rate")
@@ -466,7 +844,7 @@ def _checks_from_decision(
     """Build INV-2-safe per-check results from a corpus verifier's public ``details``."""
     checks: list[MaterializedCheck] = []
 
-    if verifier_id in ("document_fields.v1", "document_fields_with_damage.v1"):
+    if verifier_id in ("document_fields.v1", "document_fields_with_damage.v1", "spoken_entities.v1"):
         field_matches = details.get("field_matches")
         if isinstance(field_matches, Mapping):
             for key, matched in field_matches.items():
@@ -575,6 +953,55 @@ def _checks_from_decision(
                     if passed
                     else f"layout detection below threshold (score={score:.3f})"
                 ),
+            ),
+        )
+
+    if verifier_id == "bbox_grounding.v1":
+        return (
+            MaterializedCheck(
+                name="bbox_grounded",
+                held=passed,
+                reason=(
+                    f"target grounded (score={score:.3f})"
+                    if passed
+                    else f"prediction missed target region (score={score:.3f})"
+                ),
+            ),
+        )
+
+    if verifier_id == "table_qa.v1":
+        field_matches = details.get("field_matches")
+        if isinstance(field_matches, Mapping) and field_matches:
+            for key, matched in field_matches.items():
+                cell_key = str(key)
+                is_match = bool(matched)
+                checks.append(
+                    MaterializedCheck(
+                        name=f"cell:{cell_key}",
+                        held=is_match,
+                        reason=f"{cell_key}: matched" if is_match else f"{cell_key}: mismatch",
+                    )
+                )
+            return tuple(checks)
+        return (
+            MaterializedCheck(
+                name="table_cells_match",
+                held=passed,
+                reason=(
+                    f"table cells matched (score={score:.3f})"
+                    if passed
+                    else f"table cells mismatch (score={score:.3f})"
+                ),
+            ),
+        )
+
+    if verifier_id == "sqlfix_result.v1":
+        code = str(details.get("status_code") or ("match" if passed else "mismatch"))
+        return (
+            MaterializedCheck(
+                name="sql_result_match",
+                held=passed,
+                reason=f"sql result {code} (score={score:.3f})",
             ),
         )
 
@@ -1462,7 +1889,7 @@ def _grade_single_materialized_response(
         if err_unit not in ("cer", "wer"):
             err_unit = None
         candidates: list[str] = []
-        for field_name in ("reference", "spoken_form", "written_form"):
+        for field_name in ("reference", "spoken_form", "written_form", "romanized_form"):
             val = ground_truth.get(field_name)
             if isinstance(val, str) and val.strip() and val.strip() not in candidates:
                 candidates.append(val.strip())
@@ -1783,6 +2210,124 @@ def _grade_single_materialized_response(
             passed_override=passed_override,
             extra_details=extra_details or None,
         )
+
+    if verifier_id == "spoken_entities.v1":
+        critical_fields, crit_err = _parse_critical_fields(verifier_cfg.get("critical_fields"))
+        if crit_err is not None:
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=f"{verifier_id}: invalid verifier_config ({crit_err})",
+                failure_code="verifier_failed",
+                failure_detail=crit_err,
+            )
+        ref_entities = (
+            ground_truth.get("entities")
+            or ground_truth.get("fields")
+            or ground_truth.get("reference")
+            or ground_truth.get("primary_reference")
+        )
+        meta = dict(scenario_meta)
+        for cfg_key in ("pass_threshold", "abs_tol", "rel_tol", "case_sensitive", "date_order"):
+            if cfg_key in verifier_cfg:
+                meta[cfg_key] = verifier_cfg[cfg_key]
+        if critical_fields:
+            meta["critical_fields"] = list(critical_fields)
+        if isinstance(ground_truth.get("field_types"), Mapping):
+            meta["field_types"] = dict(ground_truth["field_types"])
+        record = PredictionRecord(
+            task=task_key,
+            family="spoken_entities",
+            language=language,
+            script=script,
+            answer=str(answer or ""),
+            kind="fields",
+            reference=ref_entities,
+            image_size=image_size,
+            metadata=meta,
+        )
+        verifier_fn = resolve_verifier(verifier_id)
+        return _grade_from_decision(verifier_id, verifier_fn(record))
+
+    if verifier_id == "bbox_grounding.v1":
+        ref_bbox = None
+        for box_key in ("target_bbox", "bbox", "target_boxes", "boxes", "reference", "primary_reference"):
+            if ground_truth.get(box_key) is not None:
+                ref_bbox = ground_truth[box_key]
+                break
+        meta = dict(scenario_meta)
+        if "iou_threshold" in verifier_cfg:
+            meta["iou_threshold"] = verifier_cfg["iou_threshold"]
+        elif "iou_threshold" in ground_truth:
+            meta["iou_threshold"] = ground_truth["iou_threshold"]
+        record = PredictionRecord(
+            task=task_key,
+            family="grounding",
+            language=language,
+            script=script,
+            answer=str(answer or ""),
+            kind="boxes",
+            reference=ref_bbox,
+            image_size=image_size,
+            metadata=meta,
+        )
+        verifier_fn = resolve_verifier(verifier_id)
+        return _grade_from_decision(verifier_id, verifier_fn(record))
+
+    if verifier_id == "table_qa.v1":
+        ref_table = None
+        for tbl_key in ("cells", "table", "rows", "reference", "primary_reference"):
+            if ground_truth.get(tbl_key) is not None:
+                ref_table = ground_truth[tbl_key]
+                break
+        meta = dict(scenario_meta)
+        for cfg_key in ("pass_threshold", "abs_tol", "rel_tol", "case_sensitive", "date_order"):
+            if cfg_key in verifier_cfg:
+                meta[cfg_key] = verifier_cfg[cfg_key]
+        if isinstance(ground_truth.get("column_types"), Mapping):
+            meta["column_types"] = dict(ground_truth["column_types"])
+        if ground_truth.get("row_key_column"):
+            meta["row_key_column"] = ground_truth["row_key_column"]
+        record = PredictionRecord(
+            task=task_key,
+            family="table_qa",
+            language=language,
+            script=script,
+            answer=str(answer or ""),
+            kind="fields",
+            reference=ref_table,
+            image_size=image_size,
+            metadata=meta,
+        )
+        verifier_fn = resolve_verifier(verifier_id)
+        return _grade_from_decision(verifier_id, verifier_fn(record))
+
+    if verifier_id == "sqlfix_result.v1":
+        ref_sql = ground_truth.get("reference")
+        if not isinstance(ref_sql, Mapping):
+            ref_sql = {
+                "ddl_sql": ground_truth.get("ddl_sql") or ground_truth.get("schema_sql") or "",
+                "seed_sql": ground_truth.get("seed_sql") or "",
+                "expected_columns": ground_truth.get("expected_columns", ground_truth.get("columns")),
+                "expected_rows": ground_truth.get("expected_rows", ground_truth.get("rows")),
+                "order_sensitive": ground_truth.get("order_sensitive", False),
+                "float_tol": ground_truth.get("float_tol", 1e-4),
+            }
+        record = PredictionRecord(
+            task=task_key,
+            family="sqlfix",
+            language=language,
+            script=script,
+            answer=str(answer or ""),
+            kind="text",
+            reference=ref_sql,
+            image_size=image_size,
+            metadata=dict(scenario_meta),
+        )
+        verifier_fn = resolve_verifier(verifier_id)
+        return _grade_from_decision(verifier_id, verifier_fn(record))
 
     # Generic corpus verifier registry fallback
     try:
@@ -2618,72 +3163,11 @@ class MaterializedSuiteRunner:
                 call_summary=call_summary,
             )
 
-        evidence: tuple[str, ...] = (
-            ("transcript", "tool_calls") if calls else ("transcript",)
-        )
         declared_goals = list(getattr(scenario, "sub_goals", None) or ())
-        if declared_goals:
-            assembled: list[SubGoalResult] = []
-            for goal in declared_goals:
-                matched_check = _match_check_for_goal(goal.name, grade.checks)
-                if matched_check is not None:
-                    assembled.append(
-                        SubGoalResult(
-                            name=goal.name,
-                            held=matched_check.held,
-                            reason=matched_check.reason,
-                            judged=False,
-                            evidence=evidence,
-                        )
-                    )
-                else:
-                    assembled.append(
-                        SubGoalResult(
-                            name=goal.name,
-                            held=grade.passed,
-                            reason=grade.reason,
-                            judged=False,
-                            evidence=("overall",),
-                        )
-                    )
-            sub_goals = tuple(assembled)
-        else:
-            default_name = _default_sub_goal_name(grade.verifier_id)
-            assembled = [
-                SubGoalResult(
-                    name=chk.name,
-                    held=chk.held,
-                    reason=chk.reason,
-                    judged=False,
-                    evidence=evidence,
-                )
-                for chk in grade.checks
-                if chk.name != default_name
-            ]
-            assembled.append(
-                SubGoalResult(
-                    name=default_name,
-                    held=grade.passed,
-                    reason=grade.reason,
-                    judged=False,
-                    evidence=evidence,
-                )
-            )
-            sub_goals = tuple(assembled)
-
-        evaluations = (
-            Evaluation(
-                name=f"{grade.verifier_id}_score",
-                kind="metric",
-                score=float(grade.score),
-                reason=grade.reason,
-            ),
-            Evaluation(
-                name=grade.verifier_id,
-                kind="checkpoint",
-                passed=bool(grade.passed),
-                reason=grade.reason,
-            ),
+        sub_goals, evaluations = build_materialized_verdict_parts(
+            grade,
+            declared_goals=declared_goals,
+            has_calls=bool(calls),
         )
 
         return ResultReceipt(
@@ -2756,6 +3240,13 @@ __all__ = [
     "MaterializedCheck",
     "MaterializedGrade",
     "MaterializedSuiteRunner",
+    "MediaInput",
+    "apply_answer_mapping",
+    "build_materialized_verdict_parts",
     "grade_materialized_response",
+    "has_private_ground_truth",
     "is_materialized_bundle",
+    "load_bundle_answer_mapping",
+    "prepare_scenario_media_input",
+    "stage_scenario_media",
 ]

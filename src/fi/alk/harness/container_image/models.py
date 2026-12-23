@@ -236,6 +236,20 @@ SUPPORTED_RUNTIMES_TEXT = ", ".join(r.value for r in ContainerRuntime)
 
 ProbeSource = Literal["docker", "oci_registry", "fixture"]
 TRUSTED_PROBE_SOURCES: frozenset[str] = frozenset({"docker", "oci_registry"})
+ContainerImagePurpose = Literal["world", "agent"]
+AgentContractProtocol = Literal[
+    "http_multipart",
+    "http_json",
+    "http_alk_invoke",
+    "cli_subprocess",
+]
+AgentInputModality = Literal[
+    "ocr_document",
+    "speech_asr",
+    "multimodal_vqa",
+    "procedural_sim",
+    "text",
+]
 ArtifactOrigin = Literal["image", "supplied"]
 ArtifactSourceKey = Literal["tables", "tools"]
 PersonalDataAction = Literal["replace_with_generated_data", "drop_column"]
@@ -493,6 +507,33 @@ class PersonalDataColumn(_Strict):
     action: PersonalDataAction = "replace_with_generated_data"
 
 
+class AgentContractCandidate(_Strict):
+    """Detected invocation contract candidate for an agent container image."""
+
+    protocol: AgentContractProtocol
+    method: str = "POST"
+    path: str | None = None
+    port: int | None = Field(default=None, ge=1, le=65535)
+    field_name: str | None = None
+    content_type: str | None = None
+    detected_input_modality: str | None = None
+    command: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    evidence: list[str] = Field(default_factory=list)
+
+
+class AgentStartupProbeResult(_Strict):
+    """Live boot and readiness proof emitted when starting an agent container image."""
+
+    booted: bool = False
+    readiness_passed: bool = False
+    verified_digest: str | None = None
+    bound_port: int | None = Field(default=None, ge=1, le=65535)
+    probe_url: str | None = None
+    http_status: int | None = Field(default=None, ge=100, le=599)
+    detail: str = ""
+
+
 class ImageProbeOutput(_Strict):
     """Metadata returned by an isolated container probe. Never carries raw row values."""
 
@@ -510,6 +551,9 @@ class ImageProbeOutput(_Strict):
     detected_mcp_source: str | None = None
     probe_source: ProbeSource = "fixture"
     resolved_image_digest: str | None = None
+    image_config: dict[str, Any] | None = None
+    runtime_info: dict[str, Any] | None = None
+    exported_files: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     error_items: list[ProbeErrorItem] = Field(default_factory=list)
 
@@ -543,6 +587,10 @@ class ContainerImageInspection(_Strict):
     not_read: list[NotReadItem] = Field(default_factory=default_not_read_items)
     artifact_sources: dict[ArtifactSourceKey, ArtifactOrigin] = Field(
         default_factory=default_artifact_sources
+    )
+    purpose: ContainerImagePurpose = "world"
+    agent_contract_candidates: list[AgentContractCandidate] = Field(
+        default_factory=list
     )
     inspected_at: str = Field(default_factory=_utc_now_iso)
 
@@ -628,11 +676,16 @@ class ContainerProofReport(_Strict):
 
 __all__ = [
     "AUTO_RUNTIME",
+    "AgentContractCandidate",
+    "AgentContractProtocol",
+    "AgentInputModality",
+    "AgentStartupProbeResult",
     "ArtifactOrigin",
     "ArtifactSourceKey",
     "CheckConstraint",
     "ContainerImageError",
     "ContainerImageInspection",
+    "ContainerImagePurpose",
     "ContainerProofReport",
     "ContainerResourceLimits",
     "ContainerRuntime",

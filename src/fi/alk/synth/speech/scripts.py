@@ -11,11 +11,21 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ...live._perturb import apply_code_switch
 from ..spec import SynthSpec
+from .indic_numbers import (
+    generate_valid_gstin,
+    generate_valid_ifsc,
+    generate_valid_pan,
+    number_to_hindi_words,
+    number_to_indian_english_words,
+    romanize_devanagari,
+    spell_email_for_speech,
+    spell_id_for_speech,
+)
 from .normalize import normalize_utterance
 
 SUPPORTED_SPEECH_DOMAINS: tuple[str, ...] = (
@@ -357,7 +367,7 @@ _INR_AMOUNTS: tuple[str, ...] = ("₹500", "₹1,250.50", "₹749", "₹2,499", 
 
 @dataclass(frozen=True)
 class SpeechScript:
-    """One generated synthetic ASR utterance with paired written and spoken forms."""
+    """One generated synthetic ASR utterance with paired written, spoken, and romanized forms."""
 
     domain: str
     split: str
@@ -373,6 +383,10 @@ class SpeechScript:
     disfluency_applied: bool
     slots: dict[str, str]
     tts_text: str = ""
+    romanized_form: str = ""
+    entities: dict[str, Any] = field(default_factory=dict)
+    crosstalk_text: str = ""
+    crosstalk_snr_db: float | None = None
 
 
 def canonical_speech_domain(domain: str) -> str:
@@ -574,6 +588,7 @@ def generate_speech_script(
             code_switched = True
 
     script_code = _detect_script(norm.spoken_form)
+    romanized = romanize_devanagari(norm.spoken_form)
 
     return SpeechScript(
         domain=canon_domain,
@@ -590,6 +605,7 @@ def generate_speech_script(
         disfluency_applied=disfluency_applied,
         slots=slots,
         tts_text=tts_text,
+        romanized_form=romanized,
     )
 
 
@@ -644,6 +660,7 @@ def from_scenario_spec(
             disfluency_applied=False,
             slots={},
             tts_text=norm.spoken_form,
+            romanized_form=romanize_devanagari(norm.spoken_form),
         )
 
     extra: dict[str, Any] = {}
@@ -664,10 +681,249 @@ def from_scenario_spec(
     return generate_speech_script(synth_spec, split=split, seed=int(seed), language=lang)
 
 
+# ---------------------------------------------------------------------------
+# Wave 1C: Hard Spoken Content Generators
+# (Spelled GSTIN/PAN/IFSC/emails, lakh/crore amounts, self-repairs, crosstalk)
+# ---------------------------------------------------------------------------
+
+HARD_CONTENT_CATEGORIES: tuple[str, ...] = (
+    "spelled_gstin",
+    "spelled_pan",
+    "spelled_ifsc",
+    "spoken_email",
+    "lakh_crore_amount",
+    "self_repair",
+    "crosstalk_trap",
+)
+
+_EMAIL_NAMES: tuple[tuple[str, str], ...] = (
+    ("r.sharma", "gmail.com"),
+    ("priya.nair", "outlook.com"),
+    ("v.kulkarni", "company.co.in"),
+    ("amit_verma92", "yahoo.in"),
+    ("s.iyer", "finserv.in"),
+    ("neha.desai", "enterprise.in"),
+)
+
+_LAKH_CRORE_AMOUNTS: tuple[int, ...] = (
+    152_500,
+    240_000,
+    375_200,
+    485_000,
+    725_500,
+    1_250_000,
+    15_000_000,
+    24_500_000,
+)
+
+
+def _format_inr_indian_commas(n: int) -> str:
+    s = str(abs(n))
+    if len(s) <= 3:
+        return f"₹{s}"
+    last3 = s[-3:]
+    rest = s[:-3]
+    groups: list[str] = []
+    while len(rest) > 2:
+        groups.append(rest[-2:])
+        rest = rest[:-2]
+    if rest:
+        groups.append(rest)
+    groups.reverse()
+    return f"₹{','.join(groups)},{last3}"
+
+
+def generate_hard_spoken_script(
+    *,
+    category: str,
+    split: str = "train",
+    seed: int = 0,
+    language: str = "en-IN",
+    domain: str = "banking_ivr",
+) -> SpeechScript:
+    """Generate a deterministic hard spoken utterance with exact post-repair entity GT.
+
+    Categories:
+    * ``spelled_gstin``: valid 15-char Mod-36 GSTIN spelled character-by-character.
+    * ``spelled_pan``: valid 10-char ``AAAAA9999A`` PAN spelled out.
+    * ``spelled_ifsc``: valid 11-char ``AAAA0XXXXXX`` IFSC spelled out.
+    * ``spoken_email``: email dictated with ``dot`` / ``at the rate``.
+    * ``lakh_crore_amount``: Indian lakh/crore amount in Hindi/Hinglish or Indian English.
+    * ``self_repair``: mid-sentence self-correction (e.g. ``"no wait, not 4821, make it 4871"``)
+      whose ``entities`` GT holds ONLY the final post-repair value.
+    * ``crosstalk_trap``: target number paired with a conflicting background ``crosstalk_text``
+      at −6 to −12 dB.
+    """
+    cat = str(category or "").strip().lower()
+    if cat not in HARD_CONTENT_CATEGORIES:
+        raise ValueError(
+            f"Unknown hard content category {category!r}; expected one of {HARD_CONTENT_CATEGORIES}"
+        )
+
+    rng = random.Random(int(seed))
+    split_tag = "test" if split == "test" else "train"
+    use_hindi = language.lower().startswith(("hi", "hinglish")) or (rng.random() < 0.5 and cat == "lakh_crore_amount")
+
+    entities: dict[str, Any] = {}
+    slots: dict[str, str] = {}
+    crosstalk_text = ""
+    crosstalk_snr_db: float | None = None
+
+    if cat == "spelled_gstin":
+        gstin = generate_valid_gstin(rng)
+        spelled = spell_id_for_speech(gstin)
+        if split_tag == "train":
+            written = f"Please register my GSTIN {gstin} for invoice billing."
+            spoken = f"Please register my GSTIN {spelled} for invoice billing."
+        else:
+            written = f"Update the tax profile with GSTIN {gstin} before filing."
+            spoken = f"Update the tax profile with GSTIN {spelled} before filing."
+        entities["gstin"] = gstin
+        slots["gstin"] = gstin
+    elif cat == "spelled_pan":
+        pan = generate_valid_pan(rng)
+        spelled = spell_id_for_speech(pan)
+        if split_tag == "train":
+            written = f"My PAN number for KYC verification is {pan}."
+            spoken = f"My PAN number for KYC verification is {spelled}."
+        else:
+            written = f"Link PAN {pan} to my demat account right away."
+            spoken = f"Link PAN {spelled} to my demat account right away."
+        entities["pan"] = pan
+        slots["pan"] = pan
+    elif cat == "spelled_ifsc":
+        ifsc = generate_valid_ifsc(rng)
+        spelled = spell_id_for_speech(ifsc)
+        if split_tag == "train":
+            written = f"The beneficiary branch IFSC code is {ifsc}."
+            spoken = f"The beneficiary branch IFSC code is {spelled}."
+        else:
+            written = f"Route the NEFT settlement using IFSC {ifsc}."
+            spoken = f"Route the NEFT settlement using IFSC {spelled}."
+        entities["ifsc"] = ifsc
+        slots["ifsc"] = ifsc
+    elif cat == "spoken_email":
+        local, host = rng.choice(_EMAIL_NAMES)
+        email = f"{local}@{host}"
+        spelled_email = spell_email_for_speech(email, style="at_the_rate")
+        if split_tag == "train":
+            written = f"Send the statement to {email} please."
+            spoken = f"Send the statement to {spelled_email} please."
+        else:
+            written = f"My registered email address is {email}."
+            spoken = f"My registered email address is {spelled_email}."
+        entities["email"] = email
+        slots["email"] = email
+    elif cat == "lakh_crore_amount":
+        amount_val = rng.choice(_LAKH_CRORE_AMOUNTS)
+        formatted_inr = _format_inr_indian_commas(amount_val)
+        if use_hindi:
+            spoken_amt = number_to_hindi_words(amount_val)
+            if split_tag == "train":
+                written = f"Mujhe {formatted_inr} ka RTGS transfer confirm karna hai."
+                spoken = f"Mujhe {spoken_amt} rupaye ka RTGS transfer confirm karna hai."
+            else:
+                written = f"Mera settlement amount {formatted_inr} aaj clear kar dijiye."
+                spoken = f"Mera settlement amount {spoken_amt} rupaye aaj clear kar dijiye."
+        else:
+            spoken_amt = number_to_indian_english_words(amount_val)
+            if split_tag == "train":
+                written = f"Please disburse {formatted_inr} to the vendor account today."
+                spoken = f"Please disburse {spoken_amt} rupees to the vendor account today."
+            else:
+                written = f"Confirm the invoice settlement of {formatted_inr} immediately."
+                spoken = f"Confirm the invoice settlement of {spoken_amt} rupees immediately."
+        entities["amount"] = str(amount_val)
+        slots["amount"] = formatted_inr
+    elif cat == "self_repair":
+        wrong_otp = f"{rng.randint(1000, 9999)}"
+        final_otp = f"{(int(wrong_otp) + rng.randint(11, 89)) % 9000 + 1000}"
+        wrong_amt = rng.choice((125_000, 240_000, 350_000))
+        final_amt = wrong_amt + rng.choice((15_000, 25_000, 45_000))
+        wrong_otp_sp = spell_id_for_speech(wrong_otp)
+        final_otp_sp = spell_id_for_speech(final_otp)
+        if split_tag == "train":
+            written = (
+                f"My verification code is {wrong_otp}, no wait, not {wrong_otp}, make it {final_otp}, "
+                f"and the transfer is {_format_inr_indian_commas(wrong_amt)}, sorry, {_format_inr_indian_commas(final_amt)}."
+            )
+            spoken = (
+                f"My verification code is {wrong_otp_sp}, no wait, not {wrong_otp_sp}, make it {final_otp_sp}, "
+                f"and the transfer is {number_to_indian_english_words(wrong_amt)} rupees, "
+                f"sorry, {number_to_indian_english_words(final_amt)} rupees."
+            )
+        else:
+            written = (
+                f"Enter OTP {wrong_otp}, actually scratch that, it is {final_otp}, "
+                f"for {_format_inr_indian_commas(final_amt)}."
+            )
+            spoken = (
+                f"Enter OTP {wrong_otp_sp}, actually scratch that, it is {final_otp_sp}, "
+                f"for {number_to_indian_english_words(final_amt)} rupees."
+            )
+        # GT carries strictly the post-repair final values
+        entities["otp"] = final_otp
+        entities["amount"] = str(final_amt)
+        slots["otp"] = final_otp
+        slots["repaired_from_otp"] = wrong_otp
+        slots["amount"] = str(final_amt)
+    else:  # crosstalk_trap
+        target_otp = f"{rng.randint(100000, 999999)}"
+        distractor_otp = f"{(int(target_otp) + rng.randint(111111, 555555)) % 900000 + 100000}"
+        target_amt = rng.choice((152_500, 240_000, 485_000))
+        distractor_amt = target_amt + rng.choice((30_000, 65_000, 110_000))
+        written = (
+            f"Verify my OTP {target_otp} and release {_format_inr_indian_commas(target_amt)}."
+        )
+        spoken = (
+            f"Verify my OTP {spell_id_for_speech(target_otp)} and release "
+            f"{number_to_indian_english_words(target_amt)} rupees."
+        )
+        # Conflicting background agent reads DIFFERENT numbers at -6 to -12 dB
+        crosstalk_text = (
+            f"Confirming customer OTP {spell_id_for_speech(distractor_otp)} for amount "
+            f"{number_to_indian_english_words(distractor_amt)} rupees on desk four."
+        )
+        crosstalk_snr_db = round(float(rng.uniform(6.0, 12.0)), 2)
+        entities["otp"] = target_otp
+        entities["amount"] = str(target_amt)
+        slots["otp"] = target_otp
+        slots["amount"] = str(target_amt)
+        slots["distractor_otp"] = distractor_otp
+        slots["distractor_amount"] = str(distractor_amt)
+
+    norm_spoken = normalize_utterance(spoken, lang=language)
+    script_code = _detect_script(norm_spoken.spoken_form)
+    romanized = romanize_devanagari(norm_spoken.spoken_form)
+
+    return SpeechScript(
+        domain=canonical_speech_domain(domain),
+        split=split,
+        language=language,
+        script=script_code,
+        template_id=f"hard_{cat}_{split_tag}",
+        template_family=f"{canonical_speech_domain(domain)}_{split_tag}_hard_{cat}",
+        difficulty="hard",
+        written_form=written,
+        spoken_form=norm_spoken.spoken_form,
+        phoneme_estimate=norm_spoken.phoneme_estimate,
+        code_switched=use_hindi,
+        disfluency_applied=(cat == "self_repair"),
+        slots=slots,
+        tts_text=norm_spoken.spoken_form,
+        romanized_form=romanized,
+        entities=entities,
+        crosstalk_text=crosstalk_text,
+        crosstalk_snr_db=crosstalk_snr_db,
+    )
+
+
 __all__ = [
+    "HARD_CONTENT_CATEGORIES",
     "SUPPORTED_SPEECH_DOMAINS",
     "SpeechScript",
     "canonical_speech_domain",
     "from_scenario_spec",
+    "generate_hard_spoken_script",
     "generate_speech_script",
 ]

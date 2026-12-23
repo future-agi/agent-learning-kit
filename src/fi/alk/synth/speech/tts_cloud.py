@@ -140,8 +140,88 @@ def _normalize_bcp47(lang: str) -> str:
         "bn-in": "bn-IN",
         "te": "te-IN",
         "te-in": "te-IN",
+        "kn": "kn-IN",
+        "kn-in": "kn-IN",
     }
     return mapping.get(low, cleaned or "en-US")
+
+
+# Script-aware voice gating: native Indic scripts vs Latin.
+# Standard regional voices (ta-IN, bn-IN, te-IN, kn-IN) produce garbled output on Latin text.
+_INDIC_SCRIPT_RANGES: tuple[tuple[str, int, int], ...] = (
+    ("Deva", 0x0900, 0x097F),  # Devanagari (Hindi)
+    ("Beng", 0x0980, 0x09FF),  # Bengali
+    ("Taml", 0x0B80, 0x0BFF),  # Tamil
+    ("Telu", 0x0C00, 0x0C7F),  # Telugu
+    ("Knda", 0x0C80, 0x0CFF),  # Kannada
+)
+_STRICT_NATIVE_SCRIPT_FOR_LOCALE: dict[str, str] = {
+    "ta-IN": "Taml",
+    "bn-IN": "Beng",
+    "te-IN": "Telu",
+    "kn-IN": "Knda",
+}
+_LOCALE_FOR_INDIC_SCRIPT: dict[str, str] = {
+    "Deva": "hi-IN",
+    "Taml": "ta-IN",
+    "Beng": "bn-IN",
+    "Telu": "te-IN",
+    "Knda": "kn-IN",
+}
+
+
+def detect_text_script(text: str) -> str:
+    """Detect dominant script of ``text``: ``Deva``, ``Taml``, ``Beng``, ``Telu``, ``Knda``, or ``Latn``."""
+    counts: dict[str, int] = {}
+    latin_count = 0
+    for ch in str(text or ""):
+        cp = ord(ch)
+        matched = False
+        for code, lo, hi in _INDIC_SCRIPT_RANGES:
+            if lo <= cp <= hi:
+                counts[code] = counts.get(code, 0) + 1
+                matched = True
+                break
+        if not matched and ("a" <= ch.lower() <= "z"):
+            latin_count += 1
+    if counts:
+        top_script, top_n = max(counts.items(), key=lambda kv: kv[1])
+        # Return native Indic script whenever meaningful native characters are present
+        if top_n >= 2 or (top_n >= 1 and latin_count == 0):
+            return top_script
+    return "Latn"
+
+
+def resolve_script_gated_lang(text: str, lang: str) -> str:
+    """Gate target TTS locale by the actual script of ``text``.
+
+    NEVER sends Latin text to ``ta-IN``, ``bn-IN``, ``te-IN``, or ``kn-IN`` Standard voices —
+    routes Latin-script text for those regional locales to ``en-IN`` instead.
+    """
+    bcp = _normalize_bcp47(lang)
+    script = detect_text_script(text)
+    required_script = _STRICT_NATIVE_SCRIPT_FOR_LOCALE.get(bcp)
+    if required_script is not None and script != required_script:
+        if script in _LOCALE_FOR_INDIC_SCRIPT:
+            return _LOCALE_FOR_INDIC_SCRIPT[script]
+        return "en-IN"
+    if script in _LOCALE_FOR_INDIC_SCRIPT and bcp.startswith("en"):
+        return _LOCALE_FOR_INDIC_SCRIPT[script]
+    return bcp
+
+
+def select_script_gated_voice(
+    backend: TtsBackend,
+    text: str,
+    *,
+    lang: str = "en",
+    split: str = "train",
+    seed: int = 0,
+) -> tuple[str, str]:
+    """Select ``(voice_id, effective_lang)`` gated by ``text`` script."""
+    eff_lang = resolve_script_gated_lang(text, lang)
+    voice_id = backend.select_voice(lang=eff_lang, split=split, seed=seed)
+    return voice_id, eff_lang
 
 
 def _normalize_iso2(lang: str) -> str:
@@ -390,6 +470,7 @@ _VERTEX_VOICES_BY_LANG: dict[str, tuple[str, ...]] = {
     "ta-IN": ("ta-IN-Standard-A", "ta-IN-Standard-B", "ta-IN-Standard-C", "ta-IN-Standard-D"),
     "bn-IN": ("bn-IN-Standard-A", "bn-IN-Standard-B", "bn-IN-Standard-C", "bn-IN-Standard-D"),
     "te-IN": ("te-IN-Standard-A", "te-IN-Standard-B"),
+    "kn-IN": ("kn-IN-Standard-A", "kn-IN-Standard-B", "kn-IN-Standard-C", "kn-IN-Standard-D"),
 }
 
 
@@ -413,6 +494,7 @@ class VertexTtsBackend(_BaseCloudTtsBackend):
         "ta-IN",
         "bn-IN",
         "te-IN",
+        "kn-IN",
     )
 
     def __init__(
@@ -515,6 +597,18 @@ class VertexTtsBackend(_BaseCloudTtsBackend):
         roster = _VERTEX_VOICES_BY_LANG.get(bcp) or _VERTEX_VOICES_BY_LANG["en-US"]
         return partition_voices(roster, split)
 
+    def select_voice_for_text(
+        self,
+        text: str,
+        *,
+        lang: str = "en",
+        split: str = "train",
+        seed: int = 0,
+    ) -> str:
+        """Select a Vertex voice gated by ``text`` script (never sends Latin to ta/bn/te/kn-IN)."""
+        eff_lang = resolve_script_gated_lang(text, lang)
+        return self.select_voice(lang=eff_lang, split=split, seed=seed)
+
     def _synthesize_uncached(
         self,
         text: str,
@@ -523,11 +617,15 @@ class VertexTtsBackend(_BaseCloudTtsBackend):
         lang: str,
         seed: int,
     ) -> tuple[np.ndarray, int]:
-        _ = seed
-        bcp = _normalize_bcp47(lang)
-        # If the caller supplied a Google voice name like "hi-IN-Neural2-A", derive matching languageCode.
+        bcp = resolve_script_gated_lang(text, lang)
+        # If the caller supplied a Google voice name like "ta-IN-Standard-A" for Latin text,
+        # strictly gate it to an en-IN regional voice so Standard Indic voices never receive Latin.
         voice_parts = voice.split("-")
         voice_lang = f"{voice_parts[0]}-{voice_parts[1]}" if len(voice_parts) >= 2 else bcp
+        req_script = _STRICT_NATIVE_SCRIPT_FOR_LOCALE.get(voice_lang)
+        if req_script is not None and detect_text_script(text) != req_script:
+            voice = self.select_voice(lang="en-IN", split="train", seed=seed)
+            voice_lang = "en-IN"
         payload = {
             "input": {"text": text},
             "voice": {"languageCode": voice_lang, "name": voice},
@@ -895,5 +993,8 @@ __all__ = [
     "OpenAiTtsBackend",
     "VertexTtsBackend",
     "default_http_transport",
+    "detect_text_script",
+    "resolve_script_gated_lang",
     "resolve_tts_backend",
+    "select_script_gated_voice",
 ]

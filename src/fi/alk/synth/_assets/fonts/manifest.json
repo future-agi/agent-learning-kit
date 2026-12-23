@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "license": "OFL-1.1",
+  "fonts": [
+    {
+      "name": "Caveat",
+      "file": "Caveat-Regular.ttf",
+      "license": "OFL-1.1",
+      "license_file": "LICENSES/OFL-Caveat.txt",
+      "license_sha256": "1f9d81d094273d82f3898a1ee8b598a717d050ecbf5ff7bede105b704880157b",
+      "sha256": "0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/caveat/Caveat%5Bwght%5D.ttf"
+    },
+    {
+      "name": "Kalam",
+      "file": "Kalam-Regular.ttf",
+      "license": "OFL-1.1",
+      "license_file": "LICENSES/OFL-Kalam.txt",
+      "license_sha256": "f62ef357d3a1c3d27edd35a6e1ba350e8a8d13499797964eeadefbf0b3b15d1f",
+      "sha256": "57cecb63d4608019371954274ae1d8c397764debd5b19d4a33c1efa4dc923c0b",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/kalam/Kalam-Regular.ttf"
+    },
+    {
+      "name": "Patrick Hand",
+      "file": "PatrickHand-Regular.ttf",
+      "license": "OFL-1.1",
+      "license_file": "LICENSES/OFL-PatrickHand.txt",
+      "license_sha256": "377f4f9c19e935228552478eb68cc2ed82910988a60ba60e2ac73b09f32d02d1",
+      "sha256": "0f173b3e6cb6d1af25babf7f0057c5ac4ee11f9992b0469bb817e967ef4ad0fc",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/patrickhand/PatrickHand-Regular.ttf"
+    },
+    {
+      "name": "Indie Flower",
+      "file": "IndieFlower-Regular.ttf",
+      "license": "OFL-1.1",
+      "license_file": "LICENSES/OFL-IndieFlower.txt",
+      "license_sha256": "d9cdb075679d15a99bab2a8541b9c4fdc71347502111fbe9affd1d462219d96b",
+      "sha256": "ccc94b22b156e9c5dfe50fd051f01b097600b252c24473e624bb43a143140a94",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/indieflower/IndieFlower-Regular.ttf"
+    }
+  ]
+}

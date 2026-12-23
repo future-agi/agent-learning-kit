@@ -18,8 +18,10 @@ import asyncio
 import json
 import os
 import shutil
+import tempfile
 import time
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -33,9 +35,18 @@ from ..releases import (
     ReleaseError,
     environment_directory,
 )
+from .documents import parse_documents, parsed_root
 from .reviewed_sources import document_manifest
 from .tools import FINISHED_MARKER, RESULT
-from .workspace import DESIGN, DocumentRecord, Modality, marker_matches, open_design
+from .workspace import (
+    AUDIO_SUFFIXES,
+    DESIGN,
+    IMAGE_SUFFIXES,
+    DocumentRecord,
+    Modality,
+    marker_matches,
+    open_design,
+)
 
 OUTPUT = "design-output"
 
@@ -93,6 +104,7 @@ class DesignJob(BaseModel):
     resume_from: str | None = None
     documents: list[DesignDocumentRef] = Field(default_factory=list)
     container_image: ContainerImageRef | None = None
+    personal_data_mode: Literal["none", "synthetic_replace", "keep"] | None = None
 
 
 def design_job(job: dict) -> DesignJob:
@@ -193,6 +205,71 @@ def _forget_unfinished(output: Path, workspace: Path) -> None:
         shutil.rmtree(output, ignore_errors=True)
 
 
+def _parse_sample_documents(
+    documents_dir: Path, workspace: Path
+) -> list[DocumentRecord]:
+    """Parse uploaded sample-class media files (image/* and audio/*) via the sandboxed
+    `parse_documents` child so dimensions/audio metadata live under `documents-text/`
+    without touching raw sample bytes in the control process."""
+    if not documents_dir.is_dir():
+        return []
+    sample_suffixes = (*IMAGE_SUFFIXES, *AUDIO_SUFFIXES)
+    all_files = [
+        path
+        for path in sorted(documents_dir.iterdir())
+        if path.is_file() and not path.is_symlink()
+    ]
+    sample_files = [
+        path for path in all_files if path.suffix.lower() in sample_suffixes
+    ]
+    if not sample_files:
+        return []
+    out_dir = parsed_root(workspace)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Pointer lives beside the workspace (outside checkpoints/releases) so tools find
+    # the read-only sample directory without embedding paths inside workspace files (INV-1).
+    (out_dir / ".documents-dir").write_text(
+        str(documents_dir.resolve()), encoding="utf-8"
+    )
+    if len(sample_files) == len(all_files):
+        return parse_documents(documents_dir, out_dir)
+    with tempfile.TemporaryDirectory(prefix="alk-sample-parse-") as staging:
+        staged_dir = Path(staging)
+        for sample_path in sample_files:
+            target = staged_dir / sample_path.name
+            try:
+                os.link(sample_path, target)
+            except OSError:
+                shutil.copyfile(sample_path, target)
+        return parse_documents(staged_dir, out_dir)
+
+
+def _merge_parsed_samples(
+    documents: list[DocumentRecord], parsed_samples: list[DocumentRecord]
+) -> list[DocumentRecord]:
+    """Attach parsed style-only metadata onto matching media `DocumentRecord` entries while
+    preserving `(id, name, file, sha256, size)` for receipt validation and resume checks."""
+    by_file_sha = {(rec.file, rec.sha256): rec for rec in parsed_samples}
+    by_file = {rec.file: rec for rec in parsed_samples}
+    merged: list[DocumentRecord] = []
+    for doc in documents:
+        if doc.is_media:
+            matched = by_file_sha.get((doc.file, doc.sha256)) or by_file.get(doc.file)
+            if matched is not None:
+                merged.append(
+                    doc.model_copy(
+                        update={
+                            "kind": matched.kind,
+                            "parts": matched.parts,
+                            "error": matched.error,
+                        }
+                    )
+                )
+                continue
+        merged.append(doc)
+    return merged
+
+
 def run_hosted(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace)
     output = workspace / OUTPUT
@@ -225,6 +302,8 @@ def run_hosted(args: argparse.Namespace) -> int:
                 )
             except ContainerImageError as exc:
                 raise ReleaseError(exc.code, exc.detail) from exc
+        documents_dir = Path(args.documents)
+        parsed_samples = _parse_sample_documents(documents_dir, workspace)
         documents = [
             DocumentRecord(
                 id=doc.id,
@@ -236,7 +315,9 @@ def run_hosted(args: argparse.Namespace) -> int:
             for doc in job.documents
         ]
         if not documents:
-            documents = document_manifest(Path(args.documents), workspace=workspace)
+            documents = document_manifest(documents_dir, workspace=workspace)
+        if parsed_samples:
+            documents = _merge_parsed_samples(documents, parsed_samples)
         open_design(
             workspace,
             name=job.name,
@@ -247,6 +328,7 @@ def run_hosted(args: argparse.Namespace) -> int:
             scenario_count=payload.get("scenario_count", 10),
             reviewed_snapshot=args.reviewed_snapshot,
             source_review_receipt=payload["metadata"].get("source_review_receipt"),
+            personal_data_mode=job.personal_data_mode,
         )
     except ReleaseError as exc:
         return failed(

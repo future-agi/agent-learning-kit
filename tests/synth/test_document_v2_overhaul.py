@@ -1,0 +1,540 @@
+"""Comprehensive verification suite for Wave 1B: OCR Document Realism Overhaul.
+
+Covers:
+  1. Indian GST primitives (Mod-36 GSTIN, PAN, IFSC, IRN, e-way bill, HSN/SAC, lakh/crore words, QR)
+  2. Bundled OFL-1.1 handwriting fonts + per-glyph jitter overwrite + safe fallback
+  3. ~10x expanded entity/location/bank/lab/form pools
+  4. Multi-page A4 pagination, carried/brought-forward subtotals, 2x Retina clip capture & PDF parity
+  5. Production-grade skins (Tally/Zoho/SAP B1 GST invoices, dense bank statements, clinical lab reports, dense forms)
+  6. Pure NumPy+Pillow photographic physics (paper, MESH curl + exact forward box transform, 8 backgrounds, lighting/glare, sensor/transport, artifacts)
+  7. 200-seed property test for content-aware box-anchored damage (IoU > 0, zero >15% clipped non-occluded fields)
+  8. Automated document critic pass/fail coverage & factory integration
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import random
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw
+
+from fi.alk import image_perturb as ip
+from fi.alk.synth.document import _pools as pools
+from fi.alk.synth.document import critic, degrade, factory, gst, pages, photo, render, templates
+
+
+# ---------------------------------------------------------------------------
+# 1. Indian GST compliance primitives
+# ---------------------------------------------------------------------------
+
+
+def test_gstin_mod36_generation_validation_and_tamper_rejection() -> None:
+    rng = random.Random(2026)
+    seen: set[str] = set()
+    for _ in range(200):
+        g = gst.generate_gstin(rng)
+        assert len(g) == 15
+        assert gst.validate_gstin(g), f"generated invalid GSTIN: {g}"
+        seen.add(g)
+        # Tampering the checksum digit MUST fail validation.
+        bad_check = "0" if g[-1] != "0" else "1"
+        assert not gst.validate_gstin(g[:-1] + bad_check)
+        # Tampering any body character MUST fail checksum verification.
+        alt_char = "B" if g[2] != "B" else "C"
+        assert not gst.validate_gstin(g[:2] + alt_char + g[3:])
+    assert len(seen) >= 195
+
+    # Invalid state code & short strings fail cleanly.
+    assert not gst.validate_gstin("99AABCU9603R1ZM")
+    assert not gst.validate_gstin("27ABC")
+
+
+def test_pan_ifsc_irn_eway_hsn_and_lakh_crore_words() -> None:
+    rng = random.Random(77)
+    for _ in range(50):
+        assert gst.validate_pan(gst.generate_pan(rng))
+        assert gst.validate_ifsc(gst.generate_ifsc(rng))
+        assert gst.validate_irn(gst.generate_irn(rng, supplier_gstin="27AAACA1234A1Z5", invoice_number="INV/1"))
+        assert gst.validate_eway_bill(gst.generate_eway_bill(rng))
+
+    # Exact lakh / crore amount-in-words tests.
+    assert (
+        gst.amount_to_indian_words(452300)
+        == "Rupees Four Lakh Fifty Two Thousand Three Hundred Only"
+    )
+    assert (
+        gst.amount_to_indian_words(Decimal("12500450.50"))
+        == "Rupees One Crore Twenty Five Lakh Four Hundred Fifty and Fifty Paise Only"
+    )
+    assert gst.amount_to_indian_words(0) == "Rupees Zero Only"
+    assert gst.format_indian_currency(Decimal("452300.00")) == "₹4,52,300.00"
+    assert gst.format_indian_currency(Decimal("12500450.50")) == "₹1,25,00,450.50"
+
+    # Rich HSN/SAC catalog spanning all 4 GST slabs.
+    assert len(gst.HSN_SAC_CATALOG) >= 30
+    slabs = {item["gst_rate"] for item in gst.HSN_SAC_CATALOG}
+    assert {5, 12, 18, 28}.issubset(slabs)
+
+    # Intra-state CGST+SGST vs inter-state IGST exact split.
+    intra = gst.compute_gst_split(Decimal("10000.00"), 18, "27", "27")
+    assert intra["cgst"] == Decimal("900.00")
+    assert intra["sgst"] == Decimal("900.00")
+    assert intra["igst"] == Decimal("0.00")
+    assert intra["total_tax"] == Decimal("1800.00")
+
+    inter = gst.compute_gst_split(Decimal("10000.00"), 18, "27", "29")
+    assert inter["cgst"] == Decimal("0.00")
+    assert inter["sgst"] == Decimal("0.00")
+    assert inter["igst"] == Decimal("1800.00")
+
+
+def test_qr_svg_and_png_deterministic_without_segno() -> None:
+    payload = "SellerGstin:27AABCK4821M1Z5|DocNo:GST/2025-26/1042|TotInvVal:452300.00"
+    svg_a = gst.render_qr_svg(payload, size_px=96)
+    svg_b = gst.render_qr_svg(payload, size_px=96)
+    assert svg_a == svg_b
+    assert "<svg" in svg_a and "</svg>" in svg_a
+
+    png_a = gst.render_qr_png(payload, scale=3)
+    png_b = gst.render_qr_png(payload, scale=3)
+    assert png_a == png_b and png_a.startswith(b"\x89PNG")
+    with Image.open(io.BytesIO(png_a)) as im:
+        arr = np.asarray(im.convert("L"))
+        assert arr.shape[0] >= 60 and arr.shape[1] >= 60
+        assert float(arr.std()) > 40.0
+
+
+# ---------------------------------------------------------------------------
+# 2. Bundled OFL-1.1 handwriting fonts & per-glyph jitter
+# ---------------------------------------------------------------------------
+
+
+def test_ofl_handwriting_fonts_bundle_and_jitter_overwrite(monkeypatch: pytest.MonkeyPatch) -> None:
+    fonts_dir = Path(ip.__file__).resolve().parent / "synth" / "_assets" / "fonts"
+    manifest_path = fonts_dir / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["license"] == "OFL-1.1"
+    assert len(manifest["fonts"]) >= 3
+
+    for entry in manifest["fonts"]:
+        assert entry["license"] == "OFL-1.1"
+        fpath = fonts_dir / entry["file"]
+        lpath = fonts_dir / entry["license_file"]
+        assert fpath.is_file()
+        assert lpath.is_file()
+        assert "SIL OPEN FONT LICENSE" in lpath.read_text(encoding="utf-8").upper()
+        assert hashlib.sha256(fpath.read_bytes()).hexdigest() == entry["sha256"]
+
+    # Overwrite uses a bundled OFL font and updates both raster and written_bbox.
+    canvas = np.full((300, 420, 3), 250, dtype=np.uint8)
+    out, info = ip.handwritten_overwrite(
+        canvas,
+        target_bbox=[40.0, 120.0, 180.0, 148.0],
+        corrected_text="₹58,420.00",
+        original_text="₹52,000.00",
+        seed=17,
+    )
+    assert info["font_used"] is not None
+    assert info["font_used"].endswith(".ttf")
+    assert not np.array_equal(out, canvas)
+    wb = info["written_bbox"]
+    assert wb[2] > wb[0] and wb[3] > wb[1]
+
+    # Safe fallback if bundled fonts are missing.
+    monkeypatch.setattr(ip, "_bundled_handwriting_font_paths", lambda: [])
+    out_fb, info_fb = ip.handwritten_overwrite(
+        canvas,
+        target_bbox=[40.0, 120.0, 180.0, 148.0],
+        corrected_text="$450.00",
+        seed=17,
+    )
+    assert info_fb["font_used"] is None
+    assert not np.array_equal(out_fb, canvas)
+
+
+# ---------------------------------------------------------------------------
+# 3. Expanded ~10x entity pools
+# ---------------------------------------------------------------------------
+
+
+def test_expanded_pools_scale_and_validity() -> None:
+    assert len(pools.COMPANIES) >= 90
+    assert len(pools.INDIAN_COMPANIES) >= 80
+    assert len(pools.INDIAN_LOCATIONS) >= 40
+    assert len(pools.PEOPLE) >= 90
+    assert len(pools.INVOICE_ITEMS) >= 100
+    assert len(pools.RECEIPT_MERCHANTS) >= 40
+    assert len(pools.RECEIPT_ITEMS) >= 80
+    assert len(pools.BANK_NAMES) >= 30
+    assert len(pools.LAB_ANALYTE_CATALOG) >= 55
+
+    for comp in pools.INDIAN_COMPANIES:
+        assert gst.validate_gstin(comp["gstin"]), f"invalid company GSTIN: {comp}"
+        assert gst.validate_pan(comp["pan"]), f"invalid company PAN: {comp}"
+
+
+# ---------------------------------------------------------------------------
+# 4 & 5. Pagination, Multi-Page Production Templates, 2x Capture & PDF Parity
+# ---------------------------------------------------------------------------
+
+
+def test_pagination_carried_and_brought_forward_exact_arithmetic() -> None:
+    rows = [{"amt": Decimal(f"{(i + 1) * 1250}.50")} for i in range(24)]
+    chunks = pages.paginate_rows_with_subtotals(
+        rows,
+        value_fn=lambda r: r["amt"],
+        first_page_rows=10,
+        cont_page_rows=10,
+        final_page_max_rows=6,
+    )
+    assert len(chunks) == 3
+    assert chunks[0].brought_forward is None
+    assert chunks[-1].carried_forward is None
+    for i in range(len(chunks) - 1):
+        assert chunks[i].carried_forward == chunks[i + 1].brought_forward
+    total_direct = sum((r["amt"] for r in rows), Decimal("0.00"))
+    last_running = (chunks[-1].brought_forward or Decimal("0.00")) + sum(
+        (r["amt"] for r in chunks[-1].rows), Decimal("0.00")
+    )
+    assert last_running == total_direct
+
+    # Height-based pagination also preserves exact carry continuity.
+    h_chunks = pages.paginate_rows_by_heights(
+        rows,
+        [45.0] * len(rows),
+        first_page_budget_px=350.0,
+        cont_page_budget_px=450.0,
+        value_fn=lambda r: r["amt"],
+    )
+    assert len(h_chunks) >= 3
+    for i in range(len(h_chunks) - 1):
+        assert h_chunks[i].carried_forward == h_chunks[i + 1].brought_forward
+
+
+@pytest.mark.parametrize("skin", ["tally", "zoho", "sap_b1"])
+def test_multipage_gst_invoice_skins_render_at_2x_with_pdf_parity(skin: str) -> None:
+    tmpl = templates.build_multipage_document_template(
+        family="gst_invoice",
+        split="train",
+        seed=101,
+        skin=skin,
+        n_items=18,
+    )
+    assert tmpl.data["is_multipage"] is True
+    assert tmpl.data["page_count"] >= 2
+    assert gst.validate_gstin(tmpl.data["vendor"]["gstin"])
+    assert gst.validate_gstin(tmpl.data["buyer"]["gstin"])
+    assert gst.validate_ifsc(tmpl.data["bank"]["ifsc"])
+    assert gst.validate_irn(tmpl.data["irn"])
+
+    with render.ChromiumPagePool() as pool:
+        packet = pages.render_multipage_document(
+            tmpl.html,
+            device_scale_factor=2.0,
+            include_pdf=True,
+            seed=101,
+            template_family=tmpl.family,
+            template_variant=tmpl.variant,
+            font_paths=tmpl.font_paths,
+            renderer=pool,
+        )
+
+    assert packet.page_count == tmpl.data["page_count"]
+    assert packet.pdf_bytes is not None and packet.pdf_bytes.startswith(b"%PDF")
+    assert packet.pdf_page_count == packet.page_count
+    # 2x deviceScaleFactor -> A4 width (~794 * 2 = 1588px)
+    assert packet.pages[0].image_width >= 1500
+    assert packet.pages[0].image_height >= 2100
+    # Cross-page carried/brought forward GT fields exist and match!
+    assert "page_0_carried_forward" in packet.carried_forward_fields
+    assert "page_1_brought_forward" in packet.carried_forward_fields
+    assert (
+        packet.carried_forward_fields["page_0_carried_forward"]
+        == packet.carried_forward_fields["page_1_brought_forward"]
+    )
+    # Page index tracked per element.
+    assert packet.field_pages["invoice_number"] == 0
+    assert packet.field_pages["grand_total"] == packet.page_count - 1
+
+
+def test_multipage_bank_statement_lab_report_and_dense_forms_render() -> None:
+    with render.ChromiumPagePool() as pool:
+        # 1. Dense Bank Statement (44 txns -> >=2 pages, carried/brought forward continuity)
+        bs_tmpl = templates.build_multipage_document_template(
+            family="bank_statement", split="train", seed=202, n_items=44
+        )
+        bs_pkt = pages.render_multipage_document(
+            bs_tmpl.html, device_scale_factor=2.0, include_pdf=True, seed=202, renderer=pool
+        )
+        assert bs_pkt.page_count >= 2
+        assert bs_pkt.pdf_page_count == bs_pkt.page_count
+        assert len(bs_pkt.fields) >= 45
+        assert bs_pkt.carried_forward_fields["page_0_carried_forward"] == bs_pkt.carried_forward_fields["page_1_brought_forward"]
+
+        # 2. Clinical Pathology Lab Report (42 analytes -> >=2 pages)
+        lab_tmpl = templates.build_multipage_document_template(
+            family="lab_report", split="test", seed=303, n_items=42
+        )
+        lab_pkt = pages.render_multipage_document(
+            lab_tmpl.html, device_scale_factor=2.0, include_pdf=False, seed=303, renderer=pool
+        )
+        assert lab_pkt.page_count >= 2
+        assert len(lab_pkt.fields) >= 45
+
+        # 3. Insurance Claim & Customs Declaration Dense Forms (35+ fields -> >=2 pages)
+        for form_fam in ("insurance_claim", "customs_declaration"):
+            f_tmpl = templates.build_multipage_document_template(
+                family=form_fam, split="train", seed=404
+            )
+            f_pkt = pages.render_multipage_document(
+                f_tmpl.html, device_scale_factor=2.0, include_pdf=False, seed=404, renderer=pool
+            )
+            assert f_pkt.page_count >= 2
+            assert len(f_pkt.fields) >= 30
+
+
+# ---------------------------------------------------------------------------
+# 6. Photographic physics & MESH box forward-transform accuracy
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed", [3, 19, 42, 88, 123])
+def test_mesh_page_curl_box_forward_transform_accuracy(seed: int) -> None:
+    h, w = 420, 320
+    box = [80.0, 110.0, 220.0, 170.0]
+    canvas = np.zeros((h, w, 3), dtype=np.uint8)
+    canvas[int(box[1]) : int(box[3]), int(box[0]) : int(box[2]), :] = 255
+
+    warped, mesh = photo.apply_page_curl_and_folds(
+        canvas,
+        amp_x=0.018,
+        amp_y=0.015,
+        fold_valley=False,
+        fill=(0, 0, 0),
+        seed=seed,
+    )
+    predicted = photo.transform_boxes_mesh([box], mesh, image_size=(w, h))[0]
+
+    # Measure actual warped white pixels.
+    mask = warped[:, :, 0] > 128
+    ys, xs = np.where(mask)
+    assert ys.size > 100 and xs.size > 100
+    actual = [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)]
+    max_err = max(abs(a - p) for a, p in zip(actual, predicted, strict=True))
+    assert max_err < 3.0, f"seed={seed}: actual={actual} predicted={predicted} err={max_err:.2f}"
+
+
+def test_all_procedural_backgrounds_and_photo_profiles() -> None:
+    for bg in photo.PROCEDURAL_BACKGROUNDS:
+        arr_a = photo.generate_procedural_background(240, 320, kind=bg, seed=11)
+        arr_b = photo.generate_procedural_background(240, 320, kind=bg, seed=11)
+        assert arr_a.shape == (320, 240, 3) and arr_a.dtype == np.uint8
+        assert np.array_equal(arr_a, arr_b)
+        assert float(arr_a.std()) > 1.5
+
+    # Synthetic page with text-like dark bars.
+    page = np.full((640, 480, 3), 252, dtype=np.uint8)
+    boxes = [[60.0, 80.0, 220.0, 108.0], [260.0, 500.0, 420.0, 530.0]]
+    for b in boxes:
+        page[int(b[1]) : int(b[3]), int(b[0]) : int(b[2])] = 24
+
+    for prof in photo.VALID_PHOTO_PROFILES:
+        res_a = photo.apply_photo_pipeline(page, profile=prof, boxes=boxes, seed=55)
+        res_b = photo.apply_photo_pipeline(page, profile=prof, boxes=boxes, seed=55)
+        assert np.array_equal(res_a.raster, res_b.raster)
+        assert res_a.boxes == res_b.boxes
+        assert len(res_a.boxes) == len(boxes)
+        assert all(f >= 0.85 for f in res_a.visible_fractions)
+
+
+# ---------------------------------------------------------------------------
+# 7. 200-SEED PROPERTY TEST: Box-Anchored Damage (IoU > 0) & Zero >15% Clipped GT
+# ---------------------------------------------------------------------------
+
+
+def _make_seeded_doc(rng: random.Random, *, width: int = 560, height: int = 720) -> render.RenderedDocument:
+    img = Image.new("RGB", (width, height), (252, 252, 252))
+    draw = ImageDraw.Draw(img)
+    # Place 6 realistic fields across all 4 quadrants + center.
+    specs = [
+        ("vendor_name", "Vindhya Systems Pvt Ltd", (36, 42, 260, 68)),
+        ("invoice_number", "GST/2025-26/4821", (340, 44, 518, 68)),
+        ("vendor_gstin", "27AABCV4821M1Z5", (36, 110, 245, 134)),
+        ("subtotal", "₹3,83,305.08", (350, 520, 510, 546)),
+        ("tax_amount", "₹68,994.92", (350, 565, 510, 591)),
+        ("grand_total", "₹4,52,300.00", (355, 625, 520, 655)),
+    ]
+    elements: list[render.DomGtElement] = []
+    # Add small seeded jitter to field positions while keeping them comfortably inside margins.
+    for key, val, (x0, y0, x1, y1) in specs:
+        jx = rng.randint(-10, 10)
+        jy = rng.randint(-10, 10)
+        bx0 = float(max(24, min(width - 140, x0 + jx)))
+        by0 = float(max(24, min(height - 50, y0 + jy)))
+        bx1 = float(min(width - 20, bx0 + (x1 - x0)))
+        by1 = float(min(height - 20, by0 + (y1 - y0)))
+        draw.rectangle([bx0, by0, bx1, by1], outline=(50, 50, 50), fill=(242, 244, 248))
+        draw.text((bx0 + 4, by0 + 5), val, fill=(15, 23, 42))
+        elements.append(
+            render.DomGtElement(
+                key=key,
+                role="field",
+                field_type="currency" if "total" in key or "tax" in key else "string",
+                inner_text=val,
+                text_content=val,
+                bbox=(bx0, by0, bx1, by1),
+                overflow=False,
+                visible=True,
+                font_family="AlkTrainSans",
+            )
+        )
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return render.RenderedDocument(
+        png_bytes=buf.getvalue(),
+        image_width=width,
+        image_height=height,
+        viewport={"width": width, "height": height, "scrollWidth": width, "scrollHeight": height},
+        gt_elements=tuple(elements),
+        template_family="invoice",
+        template_variant="prop_test",
+    )
+
+
+def test_200_seeds_target_anchored_damage_iou_positive_and_zero_clipped_non_occluded() -> None:
+    """Property test across 200 seeds:
+    - Every target-anchored damage op (torn_corner, diagonal_stamp, coffee_stain, black_redaction,
+      handwritten_overwrite) achieves iou_with_target > 0.
+    - Every destructive target (torn_corner, black_redaction) is marked occluded.
+    - Zero non-occluded surviving field boxes are clipped >15% off canvas.
+    """
+    ops_cycle = (
+        ("torn_corner", "grand_total", {}),
+        ("diagonal_stamp", "grand_total", {"text": "CANCELLED"}),
+        ("coffee_stain", "subtotal", {"opacity": 0.35, "radius": 0.11}),
+        ("black_redaction", "vendor_gstin", {}),
+        ("handwritten_overwrite", "grand_total", {"corrected_text": "₹4,95,000.00"}),
+    )
+    profiles_cycle = ("clean", "office_scan", "phone_desk_photo", "fax")
+
+    for seed in range(200):
+        rng = random.Random(seed + 1000)
+        doc = _make_seeded_doc(rng)
+        op_name, target_field, extra_kw = ops_cycle[seed % len(ops_cycle)]
+        profile = profiles_cycle[seed % len(profiles_cycle)]
+
+        deg = degrade.degrade_document(
+            doc,
+            profile=profile,
+            extra_operators=[{"op": op_name, "target_field": target_field, **extra_kw}],
+            seed=seed,
+        )
+
+        # 1. Target-anchored damage op MUST have recorded damage_bbox with IoU > 0.
+        matching = [r for r in deg.damage_records if r["op"] == op_name]
+        assert len(matching) == 1, f"seed={seed} op={op_name}: missing damage_record"
+        rec = matching[0]
+        assert rec["target_field"] == target_field
+        assert rec["damage_bbox"] is not None
+        assert rec["iou_with_target"] > 0.0, (
+            f"seed={seed} op={op_name} profile={profile}: IoU was {rec['iou_with_target']}"
+        )
+
+        # 2. Destructive ops targeting a field MUST mark that field occluded!
+        if op_name in ("torn_corner", "black_redaction"):
+            assert target_field in deg.occluded_fields, (
+                f"seed={seed} op={op_name}: {target_field!r} missing from occluded_fields={deg.occluded_fields}"
+            )
+
+        # 3. Diagonal stamp registers annotation region.
+        if op_name == "diagonal_stamp":
+            assert len(deg.annotations) == 1
+            assert deg.annotations[0]["role"] == "annotation"
+            assert deg.annotations[0]["text"] == "CANCELLED"
+
+        # 4. ZERO non-occluded surviving field boxes may be clipped >15% off-canvas!
+        occ_set = set(deg.occluded_fields)
+        for el in deg.surviving_elements:
+            if el.role != "field" or el.key in occ_set:
+                continue
+            ubox = deg.unclamped_field_bboxes.get(el.key, list(el.bbox))
+            inside = critic._inside_canvas_fraction(ubox, deg.image_width, deg.image_height)
+            assert inside >= 0.85, (
+                f"seed={seed} profile={profile} key={el.key}: clipped >15% off-canvas (inside={inside:.3f})"
+            )
+
+
+# ---------------------------------------------------------------------------
+# 8. Automated Document Critic (pass & fail cases) + Factory integration
+# ---------------------------------------------------------------------------
+
+
+def test_document_critic_catches_all_failure_modes() -> None:
+    # A. Blank / low-fill page fails fill_ratio & contrast.
+    blank = np.full((600, 450, 3), 255, dtype=np.uint8)
+    blank_reasons = critic.critique_document(blank, {"family": "invoice", "fields": {"a": "1"}})
+    assert any("fill_ratio" in r for r in blank_reasons)
+    assert any("field_density_too_low" in r for r in blank_reasons)
+
+    # B. Missed target damage & missing declared occluded target.
+    page = np.full((600, 450, 3), 250, dtype=np.uint8)
+    page[30:570, 30:420] = 248
+    for y in range(40, 560, 26):
+        page[y : y + 14, 40:400] = 25
+    bad_gt: dict[str, Any] = {
+        "family": "invoice",
+        "fields": {f"f{i}": f"VAL_{i}" for i in range(20)},
+        "field_bboxes": {f"f{i}": [40.0, float(40 + i * 26), 180.0, float(54 + i * 26)] for i in range(20)},
+        "unclamped_field_bboxes": {
+            "f0": [-60.0, 40.0, 20.0, 54.0],  # >15% clipped off-canvas!
+        },
+        "occluded_fields": [],
+        "declared_occluded_targets": ["grand_total"],
+        "damage_records": [
+            {
+                "op": "torn_corner",
+                "target_field": "grand_total",
+                "target_bbox": [300.0, 500.0, 400.0, 530.0],
+                "damage_bbox": [0.0, 0.0, 40.0, 40.0],  # missed!
+                "iou_with_target": 0.0,
+                "expect_occluded": True,
+            }
+        ],
+        "page_text": "VAL_0 VAL_1",  # missing VAL_2..VAL_19!
+    }
+    reasons = critic.critique_document(page, bad_gt, profile="phone_desk_photo")
+    assert any("damage_missed_target" in r for r in reasons)
+    assert any("declared_occluded_target_missing" in r for r in reasons)
+    assert any("field_clipped_off_canvas" in r for r in reasons)
+    assert any("gt_page_text_mismatch" in r for r in reasons)
+    assert any("photo_realism" in r for r in reasons)
+
+
+def test_factory_end_to_end_gst_tally_with_photo_physics_passes_critic() -> None:
+    res = factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "perturb_profile": "phone_desk_photo",
+            "mutations": [
+                {"op": "diagonal_stamp", "text": "PAID", "target_field": "invoice_number"}
+            ],
+        },
+        seed=512,
+        split="train",
+    )
+    assert res.quality["passed"] is True, f"failed gates: {res.quality['gate_results']}"
+    gate_names = [g["gate"] for g in res.quality["gate_results"]]
+    assert "document_critic" in gate_names
+    assert res.ground_truth["page_count"] >= 2
+    assert len(res.ground_truth["annotations"]) == 1
+    assert "[ANNOTATION] PAID" in res.ground_truth["page_text"]
+    assert res.ground_truth["damage_records"][0]["iou_with_target"] > 0.0

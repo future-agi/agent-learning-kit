@@ -60,6 +60,17 @@ MODALITIES = ("voice", "chat", "browser")
 SYNTHETIC_MODALITIES: frozenset[str] = frozenset(
     {"ocr_document", "speech_asr", "multimodal_vqa", "procedural_sim"}
 )
+# Agent input modalities carried on ``AgentContract.input_modality`` (separate from channel
+# ``modality`` so browser/desktop channel rules remain untouched).
+INPUT_MODALITIES: tuple[str, ...] = (
+    "text",
+    "ocr_document",
+    "speech_asr",
+    "multimodal_vqa",
+    "procedural_sim",
+)
+# Supported media delivery modes for ``AgentContract.media_input``.
+MEDIA_INPUT_MODES: tuple[str, ...] = ("content_parts", "file_path", "both", "cli_arg")
 # What an agent needs from the environment it runs in, beside how it is reached:
 # a browser agent needs a browser, and a computer-use agent needs a full Linux desktop (which
 # also provides a browser). Both are reached as chat agents.
@@ -2020,6 +2031,15 @@ class AgentContract(BaseModel):
     agent: str = ""
     one_liner: str = ""
     modality: str = "chat"
+    # Detected or explicitly overridden input modality for code/GitHub agents (separate from
+    # channel ``modality`` so browser/desktop rules on ``MODALITIES`` stay unchanged).
+    input_modality: (
+        Literal["text", "ocr_document", "speech_asr", "multimodal_vqa", "procedural_sim"]
+        | None
+    ) = None
+    # Media delivery binding for synthetic-modality code agents:
+    # ``{entry, mode, path_param, answer_mapping}``.
+    media_input: dict[str, Any] | None = None
     # Set by the save, never by the reading's own words: what the agent needs from its environment
     # (`ENVIRONMENT_NEEDS`). The save sets `browser`, with modality chat, for an agent read as
     # driving a web browser.
@@ -2118,6 +2138,10 @@ class AgentContract(BaseModel):
             data.pop("environment_needs", None)
         if data.get("surface") is None:
             data.pop("surface", None)
+        if data.get("input_modality") is None:
+            data.pop("input_modality", None)
+        if data.get("media_input") is None:
+            data.pop("media_input", None)
         return data
 
     def rule_source(self, rule: str) -> RuleSource | None:
@@ -2228,6 +2252,13 @@ class AgentContract(BaseModel):
             "REAL TOOLS (use ONLY these, with these exact arg names and types):\n"
             + ("\n".join(lines) or "  (none)"),
         ]
+        if self.input_modality:
+            parts.insert(2, f"INPUT MODALITY: {self.input_modality}")
+        if self.media_input:
+            parts.append(
+                "MEDIA INPUT BINDING:\n"
+                + json.dumps(self.media_input, indent=2, sort_keys=True, ensure_ascii=False)
+            )
         # Voice only, and stated plainly: a scenario written as though the person dialled in tests
         # nothing when the agent is the one placing the call.
         if self.modality == "voice" and self.call_direction:
@@ -3101,7 +3132,23 @@ def validate_contract(
     # cardinality alone is not evidence that authoring omitted something. Synthetic modality
     # environments (OCR/document, speech ASR, multimodal VQA, procedural sim) are driven by a
     # SynthSpec rather than tools, world dependencies, or conversational use cases.
-    is_synthetic = contract.modality in SYNTHETIC_MODALITIES
+    if contract.media_input is not None:
+        raw_mode = contract.media_input.get("mode")
+        if raw_mode is not None and raw_mode not in MEDIA_INPUT_MODES:
+            problems.append(f"media_input:invalid-mode:{raw_mode}")
+        raw_mapping = contract.media_input.get("answer_mapping")
+        if raw_mapping is not None and (
+            not isinstance(raw_mapping, dict)
+            or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in raw_mapping.items()
+            )
+        ):
+            problems.append("media_input:invalid-answer-mapping")
+    is_synthetic = (
+        contract.modality in SYNTHETIC_MODALITIES
+        or contract.input_modality in SYNTHETIC_MODALITIES
+    )
     if not contract.real_use_cases and not is_synthetic:
         problems.append("no-use-cases")
     # An `import`/`construct` entry without both halves is unusable: bundling compiles a binding

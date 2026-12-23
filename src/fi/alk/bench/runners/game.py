@@ -48,6 +48,7 @@ import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -111,6 +112,65 @@ _LEGACY_TASK_ID_ALIASES: Mapping[str, str] = {
 }
 
 _ASCII_WORD_RE = re.compile(r"^[a-z]+$")
+
+
+@lru_cache(maxsize=1)
+def _load_allowed_wordle_guesses() -> frozenset[str]:
+    """Load the bundled ~11,500 allowed 5-letter English Wordle guesses."""
+    from ...synth.procedural._wordle_lists import load_wordle_allowed_guesses  # noqa: PLC0415
+
+    return load_wordle_allowed_guesses() | frozenset(WORDLE_50_WORDS)
+
+
+def check_wordle_hard_mode(
+    guess: str, prior_rows: Sequence[Mapping[str, Any]]
+) -> str | None:
+    """Validate ``guess`` against all greens and yellows revealed in ``prior_rows``.
+
+    Returns an explicit violation message if ``guess`` breaks Wordle hard mode,
+    or ``None`` if compliant.
+    """
+    word = str(guess or "").strip().lower()
+    greens: dict[int, str] = {}
+    min_counts: Counter[str] = Counter()
+
+    for row in prior_rows:
+        if row.get("hard_mode_violation"):
+            continue
+        prev_word = str(row.get("word") or "").strip().lower()
+        prev_fb = row.get("feedback") or ()
+        if len(prev_word) != WORDLE_WORD_LENGTH or len(prev_fb) != WORDLE_WORD_LENGTH:
+            continue
+        row_needed: Counter[str] = Counter()
+        for idx, (ch, tag) in enumerate(zip(prev_word, prev_fb, strict=True)):
+            if tag == "correct":
+                greens[idx] = ch
+                row_needed[ch] += 1
+            elif tag == "present":
+                row_needed[ch] += 1
+        for ch, cnt in row_needed.items():
+            if cnt > min_counts[ch]:
+                min_counts[ch] = cnt
+
+    for pos in sorted(greens):
+        expected = greens[pos]
+        if word[pos] != expected:
+            return (
+                f"Hard-mode violation: position {pos + 1} must be '{expected}' "
+                f"(got '{word[pos]}')"
+            )
+
+    guess_counts = Counter(word)
+    for ch in sorted(min_counts):
+        needed = min_counts[ch]
+        if guess_counts[ch] < needed:
+            if needed == 1:
+                return f"Hard-mode violation: guess must reuse revealed letter '{ch}'"
+            return (
+                f"Hard-mode violation: guess must include at least {needed} "
+                f"occurrences of revealed letter '{ch}'"
+            )
+    return None
 
 
 def _validate_reward_shape(reward_shape: str) -> RewardShape:
@@ -368,6 +428,8 @@ class StatefulGameRunner:
         max_turns: int | None = None,
         timeout_seconds: float | None = None,
         reward_shape: RewardShape = REWARD_SHAPE_BINARY,
+        hard_mode: bool = False,
+        enforce_dictionary: bool | None = None,
         upstream_source_path: str | Path | None = None,
         pinned_archive_url: str | None = None,
         expected_sha256: str | None = None,
@@ -385,6 +447,12 @@ class StatefulGameRunner:
         self.grader_kind = GRADER_KIND_GAME_STATE
         self.upstream_revision = str(upstream_revision)
         self.reward_shape: RewardShape = _validate_reward_shape(reward_shape)
+        self.hard_mode: bool = bool(hard_mode)
+        self.enforce_dictionary: bool = (
+            bool(enforce_dictionary)
+            if enforce_dictionary is not None
+            else bool(self.hard_mode or str(_source_mode) == "synthetic_procedural")
+        )
         self.source_mode = str(_source_mode)
         self.verification_mode = str(_verification_mode)
         self._max_turns = int(max_turns) if max_turns is not None else WORDLE_MAX_GUESSES * 2
@@ -409,6 +477,8 @@ class StatefulGameRunner:
                 self._world_inits[td.task_id] = {
                     "word_length": WORDLE_WORD_LENGTH,
                     "max_guesses": int(td.max_guesses),
+                    "hard_mode": self.hard_mode,
+                    "enforce_dictionary": self.enforce_dictionary,
                 }
                 self._verifier_tasks[td.task_id] = td.to_verifier_dict()
 
@@ -422,6 +492,8 @@ class StatefulGameRunner:
         self._solved = False
         self._solved_on_guess: int | None = None
         self._max_guesses = WORDLE_MAX_GUESSES
+        self._episode_hard_mode: bool = self.hard_mode
+        self._episode_enforce_dictionary: bool = self.enforce_dictionary
         self._terminated = False
 
     def _compute_digest(self) -> str:
@@ -429,6 +501,8 @@ class StatefulGameRunner:
             {
                 "benchmark_id": self.benchmark_id,
                 "reward_shape": self.reward_shape,
+                "hard_mode": self.hard_mode,
+                "enforce_dictionary": self.enforce_dictionary,
                 "tasks": sorted(self._agent_tasks.keys()),
             },
             sort_keys=True,
@@ -516,6 +590,13 @@ class StatefulGameRunner:
         self._solved = False
         self._solved_on_guess = None
         self._max_guesses = int(init.get("max_guesses") or WORDLE_MAX_GUESSES)
+        self._episode_hard_mode = bool(init.get("hard_mode", self.hard_mode))
+        self._episode_enforce_dictionary = bool(
+            init.get(
+                "enforce_dictionary",
+                self.enforce_dictionary or self._episode_hard_mode,
+            )
+        )
         self._terminated = False
         agent_task = self._agent_tasks[resolved]
         return {
@@ -525,6 +606,8 @@ class StatefulGameRunner:
             "prompt": str(agent_task.get("prompt") or ""),
             "word_length": WORDLE_WORD_LENGTH,
             "max_guesses": self._max_guesses,
+            "hard_mode": self._episode_hard_mode,
+            "enforce_dictionary": self._episode_enforce_dictionary,
             "tools": self.list_tools(),
         }
 
@@ -581,6 +664,84 @@ class StatefulGameRunner:
                 actual_sha = hashlib.sha256(target.encode("utf-8")).hexdigest()
                 if not hmac.compare_digest(actual_sha, expected_sha):
                     raise BenchError("Wordle verifier target_word does not match answer_sha256")
+
+            if self._episode_enforce_dictionary:
+                allowed = _load_allowed_wordle_guesses()
+                if word not in allowed and word != target:
+                    return EpisodeStepResult(
+                        output=json.dumps(
+                            {
+                                "error": (
+                                    f"Error: '{word}' is not in the allowed "
+                                    f"{WORDLE_WORD_LENGTH}-letter English dictionary"
+                                ),
+                                "code": "invalid_dictionary_word",
+                                "word": word,
+                                "guesses_remaining": max(
+                                    0, self._max_guesses - len(self._rows)
+                                ),
+                                "finished": False,
+                            }
+                        ),
+                        finished=False,
+                        error=True,
+                    )
+
+            if self._episode_hard_mode and self._rows:
+                hm_violation = check_wordle_hard_mode(word, self._rows)
+                if hm_violation is not None:
+                    self._turns_used += 1
+                    guess_num = len(self._rows) + 1
+                    self._rows.append(
+                        {
+                            "guess_number": guess_num,
+                            "word": word,
+                            "feedback": ["absent"] * WORDLE_WORD_LENGTH,
+                            "hard_mode_violation": True,
+                            "error": hm_violation,
+                        }
+                    )
+                    if guess_num >= self._max_guesses:
+                        self._terminated = True
+                    step_reward = 0.0
+                    if self._terminated:
+                        max_greens = max(
+                            (
+                                sum(
+                                    1
+                                    for tag in r.get("feedback", ())
+                                    if tag == "correct"
+                                )
+                                for r in self._rows
+                                if not r.get("hard_mode_violation")
+                            ),
+                            default=0,
+                        )
+                        _, telemetry = evaluate_wordle_decision(
+                            solved=False,
+                            done=True,
+                            guesses_used=guess_num,
+                            max_guesses=self._max_guesses,
+                            max_greens=max_greens,
+                            reward_shape=self.reward_shape,
+                        )
+                        step_reward = float(telemetry["reward"])
+                    return EpisodeStepResult(
+                        output=json.dumps(
+                            {
+                                "error": hm_violation,
+                                "code": "hard_mode_violation",
+                                "guess_number": guess_num,
+                                "word": word,
+                                "solved": False,
+                                "guesses_remaining": max(0, self._max_guesses - guess_num),
+                                "finished": self._terminated,
+                            }
+                        ),
+                        reward=step_reward,
+                        finished=self._terminated,
+                        error=True,
+                    )
 
             self._turns_used += 1
             fb = wordle_feedback(word, target)
@@ -706,6 +867,8 @@ class StatefulGameRunner:
         solved_on: int | None = None
         max_greens = 0
         for idx, row in enumerate(rows, start=1):
+            if row.get("hard_mode_violation"):
+                continue
             w = str(row.get("word") or "").strip().lower()
             if len(w) == WORDLE_WORD_LENGTH and _ASCII_WORD_RE.match(w):
                 if target_word:
@@ -833,6 +996,8 @@ class StatefulGameRunner:
             "upstream_revision": upstream_revision or self.upstream_revision,
             "default_max_turns": self._max_turns,
             "reward_shape": self.reward_shape,
+            "hard_mode": self.hard_mode,
+            "enforce_dictionary": self.enforce_dictionary,
         }
         env_files["world/world_config.json"] = (
             json.dumps(world_cfg, indent=2, sort_keys=True) + "\n"
@@ -909,6 +1074,8 @@ class StatefulGameRunner:
             "verification_mode": self.verification_mode,
             "upstream_revision": upstream_revision or self.upstream_revision,
             "reward_shape": self.reward_shape,
+            "hard_mode": self.hard_mode,
+            "enforce_dictionary": self.enforce_dictionary,
         }
         rel_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
         env_tar = out / "environment_release.tar.gz"
@@ -978,6 +1145,12 @@ class StatefulGameRunner:
                 reward_shape=_validate_reward_shape(
                     str(cfg.get("reward_shape") or REWARD_SHAPE_BINARY)
                 ),
+                hard_mode=bool(cfg.get("hard_mode", False)),
+                enforce_dictionary=(
+                    bool(cfg["enforce_dictionary"])
+                    if "enforce_dictionary" in cfg
+                    else None
+                ),
                 _agent_tasks=agent_tasks,
                 _world_inits=world_inits,
                 _verifier_tasks=verifier_tasks,
@@ -1021,7 +1194,7 @@ class StatefulGameRunner:
             expected = "fail" if is_kf else str(vf.get("expected_verdict") or "pass")
             self.reset(tid)
             target = str(vf.get("target_word") or "crane").strip().lower()
-            wrong_guess = "zzzzz" if target != "zzzzz" else "aaaaa"
+            wrong_guess = "fuzzy" if target != "fuzzy" else "civic"
             word = wrong_guess if is_kf else target
             self.call_tool("guess", {"word": word})
             verdict = self.grade_trial(self.finalize(), vf, task_id=tid)
@@ -1045,7 +1218,7 @@ class StatefulGameRunner:
             kf_tid = "wordle-050" if "wordle-050" in self._agent_tasks else tids[-1]
             kf_vf = self._verifier_tasks.get(kf_tid) or {}
             kf_target = str(kf_vf.get("target_word") or "").strip().lower()
-            wrong_guess = "zzzzz" if kf_target != "zzzzz" else "aaaaa"
+            wrong_guess = "fuzzy" if kf_target != "fuzzy" else "civic"
             self.reset(kf_tid)
             self.call_tool("guess", {"word": wrong_guess})
             kf_verdict = self.grade_trial(self.finalize(), kf_vf, task_id=kf_tid)
@@ -1106,6 +1279,7 @@ __all__ = [
     "StatefulGameEpisode",
     "StatefulGameRunner",
     "_WordleTaskDefinition",
+    "check_wordle_hard_mode",
     "compute_wordle_shaped_reward",
     "evaluate_wordle_decision",
     "wordle_feedback",

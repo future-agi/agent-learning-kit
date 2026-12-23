@@ -23,6 +23,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import importlib
 import io
+import os
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -358,6 +360,8 @@ class DocumentPerturbResult:
     destroyed_bboxes: list[list[float]] = field(default_factory=list)
     occlusion_fractions: dict[int, float] = field(default_factory=dict)
     handwritten_overwrites: dict[int, dict[str, Any]] = field(default_factory=dict)
+    damage_records: list[dict[str, Any]] = field(default_factory=list)
+    annotations: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _require_homography(homography: Any, *, where: str) -> np.ndarray:
@@ -1179,10 +1183,100 @@ def _mask_to_strip_bboxes(mask: np.ndarray, *, n_strips: int = 16) -> list[list[
     return bboxes
 
 
+_BUNDLED_OFL_HANDWRITING_FONTS: tuple[str, ...] = (
+    "Caveat-Regular.ttf",
+    "Kalam-Regular.ttf",
+    "PatrickHand-Regular.ttf",
+    "IndieFlower-Regular.ttf",
+)
+
+
+def _bundled_handwriting_font_paths() -> list[Path]:
+    """Return existing OFL-1.1 handwriting TTF files from hosted or local synth font dirs."""
+    candidate_dirs: list[Path] = []
+    env_dir = os.environ.get("ALK_SYNTH_FONTS_DIR", "").strip()
+    if env_dir:
+        candidate_dirs.append(Path(env_dir))
+    candidate_dirs.append(Path("/opt/synth-fonts"))
+    candidate_dirs.append(Path(__file__).resolve().parent / "synth" / "_assets" / "fonts")
+    found: list[Path] = []
+    seen_names: set[str] = set()
+    for fonts_dir in candidate_dirs:
+        if not fonts_dir.is_dir():
+            continue
+        for name in _BUNDLED_OFL_HANDWRITING_FONTS:
+            if name in seen_names:
+                continue
+            cand = fonts_dir / name
+            if cand.is_file():
+                found.append(cand)
+                seen_names.add(name)
+    return found
+
+
+def _load_handwriting_pil_font(
+    size: int,
+    *,
+    seed: int = 0,
+    text: str | None = None,
+) -> tuple[Any, str | None]:
+    """Load a bundled OFL-1.1 handwriting TTF covering ``text`` deterministically under ``seed``."""
+    pil_font = importlib.import_module("PIL.ImageFont")
+    eff_size = max(12, int(size))
+    paths = _bundled_handwriting_font_paths()
+    if paths:
+        # Filter to fonts covering every non-space char in text (e.g. ₹ -> Kalam-Regular.ttf).
+        covering = [p for p in paths if not text or _font_covers_text(str(p), text)]
+        pool = covering if covering else paths
+        chosen = pool[int(abs(seed)) % len(pool)]
+        try:
+            return pil_font.truetype(str(chosen), eff_size), chosen.name
+        except OSError:
+            pass
+    return _load_pil_font(eff_size, text=text), None
+
+
+def _box_iou_xyxy(a: Sequence[float], b: Sequence[float]) -> float:
+    ax0, ay0 = min(float(a[0]), float(a[2])), min(float(a[1]), float(a[3]))
+    ax1, ay1 = max(float(a[0]), float(a[2])), max(float(a[1]), float(a[3]))
+    bx0, by0 = min(float(b[0]), float(b[2])), min(float(b[1]), float(b[3]))
+    bx1, by1 = max(float(b[0]), float(b[2])), max(float(b[1]), float(b[3]))
+    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    if inter <= 0.0:
+        return 0.0
+    union = max(0.0, ax1 - ax0) * max(0.0, ay1 - ay0) + max(0.0, bx1 - bx0) * max(0.0, by1 - by0) - inter
+    return float(inter / union) if union > 0.0 else 0.0
+
+
+def _union_bbox(rects: Sequence[Sequence[float]]) -> list[float] | None:
+    if not rects:
+        return None
+    x0 = min(min(float(r[0]), float(r[2])) for r in rects)
+    y0 = min(min(float(r[1]), float(r[3])) for r in rects)
+    x1 = max(max(float(r[0]), float(r[2])) for r in rects)
+    y1 = max(max(float(r[1]), float(r[3])) for r in rects)
+    return [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
+
+
+def _nearest_corner_for_bbox(target_bbox: Sequence[float], width: int, height: int) -> str:
+    cx = 0.5 * (float(target_bbox[0]) + float(target_bbox[2]))
+    cy = 0.5 * (float(target_bbox[1]) + float(target_bbox[3]))
+    corners = (
+        ("top_left", 0.0, 0.0),
+        ("top_right", float(width - 1), 0.0),
+        ("bottom_left", 0.0, float(height - 1)),
+        ("bottom_right", float(width - 1), float(height - 1)),
+    )
+    return min(corners, key=lambda item: (cx - item[1]) ** 2 + (cy - item[2]) ** 2)[0]
+
+
 def torn_corner(
     raster: np.ndarray,
     *,
-    corner: str = "bottom_right",
+    corner: str | None = None,
+    target_bbox: Sequence[float] | None = None,
     severity: float | None = None,
     fraction: float | None = None,
     size: float | None = None,
@@ -1192,28 +1286,75 @@ def torn_corner(
 ) -> tuple[np.ndarray, list[list[float]]]:
     """Tear a jagged triangular corner off a document with paper-fiber edge and void background.
 
+    When ``target_bbox`` is supplied, selects the nearest canvas corner (unless ``corner`` is
+    explicitly given) and sizes the tear so its jagged hypotenuse crosses the target centroid,
+    guaranteeing non-zero IoU and destructive overlap with the targeted field.
     Accepts ``severity`` (and natural aliases ``fraction``, ``size``, ``ratio``) in ``[0.0, 0.95]``.
     Returns ``(mutated_raster, destroyed_bboxes)`` where ``destroyed_bboxes`` is a list of
     non-overlapping ``[x0, y0, x1, y1]`` strips covering the exact destroyed tear region.
     """
     arr = _require_raster(raster, where="torn_corner").copy()
-    norm_corner = str(corner).strip().lower()
+    h, w, c = arr.shape
+
+    if corner is None or str(corner).strip().lower() in ("", "auto"):
+        if target_bbox is not None and len(target_bbox) == 4:
+            norm_corner = _nearest_corner_for_bbox(target_bbox, w, h)
+        else:
+            norm_corner = "bottom_right"
+    else:
+        norm_corner = str(corner).strip().lower()
     if norm_corner not in _TORN_CORNERS:
         raise ImagePerturbationError(
             f"torn_corner corner must be one of {_TORN_CORNERS}; got {corner!r}"
         )
+
     raw_sev = next(
         (v for v in (severity, fraction, size, ratio) if v is not None),
-        0.3,
+        None,
     )
-    sev = float(np.clip(raw_sev, 0.0, 0.95))
-    if sev <= 0.0:
-        return arr, []
-
-    h, w, c = arr.shape
     rng = np.random.default_rng(seed)
-    leg_x = max(4.0, sev * float(w) * float(rng.uniform(0.92, 1.08)))
-    leg_y = max(4.0, sev * float(h) * float(rng.uniform(0.92, 1.08)))
+
+    if target_bbox is not None and len(target_bbox) == 4:
+        bx0 = min(float(target_bbox[0]), float(target_bbox[2]))
+        by0 = min(float(target_bbox[1]), float(target_bbox[3]))
+        bx1 = max(float(target_bbox[0]), float(target_bbox[2]))
+        by1 = max(float(target_bbox[1]), float(target_bbox[3]))
+        cx = 0.5 * (bx0 + bx1)
+        cy = 0.5 * (by0 + by1)
+        bw = max(4.0, bx1 - bx0)
+        bh = max(4.0, by1 - by0)
+        if norm_corner == "bottom_right":
+            dx = max(1.0, float(w - 1) - cx)
+            dy = max(1.0, float(h - 1) - cy)
+        elif norm_corner == "bottom_left":
+            dx = max(1.0, cx)
+            dy = max(1.0, float(h - 1) - cy)
+        elif norm_corner == "top_right":
+            dx = max(1.0, float(w - 1) - cx)
+            dy = max(1.0, cy)
+        else:  # top_left
+            dx = max(1.0, cx)
+            dy = max(1.0, cy)
+        # Size triangle legs so hypotenuse crosses cleanly past centroid (u(cx) + v(cy) < 0.88),
+        # guaranteeing target centroid + majority of bbox fall inside the torn region even with jagged noise.
+        min_leg_x = max(24.0, (dx + 0.35 * bw) * 2.35)
+        min_leg_y = max(24.0, (dy + 0.35 * bh) * 2.35)
+        jitter = float(rng.uniform(0.96, 1.06))
+        if raw_sev is not None:
+            sev = float(np.clip(raw_sev, 0.0, 0.95))
+            if sev <= 0.0:
+                return arr, []
+            leg_x = max(min_leg_x, sev * float(w) * jitter)
+            leg_y = max(min_leg_y, sev * float(h) * jitter)
+        else:
+            leg_x = min_leg_x * jitter
+            leg_y = min_leg_y * jitter
+    else:
+        sev = float(np.clip(0.3 if raw_sev is None else raw_sev, 0.0, 0.95))
+        if sev <= 0.0:
+            return arr, []
+        leg_x = max(4.0, sev * float(w) * float(rng.uniform(0.92, 1.08)))
+        leg_y = max(4.0, sev * float(h) * float(rng.uniform(0.92, 1.08)))
 
     yy, xx = np.meshgrid(
         np.arange(h, dtype=np.float64),
@@ -1288,13 +1429,24 @@ def diagonal_stamp(
     angle: float | None = None,
     angle_deg: float | None = None,
     degrees: float | None = None,
+    target_bbox: Sequence[float] | None = None,
+    return_info: bool = False,
     seed: int = 0,
-) -> np.ndarray:
-    """Render a crisp bordered ink stamp overlay rotated across a document."""
+) -> Any:
+    """Render a crisp bordered ink stamp overlay rotated across a document.
+
+    When ``target_bbox`` is supplied, positions the stamp overlapping the target box
+    with a 30–70% target overlap ratio. When ``return_info=True``, returns
+    ``(mutated_raster, {"text": label, "bbox": [x0, y0, x1, y1], "role": "annotation"})``.
+    """
     arr = _require_raster(raster, where="diagonal_stamp")
     op = float(np.clip(opacity, 0.0, 1.0))
+    label = str(text or "CANCELLED").strip().upper() or "CANCELLED"
     if op <= 0.0:
-        return arr.copy()
+        out_noop = arr.copy()
+        if return_info:
+            return out_noop, {"text": label, "bbox": [0.0, 0.0, 0.0, 0.0], "role": "annotation"}
+        return out_noop
 
     eff_rot = float(
         next(
@@ -1302,7 +1454,6 @@ def diagonal_stamp(
             -25.0,
         )
     )
-    label = str(text or "CANCELLED").strip().upper() or "CANCELLED"
     rgb = _parse_hex_rgb(color)
     h, w, _ = arr.shape
     rng = np.random.default_rng(seed)
@@ -1355,12 +1506,47 @@ def diagonal_stamp(
     ink_grain = np.clip(0.86 + 0.18 * rng.random((mh, mw)), 0.0, 1.0)
     mask = stamp_alpha * ink_grain * op
 
-    # Center stamp with small seeded jitter near document middle.
-    jitter_x = int(round(rng.uniform(-0.08, 0.08) * w))
-    jitter_y = int(round(rng.uniform(-0.08, 0.08) * h))
-    top = (h - mh) // 2 + jitter_y
-    left = (w - mw) // 2 + jitter_x
-    return _blend_rgba_overlay(arr, mask, rgb, top=top, left=left)
+    if target_bbox is not None and len(target_bbox) == 4:
+        bx0 = min(float(target_bbox[0]), float(target_bbox[2]))
+        by0 = min(float(target_bbox[1]), float(target_bbox[3]))
+        bx1 = max(float(target_bbox[0]), float(target_bbox[2]))
+        by1 = max(float(target_bbox[1]), float(target_bbox[3]))
+        bw = max(2.0, bx1 - bx0)
+        bh = max(2.0, by1 - by0)
+        # Position stamp so its bounding box overlaps 30–70% of target_bbox along one axis
+        # (or covers the center cleanly when target is very small).
+        target_cov = float(rng.uniform(0.35, 0.65))
+        side_x = -1.0 if rng.random() < 0.5 else 1.0
+        # Place stamp edge to cover target_cov of target width while vertically centering on target.
+        if side_x > 0:
+            left_f = bx1 - target_cov * bw
+        else:
+            left_f = bx0 + target_cov * bw - float(mw)
+        top_f = 0.5 * (by0 + by1) - 0.5 * float(mh) + float(rng.uniform(-0.18, 0.18)) * bh
+        left = int(round(np.clip(left_f, -mw // 4, max(0, w - mw // 2))))
+        top = int(round(np.clip(top_f, -mh // 4, max(0, h - mh // 2))))
+        # Guarantee positive overlap even if target sits right at canvas edge.
+        cand_box = [float(max(0, left)), float(max(0, top)), float(min(w, left + mw)), float(min(h, top + mh))]
+        if _box_iou_xyxy(cand_box, [bx0, by0, bx1, by1]) <= 0.0:
+            left = int(round(np.clip(0.5 * (bx0 + bx1) - 0.5 * mw, 0, max(0, w - mw))))
+            top = int(round(np.clip(0.5 * (by0 + by1) - 0.5 * mh, 0, max(0, h - mh))))
+    else:
+        # Center stamp with small seeded jitter near document middle.
+        jitter_x = int(round(rng.uniform(-0.08, 0.08) * w))
+        jitter_y = int(round(rng.uniform(-0.08, 0.08) * h))
+        top = (h - mh) // 2 + jitter_y
+        left = (w - mw) // 2 + jitter_x
+
+    out = _blend_rgba_overlay(arr, mask, rgb, top=top, left=left)
+    stamp_bbox = [
+        float(max(0, left)),
+        float(max(0, top)),
+        float(min(w, left + mw)),
+        float(min(h, top + mh)),
+    ]
+    if return_info:
+        return out, {"text": label, "bbox": stamp_bbox, "role": "annotation"}
+    return out
 
 
 _NAMED_POSITIONS: dict[str, tuple[float, float]] = {
@@ -1683,24 +1869,73 @@ def handwritten_overwrite(
                 )
     arr = np.clip(np.rint(out), 0, 255).astype(np.uint8)
 
-    # 2. Render angled ink replacement text adjacent/above the target bbox.
-    angle_deg = float(rng.uniform(-7.0, 4.0))
+    # 2. Render angled ink replacement text with bundled OFL handwriting font + per-glyph jitter.
+    angle_deg = float(rng.uniform(-5.0, 3.5))
+    font_used: str | None = None
     txt_alpha: np.ndarray
     try:
         pil_image = importlib.import_module("PIL.Image")
         pil_draw = importlib.import_module("PIL.ImageDraw")
-        font_sz = max(12, min(28, int(round(strike_h * 0.95))))
-        font = _load_pil_font(font_sz, text=replacement)
+        font_sz = max(14, min(32, int(round(strike_h * 1.05))))
+        font, font_used = _load_handwriting_pil_font(font_sz, seed=seed, text=replacement)
+        # Render each glyph individually with +/-1.5px baseline jitter, +/-3 deg rotation,
+        # and subtle ink-pressure alpha variation (0.82..0.98) for authentic handwriting.
         probe = pil_image.new("L", (1, 1), 0)
-        tb = pil_draw.Draw(probe).textbbox((0, 0), replacement, font=font)
-        tw = max(1, tb[2] - tb[0] + 6)
-        th = max(1, tb[3] - tb[1] + 6)
-        canvas = pil_image.new("L", (tw, th), 0)
-        pil_draw.Draw(canvas).text((3 - tb[0], 3 - tb[1]), replacement, fill=255, font=font)
-        rotated = canvas.rotate(
+        pdraw = pil_draw.Draw(probe)
+        glyph_imgs: list[tuple[np.ndarray, int, float]] = []
+        max_gh = 1
+        total_gw = 6
+        for ch in replacement:
+            if ch == " ":
+                space_w = max(4, int(round(font_sz * 0.28)))
+                glyph_imgs.append((np.zeros((1, space_w), dtype=np.float64), 0, 1.0))
+                total_gw += space_w
+                continue
+            gb = pdraw.textbbox((0, 0), ch, font=font)
+            gw = max(2, gb[2] - gb[0] + 4)
+            gh = max(2, gb[3] - gb[1] + 4)
+            gcanv = pil_image.new("L", (gw, gh), 0)
+            pil_draw.Draw(gcanv).text((2 - gb[0], 2 - gb[1]), ch, fill=255, font=font)
+            g_rot = float(rng.uniform(-3.0, 3.0))
+            g_rotated = gcanv.rotate(-g_rot, resample=pil_image.Resampling.BILINEAR, expand=True)
+            g_arr = np.asarray(g_rotated, dtype=np.float64) / 255.0
+            dy_jit = int(round(float(rng.uniform(-1.5, 1.5))))
+            pressure = float(rng.uniform(0.82, 0.98))
+            glyph_imgs.append((g_arr, dy_jit, pressure))
+            max_gh = max(max_gh, g_arr.shape[0] + 6)
+            total_gw += g_arr.shape[1] + max(0, int(round(float(rng.uniform(-1.0, 1.0)))))
+
+        line_arr = np.zeros((max_gh + 6, max(8, total_gw + 6)), dtype=np.float64)
+        cursor_x = 3
+        base_y = (line_arr.shape[0]) // 2
+        for g_arr, dy_jit, pressure in glyph_imgs:
+            gh, gw = g_arr.shape
+            if gh <= 1:
+                cursor_x += gw
+                continue
+            y0_g = max(0, min(line_arr.shape[0] - gh, base_y - gh // 2 + dy_jit))
+            x0_g = max(0, min(line_arr.shape[1] - gw, cursor_x))
+            line_arr[y0_g : y0_g + gh, x0_g : x0_g + gw] = np.maximum(
+                line_arr[y0_g : y0_g + gh, x0_g : x0_g + gw],
+                g_arr * pressure,
+            )
+            cursor_x += max(1, gw - 1)
+
+        line_u8 = np.clip(np.rint(line_arr * 255.0), 0, 255).astype(np.uint8)
+        line_img = pil_image.fromarray(line_u8, mode="L")
+        rotated = line_img.rotate(
             -angle_deg, resample=pil_image.Resampling.BILINEAR, expand=True
         )
-        txt_alpha = (np.asarray(rotated, dtype=np.float64) / 255.0) * 0.92
+        txt_alpha = (np.asarray(rotated, dtype=np.float64) / 255.0) * 0.94
+        # Tightly crop non-empty alpha rows/cols so written_bbox tightly wraps ink.
+        nz_y = np.where(txt_alpha.max(axis=1) > 0.04)[0]
+        nz_x = np.where(txt_alpha.max(axis=0) > 0.04)[0]
+        if nz_y.size > 0 and nz_x.size > 0:
+            y_lo_c = max(0, int(nz_y[0]) - 2)
+            y_hi_c = min(txt_alpha.shape[0], int(nz_y[-1]) + 3)
+            x_lo_c = max(0, int(nz_x[0]) - 2)
+            x_hi_c = min(txt_alpha.shape[1], int(nz_x[-1]) + 3)
+            txt_alpha = txt_alpha[y_lo_c:y_hi_c, x_lo_c:x_hi_c]
     except ImportError:
         scale = max(1, int(round(strike_h / 10.0)))
         bm = _render_bitmap_text_mask(replacement, scale=scale).astype(np.float64)
@@ -1740,6 +1975,7 @@ def handwritten_overwrite(
         "original_text": original_text,
         "target_bbox": [float(bx0), float(by0), float(bx1), float(by1)],
         "written_bbox": [float(left), float(top), float(min(w, left + mw)), float(min(h, top + mh))],
+        "font_used": font_used,
     }
     return arr, info
 
@@ -1891,8 +2127,10 @@ def _stamp_alias(default_text: str, default_color: str) -> Any:
         angle: float | None = None,
         angle_deg: float | None = None,
         degrees: float | None = None,
+        target_bbox: Sequence[float] | None = None,
+        return_info: bool = False,
         seed: int = 0,
-    ) -> np.ndarray:
+    ) -> Any:
         return diagonal_stamp(
             raster,
             text=text,
@@ -1902,6 +2140,8 @@ def _stamp_alias(default_text: str, default_color: str) -> Any:
             angle=angle,
             angle_deg=angle_deg,
             degrees=degrees,
+            target_bbox=target_bbox,
+            return_info=return_info,
             seed=seed,
         )
 
@@ -2271,8 +2511,13 @@ def apply_document_scan_perturbations(
     all_destroyed: list[list[float]] = []
     occlusion_fracs: dict[int, float] = {}
     overwrites: dict[int, dict[str, Any]] = {}
+    damage_records: list[dict[str, Any]] = []
+    annotations: list[dict[str, Any]] = []
     key_to_idx: dict[str, int] = (
         {str(k): i for i, k in enumerate(field_keys)} if field_keys is not None else {}
+    )
+    stamp_ops = frozenset(
+        {"diagonal_stamp", "void_stamp", "paid_stamp", "cancelled_stamp", "duplicate_stamp"}
     )
 
     def _current_boxes() -> list[list[float]] | None:
@@ -2290,17 +2535,19 @@ def apply_document_scan_perturbations(
         *,
         strict_field: bool = False,
         operator_name: str = "operator",
-    ) -> tuple[list[float] | None, int | None]:
+    ) -> tuple[list[float] | None, int | None, str | None]:
         target_idx: int | None = None
         target_field = kwargs.pop("target_field", None)
+        resolved_name: str | None = None
         if target_field is not None:
             field_name = str(target_field).strip()
             if field_name:
+                resolved_name = field_name
                 if field_name in key_to_idx:
                     target_idx = key_to_idx[field_name]
                     cur_b = _current_boxes()
                     if cur_b is not None and 0 <= target_idx < len(cur_b):
-                        return list(cur_b[target_idx]), target_idx
+                        return list(cur_b[target_idx]), target_idx, resolved_name
                 if strict_field and kwargs.get("target_bbox") is None:
                     raise ImagePerturbationError(
                         f"{operator_name} target_field {target_field!r} not found in document fields: "
@@ -2321,8 +2568,36 @@ def apply_document_scan_perturbations(
                             best_i = bi
                     if best_ov >= 0.5:
                         target_idx = best_i
-            return bbox_list, target_idx
-        return None, target_idx
+                        if resolved_name is None and field_keys is not None and 0 <= best_i < len(field_keys):
+                            resolved_name = str(field_keys[best_i])
+            return bbox_list, target_idx, resolved_name
+        return None, target_idx, resolved_name
+
+    def _record_damage(
+        *,
+        op: str,
+        target_field: str | None,
+        target_bbox: Sequence[float] | None,
+        damage_bbox: Sequence[float] | None,
+        expect_occluded: bool = False,
+    ) -> dict[str, Any]:
+        t_box = [round(float(v), 2) for v in target_bbox] if target_bbox is not None else None
+        d_box = [round(float(v), 2) for v in damage_bbox] if damage_bbox is not None else None
+        iou_val = (
+            round(_box_iou_xyxy(d_box, t_box), 4)
+            if (d_box is not None and t_box is not None)
+            else 0.0
+        )
+        rec = {
+            "op": op,
+            "target_field": target_field,
+            "target_bbox": t_box,
+            "damage_bbox": d_box,
+            "iou_with_target": iou_val,
+            "expect_occluded": bool(expect_occluded),
+        }
+        damage_records.append(rec)
+        return rec
 
     for index, (op_name, step_kwargs) in enumerate(steps):
         if op_name not in DOCUMENT_SCAN_OPERATORS:
@@ -2344,6 +2619,33 @@ def apply_document_scan_perturbations(
                 all_destroyed = transform_boxes_homography(
                     all_destroyed, h_step, image_size=(w, h)
                 )
+            for rec in damage_records:
+                if rec.get("damage_bbox") is not None:
+                    rec["damage_bbox"] = [
+                        round(v, 2)
+                        for v in transform_boxes_homography([rec["damage_bbox"]], h_step, image_size=(w, h))[0]
+                    ]
+                if rec.get("target_bbox") is not None:
+                    rec["target_bbox"] = [
+                        round(v, 2)
+                        for v in transform_boxes_homography([rec["target_bbox"]], h_step, image_size=(w, h))[0]
+                    ]
+                if rec.get("damage_bbox") is not None and rec.get("target_bbox") is not None:
+                    rec["iou_with_target"] = round(
+                        _box_iou_xyxy(rec["damage_bbox"], rec["target_bbox"]), 4
+                    )
+            for ann in annotations:
+                if ann.get("bbox") is not None:
+                    ann["bbox"] = [
+                        round(v, 2)
+                        for v in transform_boxes_homography([ann["bbox"]], h_step, image_size=(w, h))[0]
+                    ]
+            for ov_info in overwrites.values():
+                if ov_info.get("written_bbox") is not None:
+                    ov_info["written_bbox"] = [
+                        round(v, 2)
+                        for v in transform_boxes_homography([ov_info["written_bbox"]], h_step, image_size=(w, h))[0]
+                    ]
             applied.append({"operator": op_name, "seed": op_seed, **merged_kwargs})
         elif op_name == "occlusion":
             cur_protected = _current_protected()
@@ -2365,7 +2667,11 @@ def apply_document_scan_perturbations(
                 record["rect"] = rect
             applied.append(record)
         elif op_name == "torn_corner":
-            out, destroyed = torn_corner(out, seed=op_seed, **merged_kwargs)
+            call_kw = dict(merged_kwargs)
+            resolved_bbox, resolved_idx, resolved_field = _resolve_target_bbox(call_kw)
+            out, destroyed = torn_corner(
+                out, target_bbox=resolved_bbox, seed=op_seed, **call_kw
+            )
             all_destroyed.extend(destroyed)
             cur_protected = _current_protected()
             if cur_protected is not None and destroyed:
@@ -2375,17 +2681,27 @@ def apply_document_scan_perturbations(
                         occlusion_fracs[p_idx] = max(occlusion_fracs.get(p_idx, 0.0), round(frac, 4))
                     if frac > destructive_occlusion_threshold:
                         unreadable_set.add(p_idx)
+            dmg_bbox = _union_bbox(destroyed)
+            dmg_rec = _record_damage(
+                op=op_name,
+                target_field=resolved_field,
+                target_bbox=resolved_bbox,
+                damage_bbox=dmg_bbox,
+                expect_occluded=resolved_field is not None and resolved_idx is not None,
+            )
             applied.append(
                 {
                     "operator": op_name,
                     "seed": op_seed,
                     "destroyed_count": len(destroyed),
+                    "damage_bbox": dmg_rec["damage_bbox"],
+                    "iou_with_target": dmg_rec["iou_with_target"],
                     **merged_kwargs,
                 }
             )
         elif op_name == "black_redaction":
             call_kw = dict(merged_kwargs)
-            resolved_bbox, resolved_idx = _resolve_target_bbox(call_kw)
+            resolved_bbox, resolved_idx, resolved_field = _resolve_target_bbox(call_kw)
             out, destroyed = black_redaction(
                 out, target_bbox=resolved_bbox, seed=op_seed, **call_kw
             )
@@ -2401,17 +2717,27 @@ def apply_document_scan_perturbations(
                         occlusion_fracs[p_idx] = max(occlusion_fracs.get(p_idx, 0.0), round(frac, 4))
                     if frac > destructive_occlusion_threshold:
                         unreadable_set.add(p_idx)
+            dmg_bbox = _union_bbox(destroyed)
+            dmg_rec = _record_damage(
+                op=op_name,
+                target_field=resolved_field,
+                target_bbox=resolved_bbox,
+                damage_bbox=dmg_bbox,
+                expect_occluded=resolved_field is not None and resolved_idx is not None,
+            )
             applied.append(
                 {
                     "operator": op_name,
                     "seed": op_seed,
                     "destroyed_bboxes": destroyed,
+                    "damage_bbox": dmg_rec["damage_bbox"],
+                    "iou_with_target": dmg_rec["iou_with_target"],
                     **merged_kwargs,
                 }
             )
         elif op_name == "partial_occlusion":
             call_kw = dict(merged_kwargs)
-            resolved_bbox, _resolved_idx = _resolve_target_bbox(call_kw)
+            resolved_bbox, resolved_idx, resolved_field = _resolve_target_bbox(call_kw)
             out, destroyed = partial_occlusion(
                 out, target_bbox=resolved_bbox, seed=op_seed, **call_kw
             )
@@ -2424,11 +2750,21 @@ def apply_document_scan_perturbations(
                         occlusion_fracs[p_idx] = max(occlusion_fracs.get(p_idx, 0.0), round(frac, 4))
                     if frac > destructive_occlusion_threshold:
                         unreadable_set.add(p_idx)
+            dmg_bbox = _union_bbox(destroyed)
+            dmg_rec = _record_damage(
+                op=op_name,
+                target_field=resolved_field,
+                target_bbox=resolved_bbox,
+                damage_bbox=dmg_bbox,
+                expect_occluded=False,
+            )
             applied.append(
                 {
                     "operator": op_name,
                     "seed": op_seed,
                     "occluded_bboxes": destroyed,
+                    "damage_bbox": dmg_rec["damage_bbox"],
+                    "iou_with_target": dmg_rec["iou_with_target"],
                     **merged_kwargs,
                 }
             )
@@ -2457,7 +2793,7 @@ def apply_document_scan_perturbations(
             if eff_color is not None:
                 call_kw["ink_color"] = eff_color
 
-            resolved_bbox, resolved_idx = _resolve_target_bbox(
+            resolved_bbox, resolved_idx, resolved_field = _resolve_target_bbox(
                 call_kw, strict_field=True, operator_name="handwritten_overwrite"
             )
             if (
@@ -2476,18 +2812,65 @@ def apply_document_scan_perturbations(
             )
             if resolved_idx is not None:
                 overwrites[resolved_idx] = dict(ov_info)
+            dmg_bbox = _union_bbox([ov_info["target_bbox"], ov_info["written_bbox"]])
+            dmg_rec = _record_damage(
+                op=op_name,
+                target_field=resolved_field,
+                target_bbox=resolved_bbox,
+                damage_bbox=dmg_bbox,
+                expect_occluded=False,
+            )
             applied.append(
                 {
                     "operator": op_name,
                     "seed": op_seed,
                     "overwrite_info": ov_info,
+                    "damage_bbox": dmg_rec["damage_bbox"],
+                    "iou_with_target": dmg_rec["iou_with_target"],
+                    **merged_kwargs,
+                }
+            )
+        elif op_name in stamp_ops:
+            call_kw = dict(merged_kwargs)
+            resolved_bbox, _resolved_idx, resolved_field = _resolve_target_bbox(call_kw)
+            out, stamp_info = _DOCUMENT_PHOTOMETRIC_FNS[op_name](
+                out,
+                target_bbox=resolved_bbox,
+                return_info=True,
+                seed=op_seed,
+                **call_kw,
+            )
+            stamp_bbox = stamp_info["bbox"]
+            annotations.append(
+                {
+                    "key": f"ann_stamp_{len(annotations)}",
+                    "role": "annotation",
+                    "text": stamp_info["text"],
+                    "bbox": list(stamp_bbox),
+                    "op": op_name,
+                }
+            )
+            dmg_rec = _record_damage(
+                op=op_name,
+                target_field=resolved_field,
+                target_bbox=resolved_bbox,
+                damage_bbox=stamp_bbox,
+                expect_occluded=False,
+            )
+            applied.append(
+                {
+                    "operator": op_name,
+                    "seed": op_seed,
+                    "stamp_text": stamp_info["text"],
+                    "damage_bbox": dmg_rec["damage_bbox"],
+                    "iou_with_target": dmg_rec["iou_with_target"],
                     **merged_kwargs,
                 }
             )
         else:
             call_kw = dict(merged_kwargs)
             if op_name == "coffee_stain":
-                resolved_bbox, _resolved_idx = _resolve_target_bbox(call_kw)
+                resolved_bbox, _resolved_idx, resolved_field = _resolve_target_bbox(call_kw)
                 if resolved_bbox is not None and "position" not in call_kw:
                     cx_norm = 0.5 * (resolved_bbox[0] + resolved_bbox[2]) / float(max(w, 1))
                     cy_norm = 0.5 * (resolved_bbox[1] + resolved_bbox[3]) / float(max(h, 1))
@@ -2495,6 +2878,32 @@ def apply_document_scan_perturbations(
                         float(np.clip(cx_norm, 0.0, 1.0)),
                         float(np.clip(cy_norm, 0.0, 1.0)),
                     )
+                out = _DOCUMENT_PHOTOMETRIC_FNS[op_name](out, seed=op_seed, **call_kw)
+                px_n, py_n = _resolve_normalized_position(call_kw.get("position", (0.65, 0.35)))
+                rad_px = max(4.0, float(call_kw.get("radius", 0.1)) * float(min(w, h)))
+                stain_box = [
+                    max(0.0, px_n * float(w) - rad_px),
+                    max(0.0, py_n * float(h) - rad_px),
+                    min(float(w), px_n * float(w) + rad_px),
+                    min(float(h), py_n * float(h) + rad_px),
+                ]
+                dmg_rec = _record_damage(
+                    op=op_name,
+                    target_field=resolved_field,
+                    target_bbox=resolved_bbox,
+                    damage_bbox=stain_box,
+                    expect_occluded=False,
+                )
+                applied.append(
+                    {
+                        "operator": op_name,
+                        "seed": op_seed,
+                        "damage_bbox": dmg_rec["damage_bbox"],
+                        "iou_with_target": dmg_rec["iou_with_target"],
+                        **call_kw,
+                    }
+                )
+                continue
             elif op_name == "heavy_blur":
                 # Keep stacked low_dpi/resolution_drop + heavy_blur human-legible regardless of order.
                 raw_kr = call_kw.pop("kernel_radius", None)
@@ -2545,4 +2954,6 @@ def apply_document_scan_perturbations(
         destroyed_bboxes=all_destroyed,
         occlusion_fractions=occlusion_fracs,
         handwritten_overwrites=overwrites,
+        damage_records=damage_records,
+        annotations=annotations,
     )

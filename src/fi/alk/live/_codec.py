@@ -16,10 +16,17 @@ acoustic operators do (a codec round-trip on a transcript is a contract error).
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import math
 from typing import Any
 
 import numpy as np
+
+_HAS_SCIPY_SIGNAL = (
+    importlib.util.find_spec("scipy") is not None
+    and importlib.util.find_spec("scipy.signal") is not None
+)
 
 # --- closed-vocabulary constants (mirrored in trinity.py, cross-pinned by a
 # unit test — the GUNA_AXES cross-pin pattern; trinity is the gate-pinned home).
@@ -237,58 +244,313 @@ def resample_pcm(pcm: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     return resampled.astype(out_dtype, copy=False)
 
 
-# --- G.711 μ-law companding (vectorized numpy, ITU-T G.711) -----------------
-_MU = 255.0
-_ALAW_A = 87.6
+# --- ITU-T G.711 μ-law & A-law segmented companding tables ------------------
+# Exact ITU-T G.711 Table 1 (A-law) & Table 2 (μ-law) segmented encode/decode
+# in pure vectorized numpy (no audioop, no continuous log approximation).
+
+_ULAW_BIAS = 0x84  # 132 in 16-bit linear scale (= 33 in 14-bit scale)
+_ULAW_CLIP = 32635  # 32767 - 132
+_ULAW_SEG_END = np.array(
+    [0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF, 0x1FFF, 0x3FFF, 0x7FFF], dtype=np.int32
+)
+_ALAW_SEG_END = np.array(
+    [0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF, 0x1FFF, 0x3FFF, 0x7FFF], dtype=np.int32
+)
+
+
+def _build_ulaw_decode_lut() -> np.ndarray:
+    """Precompute exact 256-entry ITU-T G.711 μ-law byte -> int16 linear table."""
+    lut = np.empty(256, dtype=np.int16)
+    for code in range(256):
+        u = (~code) & 0xFF
+        sign = u & 0x80
+        exponent = (u >> 4) & 0x07
+        mantissa = u & 0x0F
+        t = ((mantissa << 3) + _ULAW_BIAS) << exponent
+        mag = t - _ULAW_BIAS
+        lut[code] = -mag if sign else mag
+    return lut
+
+
+def _build_alaw_decode_lut() -> np.ndarray:
+    """Precompute exact 256-entry ITU-T G.711 A-law byte -> int16 linear table."""
+    lut = np.empty(256, dtype=np.int16)
+    for code in range(256):
+        a = code ^ 0x55
+        sign = a & 0x80
+        seg = (a >> 4) & 0x07
+        t = (a & 0x0F) << 4
+        if seg == 0:
+            t += 8
+        elif seg == 1:
+            t += 0x108
+        else:
+            t = (t + 0x108) << (seg - 1)
+        lut[code] = t if sign else -t
+    return lut
+
+
+_ULAW_DECODE_LUT: np.ndarray = _build_ulaw_decode_lut()
+_ALAW_DECODE_LUT: np.ndarray = _build_alaw_decode_lut()
+
+
+def g711_ulaw_encode(pcm_int16: np.ndarray) -> np.ndarray:
+    """Encode 16-bit signed linear PCM to ITU-T G.711 μ-law ``uint8`` codewords."""
+    samples = np.asarray(pcm_int16, dtype=np.int32).reshape(-1)
+    if samples.size == 0:
+        return np.zeros(0, dtype=np.uint8)
+    neg = samples < 0
+    # One's-complement magnitude for negative values matches ITU-T G.711 symmetry
+    # (-1 maps to magnitude 0 -> 0x7F; +0 maps to magnitude 0 -> 0xFF).
+    mag = np.where(neg, -samples - 1, samples)
+    mag = np.clip(mag, 0, _ULAW_CLIP) + _ULAW_BIAS
+    seg = np.searchsorted(_ULAW_SEG_END, mag, side="left").astype(np.int32)
+    seg = np.clip(seg, 0, 7)
+    mantissa = (mag >> (seg + 3)) & 0x0F
+    sign_bit = np.where(neg, 0x80, 0x00)
+    code = (sign_bit | (seg << 4) | mantissa) ^ 0xFF
+    return code.astype(np.uint8)
+
+
+def g711_ulaw_decode(codes: np.ndarray) -> np.ndarray:
+    """Decode ITU-T G.711 μ-law ``uint8`` codewords to 16-bit signed linear PCM."""
+    idx = np.asarray(codes, dtype=np.uint8).reshape(-1)
+    if idx.size == 0:
+        return np.zeros(0, dtype=np.int16)
+    return _ULAW_DECODE_LUT[idx].copy()
+
+
+def g711_alaw_encode(pcm_int16: np.ndarray) -> np.ndarray:
+    """Encode 16-bit signed linear PCM to ITU-T G.711 A-law ``uint8`` codewords."""
+    samples = np.asarray(pcm_int16, dtype=np.int32).reshape(-1)
+    if samples.size == 0:
+        return np.zeros(0, dtype=np.uint8)
+    neg = samples < 0
+    mag = np.where(neg, -samples - 1, samples)
+    mag = np.clip(mag, 0, 32767)
+    seg = np.searchsorted(_ALAW_SEG_END, mag, side="left").astype(np.int32)
+    seg = np.clip(seg, 0, 7)
+    shift = np.where(seg == 0, 4, seg + 3)
+    mantissa = (mag >> shift) & 0x0F
+    sign_bit = np.where(neg, 0x00, 0x80)
+    code = (sign_bit | (seg << 4) | mantissa) ^ 0x55
+    return code.astype(np.uint8)
+
+
+def g711_alaw_decode(codes: np.ndarray) -> np.ndarray:
+    """Decode ITU-T G.711 A-law ``uint8`` codewords to 16-bit signed linear PCM."""
+    idx = np.asarray(codes, dtype=np.uint8).reshape(-1)
+    if idx.size == 0:
+        return np.zeros(0, dtype=np.int16)
+    return _ALAW_DECODE_LUT[idx].copy()
 
 
 def g711_ulaw_roundtrip(pcm: np.ndarray) -> np.ndarray:
-    """μ-law companding round-trip via vectorized numpy (NOT audioop): encode
-    (linear → μ-law 8-bit code) then decode (μ-law code → linear). Lossy and
-    deterministic — the v1 telephony codec."""
-
+    """ITU-T G.711 segmented μ-law companding round-trip (float32 -> int16 -> μ-law -> int16 -> float32)."""
     x = _require_pcm(pcm, where="g711_ulaw_roundtrip")
     if x.size == 0:
         return x
-    x = np.clip(x, -1.0, 1.0)
-    # encode: μ-law compression → quantize to 8-bit code
-    sign = np.sign(x)
-    magnitude = np.log1p(_MU * np.abs(x)) / np.log1p(_MU)
-    code = np.round(magnitude * 127.0).astype(np.int32)  # 8-bit magnitude quant
-    code = np.clip(code, 0, 127)
-    # decode: μ-law expansion of the quantized code
-    mag_q = code.astype(np.float32) / 127.0
-    decoded = sign * (np.expm1(mag_q * np.log1p(_MU)) / _MU)
-    return decoded.astype(np.float32, copy=False)
+    pcm16 = np.round(np.clip(x, -1.0, 1.0) * 32767.0).astype(np.int16)
+    decoded16 = g711_ulaw_decode(g711_ulaw_encode(pcm16))
+    return (decoded16.astype(np.float32) / 32768.0).astype(np.float32, copy=False)
 
 
 def g711_alaw_roundtrip(pcm: np.ndarray) -> np.ndarray:
-    """A-law companding round-trip, same shape as the μ-law path."""
-
+    """ITU-T G.711 segmented A-law companding round-trip (float32 -> int16 -> A-law -> int16 -> float32)."""
     x = _require_pcm(pcm, where="g711_alaw_roundtrip")
     if x.size == 0:
         return x
-    x = np.clip(x, -1.0, 1.0)
-    sign = np.sign(x)
-    ax = np.abs(x)
-    ln_a = 1.0 + np.log(_ALAW_A)
-    low = ax < (1.0 / _ALAW_A)
-    compressed = np.where(
-        low,
-        (_ALAW_A * ax) / ln_a,
-        (1.0 + np.log(np.clip(_ALAW_A * ax, 1e-12, None))) / ln_a,
-    )
-    code = np.clip(np.round(compressed * 127.0).astype(np.int32), 0, 127)
-    comp_q = code.astype(np.float32) / 127.0
-    # A-law expansion (inverse)
-    thresh = 1.0 / ln_a
-    decoded_mag = np.where(
-        comp_q < thresh,
-        (comp_q * ln_a) / _ALAW_A,
-        np.exp(comp_q * ln_a - 1.0) / _ALAW_A,
-    )
-    decoded = sign * decoded_mag
-    return decoded.astype(np.float32, copy=False)
+    pcm16 = np.round(np.clip(x, -1.0, 1.0) * 32767.0).astype(np.int16)
+    decoded16 = g711_alaw_decode(g711_alaw_encode(pcm16))
+    return (decoded16.astype(np.float32) / 32768.0).astype(np.float32, copy=False)
+
+
+def butterworth_bandpass(
+    pcm: np.ndarray,
+    *,
+    sample_rate: int = 16000,
+    low_hz: float = 300.0,
+    high_hz: float = 3400.0,
+    order: int = 4,
+    zero_phase: bool = False,
+) -> np.ndarray:
+    """Telephony Butterworth bandpass filter (default 300–3400 Hz, 4th-order).
+
+    Uses ``scipy.signal.butter`` + ``sosfilt`` (or ``sosfiltfilt`` when ``zero_phase=True``)
+    if ``scipy`` is installed; otherwise applies the exact Nth-order Butterworth magnitude
+    response in the FFT domain using pure NumPy.
+    """
+    x = _require_pcm(pcm, where="butterworth_bandpass")
+    sr = _validate_sample_rate(sample_rate, name="sample_rate")
+    if x.size == 0:
+        return x
+    nyq = float(sr) / 2.0
+    lo = float(low_hz)
+    hi = min(float(high_hz), nyq * 0.995)
+    if lo <= 0.0 or hi <= lo or lo >= nyq:
+        raise ValueError(
+            f"butterworth_bandpass requires 0 < low_hz < high_hz < Nyquist ({nyq}); got ({low_hz}, {high_hz})"
+        )
+    n_order = max(1, int(order))
+
+    if _HAS_SCIPY_SIGNAL:
+        sig_mod = importlib.import_module("scipy.signal")
+        sos = sig_mod.butter(n_order, [lo / nyq, hi / nyq], btype="bandpass", output="sos")
+        x64 = x.astype(np.float64, copy=False)
+        if zero_phase and x64.size > 3 * (2 * n_order + 1):
+            y = sig_mod.sosfiltfilt(sos, x64)
+        else:
+            y = sig_mod.sosfilt(sos, x64)
+        return np.clip(y, -1.0, 1.0).astype(np.float32, copy=False)
+
+    # Pure-NumPy fallback: exact Nth-order Butterworth high-pass * low-pass frequency mask.
+    x64 = x.astype(np.float64, copy=False)
+    pad = min(max(0, x64.size - 1), max(16, int(round(sr * 0.04))))
+    padded = np.pad(x64, (pad, pad), mode="reflect") if pad > 0 else x64
+    n_fft = 1 << int(math.ceil(math.log2(max(padded.size, 2))))
+    spec = np.fft.rfft(padded, n=n_fft)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+
+    h_hp = np.zeros_like(freqs, dtype=np.float64)
+    pos = freqs > 0.0
+    # 4th-order Butterworth magnitude: 1 / sqrt(1 + (fc / f)^(2N))
+    p2n = 2.0 * float(n_order)
+    ratio_lo = np.clip(lo / np.where(pos, freqs, 1.0), 0.0, 1e4)
+    h_hp[pos] = 1.0 / np.sqrt(1.0 + np.power(ratio_lo[pos], p2n))
+
+    ratio_hi = np.clip(freqs / hi, 0.0, 1e4)
+    h_lp = 1.0 / np.sqrt(1.0 + np.power(ratio_hi, p2n))
+
+    mask = h_hp * h_lp
+    mask[0] = 0.0
+    y = np.fft.irfft(spec * mask, n=n_fft)[pad : pad + x64.size]
+    return np.clip(y, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def apply_agc(
+    pcm: np.ndarray,
+    *,
+    sample_rate: int = 16000,
+    attack_ms: float = 5.0,
+    release_ms: float = 300.0,
+    target_dbfs: float = -20.0,
+    max_gain_db: float = 12.0,
+    min_gain_db: float = -12.0,
+) -> np.ndarray:
+    """Telephony Automatic Gain Control (AGC) envelope follower.
+
+    Default 5 ms attack, 300 ms release, gain clamped to ±12 dB — creates realistic
+    telephony noise-floor pumping during speech pauses. Pure NumPy, deterministic.
+    """
+    x = _require_pcm(pcm, where="apply_agc")
+    sr = _validate_sample_rate(sample_rate, name="sample_rate")
+    if x.size == 0:
+        return x
+    if attack_ms <= 0.0 or release_ms <= 0.0:
+        raise ValueError("apply_agc requires positive attack_ms and release_ms")
+
+    x64 = x.astype(np.float64, copy=False)
+    # 1 ms sub-blocks for fast, smooth envelope following with exact attack/release constants.
+    block_size = max(1, int(round(sr * 0.001)))
+    n_blocks = int(math.ceil(x64.size / float(block_size)))
+    pad_len = n_blocks * block_size - x64.size
+    blocks = (
+        np.pad(x64, (0, pad_len), mode="constant") if pad_len > 0 else x64
+    ).reshape(n_blocks, block_size)
+    block_rms = np.sqrt(np.mean(blocks * blocks, axis=1) + 1e-12)
+
+    dt_ms = 1000.0 * float(block_size) / float(sr)
+    alpha_attack = 1.0 - math.exp(-dt_ms / float(attack_ms))
+    alpha_release = 1.0 - math.exp(-dt_ms / float(release_ms))
+
+    env = np.empty(n_blocks, dtype=np.float64)
+    cur = float(block_rms[0])
+    for idx in range(n_blocks):
+        level = float(block_rms[idx])
+        if level > cur:
+            cur = cur + alpha_attack * (level - cur)
+        else:
+            cur = cur + alpha_release * (level - cur)
+        env[idx] = cur
+
+    target_rms = 10.0 ** (float(target_dbfs) / 20.0)
+    min_gain = 10.0 ** (float(min_gain_db) / 20.0)
+    max_gain = 10.0 ** (float(max_gain_db) / 20.0)
+    gain_blocks = np.clip(target_rms / np.maximum(env, 1e-6), min_gain, max_gain)
+
+    # Interpolate block gains smoothly to sample rate (zero zipper discontinuities).
+    if n_blocks == 1:
+        gain_samples = np.full(x64.size, gain_blocks[0], dtype=np.float64)
+    else:
+        centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * float(block_size)
+        gain_samples = np.interp(np.arange(x64.size, dtype=np.float64), centers, gain_blocks)
+
+    out = x64 * gain_samples
+    return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def _estimate_pitch_period(history: np.ndarray, *, sample_rate: int) -> int:
+    """Estimate fundamental pitch period in samples via normalized autocorrelation (60–300 Hz)."""
+    min_lag = max(4, int(round(sample_rate / 300.0)))
+    max_lag = max(min_lag + 1, int(round(sample_rate / 60.0)))
+    win = min(history.size // 2, max_lag)
+    if history.size < min_lag + 8 or win < 8:
+        return max(min_lag, min(history.size, int(round(sample_rate / 140.0))))
+    tail = history[-win:]
+    tail_norm = float(np.dot(tail, tail))
+    if tail_norm <= 1e-12:
+        return max(min_lag, int(round(sample_rate / 140.0)))
+
+    best_lag = min_lag
+    best_corr = -1e9
+    upper = min(max_lag, history.size - win)
+    if upper < min_lag:
+        return min_lag
+    for lag in range(min_lag, upper + 1):
+        cand = history[history.size - win - lag : history.size - lag]
+        denom = math.sqrt(tail_norm * max(float(np.dot(cand, cand)), 1e-12))
+        score = float(np.dot(tail, cand)) / denom
+        if score > best_corr:
+            best_corr = score
+            best_lag = lag
+    return best_lag
+
+
+def conceal_lost_frame(
+    history: np.ndarray,
+    frame_samples: int,
+    *,
+    sample_rate: int,
+    consecutive_loss: int = 1,
+) -> np.ndarray:
+    """ITU-T G.711 Appendix I Packet-Loss Concealment (pitch-period repetition + progressive fade).
+
+    Fills a lost frame using pitch-synchronous repetition of the last good history buffer
+    with smooth gain attenuation across consecutive erased frames (frames 1..4 fade down
+    to silence instead of abrupt zero cutouts).
+    """
+    n = int(frame_samples)
+    if n <= 0:
+        return np.zeros(0, dtype=np.float64)
+    hist = np.asarray(history, dtype=np.float64).reshape(-1)
+    if hist.size < 8 or float(np.max(np.abs(hist))) <= 1e-9 or consecutive_loss >= 5:
+        return np.zeros(n, dtype=np.float64)
+
+    # Use up to last 40 ms of good audio to find the dominant pitch period.
+    lookback = min(hist.size, max(32, int(round(sample_rate * 0.040))))
+    recent = hist[-lookback:]
+    pitch = min(recent.size, max(4, _estimate_pitch_period(recent, sample_rate=sample_rate)))
+    template = recent[-pitch:]
+
+    repeats = int(math.ceil(n / float(pitch)))
+    filled = np.tile(template, repeats)[:n].astype(np.float64, copy=True)
+
+    # Smooth G.711 Appendix I attenuation curve across consecutive lost 20ms frames:
+    # loss 1: 1.0 -> 0.80, loss 2: 0.80 -> 0.45, loss 3: 0.45 -> 0.15, loss 4: 0.15 -> 0.0.
+    fade_table = ((1.0, 0.80), (0.80, 0.45), (0.45, 0.15), (0.15, 0.0))
+    g_start, g_end = fade_table[min(max(consecutive_loss - 1, 0), len(fade_table) - 1)]
+    ramp = np.linspace(g_start, g_end, n, dtype=np.float64)
+    return filled * ramp
 
 
 def gilbert_elliott_loss(
@@ -298,11 +560,14 @@ def gilbert_elliott_loss(
     burst_ms: float = 100.0,
     sample_rate: int = _TELEPHONY_RATE,
     seed: int,
+    plc: bool = True,
 ) -> tuple[np.ndarray, dict]:
     """Two-state burst packet loss (the τ-Voice default 2 %/100 ms recipe,
-    R§2.2). Pure-numpy, seeded via ``np.random.default_rng(seed)`` →
-    reproducible under seed. Returns the degraded PCM + a record
-    ``{model, loss_avg, burst_ms, seed, loss_realized}`` for the artifact/replay.
+    R§2.2) with G.711 Appendix I Packet-Loss Concealment (PLC).
+
+    When ``plc=True`` (default), lost 20 ms frames are concealed via pitch-period
+    repetition with progressive fade-out and boundary crossfade rather than dead
+    zero cutouts. Pure-numpy, seeded via ``np.random.default_rng(seed)``.
     """
 
     x = _require_pcm(pcm, where="gilbert_elliott_loss")
@@ -313,20 +578,24 @@ def gilbert_elliott_loss(
             "burst_ms": float(burst_ms),
             "seed": int(seed),
             "loss_realized": 0.0,
+            "dropped_frames": 0,
+            "plc": bool(plc),
         }
     rng = np.random.default_rng(seed)
     frame_samples = max(int(sample_rate * 20.0 / 1000.0), 1)  # 20 ms frames
     n_frames = max(int(np.ceil(x.size / frame_samples)), 1)
-    # two-state Markov chain: G(ood) and B(ad). Mean burst length = burst_ms/20ms
-    # frames ⇒ p(B→G) = 1/burst_frames; steady-state loss = loss_avg ⇒ derive
-    # p(G→B) from the balance equation π_B = loss_avg.
     burst_frames = max(burst_ms / 20.0, 1.0)
     p_bg = 1.0 / burst_frames  # leave Bad
-    # π_B = p_gb / (p_gb + p_bg) = loss_avg  ⇒  p_gb = loss_avg * p_bg / (1-loss_avg)
     p_gb = (loss_avg * p_bg) / max(1.0 - loss_avg, 1e-9)
-    degraded = x.copy()
+
+    degraded = x.astype(np.float64, copy=True)
     bad = False
     lost_frames = 0
+    consecutive_loss = 0
+    xfade_len = min(frame_samples // 4, max(4, int(round(sample_rate * 0.003))))
+    last_good_end = 0
+    was_bad = False
+
     for f in range(n_frames):
         if bad:
             if rng.random() < p_bg:
@@ -334,18 +603,52 @@ def gilbert_elliott_loss(
         else:
             if rng.random() < p_gb:
                 bad = True
+        start = f * frame_samples
+        end = min(start + frame_samples, degraded.size)
+        seg_len = end - start
         if bad:
-            start = f * frame_samples
-            degraded[start : start + frame_samples] = 0.0
+            consecutive_loss += 1
+            if plc and last_good_end >= 8:
+                hist_start = max(0, last_good_end - int(round(sample_rate * 0.050)))
+                concealed = conceal_lost_frame(
+                    degraded[hist_start:last_good_end],
+                    seg_len,
+                    sample_rate=sample_rate,
+                    consecutive_loss=consecutive_loss,
+                )
+                # Boundary OLA smoothing on transition into erasure
+                if consecutive_loss == 1 and xfade_len > 1 and start >= xfade_len:
+                    w = np.linspace(0.0, 1.0, min(xfade_len, seg_len), dtype=np.float64)
+                    concealed[: w.size] = (
+                        (1.0 - w) * degraded[start - w.size : start] + w * concealed[: w.size]
+                    )
+                degraded[start:end] = concealed
+            else:
+                degraded[start:end] = 0.0
             lost_frames += 1
+            was_bad = True
+        else:
+            if was_bad and plc and xfade_len > 1 and start > 0:
+                # Smooth recovery crossfade from concealed tail back to good speech frame
+                k = min(xfade_len, seg_len)
+                w = np.linspace(0.0, 1.0, k, dtype=np.float64)
+                prev_tail = degraded[max(0, start - k) : start]
+                if prev_tail.size == k:
+                    degraded[start : start + k] = (1.0 - w) * prev_tail + w * degraded[start : start + k]
+            consecutive_loss = 0
+            last_good_end = end
+            was_bad = False
+
     record = {
         "model": "gilbert_elliott",
         "loss_avg": float(loss_avg),
         "burst_ms": float(burst_ms),
         "seed": int(seed),
         "loss_realized": round(lost_frames / float(n_frames), 6),
+        "dropped_frames": int(lost_frames),
+        "plc": bool(plc),
     }
-    return degraded.astype(np.float32, copy=False), record
+    return np.clip(degraded, -1.0, 1.0).astype(np.float32, copy=False), record
 
 
 def _codec_roundtrip(pcm: np.ndarray, *, codec: str) -> np.ndarray:

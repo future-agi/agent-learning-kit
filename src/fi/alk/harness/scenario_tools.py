@@ -85,9 +85,13 @@ from .catalogue import (
 )
 from .contract import (
     CALL_DIRECTIONS,
+    CONTRACT_FILE,
+    MEDIA_INPUT_MODES,
+    SYNTHETIC_MODALITIES,
     AgentContract,
     amended_rules,
     resolve_contract_rule,
+    write_contract,
     rule_id,
 )
 from .json_file import write_json_atomic
@@ -7488,6 +7492,40 @@ def scenario_tools(
                 )
         return result
 
+    @tool(
+        "bind_media_input",
+        "Record how a synthetic-modality code agent receives media inputs and maps its output "
+        "fields onto the suite's field_schema. Persists `media_input` onto contract.json.",
+        schema(
+            {
+                "entry": str,
+                "mode": {
+                    "type": "string",
+                    "enum": list(MEDIA_INPUT_MODES),
+                },
+                "path_param": str,
+                "answer_mapping": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                },
+            },
+            ["entry"],
+        ),
+    )
+    async def bind_media_input(args: dict[str, Any]) -> dict[str, Any]:
+        ok, result = bind_media_input_binding(
+            contract,
+            world_root,
+            entry=args.get("entry"),
+            mode=args.get("mode", "both"),
+            path_param=args.get("path_param"),
+            answer_mapping=args.get("answer_mapping"),
+            extra_destination=destination if destination != world_root else None,
+        )
+        if not ok:
+            return _err(str(result))
+        return _ok(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False))
+
     server = tool_server(
         name=SCENARIO_SERVER,
         version="0.1.0",
@@ -7504,6 +7542,7 @@ def scenario_tools(
             add_rule_tool,
             drop_rule_tool,
             fix_tool_tool,
+            bind_media_input,
             aim_for,
             suite_progress,
             names_taken,
@@ -7513,6 +7552,150 @@ def scenario_tools(
         + ([save_scenarios] if can_save else []),
     )
     return server, kept
+
+
+MATERIALIZATION_SERVER = "materialization"
+MATERIALIZATION_TOOL_NAMES: tuple[str, ...] = (
+    "configure_materialization",
+    "materialize_scenario",
+    "materialize_batch",
+    "preview_materialization",
+)
+
+
+def bind_media_input_binding(
+    contract: AgentContract,
+    world_root: Path,
+    *,
+    entry: Any,
+    mode: Any = "both",
+    path_param: Any = None,
+    answer_mapping: Any = None,
+    extra_destination: Path | None = None,
+) -> tuple[bool, dict[str, Any] | str]:
+    """Validate and persist a ``media_input`` binding onto ``contract.json``."""
+    if not isinstance(entry, str) or not entry.strip():
+        return False, "bind_media_input requires a non-empty string `entry`."
+    entry_clean = entry.strip()
+
+    if mode is None:
+        mode_clean = "both"
+    elif isinstance(mode, str) and mode.strip() in MEDIA_INPUT_MODES:
+        mode_clean = mode.strip()
+    else:
+        return (
+            False,
+            f"Invalid `mode` {mode!r}; expected one of {', '.join(MEDIA_INPUT_MODES)}.",
+        )
+
+    if path_param is None:
+        path_param_clean: str | None = None
+    elif isinstance(path_param, str):
+        path_param_clean = path_param.strip() or None
+    else:
+        return False, "`path_param` must be a string or null."
+
+    cleaned_mapping: dict[str, str] = {}
+    if answer_mapping is not None:
+        if not isinstance(answer_mapping, dict):
+            return False, "`answer_mapping` must be a JSON object mapping string keys to string field names."
+        for raw_key, raw_val in answer_mapping.items():
+            if (
+                not isinstance(raw_key, str)
+                or not isinstance(raw_val, str)
+                or not raw_key.strip()
+                or not raw_val.strip()
+            ):
+                return (
+                    False,
+                    "`answer_mapping` keys and values must all be non-empty strings.",
+                )
+            cleaned_mapping[raw_key.strip()] = raw_val.strip()
+
+    binding: dict[str, Any] = {
+        "entry": entry_clean,
+        "mode": mode_clean,
+        "path_param": path_param_clean,
+        "answer_mapping": cleaned_mapping,
+    }
+    previous = contract.media_input
+    contract.media_input = binding
+    try:
+        write_contract(contract, Path(world_root))
+        if (
+            extra_destination is not None
+            and Path(extra_destination).resolve() != Path(world_root).resolve()
+            and (Path(extra_destination) / CONTRACT_FILE).is_file()
+        ):
+            write_contract(contract, Path(extra_destination))
+    except Exception as exc:  # noqa: BLE001 - revert in-memory mutation if save fails
+        contract.media_input = previous
+        return False, f"Failed to persist media_input binding: {exc}"
+
+    return True, {
+        "ok": True,
+        "media_input": binding,
+        "contract_path": str(Path(world_root) / CONTRACT_FILE),
+    }
+
+
+def materialization_tool_server(
+    contract: AgentContract, workspace: Path
+) -> Any | None:
+    """Expose the existing DesignTools materialization handlers for synthetic code-authoring sessions.
+
+    Reuses ``DesignTools.server()`` directly so tool schemas and execution bodies live in one place.
+    Returns ``None`` when ``contract.input_modality`` is not a synthetic modality.
+    """
+    modality = contract.input_modality
+    if modality not in SYNTHETIC_MODALITIES:
+        return None
+
+    from .design.tools import DesignTools
+    from .design.workspace import Design, Proposal
+
+    synthetic_design = Design(
+        name=(contract.agent or Path(workspace).name or "agent").strip(),
+        modality=modality,
+        stage="suite",
+        proposal=Proposal(
+            one_liner=(contract.one_liner or contract.agent or "Synthetic modality agent").strip(),
+            summary=(
+                contract.one_liner
+                or f"Code-authored {modality} environment for {contract.agent or 'agent'}."
+            ).strip(),
+            modality=modality,
+            use_cases=list(contract.real_use_cases) or [f"{modality} evaluation"],
+        ),
+    )
+
+    class _CodeAuthoringMaterializationTools(DesignTools):
+        def design(self) -> Design:
+            return synthetic_design
+
+        def _unapproved(self) -> str | None:
+            return None
+
+    async def _unused_approve(_question: str, _options: list[dict[str, str]]) -> str:
+        return "approve"
+
+    adapter = _CodeAuthoringMaterializationTools(
+        workspace=Path(workspace),
+        world=None,  # type: ignore[arg-type] - materialization handlers do not touch self.world
+        contract=contract,
+        approve=_unused_approve,
+        postgres_dsn=lambda: "",
+        output=Path(workspace),
+        view_proof=None,  # type: ignore[arg-type] - materialization handlers do not touch view_proof
+    )
+    design_server = adapter.server()
+    wanted_names = set(MATERIALIZATION_TOOL_NAMES)
+    mat_tools = [spec for spec in design_server.tools if spec.name in wanted_names]
+    return tool_server(
+        name=MATERIALIZATION_SERVER,
+        version="0.1.0",
+        tools=mat_tools,
+    )
 
 
 _ALWAYS = (
@@ -7528,6 +7711,7 @@ _ALWAYS = (
     "add_rule",
     "drop_rule",
     "fix_tool",
+    "bind_media_input",
     "aim_for",
     "suite_progress",
     "names_taken",

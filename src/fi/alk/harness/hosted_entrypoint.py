@@ -47,6 +47,7 @@ from . import user_files
 from .actors import ACTOR_RULES_FILE, ACTORS_FILE
 from .artifact_masking import mask_artifact, mask_call_content
 from .backends import GOOGLE_ADK_APPROVAL_ENV
+from .bundle import CapabilityProtocol
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
     BundleV2Error,
@@ -109,6 +110,7 @@ from .process_preflight import PreflightError, preflight_bundle
 from .process_runtime import (
     SECTION_2F_DOMAIN,
     EnvironmentRuntime,
+    Inv2CanaryError,
     ProcessRuntimeError,
     ProcessRuntimeProvider,
     RuntimeEndpoint,
@@ -557,9 +559,10 @@ class DefaultBundleSource:
 def close_actor_files(
     bundle_dir: Path, *, chown: user_files.Chown = user_files.chown_no_follow
 ) -> None:
-    """Under per-user isolation, the bundle's actor files and private ground truth become the
-    harness's own, mode 0600/0700: actors and deterministic verifiers run in the harness's process,
-    which still reads them, and no customer process can. Without it nothing changes."""
+    """Under per-user isolation, the bundle's actor files, private ground truth, and scenarios
+    become the harness's own, mode 0600/0700: actors and deterministic verifiers run in the
+    harness's process, which still reads them, and no customer process can. Without it nothing
+    changes."""
     if isolation_mode() is not IsolationMode.PER_USER:
         return
     uid, gid = os.geteuid(), os.getegid()
@@ -569,11 +572,15 @@ def close_actor_files(
             continue
         chown(path, uid, gid)
         path.chmod(0o600)
-    private_dir = bundle_dir / "private"
-    if not private_dir.is_symlink() and private_dir.is_dir():
-        chown(private_dir, uid, gid)
-        private_dir.chmod(0o700)
-        for entry in private_dir.rglob("*"):
+    locked_any_tree = False
+    for tree_name in ("private", "scenarios"):
+        tree_dir = bundle_dir / tree_name
+        if tree_dir.is_symlink() or not tree_dir.is_dir():
+            continue
+        locked_any_tree = True
+        chown(tree_dir, uid, gid)
+        tree_dir.chmod(0o700)
+        for entry in tree_dir.rglob("*"):
             if entry.is_symlink():
                 continue
             chown(entry, uid, gid)
@@ -581,6 +588,9 @@ def close_actor_files(
                 entry.chmod(0o700)
             elif entry.is_file():
                 entry.chmod(0o600)
+    if locked_any_tree and not bundle_dir.is_symlink() and bundle_dir.is_dir():
+        chown(bundle_dir, uid, gid)
+        bundle_dir.chmod(0o700)
 
 
 # =================================================================================================
@@ -891,6 +901,24 @@ class NotWiredCallRunner:
 
 
 _VOICE_CONNECTORS = {"livekit", "vapi", "retell", "phone"}
+_CONTAINER_AGENT_CONNECTORS = frozenset(
+    {"container_agent", "container_image", "docker_image"}
+)
+
+
+def _is_container_agent_configured(job: HarnessJob | None = None) -> bool:
+    """Return True when Sandbox B container-agent routing is configured via env or connector."""
+    if os.environ.get("ALK_CONTAINER_AGENT_URL", "").strip():
+        return True
+    if job is not None:
+        connector = (
+            str(getattr(getattr(job, "agent", None), "connector", "") or "")
+            .strip()
+            .lower()
+        )
+        if connector in _CONTAINER_AGENT_CONNECTORS:
+            return True
+    return False
 
 
 def _agent_instructions(job: Any, bundle_dir: Path) -> str:
@@ -977,6 +1005,10 @@ def _default_build_call_runner(
     `capability_unavailable` stays unreachable from this seam (would require a scheduler edit;
     the contract itself calls it "a follow-up, not shipped with this text")."""
     connector = context.job.agent.connector.lower()
+    if _is_container_agent_configured(context.job):
+        from .container_agent_call_runner import ContainerAgentCallRunner
+
+        return ContainerAgentCallRunner.from_env(adapter=adapter, context=context)
     modality = _bundle_contract_modality(context.bundle_dir)
     if connector in {"retell_chat", "http", "chat_endpoint"}:
         from .chat_worker import IsolatedChatCallRunner
@@ -3273,6 +3305,42 @@ async def run_job(
             )
         close_actor_files(bundle_dir)
 
+        from .releases import HOSTED_AGENT as _HOSTED_AGENT_CONNECTOR
+
+        private_gt_dir = bundle_dir / "private" / "ground_truth"
+        has_private_ground_truth = (
+            not private_gt_dir.is_symlink() and private_gt_dir.is_dir()
+        ) or bool((manifest.metadata or {}).get("materialized_suite"))
+        job_connector = str(getattr(job.agent, "connector", "") or "").strip().lower()
+        remote_container_agent = (
+            bool(os.environ.get("ALK_CONTAINER_AGENT_URL", "").strip())
+            and not bool(manifest.processes)
+            and not bool((job.metadata or {}).get("code_agent"))
+        )
+        spawns_customer_code = (
+            not remote_container_agent
+            and (
+                bool(manifest.processes)
+                or bool((job.metadata or {}).get("code_agent"))
+                or bool((job.metadata or {}).get("container_agent"))
+                or job_connector not in {_HOSTED_AGENT_CONNECTOR, "http", "chat_endpoint"}
+            )
+        )
+        if (
+            has_private_ground_truth
+            and spawns_customer_code
+            and isolation_mode() is not IsolationMode.PER_USER
+        ):
+            return await _fail(
+                domain=FailureDomain.INFRASTRUCTURE,
+                fail_stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                code="process_isolation_unavailable",
+                message=(
+                    "process_isolation_unavailable: materialized / private-ground-truth bundles "
+                    "spawning customer code require PER_USER isolation"
+                ),
+            )
+
         if (manifest.metadata or {}).get("generic_harness") == "v1":
             from .certification import (
                 CertificationGateError,
@@ -3386,6 +3454,16 @@ async def run_job(
                 domain=FailureDomain.PLATFORM_SYNC,
                 fail_stage=HarnessStage.VALIDATING_SCENARIOS,
                 code="scenario_preallocation_failed",
+                message=str(exc),
+            )
+        except Inv2CanaryError as exc:
+            if adapter.is_fenced:
+                await _bounded_close()
+                return EXIT_FENCED
+            return await _fail(
+                domain=exc.domain,
+                fail_stage=HarnessStage.BUILDING_ENVIRONMENT,
+                code=exc.code,
                 message=str(exc),
             )
         except ProcessRuntimeError as exc:
@@ -3541,9 +3619,19 @@ async def run_job(
         from .materialized_runner import is_materialized_bundle
 
         is_materialized = is_materialized_bundle(bundle_dir)
+        has_postgres_capability = any(
+            capability.protocol is CapabilityProtocol.POSTGRES
+            for capability in manifest.capabilities.values()
+        )
+        use_observation_world = not has_postgres_capability and (
+            manifest.runtime.kind == RuntimeKindV2.COMPOSE
+            or manifest.runtime.kind == RuntimeKindV2.PROCESS
+            or is_materialized
+            or bool((manifest.metadata or {}).get("observation_only"))
+        )
         world_factory = (
             ObservationWorldFactory(bundle_dir)
-            if manifest.runtime.kind == RuntimeKindV2.COMPOSE or is_materialized
+            if use_observation_world
             else deps.build_world_factory(
                 work_directory,
                 bundle_dir,
@@ -3716,7 +3804,24 @@ async def run_job(
                 connector = str(
                     getattr(job.agent, "connector", "") or ""
                 ).strip().lower()
-                if connector != HOSTED_AGENT:
+                has_world_processes = bool(manifest.processes)
+                if _is_container_agent_configured(job):
+                    # Two-sandbox container agent (Sandbox B over HTTPS): route through
+                    # HostedScheduler + ContainerAgentCallRunner + controller-side OracleVerdict,
+                    # never MaterializedSuiteRunner.
+                    call_runner = deps.build_call_runner(adapter, call_runner_context)
+                elif connector == HOSTED_AGENT and not has_world_processes:
+                    materialized_runner = MaterializedSuiteRunner(
+                        bundle_dir=bundle_dir,
+                        adapter=adapter,
+                        context=call_runner_context,
+                    )
+                    call_runner = NotWiredCallRunner()
+                elif (
+                    connector != HOSTED_AGENT
+                    and not has_world_processes
+                    and isolation_mode() is not IsolationMode.PER_USER
+                ):
                     return await _fail(
                         domain=FailureDomain.AGENT,
                         fail_stage=HarnessStage.RUNNING,
@@ -3726,12 +3831,11 @@ async def run_job(
                             f"got {connector!r}"
                         ),
                     )
-                materialized_runner = MaterializedSuiteRunner(
-                    bundle_dir=bundle_dir,
-                    adapter=adapter,
-                    context=call_runner_context,
-                )
-                call_runner = NotWiredCallRunner()
+                else:
+                    # Unified HostedScheduler convergence: code agents, hybrid world+materialized
+                    # bundles, and PER_USER-isolated connectors route through WorldPool + CallRunner
+                    # + controller-side OracleVerdict rather than bypassing the scheduler.
+                    call_runner = deps.build_call_runner(adapter, call_runner_context)
             else:
                 call_runner = (
                     NotWiredCallRunner()
@@ -3843,6 +3947,7 @@ async def run_job(
             benchmark_agent_driver=benchmark_agent_driver,
             benchmark_user_simulator_driver=benchmark_user_simulator_driver,
             materialized_runner=materialized_runner,
+            bundle_dir=bundle_dir,
             rl_attempt=rl_attempt,
             pinned_clock=_composed_from_release(bundle_dir),
         )

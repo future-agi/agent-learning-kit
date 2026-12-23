@@ -1132,6 +1132,15 @@ class RuntimeImage(_Strict):
     provider: str
     image_name: str
     image_digest: str
+    isolation: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _as_written(self, dump: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Omit `isolation` when unset so existing run-manifest digests remain unchanged."""
+        core = dump(self)
+        if "isolation" not in self.model_fields_set or core.get("isolation") is None:
+            core.pop("isolation", None)
+        return core
 
 
 class Selection(_Strict):
@@ -1161,6 +1170,15 @@ class RunManifestV1(_Strict):
     simulator: SimulatorSettings
     scorer: ScorerSettings
     runtime: RuntimeImage
+    isolation: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _as_written(self, dump: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Omit `isolation` when unset so existing run-manifest digests remain unchanged."""
+        core = dump(self)
+        if "isolation" not in self.model_fields_set or core.get("isolation") is None:
+            core.pop("isolation", None)
+        return core
 
 
 # --- digests and files ---------------------------------------------------------------------------
@@ -2878,6 +2896,8 @@ def world_seed_sql(environment_root: str | Path, profile: PolicyProfile) -> str:
 
 _MATERIALIZED_CONFIG = "materialization_config.json"
 _MATERIALIZED_PRIVATE_GT_DIR = "private/ground_truth"
+_CALIBRATION_FILE = "calibration.json"
+_HYBRID_WORLD_SEED_FILE = "world_seed.sql"
 _MATERIALIZED_PROOF_GATES: tuple[str, ...] = (
     "materialized",
     "ground_truth_digest",
@@ -3322,6 +3342,7 @@ def _code_agent_process(
     agent_tools: Sequence[str] = (),
     *,
     browser_only: bool = False,
+    no_world_tools: bool = False,
     depends_on: Sequence[str] = (WORLD_MCP,),
 ) -> tuple[Any, dict[str, Any], list[Any]]:
     """The process of a customer's code agent on a prebuilt world, its capabilities and readiness.
@@ -3396,7 +3417,9 @@ def _code_agent_process(
     # another one is asked for again, and the plan's own check decides it. A browser-only agent
     # gets no stand-in, so any server it starts is real and keeps its settings.
     server_settings = (
-        set() if browser_only else _stdio_server_settings(source, runtime, language)
+        set()
+        if (browser_only or no_world_tools)
+        else _stdio_server_settings(source, runtime, language)
     )
     plan, control = planned(server_settings)
     if server_settings:
@@ -3413,9 +3436,9 @@ def _code_agent_process(
             "compose_agent_unplanned",
             f"the agent needs services a prebuilt world does not run: {', '.join(extra)}",
         )
-    if browser_only:
-        # A zero-tool browser agent on a simulated site drives the browser against site-server
-        # instead of routing in-process tools through a world door or MCP endpoint. Do not set
+    if browser_only or no_world_tools:
+        # A zero-tool browser agent on a simulated site or a DB-less materialized agent
+        # runs without routing in-process tools through a world door or MCP endpoint. Do not set
         # ALK_WORLD_DOOR_* so require_world_door never waits for a door mark that will not come.
         control = control.model_copy(
             update={
@@ -4128,6 +4151,183 @@ def _compose_benchmark_bundle(
     return bundle
 
 
+def _declares_per_user_isolation(
+    manifest: RunManifestV1,
+    job: Any,
+    *,
+    require_isolation: bool = False,
+) -> bool:
+    """Return True iff the release manifest, job metadata, or caller explicitly declares per-user isolation."""
+    if require_isolation:
+        return True
+    if str(getattr(manifest, "isolation", None) or "").strip().lower() == "per_user":
+        return True
+    runtime_iso = getattr(getattr(manifest, "runtime", None), "isolation", None)
+    if str(runtime_iso or "").strip().lower() == "per_user":
+        return True
+    meta = getattr(job, "metadata", None)
+    if isinstance(meta, Mapping):
+        if str(meta.get("isolation") or "").strip().lower() == "per_user":
+            return True
+        if meta.get("require_isolation") is True:
+            return True
+    return False
+
+
+def _hybrid_world_seed_sql(
+    suite_root: Path,
+    included_entries: Sequence[Any],
+    mat_config: Mapping[str, Any],
+) -> str:
+    """Collect or synthesize hybrid world seed SQL for ``included_entries`` without leaking private GT."""
+    chunks: list[str] = []
+    for entry in sorted(included_entries, key=lambda e: str(e.key)):
+        per_seed = suite_root / entry.path / _HYBRID_WORLD_SEED_FILE
+        if per_seed.is_file() and not per_seed.is_symlink():
+            text = per_seed.read_text(encoding="utf-8").strip()
+            if text:
+                chunks.append(text)
+    if chunks:
+        return "\n\n".join(chunks) + "\n"
+
+    combined_seed = suite_root / _HYBRID_WORLD_SEED_FILE
+    if combined_seed.is_file() and not combined_seed.is_symlink():
+        text = combined_seed.read_text(encoding="utf-8").strip()
+        if text:
+            return text + "\n"
+
+    world_bindings = mat_config.get("world_bindings")
+    if isinstance(world_bindings, Mapping) and world_bindings.get("tables"):
+        from .design.materialization import (
+            _extract_scenario_facts_from_gt,
+            generate_hybrid_world_seed_sql,
+        )
+
+        generated_chunks: list[str] = []
+        for entry in sorted(included_entries, key=lambda e: str(e.key)):
+            gt_path = suite_root / _MATERIALIZED_PRIVATE_GT_DIR / f"{entry.key}.json"
+            gt_doc: dict[str, Any] = {}
+            if gt_path.is_file() and not gt_path.is_symlink():
+                raw_gt = _read_json(gt_path, "suite_runtime_unproved")
+                if isinstance(raw_gt, Mapping):
+                    gt_doc = dict(raw_gt)
+            spec_path = suite_root / "private" / "specs" / f"{entry.key}.json"
+            spec_facts: Mapping[str, Any] | None = None
+            if spec_path.is_file() and not spec_path.is_symlink():
+                raw_spec = _read_json(spec_path, "suite_runtime_unproved")
+                if isinstance(raw_spec, Mapping) and isinstance(
+                    raw_spec.get("scenario_facts"), Mapping
+                ):
+                    spec_facts = raw_spec["scenario_facts"]
+            facts = _extract_scenario_facts_from_gt(gt_doc, spec_facts)
+            if facts:
+                sql = generate_hybrid_world_seed_sql(
+                    facts, world_bindings, scenario_key=str(entry.key)
+                ).strip()
+                if sql:
+                    generated_chunks.append(sql)
+        if generated_chunks:
+            return "\n\n".join(generated_chunks) + "\n"
+    return ""
+
+
+def _apply_materialized_overlay(
+    staging: Path,
+    suite_root: Path,
+    suite: SuiteReleaseV1,
+    *,
+    included_entries: Sequence[Any],
+    mat_config: Mapping[str, Any],
+) -> tuple[list[str], dict[str, Any]]:
+    """Overlay materialized assets, private sealed ground truth, and config onto ``staging``.
+
+    Enforces INV-2: strips any stray ``ground_truth.json`` from ``scenarios/``, copies
+    controller-only ``private/ground_truth/<key>.json`` (plus optional ``private/specs`` and
+    ``private/checks``) for ``included_entries`` only, relocates deterministic scenario check
+    sources into ``private/checks/`` (stripping inline check bodies from ``sub_goals.json``),
+    and locks ``private/`` and ``scenarios/`` to owner-only ``0700``/``0600`` permissions.
+    """
+    from .bundle_author_v2 import (
+        _strip_private_check_sources_from_catalogue,
+        relocate_private_checks,
+    )
+
+    scenarios_dir = staging / SCENARIOS
+    if scenarios_dir.is_dir():
+        for stray in scenarios_dir.rglob("ground_truth.json"):
+            stray.unlink(missing_ok=True)
+        for stray_spec in scenarios_dir.rglob("materialization_spec.private.json"):
+            stray_spec.unlink(missing_ok=True)
+
+    private_gt_dest = staging / _MATERIALIZED_PRIVATE_GT_DIR
+    private_gt_dest.mkdir(parents=True, exist_ok=True)
+    for entry in included_entries:
+        src_gt = suite_root / _MATERIALIZED_PRIVATE_GT_DIR / f"{entry.key}.json"
+        if src_gt.is_symlink() or not src_gt.is_file():
+            raise ReleaseError(
+                "suite_runtime_unproved",
+                f"{suite.name}: private ground truth missing for {entry.key!r}",
+            )
+        shutil.copyfile(src_gt, private_gt_dest / f"{entry.key}.json")
+
+        src_spec = suite_root / "private" / "specs" / f"{entry.key}.json"
+        if not src_spec.is_symlink() and src_spec.is_file():
+            spec_dest = staging / "private" / "specs"
+            spec_dest.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_spec, spec_dest / f"{entry.key}.json")
+
+    src_checks = suite_root / "private" / "checks"
+    if not src_checks.is_symlink() and src_checks.is_dir():
+        _copy_tree_no_symlinks(
+            src_checks,
+            staging / "private" / "checks",
+            root_for_rel=suite_root,
+            error_code="suite_runtime_unproved",
+            skip_stray=True,
+        )
+
+    # Relocate any deterministic scenario check sources out of agent-visible `scenarios/`
+    # into controller-only `private/checks/<scenario_key>/<check>.py` (0700/0600).
+    relocate_private_checks(staging)
+
+    _restrict_tree_permissions(staging / "private")
+    if scenarios_dir.is_dir():
+        _restrict_tree_permissions(scenarios_dir)
+
+    for name in (
+        _MATERIALIZED_CONFIG,
+        _CALIBRATION_FILE,
+        SUB_GOALS,
+        SPLITS,
+        PROVISION,
+        PROOFS,
+        "simulator_prompt.md",
+    ):
+        src_doc = suite_root / name
+        dest_doc = staging / name
+        if src_doc.is_file() and not src_doc.is_symlink() and not dest_doc.exists():
+            shutil.copyfile(src_doc, dest_doc)
+
+    # Strip inline Python check bodies from `sub_goals.json` once checks live under `private/checks/`.
+    if (staging / "private" / "checks").is_dir() and (staging / SUB_GOALS).is_file():
+        _strip_private_check_sources_from_catalogue(staging / SUB_GOALS)
+
+    extra_adopted = [_MATERIALIZED_CONFIG]
+    if (staging / _CALIBRATION_FILE).is_file():
+        extra_adopted.append(_CALIBRATION_FILE)
+    if (staging / SUB_GOALS).is_file():
+        extra_adopted.append(SUB_GOALS)
+
+    overlay_metadata: dict[str, Any] = {
+        "materialized_suite": True,
+        "materialization_modality": str(mat_config.get("modality") or ""),
+        "materialization_domain": str(mat_config.get("domain") or ""),
+    }
+    if (staging / "private" / "checks").is_dir():
+        overlay_metadata["private_checks"] = True
+    return extra_adopted, overlay_metadata
+
+
 def _compose_materialized_bundle(
     suite_root: Path,
     suite: SuiteReleaseV1,
@@ -4138,12 +4338,21 @@ def _compose_materialized_bundle(
     excluded: Mapping[str, str],
     left_out: set[str],
     output: Path,
+    job: Any = None,
+    code_agent: Mapping[str, Any] | None = None,
+    source: str | Path | None = None,
+    require_isolation: bool = False,
 ) -> Any:
     """Compose a zero-Postgres sealed v2 bundle for a materialized synthetic-modality suite.
 
     Preserves scenario media files, prompts, verifier IDs, and ``materialization_config.json``
     while keeping sealed ``private/ground_truth/<key>.json`` isolated under owner-only
     permissions (INV-2: zero raw ground truth inside ``scenarios/``).
+
+    Pure ``hosted_agent`` suites compose as ``RuntimeKindV2.EXTERNAL`` with ``processes=[]``.
+    Code-agent suites require ``isolation: "per_user"`` (or ``require_isolation=True``) and
+    compose as ``RuntimeKindV2.PROCESS`` with ``processes=[agent_process]`` and
+    ``observation_only=True``.
     """
     from .bundle_v2 import (
         BUNDLE_V2_MANIFEST,
@@ -4151,24 +4360,67 @@ def _compose_materialized_bundle(
         BundleProvenanceV2,
         BundleRuntimeV2,
         EnvironmentBundleV2,
+        EvidenceSeam,
         RuntimeKindV2,
         seal_bundle_v2,
     )
 
     normalized_connector = connector.strip().lower()
-    if normalized_connector != HOSTED_AGENT or binding.agent.connector != HOSTED_AGENT:
-        raise ReleaseError(
-            "materialized_requires_hosted_agent",
-            f"{suite.name}: materialized suites require connector {HOSTED_AGENT!r}, "
-            f"got job connector {normalized_connector!r} / binding connector "
-            f"{binding.agent.connector!r}",
-        )
+    is_hosted = (
+        normalized_connector == HOSTED_AGENT
+        and binding.agent.connector == HOSTED_AGENT
+        and code_agent is None
+    )
+    declares_per_user = _declares_per_user_isolation(
+        manifest, job, require_isolation=require_isolation
+    )
+    is_container_agent = bool(
+        isinstance(getattr(job, "metadata", None), Mapping)
+        and job.metadata.get("container_agent")
+    )
+    if not is_hosted:
+        if code_agent is not None or is_container_agent or normalized_connector == MCP_CLIENT:
+            if not declares_per_user:
+                raise ReleaseError(
+                    "materialized_code_agent_requires_isolation",
+                    f"{suite.name}: code/container agents on materialized suites require "
+                    "per_user isolation (declare isolation='per_user' or require_isolation=True)",
+                )
+        elif not (normalized_connector in HTTP_CHAT_CONNECTORS and declares_per_user):
+            raise ReleaseError(
+                "materialized_requires_hosted_agent",
+                f"{suite.name}: materialized suites require connector {HOSTED_AGENT!r}, "
+                f"got job connector {normalized_connector!r} / binding connector "
+                f"{binding.agent.connector!r}",
+            )
 
     mat_config = _require_materialized_proof(suite_root, suite)
     included_entries = [
         entry for entry in suite.scenarios if entry.key not in excluded
     ]
-    modality = "chat" if connector in CHAT_CONNECTORS else "voice"
+    modality = "chat" if normalized_connector in CHAT_CONNECTORS else "voice"
+
+    agent_processes: list[Any] = []
+    agent_capabilities: dict[str, Any] = {}
+    agent_readiness: list[Any] = []
+    contract_runtime: Mapping[str, Any] | None = None
+    if code_agent is not None:
+        if source is None:
+            raise ReleaseError(
+                "compose_job_invalid",
+                "a code agent is run from its source; pass --source",
+            )
+        agent_process, agent_capabilities, agent_readiness = _code_agent_process(
+            Path(source),
+            job,
+            code_agent,
+            agent_tools=(),
+            no_world_tools=True,
+            depends_on=(),
+        )
+        agent_processes = [agent_process]
+        contract_runtime = code_agent["runtime"]
+
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
     try:
@@ -4182,39 +4434,17 @@ def _compose_materialized_bundle(
                 or name == "ground_truth.json"
             ],
         )
-        # INV-2 belt-and-suspenders: guarantee zero raw ground_truth.json under scenarios/.
-        for stray in (staging / SCENARIOS).rglob("ground_truth.json"):
-            stray.unlink(missing_ok=True)
-
-        # Copy controller-only private sealed ground truth for included scenarios ONLY,
-        # locked to owner-only permissions (0700 dir / 0600 files).
-        private_gt_dest = staging / _MATERIALIZED_PRIVATE_GT_DIR
-        private_gt_dest.mkdir(parents=True, exist_ok=True)
-        for entry in included_entries:
-            src_gt = suite_root / _MATERIALIZED_PRIVATE_GT_DIR / f"{entry.key}.json"
-            if src_gt.is_symlink() or not src_gt.is_file():
-                raise ReleaseError(
-                    "suite_runtime_unproved",
-                    f"{suite.name}: private ground truth missing for {entry.key!r}",
-                )
-            shutil.copyfile(src_gt, private_gt_dest / f"{entry.key}.json")
-        _restrict_tree_permissions(staging / "private")
-
-        for name in (
-            _MATERIALIZED_CONFIG,
-            SUB_GOALS,
-            SPLITS,
-            PROVISION,
-            PROOFS,
-            "simulator_prompt.md",
-        ):
-            src_doc = suite_root / name
-            if src_doc.is_file() and not src_doc.is_symlink():
-                shutil.copyfile(src_doc, staging / name)
+        extra_adopted, overlay_metadata = _apply_materialized_overlay(
+            staging,
+            suite_root,
+            suite,
+            included_entries=included_entries,
+            mat_config=mat_config,
+        )
 
         (staging / "contract.json").write_text(
             json.dumps(
-                _contract(suite.name, modality, [], None),
+                _contract(suite.name, modality, [], contract_runtime),
                 indent=2,
                 sort_keys=True,
             )
@@ -4222,19 +4452,34 @@ def _compose_materialized_bundle(
             encoding="utf-8",
         )
 
-        adopted = ["scenarios/", _MATERIALIZED_CONFIG]
-        if (staging / SUB_GOALS).is_file():
-            adopted.append(SUB_GOALS)
+        adopted = ["scenarios/", *extra_adopted]
+        runtime_spec = (
+            BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.TOOL_TRACE,
+                control_service=agent_processes[0].name,
+            )
+            if agent_processes
+            else BundleRuntimeV2(kind=RuntimeKindV2.EXTERNAL)
+        )
+        extra_meta: dict[str, Any] = {
+            **overlay_metadata,
+            "observation_only": True,
+        }
+        if code_agent is not None and isinstance(code_agent.get("media_input"), Mapping):
+            extra_meta["media_input"] = dict(code_agent["media_input"])
+        if normalized_connector in HTTP_CHAT_CONNECTORS:
+            extra_meta["provider_connect_only"] = {"connector": normalized_connector}
 
         bundle = EnvironmentBundleV2(
             schema_version=BUNDLE_V2_SCHEMA_VERSION,
             digest=_UNSEALED,
             name=suite.name,
-            runtime=BundleRuntimeV2(kind=RuntimeKindV2.EXTERNAL),
-            processes=[],
+            runtime=runtime_spec,
+            processes=agent_processes,
             seed=None,
-            capabilities={},
-            readiness=[],
+            capabilities=agent_capabilities,
+            readiness=agent_readiness,
             files=list_files(staging, BUNDLE_V2_MANIFEST),
             provenance=BundleProvenanceV2(
                 source_kind="release",
@@ -4245,9 +4490,7 @@ def _compose_materialized_bundle(
                 generated_files=[BUNDLE_V2_MANIFEST, "contract.json"],
             ),
             metadata={
-                "materialized_suite": True,
-                "materialization_modality": str(mat_config.get("modality") or ""),
-                "materialization_domain": str(mat_config.get("domain") or ""),
+                **extra_meta,
                 "release": {
                     "run_manifest": manifest.digest,
                     "environment": [ref.digest for ref in manifest.environment],
@@ -4280,6 +4523,7 @@ def compose_bundle(
     interpreter: str = sys.executable,
     binding_proof_path: str | Path | None = None,
     source: str | Path | None = None,
+    require_isolation: bool = False,
 ) -> Any:
     """Verify a run's delivered releases and write the sealed v2 bundle the guest runs.
 
@@ -4464,21 +4708,50 @@ def compose_bundle(
     if output.exists():
         raise ReleaseError("compose_output_exists", str(output))
 
-    if _is_materialized_suite_dir(suite_root):
-        return _compose_materialized_bundle(
-            suite_root,
-            suite,
-            manifest=manifest,
-            binding=binding,
-            connector=connector,
-            excluded=excluded,
-            left_out=left_out,
-            output=output,
-        )
-
     world_root = directories[-1]
     site = load_site_manifest(world_root)
     tools = load_tools(world_root)
+    is_materialized_suite = _is_materialized_suite_dir(suite_root)
+    has_world_surface = bool(tools) or site is not None
+    mat_config: dict[str, Any] | None = None
+    if is_materialized_suite:
+        if not has_world_surface:
+            return _compose_materialized_bundle(
+                suite_root,
+                suite,
+                manifest=manifest,
+                binding=binding,
+                connector=connector,
+                excluded=excluded,
+                left_out=left_out,
+                output=output,
+                job=job,
+                code_agent=code_agent,
+                source=source,
+                require_isolation=require_isolation,
+            )
+        # Hybrid world + materialized suite: enforce INV-2 compose gate before proceeding
+        # down the normal Postgres/world-tool compose path with a materialized overlay.
+        declares_per_user = _declares_per_user_isolation(
+            manifest, job, require_isolation=require_isolation
+        )
+        is_container_agent = bool((job.metadata or {}).get("container_agent"))
+        if not hosted:
+            if code_agent is not None or is_container_agent or declared:
+                if not declares_per_user:
+                    raise ReleaseError(
+                        "materialized_code_agent_requires_isolation",
+                        f"{suite.name}: code/container agents on materialized suites require "
+                        "per_user isolation (declare isolation='per_user' or require_isolation=True)",
+                    )
+            elif not (http_chat and declares_per_user):
+                raise ReleaseError(
+                    "materialized_requires_hosted_agent",
+                    f"{suite.name}: materialized suites require connector {HOSTED_AGENT!r}, "
+                    f"got job connector {connector!r} / binding connector "
+                    f"{binding.agent.connector!r}",
+                )
+        mat_config = _require_materialized_proof(suite_root, suite)
     browser_only_site = site is not None and declared and not declared_tools
     if browser_only_site:
         agent_tools: list[Any] = []
@@ -4633,10 +4906,33 @@ def compose_bundle(
         )
         seed = staging / "seed"
         seed.mkdir()
-        (seed / "world.sql").write_text(
-            world_seed_sql(world_root, suite.policy_profile), encoding="utf-8"
-        )
+        base_seed_sql = world_seed_sql(world_root, suite.policy_profile)
         migrations = ["seed/world.sql"]
+        overlay_adopted: list[str] = []
+        overlay_metadata: dict[str, Any] = {}
+        if mat_config is not None:
+            included_entries = [
+                entry for entry in suite.scenarios if entry.key not in excluded
+            ]
+            hybrid_sql = _hybrid_world_seed_sql(
+                suite_root, included_entries, mat_config
+            )
+            if hybrid_sql:
+                base_seed_sql = base_seed_sql.rstrip("\n") + "\n\n" + hybrid_sql
+            overlay_adopted, overlay_metadata = _apply_materialized_overlay(
+                staging,
+                suite_root,
+                suite,
+                included_entries=included_entries,
+                mat_config=mat_config,
+            )
+            if hybrid_sql:
+                overlay_metadata["hybrid_world_seed"] = True
+            if code_agent is not None and isinstance(
+                code_agent.get("media_input"), Mapping
+            ):
+                overlay_metadata["media_input"] = dict(code_agent["media_input"])
+        (seed / "world.sql").write_text(base_seed_sql, encoding="utf-8")
         bundle = EnvironmentBundleV2(
             schema_version=BUNDLE_V2_SCHEMA_VERSION,
             digest=_UNSEALED,
@@ -4695,7 +4991,13 @@ def compose_bundle(
                 source_digest=manifest.digest.removeprefix("sha256:"),
                 generator="fi.alk.harness.releases",
                 generator_version="1",
-                adopted_files=["scenarios/", SUB_GOALS, "handlers/", "seed/world.sql"],
+                adopted_files=[
+                    "scenarios/",
+                    SUB_GOALS,
+                    "handlers/",
+                    "seed/world.sql",
+                    *(name for name in overlay_adopted if name != SUB_GOALS),
+                ],
                 generated_files=[
                     BUNDLE_V2_MANIFEST,
                     "contract.json",
@@ -4703,6 +5005,7 @@ def compose_bundle(
                 ],
             ),
             metadata={
+                **overlay_metadata,
                 **(
                     {"provider_connect_only": {"connector": connector}}
                     if http_chat

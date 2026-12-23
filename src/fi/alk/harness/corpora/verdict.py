@@ -2650,6 +2650,21 @@ VERIFIER_REGISTRY: dict[str, Verifier] = {
     "synthetic_dispatch.v1": synthetic_dispatch_verifier,
 }
 
+# Register modular Wave 1 verifiers after core helpers & VERIFIER_REGISTRY are defined
+# (avoids circular imports since these modules reuse core helpers from this module).
+from ._verdict_speech import spoken_entities_verifier  # noqa: E402
+from ._verdict_sqlfix import sqlfix_result_verifier  # noqa: E402
+from ._verdict_vqa import bbox_grounding_verifier, table_qa_verifier  # noqa: E402
+
+VERIFIER_REGISTRY.update(
+    {
+        "spoken_entities.v1": spoken_entities_verifier,
+        "bbox_grounding.v1": bbox_grounding_verifier,
+        "table_qa.v1": table_qa_verifier,
+        "sqlfix_result.v1": sqlfix_result_verifier,
+    }
+)
+
 
 def resolve_verifier(verifier_id: str | None) -> Verifier:
     """Resolve a sealed ``verifier_id`` string into its corpus :data:`Verifier` callable.
@@ -2688,6 +2703,7 @@ __all__ = [
     "Verifier",
     "_transliterate_devanagari",
     "asr_verifier",
+    "bbox_grounding_verifier",
     "descriptive_vqa_verifier",
     "document_fields_verifier",
     "document_fields_with_damage_verifier",
@@ -2707,8 +2723,11 @@ __all__ = [
     "numeric_answer_verifier",
     "ocr_cer_verifier",
     "resolve_verifier",
+    "spoken_entities_verifier",
+    "sqlfix_result_verifier",
     "street_geolocation_verifier",
     "synthetic_dispatch_verifier",
+    "table_qa_verifier",
     "text_error_rate",
     "verifier_id_of",
 ]

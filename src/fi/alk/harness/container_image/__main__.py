@@ -15,6 +15,7 @@ import argparse
 import base64
 import json
 import os
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -139,7 +140,11 @@ def _atomic_write_json(output_path: Path, payload: Mapping[str, Any]) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
-def execute_request(raw_bytes: bytes) -> dict[str, Any]:
+def execute_request(
+    raw_bytes: bytes,
+    *,
+    purpose: str | None = None,
+) -> dict[str, Any]:
     """Parse and execute a ``container-image.request.v1`` JSON payload."""
     if len(raw_bytes) > _MAX_REQUEST_BYTES:
         return _error_envelope(
@@ -250,9 +255,25 @@ def execute_request(raw_bytes: bytes) -> dict[str, Any]:
                 )
 
             runtime = req.get("runtime", AUTO_RUNTIME)
+            resolved_purpose = (
+                purpose if purpose is not None else req.get("purpose", "world")
+            )
+            if resolved_purpose not in ("world", "agent"):
+                return _error_envelope(
+                    operation=operation,
+                    code="invalid_request",
+                    message=(
+                        f"unsupported purpose {resolved_purpose!r}; "
+                        "expected 'world' or 'agent'"
+                    ),
+                    stage="resolve_digest",
+                    registry_auth=registry_auth,
+                    extra_secrets=extra_secrets,
+                )
             inspection = inspect_container_image(
                 image_ref=raw_image_ref,
                 runtime=runtime,
+                purpose=resolved_purpose,
                 registry_auth=registry_auth,
                 supplied_openapi_spec=req.get("supplied_openapi_spec"),
                 supplied_mcp_tools=req.get("supplied_mcp_tools"),
@@ -350,7 +371,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         required=True,
         help="Path where container-image.response.v1 JSON will be atomically written.",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--purpose",
+        choices=("world", "agent"),
+        default="world",
+        help="Container image inspection purpose ('world' or 'agent', default 'world').",
+    )
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    purpose_explicit = any(
+        arg == "--purpose" or arg.startswith("--purpose=") for arg in raw_argv
+    )
+    args = parser.parse_args(raw_argv)
 
     request_path = Path(args.request)
     output_path = Path(args.output)
@@ -375,7 +406,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             message=read_error or "failed reading request file",
         )
     else:
-        response = execute_request(raw_bytes)
+        response = execute_request(
+            raw_bytes,
+            purpose=args.purpose if purpose_explicit else None,
+        )
 
     _atomic_write_json(output_path, response)
     return 0 if response.get("ok") is True else 1

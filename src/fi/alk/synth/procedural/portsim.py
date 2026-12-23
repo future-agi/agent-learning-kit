@@ -62,7 +62,7 @@ PORTSIM_TIER_PRESETS: dict[str, dict[str, Any]] = {
         "congestion": 0.68,
         "storm_windows_range": (1, 1),
         "closed_blocks": 1,
-        "crane_outages": 0,
+        "crane_outages": 1,
         "priority_fraction": 0.30,
     },
     "hard": {
@@ -70,7 +70,7 @@ PORTSIM_TIER_PRESETS: dict[str, dict[str, Any]] = {
         "congestion": 0.72,
         "storm_windows_range": (2, 3),
         "closed_blocks": 2,
-        "crane_outages": 0,
+        "crane_outages": 2,
         "priority_fraction": 0.35,
     },
 }
@@ -150,6 +150,65 @@ def _sample_int_or_range(
     return val
 
 
+def _normalize_closed_blocks_spec(
+    raw_spec: Any,
+    *,
+    first_section: int,
+    last_section: int,
+    alongside_end: int,
+) -> list[tuple[int, int, int]]:
+    """Normalize explicit ``[(berth, t0, t1)]`` or mapping specs into validated section blocks."""
+    out: list[tuple[int, int, int]] = []
+    n_berths = last_section - first_section + 1
+    for item in raw_spec:
+        if isinstance(item, Mapping):
+            raw_b = item.get("berth", item.get("section", item.get("first")))
+            if raw_b is None:
+                raise ValueError(f"closed_blocks mapping missing berth/section: {item!r}")
+            t0 = int(item.get("start", item.get("t0", 0)))
+            t1 = int(item.get("end", item.get("t1", 0)))
+        elif isinstance(item, (tuple, list)) and len(item) == 3:
+            raw_b, t0, t1 = item[0], int(item[1]), int(item[2])
+        else:
+            raise ValueError(
+                f"closed_blocks entries must be (berth, t0, t1) tuples or mappings, got {item!r}"
+            )
+        if isinstance(raw_b, str) and raw_b.strip().upper().startswith("S"):
+            b_int = int(raw_b.strip()[1:])
+        else:
+            b_int = int(raw_b)
+        if first_section <= b_int <= last_section:
+            sec = b_int
+        elif 0 <= b_int < n_berths:
+            sec = first_section + b_int
+        else:
+            raise ValueError(
+                f"closed_blocks berth {raw_b!r} out of range for quay sections "
+                f"{first_section}..{last_section} (or 0..{n_berths - 1})"
+            )
+        if t1 <= t0 or t0 < 0:
+            raise ValueError(f"invalid closed_blocks window ({t0}, {t1}); require 0 <= t0 < t1")
+        # Avoid overlapping the initial alongside block on first_section [0, alongside_end).
+        if sec == first_section and t0 < alongside_end:
+            t0 = alongside_end
+            if t1 <= t0:
+                t1 = t0 + 4
+        out.append((sec, t0, t1))
+    return out
+
+
+def _ship_crane_bounds(length_m: float, *, crane_breakdown_active: bool) -> tuple[int, int, int]:
+    """Return ``(min_cranes, max_cranes, std_cranes)`` in 1..4."""
+    if not crane_breakdown_active:
+        max_c = 2 if length_m < 220.0 else 3 if length_m < 300.0 else 4
+        return 1, max_c, 1
+    if length_m < 195.0:
+        return 1, 2, 1
+    if length_m < 285.0:
+        return 2, 3, 2
+    return 3, 4, 3
+
+
 def build_procedural_portsim_task(
     task_id: str,
     *,
@@ -161,6 +220,13 @@ def build_procedural_portsim_task(
     vessels: int | Sequence[int] | None = None,
     congestion: float | None = None,
     storm_windows: int | Sequence[int] | None = None,
+    crane_breakdown: bool | int | Sequence[Mapping[str, Any]] | None = None,
+    crane_pool: int | None = None,
+    closed_blocks: int | bool | Sequence[tuple[int, int, int] | Mapping[str, Any]] | None = None,
+    berth_closure: int | bool | Sequence[tuple[int, int, int] | Mapping[str, Any]] | None = None,
+    urgent_cargo: bool | int = False,
+    priority_diversion: bool | int = False,
+    tight_turnaround: bool | float = False,
 ) -> BerthTask:
     """Build one seeded, self-consistent discrete-berth ``BerthTask`` matching ``PortSimWorld``.
 
@@ -169,13 +235,13 @@ def build_procedural_portsim_task(
     - Discrete 1-section berths (``sections=1`` per vessel, ``n_berths`` discrete berths on
       ``first_section..first_section + n_berths - 1``) so 2D quay no-overlap is identical to
       ``PortSimWorld`` per-berth no-overlap and ``closed_blocks`` checks.
-    - ``due = arrival + handling``, ``planned_section = None``, ``berth_deadline = None``,
-      ``workload = None``, ``min_cranes = max_cranes = std_cranes = 1`` so CP-SAT objective
-      ``sum(weight * (departure - due))`` equals ``PortSimWorld`` ``charged_cost``
-      ``sum(weight * ((start_h - eta) + (eff_end - raw_end)))`` identically.
-    - Non-binding ``crane_pool`` with empty ``crane_outages`` and no ``max_moves_per_hour``
-      so ``berth_solver`` enforces ``no_moves`` storm windows identically to ``PortSimWorld``
-      without adding constraints that ``PortSimWorld`` does not grade.
+    - ``due = arrival + handling``, ``planned_section = None``, ``workload = None``,
+      with ``min_cranes``/``max_cranes`` in 1..4 and real quay-wide ``crane_pool`` +
+      ``crane_outages`` cumulative capacity constraints.
+    - When ``tight_turnaround`` is active, sets ``berth_deadline = arrival + handling + slack``
+      (``slack in [0.0, 0.3] * handling``) with ``deadline_penalty > 0`` and
+      ``rules["deadline_on_departure"] = True`` so CP-SAT and ``PortSimWorld`` charge the
+      exact same departure-deadline penalty.
     """
     preset = PORTSIM_TIER_PRESETS[tier]
     rng = random.Random(task_seed)
@@ -197,6 +263,26 @@ def build_procedural_portsim_task(
         name="storm_windows",
         min_value=0,
     )
+
+    # Resolve crane_breakdown configuration.
+    explicit_outages: list[dict[str, Any]] | None = None
+    if crane_breakdown is None:
+        n_crane_outages = int(preset.get("crane_outages", 0))
+        crane_breakdown_active = False
+    elif isinstance(crane_breakdown, bool):
+        crane_breakdown_active = crane_breakdown
+        n_crane_outages = max(1, int(preset.get("crane_outages", 1))) if crane_breakdown else 0
+    elif isinstance(crane_breakdown, int):
+        if crane_breakdown < 0:
+            raise ValueError(f"crane_breakdown must be >= 0, got {crane_breakdown}")
+        crane_breakdown_active = crane_breakdown > 0
+        n_crane_outages = int(crane_breakdown)
+    elif isinstance(crane_breakdown, Sequence) and not isinstance(crane_breakdown, (str, bytes)):
+        explicit_outages = [dict(o) for o in crane_breakdown]
+        crane_breakdown_active = len(explicit_outages) > 0
+        n_crane_outages = len(explicit_outages)
+    else:
+        raise ValueError(f"invalid crane_breakdown value: {crane_breakdown!r}")
 
     # Generate ship specs first so horizon span scales accurately with berth congestion.
     raw_specs: list[dict[str, Any]] = []
@@ -221,15 +307,19 @@ def build_procedural_portsim_task(
     ships: list[Ship] = []
     for sid, (arr, spec_d) in enumerate(zip(arrivals, raw_specs, strict=True)):
         handling = int(spec_d["handling"])
+        length_m = float(spec_d["length_m"])
         is_priority = rng.random() < float(preset["priority_fraction"])
         weight = rng.choice((2, 3)) if is_priority else 1
         prefix = _VESSEL_PREFIXES[(sid + rng.randint(0, len(_VESSEL_PREFIXES) - 1)) % len(_VESSEL_PREFIXES)]
+        min_c, max_c, std_c = _ship_crane_bounds(
+            length_m, crane_breakdown_active=crane_breakdown_active
+        )
         ships.append(
             Ship(
                 id=sid,
                 name=f"MV {prefix} {100 + sid}",
                 imo=f"9{rng.randint(100000, 999999)}",
-                length_m=float(spec_d["length_m"]),
+                length_m=length_m,
                 sections=1,
                 arrival=arr,
                 handling=handling,
@@ -238,12 +328,12 @@ def build_procedural_portsim_task(
                 due=arr + handling,
                 from_port=rng.choice(_ORIGIN_PORTS),
                 to_port=rng.choice(_DEST_PORTS),
-                beam_m=round(float(spec_d["length_m"]) * 0.14, 1),
+                beam_m=round(length_m * 0.14, 1),
                 draught_m=round(rng.uniform(9.5, 14.5), 1),
                 workload=None,
-                min_cranes=1,
-                max_cranes=1,
-                std_cranes=1,
+                min_cranes=min_c,
+                max_cranes=max_c,
+                std_cranes=std_c,
                 weight=weight,
                 berth_deadline=None,
                 deadline_penalty=0,
@@ -268,34 +358,143 @@ def build_procedural_portsim_task(
         )
     )
 
-    # Closed maintenance blocks for medium/hard tiers (distinct discrete berths so
-    # blocks never overlap one another in AddNoOverlap2D).
-    n_closed = min(int(preset["closed_blocks"]), max(0, n_berths - 1))
-    closed_berths = rng.sample(range(first_section + 1, last_section + 1), k=n_closed)
-    for b_idx, b_sec in enumerate(closed_berths):
-        b_start = rng.randint(max(6, nominal_span // 5), max(12, int(nominal_span * 0.75)))
-        b_end = b_start + rng.randint(5, 10)
-        blocks.append(
-            Block(
-                first=b_sec,
-                last=b_sec,
-                start=b_start,
-                end=b_end,
-                kind="closed",
-                label=f"Berth S{b_sec} maintenance block {b_idx + 1}",
-                cranes=0,
+    # Priority diversion / urgent cargo: elevate weights and apply a mid-horizon ETA diversion shift.
+    eff_urgent = urgent_cargo if urgent_cargo else priority_diversion
+    if eff_urgent and ships:
+        ships[0].weight = max(int(ships[0].weight), 4)
+        n_divert = int(eff_urgent) if (isinstance(eff_urgent, int) and not isinstance(eff_urgent, bool)) else 1
+        n_divert = max(1, min(n_divert, len(ships)))
+        mid_start = len(ships) // 2
+        diverted_indices = [
+            (mid_start + offset) % len(ships) for offset in range(n_divert)
+        ]
+        # Shift diverted vessel(s) into the early congested peak while elevating priority weight.
+        peak_hour = ships[min(len(ships) - 1, max(0, len(ships) // 3))].arrival
+        for d_idx in diverted_indices:
+            sh = ships[d_idx]
+            orig_arr = sh.arrival
+            sh.weight = max(int(sh.weight), 5)
+            diverted_arr = max(2, min(orig_arr, peak_hour))
+            if diverted_arr == orig_arr and orig_arr > 4:
+                diverted_arr = max(2, orig_arr - rng.randint(2, 5))
+            sh.arrival = diverted_arr
+            sh.due = diverted_arr + sh.handling
+            notices.append(
+                f"Priority diversion: urgent cargo vessel {sh.name} (S{sh.id}) "
+                f"diverted from ETA hour {orig_arr} to hour {diverted_arr} (weight={sh.weight})."
             )
+            disruptions.append(
+                {
+                    "kind": "priority_diversion",
+                    "ship_id": sh.id,
+                    "original_arrival": orig_arr,
+                    "diverted_arrival": diverted_arr,
+                    "weight": sh.weight,
+                }
+            )
+
+    # Configurable berth closures: supports None (preset), bool, int, or explicit [(berth, t0, t1)].
+    closure_override = closed_blocks if closed_blocks is not None else berth_closure
+    if closure_override is None:
+        n_closed = min(int(preset["closed_blocks"]), max(0, n_berths - 1))
+        explicit_closures: list[tuple[int, int, int]] | None = None
+    elif isinstance(closure_override, bool):
+        n_closed = min(max(1, int(preset["closed_blocks"])), max(0, n_berths - 1)) if closure_override else 0
+        explicit_closures = None
+    elif isinstance(closure_override, int):
+        if closure_override < 0:
+            raise ValueError(f"closed_blocks must be >= 0, got {closure_override}")
+        n_closed = min(int(closure_override), max(0, n_berths - 1))
+        explicit_closures = None
+    elif isinstance(closure_override, Sequence) and not isinstance(closure_override, (str, bytes)):
+        explicit_closures = _normalize_closed_blocks_spec(
+            closure_override,
+            first_section=first_section,
+            last_section=last_section,
+            alongside_end=alongside_end,
         )
+        n_closed = len(explicit_closures)
+    else:
+        raise ValueError(f"invalid closed_blocks / berth_closure spec: {closure_override!r}")
+
+    if explicit_closures is not None:
+        for b_idx, (b_sec, b_start, b_end) in enumerate(explicit_closures):
+            blocks.append(
+                Block(
+                    first=b_sec,
+                    last=b_sec,
+                    start=b_start,
+                    end=b_end,
+                    kind="closed",
+                    label=f"Berth S{b_sec} maintenance block {b_idx + 1}",
+                    cranes=0,
+                )
+            )
+            notices.append(
+                f"Berth S{b_sec} closed for maintenance hours {b_start}-{b_end}."
+            )
+            disruptions.append(
+                {
+                    "kind": "closure",
+                    "first": b_sec,
+                    "last": b_sec,
+                    "start": b_start,
+                    "end": b_end,
+                }
+            )
+    elif n_closed > 0:
+        closed_berths = rng.sample(range(first_section + 1, last_section + 1), k=n_closed)
+        for b_idx, b_sec in enumerate(closed_berths):
+            b_start = rng.randint(max(6, nominal_span // 5), max(12, int(nominal_span * 0.75)))
+            b_end = b_start + rng.randint(5, 10)
+            blocks.append(
+                Block(
+                    first=b_sec,
+                    last=b_sec,
+                    start=b_start,
+                    end=b_end,
+                    kind="closed",
+                    label=f"Berth S{b_sec} maintenance block {b_idx + 1}",
+                    cranes=0,
+                )
+            )
+            notices.append(
+                f"Berth S{b_sec} closed for maintenance hours {b_start}-{b_end}."
+            )
+            disruptions.append(
+                {
+                    "kind": "closure",
+                    "first": b_sec,
+                    "last": b_sec,
+                    "start": b_start,
+                    "end": b_end,
+                }
+            )
+
+    # Tight turnaround: set departure deadlines with slack in [0.0, 0.3] * handling.
+    deadline_on_departure = False
+    if tight_turnaround is not False and tight_turnaround is not None:
+        if isinstance(tight_turnaround, bool):
+            fixed_slack_frac: float | None = None
+        else:
+            fixed_slack_frac = float(tight_turnaround)
+            if not math.isfinite(fixed_slack_frac) or not (0.0 <= fixed_slack_frac <= 0.3):
+                raise ValueError(
+                    f"tight_turnaround float slack fraction must be in [0.0, 0.3], got {tight_turnaround!r}"
+                )
+        deadline_on_departure = True
+        for sh in ships:
+            frac = fixed_slack_frac if fixed_slack_frac is not None else rng.uniform(0.0, 0.3)
+            slack_h = int(round(frac * float(sh.handling)))
+            sh.berth_deadline = sh.arrival + sh.handling + slack_h
+            sh.deadline_penalty = max(2, 2 * int(sh.weight))
         notices.append(
-            f"Berth S{b_sec} closed for maintenance hours {b_start}-{b_end}."
+            "Tight turnaround SLA active: vessel departure deadlines set with 0-30% handling slack."
         )
         disruptions.append(
             {
-                "kind": "closure",
-                "first": b_sec,
-                "last": b_sec,
-                "start": b_start,
-                "end": b_end,
+                "kind": "tight_turnaround",
+                "slack_fraction_range": [0.0, 0.3],
             }
         )
 
@@ -315,16 +514,65 @@ def build_procedural_portsim_task(
             )
             disruptions.append({"kind": "storm_no_move", **win})
 
-    # Non-binding crane pool activates no_moves enforcement in berth_solver without adding
-    # crane-pool or moves-per-hour constraints that PortSimWorld does not grade.
-    crane_pool = len(ships) + len(blocks) + 4
+    # Real quay-wide shared crane pool & crane outage windows (affecting both CP-SAT & replay).
+    max_ship_min_cranes = max((int(s.min_cranes or 1) for s in ships), default=1)
+    if crane_pool is not None:
+        eff_crane_pool = max(max_ship_min_cranes + 1, int(crane_pool))
+    elif crane_breakdown_active:
+        # Tight quay-wide pool that genuinely binds concurrent multi-crane vessels.
+        eff_crane_pool = max(max_ship_min_cranes + 1, min(10, n_berths + 1))
+    elif n_crane_outages > 0:
+        eff_crane_pool = max(max_ship_min_cranes + 2, n_berths)
+    else:
+        # Easy baseline with no outages: generous enough for non-breakdown baseline, still real.
+        eff_crane_pool = max(max_ship_min_cranes + 2, n_berths + 2)
+
+    crane_outages: list[dict[str, Any]] = []
+    max_allowed_drop = max(1, eff_crane_pool - max_ship_min_cranes)
+    if explicit_outages is not None:
+        for raw_o in explicit_outages:
+            o_start = max(alongside_end, int(raw_o.get("start", alongside_end)))
+            o_end = max(o_start + 1, int(raw_o.get("end", o_start + 4)))
+            o_cranes = max(1, min(max_allowed_drop, int(raw_o.get("cranes", 1))))
+            entry = {"start": o_start, "end": o_end, "cranes": o_cranes}
+            crane_outages.append(entry)
+            notices.append(
+                f"Crane breakdown outage: {o_cranes} quay crane(s) offline hours {o_start}-{o_end}."
+            )
+            disruptions.append({"kind": "crane_outage", **entry})
+    elif n_crane_outages > 0:
+        window_base = max(alongside_end, min(arrivals) + 1)
+        span_avail = max(8, nominal_span - window_base)
+        stride_c = max(6, span_avail // (n_crane_outages + 1))
+        prev_end = window_base
+        for c_idx in range(n_crane_outages):
+            o_start = max(prev_end + 1, window_base + c_idx * stride_c)
+            o_dur = rng.randint(4, 8)
+            o_end = o_start + o_dur
+            prev_end = o_end
+            o_cranes = max(
+                1,
+                min(
+                    max_allowed_drop,
+                    max(2, eff_crane_pool // 2) if crane_breakdown_active else max(1, eff_crane_pool // 2),
+                ),
+            )
+            entry = {"start": o_start, "end": o_end, "cranes": o_cranes}
+            crane_outages.append(entry)
+            notices.append(
+                f"Crane breakdown outage: {o_cranes} quay crane(s) offline hours {o_start}-{o_end} "
+                f"(pool drops from {eff_crane_pool} to {eff_crane_pool - o_cranes})."
+            )
+            disruptions.append({"kind": "crane_outage", **entry})
+
     rules: dict[str, Any] = {
         "reward": 3,
         "gap_k": GAP_K,
-        "crane_pool": crane_pool,
+        "crane_pool": eff_crane_pool,
         "crane_rate": CRANE_RATE,
-        "crane_outages": [],
+        "crane_outages": crane_outages,
         "no_moves": no_moves,
+        "deadline_on_departure": deadline_on_departure,
     }
 
     t0 = week_start(((week - 1) % 52) + 1, 2026) + timedelta(weeks=(week - 1) // 52)
@@ -345,6 +593,65 @@ def build_procedural_portsim_task(
         difficulty=tier,
         rules=rules,
     )
+
+
+def _check_replay_crane_pool(
+    world_init: Mapping[str, Any],
+    plan_rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Verify quay-wide shared crane pool, per-vessel min/max cranes, and crane outages."""
+    rules = world_init.get("rules") or {}
+    raw_pool = rules.get("crane_pool")
+    if not raw_pool:
+        return []
+    pool = int(raw_pool)
+    outages = list(rules.get("crane_outages") or ())
+    vessels = {str(v["id"]): v for v in (world_init.get("vessels") or ())}
+    usage: dict[int, int] = {}
+    problems: list[dict[str, Any]] = []
+
+    for cb in world_init.get("closed_blocks") or ():
+        if str(cb.get("kind") or "") == "alongside":
+            c_along = int(cb.get("cranes", 1))
+            for hr in range(int(cb["start"]), int(cb["end"])):
+                usage[hr] = usage.get(hr, 0) + c_along
+
+    for row in plan_rows:
+        vid = f"S{int(row['ship'])}"
+        v = vessels.get(vid)
+        if v is None:
+            continue
+        cranes = int(row.get("cranes") or v.get("std_cranes") or 1)
+        min_c = int(v.get("min_cranes") or 1)
+        max_c = int(v.get("max_cranes") or 4)
+        if not (min_c <= cranes <= max_c):
+            problems.append(
+                {
+                    "vessel": vid,
+                    "rule": "cranes",
+                    "problem": f"assigned {cranes} cranes outside [{min_c}, {max_c}]",
+                }
+            )
+        start_h = int(row["berth_hour"])
+        dur = max(1, int(v.get("duration", 4)))
+        for hr in range(start_h, start_h + dur):
+            usage[hr] = usage.get(hr, 0) + cranes
+
+    for hr, used in sorted(usage.items()):
+        avail = pool - sum(
+            int(o.get("cranes", 0))
+            for o in outages
+            if int(o.get("start", 0)) <= hr < int(o.get("end", 0))
+        )
+        if used > avail:
+            problems.append(
+                {
+                    "rule": "crane_pool",
+                    "hour": hr,
+                    "problem": f"hour {hr}: {used} cranes in use exceeds available pool {avail}",
+                }
+            )
+    return problems
 
 
 def replay_portsim_plan_in_world(
@@ -386,7 +693,14 @@ def replay_portsim_plan_in_world(
             ep.call_tool("finalize_schedule", {})
             artifacts = runner.finalize()
             verdict = ep.grade()
-            return dict(artifacts.get("charge") or {}), verdict
+            charge = dict(artifacts.get("charge") or {})
+            crane_probs = _check_replay_crane_pool(world_init, plan_rows)
+            charge["crane_pool_problems"] = crane_probs
+            if crane_probs:
+                charge["feasible"] = False
+                existing = list(charge.get("charged_problems") or ())
+                charge["charged_problems"] = existing + crane_probs
+            return charge, verdict
         finally:
             ep.close()
     finally:
@@ -419,6 +733,13 @@ def generate_portsim_tasks(
     vessels: int | Sequence[int] | None = None,
     congestion: float | None = None,
     storm_windows: int | Sequence[int] | None = None,
+    crane_breakdown: bool | int | Sequence[Mapping[str, Any]] | None = None,
+    crane_pool: int | None = None,
+    closed_blocks: int | bool | Sequence[tuple[int, int, int] | Mapping[str, Any]] | None = None,
+    berth_closure: int | bool | Sequence[tuple[int, int, int] | Mapping[str, Any]] | None = None,
+    urgent_cargo: bool | int = False,
+    priority_diversion: bool | int = False,
+    tight_turnaround: bool | float = False,
     time_limit: float = 30.0,
     workers: int = 1,
     seal_secret: bytes | str | None = None,
@@ -468,6 +789,13 @@ def generate_portsim_tasks(
                 vessels=vessels,
                 congestion=congestion,
                 storm_windows=storm_windows,
+                crane_breakdown=crane_breakdown,
+                crane_pool=crane_pool,
+                closed_blocks=closed_blocks,
+                berth_closure=berth_closure,
+                urgent_cargo=urgent_cargo,
+                priority_diversion=priority_diversion,
+                tight_turnaround=tight_turnaround,
             )
             t0 = time.perf_counter()
             try:

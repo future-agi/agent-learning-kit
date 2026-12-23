@@ -5085,6 +5085,8 @@ def no_call_is_a_result(
         for entry in _bundle_contract(Path(bundle_dir)).get("tool_entrypoints") or []
         if isinstance(entry, Mapping) and entry.get("tool")
     ]
+    if not entries and runtime.metadata.get("observation_mode") == "native":
+        return True
     armed = _armed_tools(runtime)
     return bool(entries) and all(
         str(entry["tool"]) in armed

@@ -1,4 +1,4 @@
-"""Document scan degradation, homography box transformation, and occlusion-safe GT pruning."""
+"""Document scan degradation, photographic physics, MESH+homography box tracking, and occlusion-safe GT pruning."""
 
 from __future__ import annotations
 
@@ -13,21 +13,29 @@ from PIL import Image
 
 from ...image_perturb import (
     DOCUMENT_SCAN_PROFILES,
+    _box_iou_xyxy,
     apply_document_scan_perturbations,
     resolve_document_scan_profile,
     transform_boxes_homography,
 )
 from ..quality import QualityGateResult
+from .photo import (
+    PHOTO_PROFILES,
+    VALID_PHOTO_PROFILES,
+    apply_photo_pipeline,
+    transform_boxes_mesh,
+)
 from .render import DomGtElement, RenderedDocument
 
 VALID_SCAN_PROFILES: tuple[str, ...] = tuple(DOCUMENT_SCAN_PROFILES.keys())
+ALL_DEGRADATION_PROFILES: tuple[str, ...] = (*VALID_SCAN_PROFILES, *VALID_PHOTO_PROFILES)
 DEFAULT_DESTRUCTIVE_OCCLUSION_THRESHOLD: float = 0.15
 DEFAULT_MAX_DESTROYED_GT_FRACTION: float = 0.80
 
 
 @dataclass(frozen=True)
 class DegradedDocument:
-    """Degraded document PNG paired with homography-transformed, occlusion-pruned GT elements."""
+    """Degraded document PNG paired with MESH/homography-transformed, occlusion-pruned GT elements."""
 
     png_bytes: bytes
     image_width: int
@@ -43,6 +51,11 @@ class DegradedDocument:
     field_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     destroyed_fraction: float = 0.0
     occlusion_fractions: dict[str, float] = field(default_factory=dict)
+    damage_records: tuple[dict[str, Any], ...] = ()
+    annotations: tuple[dict[str, Any], ...] = ()
+    page_quad: tuple[tuple[float, float], ...] | None = None
+    unclamped_field_bboxes: dict[str, list[float]] = field(default_factory=dict)
+    is_photo_profile: bool = False
 
 
 def _encode_stripped_rgb_png(raster: np.ndarray) -> bytes:
@@ -54,6 +67,20 @@ def _encode_stripped_rgb_png(raster: np.ndarray) -> bytes:
     return buf.getvalue()
 
 
+def _transform_single_box_photo(
+    box: Sequence[float] | None,
+    *,
+    mesh: Any,
+    homography: np.ndarray,
+    image_size: tuple[int, int] | None,
+) -> list[float] | None:
+    if box is None:
+        return None
+    after_mesh = transform_boxes_mesh([box], mesh, image_size=None)
+    after_h = transform_boxes_homography(after_mesh, homography, image_size=image_size)
+    return [round(float(v), 2) for v in after_h[0]]
+
+
 def degrade_document(
     rendered: RenderedDocument,
     *,
@@ -62,21 +89,24 @@ def degrade_document(
     seed: int = 0,
     params: Mapping[str, Mapping[str, Any]] | None = None,
     destructive_occlusion_threshold: float = DEFAULT_DESTRUCTIVE_OCCLUSION_THRESHOLD,
+    reverse_raster: np.ndarray | None = None,
 ) -> DegradedDocument:
-    """Apply scan perturbations & composable mutations, transform GT boxes, and track damage.
+    """Apply scan perturbations or v2 photo physics & composable mutations, transform GT boxes, and track damage.
 
     * Decodes ``rendered.png_bytes`` to an RGB ``uint8`` numpy raster.
-    * Invokes :func:`apply_document_scan_perturbations` with ``boxes=gt_boxes``,
-      ``protected_rects=gt_boxes``, and ``field_keys=gt_keys`` under deterministic ``seed``.
-    * Drops ANY ``[data-gt]`` element whose index appears in ``unreadable_rect_indices``
-      (never guesses occluded/torn/redacted text!) and records its key in ``occluded_fields``.
-    * Updates authoritative GT for any ``handwritten_overwrite`` target element and records
-      ``field_metadata[key] = {"was_overwritten": True, "original_value": ...}``.
-    * Replaces every surviving element's ``bbox`` with its exact 3x3 homography-transformed,
-      clamped, strictly valid bounding box.
-    * Re-encodes clean, metadata-stripped PNG bytes.
+    * Supports both the 5 classic scan profiles (``clean``, ``office_scan``, ``phone_photo``,
+      ``fax``, ``thermal_faded``) and the 7 v2 photographic physics profiles
+      (``phone_desk_photo``, ``phone_flash_photo``, ``whatsapp_forward``, ``office_flatbed_scan``,
+      ``fax_halftone``, ``screen_capture_moire``, ``thermal_worn``).
+    * Drops ANY ``[data-gt]`` element that is destroyed or clipped >15% off-canvas after MESH +
+      homography transforms (never guesses occluded/torn/redacted text!).
+    * Updates authoritative GT AND bbox for ``handwritten_overwrite`` targets.
+    * Records ``damage_records`` (``{op, target_field, target_bbox, damage_bbox, iou_with_target}``)
+      and stamp ``annotations``.
     """
-    profile = resolve_document_scan_profile(profile)
+    resolved_profile = resolve_document_scan_profile(profile)
+    is_v2_photo = resolved_profile in PHOTO_PROFILES
+
     with Image.open(io.BytesIO(rendered.png_bytes)) as img:
         raster = np.asarray(img.convert("RGB"), dtype=np.uint8).copy()
 
@@ -84,9 +114,10 @@ def degrade_document(
     gt_keys = [el.key for el in rendered.gt_elements]
     gt_values = [el.inner_text for el in rendered.gt_elements]
 
+    # Step A: Apply composable mutations (and classic scan profile if not a v2 photo profile).
     result = apply_document_scan_perturbations(
         raster,
-        profile=profile,
+        profile="clean" if is_v2_photo else resolved_profile,
         operators=extra_operators,
         boxes=gt_boxes,
         protected_rects=gt_boxes,
@@ -97,22 +128,97 @@ def degrade_document(
         params=params,
     )
 
-    out_png = _encode_stripped_rgb_png(result.raster)
-    out_h, out_w, _ = result.raster.shape
-    w_f = float(out_w)
-    h_f = float(out_h)
-
+    out_raster = result.raster
+    h_total = result.homography.copy()
+    cur_boxes_clamped = [list(b) for b in result.boxes]
     unclamped_boxes = (
         transform_boxes_homography(gt_boxes, result.homography, image_size=None)
         if gt_boxes
         else []
     )
+    damage_records = [dict(r) for r in result.damage_records]
+    annotations = [dict(a) for a in result.annotations]
+    handwritten_overwrites = {k: dict(v) for k, v in result.handwritten_overwrites.items()}
+    operators_applied = [dict(op) for op in result.operators_applied]
     unreadable = set(result.unreadable_rect_indices)
+    page_quad: tuple[tuple[float, float], ...] | None = None
+    is_photo_flag = resolved_profile == "phone_photo"
+
+    # Step B: If a v2 photographic physics profile was requested, run the 6-stage photo pipeline
+    # and forward-map every box, damage record, annotation, and overwrite written_bbox through
+    # both the MESH curl field and capture homography.
+    if is_v2_photo:
+        photo_res = apply_photo_pipeline(
+            out_raster,
+            profile=resolved_profile,
+            boxes=unclamped_boxes,
+            reverse_raster=reverse_raster,
+            clip_occlusion_threshold=float(destructive_occlusion_threshold),
+            seed=(int(seed) ^ 0x517CC1B7) & 0xFFFFFFFF,
+        )
+        out_raster = photo_res.raster
+        h_total = photo_res.homography @ h_total
+        if abs(h_total[2, 2]) > 1e-12:
+            h_total = h_total / h_total[2, 2]
+        cur_boxes_clamped = photo_res.boxes
+        unclamped_boxes = photo_res.unclamped_boxes
+        unreadable.update(photo_res.clipped_indices)
+        is_photo_flag = photo_res.is_photo
+        if photo_res.page_quad is not None:
+            page_quad = tuple((round(float(p[0]), 2), round(float(p[1]), 2)) for p in photo_res.page_quad)
+        ph_h, ph_w, _ = out_raster.shape
+        for rec in damage_records:
+            rec["damage_bbox"] = _transform_single_box_photo(
+                rec.get("damage_bbox"),
+                mesh=photo_res.mesh,
+                homography=photo_res.homography,
+                image_size=(ph_w, ph_h),
+            )
+            rec["target_bbox"] = _transform_single_box_photo(
+                rec.get("target_bbox"),
+                mesh=photo_res.mesh,
+                homography=photo_res.homography,
+                image_size=(ph_w, ph_h),
+            )
+            if rec.get("damage_bbox") is not None and rec.get("target_bbox") is not None:
+                rec["iou_with_target"] = round(
+                    _box_iou_xyxy(rec["damage_bbox"], rec["target_bbox"]), 4
+                )
+        for ann in annotations:
+            ann["bbox"] = _transform_single_box_photo(
+                ann.get("bbox"),
+                mesh=photo_res.mesh,
+                homography=photo_res.homography,
+                image_size=(ph_w, ph_h),
+            )
+        for ov in handwritten_overwrites.values():
+            if ov.get("written_bbox") is not None:
+                ov["written_bbox"] = _transform_single_box_photo(
+                    ov.get("written_bbox"),
+                    mesh=photo_res.mesh,
+                    homography=photo_res.homography,
+                    image_size=(ph_w, ph_h),
+                )
+        operators_applied.append(
+            {
+                "operator": f"photo_pipeline:{resolved_profile}",
+                "seed": int(seed),
+                "background": photo_res.background_used,
+                "stages": list(photo_res.stages_applied),
+            }
+        )
+
+    out_png = _encode_stripped_rgb_png(out_raster)
+    out_h, out_w, _ = out_raster.shape
+    w_f = float(out_w)
+    h_f = float(out_h)
+
     surviving: list[DomGtElement] = []
     dropped: list[str] = []
     occluded_fields: list[str] = []
     field_metadata: dict[str, dict[str, Any]] = {}
     occlusion_fractions: dict[str, float] = {}
+    unclamped_field_bboxes: dict[str, list[float]] = {}
     overwrites_applied: list[tuple[tuple[float, float, float, float], str, str]] = []
 
     for idx, el in enumerate(rendered.gt_elements):
@@ -123,13 +229,13 @@ def degrade_document(
             if el.role == "field" and el.key not in occluded_fields:
                 occluded_fields.append(el.key)
             continue
-        raw_box = result.boxes[idx]
+
+        raw_box = cur_boxes_clamped[idx]
         x0 = round(max(0.0, min(w_f, float(raw_box[0]))), 2)
         y0 = round(max(0.0, min(h_f, float(raw_box[1]))), 2)
         x1 = round(max(0.0, min(w_f, float(raw_box[2]))), 2)
         y1 = round(max(0.0, min(h_f, float(raw_box[3]))), 2)
 
-        # Compute off-canvas clipping fraction from the unclamped homography projection.
         ubox = unclamped_boxes[idx]
         u_area = max(0.0, float(ubox[2]) - float(ubox[0])) * max(0.0, float(ubox[3]) - float(ubox[1]))
         c_area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
@@ -148,16 +254,30 @@ def degrade_document(
                 occluded_fields.append(el.key)
             continue
 
-        updated_el = replace(el, bbox=(x0, y0, x1, y1))
-        if idx in result.handwritten_overwrites:
-            ov = result.handwritten_overwrites[idx]
+        updated_bbox = (x0, y0, x1, y1)
+        updated_ubox = [round(float(v), 2) for v in ubox]
+        updated_el = replace(el, bbox=updated_bbox)
+
+        if idx in handwritten_overwrites:
+            ov = handwritten_overwrites[idx]
             orig_val = ov.get("original_text")
             if orig_val is None:
                 orig_val = el.inner_text
             orig_str = str(orig_val)
             corrected_val = str(ov.get("corrected_text", el.inner_text))
+            # Move field bbox to the handwritten replacement box when valid & in bounds.
+            wb = ov.get("written_bbox")
+            if wb is not None and len(wb) == 4:
+                wx0 = round(max(0.0, min(w_f, float(wb[0]))), 2)
+                wy0 = round(max(0.0, min(h_f, float(wb[1]))), 2)
+                wx1 = round(max(0.0, min(w_f, float(wb[2]))), 2)
+                wy1 = round(max(0.0, min(h_f, float(wb[3]))), 2)
+                if wx1 > wx0 and wy1 > wy0:
+                    updated_bbox = (wx0, wy0, wx1, wy1)
+                    updated_ubox = [wx0, wy0, wx1, wy1]
             updated_el = replace(
                 updated_el,
+                bbox=updated_bbox,
                 inner_text=corrected_val,
                 text_content=corrected_val,
             )
@@ -168,6 +288,9 @@ def degrade_document(
             }
             if orig_str and orig_str != corrected_val:
                 overwrites_applied.append(((x0, y0, x1, y1), orig_str, corrected_val))
+
+        if el.role == "field":
+            unclamped_field_bboxes[el.key] = updated_ubox
         surviving.append(updated_el)
 
     # Propagate handwritten overwrites into enclosing non-field layout blocks so
@@ -189,7 +312,6 @@ def degrade_document(
 
         for ov_box, orig_str, corrected_val in overwrites_applied:
             updated_any = False
-            # Prefer enclosing layout blocks overlapping the overwritten field's bbox.
             for pass_idx in (0, 1):
                 for s_idx, s_el in enumerate(surviving):
                     if s_el.role == "field":
@@ -212,24 +334,29 @@ def degrade_document(
     destroyed_fraction = round(len(dropped) / float(total_gt), 4) if total_gt > 0 else 0.0
 
     h_tuple = tuple(
-        (float(result.homography[r, 0]), float(result.homography[r, 1]), float(result.homography[r, 2]))
+        (float(h_total[r, 0]), float(h_total[r, 1]), float(h_total[r, 2]))
         for r in range(3)
     )
     return DegradedDocument(
         png_bytes=out_png,
         image_width=out_w,
         image_height=out_h,
-        profile=profile,
+        profile=resolved_profile,
         homography=h_tuple,
-        operators_applied=tuple(dict(op) for op in result.operators_applied),
+        operators_applied=tuple(operators_applied),
         surviving_elements=tuple(surviving),
         dropped_keys=tuple(dropped),
-        unreadable_rect_indices=tuple(result.unreadable_rect_indices),
+        unreadable_rect_indices=tuple(sorted(unreadable)),
         seed=int(seed),
         occluded_fields=tuple(occluded_fields),
         field_metadata=field_metadata,
         destroyed_fraction=destroyed_fraction,
         occlusion_fractions=occlusion_fractions,
+        damage_records=tuple(damage_records),
+        annotations=tuple(annotations),
+        page_quad=page_quad,
+        unclamped_field_bboxes=unclamped_field_bboxes,
+        is_photo_profile=is_photo_flag,
     )
 
 
@@ -254,8 +381,10 @@ def check_destructive_occlusion_budget(
 
 
 __all__ = [
+    "ALL_DEGRADATION_PROFILES",
     "DEFAULT_DESTRUCTIVE_OCCLUSION_THRESHOLD",
     "DEFAULT_MAX_DESTROYED_GT_FRACTION",
+    "VALID_PHOTO_PROFILES",
     "VALID_SCAN_PROFILES",
     "DegradedDocument",
     "check_destructive_occlusion_budget",

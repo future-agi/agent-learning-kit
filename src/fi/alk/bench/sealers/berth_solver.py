@@ -266,10 +266,23 @@ def plan_from_list(rows: Sequence[Mapping[str, Any]]) -> Plan:
     return out
 
 
-def ship_delay_cost(s: Ship, berth_hour: int, delay_h: int) -> int:
+def ship_delay_cost(
+    s: Ship,
+    berth_hour: int,
+    delay_h: int,
+    *,
+    departure: int | None = None,
+    deadline_on_departure: bool = False,
+) -> int:
     cost = s.sections * delay_h * s.weight
-    if s.berth_deadline is not None and berth_hour > s.berth_deadline:
-        cost += s.deadline_penalty * (berth_hour - s.berth_deadline)
+    if s.berth_deadline is not None:
+        ref_hour = (
+            int(departure)
+            if (deadline_on_departure and departure is not None)
+            else int(berth_hour)
+        )
+        if ref_hour > s.berth_deadline:
+            cost += s.deadline_penalty * (ref_hour - s.berth_deadline)
     return cost
 
 
@@ -402,20 +415,36 @@ def evaluate_berth_plan(task: BerthTask, plan: Plan) -> PlanResult:
                         )
 
     feasible = not any(r.problems for r in out)
+    dl_on_dep = bool(task.rules.get("deadline_on_departure"))
     for r in out:
         if r.berth_hour is not None:
-            r.cost = ship_delay_cost(task.ships[r.ship], r.berth_hour, r.delay_h) + (
-                MOVE_PENALTY if r.moved else 0
-            )
+            r.cost = ship_delay_cost(
+                task.ships[r.ship],
+                r.berth_hour,
+                r.delay_h,
+                departure=r.departure,
+                deadline_on_departure=dl_on_dep,
+            ) + (MOVE_PENALTY if r.moved else 0)
     if not feasible:
         return PlanResult(False, out, None, None, None)
-    delay = sum(ship_delay_cost(task.ships[r.ship], r.berth_hour, r.delay_h) for r in out if r.berth_hour is not None)
+    delay = sum(
+        ship_delay_cost(
+            task.ships[r.ship],
+            r.berth_hour,
+            r.delay_h,
+            departure=r.departure,
+            deadline_on_departure=dl_on_dep,
+        )
+        for r in out
+        if r.berth_hour is not None
+    )
     n_moves = sum(1 for r in out if r.moved)
     return PlanResult(True, out, delay + MOVE_PENALTY * n_moves, delay, n_moves)
 
 
 def unavoidable_cost(task: BerthTask) -> int:
     total = 0
+    dl_on_dep = bool(task.rules.get("deadline_on_departure"))
     for s in task.ships:
         h = s.arrival
         if task.cranes:
@@ -425,7 +454,13 @@ def unavoidable_cost(task: BerthTask) -> int:
             dep = task.departure(s, h + s.handling_for(s.max_cranes))
         else:
             dep = h + s.handling
-        total += ship_delay_cost(s, h, max(0, dep - s.due))
+        total += ship_delay_cost(
+            s,
+            h,
+            max(0, dep - s.due),
+            departure=dep,
+            deadline_on_departure=dl_on_dep,
+        )
     return total
 
 
@@ -488,20 +523,36 @@ def naive_replan(task: BerthTask) -> Plan:
         key=lambda s: (s.planned_hour if s.planned_hour is not None else s.arrival, s.id),
     )
     for s in order:
-        cranes = s.std_cranes if task.cranes else None
+        if task.cranes:
+            std_c = s.std_cranes if s.std_cranes is not None else (s.min_cranes or 1)
+            min_c = s.min_cranes if s.min_cranes is not None else 1
+            crane_choices: list[int | None] = [std_c] + [
+                c for c in range(std_c - 1, min_c - 1, -1) if c != std_c
+            ]
+        else:
+            crane_choices = [None]
         anchor = s.planned_section if s.planned_section is not None else task.first_section
         h = max(s.arrival, s.planned_hour if s.planned_hour is not None else s.arrival)
         positions = sorted(
             range(task.first_section, task.last_section - s.sections + 2),
             key=lambda k: (abs(k - anchor), k),
         )
+        chosen_sec: int | None = None
+        chosen_cranes: int | None = crane_choices[0]
         while True:
-            sec = next((k for k in positions if led.fits(s, h, k, cranes)), None)
-            if sec is not None:
+            for cand_c in crane_choices:
+                sec = next((k for k in positions if led.fits(s, h, k, cand_c)), None)
+                if sec is not None:
+                    chosen_sec = sec
+                    chosen_cranes = cand_c
+                    break
+            if chosen_sec is not None:
                 break
             h += 1
-        led.add(s, h, sec, cranes)
-        plan[s.id] = (h, sec) + ((int(cranes),) if task.cranes and cranes is not None else ())
+        led.add(s, h, chosen_sec, chosen_cranes)
+        plan[s.id] = (h, chosen_sec) + (
+            (int(chosen_cranes),) if task.cranes and chosen_cranes is not None else ()
+        )
     return plan
 
 
@@ -532,6 +583,8 @@ def optimal_plan(
         max(s.arrival for s in task.ships)
         + sum(s.handling_for(s.min_cranes if task.cranes else None) for s in task.ships)
         + max([b.end for b in task.blocks] + [0])
+        + max([int(o["end"]) for o in task.rules.get("crane_outages", [])] + [0])
+        + max([int(w["end"]) for w in task.rules.get("no_moves", [])] + [0])
     )
     md = cp_model.CpModel()
     xs: list[Any] = []
@@ -599,7 +652,10 @@ def optimal_plan(
         terms.append(s.sections * s.weight * late)
         if s.berth_deadline is not None and s.deadline_penalty:
             over = md.NewIntVar(0, horizon * 2, f"over{s.id}")
-            md.Add(over >= t - s.berth_deadline)
+            if task.rules.get("deadline_on_departure"):
+                md.Add(over >= end - s.berth_deadline)
+            else:
+                md.Add(over >= t - s.berth_deadline)
             terms.append(s.deadline_penalty * over)
         if s.planned_section is not None:
             moved = md.NewBoolVar(f"moved{s.id}")

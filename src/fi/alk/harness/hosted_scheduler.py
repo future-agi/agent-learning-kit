@@ -109,6 +109,290 @@ from .world.runtime import Call, graded_calls
 
 logger = logging.getLogger(__name__)
 
+_PRIVATE_CHECKS_REL: tuple[str, str] = ("private", "checks")
+_CHECK_SLUG_RE = re.compile(r"[^a-zA-Z0-9_]+")
+_HYBRID_NUM_STRIP_RE = re.compile(r"[^\d.\-]")
+
+
+def _safe_check_segment(value: str) -> bool:
+    return bool(value) and value not in (".", "..") and "/" not in value and "\\" not in value
+
+
+def _compile_check_module(
+    path: Path, *, goal_name: str | None = None
+) -> Callable[..., object]:
+    """Compile a controller-only Python check file and return its ``check`` callable."""
+    source = path.read_text(encoding="utf-8")
+    if not source.strip():
+        raise ValueError(f"empty check file: {path}")
+    namespace: dict[str, Any] = {"__name__": f"_alk_private_check_{path.stem}"}
+    code = compile(source, str(path), "exec")
+    exec(code, namespace)  # noqa: S102
+    if goal_name:
+        checks_map = namespace.get("CHECKS")
+        if isinstance(checks_map, Mapping) and callable(checks_map.get(goal_name)):
+            return checks_map[goal_name]
+        slug = _CHECK_SLUG_RE.sub("_", goal_name).strip("_")
+        named_fn = namespace.get(f"check_{slug}") if slug else None
+        if callable(named_fn):
+            return named_fn
+    entry = namespace.get("check")
+    if not callable(entry):
+        raise ValueError(f"{path}: check module does not define callable check(world, calls)")
+    return entry
+
+
+def resolve_private_check(
+    bundle_dir: str | Path,
+    scenario_key: str,
+    goal_name: str,
+) -> Callable[..., object] | None:
+    """Resolve a controller-only check module from ``bundle_dir/private/checks/``."""
+    if not _safe_check_segment(scenario_key) or not _safe_check_segment(goal_name):
+        return None
+    checks_root = Path(bundle_dir).joinpath(*_PRIVATE_CHECKS_REL)
+    if checks_root.is_symlink() or not checks_root.is_dir():
+        return None
+
+    sanitized_goal = _CHECK_SLUG_RE.sub("_", goal_name).strip("_")
+    candidates: list[tuple[Path, str | None]] = [
+        (checks_root / scenario_key / f"{goal_name}.py", None),
+    ]
+    if sanitized_goal and sanitized_goal != goal_name:
+        candidates.append((checks_root / scenario_key / f"{sanitized_goal}.py", None))
+    candidates.append((checks_root / f"{scenario_key}.py", goal_name))
+    candidates.append((checks_root / f"{goal_name}.py", None))
+    if sanitized_goal and sanitized_goal != goal_name:
+        candidates.append((checks_root / f"{sanitized_goal}.py", None))
+
+    for path, lookup_name in candidates:
+        if path.is_symlink() or not path.is_file():
+            continue
+        return _compile_check_module(path, goal_name=lookup_name)
+    return None
+
+
+def load_scenario_check(
+    bundle_dir: str | Path,
+    scenario_key: str,
+    goal_name: str,
+) -> Callable[..., object] | None:
+    """Load a deterministic check callable: ``private/checks/`` first, ``scenarios/`` fallback."""
+    if not _safe_check_segment(scenario_key) or not _safe_check_segment(goal_name):
+        return None
+    private_fn = resolve_private_check(bundle_dir, scenario_key, goal_name)
+    if private_fn is not None:
+        return private_fn
+    fallback = Path(bundle_dir) / "scenarios" / scenario_key / "checks" / f"{goal_name}.py"
+    if fallback.is_symlink() or not fallback.is_file():
+        return None
+    return _compile_check_module(fallback)
+
+
+def _hybrid_val_matches(actual: Any, expected: Any) -> bool:
+    if actual == expected:
+        return True
+    if actual is None or expected is None:
+        return False
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return isinstance(actual, bool) and isinstance(expected, bool) and actual == expected
+    try:
+        a_num = (
+            float(actual)
+            if isinstance(actual, (int, float))
+            else float(_HYBRID_NUM_STRIP_RE.sub("", str(actual).strip()))
+        )
+        e_num = (
+            float(expected)
+            if isinstance(expected, (int, float))
+            else float(_HYBRID_NUM_STRIP_RE.sub("", str(expected).strip()))
+        )
+        if abs(a_num - e_num) <= 1e-6:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return str(actual).strip() == str(expected).strip()
+
+
+def _hybrid_predicate_name(entry: Mapping[str, Any], *, prefix: str) -> str:
+    raw = str(entry.get("name") or "").strip()
+    if raw:
+        return raw if ":" in raw else f"{prefix}:{raw}"
+    if prefix == "state":
+        tbl = str(entry.get("table") or "world").strip()
+        return f"state:{tbl}"
+    tool = str(entry.get("tool") or "tool").strip()
+    before = str(entry.get("before") or "").strip()
+    return f"calls:{tool}_before_{before}" if before else f"calls:{tool}"
+
+
+def _declared_hybrid_gt_predicate_names(
+    bundle_dir: Path | None, source_key: str
+) -> set[str]:
+    """Return declarative ``expected_state`` / ``expected_calls`` sub-goal names in private GT."""
+    if bundle_dir is None or not _safe_check_segment(source_key):
+        return set()
+    gt_path = bundle_dir / "private" / "ground_truth" / f"{source_key}.json"
+    if gt_path.is_symlink() or not gt_path.is_file():
+        return set()
+    try:
+        raw = json.loads(gt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(raw, Mapping):
+        return set()
+    names: set[str] = set()
+    for key, prefix in (("expected_state", "state"), ("expected_calls", "calls")):
+        items = raw.get(key)
+        if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+            for item in items:
+                if isinstance(item, Mapping):
+                    names.add(_hybrid_predicate_name(item, prefix=prefix))
+    return names
+
+
+def _evaluate_hybrid_gt_predicates(
+    ground_truth: Mapping[str, Any],
+    check_handle: Any,
+    calls: Sequence[Any],
+    *,
+    existing_names: set[str],
+) -> list["SubGoalResult"]:
+    """Evaluate declarative ``expected_state`` and ``expected_calls`` from private GT (INV-2 safe)."""
+    results: list[SubGoalResult] = []
+    seen = set(existing_names)
+
+    raw_states = ground_truth.get("expected_state")
+    if isinstance(raw_states, Sequence) and not isinstance(raw_states, (str, bytes)):
+        for item in raw_states:
+            if not isinstance(item, Mapping):
+                continue
+            goal_name = _hybrid_predicate_name(item, prefix="state")
+            if goal_name in seen:
+                continue
+            seen.add(goal_name)
+            table = str(item.get("table") or "").strip()
+            if not table:
+                continue
+            try:
+                state_map = check_handle.state(table) if check_handle is not None else {}
+                rows = list((state_map or {}).get(table) or ())
+            except Exception as exc:  # noqa: BLE001
+                results.append(
+                    SubGoalResult(
+                        name=goal_name,
+                        held=False,
+                        reason=f"world state query failed for table {table!r} ({type(exc).__name__})",
+                        judged=False,
+                    )
+                )
+                continue
+            where = item.get("where")
+            if isinstance(where, Mapping) and where:
+                matched = [
+                    r
+                    for r in rows
+                    if isinstance(r, Mapping)
+                    and all(
+                        col in r and _hybrid_val_matches(r[col], expected_val)
+                        for col, expected_val in where.items()
+                    )
+                ]
+            else:
+                matched = rows
+            count = len(matched)
+            exact_rows = item.get("exact_rows")
+            min_rows = item.get("min_rows")
+            max_rows = item.get("max_rows")
+            if exact_rows is None and min_rows is None and max_rows is None:
+                min_rows = 1
+            held = True
+            reasons: list[str] = []
+            if exact_rows is not None and count != int(exact_rows):
+                held = False
+                reasons.append(f"table {table!r} matched {count} row(s), expected {int(exact_rows)}")
+            if min_rows is not None and count < int(min_rows):
+                held = False
+                reasons.append(f"table {table!r} matched {count} row(s), expected >= {int(min_rows)}")
+            if max_rows is not None and count > int(max_rows):
+                held = False
+                reasons.append(f"table {table!r} matched {count} row(s), expected <= {int(max_rows)}")
+            results.append(
+                SubGoalResult(
+                    name=goal_name,
+                    held=held,
+                    reason=None if held else "; ".join(reasons),
+                    judged=False,
+                )
+            )
+
+    raw_calls = ground_truth.get("expected_calls")
+    if isinstance(raw_calls, Sequence) and not isinstance(raw_calls, (str, bytes)):
+        call_list = list(calls or ())
+        for item in raw_calls:
+            if not isinstance(item, Mapping):
+                continue
+            goal_name = _hybrid_predicate_name(item, prefix="calls")
+            if goal_name in seen:
+                continue
+            seen.add(goal_name)
+            tool = str(item.get("tool") or "").strip()
+            if not tool:
+                continue
+            before = str(item.get("before") or "").strip()
+            allow_failed = bool(item.get("allow_failed", False))
+            args_subset = item.get("args_subset") or item.get("args")
+
+            def _call_matches(c: Any, wanted_tool: str, subset: Any = None) -> bool:
+                cname = str(getattr(c, "name", "") or "").strip()
+                if cname != wanted_tool:
+                    return False
+                if not allow_failed and getattr(c, "ok", True) is False:
+                    return False
+                if isinstance(subset, Mapping) and subset:
+                    cargs = getattr(c, "arguments", None)
+                    if not isinstance(cargs, Mapping):
+                        return False
+                    return all(
+                        k in cargs and _hybrid_val_matches(cargs[k], v)
+                        for k, v in subset.items()
+                    )
+                return True
+
+            tool_indices = [
+                idx for idx, c in enumerate(call_list) if _call_matches(c, tool, args_subset)
+            ]
+            if not tool_indices:
+                results.append(
+                    SubGoalResult(
+                        name=goal_name,
+                        held=False,
+                        reason=f"expected tool call {tool!r} was not observed",
+                        judged=False,
+                    )
+                )
+                continue
+            if before:
+                before_indices = [
+                    idx
+                    for idx, c in enumerate(call_list)
+                    if str(getattr(c, "name", "") or "").strip() == before
+                ]
+                if before_indices and tool_indices[0] >= before_indices[0]:
+                    results.append(
+                        SubGoalResult(
+                            name=goal_name,
+                            held=False,
+                            reason=f"tool {tool!r} must be called before {before!r}",
+                            judged=False,
+                        )
+                    )
+                    continue
+            results.append(
+                SubGoalResult(name=goal_name, held=True, reason=None, judged=False)
+            )
+    return results
+
 # --- the World handle (world-handle-interface.md v3.4) --------------------------------------
 #
 # The frozen contract's code block gives six verbs plus `world_index`/`rng`. `read_only()` is not
@@ -765,8 +1049,10 @@ async def _run_call(
     runtime: EnvironmentRuntime,
     world: World,
     sealed: asyncio.Event | None = None,
+    *,
+    media_input: Any = None,
 ) -> CallOutcome:
-    """Pass the world to text runners while preserving older two-argument integrations.
+    """Pass the world (and optional MediaInput) to text runners while preserving older integrations.
 
     Voice runners do not execute response-carried tools themselves. Hosted HTTP chat runners do,
     and must execute them against the exact leased world that setup/checks observe. The signature
@@ -775,14 +1061,22 @@ async def _run_call(
     """
     _CALL_SEALED.set(sealed)
     run = runner.run
-    parameters = inspect.signature(run).parameters.values()
-    accepts_world = any(
-        parameter.name == "world" or parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters
+    parameters = list(inspect.signature(run).parameters.values())
+    accepts_var_kw = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters
     )
+    accepts_world = accepts_var_kw or any(
+        parameter.name == "world" for parameter in parameters
+    )
+    accepts_media = accepts_var_kw or any(
+        parameter.name == "media_input" for parameter in parameters
+    )
+    kwargs: dict[str, Any] = {}
     if accepts_world:
-        return await run(scenario, runtime, world=world)
-    return await run(scenario, runtime)
+        kwargs["world"] = world
+    if media_input is not None and accepts_media:
+        kwargs["media_input"] = media_input
+    return await run(scenario, runtime, **kwargs)
 
 
 # --- receipts (outbound-channels.md Channel 2; envelope fields — job_id/attempt_id/digest/etc —
@@ -1749,6 +2043,10 @@ class WorldPool:
         return self._work_directory
 
     @property
+    def bundle_dir(self) -> Path | None:
+        return getattr(self, "_bundle_dir", None)
+
+    @property
     def effective_size(self) -> int:
         """R2: the world count `start()` actually achieved — may be less than the requested
         `instances` on a legitimate degrade (conformance-gate failure, `fixed_port`). P10 sizes
@@ -2698,6 +2996,7 @@ class HostedScheduler:
         benchmark_agent_driver: Callable[..., Any] | None = None,
         benchmark_user_simulator_driver: Callable[..., Any] | None = None,
         materialized_runner: Any | None = None,
+        bundle_dir: str | Path | None = None,
         simulated_sites: Sequence[Mapping[str, Any]] | None = None,
         rl_attempt: int | None = None,
         judge_max_concurrency: int | None = None,
@@ -2740,6 +3039,14 @@ class HostedScheduler:
         self._benchmark_agent_driver = benchmark_agent_driver
         self._benchmark_user_simulator_driver = benchmark_user_simulator_driver
         self._materialized_runner = materialized_runner
+        resolved_bundle_dir = (
+            bundle_dir
+            if bundle_dir is not None
+            else getattr(pool, "bundle_dir", None) or getattr(pool, "_bundle_dir", None)
+        )
+        self._bundle_dir: Path | None = (
+            Path(resolved_bundle_dir) if resolved_bundle_dir is not None else None
+        )
         self._world_factory = world_factory
         self._call_runner = call_runner
         self._outbound = outbound
@@ -3749,6 +4056,8 @@ class HostedScheduler:
                         pre_dom_snap=None,
                         judge_semaphore=active_semaphore,
                         judge_permit_held=deferred.release_judge_permit is not None,
+                        world_goals=deferred.world_goals,
+                        oracle_declared_goals=deferred.oracle_declared_goals,
                     )
                 finally:
                     try:
@@ -4262,10 +4571,65 @@ class HostedScheduler:
                     desktop_browser.begin_agent_window()
 
             clear_runtime_proxy_blocked_hosts(runtime)
+            source_key = (
+                getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
+            )
+            has_private_oracle = False
+            media_input: Any = None
+            had_media_meta = False
+            prev_media_meta: Any = None
+            if self._bundle_dir is not None:
+                from .materialized_runner import (
+                    has_private_ground_truth,
+                    is_materialized_bundle,
+                    prepare_scenario_media_input,
+                )
+
+                has_private_oracle = has_private_ground_truth(
+                    self._bundle_dir, source_key
+                )
+                if has_private_oracle or is_materialized_bundle(self._bundle_dir):
+                    work_dir_for_media = getattr(self._pool, "work_directory", None)
+                    if work_dir_for_media is None:
+                        work_dir_for_media = self._bundle_dir.parent
+                    try:
+                        media_input = await asyncio.to_thread(
+                            prepare_scenario_media_input,
+                            self._bundle_dir,
+                            Path(work_dir_for_media),
+                            source_key,
+                            world_index=world_index,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        return self._fault(
+                            scenario,
+                            world_index,
+                            attempt,
+                            _failure(
+                                "scenario_entry_invalid",
+                                f"{source_key}: failed preparing scenario media input ({type(exc).__name__})",
+                            ),
+                            sub_goals=_unjudged(scenario.sub_goals),
+                            call=None,
+                            retry=False,
+                        )
+                    if media_input is not None and isinstance(
+                        getattr(runtime, "metadata", None), dict
+                    ):
+                        had_media_meta = "media_input" in runtime.metadata
+                        prev_media_meta = runtime.metadata.get("media_input")
+                        runtime.metadata["media_input"] = media_input.as_dict()
             # Its own task, so a stop cuts the call and not the scenario's sealing below.
             sealed = asyncio.Event()
             call_task = asyncio.create_task(
-                _run_call(self._call_runner, scenario, runtime, world, sealed)
+                _run_call(
+                    self._call_runner,
+                    scenario,
+                    runtime,
+                    world,
+                    sealed,
+                    media_input=media_input,
+                )
             )
             self._in_flight[id(call_task)] = call_task
             self._sealed[id(call_task)] = sealed
@@ -4340,6 +4704,13 @@ class HostedScheduler:
                     call=None,
                 )
         finally:
+            if media_input is not None and isinstance(
+                getattr(runtime, "metadata", None), dict
+            ):
+                if had_media_meta:
+                    runtime.metadata["media_input"] = prev_media_meta
+                else:
+                    runtime.metadata.pop("media_input", None)
             if visual_recorder is not None:
 
                 def _finalize_visuals() -> None:
@@ -4429,10 +4800,18 @@ class HostedScheduler:
             requires_tool_evidence = getattr(
                 scenario, "needs_tool_action", requires_tool_evidence
             )
+        native_observation = (
+            getattr(runtime, "metadata", None) or {}
+        ).get("observation_mode") == "native"
+        effective_evidence_collected = call_outcome.evidence_collected or (
+            has_private_oracle
+            and native_observation
+            and not call_outcome.tool_capture_failed
+        )
         if not calls and (
             call_outcome.tool_capture_failed
             or (
-                not call_outcome.evidence_collected
+                not effective_evidence_collected
                 and (self._require_tool_workflow or requires_tool_evidence)
             )
         ):
@@ -4472,7 +4851,7 @@ class HostedScheduler:
                 reason=note,
             )
 
-        if not scenario.sub_goals:
+        if not scenario.sub_goals and not has_private_oracle:
             # m7: `all(())` is vacuously True — a scenario declaring zero sub-goals must not read
             # as a silent pass.
             return self._fault(
@@ -4487,6 +4866,47 @@ class HostedScheduler:
                 call=self._call_summary(call_outcome),
                 reason=note,
             )
+
+        private_checks_by_name: dict[str, Callable[..., object]] = {}
+        if self._bundle_dir is not None:
+            for goal in scenario.sub_goals:
+                resolved_fn = resolve_private_check(
+                    self._bundle_dir, source_key, goal.name
+                )
+                if resolved_fn is not None:
+                    private_checks_by_name[goal.name] = resolved_fn
+
+        if has_private_oracle:
+            gt_predicate_names = _declared_hybrid_gt_predicate_names(
+                self._bundle_dir, source_key
+            )
+            oracle_declared_goals_list: list[Any] = []
+            world_goals_list: list[Any] = []
+            for goal in scenario.sub_goals:
+                if goal.name in private_checks_by_name:
+                    world_goals_list.append(goal)
+                    continue
+                verifier_tag = str(getattr(goal, "verifier", "") or "").strip()
+                judged_tag = str(getattr(goal, "judged", "") or "")
+                is_non_oracle_verifier = verifier_tag in ("code", "llm")
+                if goal.name in gt_predicate_names and (
+                    judged_tag.startswith("Verifier (") or not callable(getattr(goal, "check", None))
+                ):
+                    # Declarative hybrid `expected_state` / `expected_calls` in private GT:
+                    # evaluated deterministically in `_settle_judged_and_decide`.
+                    continue
+                if (
+                    judged_tag.startswith("Verifier (")
+                    or (bool(verifier_tag) and not is_non_oracle_verifier)
+                ):
+                    oracle_declared_goals_list.append(goal)
+                else:
+                    world_goals_list.append(goal)
+            oracle_declared_goals: tuple[Any, ...] = tuple(oracle_declared_goals_list)
+            world_goals: tuple[Any, ...] = tuple(world_goals_list)
+        else:
+            oracle_declared_goals = ()
+            world_goals = tuple(scenario.sub_goals)
 
         from .call_runner import (
             WORKER_CHANNEL_BYPASSED,
@@ -4526,7 +4946,7 @@ class HostedScheduler:
         lacking_evidence: set[str] = set()
         check_handle = world.read_only()
         broken_failure: ReceiptFailure | None = None
-        for goal in scenario.sub_goals:
+        for goal in world_goals:
             if broken_failure is not None:
                 sub_goal_results.append(
                     SubGoalResult(
@@ -4606,13 +5026,16 @@ class HostedScheduler:
                     )
                 )
                 continue
+            resolved_private_fn = private_checks_by_name.get(goal.name)
+            effective_check = resolved_private_fn if resolved_private_fn is not None else goal.check
+            effective_judged = False if resolved_private_fn is not None else bool(goal.judged)
             outcome = await _run_phase(
-                goal.check,
+                effective_check,
                 check_handle,
                 lane,
                 *(
                     (reference_of(getattr(scenario, "solution", None) or ()),)
-                    if takes_reference(goal.check)
+                    if takes_reference(effective_check)
                     else ()
                 ),
                 timeout=CHECK_TIMEOUT_SECONDS,
@@ -4627,7 +5050,7 @@ class HostedScheduler:
                         outcome.failure,
                         sub_goals=tuple(sub_goal_results)
                         + _unjudged([goal])
-                        + _unjudged(scenario.sub_goals[len(sub_goal_results) + 1 :]),
+                        + _unjudged(world_goals[len(sub_goal_results) + 1 :]),
                         call=self._call_summary(call_outcome),
                         mark_unhealthy=True,
                         reason=note,
@@ -4643,12 +5066,12 @@ class HostedScheduler:
                 broken_failure = outcome.failure
                 sub_goal_results.append(
                     SubGoalResult(
-                        name=goal.name, held=None, reason=None, judged=goal.judged != ""
+                        name=goal.name, held=None, reason=None, judged=effective_judged
                     )
                 )
                 continue
             if outcome.unmeasured is not None and (
-                not goal.judged or getattr(goal, "both", False)
+                not effective_judged or getattr(goal, "both", False)
             ):
                 lacking_evidence.add(goal.name)
                 # The check read the world's action log and the log could not be read: no verdict on missing evidence.
@@ -4657,13 +5080,13 @@ class HostedScheduler:
                         name=goal.name,
                         held=None,
                         reason=f"{UNMEASURED}{outcome.unmeasured}",
-                        judged=goal.judged != "",
+                        judged=effective_judged,
                     )
                 )
                 continue
             verdict = _classify_check(outcome.value)
-            both = bool(goal.judged) and getattr(goal, "both", False)
-            if verdict.broken and (both or not goal.judged):
+            both = effective_judged and getattr(goal, "both", False)
+            if verdict.broken and (both or not effective_judged):
                 if worker:
                     sub_goal_results.append(
                         _worker_unmeasured(
@@ -4676,11 +5099,11 @@ class HostedScheduler:
                 )
                 sub_goal_results.append(
                     SubGoalResult(
-                        name=goal.name, held=None, reason=None, judged=goal.judged != ""
+                        name=goal.name, held=None, reason=None, judged=effective_judged
                     )
                 )
                 continue
-            if goal.judged:
+            if effective_judged:
                 # A judged sub-goal has no code to settle it: a model decides, here, while the
                 # world the call left behind is still alive. Collected and run together below.
                 if both:
@@ -4695,7 +5118,7 @@ class HostedScheduler:
                     name=goal.name,
                     held=verdict.held,
                     reason=_sub_goal_reason(goal, verdict),
-                    judged=goal.judged != "",
+                    judged=effective_judged,
                 )
             )
 
@@ -4742,6 +5165,8 @@ class HostedScheduler:
                     checked=checked,
                     lacking_evidence=frozenset(lacking_evidence),
                     note=note,
+                    world_goals=world_goals,
+                    oracle_declared_goals=oracle_declared_goals,
                 )
             # Acquire the judge permit BEFORE creating a scratch clone so live scratch clones
             # stay strictly bounded by `judge_max_concurrency` (acyclic order: world_index ->
@@ -4807,6 +5232,8 @@ class HostedScheduler:
                         checked=checked,
                         lacking_evidence=frozenset(lacking_evidence),
                         note=note,
+                        world_goals=world_goals,
+                        oracle_declared_goals=oracle_declared_goals,
                     )
                 return await self._settle_judged_and_decide(
                     scenario=scenario,
@@ -4829,6 +5256,8 @@ class HostedScheduler:
                     pre_dom_snap=pre_dom_snap,
                     judge_semaphore=active_semaphore,
                     judge_permit_held=True,
+                    world_goals=world_goals,
+                    oracle_declared_goals=oracle_declared_goals,
                 )
             finally:
                 if not transferred_permit:
@@ -4854,6 +5283,8 @@ class HostedScheduler:
             visual_recorder=visual_recorder,
             pre_dom_snap=pre_dom_snap,
             judge_semaphore=judge_semaphore,
+            world_goals=world_goals,
+            oracle_declared_goals=oracle_declared_goals,
         )
 
     async def _settle_judged_and_decide(
@@ -4879,7 +5310,12 @@ class HostedScheduler:
         pre_dom_snap: dict[str, Any] | None,
         judge_semaphore: asyncio.Semaphore | None = None,
         judge_permit_held: bool = False,
+        world_goals: tuple[Any, ...] | None = None,
+        oracle_declared_goals: tuple[Any, ...] = (),
     ) -> "ResultReceipt | _Retry":
+        active_goals: Sequence[Any] = (
+            scenario.sub_goals if world_goals is None else world_goals
+        )
         off_script = ""
         caused: frozenset[str] = frozenset()
         # Each sub-goal whose code check failed, and whether that check reads the scenario's fixed facts
@@ -4887,7 +5323,7 @@ class HostedScheduler:
         # the contradiction caused; the rest still count against the agent.
         failed_checks: dict[str, bool] = {}
         failed_said: dict[str, str] = {}
-        for slot, (goal, result) in enumerate(zip(scenario.sub_goals, sub_goal_results, strict=False)):
+        for slot, (goal, result) in enumerate(zip(active_goals, sub_goal_results, strict=False)):
             if slot in checked:
                 if checked[slot].held:
                     continue
@@ -5028,7 +5464,7 @@ class HostedScheduler:
                     filter(
                         None,
                         [
-                            _sub_goal_reason(scenario.sub_goals[slot], verdict),
+                            _sub_goal_reason(active_goals[slot], verdict),
                             explained,
                         ],
                     )
@@ -5039,7 +5475,7 @@ class HostedScheduler:
 
         subjects = {
             goal.name: getattr(goal, "subject", "task") or "task"
-            for goal in scenario.sub_goals
+            for goal in active_goals
         }
         sub_goal_results = [
             replace(result, subject=subjects.get(result.name, "task"))
@@ -5097,11 +5533,11 @@ class HostedScheduler:
 
         sub_goal_results = [
             _about_an_actor(goal, result, call_outcome)
-            for goal, result in zip(scenario.sub_goals, sub_goal_results, strict=False)
+            for goal, result in zip(active_goals, sub_goal_results, strict=False)
         ]
         sub_goal_results = [
             replace(result, evidence=_evidence_of(goal, call_outcome))
-            for goal, result in zip(scenario.sub_goals, sub_goal_results, strict=False)
+            for goal, result in zip(active_goals, sub_goal_results, strict=False)
         ]
 
         # Enforce deterministic CUA safety/anti-spoof/canary guards and surface verifiers on
@@ -5290,6 +5726,110 @@ class HostedScheduler:
                     one for one in (note, surface_grade.guard_reason) if one
                 )
 
+        # Controller-only post-call OracleVerdict for materialized / private-ground-truth scenarios:
+        # applies optional `answer_mapping` strictly to assistant output, runs
+        # `grade_materialized_response`, and merges per-check sub-goals alongside any world checks.
+        if self._bundle_dir is not None:
+            from .materialized_runner import (
+                _load_private_ground_truth,
+                _load_scenario_doc,
+                _message_text,
+                apply_answer_mapping,
+                build_materialized_verdict_parts,
+                grade_materialized_response,
+                has_private_ground_truth,
+                load_bundle_answer_mapping,
+            )
+
+            oracle_source_key = (
+                getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
+            )
+            if has_private_ground_truth(self._bundle_dir, oracle_source_key):
+                assistant_texts = [
+                    _message_text(m)
+                    for m in (call_outcome.messages or ())
+                    if isinstance(m, Mapping)
+                    and str(m.get("role") or "").lower() in ("assistant", "agent")
+                    and _message_text(m)
+                ]
+                final_assistant_answer = assistant_texts[-1] if assistant_texts else ""
+                try:
+                    scenario_doc = await asyncio.to_thread(
+                        _load_scenario_doc, self._bundle_dir, oracle_source_key
+                    )
+                    ground_truth = await asyncio.to_thread(
+                        _load_private_ground_truth, self._bundle_dir, oracle_source_key
+                    )
+                    answer_mapping = await asyncio.to_thread(
+                        load_bundle_answer_mapping, self._bundle_dir, scenario_doc
+                    )
+                    mapped_answer = apply_answer_mapping(
+                        final_assistant_answer, answer_mapping
+                    )
+                    oracle_grade = await asyncio.to_thread(
+                        grade_materialized_response,
+                        scenario_doc,
+                        ground_truth,
+                        answer=mapped_answer,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "oracle verdict failed for %s (%s)",
+                        oracle_source_key,
+                        type(exc).__name__,
+                    )
+                    return self._fault(
+                        scenario,
+                        world_index,
+                        attempt,
+                        _failure(
+                            "verifier_failed",
+                            f"{oracle_source_key}: verifier_exception ({type(exc).__name__})",
+                        ),
+                        sub_goals=tuple(sub_goal_results),
+                        call=self._call_summary(call_outcome),
+                        retry=False,
+                        reason=note,
+                    )
+                if not oracle_grade.graded:
+                    return self._fault(
+                        scenario,
+                        world_index,
+                        attempt,
+                        _failure(
+                            oracle_grade.failure_code or "verifier_failed",
+                            oracle_grade.failure_detail or oracle_grade.reason,
+                        ),
+                        sub_goals=tuple(sub_goal_results),
+                        call=self._call_summary(call_outcome),
+                        retry=False,
+                        reason=note,
+                    )
+                oracle_sub_goals, oracle_evaluations = build_materialized_verdict_parts(
+                    oracle_grade,
+                    declared_goals=oracle_declared_goals,
+                    has_calls=bool(calls),
+                )
+                existing_goal_names = {g.name for g in sub_goal_results}
+                for og in oracle_sub_goals:
+                    if og.name not in existing_goal_names:
+                        sub_goal_results.append(og)
+                        existing_goal_names.add(og.name)
+                hybrid_gt_goals = _evaluate_hybrid_gt_predicates(
+                    ground_truth,
+                    check_handle,
+                    calls,
+                    existing_names=existing_goal_names,
+                )
+                for hg in hybrid_gt_goals:
+                    sub_goal_results.append(hg)
+                    existing_goal_names.add(hg.name)
+                surface_evaluations.extend(oracle_evaluations)
+                if oracle_grade.reason:
+                    note = "; ".join(
+                        one for one in (note, oracle_grade.reason) if one
+                    )
+
         # One decision, shared with the external trainer driver, so a reward cannot come to mean
         # something other than this verdict (T32). The rules live in `terminal_verdict.decide`;
         # assembling the receipt and choosing retries stay here, because they are not the decision.
@@ -5303,7 +5843,7 @@ class HostedScheduler:
             caused_by_contradiction=caused,
             lacking_evidence=frozenset(
                 goal.name
-                for goal in scenario.sub_goals
+                for goal in active_goals
                 if _missing_evidence(goal, call_outcome)
             )
             | lacking_evidence,
@@ -5700,6 +6240,8 @@ class _DeferredJudge:
     lacking_evidence: frozenset[str] = frozenset()
     note: str | None = None
     release_judge_permit: Callable[[], None] | None = None
+    world_goals: tuple[Any, ...] | None = None
+    oracle_declared_goals: tuple[Any, ...] = ()
 
 
 def maybe_dispatch_benchmark_world(

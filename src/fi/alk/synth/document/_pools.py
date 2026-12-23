@@ -14,6 +14,20 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from .gst import (
+    HSN_SAC_CATALOG,
+    INDIAN_BANK_IFSC_PREFIXES,
+    INDIAN_STATE_CODES,
+    amount_to_indian_words,
+    compute_gst_split,
+    format_indian_currency,
+    generate_eway_bill,
+    generate_gstin,
+    generate_ifsc,
+    generate_irn,
+    generate_pan,
+)
+
 DOCUMENT_FAMILIES: tuple[str, ...] = (
     "invoice",
     "receipt",
@@ -23,6 +37,7 @@ DOCUMENT_FAMILIES: tuple[str, ...] = (
     "bank_statement",
     "latex_sheet",
     "indic_letter",
+    "lab_report",
 )
 
 INDIC_LANGUAGE_SCRIPTS: dict[str, tuple[str, str]] = {
@@ -149,12 +164,21 @@ def resolve_domain_families(domain: str) -> tuple[str, ...]:
         "finance": ("invoice", "receipt", "bank_statement", "table"),
         "financial": ("invoice", "receipt", "bank_statement", "table"),
         "invoices": ("invoice",),
+        "gst_invoice": ("invoice",),
+        "gst": ("invoice",),
         "receipts": ("receipt",),
         "tables": ("table",),
         "kyc": ("kyc_form",),
         "form": ("kyc_form",),
         "forms": ("kyc_form",),
-        "medical": ("kyc_form",),
+        "insurance": ("kyc_form",),
+        "insurance_claim": ("kyc_form",),
+        "customs": ("kyc_form",),
+        "customs_form": ("kyc_form",),
+        "medical": ("lab_report", "kyc_form"),
+        "lab": ("lab_report",),
+        "clinical_lab_report": ("lab_report",),
+        "pathology": ("lab_report",),
         "articles": ("article",),
         "bank": ("bank_statement",),
         "statement": ("bank_statement",),
@@ -281,6 +305,162 @@ COMPANIES: tuple[dict[str, str], ...] = (
     },
 )
 
+
+# ---------------------------------------------------------------------------
+# Expanded (~10x) Indian & Global Entity, Location, Banking, Lab, & Form Pools
+# ---------------------------------------------------------------------------
+
+# 40+ Indian commercial hubs with authentic GST state codes and PIN codes.
+INDIAN_LOCATIONS: tuple[dict[str, str], ...] = (
+    {"city": "Mumbai", "state": "Maharashtra", "state_code": "27", "abbr": "MH", "pin": "400051", "area": "Bandra Kurla Complex"},
+    {"city": "Pune", "state": "Maharashtra", "state_code": "27", "abbr": "MH", "pin": "411057", "area": "Hinjewadi Phase II"},
+    {"city": "Nagpur", "state": "Maharashtra", "state_code": "27", "abbr": "MH", "pin": "440010", "area": "MIHAN SEZ Corridor"},
+    {"city": "Nashik", "state": "Maharashtra", "state_code": "27", "abbr": "MH", "pin": "422010", "area": "Ambad MIDC Industrial Estate"},
+    {"city": "Thane", "state": "Maharashtra", "state_code": "27", "abbr": "MH", "pin": "400604", "area": "Wagle Industrial Estate"},
+    {"city": "Bengaluru", "state": "Karnataka", "state_code": "29", "abbr": "KA", "pin": "560103", "area": "Outer Ring Road, Bellandur"},
+    {"city": "Bengaluru", "state": "Karnataka", "state_code": "29", "abbr": "KA", "pin": "560066", "area": "Whitefield EPIP Zone"},
+    {"city": "Mysuru", "state": "Karnataka", "state_code": "29", "abbr": "KA", "pin": "570016", "area": "Hebbal Industrial Area"},
+    {"city": "Mangaluru", "state": "Karnataka", "state_code": "29", "abbr": "KA", "pin": "575011", "area": "Baikampady Industrial Area"},
+    {"city": "Hubballi", "state": "Karnataka", "state_code": "29", "abbr": "KA", "pin": "580030", "area": "Gokul Road Industrial Hub"},
+    {"city": "New Delhi", "state": "Delhi", "state_code": "07", "abbr": "DL", "pin": "110020", "area": "Okhla Industrial Area Phase III"},
+    {"city": "New Delhi", "state": "Delhi", "state_code": "07", "abbr": "DL", "pin": "110001", "area": "Connaught Place Inner Circle"},
+    {"city": "Gurugram", "state": "Haryana", "state_code": "06", "abbr": "HR", "pin": "122002", "area": "DLF Cyber City Phase II"},
+    {"city": "Faridabad", "state": "Haryana", "state_code": "06", "abbr": "HR", "pin": "121003", "area": "Sector 24 Industrial Area"},
+    {"city": "Noida", "state": "Uttar Pradesh", "state_code": "09", "abbr": "UP", "pin": "201301", "area": "Sector 62 Institutional Area"},
+    {"city": "Lucknow", "state": "Uttar Pradesh", "state_code": "09", "abbr": "UP", "pin": "226010", "area": "Gomti Nagar Vibhuti Khand"},
+    {"city": "Kanpur", "state": "Uttar Pradesh", "state_code": "09", "abbr": "UP", "pin": "208012", "area": "Panki Industrial Site"},
+    {"city": "Ahmedabad", "state": "Gujarat", "state_code": "24", "abbr": "GJ", "pin": "380054", "area": "SG Highway Corporate Park"},
+    {"city": "Surat", "state": "Gujarat", "state_code": "24", "abbr": "GJ", "pin": "395007", "area": "Hazira Textile & Logistics Park"},
+    {"city": "Vadodara", "state": "Gujarat", "state_code": "24", "abbr": "GJ", "pin": "390016", "area": "Makarpura GIDC Estate"},
+    {"city": "Rajkot", "state": "Gujarat", "state_code": "24", "abbr": "GJ", "pin": "360004", "area": "Metoda GIDC Gate 2"},
+    {"city": "Chennai", "state": "Tamil Nadu", "state_code": "33", "abbr": "TN", "pin": "600032", "area": "Guindy Industrial Estate"},
+    {"city": "Chennai", "state": "Tamil Nadu", "state_code": "33", "abbr": "TN", "pin": "600113", "area": "Taramani OMR IT Corridor"},
+    {"city": "Coimbatore", "state": "Tamil Nadu", "state_code": "33", "abbr": "TN", "pin": "641014", "area": "Peelamedu Precision Park"},
+    {"city": "Madurai", "state": "Tamil Nadu", "state_code": "33", "abbr": "TN", "pin": "625020", "area": "Kappalur SIDCO Estate"},
+    {"city": "Hosur", "state": "Tamil Nadu", "state_code": "33", "abbr": "TN", "pin": "635126", "area": "SIPCOT Phase I"},
+    {"city": "Hyderabad", "state": "Telangana", "state_code": "36", "abbr": "TS", "pin": "500081", "area": "HITEC City Madhapur"},
+    {"city": "Hyderabad", "state": "Telangana", "state_code": "36", "abbr": "TS", "pin": "500037", "area": "Balanagar Industrial Park"},
+    {"city": "Warangal", "state": "Telangana", "state_code": "36", "abbr": "TS", "pin": "506002", "area": "Kazipet Logistics Zone"},
+    {"city": "Kolkata", "state": "West Bengal", "state_code": "19", "abbr": "WB", "pin": "700091", "area": "Salt Lake Sector V"},
+    {"city": "Howrah", "state": "West Bengal", "state_code": "19", "abbr": "WB", "pin": "711101", "area": "Jalan Industrial Complex"},
+    {"city": "Jaipur", "state": "Rajasthan", "state_code": "08", "abbr": "RJ", "pin": "302022", "area": "Sitapura Industrial Area"},
+    {"city": "Udaipur", "state": "Rajasthan", "state_code": "08", "abbr": "RJ", "pin": "313003", "area": "Madri RIICO Zone"},
+    {"city": "Kochi", "state": "Kerala", "state_code": "32", "abbr": "KL", "pin": "682042", "area": "Infopark Kakkanad"},
+    {"city": "Thiruvananthapuram", "state": "Kerala", "state_code": "32", "abbr": "KL", "pin": "695581", "area": "Technopark Phase I"},
+    {"city": "Indore", "state": "Madhya Pradesh", "state_code": "23", "abbr": "MP", "pin": "452010", "area": "Pithampur Industrial Sector III"},
+    {"city": "Bhopal", "state": "Madhya Pradesh", "state_code": "23", "abbr": "MP", "pin": "462023", "area": "Govindpura Industrial Area"},
+    {"city": "Chandigarh", "state": "Chandigarh", "state_code": "04", "abbr": "CH", "pin": "160002", "area": "Industrial Area Phase I"},
+    {"city": "Ludhiana", "state": "Punjab", "state_code": "03", "abbr": "PB", "pin": "141003", "area": "Focal Point Phase IV"},
+    {"city": "Visakhapatnam", "state": "Andhra Pradesh", "state_code": "37", "abbr": "AP", "pin": "530012", "area": "Autonagar Industrial Park"},
+    {"city": "Bhubaneswar", "state": "Odisha", "state_code": "21", "abbr": "OD", "pin": "751024", "area": "Infocity Chandaka Estate"},
+    {"city": "Guwahati", "state": "Assam", "state_code": "18", "abbr": "AS", "pin": "781005", "area": "GS Road Commercial Plaza"},
+    {"city": "Dehradun", "state": "Uttarakhand", "state_code": "05", "abbr": "UK", "pin": "248001", "area": "Selaqui SIDCUL Park"},
+    {"city": "Panaji", "state": "Goa", "state_code": "30", "abbr": "GA", "pin": "403001", "area": "Verna Industrial Estate"},
+)
+
+
+def _build_expanded_indian_companies() -> tuple[dict[str, str], ...]:
+    prefixes = (
+        "Vindhya", "Deccan", "Malabar", "Godavari", "Narmada", "Satpura",
+        "Coromandel", "Nilgiri", "Chambal", "Aravalli", "Konkan", "Kalinga",
+        "Cauvery", "Tungabhadra", "Indus", "Saraswati", "Bharati", "Navratna",
+        "Pragati", "Surya", "Shakti", "Kiran", "Triveni", "Shivalik",
+        "Kaveri", "Sahyadri", "Meghna", "Nandini", "Vaibhav", "Aarav",
+        "Daksh", "Eklavya", "Gaurav", "Harsha", "Ishaan", "Jayanth",
+        "Kalpa", "Lakshmi", "Madhav", "Nikhil",
+    )
+    sectors = (
+        "Precision Engineering", "Industrial Automation", "Logistics & Supply",
+        "Electricals & Switchgear", "Polymer Packaging", "MedTech Systems",
+        "Enterprise Infotech", "Solar Energy", "Steel & Alloys", "Pharma Labs",
+        "Hydraulics & Valves", "Cold-Chain Infra", "Textile Mills", "Agro Equipments",
+        "Optical Instruments", "Power Electronics", "CNC Tooling", "Chemical Works",
+    )
+    suffixes = ("Pvt. Ltd.", "Industries Ltd.", "Enterprises LLP", "Systems Pvt. Ltd.")
+    rng = random.Random(20260418)
+    items: list[dict[str, str]] = []
+    for idx in range(96):
+        pref = prefixes[idx % len(prefixes)]
+        sec = sectors[(idx * 5 + idx // len(prefixes)) % len(sectors)]
+        suf = suffixes[idx % len(suffixes)]
+        loc = INDIAN_LOCATIONS[idx % len(INDIAN_LOCATIONS)]
+        name = f"{pref} {sec} {suf}"
+        slug = f"{pref.lower()}-{sec.split()[0].lower()}-{idx + 1}"
+        pan = generate_pan(rng, entity_type="C", name_initial=pref[0])
+        gstin = generate_gstin(rng, state_code=loc["state_code"], pan=pan, entity_code=str((idx % 9) + 1))
+        plot_no = f"Plot {12 + (idx * 7) % 240}, {loc['area']}"
+        items.append(
+            {
+                "name": name,
+                "street": plot_no,
+                "city": loc["city"],
+                "state": loc["state"],
+                "state_code": loc["state_code"],
+                "pin": loc["pin"],
+                "city_zip": f"{loc['city']}, {loc['abbr']} {loc['pin']}",
+                "phone": f"+91-{rng.randint(20, 89)}-{rng.randint(2200, 7999)}-{rng.randint(1000, 9999)}",
+                "email": f"accounts@{slug}.example",
+                "tax_id": gstin,
+                "gstin": gstin,
+                "pan": pan,
+            }
+        )
+    return tuple(items)
+
+
+INDIAN_COMPANIES: tuple[dict[str, str], ...] = _build_expanded_indian_companies()
+COMPANIES = COMPANIES + INDIAN_COMPANIES
+
+
+def _build_expanded_people() -> tuple[dict[str, str], ...]:
+    first_names = (
+        "Aarav", "Vivaan", "Aditya", "Rohan", "Siddharth", "Karthik", "Pranav", "Vikram",
+        "Nikhil", "Arjun", "Devansh", "Harsh", "Kunal", "Manish", "Rajesh", "Suresh",
+        "Diya", "Ananya", "Kavya", "Meera", "Nandini", "Priya", "Rhea", "Shreya",
+        "Tanvi", "Vidya", "Sneha", "Pooja", "Deepika", "Swati", "Neha", "Aishwarya",
+        "Liam", "Noah", "Oliver", "Ethan", "Lucas", "Maya", "Sophia", "Zoe",
+    )
+    last_names = (
+        "Sharma", "Verma", "Patel", "Reddy", "Nair", "Iyer", "Kulkarni", "Joshi",
+        "Deshmukh", "Mehta", "Agarwal", "Chatterjee", "Banerjee", "Mukherjee", "Bhat", "Rao",
+        "Menon", "Subramanian", "Krishnan", "Sinha", "Kapoor", "Malhotra", "Bansal", "Goyal",
+        "Pillai", "Shetty", "Hegde", "Choudhary", "Mishra", "Tiwari",
+    )
+    occupations = (
+        "Principal Systems Architect", "Chartered Accountant", "Senior Clinical Pathologist",
+        "Supply Chain Director", "Treasury Operations Lead", "Embedded Firmware Engineer",
+        "Plant Quality Manager", "Regulatory Compliance Officer", "Procurement Head",
+        "Customs Clearing Specialist", "Healthcare Administrator", "Industrial Safety Auditor",
+        "Quantitative Risk Analyst", "VP Manufacturing", "Tax Advisory Consultant",
+        "Biomedical Instrumentation Lead",
+    )
+    rng = random.Random(20260419)
+    expanded: list[dict[str, str]] = []
+    for idx in range(96):
+        fn = first_names[idx % len(first_names)]
+        ln = last_names[(idx * 7 + idx // len(first_names)) % len(last_names)]
+        loc = INDIAN_LOCATIONS[idx % len(INDIAN_LOCATIONS)]
+        dob_dt = date(1968, 1, 1) + timedelta(days=rng.randint(0, 12800))
+        pan = generate_pan(rng, entity_type="P", name_initial=ln[0])
+        expanded.append(
+            {
+                "name": f"{fn} {ln}",
+                "dob": dob_dt.isoformat(),
+                "nationality": "Indian" if idx % 6 != 5 else rng.choice(("British", "American", "Singaporean", "Canadian")),
+                "id_number": f"KYC-{rng.randint(1000, 9999)}-{rng.randint(1000, 9999)}",
+                "pan": pan,
+                "phone": f"+91-9{rng.randint(1, 9)}-{rng.randint(1000, 9999)}-{rng.randint(1000, 9999)}",
+                "email": f"{fn.lower()}.{ln.lower()}{idx}@mail.example",
+                "address": f"Flat {rng.randint(101, 1408)}, {loc['area']}, {loc['city']}, {loc['abbr']} {loc['pin']}",
+                "occupation": occupations[idx % len(occupations)],
+                "city": loc["city"],
+                "state": loc["state"],
+                "pin": loc["pin"],
+            }
+        )
+    return tuple(expanded)
+
+
 PEOPLE: tuple[dict[str, str], ...] = (
     {
         "name": "Ananya Deshmukh",
@@ -383,6 +563,7 @@ PEOPLE: tuple[dict[str, str], ...] = (
         "occupation": "Logistics Controller",
     },
 )
+PEOPLE = PEOPLE + _build_expanded_people()
 
 INVOICE_ITEMS: tuple[tuple[str, str, int, int], ...] = (
     ("SKU-1042", "Industrial Sensor Array Module", 14500, 48000),
@@ -401,6 +582,23 @@ INVOICE_ITEMS: tuple[tuple[str, str, int, int], ...] = (
     ("SKU-2377", "Field Technician Calibration Visit", 16500, 44000),
     ("SKU-2490", "Embedded Linux BSP Maintenance", 28000, 82000),
 )
+
+
+def _build_expanded_invoice_items() -> tuple[tuple[str, str, int, int], ...]:
+    extra: list[tuple[str, str, int, int]] = []
+    tiers = ("Standard", "Industrial", "Enterprise", "Heavy-Duty")
+    for idx, entry in enumerate(HSN_SAC_CATALOG):
+        base_lo = int(entry["min_inr"]) * 10
+        base_hi = int(entry["max_inr"]) * 10
+        for t_idx in range(3):
+            sku = f"HSN-{entry['code']}-{t_idx + 1:02d}"
+            tier = tiers[(idx + t_idx) % len(tiers)]
+            desc = f"{entry['desc']} ({tier})"
+            extra.append((sku, desc, max(500, base_lo), max(1500, base_hi)))
+    return tuple(extra)
+
+
+INVOICE_ITEMS = INVOICE_ITEMS + _build_expanded_invoice_items()
 
 RECEIPT_MERCHANTS: tuple[dict[str, str], ...] = (
     {
@@ -433,6 +631,20 @@ RECEIPT_MERCHANTS: tuple[dict[str, str], ...] = (
         "address": "308 W Monroe St, Chicago IL 60606",
         "phone": "312-555-0133",
     },
+) + tuple(
+    {
+        "name": f"{brand} {kind}",
+        "branch": f"Store #{110 + i:03d} - {INDIAN_LOCATIONS[i % len(INDIAN_LOCATIONS)]['city']}",
+        "address": f"{INDIAN_LOCATIONS[i % len(INDIAN_LOCATIONS)]['area']}, {INDIAN_LOCATIONS[i % len(INDIAN_LOCATIONS)]['city']} {INDIAN_LOCATIONS[i % len(INDIAN_LOCATIONS)]['pin']}",
+        "phone": f"+91-80-5550-{1200 + i:04d}",
+    }
+    for i, (brand, kind) in enumerate(
+        (
+            (b, k)
+            for b in ("NILGIRIS", "SPENCERS", "NATURE BASKET", "RELIANCE FRESH", "MORE SUPERMARKET", "APOLLO PHARMACY", "MEDPLUS", "CROSSWORD", "CAFE COFFEE DAY", "THIRD WAVE")
+            for k in ("MART", "EXPRESS", "SUPERSTORE", "OUTLET", "CORNER")
+        )
+    )
 )
 
 RECEIPT_ITEMS: tuple[tuple[str, int, int], ...] = (
@@ -450,6 +662,31 @@ RECEIPT_ITEMS: tuple[tuple[str, int, int], ...] = (
     ("Microfiber Cleaning Cloths", 499, 799),
     ("Green Tea Matcha Tin", 899, 1450),
     ("Roasted Pistachios 250g", 649, 999),
+) + tuple(
+    (f"{item} ({sz})", lo, hi)
+    for item, lo, hi in (
+        ("Basmati Aged Rice", 499, 1199),
+        ("Cold-Pressed Olive Oil", 899, 1899),
+        ("Darjeeling First Flush Tea", 699, 1399),
+        ("Whole Wheat Atta Flour", 399, 799),
+        ("Filter Coffee Decoction", 449, 899),
+        ("Wildflower Raw Honey", 599, 1299),
+        ("Multigrain Protein Crackers", 325, 649),
+        ("Dark Chocolate 70% Bar", 299, 599),
+        ("Electrolyte Hydration Pack", 249, 499),
+        ("Hand Sanitizer Gel", 199, 449),
+        ("Vitamin C Chewable Tabs", 399, 749),
+        ("Printer Paper A4 Pack", 549, 999),
+        ("Sticky Notes Neon Cube", 299, 549),
+        ("Whiteboard Markers 4ct", 425, 795),
+        ("Stainless Water Bottle", 1199, 2199),
+        ("Cotton Dish Towels 3pk", 599, 1099),
+        ("Dishwasher Pods 24ct", 799, 1399),
+        ("Laundry Detergent Liquid", 899, 1599),
+        ("Herbal Shampoo Botanical", 649, 1199),
+        ("Dental Floss Mint 2pk", 349, 599),
+    )
+    for sz in ("Regular", "Family", "Value", "Mini")
 )
 
 TAX_RATES_BPS: tuple[int, ...] = (500, 750, 825, 1000, 1200, 1500)
@@ -475,6 +712,34 @@ BANK_NAMES: tuple[dict[str, str], ...] = (
     },
 )
 
+
+def _build_expanded_banks() -> tuple[dict[str, str], ...]:
+    rng = random.Random(20260420)
+    out: list[dict[str, str]] = []
+    for idx in range(36):
+        b_code, b_name = INDIAN_BANK_IFSC_PREFIXES[idx % len(INDIAN_BANK_IFSC_PREFIXES)]
+        loc = INDIAN_LOCATIONS[idx % len(INDIAN_LOCATIONS)]
+        ifsc = generate_ifsc(rng, bank_code=b_code)
+        micr = f"{loc['pin'][:3]}{rng.randint(100, 999)}{rng.randint(100, 999)}"
+        out.append(
+            {
+                "name": b_name,
+                "branch": f"{loc['city']} {loc['area'].split(',')[0]} Branch",
+                "routing": ifsc,
+                "ifsc": ifsc,
+                "micr": micr,
+                "address": f"{loc['area']}, {loc['city']}, {loc['state']} {loc['pin']}",
+                "city": loc["city"],
+                "state": loc["state"],
+                "state_code": loc["state_code"],
+            }
+        )
+    return tuple(out)
+
+
+INDIAN_BANKS: tuple[dict[str, str], ...] = _build_expanded_banks()
+BANK_NAMES = BANK_NAMES + INDIAN_BANKS
+
 BANK_CREDITS: tuple[str, ...] = (
     "ACH Client Settlement - Northstar",
     "Wire Transfer - Quarterly Milestone",
@@ -482,6 +747,25 @@ BANK_CREDITS: tuple[str, ...] = (
     "Treasury Interest Credit",
     "Vendor Rebate Credit Memo",
     "Customer Invoice Settlement",
+    "NEFT CR - Vindhya Precision Engg",
+    "RTGS CR - Deccan Industrial Systems",
+    "IMPS CR - Customer Advance Receipt",
+    "UPI CR - Retail Trade Collection",
+    "ECS CR - Dividend Payout Credit",
+    "NEFT CR - Export Remittance Realization",
+    "RTGS CR - Annual AMC Renewal Settlement",
+    "IMPS CR - Dealer Margin Deposit",
+    "NEFT CR - GST Input Refund Credit",
+    "CHQ DEP - Outstation Clearing Realized",
+    "UPI CR - Distributor Settlement",
+    "RTGS CR - Project Milestone Tranche II",
+    "NEFT CR - Security Deposit Refund",
+    "IMPS CR - Scrap Material Realization",
+    "POS Settlement Batch Credit",
+    "FD Maturity Interest Credit",
+    "NEFT CR - Insurance Claim Reimbursement",
+    "RTGS CR - Bulk Supply Contract Advance",
+    "UPI CR - Walk-In Sales Collection",
 )
 
 BANK_DEBITS: tuple[str, ...] = (
@@ -492,6 +776,132 @@ BANK_DEBITS: tuple[str, ...] = (
     "Enterprise Software Subscription",
     "Municipal Utility & Fiber Service",
     "Equipment Calibration Invoice",
+    "NEFT DR - Raw Material Supplier Payout",
+    "RTGS DR - Capital Machinery Installment",
+    "IMPS DR - Logistics Fleet Settlement",
+    "UPI DR - Petty Cash Office Supplies",
+    "ACH DR - Monthly Commercial Rent",
+    "GST PMT - Electronic Cash Ledger Challan",
+    "TDS PMT - Section 194C/194J Remittance",
+    "PF & ESIC Statutory Challan Payment",
+    "CHQ PAID - Vendor Clearing Cheque",
+    "NEFT DR - Industrial Electricity Tariff",
+    "IMPS DR - Courier & Express Freight",
+    "UPI DR - Travel & Hotel Reimbursement",
+    "RTGS DR - Customs Duty ICEGATE Challan",
+    "NEFT DR - Annual Insurance Premium",
+    "IMPS DR - Warehouse Cold Storage Fee",
+    "ATM/CMS Cash Withdrawal - Imprest",
+    "NEFT DR - Legal & Audit Retainer Fee",
+    "UPI DR - Broadband & Leased Line",
+    "RTGS DR - Steel Bar Vendor Settlement",
+    "NEFT DR - Packaging Material Invoice",
+    "Bank Guarantee Commission & Charges",
+)
+
+
+# ---------------------------------------------------------------------------
+# Clinical Pathology Lab Analyte Catalog (60 analytes across 9 panels)
+# ---------------------------------------------------------------------------
+
+LAB_ANALYTE_CATALOG: tuple[dict[str, Any], ...] = (
+    # Panel 1: Complete Blood Count (CBC)
+    {"code": "HB", "name": "Haemoglobin (Hb)", "panel": "Complete Blood Count (CBC)", "unit": "g/dL", "lo": 12.0, "hi": 16.5, "dec": 1},
+    {"code": "RBC", "name": "Total RBC Count", "panel": "Complete Blood Count (CBC)", "unit": "10^6/uL", "lo": 4.2, "hi": 5.8, "dec": 2},
+    {"code": "PCV", "name": "Packed Cell Volume (Hematocrit)", "panel": "Complete Blood Count (CBC)", "unit": "%", "lo": 36.0, "hi": 49.0, "dec": 1},
+    {"code": "MCV", "name": "Mean Corpuscular Volume (MCV)", "panel": "Complete Blood Count (CBC)", "unit": "fL", "lo": 80.0, "hi": 98.0, "dec": 1},
+    {"code": "MCH", "name": "Mean Corpuscular Haemoglobin (MCH)", "panel": "Complete Blood Count (CBC)", "unit": "pg", "lo": 27.0, "hi": 33.0, "dec": 1},
+    {"code": "MCHC", "name": "Mean Corpuscular Hb Conc. (MCHC)", "panel": "Complete Blood Count (CBC)", "unit": "g/dL", "lo": 32.0, "hi": 36.0, "dec": 1},
+    {"code": "RDW", "name": "Red Cell Distribution Width (RDW-CV)", "panel": "Complete Blood Count (CBC)", "unit": "%", "lo": 11.5, "hi": 14.5, "dec": 1},
+    {"code": "WBC", "name": "Total Leucocyte Count (WBC)", "panel": "Complete Blood Count (CBC)", "unit": "10^3/uL", "lo": 4.0, "hi": 11.0, "dec": 2},
+    {"code": "NEUT", "name": "Neutrophils", "panel": "Complete Blood Count (CBC)", "unit": "%", "lo": 40.0, "hi": 75.0, "dec": 1},
+    {"code": "LYMPH", "name": "Lymphocytes", "panel": "Complete Blood Count (CBC)", "unit": "%", "lo": 20.0, "hi": 45.0, "dec": 1},
+    {"code": "MONO", "name": "Monocytes", "panel": "Complete Blood Count (CBC)", "unit": "%", "lo": 2.0, "hi": 10.0, "dec": 1},
+    {"code": "EOS", "name": "Eosinophils", "panel": "Complete Blood Count (CBC)", "unit": "%", "lo": 1.0, "hi": 6.0, "dec": 1},
+    {"code": "BASO", "name": "Basophils", "panel": "Complete Blood Count (CBC)", "unit": "%", "lo": 0.0, "hi": 2.0, "dec": 1},
+    {"code": "PLT", "name": "Platelet Count", "panel": "Complete Blood Count (CBC)", "unit": "10^3/uL", "lo": 150.0, "hi": 450.0, "dec": 0},
+    {"code": "MPV", "name": "Mean Platelet Volume (MPV)", "panel": "Complete Blood Count (CBC)", "unit": "fL", "lo": 7.5, "hi": 11.5, "dec": 1},
+    {"code": "ESR", "name": "Erythrocyte Sedimentation Rate (ESR)", "panel": "Complete Blood Count (CBC)", "unit": "mm/hr", "lo": 0.0, "hi": 20.0, "dec": 0},
+    # Panel 2: Liver Function Test (LFT)
+    {"code": "TBIL", "name": "Bilirubin Total", "panel": "Liver Function Test (LFT)", "unit": "mg/dL", "lo": 0.2, "hi": 1.2, "dec": 2},
+    {"code": "DBIL", "name": "Bilirubin Direct (Conjugated)", "panel": "Liver Function Test (LFT)", "unit": "mg/dL", "lo": 0.0, "hi": 0.3, "dec": 2},
+    {"code": "IBIL", "name": "Bilirubin Indirect", "panel": "Liver Function Test (LFT)", "unit": "mg/dL", "lo": 0.1, "hi": 0.9, "dec": 2},
+    {"code": "SGOT", "name": "AST (SGOT)", "panel": "Liver Function Test (LFT)", "unit": "U/L", "lo": 10.0, "hi": 40.0, "dec": 1},
+    {"code": "SGPT", "name": "ALT (SGPT)", "panel": "Liver Function Test (LFT)", "unit": "U/L", "lo": 7.0, "hi": 45.0, "dec": 1},
+    {"code": "ALP", "name": "Alkaline Phosphatase (ALP)", "panel": "Liver Function Test (LFT)", "unit": "U/L", "lo": 44.0, "hi": 147.0, "dec": 1},
+    {"code": "GGT", "name": "Gamma-Glutamyl Transferase (GGT)", "panel": "Liver Function Test (LFT)", "unit": "U/L", "lo": 8.0, "hi": 61.0, "dec": 1},
+    {"code": "TPROT", "name": "Total Protein", "panel": "Liver Function Test (LFT)", "unit": "g/dL", "lo": 6.4, "hi": 8.3, "dec": 2},
+    {"code": "ALB", "name": "Serum Albumin", "panel": "Liver Function Test (LFT)", "unit": "g/dL", "lo": 3.5, "hi": 5.2, "dec": 2},
+    {"code": "GLOB", "name": "Serum Globulin", "panel": "Liver Function Test (LFT)", "unit": "g/dL", "lo": 2.3, "hi": 3.5, "dec": 2},
+    # Panel 3: Kidney / Renal Function Test (KFT)
+    {"code": "UREA", "name": "Blood Urea", "panel": "Kidney Function Test (KFT)", "unit": "mg/dL", "lo": 15.0, "hi": 40.0, "dec": 1},
+    {"code": "BUN", "name": "Blood Urea Nitrogen (BUN)", "panel": "Kidney Function Test (KFT)", "unit": "mg/dL", "lo": 7.0, "hi": 20.0, "dec": 1},
+    {"code": "CREAT", "name": "Serum Creatinine", "panel": "Kidney Function Test (KFT)", "unit": "mg/dL", "lo": 0.6, "hi": 1.3, "dec": 2},
+    {"code": "URIC", "name": "Serum Uric Acid", "panel": "Kidney Function Test (KFT)", "unit": "mg/dL", "lo": 3.4, "hi": 7.0, "dec": 2},
+    {"code": "EGFR", "name": "Estimated GFR (CKD-EPI)", "panel": "Kidney Function Test (KFT)", "unit": "mL/min", "lo": 90.0, "hi": 140.0, "dec": 0},
+    {"code": "CALC", "name": "Serum Calcium (Total)", "panel": "Kidney Function Test (KFT)", "unit": "mg/dL", "lo": 8.6, "hi": 10.2, "dec": 2},
+    {"code": "PHOS", "name": "Serum Phosphorus", "panel": "Kidney Function Test (KFT)", "unit": "mg/dL", "lo": 2.5, "hi": 4.5, "dec": 2},
+    # Panel 4: Lipid Profile
+    {"code": "TCHOL", "name": "Total Cholesterol", "panel": "Lipid Profile", "unit": "mg/dL", "lo": 120.0, "hi": 200.0, "dec": 0},
+    {"code": "TRIG", "name": "Serum Triglycerides", "panel": "Lipid Profile", "unit": "mg/dL", "lo": 40.0, "hi": 150.0, "dec": 0},
+    {"code": "HDL", "name": "HDL Cholesterol (Direct)", "panel": "Lipid Profile", "unit": "mg/dL", "lo": 40.0, "hi": 80.0, "dec": 0},
+    {"code": "LDL", "name": "LDL Cholesterol (Calculated)", "panel": "Lipid Profile", "unit": "mg/dL", "lo": 50.0, "hi": 100.0, "dec": 0},
+    {"code": "VLDL", "name": "VLDL Cholesterol", "panel": "Lipid Profile", "unit": "mg/dL", "lo": 8.0, "hi": 30.0, "dec": 1},
+    {"code": "NHDL", "name": "Non-HDL Cholesterol", "panel": "Lipid Profile", "unit": "mg/dL", "lo": 70.0, "hi": 130.0, "dec": 0},
+    {"code": "CHOL_R", "name": "Total Chol / HDL Ratio", "panel": "Lipid Profile", "unit": "ratio", "lo": 2.0, "hi": 4.5, "dec": 2},
+    # Panel 5: Thyroid Function Panel
+    {"code": "T3", "name": "Total Triiodothyronine (T3)", "panel": "Thyroid Function Panel", "unit": "ng/dL", "lo": 80.0, "hi": 200.0, "dec": 1},
+    {"code": "T4", "name": "Total Thyroxine (T4)", "panel": "Thyroid Function Panel", "unit": "ug/dL", "lo": 5.1, "hi": 14.1, "dec": 2},
+    {"code": "TSH", "name": "Thyroid Stimulating Hormone (TSH)", "panel": "Thyroid Function Panel", "unit": "mIU/L", "lo": 0.4, "hi": 4.2, "dec": 2},
+    {"code": "FT3", "name": "Free T3 (FT3)", "panel": "Thyroid Function Panel", "unit": "pg/mL", "lo": 2.3, "hi": 4.2, "dec": 2},
+    {"code": "FT4", "name": "Free T4 (FT4)", "panel": "Thyroid Function Panel", "unit": "ng/dL", "lo": 0.8, "hi": 1.8, "dec": 2},
+    # Panel 6: Glycaemic & Metabolic
+    {"code": "FBS", "name": "Fasting Plasma Glucose", "panel": "Glycaemic & Metabolic Panel", "unit": "mg/dL", "lo": 70.0, "hi": 99.0, "dec": 0},
+    {"code": "PPBS", "name": "Post-Prandial Glucose (2 hr)", "panel": "Glycaemic & Metabolic Panel", "unit": "mg/dL", "lo": 70.0, "hi": 140.0, "dec": 0},
+    {"code": "HBA1C", "name": "Glycosylated Haemoglobin (HbA1c)", "panel": "Glycaemic & Metabolic Panel", "unit": "%", "lo": 4.0, "hi": 5.6, "dec": 1},
+    {"code": "EAG", "name": "Estimated Average Glucose (eAG)", "panel": "Glycaemic & Metabolic Panel", "unit": "mg/dL", "lo": 70.0, "hi": 114.0, "dec": 0},
+    {"code": "INSUL", "name": "Fasting Serum Insulin", "panel": "Glycaemic & Metabolic Panel", "unit": "uIU/mL", "lo": 2.6, "hi": 24.9, "dec": 1},
+    # Panel 7: Serum Electrolytes
+    {"code": "NA", "name": "Serum Sodium (Na+)", "panel": "Serum Electrolytes", "unit": "mmol/L", "lo": 136.0, "hi": 145.0, "dec": 1},
+    {"code": "K", "name": "Serum Potassium (K+)", "panel": "Serum Electrolytes", "unit": "mmol/L", "lo": 3.5, "hi": 5.1, "dec": 2},
+    {"code": "CL", "name": "Serum Chloride (Cl-)", "panel": "Serum Electrolytes", "unit": "mmol/L", "lo": 98.0, "hi": 107.0, "dec": 1},
+    {"code": "HCO3", "name": "Serum Bicarbonate (HCO3-)", "panel": "Serum Electrolytes", "unit": "mmol/L", "lo": 22.0, "hi": 29.0, "dec": 1},
+    # Panel 8: Iron & Vitamin Studies
+    {"code": "IRON", "name": "Serum Iron", "panel": "Iron & Vitamin Studies", "unit": "ug/dL", "lo": 50.0, "hi": 170.0, "dec": 0},
+    {"code": "TIBC", "name": "Total Iron Binding Capacity (TIBC)", "panel": "Iron & Vitamin Studies", "unit": "ug/dL", "lo": 250.0, "hi": 450.0, "dec": 0},
+    {"code": "FERR", "name": "Serum Ferritin", "panel": "Iron & Vitamin Studies", "unit": "ng/mL", "lo": 20.0, "hi": 250.0, "dec": 1},
+    {"code": "VITD", "name": "25-OH Vitamin D (Total)", "panel": "Iron & Vitamin Studies", "unit": "ng/mL", "lo": 30.0, "hi": 100.0, "dec": 1},
+    {"code": "VITB12", "name": "Vitamin B12 (Cyanocobalamin)", "panel": "Iron & Vitamin Studies", "unit": "pg/mL", "lo": 211.0, "hi": 911.0, "dec": 0},
+    {"code": "CRP", "name": "C-Reactive Protein (hs-CRP)", "panel": "Inflammatory & Cardiac Markers", "unit": "mg/L", "lo": 0.0, "hi": 3.0, "dec": 2},
+)
+
+DIAGNOSTIC_LABS: tuple[dict[str, str], ...] = (
+    {"name": "Apollo Spectra Clinical Diagnostics", "nabl": "MC-2148", "address": "18 Indiranagar 100ft Rd, Bengaluru 560038", "pathologist": "Dr. Meenakshi Sundaram, MD (Pathology)", "reg_no": "KMC-48219"},
+    {"name": "Metropolis Reference Pathology Lab", "nabl": "MC-3092", "address": "240 Worli Sea Face, Mumbai 400030", "pathologist": "Dr. Rajeshwar Deshpande, MD (Pathology)", "reg_no": "MMC-61042"},
+    {"name": "SRL Precision Reference Diagnostics", "nabl": "MC-1874", "address": "Sector 18 Institutional Hub, Gurugram 122015", "pathologist": "Dr. Kavita Malhotra, MD (Clinical Biochem)", "reg_no": "DMC-52910"},
+    {"name": "Dr. Lal Central Reference Laboratory", "nabl": "MC-2510", "address": "Rohini Sector 18, New Delhi 110085", "pathologist": "Dr. Arvind Kulkarni, MD (Pathology)", "reg_no": "DMC-44781"},
+    {"name": "Vijaya Medical & Diagnostic Centre", "nabl": "MC-3411", "address": "3-6-16 Himayatnagar, Hyderabad 500029", "pathologist": "Dr. Padmavathi Reddy, MD (Pathology)", "reg_no": "TSMC-39104"},
+    {"name": "Neuberg Anand Clinical Laboratories", "nabl": "MC-2905", "address": "54 Bowring Hospital Rd, Bengaluru 560001", "pathologist": "Dr. Subhashini Nair, MD (Hematology)", "reg_no": "KMC-51822"},
+)
+
+INSURANCE_COMPANIES: tuple[dict[str, str], ...] = (
+    {"name": "Star Health & Allied Insurance Co. Ltd.", "irdai": "129", "tpa": "MediAssist India TPA Pvt. Ltd."},
+    {"name": "HDFC ERGO General Insurance Co. Ltd.", "irdai": "146", "tpa": "Vidal Health Insurance TPA"},
+    {"name": "ICICI Lombard General Insurance Co. Ltd.", "irdai": "115", "tpa": "FHPL Health Services TPA"},
+    {"name": "Niva Bupa Health Insurance Co. Ltd.", "irdai": "145", "tpa": "Paramount Health Services TPA"},
+    {"name": "New India Assurance Co. Ltd.", "irdai": "190", "tpa": "MDIndia Health Insurance TPA"},
+    {"name": "Bajaj Allianz General Insurance Co. Ltd.", "irdai": "113", "tpa": "Heritage Health TPA Pvt. Ltd."},
+)
+
+CUSTOMS_PORTS: tuple[tuple[str, str, str], ...] = (
+    ("INNSA1", "Nhava Sheva (JNPT), Mumbai", "Sea"),
+    ("INMAA1", "Chennai Sea Port", "Sea"),
+    ("INDEL4", "IGI Airport Air Cargo, New Delhi", "Air"),
+    ("INBLR4", "Kempegowda Air Cargo, Bengaluru", "Air"),
+    ("INBOM4", "Sahar Air Cargo Complex, Mumbai", "Air"),
+    ("INMUN1", "Mundra Port SEZ, Gujarat", "Sea"),
+    ("INCCU1", "Kolkata Haldia Dock Complex", "Sea"),
+    ("INCOK1", "Cochin Port Trust, Kerala", "Sea"),
 )
 
 TABLE_SCENARIOS: tuple[dict[str, Any], ...] = (
@@ -2391,16 +2801,595 @@ def sample_indic_letter_data(
     }
 
 
+# ---------------------------------------------------------------------------
+# V2 Production-Grade Samplers (GST Tax Invoice, Dense Bank Statement,
+# Clinical Pathology Lab Report, Dense Insurance/Customs/KYC Forms)
+# ---------------------------------------------------------------------------
+
+
+def sample_gst_invoice_data(
+    rng: random.Random,
+    *,
+    skin: str = "tally",
+    n_lines: int | None = None,
+    inter_state: bool | None = None,
+    reverse_charge: bool | None = None,
+    difficulty: str = "medium",
+    field_schema: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate a production-grade Indian B2B GST tax invoice (12–25 lines, HSN/SAC summary, CGST/SGST vs IGST)."""
+    supplier = rng.choice(INDIAN_COMPANIES)
+    if inter_state is True:
+        buyer_pool = [c for c in INDIAN_COMPANIES if c["state_code"] != supplier["state_code"]]
+    elif inter_state is False:
+        buyer_pool = [
+            c
+            for c in INDIAN_COMPANIES
+            if c["state_code"] == supplier["state_code"] and c["name"] != supplier["name"]
+        ]
+    else:
+        buyer_pool = [c for c in INDIAN_COMPANIES if c["name"] != supplier["name"]]
+    buyer = rng.choice(buyer_pool if buyer_pool else INDIAN_COMPANIES)
+    bank = rng.choice(INDIAN_BANKS)
+
+    is_inter = supplier["state_code"] != buyer["state_code"]
+    is_rcm = bool(reverse_charge) if reverse_charge is not None else (rng.random() < 0.18)
+
+    issue_date = sample_iso_date(rng, start_year=2025, span_days=360)
+    issue_dt = date.fromisoformat(issue_date)
+    fy_start = issue_dt.year if issue_dt.month >= 4 else issue_dt.year - 1
+    fy_str = f"{fy_start}-{str(fy_start + 1)[-2:]}"
+    due_days = rng.choice((15, 30, 45, 60))
+    due_date = (issue_dt + timedelta(days=due_days)).isoformat()
+
+    inv_prefix = rng.choice(("GST", "INV", "TI", "TAX"))
+    invoice_number = f"{inv_prefix}/{fy_str}/{rng.randint(1001, 9999)}"
+    po_number = f"PO/{fy_str}/{rng.randint(2000, 9999)}"
+    ack_no = f"{rng.randint(112000000000000, 199999999999999)}"
+    irn = generate_irn(rng, supplier_gstin=supplier["gstin"], invoice_number=invoice_number, fy=fy_str)
+
+    if n_lines is not None:
+        line_count = max(1, int(n_lines))
+    else:
+        line_count = _line_count_for_difficulty(difficulty, rng, lo=12, hi=25)
+    chosen = rng.sample(HSN_SAC_CATALOG, k=min(line_count, len(HSN_SAC_CATALOG)))
+
+    lines: list[dict[str, Any]] = []
+    hsn_agg: dict[tuple[str, int], dict[str, Decimal]] = {}
+    subtotal = Decimal("0.00")
+    total_cgst = Decimal("0.00")
+    total_sgst = Decimal("0.00")
+    total_igst = Decimal("0.00")
+
+    for idx, item in enumerate(chosen):
+        qty = rng.randint(1, 15)
+        rate = Decimal(rng.randint(int(item["min_inr"]), int(item["max_inr"]))).quantize(
+            _CENT, rounding=ROUND_HALF_UP
+        )
+        taxable = (rate * qty).quantize(_CENT, rounding=ROUND_HALF_UP)
+        gst_rate = int(item["gst_rate"])
+        split = compute_gst_split(taxable, gst_rate, supplier["state_code"], buyer["state_code"])
+        line_gross = (taxable + split["total_tax"]).quantize(_CENT, rounding=ROUND_HALF_UP)
+
+        subtotal += taxable
+        total_cgst += split["cgst"]
+        total_sgst += split["sgst"]
+        total_igst += split["igst"]
+
+        hsn_key = (str(item["code"]), gst_rate)
+        if hsn_key not in hsn_agg:
+            hsn_agg[hsn_key] = {
+                "taxable": Decimal("0.00"),
+                "cgst": Decimal("0.00"),
+                "sgst": Decimal("0.00"),
+                "igst": Decimal("0.00"),
+                "total_tax": Decimal("0.00"),
+            }
+        hsn_agg[hsn_key]["taxable"] += taxable
+        hsn_agg[hsn_key]["cgst"] += split["cgst"]
+        hsn_agg[hsn_key]["sgst"] += split["sgst"]
+        hsn_agg[hsn_key]["igst"] += split["igst"]
+        hsn_agg[hsn_key]["total_tax"] += split["total_tax"]
+
+        lines.append(
+            {
+                "index": idx,
+                "sku": f"ITEM-{idx + 1:02d}",
+                "hsn": str(item["code"]),
+                "kind": str(item["kind"]),
+                "description": str(item["desc"]),
+                "unit": str(item["unit"]),
+                "qty": qty,
+                "unit_price": rate,
+                "unit_price_str": format_indian_currency(rate),
+                "taxable": taxable,
+                "taxable_str": format_indian_currency(taxable),
+                "gst_rate": gst_rate,
+                "cgst": split["cgst"],
+                "sgst": split["sgst"],
+                "igst": split["igst"],
+                "line_total": taxable,
+                "line_total_str": format_indian_currency(taxable),
+                "line_gross": line_gross,
+                "line_gross_str": format_indian_currency(line_gross),
+            }
+        )
+
+    tax_amount = (total_cgst + total_sgst + total_igst).quantize(_CENT, rounding=ROUND_HALF_UP)
+    grand_total = (subtotal + tax_amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+    eway_bill = generate_eway_bill(rng) if grand_total >= Decimal("50000.00") else "N/A"
+    amount_words = amount_to_indian_words(grand_total)
+
+    hsn_summary: list[dict[str, Any]] = []
+    for (hsn_code, rate_pct), agg in sorted(hsn_agg.items()):
+        hsn_summary.append(
+            {
+                "hsn": hsn_code,
+                "gst_rate": rate_pct,
+                "taxable": agg["taxable"],
+                "taxable_str": format_indian_currency(agg["taxable"]),
+                "cgst_rate": 0 if is_inter else rate_pct / 2,
+                "sgst_rate": 0 if is_inter else rate_pct / 2,
+                "igst_rate": rate_pct if is_inter else 0,
+                "cgst": agg["cgst"],
+                "cgst_str": format_indian_currency(agg["cgst"]),
+                "sgst": agg["sgst"],
+                "sgst_str": format_indian_currency(agg["sgst"]),
+                "igst": agg["igst"],
+                "igst_str": format_indian_currency(agg["igst"]),
+                "total_tax": agg["total_tax"],
+                "total_tax_str": format_indian_currency(agg["total_tax"]),
+            }
+        )
+
+    qr_payload = (
+        f"SellerGstin:{supplier['gstin']}|BuyerGstin:{buyer['gstin']}|DocNo:{invoice_number}|"
+        f"DocDt:{issue_date}|TotInvVal:{grand_total:.2f}|ItemCnt:{len(lines)}|"
+        f"MainHsnCode:{lines[0]['hsn']}|Irn:{irn}"
+    )
+
+    bank_account_no = f"{rng.randint(1000, 9999)}{rng.randint(10000000, 99999999)}"
+    vehicle_no = f"{INDIAN_STATE_CODES[supplier['state_code']][1]}{rng.randint(1, 49):02d}{rng.choice(('AB', 'CD', 'EK', 'MH', 'TR'))}{rng.randint(1000, 9999)}"
+
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol="₹",
+        builtin_gt_keys=frozenset(
+            {
+                "vendor_name",
+                "vendor_gstin",
+                "vendor_tax_id",
+                "buyer_name",
+                "buyer_gstin",
+                "invoice_number",
+                "po_number",
+                "issue_date",
+                "due_date",
+                "place_of_supply",
+                "reverse_charge",
+                "irn",
+                "ack_number",
+                "eway_bill",
+                "bank_name",
+                "bank_account_no",
+                "bank_ifsc",
+                "subtotal",
+                "cgst_total",
+                "sgst_total",
+                "igst_total",
+                "tax_amount",
+                "grand_total",
+                "amount_in_words",
+            }
+        ),
+    )
+
+    return {
+        "skin": str(skin).strip().lower(),
+        "vendor": supplier,
+        "buyer": buyer,
+        "bank": {**bank, "account_number": bank_account_no},
+        "currency_code": "INR",
+        "currency_symbol": "₹",
+        "invoice_number": invoice_number,
+        "po_number": po_number,
+        "issue_date": issue_date,
+        "due_date": due_date,
+        "payment_terms": f"Net {due_days} Days",
+        "place_of_supply": f"{buyer['state']} ({buyer['state_code']})",
+        "is_inter_state": is_inter,
+        "reverse_charge": "Yes" if is_rcm else "No",
+        "irn": irn,
+        "ack_number": ack_no,
+        "eway_bill": eway_bill,
+        "vehicle_no": vehicle_no,
+        "qr_payload": qr_payload,
+        "lines": lines,
+        "hsn_summary": hsn_summary,
+        "subtotal": subtotal,
+        "subtotal_str": format_indian_currency(subtotal),
+        "cgst_total": total_cgst,
+        "cgst_total_str": format_indian_currency(total_cgst),
+        "sgst_total": total_sgst,
+        "sgst_total_str": format_indian_currency(total_sgst),
+        "igst_total": total_igst,
+        "igst_total_str": format_indian_currency(total_igst),
+        "tax_amount": tax_amount,
+        "tax_amount_str": format_indian_currency(tax_amount),
+        "grand_total": grand_total,
+        "grand_total_str": format_indian_currency(grand_total),
+        "amount_in_words": amount_words,
+        "custom_fields": custom_fields,
+    }
+
+
+def sample_dense_bank_statement_data(
+    rng: random.Random,
+    *,
+    n_transactions: int | None = None,
+    currency: str = "INR",
+    difficulty: str = "medium",
+    field_schema: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate a dense 30–90 transaction bank statement with cheque numbers, UPI/NEFT refs, and exact balance."""
+    use_inr = str(currency or "INR").strip().upper() == "INR"
+    bank = rng.choice(INDIAN_BANKS if use_inr else BANK_NAMES)
+    holder = rng.choice(INDIAN_COMPANIES if use_inr else COMPANIES)
+    symbol = "₹" if use_inr else "$"
+    fmt_fn = format_indian_currency if use_inr else (lambda v: format_money(v, symbol))
+
+    period_start_iso = sample_iso_date(rng, start_year=2025, span_days=280)
+    period_start = date.fromisoformat(period_start_iso)
+    period_end = period_start + timedelta(days=89)
+    statement_id = f"STMT-{period_end.year}{period_end.month:02d}-{rng.randint(10000, 99999)}"
+    account_number = f"{rng.randint(1000, 9999)}-{rng.randint(1000, 9999)}-{rng.randint(1000, 9999)}"
+    ifsc = str(bank.get("ifsc") or bank.get("routing") or generate_ifsc(rng))
+
+    opening_balance = _money_from_cents(rng.randint(25_000_000, 180_000_000))
+    running = opening_balance
+    total_credits = Decimal("0.00")
+    total_debits = Decimal("0.00")
+
+    if n_transactions is not None:
+        n_tx = max(5, int(n_transactions))
+    else:
+        n_tx = _line_count_for_difficulty(difficulty, rng, lo=30, hi=75)
+
+    transactions: list[dict[str, Any]] = []
+    for idx in range(n_tx):
+        day_offset = int(round((idx / max(1, n_tx - 1)) * 88))
+        tx_dt = period_start + timedelta(days=day_offset)
+        is_credit = (idx % 3 == 0) or (running < Decimal("50000.00"))
+        channel = rng.choice(("UPI", "NEFT", "IMPS", "RTGS", "CHQ"))
+        if channel == "CHQ":
+            chq_no = f"{rng.randint(100001, 999999)}"
+            ref_no = f"CHQ/{chq_no}"
+        elif channel == "UPI":
+            chq_no = "-"
+            ref_no = f"UPI/{rng.randint(400000000000, 499999999999)}"
+        else:
+            chq_no = "-"
+            ref_no = f"{channel}{tx_dt.strftime('%y%m%d')}{rng.randint(100000, 999999)}"
+
+        if is_credit:
+            desc = f"{rng.choice(BANK_CREDITS)} [{ref_no}]"
+            amount = _money_from_cents(rng.randint(150_000, 9_500_000))
+            running = (running + amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+            total_credits = (total_credits + amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+            debit_str = "-"
+            credit_str = fmt_fn(amount)
+            signed_delta = amount
+        else:
+            desc = f"{rng.choice(BANK_DEBITS)} [{ref_no}]"
+            max_debit_c = max(50_000, min(6_500_000, int(running * 20)))
+            amount = _money_from_cents(rng.randint(45_000, max_debit_c))
+            running = (running - amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+            total_debits = (total_debits + amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+            debit_str = fmt_fn(amount)
+            credit_str = "-"
+            signed_delta = -amount
+
+        transactions.append(
+            {
+                "index": idx,
+                "date": tx_dt.isoformat(),
+                "value_date": tx_dt.isoformat(),
+                "description": desc,
+                "cheque_no": chq_no,
+                "ref_no": ref_no,
+                "is_credit": is_credit,
+                "amount": amount,
+                "signed_delta": signed_delta,
+                "debit_str": debit_str,
+                "credit_str": credit_str,
+                "balance": running,
+                "balance_str": fmt_fn(running),
+            }
+        )
+
+    closing_balance = (opening_balance + total_credits - total_debits).quantize(
+        _CENT, rounding=ROUND_HALF_UP
+    )
+    assert closing_balance == running
+
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol=symbol,
+    )
+    return {
+        "bank": bank,
+        "holder": holder,
+        "currency_code": "INR" if use_inr else "USD",
+        "currency_symbol": symbol,
+        "ifsc": ifsc,
+        "statement_id": statement_id,
+        "account_number": account_number,
+        "account_type": rng.choice(("Current Account - Corporate", "Cash Credit Account", "Savings Premium")),
+        "period_start": period_start.isoformat(),
+        "period_end": period_end.isoformat(),
+        "opening_balance": opening_balance,
+        "opening_balance_str": fmt_fn(opening_balance),
+        "total_credits": total_credits,
+        "total_credits_str": fmt_fn(total_credits),
+        "total_debits": total_debits,
+        "total_debits_str": fmt_fn(total_debits),
+        "closing_balance": closing_balance,
+        "closing_balance_str": fmt_fn(closing_balance),
+        "transactions": transactions,
+        "custom_fields": custom_fields,
+    }
+
+
+def sample_clinical_lab_report_data(
+    rng: random.Random,
+    *,
+    n_analytes: int | None = None,
+    difficulty: str = "medium",
+    field_schema: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate a clinical pathology lab report payload (25–60 analytes, ref ranges, H/L flags, units)."""
+    lab = rng.choice(DIAGNOSTIC_LABS)
+    patient = rng.choice(PEOPLE)
+    report_id = f"LAB-{rng.randint(20250000, 20269999)}"
+    uhid = f"UHID-{rng.randint(1000000, 9999999)}"
+    sample_date = sample_iso_date(rng, start_year=2025, span_days=340)
+    report_date = (date.fromisoformat(sample_date) + timedelta(days=rng.choice((0, 1)))).isoformat()
+    patient_age = rng.randint(21, 74)
+    patient_sex = rng.choice(("Male", "Female"))
+    referring_doctor = rng.choice(
+        (
+            "Dr. Vikramaditya Rao, MD (Internal Medicine)",
+            "Dr. Sunita Krishnan, DM (Endocrinology)",
+            "Dr. Nikhil Deshmukh, MS (General Surgery)",
+            "Dr. Anjali Chatterjee, MD (Cardiology)",
+            "Dr. Pradeep Menon, MD (Family Medicine)",
+        )
+    )
+    sample_type = rng.choice(("EDTA Whole Blood / Serum (Fasting)", "Serum + Fluoride Plasma (Fasting)"))
+
+    if n_analytes is not None:
+        count = max(12, min(len(LAB_ANALYTE_CATALOG), int(n_analytes)))
+    else:
+        count = _line_count_for_difficulty(difficulty, rng, lo=25, hi=55)
+
+    selected = list(LAB_ANALYTE_CATALOG[:count])
+    analytes: list[dict[str, Any]] = []
+    abnormal_count = 0
+
+    for idx, item in enumerate(selected):
+        lo = float(item["lo"])
+        hi = float(item["hi"])
+        span = max(0.1, hi - lo)
+        dec = int(item["dec"])
+        roll = rng.random()
+        if roll < 0.14:
+            val = hi + rng.uniform(0.08 * span, 0.45 * span)
+            flag = "H"
+            abnormal_count += 1
+        elif roll < 0.24 and lo > 0.0:
+            val = max(0.01, lo - rng.uniform(0.08 * span, 0.35 * span))
+            flag = "L"
+            abnormal_count += 1
+        else:
+            val = rng.uniform(lo + 0.05 * span, hi - 0.05 * span)
+            flag = "N"
+
+        val_str = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
+        ref_str = f"{lo:.{dec}f} - {hi:.{dec}f}" if dec > 0 else f"{int(round(lo))} - {int(round(hi))}"
+        analytes.append(
+            {
+                "index": idx,
+                "code": str(item["code"]),
+                "gt_key": f"analyte_{str(item['code']).lower()}",
+                "name": str(item["name"]),
+                "panel": str(item["panel"]),
+                "value": val_str,
+                "unit": str(item["unit"]),
+                "reference_range": ref_str,
+                "flag": flag,
+                "is_abnormal": flag in ("H", "L"),
+            }
+        )
+
+    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol="₹")
+    return {
+        "lab": lab,
+        "report_id": report_id,
+        "uhid": uhid,
+        "patient_name": patient["name"],
+        "patient_age": str(patient_age),
+        "patient_sex": patient_sex,
+        "patient_phone": patient["phone"],
+        "referring_doctor": referring_doctor,
+        "sample_type": sample_type,
+        "sample_date": sample_date,
+        "report_date": report_date,
+        "nabl_accreditation": lab["nabl"],
+        "pathologist_name": lab["pathologist"],
+        "pathologist_reg_no": lab["reg_no"],
+        "abnormal_count": abnormal_count,
+        "analytes": analytes,
+        "difficulty": difficulty,
+        "custom_fields": custom_fields,
+    }
+
+
+def sample_dense_form_data(
+    rng: random.Random,
+    *,
+    form_kind: str = "insurance_claim",
+    difficulty: str = "medium",
+    field_schema: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate a dense 30+ field multi-page form (insurance claim, customs declaration, or KYC dossier)."""
+    kind = str(form_kind or "insurance_claim").strip().lower()
+    person = rng.choice(PEOPLE)
+    company = rng.choice(INDIAN_COMPANIES)
+    bank = rng.choice(INDIAN_BANKS)
+    submission_date = sample_iso_date(rng, start_year=2025, span_days=330)
+    sub_dt = date.fromisoformat(submission_date)
+
+    if kind == "customs_declaration":
+        port_code, port_name, mode = rng.choice(CUSTOMS_PORTS)
+        boe_no = f"BOE-{sub_dt.year}-{rng.randint(1000000, 9999999)}"
+        awb_bl = f"{'MAWB' if mode == 'Air' else 'MBL'}-{rng.randint(10000000, 99999999)}"
+        iec_code = f"{rng.randint(1000000000, 9999999999)}"
+        item = rng.choice(HSN_SAC_CATALOG)
+        cif_val = _money_from_cents(rng.randint(12_000_000, 95_000_000))
+        bcd = (cif_val * Decimal("0.10")).quantize(_CENT, rounding=ROUND_HALF_UP)
+        sws = (bcd * Decimal("0.10")).quantize(_CENT, rounding=ROUND_HALF_UP)
+        igst = ((cif_val + bcd + sws) * Decimal("0.18")).quantize(_CENT, rounding=ROUND_HALF_UP)
+        total_duty = (bcd + sws + igst).quantize(_CENT, rounding=ROUND_HALF_UP)
+        fields_list: list[dict[str, Any]] = [
+            {"key": "bill_of_entry_no", "label": "Bill of Entry Number", "value": boe_no, "type": "string", "section": "Header & Port Particulars", "boxed": True},
+            {"key": "filing_date", "label": "Filing Date", "value": submission_date, "type": "date", "section": "Header & Port Particulars"},
+            {"key": "port_of_discharge", "label": "Port Code", "value": port_code, "type": "string", "section": "Header & Port Particulars", "boxed": True},
+            {"key": "port_name", "label": "Customs Station", "value": port_name, "type": "string", "section": "Header & Port Particulars"},
+            {"key": "transport_mode", "label": "Mode of Transport", "value": mode, "type": "string", "section": "Header & Port Particulars"},
+            {"key": "awb_bl_number", "label": "AWB / Bill of Lading No.", "value": awb_bl, "type": "string", "section": "Header & Port Particulars"},
+            {"key": "importer_name", "label": "Importer Legal Name", "value": company["name"], "type": "string", "section": "Importer & Exporter Details"},
+            {"key": "importer_gstin", "label": "Importer GSTIN", "value": company["gstin"], "type": "string", "section": "Importer & Exporter Details", "boxed": True},
+            {"key": "importer_iec", "label": "Importer IEC Code", "value": iec_code, "type": "string", "section": "Importer & Exporter Details", "boxed": True},
+            {"key": "importer_pan", "label": "Importer PAN", "value": company["pan"], "type": "string", "section": "Importer & Exporter Details"},
+            {"key": "importer_city", "label": "Importer City & PIN", "value": company["city_zip"], "type": "string", "section": "Importer & Exporter Details"},
+            {"key": "exporter_name", "label": "Foreign Consignor / Exporter", "value": rng.choice(COMPANIES[:10])["name"], "type": "string", "section": "Importer & Exporter Details"},
+            {"key": "country_of_origin", "label": "Country of Origin", "value": rng.choice(("Germany", "Japan", "Singapore", "United States", "South Korea")), "type": "string", "section": "Shipment & Tariff Details"},
+            {"key": "incoterms", "label": "Terms of Delivery (Incoterms)", "value": rng.choice(("CIF", "FOB", "DDP", "FCA")), "type": "string", "section": "Shipment & Tariff Details"},
+            {"key": "hs_tariff_code", "label": "CTH / HS Tariff Code", "value": f"{item['code']}00", "type": "string", "section": "Shipment & Tariff Details", "boxed": True},
+            {"key": "cargo_description", "label": "Goods Description", "value": item["desc"], "type": "string", "section": "Shipment & Tariff Details"},
+            {"key": "package_count", "label": "Total Packages", "value": str(rng.randint(4, 65)), "type": "int", "section": "Shipment & Tariff Details"},
+            {"key": "gross_weight_kg", "label": "Gross Weight (kg)", "value": f"{rng.randint(120, 4800)}.50", "type": "decimal", "section": "Shipment & Tariff Details"},
+            {"key": "net_weight_kg", "label": "Net Weight (kg)", "value": f"{rng.randint(100, 4400)}.00", "type": "decimal", "section": "Shipment & Tariff Details"},
+            {"key": "container_no", "label": "Container / Seal No.", "value": f"MSCU{rng.randint(1000000, 9999999)}", "type": "string", "section": "Shipment & Tariff Details"},
+            {"key": "invoice_ref", "label": "Commercial Invoice Ref.", "value": f"CI-{sub_dt.year}-{rng.randint(1000, 9999)}", "type": "string", "section": "Valuation & Duty Assessment"},
+            {"key": "exchange_rate", "label": "CBIC Exchange Rate (INR/USD)", "value": "84.25", "type": "decimal", "section": "Valuation & Duty Assessment"},
+            {"key": "assessable_value", "label": "Assessable CIF Value", "value": format_indian_currency(cif_val), "type": "currency", "section": "Valuation & Duty Assessment"},
+            {"key": "basic_customs_duty", "label": "Basic Customs Duty (BCD 10%)", "value": format_indian_currency(bcd), "type": "currency", "section": "Valuation & Duty Assessment"},
+            {"key": "social_welfare_surcharge", "label": "Social Welfare Surcharge (10%)", "value": format_indian_currency(sws), "type": "currency", "section": "Valuation & Duty Assessment"},
+            {"key": "igst_customs", "label": "IGST on Imports (18%)", "value": format_indian_currency(igst), "type": "currency", "section": "Valuation & Duty Assessment"},
+            {"key": "total_duty_payable", "label": "Total Duty Payable", "value": format_indian_currency(total_duty), "type": "currency", "section": "Valuation & Duty Assessment"},
+            {"key": "cha_license_no", "label": "Customs Broker (CHA) License", "value": f"CHA-{port_code}-{rng.randint(100, 999)}", "type": "string", "section": "Declarations & Compliance"},
+            {"key": "authorized_signatory", "label": "Declarant Name", "value": person["name"], "type": "string", "section": "Declarations & Compliance"},
+            {"key": "ad_code_bank", "label": "Authorized Dealer Bank", "value": bank["name"], "type": "string", "section": "Declarations & Compliance"},
+            {"key": "ad_code_ifsc", "label": "Bank IFSC", "value": bank["ifsc"], "type": "string", "section": "Declarations & Compliance"},
+            {"key": "rms_facilitated", "label": "RMS Green Channel Eligible", "value": "Yes" if rng.random() < 0.6 else "No", "type": "bool", "section": "Declarations & Compliance", "checkbox": True},
+            {"key": "related_party", "label": "Buyer-Seller Related Party", "value": "No", "type": "bool", "section": "Declarations & Compliance", "checkbox": True},
+            {"key": "prior_boe_filed", "label": "Prior Bill of Entry Filed", "value": "Yes" if rng.random() < 0.5 else "No", "type": "bool", "section": "Declarations & Compliance", "checkbox": True},
+            {"key": "declaration_signed", "label": "Statutory Declaration Signed", "value": "Yes", "type": "bool", "section": "Declarations & Compliance", "checkbox": True},
+        ]
+        form_title = "INDIAN CUSTOMS — BILL OF ENTRY FOR HOME CONSUMPTION"
+        form_id = boe_no
+    else:  # insurance_claim (default) or kyc_dossier
+        insurer = rng.choice(INSURANCE_COMPANIES)
+        claim_id = f"CLM-{sub_dt.year}-{rng.randint(100000, 999999)}"
+        policy_no = f"POL/{insurer['irdai']}/{sub_dt.year}/{rng.randint(1000000, 9999999)}"
+        admit_dt = sub_dt - timedelta(days=rng.randint(5, 18))
+        discharge_dt = admit_dt + timedelta(days=rng.randint(2, 7))
+        room_chg = _money_from_cents(rng.randint(1_200_000, 4_800_000))
+        surg_chg = _money_from_cents(rng.randint(3_500_000, 14_500_000))
+        med_chg = _money_from_cents(rng.randint(850_000, 3_600_000))
+        diag_chg = _money_from_cents(rng.randint(450_000, 1_900_000))
+        total_claimed = (room_chg + surg_chg + med_chg + diag_chg).quantize(_CENT, rounding=ROUND_HALF_UP)
+        icd_code, diag_desc = rng.choice(
+            (
+                ("K35.80", "Acute Appendicitis — Laparoscopic Appendectomy"),
+                ("I25.10", "Atherosclerotic Heart Disease — Angioplasty"),
+                ("S82.10", "Closed Tibial Plateau Fracture — ORIF"),
+                ("J18.9", "Community-Acquired Pneumonia — Inpatient Care"),
+                ("N20.0", "Nephrolithiasis — Ureteroscopic Lithotripsy"),
+            )
+        )
+        fields_list = [
+            {"key": "claim_id", "label": "Claim Reference Number", "value": claim_id, "type": "string", "section": "Policy & Insurer Particulars", "boxed": True},
+            {"key": "insurer_name", "label": "Insurance Company", "value": insurer["name"], "type": "string", "section": "Policy & Insurer Particulars"},
+            {"key": "tpa_name", "label": "TPA Administrator", "value": insurer["tpa"], "type": "string", "section": "Policy & Insurer Particulars"},
+            {"key": "policy_number", "label": "Policy Number", "value": policy_no, "type": "string", "section": "Policy & Insurer Particulars", "boxed": True},
+            {"key": "tpa_id_card", "label": "TPA Member ID", "value": f"TPA-{rng.randint(10000000, 99999999)}", "type": "string", "section": "Policy & Insurer Particulars"},
+            {"key": "submission_date", "label": "Claim Submission Date", "value": submission_date, "type": "date", "section": "Policy & Insurer Particulars"},
+            {"key": "policyholder_name", "label": "Primary Insured / Claimant Name", "value": person["name"], "type": "string", "section": "Insured Person Details"},
+            {"key": "date_of_birth", "label": "Date of Birth", "value": person["dob"], "type": "date", "section": "Insured Person Details"},
+            {"key": "pan_number", "label": "Claimant PAN", "value": person.get("pan") or generate_pan(rng, entity_type="P"), "type": "string", "section": "Insured Person Details", "boxed": True},
+            {"key": "kyc_id_number", "label": "CKYC / Gov ID Number", "value": person["id_number"], "type": "string", "section": "Insured Person Details"},
+            {"key": "phone", "label": "Registered Mobile", "value": person["phone"], "type": "string", "section": "Insured Person Details"},
+            {"key": "email", "label": "Registered Email", "value": person["email"], "type": "string", "section": "Insured Person Details"},
+            {"key": "residential_address", "label": "Correspondence Address", "value": person["address"], "type": "string", "section": "Insured Person Details"},
+            {"key": "occupation", "label": "Occupation", "value": person["occupation"], "type": "string", "section": "Insured Person Details"},
+            {"key": "hospital_name", "label": "Treating Hospital Name", "value": rng.choice(("Manipal Specialty Hospital", "Fortis Memorial Research Institute", "Apollo Multispeciality Hospital", "Max Super Speciality Hospital", "Narayana Health City")), "type": "string", "section": "Hospitalization & Clinical Summary"},
+            {"key": "hospital_rohini_id", "label": "Hospital ROHINI ID", "value": f"8900080{rng.randint(100000, 999999)}", "type": "string", "section": "Hospitalization & Clinical Summary"},
+            {"key": "admission_date", "label": "Date of Admission", "value": admit_dt.isoformat(), "type": "date", "section": "Hospitalization & Clinical Summary"},
+            {"key": "discharge_date", "label": "Date of Discharge", "value": discharge_dt.isoformat(), "type": "date", "section": "Hospitalization & Clinical Summary"},
+            {"key": "icd_10_code", "label": "Primary ICD-10 Code", "value": icd_code, "type": "string", "section": "Hospitalization & Clinical Summary", "boxed": True},
+            {"key": "primary_diagnosis", "label": "Primary Diagnosis / Procedure", "value": diag_desc, "type": "string", "section": "Hospitalization & Clinical Summary"},
+            {"key": "treating_physician", "label": "Attending Physician", "value": rng.choice(("Dr. Raghavendra Shenoy, MS", "Dr. Nandita Sen, MD", "Dr. Harishankar Iyer, DM")), "type": "string", "section": "Hospitalization & Clinical Summary"},
+            {"key": "room_category", "label": "Room Category Occupied", "value": rng.choice(("Single Private AC", "Twin Sharing Deluxe", "ICU / Step-Down")), "type": "string", "section": "Hospitalization & Clinical Summary"},
+            {"key": "room_nursing_charges", "label": "Room & Nursing Charges", "value": format_indian_currency(room_chg), "type": "currency", "section": "Itemized Claim Expenses"},
+            {"key": "surgery_ot_charges", "label": "Surgery / OT / Anaesthesia", "value": format_indian_currency(surg_chg), "type": "currency", "section": "Itemized Claim Expenses"},
+            {"key": "pharmacy_consumables", "label": "Medicines & Consumables", "value": format_indian_currency(med_chg), "type": "currency", "section": "Itemized Claim Expenses"},
+            {"key": "diagnostics_lab_charges", "label": "Diagnostics & Pathology", "value": format_indian_currency(diag_chg), "type": "currency", "section": "Itemized Claim Expenses"},
+            {"key": "total_claimed_amount", "label": "Total Claimed Amount", "value": format_indian_currency(total_claimed), "type": "currency", "section": "Itemized Claim Expenses"},
+            {"key": "payee_bank_name", "label": "NEFT Payee Bank Name", "value": bank["name"], "type": "string", "section": "Bank NEFT Settlement & Declarations"},
+            {"key": "payee_account_no", "label": "NEFT Account Number", "value": f"{rng.randint(100000000000, 999999999999)}", "type": "string", "section": "Bank NEFT Settlement & Declarations", "boxed": True},
+            {"key": "payee_ifsc", "label": "Bank IFSC Code", "value": bank["ifsc"], "type": "string", "section": "Bank NEFT Settlement & Declarations", "boxed": True},
+            {"key": "cashless_preauth_availed", "label": "Cashless Pre-Authorization Availed", "value": "No", "type": "bool", "section": "Bank NEFT Settlement & Declarations", "checkbox": True},
+            {"key": "pre_existing_condition", "label": "Pre-Existing Condition Declared", "value": "Yes" if rng.random() < 0.25 else "No", "type": "bool", "section": "Bank NEFT Settlement & Declarations", "checkbox": True},
+            {"key": "mlc_police_case", "label": "Medico-Legal / Injury Case (MLC)", "value": "No", "type": "bool", "section": "Bank NEFT Settlement & Declarations", "checkbox": True},
+            {"key": "original_bills_enclosed", "label": "Original Hospital Bills Enclosed", "value": "Yes", "type": "bool", "section": "Bank NEFT Settlement & Declarations", "checkbox": True},
+            {"key": "claimant_declaration_signed", "label": "Claimant Declaration Signed", "value": "Yes", "type": "bool", "section": "Bank NEFT Settlement & Declarations", "checkbox": True},
+        ]
+        form_title = "HEALTH INSURANCE REIMBURSEMENT CLAIM FORM — PART A & B"
+        form_id = claim_id
+
+    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol="₹")
+    return {
+        "form_kind": kind,
+        "form_title": form_title,
+        "form_id": form_id,
+        "submission_date": submission_date,
+        "fields_list": fields_list,
+        "difficulty": difficulty,
+        "custom_fields": custom_fields,
+    }
+
+
 __all__ = [
     "ARTICLE_POOLS",
     "ARTICLE_TOPICS",
     "BANK_NAMES",
     "COMPANIES",
     "CURRENCIES",
+    "CUSTOMS_PORTS",
+    "DIAGNOSTIC_LABS",
     "DOCUMENT_FAMILIES",
+    "INDIAN_BANKS",
+    "INDIAN_COMPANIES",
+    "INDIAN_LOCATIONS",
     "INDIC_LANGUAGE_SCRIPTS",
     "INDIC_POOLS",
+    "INSURANCE_COMPANIES",
     "INVOICE_ITEMS",
+    "LAB_ANALYTE_CATALOG",
     "LATEX_POOLS",
     "PEOPLE",
     "RECEIPT_ITEMS",
@@ -2417,6 +3406,10 @@ __all__ = [
     "resolve_domain_families",
     "sample_article_data",
     "sample_bank_statement_data",
+    "sample_clinical_lab_report_data",
+    "sample_dense_bank_statement_data",
+    "sample_dense_form_data",
+    "sample_gst_invoice_data",
     "sample_indic_letter_data",
     "sample_invoice_data",
     "sample_iso_date",

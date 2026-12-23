@@ -119,6 +119,8 @@ Modality = Literal[
 
 # Heard by the person, not read by the builder: audio proposes a voice agent and is never reviewed.
 AUDIO_SUFFIXES = (".wav", ".mp3", ".m4a")
+# Visual sample references are handed to the sandbox directly and never captured for text review.
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
 
 
 class DocumentRecord(BaseModel):
@@ -140,6 +142,14 @@ class DocumentRecord(BaseModel):
     @property
     def is_audio(self) -> bool:
         return Path(self.file).suffix.lower() in AUDIO_SUFFIXES
+
+    @property
+    def is_image(self) -> bool:
+        return Path(self.file).suffix.lower() in IMAGE_SUFFIXES
+
+    @property
+    def is_media(self) -> bool:
+        return self.is_audio or self.is_image
 
 
 class Provenance(BaseModel):
@@ -197,11 +207,12 @@ class Design(BaseModel):
     provenance: list[Provenance] = Field(default_factory=list)
     scenario_count: int = Field(default=10, ge=1, le=1000)
     reviewed_source: ReviewedSourcePin | None = None
+    personal_data_mode: Literal["none", "synthetic_replace", "keep"] | None = None
 
     @property
     def reviewable_documents(self) -> list[DocumentRecord]:
-        """The documents a person reviews before the design goes on; audio is not read."""
-        return [one for one in self.documents if not one.is_audio]
+        """The documents a person reviews before the design goes on; audio and images are not read."""
+        return [one for one in self.documents if not one.is_media]
 
 
 def load_design(workspace: str | Path) -> Design:
@@ -242,6 +253,7 @@ def open_design(
     scenario_count: int = 10,
     reviewed_snapshot: Path | None = None,
     source_review_receipt: object | None = None,
+    personal_data_mode: Literal["none", "synthetic_replace", "keep"] | None = None,
 ) -> Design:
     """The workspace's design: an empty one, or a root template's environment and suite unpacked
     into it. `template` is `(environment_root, suite_root)`; `documents` identify the uploaded
@@ -257,10 +269,36 @@ def open_design(
             raise ReleaseError(
                 "source_snapshot_changed", "The design's uploaded documents changed."
             )
+        if documents is not None:
+            by_key = {(doc.id, doc.sha256): doc for doc in documents}
+            refreshed_docs = []
+            for existing in design.documents:
+                fresh = by_key.get((existing.id, existing.sha256))
+                if (
+                    fresh is not None
+                    and existing.is_media
+                    and not existing.parts
+                    and (fresh.parts or fresh.kind or fresh.error)
+                ):
+                    refreshed_docs.append(
+                        existing.model_copy(
+                            update={
+                                "kind": fresh.kind,
+                                "parts": fresh.parts,
+                                "error": fresh.error,
+                            }
+                        )
+                    )
+                else:
+                    refreshed_docs.append(existing)
+            if refreshed_docs != design.documents:
+                design = design.model_copy(update={"documents": refreshed_docs})
+        if personal_data_mode is not None and design.personal_data_mode is None:
+            design = design.model_copy(update={"personal_data_mode": personal_data_mode})
         updated = bind_reviewed_sources(
             workspace, design, reviewed_snapshot, source_review_receipt
         )
-        if updated != design:
+        if updated != design or updated != load_design(workspace):
             save_design(workspace, updated)
         load_evidence(workspace, updated)
         return updated
@@ -271,6 +309,7 @@ def open_design(
             modality=modality,
             documents=documents or [],
             scenario_count=scenario_count,
+            personal_data_mode=personal_data_mode,
         )
     except ValidationError as exc:
         raise ReleaseError("design_invalid", str(exc)) from exc

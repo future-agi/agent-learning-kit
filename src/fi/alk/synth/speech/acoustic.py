@@ -11,15 +11,21 @@ import numpy as np
 
 from ...harness.corpora.manifest import RenderPolicy
 from ...harness.corpora.render import encode_pcm16_wav
+from ...live import _codec
 from ...live._perturb import (
     SYNTH_ACOUSTIC_PROFILES,
     apply_reverb_blend,
+    apply_room_rir,
+    apply_soundscape_layer,
     apply_synth_acoustic_chain,
     bandpass_filter,
     clipping_distortion,
+    doppler_vehicle_passby,
     fast_speech_rate,
+    mains_hum,
     mix_babble,
     mix_colored_noise,
+    modulated_traffic_noise,
     normalize_loudness,
     packet_loss_jitter,
     pitch_shift,
@@ -29,6 +35,11 @@ from ...live._perturb import (
     whisper_low_snr,
 )
 from ..quality import QualityGateResult
+from .critic import (
+    critique_audio,
+    measure_integrated_lufs,
+    measure_voiced_snr_db,
+)
 
 DEFAULT_MAX_PEAK = 0.99
 DEFAULT_MAX_PRE_LIMITER_PEAK = 1.5
@@ -467,6 +478,29 @@ def apply_acoustic_mutations(
         elif op == "bandpass_filter":
             cur = bandpass_filter(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
             applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "butterworth_bandpass":
+            cur = _codec.butterworth_bandpass(cur, sample_rate=cur_sr, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "agc":
+            cur = _codec.apply_agc(cur, sample_rate=cur_sr, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "room_rir":
+            cur = apply_room_rir(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "modulated_traffic":
+            cur = modulated_traffic_noise(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "doppler_passby":
+            cur = doppler_vehicle_passby(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "mains_hum":
+            cur = mains_hum(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "soundscape":
+            cur, _noise = apply_soundscape_layer(
+                cur, sample_rate=cur_sr, background_clips=background_clips, seed=op_seed, **kwargs
+            )
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
         else:
             raise ValueError(f"Unknown acoustic mutation operator {op!r}")
 
@@ -613,6 +647,45 @@ def process_speech_audio(
     return processed, gate
 
 
+def run_audio_critic(
+    pcm: np.ndarray,
+    sample_rate: int,
+    *,
+    clean_stem: np.ndarray | None = None,
+    noise_stem: np.ndarray | None = None,
+    expected_snr_db: float | None = None,
+    is_dialogue: bool = False,
+    clipping_mutation_active: bool = False,
+    expected_overlap_band: tuple[float, float] | None = None,
+    speaker_stems: Sequence[np.ndarray] | None = None,
+) -> QualityGateResult:
+    """Wrap :func:`critique_audio` as a :class:`QualityGateResult` with acoustic metrics."""
+    reasons = critique_audio(
+        pcm,
+        sample_rate,
+        clean_stem=clean_stem,
+        noise_stem=noise_stem,
+        expected_snr_db=expected_snr_db,
+        is_dialogue=is_dialogue,
+        clipping_mutation_active=clipping_mutation_active,
+        expected_overlap_band=expected_overlap_band,
+        speaker_stems=speaker_stems,
+    )
+    arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    metrics: dict[str, Any] = {
+        "duration_s": round(float(arr.size) / float(max(1, sample_rate)), 4),
+        "integrated_lufs": round(measure_integrated_lufs(arr, sample_rate), 3) if arr.size > 0 else -120.0,
+        "critic_reasons": list(reasons),
+    }
+    if clean_stem is not None and noise_stem is not None:
+        metrics["measured_voiced_snr_db"] = round(
+            measure_voiced_snr_db(clean_stem, noise_stem, sample_rate), 3
+        )
+    if reasons:
+        return QualityGateResult.reject(reasons[0], **metrics)
+    return QualityGateResult.ok(**metrics)
+
+
 __all__ = [
     "DEFAULT_MAX_CLIPPED_FRACTION",
     "DEFAULT_MAX_PEAK",
@@ -626,7 +699,9 @@ __all__ = [
     "ProcessedAudio",
     "apply_acoustic_mutations",
     "check_audio_quality",
+    "critique_audio",
     "process_speech_audio",
     "render_policy_for_profile",
+    "run_audio_critic",
     "target_sample_rate_for_profile",
 ]

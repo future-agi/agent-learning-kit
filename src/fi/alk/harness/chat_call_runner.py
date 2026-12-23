@@ -1073,6 +1073,7 @@ class HostedChatTarget:
         scenario_variables: Mapping[str, Any] | None = None,
         call_execution_id: str | None = None,
         include_tools: bool | None = None,
+        first_turn_media: Mapping[str, Any] | None = None,
     ) -> None:
         from .chat_transport import filter_request_variables
 
@@ -1083,6 +1084,9 @@ class HostedChatTarget:
         self._scenario_key = scenario_key
         self._scenario_id = scenario_id
         self._include_tools = include_tools
+        self._first_turn_media: dict[str, Any] | None = (
+            dict(first_turn_media) if isinstance(first_turn_media, Mapping) else None
+        )
         self._call_execution_id = _clean_call_execution_id(call_execution_id)
         self._scenario_variables = filter_request_variables(
             interface, dict(scenario_variables or {})
@@ -1168,7 +1172,24 @@ class HostedChatTarget:
         return outcome.answer().decode("utf-8", errors="replace")
 
     async def say(self, utterance: str) -> str:
-        self._messages.append({"role": "user", "content": utterance})
+        turn_metadata: dict[str, Any] = {}
+        user_content: Any = utterance
+        if self._turn == 0 and self._first_turn_media is not None:
+            raw_content = self._first_turn_media.get("content")
+            if isinstance(raw_content, list):
+                non_text = [
+                    dict(part)
+                    for part in raw_content
+                    if isinstance(part, Mapping) and part.get("type") != "text"
+                ]
+                if utterance:
+                    user_content = [{"type": "text", "text": utterance}, *non_text]
+                else:
+                    user_content = [dict(part) for part in raw_content if isinstance(part, Mapping)]
+            media_items = self._first_turn_media.get("media")
+            if isinstance(media_items, list) and media_items:
+                turn_metadata["media"] = [dict(item) for item in media_items if isinstance(item, Mapping)]
+        self._messages.append({"role": "user", "content": user_content})
         for continuation in range(8):
             response = await self._wrapper.call(
                 AgentInput(
@@ -1191,6 +1212,7 @@ class HostedChatTarget:
                     )
                     else [],
                     variables=dict(self._scenario_variables),
+                    metadata=dict(turn_metadata) if continuation == 0 else {},
                 )
             )
             trace = dict((response.metadata or {}).get("external_agent") or {})
@@ -1894,6 +1916,26 @@ class HostedChatCallRunner:
             await asyncio.to_thread(
                 _set_trial_faults, runtime, faults, deadline, deadlines
             )
+        first_turn_media: dict[str, Any] | None = None
+        raw_media_input = runtime_meta.get("media_input")
+        if isinstance(raw_media_input, Mapping):
+            first_turn_media = dict(raw_media_input)
+        else:
+            from .materialized_runner import (
+                is_materialized_bundle,
+                prepare_scenario_media_input,
+            )
+
+            if is_materialized_bundle(self._context.bundle_dir):
+                prepared_media = await asyncio.to_thread(
+                    prepare_scenario_media_input,
+                    self._context.bundle_dir,
+                    self._context.work_directory,
+                    source_key,
+                    world_index=runtime.world_index,
+                )
+                if prepared_media is not None:
+                    first_turn_media = prepared_media.as_dict()
         target: Any
         if mcp_driver_kind == "reference_host":
             from . import hosted_agent
@@ -1923,6 +1965,7 @@ class HostedChatCallRunner:
                 if isinstance(document.get("variables"), Mapping)
                 else None,
                 call_execution_id=call_execution_id,
+                first_turn_media=first_turn_media,
             )
             self.received = target.received
         try:
@@ -1951,7 +1994,13 @@ class HostedChatCallRunner:
                     and str(bench_obs.get("mode") or "") == "multi_turn"
                 )
             )
-            if is_direct_benchmark:
+            is_materialized_single_turn = (
+                first_turn_media is not None
+                and not self._contract.tools
+                and not chat_actors
+                and not is_direct_benchmark
+            )
+            if is_direct_benchmark or is_materialized_single_turn:
                 from .run.conversation import Exchange
 
                 direct_prompt = conversation_scenario.instruction
@@ -1966,16 +2015,25 @@ class HostedChatCallRunner:
                         f"Available functions (respond with the exact Python function call):\n"
                         f"{tools_json}"
                     )
+                transcript_user_text = (
+                    str(first_turn_media.get("transcript_text") or direct_prompt)
+                    if is_materialized_single_turn and first_turn_media is not None
+                    else direct_prompt
+                )
                 t_user = time.time()
                 reply_text = await target.say(direct_prompt)
                 t_agent = time.time()
                 transcript = Transcript(
                     exchanges=[
-                        Exchange(speaker="user", text=direct_prompt, at=t_user),
+                        Exchange(speaker="user", text=transcript_user_text, at=t_user),
                         Exchange(speaker="agent", text=str(reply_text or ""), at=t_agent),
                     ],
                     calls=list(target.received),
-                    ended="benchmark_single_turn",
+                    ended=(
+                        "materialized_single_turn"
+                        if is_materialized_single_turn
+                        else "benchmark_single_turn"
+                    ),
                 )
             else:
                 transcript = await _drive_conversation(
@@ -2199,15 +2257,21 @@ class HostedChatCallRunner:
             not is_benchmark_world
             and not capture_failed
             and bool(transcript.exchanges)
-            and no_call_is_a_result(
-                runtime,
-                self._context.bundle_dir,
-                self._context.evidence_seam,
-                # The proxy's own log is the world's table: this process's rows alone hold none of the agent's calls.
-                proxy_log_read=runtime.endpoints.get("tool_proxy") is not None
-                and door is not None
-                and getattr(getattr(door, "log", None), "mirror", None) is not None
-                and trial_log is not None,
+            and (
+                (
+                    runtime_meta.get("observation_mode") == "native"
+                    and not self._contract.tools
+                )
+                or no_call_is_a_result(
+                    runtime,
+                    self._context.bundle_dir,
+                    self._context.evidence_seam,
+                    # The proxy's own log is the world's table: this process's rows alone hold none of the agent's calls.
+                    proxy_log_read=runtime.endpoints.get("tool_proxy") is not None
+                    and door is not None
+                    and getattr(getattr(door, "log", None), "mirror", None) is not None
+                    and trial_log is not None,
+                )
             )
         )
         duplicates = duplicate_commits(

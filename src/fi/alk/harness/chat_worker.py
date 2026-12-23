@@ -136,6 +136,7 @@ class IsolatedChatCallRunner:
         runtime: EnvironmentRuntime,
         *,
         world: World | None = None,
+        media_input: Any = None,
     ) -> CallOutcome:
         context = self._context
         environ = _allowlisted_ambient_env(dict(os.environ))
@@ -182,6 +183,21 @@ class IsolatedChatCallRunner:
                 and "reset_ms" not in start_state
             ):
                 start_state = {**start_state, "reset_ms": reset_ms}
+            runtime_payload = runtime.model_dump(mode="json")
+            if media_input is not None:
+                media_dict = (
+                    media_input.as_dict()
+                    if hasattr(media_input, "as_dict")
+                    else (dict(media_input) if isinstance(media_input, dict) else None)
+                )
+                if media_dict is not None:
+                    runtime_payload = {
+                        **runtime_payload,
+                        "metadata": {
+                            **(runtime_payload.get("metadata") or {}),
+                            "media_input": media_dict,
+                        },
+                    }
             result = await run_json_worker(
                 "fi.alk.harness.chat_worker",
                 {
@@ -197,7 +213,7 @@ class IsolatedChatCallRunner:
                     "local_auth_values": dict(runtime._local_auth_values),
                     "attempt_number": context.attempt_number,
                     "evidence_seam": context.evidence_seam.value if context.evidence_seam else None,
-                    "runtime": runtime.model_dump(mode="json"),
+                    "runtime": runtime_payload,
                     "scenario_key": scenario.scenario_key,
                     "source_scenario_key": getattr(
                         scenario, "source_scenario_key", None

@@ -164,6 +164,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       --output-file /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python -r /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python --no-deps 'traceai-google-adk==0.1.5' \
+    && uv pip install --python /opt/alk-venv/bin/python 'segno>=1.6,<2' 'scipy>=1.11,<2' \
     && /opt/alk-venv/bin/python -c 'import claude_agent_sdk, os, pathlib; p = pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"; assert p.is_file() and os.access(p, os.X_OK), f"missing claude_agent_sdk bundled CLI: {p}"' \
     && rm /tmp/alk-requirements.txt \
     && chmod -R a-w /opt/alk-venv
@@ -361,6 +362,31 @@ RUN install -d -o root -g root -m 0755 \
     && fc-cache -f /opt/designworld-fonts \
     && chmod -R a+rX,a-w /opt/designworld-fonts
 ENV ALK_DESIGNWORLD_FONTS_DIR=/opt/designworld-fonts
+
+# Build-time fetched Synth OCR OFL-1.1 handwriting font families (never committed to git).
+RUN install -d -o root -g root -m 0755 /opt/synth-fonts /opt/synth-fonts/LICENSES \
+    && curl -fsSL -o /opt/synth-fonts/Caveat-Regular.ttf \
+       "https://raw.githubusercontent.com/google/fonts/main/ofl/caveat/Caveat%5Bwght%5D.ttf" \
+    && curl -fsSL -o /opt/synth-fonts/Kalam-Regular.ttf \
+       "https://raw.githubusercontent.com/google/fonts/main/ofl/kalam/Kalam-Regular.ttf" \
+    && curl -fsSL -o /opt/synth-fonts/PatrickHand-Regular.ttf \
+       "https://raw.githubusercontent.com/google/fonts/main/ofl/patrickhand/PatrickHand-Regular.ttf" \
+    && curl -fsSL -o /opt/synth-fonts/IndieFlower-Regular.ttf \
+       "https://raw.githubusercontent.com/google/fonts/main/ofl/indieflower/IndieFlower-Regular.ttf" \
+    && printf '%s\n' \
+       '0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988  /opt/synth-fonts/Caveat-Regular.ttf' \
+       '57cecb63d4608019371954274ae1d8c397764debd5b19d4a33c1efa4dc923c0b  /opt/synth-fonts/Kalam-Regular.ttf' \
+       '0f173b3e6cb6d1af25babf7f0057c5ac4ee11f9992b0469bb817e967ef4ad0fc  /opt/synth-fonts/PatrickHand-Regular.ttf' \
+       'ccc94b22b156e9c5dfe50fd051f01b097600b252c24473e624bb43a143140a94  /opt/synth-fonts/IndieFlower-Regular.ttf' \
+       | sha256sum -c - \
+    && printf '%s\n' \
+       '<?xml version="1.0"?>' \
+       '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">' \
+       '<fontconfig><dir>/opt/synth-fonts</dir></fontconfig>' \
+       > /etc/fonts/conf.d/99-alk-synth-fonts.conf \
+    && fc-cache -f /opt/synth-fonts \
+    && chmod -R a+rX,a-w /opt/synth-fonts
+ENV ALK_SYNTH_FONTS_DIR=/opt/synth-fonts
 
 # Build-time fetched KaTeX v0.16.21 offline math typesetting assets (MIT; never committed to git).
 # Fetched with pinned SHA-256 digests alongside upstream LICENSE into /opt/katex/.

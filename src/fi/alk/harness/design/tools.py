@@ -11,8 +11,10 @@ workspace, so a checkpoint holds the schema, the rows and the handlers.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
+import logging
 import re
 import shutil
 import tempfile
@@ -20,7 +22,8 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Awaitable, Callable
+import wave
+from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import CancelledError
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args
@@ -59,6 +62,7 @@ from ..world.runtime import GeneratedWorld
 from ..world.snapshot import DATABASE, HANDLERS, WORLD_MODULE, read_manifest, save, saved
 from ..world.tools import DRAFT
 from .contract import write_contract
+from .documents import parsed_root
 from .edits import Answer, DesignEditError, apply_edits, describe_changes
 from .handlers import ALLOWED_IMPORTS, behaviour_problems, source_problems
 from .materialization import (
@@ -68,12 +72,17 @@ from .materialization import (
     materialize_scenario_in_workspace,
     preview_materialization_in_workspace,
 )
+from .parse import part_name
 from .proof import ViewProof
+from ..run.vision_client import Unmeasured, resolve_vision_model, vision_chat
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, SOURCE_OUTCOME_GUIDANCE, action_code_guidance, record_role_problem, reveals_source_answer
 from .reviewed_sources import EVIDENCE, REVIEW_REQUIRED, load_evidence
 from .workspace import (
+    AUDIO_SUFFIXES,
+    IMAGE_SUFFIXES,
     RESULT,
     Design,
+    DocumentRecord,
     Modality,
     Proposal,
     load_design,
@@ -81,6 +90,88 @@ from .workspace import (
     save_design,
     seal_design,
 )
+
+logger = logging.getLogger(__name__)
+
+_INSPECT_IMAGE_SUFFIXES = frozenset({*IMAGE_SUFFIXES, ".webp", ".bmp", ".tif", ".tiff"})
+_INSPECT_AUDIO_SUFFIXES = frozenset({*AUDIO_SUFFIXES, ".wave"})
+_INSPECT_MODEL_ALLOWED_MODES = frozenset({"none", "keep"})
+
+_PII_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PII_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_PII_ACCOUNT_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+_PII_PHONE_RE = re.compile(
+    r"(?<!\w)(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\w)"
+)
+_PII_PATH_RE = re.compile(
+    r"(?:file://[^\s\"']+|/(?:Users|home|work|tmp|var|etc|opt|private)/[^\s\"']+)",
+    re.IGNORECASE,
+)
+_PII_DATA_URI_RE = re.compile(
+    r"data:(?:image|audio)/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+",
+    re.IGNORECASE,
+)
+
+_IMAGE_INSPECT_SYSTEM_PROMPT = (
+    "You inspect sample documents/images solely to describe their STRUCTURE for synthetic "
+    "benchmark generation. NEVER return real personal data, names, emails, phone numbers, "
+    "street addresses, account/tax/invoice numbers, or exact monetary amounts from the image. "
+    "Replace every real value with a typed placeholder such as <redacted:name>, "
+    "<redacted:organization>, <redacted:email>, <redacted:phone>, <redacted:date>, "
+    "<redacted:currency>, <redacted:id>, or <redacted:address>. "
+    "Return a JSON object with keys: layout_regions (list of strings), field_labels (list of strings), "
+    "table_columns (list of strings), language (string), script (string), currency (string or null), "
+    "visual_cues (object with booleans/strings for stamps, handwriting, skew, blur), and "
+    "redacted_field_examples (object mapping field_label -> '<redacted:type>')."
+)
+
+_AUDIO_TRANSCRIPT_SYSTEM_PROMPT = (
+    "Transcribe the audio sample solely to summarize spoken style and slot structure for synthetic "
+    "ASR generation. Replace EVERY real person name, email, phone number, address, account/ID number, "
+    "or date of birth with typed placeholders (<redacted:name>, <redacted:phone>, <redacted:email>, "
+    "<redacted:id>, <redacted:address>, <redacted:date>). Return a JSON object with keys: "
+    "language (string), redacted_transcript (string), and spoken_cues (list of strings)."
+)
+
+
+def _redact_pii_text(text: str) -> str:
+    """Scrub raw PII patterns, local filesystem paths, and embedded base64 media URIs."""
+    cleaned = _PII_DATA_URI_RE.sub("<redacted:media>", text)
+    cleaned = _PII_PATH_RE.sub("<redacted:path>", cleaned)
+    cleaned = _PII_EMAIL_RE.sub("<redacted:email>", cleaned)
+    cleaned = _PII_SSN_RE.sub("<redacted:ssn>", cleaned)
+    cleaned = _PII_ACCOUNT_RE.sub("<redacted:account>", cleaned)
+    cleaned = _PII_PHONE_RE.sub("<redacted:phone>", cleaned)
+    return cleaned
+
+
+def _redact_pii_structure(value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_pii_text(value)
+    if isinstance(value, Mapping):
+        return {str(k): _redact_pii_structure(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_pii_structure(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_pii_structure(item) for item in value]
+    return value
+
+
+def _sanitize_redacted_examples(raw: Any) -> dict[str, str]:
+    """Ensure example value map only ever emits `<redacted:type>` placeholders."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for key, val in raw.items():
+        label = _redact_pii_text(str(key)).strip()
+        if not label:
+            continue
+        text = str(val or "").strip()
+        if re.fullmatch(r"<redacted:[a-z0-9_.-]+>", text, re.IGNORECASE):
+            out[label] = text.lower()
+        else:
+            out[label] = "<redacted:value>"
+    return out
 
 DESIGN_SERVER = "design"
 FINISHED_MARKER = ".futureagi-build-finished.json"
@@ -336,6 +427,9 @@ class DesignTools:
         before_validation: Callable[[], Awaitable[Any]] | None = None,
         validation_update: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
         container_image: ContainerImageInspection | None = None,
+        documents_dir: Path | None = None,
+        personal_data_mode: str | None = None,
+        vision_evaluator: Any = None,
     ) -> None:
         self.workspace = workspace
         self.world = world
@@ -345,6 +439,9 @@ class DesignTools:
         self.output = output
         self.attempt_id = attempt_id
         self.container_image = container_image
+        self.documents_dir = Path(documents_dir) if documents_dir is not None else None
+        self.personal_data_mode = personal_data_mode
+        self.vision_evaluator = vision_evaluator
         # Proves scenarios that call attached servers' tools on PostgreSQL, and reads what a
         # server offers; the caller owns it across reopenings and closes it.
         self.view_proof = view_proof
@@ -1324,6 +1421,560 @@ class DesignTools:
 
     # --- synthetic materialization tools ------------------------------------------------------
 
+    def _resolve_documents_dirs(self) -> list[Path]:
+        dirs: list[Path] = []
+        if self.documents_dir is not None:
+            dirs.append(self.documents_dir)
+        pointer = parsed_root(self.workspace) / ".documents-dir"
+        if pointer.is_file():
+            try:
+                raw = pointer.read_text(encoding="utf-8").strip()
+                if raw:
+                    p = Path(raw)
+                    if p not in dirs:
+                        dirs.append(p)
+            except OSError:
+                pass
+        default_docs = self.workspace.parent / "documents"
+        if default_docs not in dirs:
+            dirs.append(default_docs)
+        return [d for d in dirs if d.is_dir()]
+
+    def _locate_sample(
+        self, design: Design, raw_name: str
+    ) -> tuple[str, Path | None, DocumentRecord | None]:
+        cleaned = raw_name.strip()
+        if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+            raise ValueError(
+                "Sample 'name' must be a plain sample filename or logical document name without path separators."
+            )
+        norm = cleaned.lower()
+        norm_part = part_name(Path(cleaned).stem.lower())
+
+        matched_record: DocumentRecord | None = None
+        for rec in design.documents:
+            candidates = {
+                rec.name.lower(),
+                rec.file.lower(),
+                part_name(Path(rec.file).stem.lower()),
+            }
+            if norm in candidates or norm_part in candidates:
+                matched_record = rec
+                break
+
+        matched_path: Path | None = None
+        target_names = {norm, norm_part}
+        if matched_record is not None:
+            target_names.update(
+                {
+                    matched_record.name.lower(),
+                    matched_record.file.lower(),
+                    part_name(Path(matched_record.file).stem.lower()),
+                }
+            )
+        for folder in self._resolve_documents_dirs():
+            for entry in sorted(folder.iterdir()):
+                if not entry.is_file() or entry.is_symlink():
+                    continue
+                entry_keys = {
+                    entry.name.lower(),
+                    part_name(entry.stem.lower()),
+                }
+                if target_names & entry_keys:
+                    matched_path = entry
+                    break
+            if matched_path is not None:
+                break
+
+        if matched_path is None and matched_record is None:
+            available = sorted(
+                {
+                    *(rec.file for rec in design.documents),
+                    *(
+                        entry.name
+                        for folder in self._resolve_documents_dirs()
+                        for entry in folder.iterdir()
+                        if entry.is_file() and not entry.is_symlink()
+                    ),
+                }
+            )
+            raise ValueError(
+                f"Sample {cleaned!r} not found. Available samples: {', '.join(available) or 'none'}."
+            )
+        display_name = (
+            matched_record.file
+            if matched_record is not None
+            else (matched_path.name if matched_path is not None else cleaned)
+        )
+        return display_name, matched_path, matched_record
+
+    def _read_parsed_sample_metadata(self, display_name: str) -> dict[str, Any]:
+        stem_key = part_name(Path(display_name).stem.lower())
+        meta_path = parsed_root(self.workspace) / stem_key / "metadata.md"
+        if not meta_path.is_file():
+            return {}
+        try:
+            parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+    def _inspect_sample_sync(
+        self,
+        design: Design,
+        *,
+        name: str,
+        include_transcript: bool,
+    ) -> dict[str, Any]:
+        display_name, sample_path, record = self._locate_sample(design, name)
+        suffix = Path(display_name).suffix.lower()
+        if sample_path is not None:
+            file_sha256 = hashlib.sha256(sample_path.read_bytes()).hexdigest()
+        elif record is not None:
+            file_sha256 = record.sha256
+        else:
+            file_sha256 = hashlib.sha256(display_name.encode("utf-8")).hexdigest()
+
+        effective_mode = (
+            self.personal_data_mode
+            if self.personal_data_mode is not None
+            else design.personal_data_mode
+        )
+        mode_tag = effective_mode or "unset"
+        model_allowed = effective_mode in _INSPECT_MODEL_ALLOWED_MODES
+
+        cache_dir = parsed_root(self.workspace) / "_inspections"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = (
+            f"{part_name(Path(display_name).stem.lower())}_"
+            f"{file_sha256[:16]}_{mode_tag}_{'tx' if include_transcript else 'notx'}.json"
+        )
+        cache_file = cache_dir / cache_key
+        if cache_file.is_file():
+            try:
+                cached_payload = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(cached_payload, Mapping):
+                    return {**dict(cached_payload), "cached": True}
+            except (OSError, ValueError):
+                pass
+
+        parsed_meta = self._read_parsed_sample_metadata(display_name)
+        is_audio = suffix in _INSPECT_AUDIO_SUFFIXES
+        is_pdf = suffix == ".pdf"
+        is_image = suffix in _INSPECT_IMAGE_SUFFIXES
+        if not (is_audio or is_pdf or is_image):
+            raise ValueError(
+                f"Sample {display_name!r} has unsupported suffix {suffix!r} for inspect_sample "
+                "(supported: PNG, JPG, JPEG, PDF, WAV, MP3, M4A)."
+            )
+
+        if is_audio:
+            result = self._inspect_audio_sample(
+                display_name=display_name,
+                sample_path=sample_path,
+                parsed_meta=parsed_meta,
+                effective_mode=effective_mode,
+                model_allowed=model_allowed,
+                include_transcript=include_transcript,
+            )
+        else:
+            result = self._inspect_visual_sample(
+                display_name=display_name,
+                sample_path=sample_path,
+                is_pdf=is_pdf,
+                parsed_meta=parsed_meta,
+                effective_mode=effective_mode,
+                model_allowed=model_allowed,
+            )
+
+        clean_result = _redact_pii_structure(result)
+        clean_result["cached"] = False
+        tmp = cache_dir / f".{cache_key}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp.write_text(
+                json.dumps(clean_result, indent=2, sort_keys=True, ensure_ascii=False)
+                + "\n",
+                encoding="utf-8",
+            )
+            tmp.replace(cache_file)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return clean_result
+
+    def _inspect_visual_sample(
+        self,
+        *,
+        display_name: str,
+        sample_path: Path | None,
+        is_pdf: bool,
+        parsed_meta: Mapping[str, Any],
+        effective_mode: str | None,
+        model_allowed: bool,
+    ) -> dict[str, Any]:
+        from ...synth.infer import analyze_image_sample
+
+        width = parsed_meta.get("width")
+        height = parsed_meta.get("height")
+        fmt = parsed_meta.get("format") or ("PDF" if is_pdf else Path(display_name).suffix.lstrip(".").upper())
+        color_mode = parsed_meta.get("mode")
+        recommended_scan_profile = "office_scan"
+        noise_sigma: float | None = None
+        brightness: float | None = None
+        contrast: float | None = None
+        page_count: int | None = None
+
+        if not is_pdf and sample_path is not None and sample_path.is_file():
+            stats = analyze_image_sample(sample_path)
+            width = stats.width
+            height = stats.height
+            color_mode = stats.color_mode
+            noise_sigma = stats.estimated_noise_sigma
+            brightness = stats.brightness
+            contrast = stats.contrast
+            recommended_scan_profile = stats.recommended_profile
+        elif is_pdf and sample_path is not None and sample_path.is_file():
+            try:
+                from pypdf import PdfReader
+
+                page_count = len(PdfReader(sample_path).pages)
+            except Exception:  # noqa: BLE001
+                page_count = None
+
+        local_visual_cues: dict[str, Any] = {
+            "stamps": False,
+            "handwriting": False,
+            "skew": "unknown",
+            "blur": (
+                "high"
+                if (noise_sigma is not None and noise_sigma >= 10.0)
+                else ("low" if noise_sigma is not None else "unknown")
+            ),
+            "recommended_scan_profile": recommended_scan_profile,
+        }
+        base: dict[str, Any] = {
+            "sample_name": display_name,
+            "media_type": "pdf" if is_pdf else "image",
+            "format": str(fmt),
+            "width": width,
+            "height": height,
+            "color_mode": color_mode,
+            "page_count": page_count,
+            "estimated_noise_sigma": noise_sigma,
+            "brightness": brightness,
+            "contrast": contrast,
+            "recommended_scan_profile": recommended_scan_profile,
+            "layout_regions": [],
+            "field_labels": [],
+            "table_columns": [],
+            "language": "unknown",
+            "script": "unknown",
+            "currency": None,
+            "visual_cues": local_visual_cues,
+            "redacted_field_examples": {},
+            "personal_data_mode": effective_mode or "unset",
+            "pii_redacted": True,
+        }
+
+        if not model_allowed:
+            base.update(
+                {
+                    "inspection_mode": "metadata_only",
+                    "model_inspection_gated": True,
+                    "model_used": None,
+                    "gate_reason": (
+                        f"External model inspection is disabled when personal_data_mode="
+                        f"{effective_mode or 'unset'!r}; returning local metadata-only structural summary."
+                    ),
+                }
+            )
+            return base
+
+        # Model-backed structural inspection (only when personal_data_mode permits).
+        chosen_model = resolve_vision_model()
+        logger.info(
+            "inspect_sample: invoking vision model=%s for sample=%s (personal_data_mode=%s)",
+            chosen_model,
+            display_name,
+            effective_mode,
+        )
+        image_bytes: bytes | None = None
+        mime = "image/png"
+        if not is_pdf and sample_path is not None and sample_path.is_file():
+            image_bytes = sample_path.read_bytes()
+            mime = (
+                "image/jpeg"
+                if sample_path.suffix.lower() in (".jpg", ".jpeg")
+                else "image/png"
+            )
+        elif is_pdf and sample_path is not None and sample_path.is_file():
+            # Best-effort page-1 rasterization when pymupdf (fitz) is installed; never send raw PDF text PII.
+            try:
+                import fitz  # type: ignore[import-not-found]
+
+                with fitz.open(sample_path) as doc:
+                    if len(doc) > 0:
+                        image_bytes = doc[0].get_pixmap(dpi=150).tobytes("png")
+            except Exception:  # noqa: BLE001
+                image_bytes = None
+
+        if image_bytes is None:
+            base.update(
+                {
+                    "inspection_mode": "local_metadata_fallback",
+                    "model_inspection_gated": False,
+                    "model_used": None,
+                    "fallback_reason": "no raster image bytes available for vision inspection",
+                }
+            )
+            return base
+
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        messages = [
+            {"role": "system", "content": _IMAGE_INSPECT_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            f"Describe the structural layout of sample '{display_name}' "
+                            "(layout regions, field labels, table columns, language, script, "
+                            "currency, stamps/handwriting/skew/blur cues). Redact all values as <redacted:type>."
+                        ),
+                    },
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ],
+            },
+        ]
+        response = vision_chat(
+            messages,
+            model=chosen_model,
+            evaluator=self.vision_evaluator,
+        )
+        if isinstance(response, Unmeasured):
+            base.update(
+                {
+                    "inspection_mode": "local_metadata_fallback",
+                    "model_inspection_gated": False,
+                    "model_used": None,
+                    "fallback_reason": response.reason,
+                }
+            )
+            return base
+
+        merged_cues = dict(local_visual_cues)
+        if isinstance(response.get("visual_cues"), Mapping):
+            merged_cues.update(
+                {str(k): v for k, v in response["visual_cues"].items()}
+            )
+        base.update(
+            {
+                "inspection_mode": "vision_model",
+                "model_inspection_gated": False,
+                "model_used": chosen_model,
+                "layout_regions": [
+                    _redact_pii_text(str(item))
+                    for item in (response.get("layout_regions") or [])
+                    if str(item).strip()
+                ],
+                "field_labels": [
+                    _redact_pii_text(str(item))
+                    for item in (response.get("field_labels") or [])
+                    if str(item).strip()
+                ],
+                "table_columns": [
+                    _redact_pii_text(str(item))
+                    for item in (response.get("table_columns") or [])
+                    if str(item).strip()
+                ],
+                "language": _redact_pii_text(str(response.get("language") or "unknown")),
+                "script": _redact_pii_text(str(response.get("script") or "unknown")),
+                "currency": (
+                    _redact_pii_text(str(response["currency"]))
+                    if response.get("currency") is not None
+                    else None
+                ),
+                "visual_cues": _redact_pii_structure(merged_cues),
+                "redacted_field_examples": _sanitize_redacted_examples(
+                    response.get("redacted_field_examples")
+                    or response.get("example_value_types")
+                ),
+            }
+        )
+        return base
+
+    def _inspect_audio_sample(
+        self,
+        *,
+        display_name: str,
+        sample_path: Path | None,
+        parsed_meta: Mapping[str, Any],
+        effective_mode: str | None,
+        model_allowed: bool,
+        include_transcript: bool,
+    ) -> dict[str, Any]:
+        from ...synth.infer import analyze_audio_sample
+
+        sample_rate = parsed_meta.get("sample_rate")
+        channels = parsed_meta.get("channels")
+        duration_seconds = parsed_meta.get("duration_seconds")
+        rms_dbfs: float | None = None
+        estimated_snr_db: float | None = None
+        noise_class = "unknown"
+
+        if (
+            sample_path is not None
+            and sample_path.is_file()
+            and sample_path.suffix.lower() in (".wav", ".wave")
+        ):
+            stats = analyze_audio_sample(sample_path)
+            sample_rate = stats.sample_rate
+            duration_seconds = stats.duration_s
+            rms_dbfs = stats.rms_dbfs
+            estimated_snr_db = stats.estimated_snr_db
+            noise_class = stats.recommended_profile
+            if channels is None:
+                try:
+                    with wave.open(str(sample_path), "rb") as wf:
+                        channels = int(wf.getnchannels())
+                except (wave.Error, EOFError, OSError):
+                    channels = 1
+
+        base: dict[str, Any] = {
+            "sample_name": display_name,
+            "media_type": "audio",
+            "format": str(
+                parsed_meta.get("format") or Path(display_name).suffix.lstrip(".").upper()
+            ),
+            "duration_seconds": duration_seconds,
+            "sample_rate": sample_rate,
+            "channels": channels,
+            "rms_dbfs": rms_dbfs,
+            "estimated_snr_db": estimated_snr_db,
+            "noise_class": noise_class,
+            "recommended_acoustic_profile": noise_class if noise_class != "unknown" else "office",
+            "language": "unknown",
+            "redacted_transcript": None,
+            "personal_data_mode": effective_mode or "unset",
+            "pii_redacted": True,
+        }
+
+        if not model_allowed:
+            base.update(
+                {
+                    "inspection_mode": "metadata_only",
+                    "model_inspection_gated": True,
+                    "model_used": None,
+                    "gate_reason": (
+                        f"External model inspection is disabled when personal_data_mode="
+                        f"{effective_mode or 'unset'!r}; returning local acoustic metadata only."
+                    ),
+                }
+            )
+            return base
+
+        if not include_transcript:
+            base.update(
+                {
+                    "inspection_mode": "local_acoustic_metadata",
+                    "model_inspection_gated": False,
+                    "model_used": None,
+                }
+            )
+            return base
+
+        if sample_path is None or not sample_path.is_file():
+            base.update(
+                {
+                    "inspection_mode": "local_metadata_fallback",
+                    "model_inspection_gated": False,
+                    "model_used": None,
+                    "fallback_reason": "audio sample file not available for model transcription",
+                }
+            )
+            return base
+
+        chosen_model = resolve_vision_model()
+        logger.info(
+            "inspect_sample: invoking audio model=%s for sample=%s (personal_data_mode=%s)",
+            chosen_model,
+            display_name,
+            effective_mode,
+        )
+        audio_b64 = base64.b64encode(sample_path.read_bytes()).decode("ascii")
+        audio_fmt = sample_path.suffix.lstrip(".").lower() or "wav"
+        messages = [
+            {"role": "system", "content": _AUDIO_TRANSCRIPT_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            f"Identify language and produce a PII-redacted transcript for sample '{display_name}'."
+                        ),
+                    },
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": audio_b64, "format": audio_fmt},
+                    },
+                ],
+            },
+        ]
+        response = vision_chat(
+            messages,
+            model=chosen_model,
+            evaluator=self.vision_evaluator,
+        )
+        if isinstance(response, Unmeasured):
+            base.update(
+                {
+                    "inspection_mode": "local_metadata_fallback",
+                    "model_inspection_gated": False,
+                    "model_used": None,
+                    "fallback_reason": response.reason,
+                }
+            )
+            return base
+
+        raw_transcript = response.get("redacted_transcript") or response.get("transcript")
+        base.update(
+            {
+                "inspection_mode": "asr_model",
+                "model_inspection_gated": False,
+                "model_used": chosen_model,
+                "language": _redact_pii_text(str(response.get("language") or "unknown")),
+                "redacted_transcript": (
+                    _redact_pii_text(str(raw_transcript))
+                    if isinstance(raw_transcript, str) and raw_transcript.strip()
+                    else None
+                ),
+            }
+        )
+        return base
+
+    async def inspect_sample(self, args: dict[str, Any]) -> dict[str, Any]:
+        design = self.design()
+        if design.modality not in SYNTHETIC_MODALITIES:
+            return _err(
+                f"inspect_sample is only available for synthetic modalities "
+                f"({', '.join(sorted(SYNTHETIC_MODALITIES))}), not {design.modality!r}."
+            )
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return _err("inspect_sample requires a non-empty 'name'.")
+        include_transcript = bool(args.get("include_transcript", False))
+        try:
+            payload = await asyncio.to_thread(
+                self._inspect_sample_sync,
+                design,
+                name=name,
+                include_transcript=include_transcript,
+            )
+        except ValueError as exc:
+            return _err(str(exc))
+        return _ok(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+
     async def configure_materialization(self, args: dict[str, Any]) -> dict[str, Any]:
         if refused := self._unapproved():
             return _err(refused)
@@ -1333,6 +1984,13 @@ class DesignTools:
                 f"configure_materialization is only available for synthetic modalities "
                 f"({', '.join(sorted(SYNTHETIC_MODALITIES))}), not {design.modality!r}."
             )
+        explicit_samples: list[Path] | None = None
+        if self.documents_dir is not None and self.documents_dir.is_dir():
+            explicit_samples = [
+                p
+                for p in sorted(self.documents_dir.iterdir())
+                if p.is_file() and not p.is_symlink()
+            ]
         try:
             payload = await asyncio.to_thread(
                 configure_materialization_workspace,
@@ -1340,6 +1998,7 @@ class DesignTools:
                 design_name=design.name,
                 modality=design.modality,
                 args=args,
+                samples=explicit_samples,
             )
         except ValueError as exc:
             return _err(f"Materialization config rejected: {exc}")
@@ -1660,11 +2319,28 @@ class DesignTools:
             tools_list.extend(
                 [
                     tool(
+                        "inspect_sample",
+                        "Inspect an uploaded sample image, PDF, or audio file and return a "
+                        "PII-redacted structural description (layout regions, field labels, "
+                        "table columns, language/script/currency, visual cues, or audio "
+                        "duration/sample_rate/channels/SNR/noise class) without raw customer PII "
+                        "values or sample file paths. Model-backed inspection is gated on "
+                        "personal_data_mode and cached in documents-text/ (INV-1).",
+                        schema(
+                            {
+                                "name": str,
+                                "include_transcript": bool,
+                            },
+                            ["name"],
+                        ),
+                    )(_safe(self.inspect_sample)),
+                    tool(
                         "configure_materialization",
                         "Configure the deterministic materialization backend for ocr_document, "
                         "speech_asr, multimodal_vqa, or procedural_sim. Writes materialization_config.json, "
-                        "advances the workspace to suite stage, and returns the composable mutation catalog "
-                        "plus an annotated HTML data-gt skeleton for custom layouts.",
+                        "prefills scan/acoustic profiles and target_sample_rate from uploaded samples "
+                        "when omitted, advances the workspace to suite stage, and returns the composable "
+                        "mutation catalog plus an annotated HTML data-gt skeleton for custom layouts.",
                         schema(
                             {
                                 "domain": str,
@@ -1676,6 +2352,7 @@ class DesignTools:
                                 "solver": str,
                                 "default_scan_profile": str,
                                 "default_acoustic_profile": str,
+                                "target_sample_rate": int,
                                 "default_difficulty": str,
                                 "field_schema": {"type": "object"},
                                 "mutations": {"type": "array", "items": {"type": "string"}},

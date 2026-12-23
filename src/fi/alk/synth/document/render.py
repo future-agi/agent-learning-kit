@@ -7,6 +7,7 @@ raw pre-CSS template strings.
 
 from __future__ import annotations
 
+import base64
 import importlib
 import io
 import json
@@ -98,6 +99,7 @@ class DomGtElement:
     overflow: bool
     visible: bool
     font_family: str
+    page_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -212,6 +214,7 @@ class ChromiumPagePool:
         seed: int = 0,
         deadline_seconds: float = 60.0,
         readback: str | None = None,
+        device_scale_factor: float = 1.0,
     ) -> RenderedPage:
         """Render one HTML document inside the pooled offline Chromium session."""
         if readback is not None:
@@ -228,6 +231,7 @@ class ChromiumPagePool:
                     seed=int(seed),
                     deadline_seconds=float(deadline_seconds),
                     readback=readback,
+                    device_scale_factor=float(device_scale_factor),
                 )
             except PageRenderError:
                 raise
@@ -254,6 +258,7 @@ class ChromiumPagePool:
         seed: int,
         deadline_seconds: float,
         readback: str | None,
+        device_scale_factor: float = 1.0,
     ) -> RenderedPage:
         deadline = time.monotonic() + max(0.5, deadline_seconds)
         session = self._ensure_started(width=width, height=height)
@@ -264,7 +269,7 @@ class ChromiumPagePool:
             {
                 "width": width,
                 "height": height,
-                "deviceScaleFactor": 1,
+                "deviceScaleFactor": float(max(1.0, min(3.0, device_scale_factor))),
                 "mobile": width < 500,
             },
             internal=True,
@@ -375,6 +380,149 @@ class ChromiumPagePool:
             unavailable=False,
             readback=readback_value,
         )
+
+    def render_multipage(
+        self,
+        html: str,
+        *,
+        viewport_width: int = 794,
+        viewport_height: int = 1123,
+        device_scale_factor: float = 2.0,
+        readback_js: str,
+        include_pdf: bool = False,
+        seed: int = 0,
+        deadline_seconds: float = 60.0,
+    ) -> tuple[list[bytes], dict[str, Any], bytes | None, list[str]]:
+        """Render a multi-page ``<section class="page">`` HTML document with per-page clip + optional PDF."""
+        deadline = time.monotonic() + max(1.0, float(deadline_seconds))
+        eff_w = max(64, int(viewport_width))
+        eff_h = max(64, int(viewport_height))
+        dsf = float(max(1.0, min(3.0, device_scale_factor)))
+        session = self._ensure_started(width=eff_w, height=eff_h)
+        self._cdp_errors.clear()
+
+        session.cdp_call(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": eff_w,
+                "height": eff_h,
+                "deviceScaleFactor": dsf,
+                "mobile": False,
+            },
+            internal=True,
+            timeout=5.0,
+        )
+
+        if self._last_script_id is not None:
+            try:
+                session.cdp_call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": self._last_script_id},
+                    internal=True,
+                    timeout=3.0,
+                )
+            except Exception:
+                pass
+            self._last_script_id = None
+
+        bootstrap = _seed_and_error_bootstrap_script(seed).replace(
+            "configurable: false", "configurable: true"
+        )
+        add_res = session.cdp_call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": bootstrap},
+            internal=True,
+            timeout=5.0,
+        )
+        self._last_script_id = str(add_res.get("identifier") or "") or None
+        session.cdp_call("Page.navigate", {"url": "about:blank"}, internal=True, timeout=5.0)
+        session.evaluate(bootstrap, internal=True)
+
+        session.cdp_call(
+            "Page.setDocumentContent",
+            {"frameId": self._frame_id, "html": html},
+            internal=True,
+            timeout=max(1.0, deadline - time.monotonic()),
+        )
+        session.cdp_call(
+            "Runtime.evaluate",
+            {
+                "expression": _FONTS_AND_PAINT_SETTLE_JS,
+                "returnByValue": True,
+                "awaitPromise": True,
+            },
+            internal=True,
+            timeout=max(1.0, deadline - time.monotonic()),
+        )
+
+        rb_expr = _build_readback_expression(readback_js)
+        rb_res = session.cdp_call(
+            "Runtime.evaluate",
+            {
+                "expression": rb_expr,
+                "returnByValue": True,
+                "awaitPromise": True,
+            },
+            internal=True,
+            timeout=min(15.0, max(1.0, deadline - time.monotonic())),
+        )
+        if rb_res.get("exceptionDetails"):
+            detail = _format_exception_details(
+                rb_res["exceptionDetails"], default="multipage readback JS error"
+            )
+            raise PageRenderError(f"multipage readback JS error: {detail}")
+        rb_payload = (rb_res.get("result") or {}).get("value") or {}
+
+        page_rects: list[dict[str, Any]] = list(rb_payload.get("pages") or [])
+        pngs: list[bytes] = []
+        if page_rects:
+            for pr in page_rects:
+                shot = session.cdp_call(
+                    "Page.captureScreenshot",
+                    {
+                        "format": "png",
+                        "captureBeyondViewport": True,
+                        "clip": {
+                            "x": float(pr["x"]),
+                            "y": float(pr["y"]),
+                            "width": max(1.0, float(pr["width"])),
+                            "height": max(1.0, float(pr["height"])),
+                            "scale": 1.0,
+                        },
+                    },
+                    internal=True,
+                    timeout=max(2.0, deadline - time.monotonic()),
+                )
+                pngs.append(base64.b64decode(shot.get("data") or ""))
+        else:
+            shot = session.cdp_call(
+                "Page.captureScreenshot",
+                {"format": "png"},
+                internal=True,
+                timeout=max(2.0, deadline - time.monotonic()),
+            )
+            pngs.append(base64.b64decode(shot.get("data") or ""))
+
+        pdf_bytes: bytes | None = None
+        if include_pdf:
+            pdf_res = session.cdp_call(
+                "Page.printToPDF",
+                {
+                    "printBackground": True,
+                    "preferCSSPageSize": True,
+                    "marginTop": 0.0,
+                    "marginBottom": 0.0,
+                    "marginLeft": 0.0,
+                    "marginRight": 0.0,
+                },
+                internal=True,
+                timeout=max(5.0, deadline - time.monotonic()),
+            )
+            raw_pdf = pdf_res.get("data") or ""
+            pdf_bytes = base64.b64decode(raw_pdf) if raw_pdf else None
+
+        self.render_count += len(pngs)
+        return pngs, rb_payload, pdf_bytes, list(self._cdp_errors)
 
 
 def render_document_html(

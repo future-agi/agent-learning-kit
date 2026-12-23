@@ -33,13 +33,17 @@ from ._pools import (
     resolve_domain_families,
     script_for_language,
 )
+from .critic import critique_document
 from .degrade import (
+    ALL_DEGRADATION_PROFILES,
     DEFAULT_MAX_DESTROYED_GT_FRACTION,
+    VALID_PHOTO_PROFILES,
     VALID_SCAN_PROFILES,
     DegradedDocument,
     check_destructive_occlusion_budget,
     degrade_document,
 )
+from .pages import render_multipage_document
 from .render import (
     RenderedDocument,
     check_font_cmap_coverage,
@@ -64,7 +68,7 @@ _MULTILINGUAL_OCR_SUPPORTED_FAMILIES: frozenset[str] = frozenset(
     {"page_ocr", "section_ocr", "layout_detection", "mcq_vqa", "descriptive_vqa"}
 )
 _FIELD_ORIENTED_FAMILIES: frozenset[str] = frozenset(
-    {"invoice", "receipt", "table", "kyc_form", "bank_statement"}
+    {"invoice", "receipt", "table", "kyc_form", "bank_statement", "lab_report"}
 )
 _CRITICAL_DOCUMENT_FIELDS: tuple[str, ...] = (
     "grand_total",
@@ -164,9 +168,9 @@ def _resolve_profile_for_doc(spec_profile: str, doc_index: int) -> str:
     cleaned = resolve_document_scan_profile(spec_profile)
     if cleaned == "mixed":
         return VALID_SCAN_PROFILES[doc_index % len(VALID_SCAN_PROFILES)]
-    if cleaned not in VALID_SCAN_PROFILES:
+    if cleaned not in ALL_DEGRADATION_PROFILES:
         raise ValueError(
-            f"unknown perturb_profile {spec_profile!r}; expected one of {VALID_SCAN_PROFILES} or 'mixed'"
+            f"unknown perturb_profile {spec_profile!r}; expected one of {ALL_DEGRADATION_PROFILES} or 'mixed'"
         )
     return cleaned
 
@@ -694,6 +698,47 @@ def _run_document_gates_detailed(
         else:
             gates.append(("latex_formula_present", QualityGateResult.ok()))
 
+    # Automated realism, geometry, legibility, and GT-consistency critic for v2 photo profiles.
+    if degraded.profile in VALID_PHOTO_PROFILES:
+        surviving_fields, _ = extract_fields_from_gt(degraded.surviving_elements)
+        fields_map: dict[str, Any] = dict(surviving_fields)
+        for ok_k in degraded.occluded_fields:
+            fields_map[ok_k] = None
+        field_bboxes = {
+            el.key: list(el.bbox)
+            for el in degraded.surviving_elements
+            if el.role == "field"
+        }
+        critic_gt: dict[str, Any] = {
+            "family": template_spec.family if template_spec is not None else "",
+            "fields": fields_map,
+            "field_bboxes": field_bboxes,
+            "unclamped_field_bboxes": dict(degraded.unclamped_field_bboxes),
+            "occluded_fields": list(degraded.occluded_fields),
+            "field_metadata": dict(degraded.field_metadata),
+            "damage_records": list(degraded.damage_records),
+            "page_text": extract_page_text_from_gt(degraded.surviving_elements),
+            "page_quad": list(degraded.page_quad) if degraded.page_quad else None,
+            "is_photo_profile": degraded.is_photo_profile,
+        }
+        is_v2_tmpl = bool(template_spec is not None and template_spec.data.get("is_multipage"))
+        critic_reasons = critique_document(
+            degraded.png_bytes,
+            critic_gt,
+            profile=degraded.profile,
+            is_final_page=True,
+            enforce_field_density=is_v2_tmpl,
+        )
+        if critic_reasons:
+            gates.append(
+                (
+                    "document_critic",
+                    QualityGateResult.reject("document_critic_failed", reasons=critic_reasons),
+                )
+            )
+        else:
+            gates.append(("document_critic", QualityGateResult.ok(profile=degraded.profile)))
+
     gate_results = [
         {
             "gate": name,
@@ -734,9 +779,9 @@ def materialize_document(
     # Resolve profile: default "clean" unless specified on spec. Any scan profile included in
     # ``mutations`` (e.g. ``{"op": "office_scan"}``) is expanded directly by image_perturb.
     profile = resolve_document_scan_profile(parsed.perturb_profile or "clean") or "clean"
-    if profile not in VALID_SCAN_PROFILES:
+    if profile not in ALL_DEGRADATION_PROFILES:
         raise ValueError(
-            f"unknown perturb_profile {parsed.perturb_profile!r}; expected one of {VALID_SCAN_PROFILES}"
+            f"unknown perturb_profile {parsed.perturb_profile!r}; expected one of {ALL_DEGRADATION_PROFILES}"
         )
 
     is_custom = bool(parsed.custom_html and parsed.custom_html.strip())
@@ -795,18 +840,42 @@ def materialize_document(
             eff_diff = tmpl_spec.difficulty
             lang = tmpl_spec.language
 
+        packet_meta: dict[str, Any] = {}
         try:
-            rendered = render_document_html(
-                html_doc,
-                width=eff_w,
-                height=eff_h,
-                seed=attempt_seed & 0xFFFFFFFF,
-                template_family=doc_family,
-                template_variant=eff_variant,
-                font_paths=eff_fonts,
-                deadline_seconds=float(parsed.deadline_seconds),
-                renderer=renderer,
-            )
+            if tmpl_spec is not None and tmpl_spec.data.get("is_multipage"):
+                from .render import ChromiumPagePool  # noqa: PLC0415
+
+                pool_arg = renderer if isinstance(renderer, ChromiumPagePool) else None
+                packet = render_multipage_document(
+                    html_doc,
+                    device_scale_factor=2.0,
+                    include_pdf=False,
+                    seed=attempt_seed & 0xFFFFFFFF,
+                    template_family=doc_family,
+                    template_variant=eff_variant,
+                    font_paths=eff_fonts,
+                    deadline_seconds=float(parsed.deadline_seconds),
+                    renderer=pool_arg,
+                )
+                rendered = packet.pages[0]
+                packet_meta = {
+                    "page_count": packet.page_count,
+                    "device_scale_factor": packet.device_scale_factor,
+                    "field_pages": dict(packet.field_pages),
+                    "carried_forward_fields": dict(packet.carried_forward_fields),
+                }
+            else:
+                rendered = render_document_html(
+                    html_doc,
+                    width=eff_w,
+                    height=eff_h,
+                    seed=attempt_seed & 0xFFFFFFFF,
+                    template_family=doc_family,
+                    template_variant=eff_variant,
+                    font_paths=eff_fonts,
+                    deadline_seconds=float(parsed.deadline_seconds),
+                    renderer=renderer,
+                )
         except PageRenderError as exc:
             gate_results = [
                 {
@@ -892,6 +961,14 @@ def materialize_document(
                     field_types[occ_key] = orig_el.field_type
 
         page_text = extract_page_text_from_gt(degraded.surviving_elements)
+        if degraded.annotations:
+            ann_lines = [
+                f"[ANNOTATION] {str(a.get('text') or '').strip()}"
+                for a in degraded.annotations
+                if str(a.get("text") or "").strip()
+            ]
+            if ann_lines:
+                page_text = (page_text + "\n" + "\n".join(ann_lines)).strip()
         layout_regions = extract_layout_regions_from_gt(
             degraded.surviving_elements,
             width=degraded.image_width,
@@ -957,8 +1034,15 @@ def materialize_document(
             "dropped_keys": list(degraded.dropped_keys),
             "field_metadata": dict(degraded.field_metadata),
             "mutations_applied": list(degraded.operators_applied),
+            "damage_records": list(degraded.damage_records),
+            "annotations": list(degraded.annotations),
             "verifier_id": verifier_id,
         }
+        if packet_meta:
+            ground_truth["page_count"] = packet_meta["page_count"]
+            ground_truth["field_pages"] = packet_meta["field_pages"]
+            if packet_meta["carried_forward_fields"]:
+                ground_truth["carried_forward_fields"] = packet_meta["carried_forward_fields"]
         if verifier_config is not None:
             ground_truth["verifier_config"] = verifier_config
         if tmpl_spec is not None and tmpl_spec.latex_expressions:

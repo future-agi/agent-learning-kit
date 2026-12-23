@@ -15,7 +15,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from . import _codec
+from . import _codec, _rir
 
 PERTURBATION_OPERATORS = (
     "noise",
@@ -1134,6 +1134,7 @@ def packet_loss_jitter(
         burst_ms=float(burst_ms),
         sample_rate=sample_rate,
         seed=int(seed),
+        plc=True,
     )
     # Guarantee at least one realistic 20-60ms VoIP dropout frame on short clips when rate > 0.
     dropped = int((rec or {}).get("dropped_frames", 0))
@@ -1147,7 +1148,13 @@ def packet_loss_jitter(
         hi = max(lo + 1, int(0.80 * samples.size) - drop_len)
         start = int(rng.integers(lo, max(lo + 1, hi)))
         out = out.copy()
-        out[start : start + drop_len] = 0.0
+        concealed = _codec.conceal_lost_frame(
+            out[max(0, start - int(round(sample_rate * 0.05))) : start],
+            drop_len,
+            sample_rate=sample_rate,
+            consecutive_loss=2,
+        )
+        out[start : start + drop_len] = concealed.astype(np.float32, copy=False)
     return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
 
 
@@ -1189,7 +1196,331 @@ def whisper_low_snr(
         seed=int(seed) + 17,
     )
     return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
-_SYNTH_PROFILE_KEYS = frozenset(SYNTH_ACOUSTIC_PROFILES["clean"].keys())
+# --- Wave 1C: Time-varying soundscapes, RIR, hum, & profile randomization ---
+
+
+def _brown_noise_waveform(n: int, sample_rate: int, rng: np.random.Generator) -> np.ndarray:
+    """Generate unit-RMS brown (1/f^2) noise waveform of length ``n``."""
+    if n < 2:
+        return np.zeros(n, dtype=np.float64)
+    white = rng.standard_normal(n)
+    spec = np.fft.rfft(white)
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(sample_rate))
+    scale = np.zeros_like(freqs, dtype=np.float64)
+    scale[1:] = 1.0 / np.maximum(freqs[1:], 15.0)
+    brown = np.fft.irfft(spec * scale, n=n)
+    rms = float(np.sqrt(np.mean(brown * brown)))
+    return brown / rms if rms > 1e-12 else brown
+
+
+def modulated_traffic_noise(
+    pcm: np.ndarray,
+    *,
+    snr_db: float = 14.0,
+    sample_rate: int = 16000,
+    seed: int = 0,
+    return_noise_only: bool = False,
+) -> np.ndarray:
+    """Time-varying traffic bed: brown noise × slow multi-frequency swell modulation."""
+    sr = _require_positive_sr(sample_rate, where="modulated_traffic_noise")
+    if not np.isfinite(snr_db):
+        raise ValueError("modulated_traffic_noise requires finite snr_db")
+    samples = _require_finite_pcm(pcm, where="modulated_traffic_noise")
+    if samples.size == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    signal_power = float(np.mean(samples * samples))
+    if signal_power <= 1e-24 and not return_noise_only:
+        return np.clip(samples, -1.0, 1.0).astype(np.float32, copy=False)
+
+    rng = np.random.default_rng(int(seed))
+    brown = _brown_noise_waveform(samples.size, sr, rng)
+    t = np.arange(samples.size, dtype=np.float64) / float(sr)
+    f1 = float(rng.uniform(0.15, 0.35))
+    f2 = float(rng.uniform(0.45, 0.90))
+    p1 = float(rng.uniform(0.0, 2.0 * np.pi))
+    p2 = float(rng.uniform(0.0, 2.0 * np.pi))
+    # Amplitude modulation depth creates rolling traffic swells (0.45..1.55)
+    envelope = 1.0 + 0.35 * np.sin(2.0 * np.pi * f1 * t + p1) + 0.20 * np.sin(2.0 * np.pi * f2 * t + p2)
+    traffic = brown * envelope
+
+    noise_power = float(np.mean(traffic * traffic))
+    if noise_power <= 1e-24:
+        return np.zeros(samples.size, dtype=np.float32) if return_noise_only else samples.astype(np.float32)
+    if return_noise_only:
+        return (traffic / math.sqrt(noise_power)).astype(np.float32, copy=False)
+    target_power = signal_power / (10.0 ** (float(snr_db) / 10.0))
+    scaled = traffic * math.sqrt(target_power / noise_power)
+    return np.clip(samples + scaled, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def doppler_vehicle_passby(
+    pcm: np.ndarray,
+    *,
+    snr_db: float = 10.0,
+    sample_rate: int = 16000,
+    speed_mps: float = 18.0,
+    closest_dist_m: float = 4.5,
+    seed: int = 0,
+    return_noise_only: bool = False,
+) -> np.ndarray:
+    """Synthesize a passing vehicle with time-varying Doppler pitch drop and distance gain curve."""
+    sr = _require_positive_sr(sample_rate, where="doppler_vehicle_passby")
+    if not np.isfinite(snr_db):
+        raise ValueError("doppler_vehicle_passby requires finite snr_db")
+    samples = _require_finite_pcm(pcm, where="doppler_vehicle_passby")
+    if samples.size == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    signal_power = float(np.mean(samples * samples))
+    if signal_power <= 1e-24 and not return_noise_only:
+        return np.clip(samples, -1.0, 1.0).astype(np.float32, copy=False)
+
+    rng = np.random.default_rng(int(seed))
+    n = samples.size
+    dur_s = float(n) / float(sr)
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    t_center = float(rng.uniform(0.25, 0.75)) * dur_s
+    dt = t - t_center
+    v = float(max(5.0, speed_mps))
+    d0 = float(max(1.5, closest_dist_m))
+    c = 343.0
+
+    # Radial distance & radial velocity -> physical Doppler ratio f_obs / f_src
+    dist = np.sqrt(d0 * d0 + (v * dt) ** 2)
+    v_radial = (v * v * dt) / dist  # negative approaching, positive receding
+    doppler_ratio = c / np.maximum(c + v_radial, 50.0)
+
+    # Integrate instantaneous resample ratio to build warped source-time axis
+    src_coords = np.cumsum(doppler_ratio)
+    src_len = int(math.ceil(float(src_coords[-1]))) + 16
+    t_src = np.arange(src_len, dtype=np.float64) / float(sr)
+    f_eng = float(rng.uniform(75.0, 120.0))
+    # Rich engine harmonics + road tire rumble
+    engine_src = (
+        0.55 * np.sin(2.0 * np.pi * f_eng * t_src)
+        + 0.35 * np.sin(2.0 * np.pi * (2.0 * f_eng) * t_src + 0.5)
+        + 0.20 * np.sin(2.0 * np.pi * (3.0 * f_eng) * t_src + 1.1)
+        + 0.30 * _brown_noise_waveform(src_len, sr, rng)
+    )
+    warped = np.interp(src_coords, np.arange(src_len, dtype=np.float64), engine_src)
+
+    # Inverse-distance attenuation curve peaks at t_center
+    gain_curve = d0 / dist
+    passby = warped * gain_curve
+
+    passby_power = float(np.mean(passby * passby))
+    if passby_power <= 1e-24:
+        return np.zeros(n, dtype=np.float32) if return_noise_only else samples.astype(np.float32)
+    if return_noise_only:
+        return (passby / math.sqrt(passby_power)).astype(np.float32, copy=False)
+    target_power = signal_power / (10.0 ** (float(snr_db) / 10.0))
+    scaled = passby * math.sqrt(target_power / passby_power)
+    return np.clip(samples + scaled, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def mains_hum(
+    pcm: np.ndarray,
+    *,
+    freq_hz: float = 50.0,
+    snr_db: float = 22.0,
+    harmonics: int = 3,
+    sample_rate: int = 16000,
+    seed: int = 0,
+    return_noise_only: bool = False,
+) -> np.ndarray:
+    """Inject 50 Hz (or 60 Hz) electrical mains hum + odd/even harmonics."""
+    sr = _require_positive_sr(sample_rate, where="mains_hum")
+    if not np.isfinite(snr_db) or freq_hz <= 0.0:
+        raise ValueError("mains_hum requires positive freq_hz and finite snr_db")
+    samples = _require_finite_pcm(pcm, where="mains_hum")
+    if samples.size == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    signal_power = float(np.mean(samples * samples))
+    if signal_power <= 1e-24 and not return_noise_only:
+        return np.clip(samples, -1.0, 1.0).astype(np.float32, copy=False)
+
+    rng = np.random.default_rng(int(seed))
+    t = np.arange(samples.size, dtype=np.float64) / float(sr)
+    hum = np.zeros(samples.size, dtype=np.float64)
+    nyq = float(sr) / 2.0
+    for k in range(1, max(1, int(harmonics)) + 1):
+        fk = float(freq_hz) * k
+        if fk >= nyq:
+            break
+        phase = float(rng.uniform(0.0, 2.0 * np.pi))
+        hum += (1.0 / float(k)) * np.sin(2.0 * np.pi * fk * t + phase)
+
+    hum_power = float(np.mean(hum * hum))
+    if hum_power <= 1e-24:
+        return np.zeros(samples.size, dtype=np.float32) if return_noise_only else samples.astype(np.float32)
+    if return_noise_only:
+        return (hum / math.sqrt(hum_power)).astype(np.float32, copy=False)
+    target_power = signal_power / (10.0 ** (float(snr_db) / 10.0))
+    scaled = hum * math.sqrt(target_power / hum_power)
+    return np.clip(samples + scaled, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def apply_room_rir(
+    pcm: np.ndarray,
+    *,
+    preset: str = "call_center_hall",
+    sample_rate: int = 16000,
+    wet_mix: float = 1.0,
+    seed: int = 0,
+) -> np.ndarray:
+    """Convolve mono PCM with a calibrated shoebox image-source Room Impulse Response."""
+    sr = _require_positive_sr(sample_rate, where="apply_room_rir")
+    samples = _require_finite_pcm(pcm, where="apply_room_rir")
+    if samples.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    rir = _rir.get_preset_rir(preset, sample_rate=sr, seed=int(seed))
+    return _rir.convolve_rir(samples, rir, wet_mix=float(wet_mix), preserve_rms=True)
+
+
+def apply_soundscape_layer(
+    pcm: np.ndarray,
+    *,
+    kind: str = "street_traffic",
+    sample_rate: int = 16000,
+    snr_db: float = 14.0,
+    background_clips: Sequence[np.ndarray] = (),
+    seed: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build a time-varying soundscape noise stem and mix it with ``pcm``.
+
+    Supported kinds: ``street_traffic`` (modulated traffic + Doppler passby + random horn),
+    ``cafe_babble`` (peer babble + subtle traffic + 50 Hz hum), ``office_hum`` (50 Hz hum +
+    modulated HVAC/babble), ``car_interior`` (modulated road brown noise + Doppler).
+    Returns ``(mixed_pcm, noise_stem)`` so callers can measure exact pre-mix SNR.
+    """
+    sr = _require_positive_sr(sample_rate, where="apply_soundscape_layer")
+    samples = _require_finite_pcm(pcm, where="apply_soundscape_layer")
+    if samples.size == 0:
+        empty = np.zeros(0, dtype=np.float32)
+        return empty, empty
+
+    rng = np.random.default_rng(int(seed))
+    n = samples.size
+    k = str(kind or "street_traffic").strip().lower()
+    noise_acc = np.zeros(n, dtype=np.float64)
+
+    if k in ("street_traffic", "traffic", "noisy_street"):
+        noise_acc += 0.65 * modulated_traffic_noise(
+            samples, sample_rate=sr, seed=int(seed) + 1, return_noise_only=True
+        ).astype(np.float64)
+        noise_acc += 0.45 * doppler_vehicle_passby(
+            samples, sample_rate=sr, seed=int(seed) + 2, return_noise_only=True
+        ).astype(np.float64)
+        # Random horn onset (0 or 1 horn burst)
+        if rng.random() < 0.75:
+            onset = float(rng.uniform(0.15, 0.78))
+            horn_plus = street_horn_burst(
+                np.full(n, 0.1, dtype=np.float32),
+                sr=sr,
+                snr_db=6.0,
+                duration_ms=float(rng.uniform(220.0, 420.0)),
+                onset_ratio=onset,
+                seed=int(seed) + 3,
+            ).astype(np.float64)
+            horn_only = horn_plus - 0.1
+            h_rms = float(np.sqrt(np.mean(horn_only * horn_only)))
+            if h_rms > 1e-12:
+                noise_acc += 0.35 * (horn_only / h_rms)
+    elif k in ("cafe_babble", "call_center", "babble"):
+        if background_clips:
+            base = np.full(n, 0.1, dtype=np.float32)
+            babble_only = mix_babble(
+                base,
+                background_clips=background_clips,
+                snr_db=0.0,
+                sample_rate=sr,
+                seed=int(seed) + 4,
+            ).astype(np.float64) - 0.1
+            b_rms = float(np.sqrt(np.mean(babble_only * babble_only)))
+            if b_rms > 1e-12:
+                noise_acc += 0.75 * (babble_only / b_rms)
+        noise_acc += 0.35 * modulated_traffic_noise(
+            samples, sample_rate=sr, seed=int(seed) + 5, return_noise_only=True
+        ).astype(np.float64)
+        noise_acc += 0.20 * mains_hum(
+            samples, freq_hz=50.0, sample_rate=sr, seed=int(seed) + 6, return_noise_only=True
+        ).astype(np.float64)
+    elif k in ("office_hum", "office", "mains_hum"):
+        noise_acc += 0.55 * mains_hum(
+            samples, freq_hz=50.0, sample_rate=sr, seed=int(seed) + 7, return_noise_only=True
+        ).astype(np.float64)
+        noise_acc += 0.55 * modulated_traffic_noise(
+            samples, sample_rate=sr, seed=int(seed) + 8, return_noise_only=True
+        ).astype(np.float64)
+    elif k in ("car_interior", "car_cabin", "car"):
+        noise_acc += 0.80 * modulated_traffic_noise(
+            samples, sample_rate=sr, seed=int(seed) + 9, return_noise_only=True
+        ).astype(np.float64)
+        noise_acc += 0.35 * doppler_vehicle_passby(
+            samples, sample_rate=sr, speed_mps=24.0, seed=int(seed) + 10, return_noise_only=True
+        ).astype(np.float64)
+    else:
+        raise ValueError(
+            f"Unknown soundscape kind {kind!r}; expected street_traffic, cafe_babble, office_hum, or car_interior"
+        )
+
+    sig_power = float(np.mean(samples * samples))
+    noise_power = float(np.mean(noise_acc * noise_acc))
+    if sig_power <= 1e-24 or noise_power <= 1e-24:
+        return samples.astype(np.float32, copy=False), np.zeros(n, dtype=np.float32)
+
+    target_noise_power = sig_power / (10.0 ** (float(snr_db) / 10.0))
+    scaled_noise = noise_acc * math.sqrt(target_noise_power / noise_power)
+    mixed = np.clip(samples + scaled_noise, -1.0, 1.0).astype(np.float32, copy=False)
+    return mixed, scaled_noise.astype(np.float32, copy=False)
+
+
+def randomize_acoustic_profile(profile: str, *, seed: int = 0) -> dict[str, Any]:
+    """Return deterministically jittered per-clip acoustic parameters derived from ``profile`` and ``seed``."""
+    resolved = resolve_synth_acoustic_profile(profile)
+    if resolved not in SYNTH_ACOUSTIC_PROFILES:
+        raise ValueError(
+            f"unknown synthetic acoustic profile {profile!r}; "
+            f"expected one of {tuple(SYNTH_ACOUSTIC_PROFILES)}"
+        )
+    cfg = dict(SYNTH_ACOUSTIC_PROFILES[resolved])
+    if resolved == "clean":
+        return cfg
+
+    rng = np.random.default_rng(int(seed) ^ 0x4A1C9)
+    if cfg.get("noise_snr_db") is not None:
+        cfg["noise_snr_db"] = round(float(cfg["noise_snr_db"]) + float(rng.uniform(-3.0, 3.0)), 2)
+    if cfg.get("babble_snr_db") is not None:
+        cfg["babble_snr_db"] = round(float(cfg["babble_snr_db"]) + float(rng.uniform(-2.5, 2.5)), 2)
+    if float(cfg.get("packet_loss_avg") or 0.0) > 0.0:
+        cfg["packet_loss_avg"] = round(
+            float(np.clip(float(cfg["packet_loss_avg"]) * float(rng.uniform(0.6, 1.5)), 0.005, 0.12)),
+            4,
+        )
+    if float(cfg.get("reverb_decay") or 0.0) > 0.0:
+        cfg["reverb_decay"] = round(
+            float(np.clip(float(cfg["reverb_decay"]) * float(rng.uniform(0.8, 1.25)), 0.05, 0.55)),
+            3,
+        )
+    cfg["speed_factor"] = round(float(rng.uniform(0.95, 1.06)), 3)
+    cfg["pitch_semitones"] = round(float(rng.uniform(-1.0, 1.0)), 2)
+    return cfg
+
+
+_SYNTH_PROFILE_KEYS = frozenset(SYNTH_ACOUSTIC_PROFILES["clean"].keys()) | frozenset(
+    {
+        "rir_preset",
+        "agc",
+        "soundscape",
+        "soundscape_snr_db",
+        "mains_hum_snr_db",
+        "plc",
+        "butterworth_bandpass",
+        "randomize_profile",
+    }
+)
 
 
 def apply_synth_acoustic_chain(
@@ -1237,6 +1568,8 @@ def apply_synth_acoustic_chain(
                 f"unknown override keys {sorted(unknown)}; "
                 f"expected subset of {sorted(_SYNTH_PROFILE_KEYS)}"
             )
+        if overrides.get("randomize_profile"):
+            cfg = randomize_acoustic_profile(profile, seed=seed)
         cfg.update(overrides)
 
     stages: list[dict[str, Any]] = []
@@ -1293,8 +1626,15 @@ def apply_synth_acoustic_chain(
             }
         )
 
-    # 3. Reverb (reuses existing apply_reverb_blend)
-    if (
+    # 3. Room RIR (shoebox ISM) or multi-tap reverb blend
+    rir_preset = cfg.get("rir_preset")
+    if rir_preset is not None and str(rir_preset).strip():
+        preset_name = str(rir_preset).strip().lower()
+        out = apply_room_rir(out, preset=preset_name, sample_rate=cur_sr, seed=seed + 37)
+        stages.append(
+            {"stage": "room_rir", "preset": preset_name, "seed": int(seed + 37)}
+        )
+    elif (
         cfg["reverb_decay"] is not None
         and float(cfg["reverb_decay"]) > 0.0
         and int(cfg["reverb_taps"]) >= 1
@@ -1320,7 +1660,31 @@ def apply_synth_acoustic_chain(
             }
         )
 
-    # 4. Colored noise / peer babble
+    # 4. Time-varying soundscape / colored noise / peer babble / mains hum
+    soundscape_kind = cfg.get("soundscape")
+    if soundscape_kind is not None and str(soundscape_kind).strip():
+        sc_snr = float(
+            cfg.get("soundscape_snr_db")
+            if cfg.get("soundscape_snr_db") is not None
+            else (cfg.get("noise_snr_db") if cfg.get("noise_snr_db") is not None else 14.0)
+        )
+        out, _sc_noise = apply_soundscape_layer(
+            out,
+            kind=str(soundscape_kind),
+            sample_rate=cur_sr,
+            snr_db=sc_snr,
+            background_clips=bg_clips,
+            seed=seed + 47,
+        )
+        stages.append(
+            {
+                "stage": "soundscape",
+                "kind": str(soundscape_kind),
+                "snr_db": sc_snr,
+                "seed": int(seed + 47),
+            }
+        )
+
     if cfg["noise_color"] is not None and cfg["noise_snr_db"] is not None:
         color = str(cfg["noise_color"])
         snr_db = float(cfg["noise_snr_db"])
@@ -1354,23 +1718,58 @@ def apply_synth_acoustic_chain(
             }
         )
 
-    # 5. Telephony bandpass + G.711 codec / Gilbert-Elliott packet loss
+    if cfg.get("mains_hum_snr_db") is not None:
+        hum_snr = float(cfg["mains_hum_snr_db"])
+        out = mains_hum(out, freq_hz=50.0, snr_db=hum_snr, sample_rate=cur_sr, seed=seed + 79)
+        stages.append({"stage": "mains_hum", "freq_hz": 50.0, "snr_db": hum_snr})
+
+    # 5. Telephony bandpass + optional AGC + G.711 codec / Gilbert-Elliott PLC
     if cfg["bandpass"] is not None:
         low_hz, high_hz = cfg["bandpass"]
-        out = bandpass_filter(
+        if cfg.get("butterworth_bandpass"):
+            out = _codec.butterworth_bandpass(
+                out,
+                sample_rate=cur_sr,
+                low_hz=float(low_hz),
+                high_hz=float(high_hz),
+                order=4,
+            )
+            stages.append(
+                {
+                    "stage": "butterworth_bandpass",
+                    "low_hz": float(low_hz),
+                    "high_hz": float(high_hz),
+                    "order": 4,
+                }
+            )
+        else:
+            out = bandpass_filter(
+                out,
+                sample_rate=cur_sr,
+                low_hz=float(low_hz),
+                high_hz=float(high_hz),
+                seed=seed,
+            )
+            stages.append(
+                {
+                    "stage": "bandpass_filter",
+                    "low_hz": float(low_hz),
+                    "high_hz": float(high_hz),
+                }
+            )
+
+    if cfg.get("agc"):
+        agc_cfg = cfg["agc"] if isinstance(cfg["agc"], Mapping) else {}
+        out = _codec.apply_agc(
             out,
             sample_rate=cur_sr,
-            low_hz=float(low_hz),
-            high_hz=float(high_hz),
-            seed=seed,
+            attack_ms=float(agc_cfg.get("attack_ms", 5.0)),
+            release_ms=float(agc_cfg.get("release_ms", 300.0)),
+            target_dbfs=float(agc_cfg.get("target_dbfs", cfg.get("target_dbfs") or -20.0)),
+            max_gain_db=float(agc_cfg.get("max_gain_db", 12.0)),
+            min_gain_db=float(agc_cfg.get("min_gain_db", -12.0)),
         )
-        stages.append(
-            {
-                "stage": "bandpass_filter",
-                "low_hz": float(low_hz),
-                "high_hz": float(high_hz),
-            }
-        )
+        stages.append({"stage": "agc", "attack_ms": 5.0, "release_ms": 300.0})
 
     if cfg["codec"] is not None:
         codec_name = str(cfg["codec"])
@@ -1383,6 +1782,7 @@ def apply_synth_acoustic_chain(
         out = _codec._codec_roundtrip(out, codec=codec_name)
         loss_avg = float(cfg["packet_loss_avg"] or 0.0)
         burst_ms = float(cfg["packet_loss_burst_ms"] or 100.0)
+        use_plc = bool(cfg.get("plc", True))
         loss_rec: dict[str, Any] | None = None
         if loss_avg > 0.0:
             out, loss_rec = _codec.gilbert_elliott_loss(
@@ -1391,6 +1791,7 @@ def apply_synth_acoustic_chain(
                 burst_ms=burst_ms,
                 sample_rate=cur_sr,
                 seed=seed + 89,
+                plc=use_plc,
             )
         stages.append(
             {
@@ -1398,6 +1799,7 @@ def apply_synth_acoustic_chain(
                 "codec": codec_name,
                 "codec_sr": cur_sr,
                 "packet_loss": loss_rec,
+                "plc": use_plc,
                 "seed": int(seed + 89),
             }
         )

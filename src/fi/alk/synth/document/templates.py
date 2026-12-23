@@ -28,6 +28,10 @@ from ._pools import (
     normalize_language_code,
     sample_article_data,
     sample_bank_statement_data,
+    sample_clinical_lab_report_data,
+    sample_dense_bank_statement_data,
+    sample_dense_form_data,
+    sample_gst_invoice_data,
     sample_indic_letter_data,
     sample_invoice_data,
     sample_kyc_form_data,
@@ -36,7 +40,14 @@ from ._pools import (
     sample_table_data,
     script_for_language,
 )
+from .gst import format_indian_currency, render_qr_svg
 from .latex import build_katex_inline_assets, build_latex_equation_markup, find_katex_dir
+from .pages import (
+    A4_CSS_HEIGHT,
+    A4_CSS_WIDTH,
+    build_multipage_html,
+    paginate_rows_with_subtotals,
+)
 
 TEMPLATE_VARIANTS_BY_FAMILY: dict[str, dict[str, tuple[str, ...]]] = {
     "invoice": {
@@ -71,6 +82,17 @@ TEMPLATE_VARIANTS_BY_FAMILY: dict[str, dict[str, tuple[str, ...]]] = {
         "train_validation": ("indic_letter_official_crest", "indic_letter_memo_clean"),
         "test": ("indic_letter_test_bordered_formal", "indic_letter_test_sidebar_notice"),
     },
+    "lab_report": {
+        "train_validation": ("lab_report_clinical_panel", "lab_report_nabl_grid"),
+        "test": ("lab_report_test_hospital_serif", "lab_report_test_compact_slate"),
+    },
+}
+
+V2_MULTIPAGE_VARIANTS: dict[str, tuple[str, ...]] = {
+    "invoice": ("invoice_gst_tally", "invoice_gst_zoho", "invoice_gst_sap_b1"),
+    "bank_statement": ("bank_stmt_multipage_ledger",),
+    "lab_report": ("lab_report_multipage_clinical",),
+    "kyc_form": ("insurance_claim_multipage", "customs_declaration_multipage", "kyc_dossier_multipage"),
 }
 
 _KNOWN_SCRIPTS: frozenset[str] = frozenset(
@@ -1585,6 +1607,839 @@ def prepare_custom_document_html(
     return _wrap_html(title="Custom Document", css=font_css + f"\nbody {{ font-family: {default_stack}; padding: 24px; }}", body_html=raw, lang=lang), pinned_paths
 
 
+def _inline_seal_and_signature_svg(org_name: str, accent: str = "#1e3a8a") -> str:
+    """Render an offline inline SVG circular rubber seal + cursive vector signature."""
+    short_org = _esc(str(org_name or "AUTHORIZED")[:22].upper())
+    return (
+        '<div style="display:flex;align-items:center;gap:12px;">'
+        '<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">'
+        f'<circle cx="32" cy="32" r="29" fill="none" stroke="{accent}" stroke-width="2" opacity="0.72"/>'
+        f'<circle cx="32" cy="32" r="23" fill="none" stroke="{accent}" stroke-width="1" stroke-dasharray="2,2" opacity="0.65"/>'
+        f'<text x="32" y="29" text-anchor="middle" font-size="6" font-weight="700" fill="{accent}" opacity="0.8">VERIFIED</text>'
+        f'<text x="32" y="38" text-anchor="middle" font-size="4.6" fill="{accent}" opacity="0.75">{short_org[:14]}</text>'
+        "</svg>"
+        '<svg width="110" height="36" viewBox="0 0 110 36" xmlns="http://www.w3.org/2000/svg">'
+        '<path d="M6 26 C18 8, 28 32, 42 16 C52 6, 58 28, 72 18 C82 12, 92 22, 104 14" '
+        'fill="none" stroke="#1e293b" stroke-width="1.8" stroke-linecap="round"/>'
+        '<path d="M14 29 L96 27" fill="none" stroke="#1e293b" stroke-width="0.9" opacity="0.6"/>'
+        "</svg>"
+        "</div>"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. Single-page Clinical Pathology Lab Report (split-disjoint variants)
+# ---------------------------------------------------------------------------
+
+
+def _build_lab_report_html(
+    data: dict[str, Any],
+    variant: str,
+    *,
+    bucket: str,
+    role_paths: Mapping[str, Path],
+) -> tuple[str, int, int, tuple[str, ...]]:
+    css_names = _FONT_ROLE_CSS_NAMES[bucket]
+    if variant == "lab_report_clinical_panel":
+        accent, tint, body_role = "#0f766e", "#f0fdfa", "sans"
+    elif variant == "lab_report_nabl_grid":
+        accent, tint, body_role = "#1d4ed8", "#eff6ff", "sans"
+    elif variant == "lab_report_test_hospital_serif":
+        accent, tint, body_role = "#7c2d12", "#fff7ed", "serif"
+    else:  # lab_report_test_compact_slate
+        accent, tint, body_role = "#334155", "#f1f5f9", "serif"
+
+    font_css, pinned_paths = _pinned_font_css(
+        bucket=bucket, role_paths=role_paths, used_roles=(body_role, "mono")
+    )
+    font_stack = f"'{css_names[body_role]}'"
+    mono_stack = f"'{css_names['mono']}'"
+
+    lab = data["lab"]
+    # Display up to 28 analytes in a clean 2-column pathology panel grid so single-page never overflows.
+    analytes = list(data["analytes"][:28])
+    mid = (len(analytes) + 1) // 2
+    left_rows = analytes[:mid]
+    right_rows = analytes[mid:]
+
+    def _render_subtable(rows: Sequence[dict[str, Any]], tbl_key: str) -> str:
+        trs = []
+        for a in rows:
+            flag_cls = "flag-hi" if a["flag"] == "H" else ("flag-lo" if a["flag"] == "L" else "flag-ok")
+            flag_txt = a["flag"] if a["is_abnormal"] else ""
+            trs.append(
+                "<tr>"
+                f'<td class="aname">{_esc(a["name"])}</td>'
+                f'<td class="aval {flag_cls}" data-gt="{_esc(a["gt_key"])}" data-gt-role="field" data-gt-type="decimal">{_esc(a["value"])}</td>'
+                f'<td class="aflag {flag_cls}">{_esc(flag_txt)}</td>'
+                f'<td class="aunit">{_esc(a["unit"])}</td>'
+                f'<td class="aref">{_esc(a["reference_range"])}</td>'
+                "</tr>"
+            )
+        return (
+            f'<table class="lab-tbl" data-gt="{tbl_key}" data-gt-role="table" data-gt-type="string">'
+            "<thead><tr><th>Analyte</th><th>Result</th><th>Flg</th><th>Unit</th><th>Ref. Range</th></tr></thead>"
+            f'<tbody>{"".join(trs)}</tbody></table>'
+        )
+
+    css = font_css + f"""
+body {{ font-family: {font_stack}; padding: 16px 20px; font-size: 10.5px; line-height: 1.3; }}
+.report {{ border: 1.5px solid {accent}; padding: 14px 16px; background: #ffffff; }}
+.lab-hdr {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2.5px solid {accent}; padding-bottom: 8px; margin-bottom: 10px; }}
+.lab-title {{ font-size: 16px; font-weight: 700; color: {accent}; }}
+.nabl-badge {{ font-family: {mono_stack}; font-size: 10px; background: {tint}; border: 1px solid {accent}; color: {accent}; padding: 3px 6px; font-weight: 700; }}
+.pt-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 12px; background: {tint}; border: 1px solid #cbd5e1; padding: 7px 10px; margin-bottom: 10px; font-size: 10.5px; }}
+.panels-2col {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: start; }}
+table.lab-tbl {{ width: 100%; border-collapse: collapse; font-size: 9.5px; }}
+table.lab-tbl th {{ background: {accent}; color: #ffffff; padding: 4px 4px; text-align: left; font-size: 9px; }}
+table.lab-tbl td {{ border-bottom: 1px solid #e2e8f0; padding: 3.5px 4px; }}
+table.lab-tbl td.aval {{ font-family: {mono_stack}; font-weight: 700; text-align: right; white-space: nowrap; }}
+table.lab-tbl td.aflag {{ font-weight: 700; text-align: center; width: 18px; }}
+table.lab-tbl td.flag-hi {{ color: #b91c1c; }}
+table.lab-tbl td.flag-lo {{ color: #1d4ed8; }}
+table.lab-tbl td.aunit, table.lab-tbl td.aref {{ color: #475569; white-space: nowrap; font-size: 8.8px; }}
+.sig-footer {{ display: flex; justify-content: space-between; align-items: center; margin-top: 10px; border-top: 1px solid #cbd5e1; padding-top: 7px; font-size: 10px; }}
+"""
+    body_html = (
+        '<div class="report">'
+        '<div class="lab-hdr">'
+        '<div data-gt="blk_title" data-gt-role="title" data-gt-type="string">'
+        f'<div class="lab-title" data-gt="lab_name" data-gt-role="field" data-gt-type="string">{_esc(lab["name"])}</div>'
+        f'<div>{_esc(lab["address"])}</div>'
+        "</div>"
+        '<div style="text-align:right;" data-gt="blk_nabl" data-gt-role="text" data-gt-type="string">'
+        f'<div class="nabl-badge">NABL: <span data-gt="nabl_accreditation" data-gt-role="field" data-gt-type="string">{_esc(data["nabl_accreditation"])}</span></div>'
+        f'<div style="margin-top:3px;">Report ID: <strong data-gt="report_id" data-gt-role="field" data-gt-type="string">{_esc(data["report_id"])}</strong></div>'
+        "</div>"
+        "</div>"
+        '<div class="pt-grid" data-gt="blk_patient" data-gt-role="text" data-gt-type="string">'
+        f'<div>Patient: <strong data-gt="patient_name" data-gt-role="field" data-gt-type="string">{_esc(data["patient_name"])}</strong></div>'
+        f'<div>UHID: <span data-gt="uhid" data-gt-role="field" data-gt-type="string">{_esc(data["uhid"])}</span></div>'
+        f'<div>Age/Sex: <span data-gt="patient_age" data-gt-role="field" data-gt-type="int">{_esc(data["patient_age"])}</span> / <span data-gt="patient_sex" data-gt-role="field" data-gt-type="string">{_esc(data["patient_sex"])}</span></div>'
+        f'<div>Collected: <span data-gt="sample_date" data-gt-role="field" data-gt-type="date">{_esc(data["sample_date"])}</span></div>'
+        f'<div>Reported: <span data-gt="report_date" data-gt-role="field" data-gt-type="date">{_esc(data["report_date"])}</span></div>'
+        f'<div>Ref. By: <span data-gt="referring_doctor" data-gt-role="field" data-gt-type="string">{_esc(data["referring_doctor"])}</span></div>'
+        "</div>"
+        '<div class="panels-2col">'
+        f'{_render_subtable(left_rows, "blk_panel_left")}'
+        f'{_render_subtable(right_rows, "blk_panel_right")}'
+        "</div>"
+        f'{_render_custom_fields_table(data["custom_fields"])}'
+        '<div class="sig-footer" data-gt="blk_footer" data-gt-role="caption" data-gt-type="string">'
+        f'<div>Sample: {_esc(data["sample_type"])}. Flag H = High, L = Low vs Biological Reference Interval.</div>'
+        '<div style="text-align:right;">'
+        f'{_inline_seal_and_signature_svg(lab["name"], accent=accent)}'
+        f'<div><strong data-gt="pathologist_name" data-gt-role="field" data-gt-type="string">{_esc(data["pathologist_name"])}</strong> (<span data-gt="pathologist_reg_no" data-gt-role="field" data-gt-type="string">{_esc(data["pathologist_reg_no"])}</span>)</div>'
+        "</div>"
+        "</div>"
+        "</div>"
+    )
+    return (
+        _wrap_html(title=f"Lab Report {data['report_id']}", css=css, body_html=body_html),
+        920,
+        1120,
+        pinned_paths,
+    )
+
+
+# ---------------------------------------------------------------------------
+# V2 Production-Grade Multi-Page A4 Templates (Tally/Zoho/SAP B1 GST Invoice,
+# Multi-Page Bank Statement, Multi-Page Lab Report, Multi-Page Dense Forms)
+# ---------------------------------------------------------------------------
+
+
+def _build_gst_invoice_multipage_html(
+    data: dict[str, Any],
+    skin: str,
+    *,
+    bucket: str,
+    role_paths: Mapping[str, Path],
+) -> tuple[str, int, int, tuple[str, ...], int]:
+    """Build a 1–4 page A4 Indian GST Tax Invoice with Tally / Zoho / SAP B1 skin + Carried/Brought Forward rows."""
+    css_names = _FONT_ROLE_CSS_NAMES[bucket]
+    eff_skin = str(skin or "tally").strip().lower()
+    if eff_skin in ("zoho", "invoice_gst_zoho"):
+        accent, bg_band, border_col, body_role = "#0284c7", "#f0f9ff", "#cbd5e1", "sans"
+        title_text = "TAX INVOICE"
+        skin_tag = "ZOHO BOOKS"
+    elif eff_skin in ("sap_b1", "sap", "invoice_gst_sap_b1"):
+        accent, bg_band, border_col, body_role = "#334155", "#f1f5f9", "#94a3b8", "sans"
+        title_text = "GST TAX INVOICE — ERP DOCUMENT"
+        skin_tag = "SAP BUSINESS ONE"
+    else:  # tally
+        accent, bg_band, border_col, body_role = "#111827", "#f9fafb", "#111827", "serif"
+        title_text = "TAX INVOICE"
+        skin_tag = "TALLY PRIME"
+
+    font_css, pinned_paths = _pinned_font_css(
+        bucket=bucket, role_paths=role_paths, used_roles=(body_role, "mono")
+    )
+    font_stack = f"'{css_names[body_role]}'"
+    mono_stack = f"'{css_names['mono']}'"
+
+    vendor = data["vendor"]
+    buyer = data["buyer"]
+    bank = data["bank"]
+    qr_svg = render_qr_svg(data["qr_payload"], size_px=84)
+
+    # Paginate line items across A4 pages; reserve final page space for HSN summary + bank + signature.
+    chunks = paginate_rows_with_subtotals(
+        data["lines"],
+        value_fn=lambda ln: ln["taxable"],
+        first_page_rows=10,
+        cont_page_rows=18,
+        final_page_max_rows=7,
+    )
+
+    is_inter = bool(data["is_inter_state"])
+    tax_col_hdr = "IGST %" if is_inter else "CGST+SGST"
+
+    hsn_rows_html = "".join(
+        "<tr>"
+        f'<td class="mono">{_esc(h["hsn"])}</td>'
+        f'<td class="num">{_esc(h["taxable_str"])}</td>'
+        + (
+            f'<td class="num">{h["igst_rate"]}%</td><td class="num">{_esc(h["igst_str"])}</td>'
+            if is_inter
+            else (
+                f'<td class="num">{h["cgst_rate"]:g}%</td><td class="num">{_esc(h["cgst_str"])}</td>'
+                f'<td class="num">{h["sgst_rate"]:g}%</td><td class="num">{_esc(h["sgst_str"])}</td>'
+            )
+        )
+        + f'<td class="num">{_esc(h["total_tax_str"])}</td>'
+        "</tr>"
+        for h in data["hsn_summary"]
+    )
+    hsn_head = (
+        "<tr><th>HSN/SAC</th><th class='num'>Taxable Value</th><th class='num'>IGST Rate</th><th class='num'>IGST Amt</th><th class='num'>Total Tax</th></tr>"
+        if is_inter
+        else "<tr><th>HSN/SAC</th><th class='num'>Taxable Value</th><th class='num'>CGST %</th><th class='num'>CGST Amt</th><th class='num'>SGST %</th><th class='num'>SGST Amt</th><th class='num'>Total Tax</th></tr>"
+    )
+
+    page_inners: list[str] = []
+    for ch in chunks:
+        rows_html: list[str] = []
+        if ch.brought_forward is not None:
+            bf_str = format_indian_currency(ch.brought_forward)
+            rows_html.append(
+                '<tr class="carry-row">'
+                '<td colspan="6"><strong>Brought forward from previous page</strong></td>'
+                f'<td class="num" data-gt="page_{ch.page_index}_brought_forward" data-gt-role="field" data-gt-type="currency">{_esc(bf_str)}</td>'
+                "</tr>"
+            )
+        for ln in ch.rows:
+            rate_lbl = f"{ln['gst_rate']}%" if is_inter else f"{ln['gst_rate'] // 2}+{ln['gst_rate'] // 2}%"
+            rows_html.append(
+                "<tr>"
+                f'<td class="num">{ln["index"] + 1}</td>'
+                f'<td>{_esc(ln["description"])}</td>'
+                f'<td class="mono">{_esc(ln["hsn"])}</td>'
+                f'<td class="num" data-gt="line_{ln["index"]}_qty" data-gt-role="field" data-gt-type="int">{ln["qty"]}</td>'
+                f'<td class="num" data-gt="line_{ln["index"]}_unit_price" data-gt-role="field" data-gt-type="currency">{_esc(ln["unit_price_str"])}</td>'
+                f'<td class="num">{rate_lbl}</td>'
+                f'<td class="num" data-gt="line_{ln["index"]}_total" data-gt-role="field" data-gt-type="currency">{_esc(ln["taxable_str"])}</td>'
+                "</tr>"
+            )
+        if ch.carried_forward is not None:
+            cf_str = format_indian_currency(ch.carried_forward)
+            rows_html.append(
+                '<tr class="carry-row">'
+                '<td colspan="6"><strong>Carried forward to next page</strong></td>'
+                f'<td class="num" data-gt="page_{ch.page_index}_carried_forward" data-gt-role="field" data-gt-type="currency">{_esc(cf_str)}</td>'
+                "</tr>"
+            )
+
+        if ch.is_first:
+            header_html = (
+                '<div class="inv-top">'
+                '<div data-gt="blk_title" data-gt-role="title" data-gt-type="string">'
+                f'<div class="inv-title">{title_text}</div>'
+                f'<div class="skin-sub">{skin_tag} · Original for Recipient · Page {ch.page_index + 1} of {ch.total_pages}</div>'
+                "</div>"
+                '<div class="qr-wrap" data-gt="blk_qr" data-gt-role="image" data-gt-type="string">'
+                f"{qr_svg}"
+                '<div class="qr-cap">e-Invoice Signed QR</div>'
+                "</div>"
+                "</div>"
+                '<div class="irn-strip" data-gt="blk_irn" data-gt-role="text" data-gt-type="string">'
+                f'<span><strong>IRN:</strong> <span class="mono" data-gt="irn" data-gt-role="field" data-gt-type="string">{_esc(data["irn"])}</span></span>'
+                f'<span><strong>Ack No:</strong> <span class="mono" data-gt="ack_number" data-gt-role="field" data-gt-type="string">{_esc(data["ack_number"])}</span></span>'
+                "</div>"
+                '<div class="party-grid">'
+                '<div class="pbox" data-gt="blk_vendor" data-gt-role="text" data-gt-type="string">'
+                '<div class="plbl">Supplier (From)</div>'
+                f'<div><strong data-gt="vendor_name" data-gt-role="field" data-gt-type="string">{_esc(vendor["name"])}</strong></div>'
+                f'<div>{_esc(vendor["street"])}, {_esc(vendor["city_zip"])}</div>'
+                f'<div>GSTIN: <strong class="mono" data-gt="vendor_gstin" data-gt-role="field" data-gt-type="string">{_esc(vendor["gstin"])}</strong> · State: {_esc(vendor["state"])} ({_esc(vendor["state_code"])})</div>'
+                f'<div>Email: {_esc(vendor["email"])} · Ph: {_esc(vendor["phone"])}</div>'
+                "</div>"
+                '<div class="pbox" data-gt="blk_meta" data-gt-role="text" data-gt-type="string">'
+                '<div class="meta-2col">'
+                f'<div><span class="mlbl">Invoice No:</span> <strong data-gt="invoice_number" data-gt-role="field" data-gt-type="string">{_esc(data["invoice_number"])}</strong></div>'
+                f'<div><span class="mlbl">Dated:</span> <strong data-gt="issue_date" data-gt-role="field" data-gt-type="date">{_esc(data["issue_date"])}</strong></div>'
+                f'<div><span class="mlbl">Due Date:</span> <span data-gt="due_date" data-gt-role="field" data-gt-type="date">{_esc(data["due_date"])}</span></div>'
+                f'<div><span class="mlbl">PO Number:</span> <span data-gt="po_number" data-gt-role="field" data-gt-type="string">{_esc(data["po_number"])}</span></div>'
+                f'<div><span class="mlbl">e-Way Bill:</span> <span class="mono" data-gt="eway_bill" data-gt-role="field" data-gt-type="string">{_esc(data["eway_bill"])}</span></div>'
+                f'<div><span class="mlbl">Reverse Charge:</span> <strong data-gt="reverse_charge" data-gt-role="field" data-gt-type="bool">{_esc(data["reverse_charge"])}</strong></div>'
+                f'<div><span class="mlbl">Place of Supply:</span> <span data-gt="place_of_supply" data-gt-role="field" data-gt-type="string">{_esc(data["place_of_supply"])}</span></div>'
+                f'<div><span class="mlbl">Terms:</span> <span>{_esc(data["payment_terms"])}</span></div>'
+                "</div>"
+                "</div>"
+                "</div>"
+                '<div class="pbox" style="margin-bottom:8px;" data-gt="blk_buyer" data-gt-role="text" data-gt-type="string">'
+                '<div class="plbl">Buyer (Bill To &amp; Ship To)</div>'
+                f'<div><strong data-gt="buyer_name" data-gt-role="field" data-gt-type="string">{_esc(buyer["name"])}</strong> — {_esc(buyer["street"])}, {_esc(buyer["city_zip"])}</div>'
+                f'<div>Buyer GSTIN: <strong class="mono" data-gt="buyer_gstin" data-gt-role="field" data-gt-type="string">{_esc(buyer["gstin"])}</strong> · State: {_esc(buyer["state"])} ({_esc(buyer["state_code"])})</div>'
+                "</div>"
+            )
+        else:
+            header_html = (
+                f'<div class="cont-hdr" data-gt="blk_cont_hdr_{ch.page_index}" data-gt-role="title" data-gt-type="string">'
+                f'<span><strong>{_esc(vendor["name"])}</strong> — TAX INVOICE {_esc(data["invoice_number"])} (Continued)</span>'
+                f'<span>Page {ch.page_index + 1} of {ch.total_pages}</span>'
+                "</div>"
+            )
+
+        footer_html = ""
+        if ch.is_last:
+            tax_rows = (
+                f'<tr><td>IGST</td><td class="num" data-gt="igst_total" data-gt-role="field" data-gt-type="currency">{_esc(data["igst_total_str"])}</td></tr>'
+                if is_inter
+                else (
+                    f'<tr><td>CGST</td><td class="num" data-gt="cgst_total" data-gt-role="field" data-gt-type="currency">{_esc(data["cgst_total_str"])}</td></tr>'
+                    f'<tr><td>SGST</td><td class="num" data-gt="sgst_total" data-gt-role="field" data-gt-type="currency">{_esc(data["sgst_total_str"])}</td></tr>'
+                )
+            )
+            footer_html = (
+                '<div class="totals-row">'
+                '<div class="words-box" data-gt="blk_words" data-gt-role="text" data-gt-type="string">'
+                '<div class="plbl">Amount Chargeable (in Words)</div>'
+                f'<div class="words-val" data-gt="amount_in_words" data-gt-role="field" data-gt-type="string">{_esc(data["amount_in_words"])}</div>'
+                '<div class="bank-mini" style="margin-top:8px;">'
+                '<div class="plbl">Company Bank Details</div>'
+                f'<div>Bank: <strong data-gt="bank_name" data-gt-role="field" data-gt-type="string">{_esc(bank["name"])}</strong> ({_esc(bank["branch"])})</div>'
+                f'<div>A/c No: <strong class="mono" data-gt="bank_account_no" data-gt-role="field" data-gt-type="string">{_esc(bank["account_number"])}</strong> · IFSC: <strong class="mono" data-gt="bank_ifsc" data-gt-role="field" data-gt-type="string">{_esc(bank["ifsc"])}</strong></div>'
+                "</div>"
+                "</div>"
+                '<table class="tot-tbl" data-gt="blk_totals" data-gt-role="table" data-gt-type="string">'
+                "<tbody>"
+                f'<tr><td>Taxable Subtotal</td><td class="num" data-gt="subtotal" data-gt-role="field" data-gt-type="currency">{_esc(data["subtotal_str"])}</td></tr>'
+                f"{tax_rows}"
+                f'<tr><td>Total GST</td><td class="num" data-gt="tax_amount" data-gt-role="field" data-gt-type="currency">{_esc(data["tax_amount_str"])}</td></tr>'
+                f'<tr class="grand"><td>Grand Total (INR)</td><td class="num" data-gt="grand_total" data-gt-role="field" data-gt-type="currency">{_esc(data["grand_total_str"])}</td></tr>'
+                "</tbody></table>"
+                "</div>"
+                '<div class="hsn-wrap">'
+                '<div class="plbl">HSN / SAC Tax Summary</div>'
+                '<table class="hsn-tbl" data-gt="blk_hsn_summary" data-gt-role="table" data-gt-type="string">'
+                f"<thead>{hsn_head}</thead><tbody>{hsn_rows_html}</tbody>"
+                "</table>"
+                "</div>"
+                '<div class="sign-row" data-gt="blk_footer" data-gt-role="caption" data-gt-type="string">'
+                '<div><strong>Declaration:</strong> We declare that this invoice shows the actual price of the goods/services described and that all particulars are true and correct. Subject to local jurisdiction.</div>'
+                '<div style="text-align:right;min-width:210px;">'
+                f'<div style="font-size:9.5px;margin-bottom:2px;">For <strong>{_esc(vendor["name"])}</strong></div>'
+                f'{_inline_seal_and_signature_svg(vendor["name"], accent=accent)}'
+                '<div style="font-size:9px;color:#475569;">Authorized Signatory</div>'
+                "</div>"
+                "</div>"
+            )
+        else:
+            footer_html = (
+                f'<div class="cont-foot" data-gt="blk_cont_foot_{ch.page_index}" data-gt-role="caption" data-gt-type="string">'
+                f'Continued on Page {ch.page_index + 2} of {ch.total_pages} · Invoice {_esc(data["invoice_number"])} · E. &amp; O.E.'
+                "</div>"
+            )
+
+        page_inner = (
+            '<div class="a4-pad">'
+            f"{header_html}"
+            f'<table class="gst-items" data-gt="blk_line_items_{ch.page_index}" data-gt-role="table" data-gt-type="string">'
+            f'<thead><tr><th class="num">#</th><th>Description of Goods / Services</th><th>HSN/SAC</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">{tax_col_hdr}</th><th class="num">Taxable Amt</th></tr></thead>'
+            f'<tbody>{"".join(rows_html)}</tbody>'
+            "</table>"
+            f"{footer_html}"
+            "</div>"
+        )
+        page_inners.append(page_inner)
+
+    css = font_css + f"""
+.a4-pad {{ font-family: {font_stack}; padding: 11mm 12mm; font-size: 9.8px; line-height: 1.32; height: 100%; display: flex; flex-direction: column; }}
+.mono {{ font-family: {mono_stack}; font-size: 9px; }}
+.inv-top {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2.5px solid {accent}; padding-bottom: 6px; margin-bottom: 6px; }}
+.inv-title {{ font-size: 18px; font-weight: 700; color: {accent}; letter-spacing: 0.04em; }}
+.skin-sub {{ font-size: 9px; color: #475569; margin-top: 2px; }}
+.qr-wrap {{ text-align: center; }}
+.qr-cap {{ font-size: 8px; color: #475569; }}
+.irn-strip {{ display: flex; justify-content: space-between; background: {bg_band}; border: 1px solid {border_col}; padding: 4px 8px; margin-bottom: 7px; font-size: 8.5px; }}
+.party-grid {{ display: grid; grid-template-columns: 1.05fr 1fr; gap: 8px; margin-bottom: 7px; }}
+.pbox {{ border: 1px solid {border_col}; padding: 6px 8px; background: #ffffff; }}
+.plbl {{ font-size: 8.5px; text-transform: uppercase; font-weight: 700; color: {accent}; letter-spacing: 0.04em; margin-bottom: 2px; }}
+.meta-2col {{ display: grid; grid-template-columns: 1fr 1fr; gap: 3px 8px; font-size: 9.2px; }}
+.mlbl {{ color: #475569; }}
+.cont-hdr {{ display: flex; justify-content: space-between; border-bottom: 2px solid {accent}; padding-bottom: 5px; margin-bottom: 8px; font-size: 10px; color: {accent}; }}
+table.gst-items {{ width: 100%; border-collapse: collapse; margin-bottom: 8px; }}
+table.gst-items th {{ background: {accent}; color: #ffffff; padding: 5px 5px; text-align: left; font-size: 9px; border: 1px solid {accent}; }}
+table.gst-items td {{ border: 1px solid #cbd5e1; padding: 4.5px 5px; font-size: 9.2px; }}
+table.gst-items tbody tr:nth-child(even) {{ background: {bg_band}; }}
+table.gst-items tr.carry-row td {{ background: #fef3c7; font-weight: 700; border-top: 1.5px solid {accent}; border-bottom: 1.5px solid {accent}; }}
+th.num, td.num {{ text-align: right; white-space: nowrap; }}
+.totals-row {{ display: grid; grid-template-columns: 1.35fr 1fr; gap: 10px; margin-bottom: 8px; align-items: start; }}
+.words-box {{ border: 1px solid {border_col}; padding: 6px 8px; background: {bg_band}; }}
+.words-val {{ font-weight: 700; font-size: 9.6px; }}
+table.tot-tbl {{ width: 100%; border-collapse: collapse; }}
+table.tot-tbl td {{ border: 1px solid {border_col}; padding: 4.5px 7px; font-size: 9.6px; }}
+table.tot-tbl tr.grand td {{ background: {accent}; color: #ffffff; font-weight: 700; font-size: 11px; }}
+.hsn-wrap {{ margin-bottom: 8px; }}
+table.hsn-tbl {{ width: 100%; border-collapse: collapse; font-size: 8.8px; }}
+table.hsn-tbl th {{ background: {bg_band}; border: 1px solid {border_col}; padding: 3.5px 5px; text-align: left; color: {accent}; }}
+table.hsn-tbl td {{ border: 1px solid #cbd5e1; padding: 3px 5px; }}
+.sign-row {{ margin-top: auto; display: flex; justify-content: space-between; align-items: flex-end; gap: 14px; border-top: 1.5px solid {border_col}; padding-top: 6px; font-size: 8.6px; color: #334155; }}
+.cont-foot {{ margin-top: auto; border-top: 1px dashed #94a3b8; padding-top: 5px; font-size: 8.8px; color: #475569; text-align: right; }}
+"""
+    html_doc = build_multipage_html(
+        page_inners,
+        title=f"GST Tax Invoice {data['invoice_number']}",
+        css=css,
+    )
+    return html_doc, A4_CSS_WIDTH, A4_CSS_HEIGHT, pinned_paths, len(chunks)
+
+
+def _build_dense_bank_statement_multipage_html(
+    data: dict[str, Any],
+    *,
+    bucket: str,
+    role_paths: Mapping[str, Path],
+) -> tuple[str, int, int, tuple[str, ...], int]:
+    """Build a 2–6 page A4 dense bank statement (30–90 txns) with per-page opening/closing & carry rows."""
+    css_names = _FONT_ROLE_CSS_NAMES[bucket]
+    accent, tint = "#1e3a8a", "#eff6ff"
+    body_role = "serif" if bucket == "test" else "sans"
+    font_css, pinned_paths = _pinned_font_css(
+        bucket=bucket, role_paths=role_paths, used_roles=(body_role, "mono")
+    )
+    font_stack = f"'{css_names[body_role]}'"
+    mono_stack = f"'{css_names['mono']}'"
+
+    bank = data["bank"]
+    holder = data["holder"]
+    use_inr = data.get("currency_code") == "INR"
+    fmt_fn = format_indian_currency if use_inr else (lambda v: format_money(v, data.get("currency_symbol", "$")))
+
+    chunks = paginate_rows_with_subtotals(
+        data["transactions"],
+        value_fn=lambda tx: tx["signed_delta"],
+        first_page_rows=18,
+        cont_page_rows=26,
+        initial_total=data["opening_balance"],
+    )
+
+    page_inners: list[str] = []
+    for ch in chunks:
+        rows_html: list[str] = []
+        if ch.brought_forward is not None:
+            bf_str = fmt_fn(ch.brought_forward)
+            rows_html.append(
+                '<tr class="carry-row">'
+                '<td colspan="5"><strong>Brought forward balance from previous page</strong></td>'
+                f'<td class="num" data-gt="page_{ch.page_index}_brought_forward" data-gt-role="field" data-gt-type="currency">{_esc(bf_str)}</td>'
+                "</tr>"
+            )
+        for tx in ch.rows:
+            rows_html.append(
+                "<tr>"
+                f'<td class="mono">{_esc(tx["date"])}</td>'
+                f'<td class="desc">{_esc(tx["description"])}</td>'
+                f'<td class="mono">{_esc(tx["cheque_no"])}</td>'
+                f'<td class="num">{_esc(tx["debit_str"])}</td>'
+                f'<td class="num">{_esc(tx["credit_str"])}</td>'
+                f'<td class="num" data-gt="tx_{tx["index"]}_balance" data-gt-role="field" data-gt-type="currency">{_esc(tx["balance_str"])}</td>'
+                "</tr>"
+            )
+        if ch.carried_forward is not None:
+            cf_str = fmt_fn(ch.carried_forward)
+            rows_html.append(
+                '<tr class="carry-row">'
+                '<td colspan="5"><strong>Carried forward closing balance to next page</strong></td>'
+                f'<td class="num" data-gt="page_{ch.page_index}_carried_forward" data-gt-role="field" data-gt-type="currency">{_esc(cf_str)}</td>'
+                "</tr>"
+            )
+
+        if ch.is_first:
+            hdr = (
+                '<div class="bs-top">'
+                '<div data-gt="blk_title" data-gt-role="title" data-gt-type="string">'
+                f'<div class="bname" data-gt="bank_name" data-gt-role="field" data-gt-type="string">{_esc(bank["name"])}</div>'
+                f'<div>{_esc(bank["branch"])} · IFSC: <strong class="mono" data-gt="bank_ifsc" data-gt-role="field" data-gt-type="string">{_esc(data["ifsc"])}</strong></div>'
+                "</div>"
+                '<div style="text-align:right;" data-gt="blk_stmt_id" data-gt-role="text" data-gt-type="string">'
+                "<div><strong>STATEMENT OF ACCOUNT</strong></div>"
+                f'<div>Statement ID: <strong data-gt="statement_id" data-gt-role="field" data-gt-type="string">{_esc(data["statement_id"])}</strong></div>'
+                f'<div>Page {ch.page_index + 1} of {ch.total_pages}</div>'
+                "</div>"
+                "</div>"
+                '<div class="bs-info">'
+                '<div class="bpanel" data-gt="blk_holder" data-gt-role="text" data-gt-type="string">'
+                f'<div><strong data-gt="account_holder" data-gt-role="field" data-gt-type="string">{_esc(holder["name"])}</strong></div>'
+                f'<div>{_esc(holder["street"])}, {_esc(holder["city_zip"])}</div>'
+                f'<div>Account No: <strong class="mono" data-gt="account_number" data-gt-role="field" data-gt-type="string">{_esc(data["account_number"])}</strong> · {_esc(data["account_type"])}</div>'
+                "</div>"
+                '<div class="bpanel" data-gt="blk_period" data-gt-role="text" data-gt-type="string">'
+                f'<div>Period: <strong data-gt="period_start" data-gt-role="field" data-gt-type="date">{_esc(data["period_start"])}</strong> to <strong data-gt="period_end" data-gt-role="field" data-gt-type="date">{_esc(data["period_end"])}</strong></div>'
+                f'<div>Currency: {_esc(data["currency_code"])} · Transactions: {len(data["transactions"])}</div>'
+                "</div>"
+                "</div>"
+                '<div class="sum-strip" data-gt="blk_summary" data-gt-role="text" data-gt-type="string">'
+                f'<div class="scard"><div class="slbl">Opening Balance</div><div class="sval" data-gt="opening_balance" data-gt-role="field" data-gt-type="currency">{_esc(data["opening_balance_str"])}</div></div>'
+                f'<div class="scard"><div class="slbl">Total Credits</div><div class="sval" data-gt="total_credits" data-gt-role="field" data-gt-type="currency">{_esc(data["total_credits_str"])}</div></div>'
+                f'<div class="scard"><div class="slbl">Total Debits</div><div class="sval" data-gt="total_debits" data-gt-role="field" data-gt-type="currency">{_esc(data["total_debits_str"])}</div></div>'
+                f'<div class="scard"><div class="slbl">Closing Balance</div><div class="sval" data-gt="closing_balance" data-gt-role="field" data-gt-type="currency">{_esc(data["closing_balance_str"])}</div></div>'
+                "</div>"
+            )
+        else:
+            hdr = (
+                f'<div class="bs-cont" data-gt="blk_cont_{ch.page_index}" data-gt-role="title" data-gt-type="string">'
+                f'<span><strong>{_esc(bank["name"])}</strong> · A/c {_esc(data["account_number"])} · {_esc(holder["name"])}</span>'
+                f'<span>Page {ch.page_index + 1} of {ch.total_pages}</span>'
+                "</div>"
+            )
+
+        foot = (
+            f'<div class="bs-foot" data-gt="blk_foot_{ch.page_index}" data-gt-role="caption" data-gt-type="string">'
+            f'{"End of Statement — Closing Balance reconciled: " + _esc(data["closing_balance_str"]) if ch.is_last else f"Continued on Page {ch.page_index + 2} of {ch.total_pages}"} · Computer generated statement.'
+            "</div>"
+        )
+        page_inners.append(
+            '<div class="a4-bs">'
+            f"{hdr}"
+            f'<table class="bs-tbl" data-gt="blk_tx_{ch.page_index}" data-gt-role="table" data-gt-type="string">'
+            '<thead><tr><th>Date</th><th>Narration / UPI / NEFT Ref</th><th>Chq No</th><th class="num">Debit</th><th class="num">Credit</th><th class="num">Balance</th></tr></thead>'
+            f'<tbody>{"".join(rows_html)}</tbody>'
+            "</table>"
+            f"{foot}"
+            "</div>"
+        )
+
+    css = font_css + f"""
+.a4-bs {{ font-family: {font_stack}; padding: 10mm 11mm; font-size: 9.2px; line-height: 1.28; height: 100%; display: flex; flex-direction: column; }}
+.mono {{ font-family: {mono_stack}; font-size: 8.4px; white-space: nowrap; }}
+.bs-top {{ display: flex; justify-content: space-between; border-bottom: 2.5px solid {accent}; padding-bottom: 6px; margin-bottom: 7px; }}
+.bname {{ font-size: 16px; font-weight: 700; color: {accent}; }}
+.bs-info {{ display: grid; grid-template-columns: 1.3fr 1fr; gap: 8px; margin-bottom: 7px; }}
+.bpanel {{ background: {tint}; border: 1px solid #cbd5e1; padding: 6px 8px; }}
+.sum-strip {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 8px; }}
+.scard {{ border: 1px solid #94a3b8; padding: 5px 7px; background: #ffffff; }}
+.slbl {{ font-size: 8px; text-transform: uppercase; color: #475569; }}
+.sval {{ font-size: 11px; font-weight: 700; color: {accent}; }}
+.bs-cont {{ display: flex; justify-content: space-between; border-bottom: 2px solid {accent}; padding-bottom: 5px; margin-bottom: 7px; font-size: 9.5px; color: {accent}; }}
+table.bs-tbl {{ width: 100%; border-collapse: collapse; }}
+table.bs-tbl th {{ background: {accent}; color: #ffffff; padding: 4.5px 5px; text-align: left; font-size: 8.6px; }}
+table.bs-tbl td {{ border-bottom: 1px solid #e2e8f0; padding: 3.8px 5px; font-size: 8.6px; }}
+table.bs-tbl td.desc {{ max-width: 260px; }}
+table.bs-tbl tr.carry-row td {{ background: #fef3c7; font-weight: 700; border-top: 1px solid {accent}; border-bottom: 1px solid {accent}; }}
+th.num, td.num {{ text-align: right; white-space: nowrap; }}
+.bs-foot {{ margin-top: auto; border-top: 1px solid #cbd5e1; padding-top: 5px; font-size: 8.5px; color: #475569; }}
+"""
+    html_doc = build_multipage_html(page_inners, title=f"Bank Statement {data['statement_id']}", css=css)
+    return html_doc, A4_CSS_WIDTH, A4_CSS_HEIGHT, pinned_paths, len(chunks)
+
+
+def _build_multipage_lab_report_html(
+    data: dict[str, Any],
+    *,
+    bucket: str,
+    role_paths: Mapping[str, Path],
+) -> tuple[str, int, int, tuple[str, ...], int]:
+    """Build a 1–3 page A4 clinical pathology lab report (25–60 analytes) with panels, flags & signature."""
+    css_names = _FONT_ROLE_CSS_NAMES[bucket]
+    accent, tint = ("#0f766e", "#f0fdfa") if bucket != "test" else ("#7c2d12", "#fff7ed")
+    body_role = "serif" if bucket == "test" else "sans"
+    font_css, pinned_paths = _pinned_font_css(
+        bucket=bucket, role_paths=role_paths, used_roles=(body_role, "mono")
+    )
+    font_stack = f"'{css_names[body_role]}'"
+    mono_stack = f"'{css_names['mono']}'"
+
+    lab = data["lab"]
+    chunks = paginate_rows_with_subtotals(
+        data["analytes"],
+        value_fn=None,
+        first_page_rows=22,
+        cont_page_rows=26,
+        final_page_max_rows=20,
+    )
+
+    page_inners: list[str] = []
+    for ch in chunks:
+        rows_html: list[str] = []
+        last_panel = ""
+        for a in ch.rows:
+            if a["panel"] != last_panel:
+                last_panel = a["panel"]
+                rows_html.append(f'<tr class="panel-hdr"><td colspan="5">{_esc(last_panel)}</td></tr>')
+            fcls = "flag-hi" if a["flag"] == "H" else ("flag-lo" if a["flag"] == "L" else "")
+            flag_badge = f'<span class="fbadge {fcls}">{a["flag"]}</span>' if a["is_abnormal"] else "Normal"
+            rows_html.append(
+                "<tr>"
+                f'<td>{_esc(a["name"])}</td>'
+                f'<td class="num {fcls}" data-gt="{_esc(a["gt_key"])}" data-gt-role="field" data-gt-type="decimal">{_esc(a["value"])}</td>'
+                f'<td class="ctr">{flag_badge}</td>'
+                f'<td class="mono">{_esc(a["unit"])}</td>'
+                f'<td class="mono">{_esc(a["reference_range"])}</td>'
+                "</tr>"
+            )
+
+        lab_gt_attr = ' data-gt="lab_name" data-gt-role="field" data-gt-type="string"' if ch.is_first else ""
+        rep_gt_attr = ' data-gt="report_id" data-gt-role="field" data-gt-type="string"' if ch.is_first else ""
+        hdr = (
+            '<div class="lr-top">'
+            f'<div data-gt="blk_title_{ch.page_index}" data-gt-role="title" data-gt-type="string">'
+            f'<div class="lname"{lab_gt_attr}>{_esc(lab["name"])}</div>'
+            f'<div>{_esc(lab["address"])} · NABL Accredited ({_esc(data["nabl_accreditation"])})</div>'
+            "</div>"
+            '<div style="text-align:right;">'
+            f'<div>Report ID: <strong{rep_gt_attr}>{_esc(data["report_id"])}</strong></div>'
+            f'<div>Page {ch.page_index + 1} of {ch.total_pages}</div>'
+            "</div>"
+            "</div>"
+        )
+        if ch.is_first:
+            hdr += (
+                '<div class="lr-pt" data-gt="blk_patient" data-gt-role="text" data-gt-type="string">'
+                f'<div>Patient: <strong data-gt="patient_name" data-gt-role="field" data-gt-type="string">{_esc(data["patient_name"])}</strong></div>'
+                f'<div>UHID: <span data-gt="uhid" data-gt-role="field" data-gt-type="string">{_esc(data["uhid"])}</span></div>'
+                f'<div>Age / Sex: <span data-gt="patient_age" data-gt-role="field" data-gt-type="int">{_esc(data["patient_age"])}</span> / <span data-gt="patient_sex" data-gt-role="field" data-gt-type="string">{_esc(data["patient_sex"])}</span></div>'
+                f'<div>Sample Date: <span data-gt="sample_date" data-gt-role="field" data-gt-type="date">{_esc(data["sample_date"])}</span></div>'
+                f'<div>Report Date: <span data-gt="report_date" data-gt-role="field" data-gt-type="date">{_esc(data["report_date"])}</span></div>'
+                f'<div>Ref. Doctor: <span data-gt="referring_doctor" data-gt-role="field" data-gt-type="string">{_esc(data["referring_doctor"])}</span></div>'
+                "</div>"
+            )
+
+        if ch.is_last:
+            foot = (
+                '<div class="lr-sig" data-gt="blk_footer" data-gt-role="caption" data-gt-type="string">'
+                f'<div>Sample Matrix: {_esc(data["sample_type"])}. Automated Immunoassay &amp; Biochemistry Analyzer. Correlate clinically.</div>'
+                '<div style="text-align:right;">'
+                f'{_inline_seal_and_signature_svg(lab["name"], accent=accent)}'
+                f'<div><strong data-gt="pathologist_name" data-gt-role="field" data-gt-type="string">{_esc(data["pathologist_name"])}</strong> · Reg: <span data-gt="pathologist_reg_no" data-gt-role="field" data-gt-type="string">{_esc(data["pathologist_reg_no"])}</span></div>'
+                "</div>"
+                "</div>"
+            )
+        else:
+            foot = f'<div class="lr-cont">*** Continued on Page {ch.page_index + 2} of {ch.total_pages} ***</div>'
+
+        page_inners.append(
+            '<div class="a4-lr">'
+            f"{hdr}"
+            f'<table class="lr-tbl" data-gt="blk_analytes_{ch.page_index}" data-gt-role="table" data-gt-type="string">'
+            '<thead><tr><th>Test / Analyte</th><th class="num">Observed Value</th><th class="ctr">Flag</th><th>Units</th><th>Biological Ref. Interval</th></tr></thead>'
+            f'<tbody>{"".join(rows_html)}</tbody>'
+            "</table>"
+            f"{foot}"
+            "</div>"
+        )
+
+    css = font_css + f"""
+.a4-lr {{ font-family: {font_stack}; padding: 10mm 11mm; font-size: 9.4px; line-height: 1.3; height: 100%; display: flex; flex-direction: column; }}
+.mono {{ font-family: {mono_stack}; font-size: 8.6px; }}
+.lr-top {{ display: flex; justify-content: space-between; border-bottom: 2.5px solid {accent}; padding-bottom: 6px; margin-bottom: 7px; }}
+.lname {{ font-size: 16px; font-weight: 700; color: {accent}; }}
+.lr-pt {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 10px; background: {tint}; border: 1px solid #cbd5e1; padding: 6px 8px; margin-bottom: 8px; }}
+table.lr-tbl {{ width: 100%; border-collapse: collapse; }}
+table.lr-tbl th {{ background: {accent}; color: #ffffff; padding: 4.5px 6px; text-align: left; font-size: 8.8px; }}
+table.lr-tbl td {{ border-bottom: 1px solid #e2e8f0; padding: 3.8px 6px; font-size: 9px; }}
+table.lr-tbl tr.panel-hdr td {{ background: {tint}; font-weight: 700; color: {accent}; border-top: 1px solid {accent}; font-size: 9px; }}
+th.num, td.num {{ text-align: right; font-family: {mono_stack}; font-weight: 700; }}
+th.ctr, td.ctr {{ text-align: center; }}
+.flag-hi {{ color: #b91c1c; font-weight: 700; }}
+.flag-lo {{ color: #1d4ed8; font-weight: 700; }}
+.fbadge {{ padding: 1px 5px; border-radius: 3px; border: 1px solid currentColor; font-size: 8px; }}
+.lr-sig {{ margin-top: auto; display: flex; justify-content: space-between; align-items: flex-end; border-top: 1.5px solid #cbd5e1; padding-top: 6px; font-size: 8.8px; }}
+.lr-cont {{ margin-top: auto; text-align: center; font-size: 8.8px; color: #475569; border-top: 1px dashed #94a3b8; padding-top: 5px; }}
+"""
+    html_doc = build_multipage_html(page_inners, title=f"Clinical Lab Report {data['report_id']}", css=css)
+    return html_doc, A4_CSS_WIDTH, A4_CSS_HEIGHT, pinned_paths, len(chunks)
+
+
+def _build_multipage_dense_form_html(
+    data: dict[str, Any],
+    *,
+    bucket: str,
+    role_paths: Mapping[str, Path],
+) -> tuple[str, int, int, tuple[str, ...], int]:
+    """Build a 2–4 page A4 dense insurance / customs / KYC form (30+ fields, checkboxes, boxed cells, seal)."""
+    css_names = _FONT_ROLE_CSS_NAMES[bucket]
+    accent, tint = ("#1e40af", "#eff6ff") if data["form_kind"] != "customs_declaration" else ("#065f46", "#ecfdf5")
+    body_role = "serif" if bucket == "test" else "sans"
+    font_css, pinned_paths = _pinned_font_css(
+        bucket=bucket, role_paths=role_paths, used_roles=(body_role, "mono")
+    )
+    font_stack = f"'{css_names[body_role]}'"
+    mono_stack = f"'{css_names['mono']}'"
+
+    fields_list = list(data["fields_list"])
+    chunks = paginate_rows_with_subtotals(
+        fields_list,
+        value_fn=None,
+        first_page_rows=18,
+        cont_page_rows=20,
+    )
+
+    page_inners: list[str] = []
+    for ch in chunks:
+        cards: list[str] = []
+        last_sec = ""
+        for f in ch.rows:
+            if f["section"] != last_sec:
+                last_sec = f["section"]
+                cards.append(f'<div class="fsec">{_esc(last_sec)}</div>')
+            if f.get("checkbox"):
+                checked = str(f["value"]).strip().lower() in ("yes", "true", "1")
+                val_html = _checkbox_html(checked, gt_key=f["key"])
+            elif f.get("boxed"):
+                val_html = f'<span class="boxed-val" data-gt="{_esc(f["key"])}" data-gt-role="field" data-gt-type="{_esc(f["type"])}">{_esc(f["value"])}</span>'
+            else:
+                val_html = f'<span class="fval" data-gt="{_esc(f["key"])}" data-gt-role="field" data-gt-type="{_esc(f["type"])}">{_esc(f["value"])}</span>'
+            cards.append(
+                '<div class="fcard">'
+                f'<span class="flbl">{_esc(f["label"])}</span>'
+                f"{val_html}"
+                "</div>"
+            )
+
+        hdr = (
+            '<div class="df-hdr" data-gt="blk_title_' + str(ch.page_index) + '" data-gt-role="title" data-gt-type="string">'
+            f'<div class="dtitle">{_esc(data["form_title"])}</div>'
+            f'<div>Ref: <strong>{_esc(data["form_id"])}</strong> · Page {ch.page_index + 1} of {ch.total_pages}</div>'
+            "</div>"
+        )
+        foot = (
+            '<div class="df-sign" data-gt="blk_footer" data-gt-role="caption" data-gt-type="string">'
+            '<div>I hereby declare that all particulars furnished in this form are true, complete, and supported by original documentary evidence.</div>'
+            f'{_inline_seal_and_signature_svg(data["form_id"], accent=accent)}'
+            "</div>"
+            if ch.is_last
+            else f'<div class="df-cont">Continued on Page {ch.page_index + 2} of {ch.total_pages} · Form {_esc(data["form_id"])}</div>'
+        )
+        page_inners.append(
+            '<div class="a4-df">'
+            f"{hdr}"
+            f'<div class="fgrid" data-gt="blk_form_p{ch.page_index}" data-gt-role="text" data-gt-type="string">{"".join(cards)}</div>'
+            f"{foot}"
+            "</div>"
+        )
+
+    css = font_css + f"""
+.a4-df {{ font-family: {font_stack}; padding: 10mm 11mm; font-size: 9.5px; line-height: 1.32; height: 100%; display: flex; flex-direction: column; }}
+.df-hdr {{ display: flex; justify-content: space-between; align-items: center; background: {accent}; color: #ffffff; padding: 8px 12px; margin-bottom: 10px; }}
+.dtitle {{ font-size: 13px; font-weight: 700; letter-spacing: 0.03em; }}
+.fgrid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; }}
+.fsec {{ grid-column: 1 / -1; font-size: 10px; font-weight: 700; text-transform: uppercase; color: {accent}; border-bottom: 1.5px solid {accent}; padding-bottom: 2px; margin-top: 6px; }}
+.fcard {{ background: {tint}; border: 1px solid #cbd5e1; padding: 5px 8px; display: flex; flex-direction: column; gap: 2px; }}
+.flbl {{ font-size: 8.4px; color: #475569; text-transform: uppercase; }}
+.fval {{ font-size: 10.2px; font-weight: 700; color: #0f172a; }}
+.boxed-val {{ font-family: {mono_stack}; font-size: 10.2px; font-weight: 700; letter-spacing: 0.14em; background: #ffffff; border: 1.5px solid {accent}; padding: 2px 6px; display: inline-block; }}
+.cb-box {{ display: inline-block; width: 11px; height: 11px; border: 1.8px solid {accent}; vertical-align: middle; margin-right: 4px; position: relative; }}
+.cb-box.cb-checked {{ background: {accent}; }}
+.cb-box.cb-checked::after {{ content: ""; position: absolute; left: 2px; top: 0px; width: 3.5px; height: 6px; border: solid #ffffff; border-width: 0 1.8px 1.8px 0; transform: rotate(45deg); }}
+.cb-val {{ font-weight: 700; }}
+.df-sign {{ margin-top: auto; display: flex; justify-content: space-between; align-items: flex-end; border-top: 1.5px solid {accent}; padding-top: 7px; font-size: 8.8px; color: #334155; gap: 12px; }}
+.df-cont {{ margin-top: auto; text-align: right; font-size: 8.8px; color: #475569; border-top: 1px dashed #94a3b8; padding-top: 5px; }}
+"""
+    html_doc = build_multipage_html(page_inners, title=f"{data['form_title']} {data['form_id']}", css=css)
+    return html_doc, A4_CSS_WIDTH, A4_CSS_HEIGHT, pinned_paths, len(chunks)
+
+
+def build_multipage_document_template(
+    *,
+    family: str,
+    split: str = "train",
+    seed: int = 0,
+    skin: str | None = None,
+    difficulty: str = "medium",
+    field_schema: Mapping[str, Any] | None = None,
+    font_paths: Sequence[str] = (),
+    n_items: int | None = None,
+    inter_state: bool | None = None,
+    reverse_charge: bool | None = None,
+) -> RenderedTemplateSpec:
+    """Build a production-grade multi-page A4 (``<section class="page">``) document template.
+
+    Supported families:
+      - ``"gst_invoice"`` / ``"invoice"`` (skins: ``"tally"``, ``"zoho"``, ``"sap_b1"``; 1–4 pages, 12–25 lines)
+      - ``"bank_statement"`` (2–6 pages, 30–90 txns with carried/brought forward balances)
+      - ``"lab_report"`` / ``"clinical_lab_report"`` (1–3 pages, 25–60 analytes)
+      - ``"insurance_claim"`` / ``"customs_declaration"`` / ``"kyc_dossier"`` (2–4 pages, 30+ fields)
+    """
+    fam = str(family or "gst_invoice").strip().lower()
+    bucket = _normalize_bucket(split)
+    rng = random.Random(int(seed))
+    role_paths = _resolve_pinned_font_roles("Latn", bucket, font_paths=font_paths)
+
+    if fam in ("gst_invoice", "invoice"):
+        eff_skin = str(skin or rng.choice(("tally", "zoho", "sap_b1"))).strip().lower()
+        data = sample_gst_invoice_data(
+            rng,
+            skin=eff_skin,
+            n_lines=n_items,
+            inter_state=inter_state,
+            reverse_charge=reverse_charge,
+            difficulty=difficulty,
+            field_schema=field_schema,
+        )
+        html_doc, w, h, pinned, n_pages = _build_gst_invoice_multipage_html(
+            data, eff_skin, bucket=bucket, role_paths=role_paths
+        )
+        variant = f"invoice_gst_{eff_skin}" if not eff_skin.startswith("invoice_gst_") else eff_skin
+        out_family = "invoice"
+    elif fam == "bank_statement":
+        data = sample_dense_bank_statement_data(
+            rng, n_transactions=n_items, difficulty=difficulty, field_schema=field_schema
+        )
+        html_doc, w, h, pinned, n_pages = _build_dense_bank_statement_multipage_html(
+            data, bucket=bucket, role_paths=role_paths
+        )
+        variant = "bank_stmt_multipage_ledger"
+        out_family = "bank_statement"
+    elif fam in ("lab_report", "clinical_lab_report"):
+        data = sample_clinical_lab_report_data(
+            rng, n_analytes=n_items, difficulty=difficulty, field_schema=field_schema
+        )
+        html_doc, w, h, pinned, n_pages = _build_multipage_lab_report_html(
+            data, bucket=bucket, role_paths=role_paths
+        )
+        variant = "lab_report_multipage_clinical"
+        out_family = "lab_report"
+    elif fam in ("insurance_claim", "customs_declaration", "customs_form", "kyc_dossier", "kyc_form"):
+        form_kind = "customs_declaration" if "customs" in fam else "insurance_claim"
+        data = sample_dense_form_data(
+            rng, form_kind=form_kind, difficulty=difficulty, field_schema=field_schema
+        )
+        html_doc, w, h, pinned, n_pages = _build_multipage_dense_form_html(
+            data, bucket=bucket, role_paths=role_paths
+        )
+        variant = f"{form_kind}_multipage"
+        out_family = "kyc_form"
+    else:
+        raise ValueError(f"unsupported multipage document family {family!r}")
+
+    data = {**data, "is_multipage": True, "page_count": n_pages}
+    return RenderedTemplateSpec(
+        family=out_family,
+        variant=variant,
+        split=split,
+        language="en",
+        script="Latn",
+        difficulty=difficulty,
+        html=html_doc,
+        width=w,
+        height=h,
+        data=data,
+        custom_field_keys=tuple(cf.key for cf in data.get("custom_fields", ())),
+        font_paths=pinned,
+    )
+
+
 def build_document_template(
     *,
     family: str,
@@ -1604,17 +2459,35 @@ def build_document_template(
 
     bucket = _normalize_bucket(split)
     rng = random.Random(int(seed))
+    v2_vars = V2_MULTIPAGE_VARIANTS.get(family, ())
     if template_variant is not None and str(template_variant).strip():
         cand_var = str(template_variant).strip()
         all_vars = (
             *TEMPLATE_VARIANTS_BY_FAMILY[family]["train_validation"],
             *TEMPLATE_VARIANTS_BY_FAMILY[family]["test"],
+            *v2_vars,
         )
         if cand_var not in all_vars:
             raise ValueError(
                 f"unknown template_variant {cand_var!r} for family {family!r}; expected one of {all_vars}"
             )
         variant = cand_var
+        if variant in v2_vars:
+            skin_arg = variant.removeprefix("invoice_gst_") if variant.startswith("invoice_gst_") else None
+            mp_family = (
+                "customs_declaration"
+                if "customs" in variant
+                else ("insurance_claim" if "insurance" in variant else family)
+            )
+            return build_multipage_document_template(
+                family=mp_family,
+                split=split,
+                seed=seed,
+                skin=skin_arg,
+                difficulty=difficulty,
+                field_schema=field_schema,
+                font_paths=font_paths,
+            )
     else:
         variant = select_template_variant(family, split, rng)
     eff_diff = difficulty if difficulty in ("easy", "medium", "hard") else rng.choice(("easy", "medium", "hard"))
@@ -1674,6 +2547,14 @@ def build_document_template(
             html_doc, width, height, pinned_paths = _build_bank_statement_html(
                 data, variant, bucket=bucket, role_paths=role_paths
             )
+        elif family == "lab_report":
+            data = sample_clinical_lab_report_data(
+                rng, n_analytes=26, difficulty=eff_diff, field_schema=field_schema
+            )
+            data = _apply_field_overrides(family, data, field_overrides)
+            html_doc, width, height, pinned_paths = _build_lab_report_html(
+                data, variant, bucket=bucket, role_paths=role_paths
+            )
         else:  # latex_sheet
             data = sample_latex_sheet_data(
                 rng, split=split, difficulty=eff_diff, field_schema=field_schema
@@ -1706,8 +2587,10 @@ def build_document_template(
 __all__ = [
     "DOCUMENT_FAMILIES",
     "TEMPLATE_VARIANTS_BY_FAMILY",
+    "V2_MULTIPAGE_VARIANTS",
     "RenderedTemplateSpec",
     "build_document_template",
+    "build_multipage_document_template",
     "prepare_custom_document_html",
     "resolve_pinned_font_paths",
     "select_template_variant",

@@ -7,10 +7,12 @@ import json
 import logging
 import math
 import os
+import re
+import shlex
 import shutil
 import socket
-import sqlite3
 import ssl
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -24,6 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO, Any, Literal, Protocol
+from urllib.parse import urlparse
 
 from ..releases import ToolDefinition
 from ..source_model import (
@@ -41,10 +44,12 @@ from .models import (
     AUTO_RUNTIME,
     SUPPORTED_RUNTIMES_TEXT,
     TRUSTED_PROBE_SOURCES,
+    AgentContractCandidate,
     ArtifactOrigin,
     ArtifactSourceKey,
     ContainerImageError,
     ContainerImageInspection,
+    ContainerImagePurpose,
     ContainerResourceLimits,
     ContainerRuntime,
     ImageProbeOutput,
@@ -69,7 +74,12 @@ from .oci import (
     MAX_MANIFEST_BYTES,
     OciRegistryClient,
 )
-from .parsers import merge_discovered_tools, parse_mcp_tools, parse_openapi_tools
+from .parsers import (
+    _resolve_ref,
+    merge_discovered_tools,
+    parse_mcp_tools,
+    parse_openapi_tools,
+)
 from .pii import detect_personal_data
 
 _DEFAULT_MAX_OUTPUT_BYTES = 10 * 1024 * 1024  # 10 MiB
@@ -1532,6 +1542,7 @@ class _ExportProbeRunnerBase:
         probe_source: ProbeSource,
         resolved_digest: str,
         deadline: float,
+        image_config: Mapping[str, Any] | None = None,
     ) -> ImageProbeOutput:
         """Run sandboxed stdlib introspection against exported container files."""
         rebased_config: dict[str, Any] = {
@@ -1650,6 +1661,13 @@ class _ExportProbeRunnerBase:
             raw_schema_src = parsed_payload.get("detected_schema_source")
             raw_openapi_src = parsed_payload.get("detected_openapi_source")
             raw_mcp_src = parsed_payload.get("detected_mcp_source")
+            runtime_info = _load_exported_runtime_info(export_dir, search_roots)
+            exported_files = _list_exported_files(export_dir)
+            sanitized_image_cfg = (
+                _sanitize_image_config(image_config)
+                if isinstance(image_config, Mapping)
+                else None
+            )
             return ImageProbeOutput(
                 tables=tables,
                 table_row_counts=row_counts,
@@ -1675,6 +1693,9 @@ class _ExportProbeRunnerBase:
                 ),
                 probe_source=probe_source,
                 resolved_image_digest=resolved_digest,
+                image_config=sanitized_image_cfg,
+                runtime_info=runtime_info,
+                exported_files=exported_files,
             )
         except Exception as exc:
             detail = _rewrite_export_paths(
@@ -1734,6 +1755,7 @@ class DockerImageProbeRunner(_ExportProbeRunnerBase):
             skip_mcp=skip_mcp,
         )
         self.pull = pull
+        self._last_image_config: dict[str, Any] | None = None
 
     def _run_docker_pull(
         self, validated_ref: str, *, env: Mapping[str, str] | None = None
@@ -1841,6 +1863,7 @@ class DockerImageProbeRunner(_ExportProbeRunnerBase):
             raw_rt = labels.get(_RUNTIME_LABEL_KEY)
             if isinstance(raw_rt, str) and raw_rt.strip():
                 label_runtime = raw_rt.strip()
+        self._last_image_config = _sanitize_image_config(cfg)
         return working_dir, label_runtime
 
     def _copy_target_into_export(
@@ -2001,6 +2024,7 @@ class DockerImageProbeRunner(_ExportProbeRunnerBase):
             requested_runtime.value if requested_runtime is not None else AUTO_RUNTIME
         )
 
+        self._last_image_config = None
         resolved_digest, resolved_platform = self._pull_and_verify_digest(validated_ref)
         working_dir, label_runtime = self._inspect_image_config(validated_ref)
         cp_targets, search_roots, explicit_allow, explicit_db = self._build_export_plan(
@@ -2068,6 +2092,7 @@ class DockerImageProbeRunner(_ExportProbeRunnerBase):
                 probe_source="docker",
                 resolved_digest=resolved_digest,
                 deadline=deadline,
+                image_config=self._last_image_config,
             )
 
 
@@ -2218,6 +2243,9 @@ class LocalFixtureProbeRunner:
         mcp_tools: Sequence[Mapping[str, Any]] | None = None,
         schema_sql: str = "",
         declared_runtime: str | None = None,
+        image_config: Mapping[str, Any] | None = None,
+        runtime_info: Mapping[str, Any] | None = None,
+        exported_files: Sequence[str] | None = None,
     ) -> None:
         self.sqlite_path = Path(sqlite_path) if sqlite_path is not None else None
         if ddl_path is None:
@@ -2234,6 +2262,19 @@ class LocalFixtureProbeRunner:
         )
         self.schema_sql = schema_sql
         self.declared_runtime = declared_runtime
+        self.image_config = (
+            _sanitize_image_config(image_config)
+            if isinstance(image_config, Mapping)
+            else None
+        )
+        self.runtime_info = (
+            dict(strip_example_values(dict(runtime_info)))
+            if isinstance(runtime_info, Mapping)
+            else None
+        )
+        self.exported_files = (
+            [str(p) for p in exported_files] if exported_files is not None else []
+        )
 
     def probe(
         self, image_ref: str, runtime: str | ContainerRuntime
@@ -2291,6 +2332,9 @@ class LocalFixtureProbeRunner:
             detected_mcp_source="mcp_tools" if self.mcp_tools is not None else None,
             probe_source="fixture",
             resolved_image_digest=None,
+            image_config=self.image_config,
+            runtime_info=self.runtime_info,
+            exported_files=list(self.exported_files),
         )
 
 
@@ -2739,10 +2783,990 @@ def _parse_supplied_schema_sql(
     return tables, row_counts, schema_sql, engine
 
 
+_ALK_MEDIA_PLACEHOLDER = "{ALK_MEDIA_PATH}"
+_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+_MULTIPART_MEDIA_FIELD_PRIORITY: tuple[str, ...] = (
+    "file",
+    "image",
+    "audio",
+    "document",
+    "media",
+    "upload",
+    "content",
+    "pdf",
+    "recording",
+    "voice",
+    "screenshot",
+    "chart",
+    "input_file",
+)
+
+_JSON_MEDIA_FIELDS_HIGH: tuple[str, ...] = (
+    "audio",
+    "audio_base64",
+    "audio_url",
+    "image",
+    "image_base64",
+    "image_url",
+    "document",
+    "file",
+    "media",
+)
+_JSON_MEDIA_FIELDS_GENERIC: tuple[str, ...] = (
+    "content",
+    "prompt",
+    "messages",
+)
+_JSON_ALL_CONTRACT_FIELDS: tuple[str, ...] = (
+    *_JSON_MEDIA_FIELDS_HIGH,
+    *_JSON_MEDIA_FIELDS_GENERIC,
+)
+_INFERENCE_PATH_TOKENS = frozenset(
+    {
+        "predict",
+        "infer",
+        "inference",
+        "chat",
+        "complete",
+        "completions",
+        "generate",
+        "ask",
+        "extract",
+        "transcribe",
+        "analyze",
+        "ocr",
+        "asr",
+        "vqa",
+        "run",
+        "invoke",
+    }
+)
+
+_SPEECH_ASR_TOKENS = frozenset(
+    {
+        "audio",
+        "wav",
+        "mp3",
+        "flac",
+        "ogg",
+        "m4a",
+        "pcm",
+        "transcribe",
+        "transcription",
+        "asr",
+        "stt",
+        "speech",
+        "whisper",
+        "voice",
+        "diarize",
+        "diarization",
+    }
+)
+_MULTIMODAL_VQA_TOKENS = frozenset(
+    {
+        "vqa",
+        "chart",
+        "charts",
+        "screenshot",
+        "screenshots",
+        "diagram",
+        "plot",
+        "visualqa",
+        "multimodal",
+    }
+)
+_OCR_DOCUMENT_STRONG_TOKENS = frozenset(
+    {
+        "ocr",
+        "invoice",
+        "invoices",
+        "receipt",
+        "receipts",
+        "pdf",
+        "document",
+        "documents",
+        "scan",
+        "scanned",
+        "form",
+        "forms",
+        "extract",
+        "extraction",
+        "tesseract",
+        "paddleocr",
+        "handwriting",
+    }
+)
+_OCR_DOCUMENT_WEAK_TOKENS = frozenset(
+    {
+        "image",
+        "png",
+        "jpg",
+        "jpeg",
+        "tiff",
+        "webp",
+        "page",
+    }
+)
+_PROCEDURAL_SIM_TOKENS = frozenset(
+    {
+        "procedural",
+        "simulation",
+        "simulator",
+        "gym",
+        "episode",
+        "rollout",
+    }
+)
+_TEXT_TOKENS = frozenset(
+    {
+        "messages",
+        "prompt",
+        "chat",
+        "text",
+        "query",
+        "completion",
+        "completions",
+        "invoke",
+    }
+)
+
+_WEB_SERVER_BINARIES = frozenset(
+    {
+        "uvicorn",
+        "gunicorn",
+        "gunicorn3",
+        "hypercorn",
+        "daphne",
+        "granian",
+        "waitress",
+        "waitress-serve",
+        "flask",
+        "fastapi",
+        "nginx",
+        "caddy",
+        "httpd",
+        "apache2",
+        "sanic",
+        "streamlit",
+        "gradio",
+    }
+)
+_WEB_SERVER_MODULES = frozenset(
+    {
+        "uvicorn",
+        "gunicorn",
+        "hypercorn",
+        "daphne",
+        "flask",
+        "fastapi",
+        "http.server",
+        "aiohttp.web",
+        "sanic",
+        "streamlit",
+        "gradio",
+    }
+)
+_CLI_INTERPRETERS = frozenset(
+    {
+        "python",
+        "python3",
+        "node",
+        "deno",
+        "bun",
+        "bash",
+        "sh",
+        "ruby",
+        "perl",
+        "php",
+        "java",
+        "go",
+    }
+)
+_CLI_SCRIPT_SUFFIXES = (".py", ".sh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".jar")
+
+
+def _unwrap_image_config(cfg: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if not isinstance(cfg, Mapping):
+        return {}
+    nested = cfg.get("config") or cfg.get("Config")
+    if isinstance(nested, Mapping):
+        return nested
+    return cfg
+
+
+def _sanitize_image_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract only non-sensitive structural Docker/OCI config fields (never Env)."""
+    inner = _unwrap_image_config(cfg)
+    sanitized: dict[str, Any] = {}
+    for key in ("ExposedPorts", "Entrypoint", "Cmd", "WorkingDir"):
+        if key in inner and inner[key] is not None:
+            sanitized[key] = copy.deepcopy(inner[key])
+    return sanitized
+
+
+def _load_exported_runtime_info(
+    export_dir: Path, search_roots: Sequence[str]
+) -> dict[str, Any] | None:
+    """Read ``alk_runtime.json`` or ``runtime.json`` from exported container files if present."""
+    candidate_roots: list[Path] = []
+    for root in search_roots:
+        norm = _normalize_image_path(root, allow_root=False)
+        if norm:
+            candidate_roots.append(export_dir / norm.lstrip("/"))
+    if export_dir not in candidate_roots:
+        candidate_roots.append(export_dir)
+
+    for root in candidate_roots:
+        if not root.is_dir():
+            continue
+        for marker_name in ("alk_runtime.json", "runtime.json"):
+            for path in sorted(root.rglob(marker_name)):
+                if not path.is_file() or path.is_symlink():
+                    continue
+                try:
+                    if path.stat().st_size > _MAX_EXPORT_TEXT_FILE_BYTES:
+                        continue
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(loaded, dict):
+                    return dict(strip_example_values(loaded))
+    return None
+
+
+def _list_exported_files(export_dir: Path) -> list[str]:
+    """Return sorted container-relative POSIX paths of exported regular files."""
+    if not export_dir.is_dir():
+        return []
+    files: list[str] = []
+    for path in export_dir.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            files.append(_rewrite_export_paths(str(path), export_dir))
+    files.sort()
+    return files
+
+
+def _parse_port(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 1 <= value <= 65535 else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        port_part = raw.split("/", 1)[0].strip()
+        if port_part.isdigit():
+            port = int(port_part)
+            return port if 1 <= port <= 65535 else None
+    return None
+
+
+def _parse_url_port(raw_url: Any) -> int | None:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    text = raw_url.strip()
+    if "://" not in text:
+        text = f"http://{text}"
+    try:
+        parsed = urlparse(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    if isinstance(port, int) and 1 <= port <= 65535:
+        return port
+    return None
+
+
+def _extract_exposed_port(
+    image_config: Mapping[str, Any] | None,
+) -> tuple[int | None, str | None]:
+    inner = _unwrap_image_config(image_config)
+    exposed = inner.get("ExposedPorts")
+    if exposed is None:
+        return None, None
+    if isinstance(exposed, Mapping):
+        raw_specs = list(exposed.keys())
+    elif isinstance(exposed, Sequence) and not isinstance(exposed, (str, bytes)):
+        raw_specs = list(exposed)
+    else:
+        raw_specs = [exposed]
+
+    tcp_match: tuple[int, str] | None = None
+    fallback_match: tuple[int, str] | None = None
+    for spec in raw_specs:
+        port = _parse_port(spec)
+        if port is None:
+            continue
+        label = str(spec).strip()
+        proto = label.split("/", 1)[1].lower() if "/" in label else "tcp"
+        if proto == "tcp" and tcp_match is None:
+            tcp_match = (port, f"ExposedPorts: {label}")
+            break
+        if fallback_match is None:
+            fallback_match = (port, f"ExposedPorts: {label}")
+    if tcp_match is not None:
+        return tcp_match
+    if fallback_match is not None:
+        return fallback_match
+    return None, None
+
+
+def _extract_runtime_port(
+    runtime_info: Mapping[str, Any] | None,
+) -> tuple[int | None, str | None]:
+    if not isinstance(runtime_info, Mapping):
+        return None, None
+    for key in ("port", "http_port", "server_port", "listen_port"):
+        port = _parse_port(runtime_info.get(key))
+        if port is not None:
+            return port, f"runtime.json {key}: {port}"
+    for nested_key in ("server", "http"):
+        nested = runtime_info.get(nested_key)
+        if isinstance(nested, Mapping):
+            port = _parse_port(nested.get("port"))
+            if port is not None:
+                return port, f"runtime.json {nested_key}.port: {port}"
+    for url_key in ("url", "base_url", "endpoint"):
+        port = _parse_url_port(runtime_info.get(url_key))
+        if port is not None:
+            return port, f"runtime.json {url_key} port: {port}"
+    return None, None
+
+
+def _extract_openapi_port(
+    spec: Mapping[str, Any],
+) -> tuple[int | None, str | None]:
+    servers = spec.get("servers")
+    if isinstance(servers, Sequence) and not isinstance(servers, (str, bytes)):
+        for server in servers:
+            if not isinstance(server, Mapping):
+                continue
+            raw_url = server.get("url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                continue
+            url = raw_url.strip()
+            variables = server.get("variables")
+            if isinstance(variables, Mapping):
+                for var_name, var_def in variables.items():
+                    if isinstance(var_def, Mapping) and var_def.get("default") is not None:
+                        url = url.replace(f"{{{var_name}}}", str(var_def["default"]))
+            port = _parse_url_port(url)
+            if port is not None:
+                return port, f"OpenAPI server URL: {url}"
+    host = spec.get("host")
+    if isinstance(host, str) and ":" in host:
+        port = _parse_url_port(host)
+        if port is not None:
+            return port, f"Swagger host: {host}"
+    return None, None
+
+
+def _extract_schema_properties(
+    schema: Any,
+    root: Mapping[str, Any],
+    seen: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> dict[str, dict[str, Any]]:
+    if depth > 6 or not isinstance(schema, Mapping):
+        return {}
+    resolved, active_seen = _resolve_ref(schema, root, seen)
+    props: dict[str, dict[str, Any]] = {}
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        branches = resolved.get(combinator)
+        if isinstance(branches, list):
+            for branch in branches:
+                branch_props = _extract_schema_properties(
+                    branch, root, active_seen, depth + 1
+                )
+                for k, v in branch_props.items():
+                    props.setdefault(k, v)
+    raw_props = resolved.get("properties")
+    if isinstance(raw_props, Mapping):
+        for prop_name, prop_schema in raw_props.items():
+            if not isinstance(prop_name, str):
+                continue
+            prop_resolved, _ = _resolve_ref(prop_schema, root, active_seen)
+            props[prop_name] = prop_resolved
+    return props
+
+
+def _is_binary_schema(prop_schema: Mapping[str, Any]) -> bool:
+    schema_type = str(prop_schema.get("type") or "").lower()
+    schema_format = str(prop_schema.get("format") or "").lower()
+    content_encoding = str(prop_schema.get("contentEncoding") or "").lower()
+    content_media = str(prop_schema.get("contentMediaType") or "").lower()
+    return (
+        schema_type == "file"
+        or schema_format in ("binary", "byte")
+        or content_encoding in ("binary", "base64")
+        or bool(content_media)
+    )
+
+
+def _tokenize_hints(texts: Sequence[str]) -> list[str]:
+    tokens: list[str] = []
+    for text in texts:
+        if not text:
+            continue
+        for tok in _TOKEN_SPLIT_RE.split(text.lower()):
+            if tok:
+                tokens.append(tok)
+    return tokens
+
+
+def _infer_input_modality(
+    *,
+    field_name: str | None = None,
+    field_schema: Mapping[str, Any] | None = None,
+    all_field_names: Sequence[str] = (),
+    path: str | None = None,
+    operation: Mapping[str, Any] | None = None,
+    spec: Mapping[str, Any] | None = None,
+    command: Sequence[str] = (),
+    runtime_info: Mapping[str, Any] | None = None,
+    exported_files: Sequence[str] | None = None,
+    default_if_none: str | None = None,
+) -> str | None:
+    """Infer canonical input modality from endpoint, schema, command, and metadata hints."""
+    texts: list[str] = []
+    if field_name:
+        texts.append(field_name)
+    texts.extend(all_field_names)
+    if path:
+        texts.append(path)
+    if isinstance(field_schema, Mapping):
+        for k in ("description", "title", "contentMediaType"):
+            val = field_schema.get(k)
+            if isinstance(val, str):
+                texts.append(val)
+    if isinstance(operation, Mapping):
+        for k in ("operationId", "summary", "description"):
+            val = operation.get(k)
+            if isinstance(val, str):
+                texts.append(val)
+        tags = operation.get("tags")
+        if isinstance(tags, Sequence) and not isinstance(tags, (str, bytes)):
+            texts.extend(str(t) for t in tags if isinstance(t, str))
+    if isinstance(spec, Mapping):
+        info = spec.get("info")
+        if isinstance(info, Mapping):
+            for k in ("title", "description"):
+                val = info.get(k)
+                if isinstance(val, str):
+                    texts.append(val)
+    if command:
+        texts.extend(command)
+    if isinstance(runtime_info, Mapping):
+        for k in ("modality", "input_modality", "task", "description"):
+            val = runtime_info.get(k)
+            if isinstance(val, str):
+                texts.append(val)
+    if exported_files:
+        texts.extend(PurePosixPath(p).name for p in exported_files)
+
+    tokens = _tokenize_hints(texts)
+    token_set = set(tokens)
+
+    scores: dict[str, int] = {
+        "speech_asr": 0,
+        "multimodal_vqa": 0,
+        "ocr_document": 0,
+        "procedural_sim": 0,
+        "text": 0,
+    }
+
+    content_media = (
+        str(field_schema.get("contentMediaType") or "").lower()
+        if isinstance(field_schema, Mapping)
+        else ""
+    )
+    if content_media.startswith("audio/"):
+        scores["speech_asr"] += 4
+    elif content_media == "application/pdf":
+        scores["ocr_document"] += 4
+    elif content_media.startswith("image/"):
+        scores["ocr_document"] += 1
+
+    for tok in tokens:
+        if tok in _SPEECH_ASR_TOKENS:
+            scores["speech_asr"] += 3
+        if tok in _MULTIMODAL_VQA_TOKENS:
+            scores["multimodal_vqa"] += 3
+        if tok in _OCR_DOCUMENT_STRONG_TOKENS:
+            scores["ocr_document"] += 3
+        elif tok in _OCR_DOCUMENT_WEAK_TOKENS:
+            scores["ocr_document"] += 1
+        if tok in _PROCEDURAL_SIM_TOKENS:
+            scores["procedural_sim"] += 3
+        if tok in _TEXT_TOKENS:
+            scores["text"] += 1
+
+    # Combined signals: image + question/prompt (without strong OCR keywords) -> multimodal_vqa
+    has_image_token = bool(token_set & _OCR_DOCUMENT_WEAK_TOKENS)
+    has_question_token = bool(token_set & {"question", "prompt", "query"})
+    has_strong_ocr = bool(token_set & _OCR_DOCUMENT_STRONG_TOKENS)
+    if has_image_token and has_question_token and not has_strong_ocr:
+        scores["multimodal_vqa"] += 3
+
+    # Combined signal: step + observation/action -> procedural_sim
+    if "step" in token_set and bool(token_set & {"observation", "action", "reward"}):
+        scores["procedural_sim"] += 4
+
+    best_modality: str | None = None
+    best_score = 0
+    for modality in (
+        "speech_asr",
+        "multimodal_vqa",
+        "ocr_document",
+        "procedural_sim",
+        "text",
+    ):
+        if scores[modality] > best_score:
+            best_score = scores[modality]
+            best_modality = modality
+
+    if best_modality is not None:
+        return best_modality
+    return default_if_none
+
+
+def _normalize_cmd_tokens(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        try:
+            return [tok for tok in shlex.split(stripped) if tok]
+        except ValueError:
+            return [tok for tok in stripped.split() if tok]
+    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        return [str(tok).strip() for tok in raw if str(tok).strip()]
+    return []
+
+
+def _looks_like_web_server(tokens: Sequence[str]) -> bool:
+    if not tokens:
+        return False
+    first_base = PurePosixPath(tokens[0]).name.lower()
+    if first_base in _WEB_SERVER_BINARIES:
+        return True
+    lowered = [t.lower() for t in tokens]
+    for idx, tok in enumerate(lowered):
+        if tok == "-m" and idx + 1 < len(lowered):
+            if lowered[idx + 1] in _WEB_SERVER_MODULES:
+                return True
+        base = PurePosixPath(tok).name
+        if base in _WEB_SERVER_BINARIES:
+            return True
+    return False
+
+
+def _looks_like_cli_script(tokens: Sequence[str]) -> bool:
+    if not tokens or _looks_like_web_server(tokens):
+        return False
+    first_base = PurePosixPath(tokens[0]).name.lower()
+    if first_base in _CLI_INTERPRETERS:
+        if len(tokens) < 2:
+            return False
+        for idx, tok in enumerate(tokens[1:], start=1):
+            if tok == "-m" and idx + 1 < len(tokens):
+                return tokens[idx + 1].lower() not in _WEB_SERVER_MODULES
+            if tok.startswith("-"):
+                continue
+            return tok.lower().endswith(_CLI_SCRIPT_SUFFIXES) or "/" in tok or "." in tok
+        return False
+    # Standalone compiled or wrapper CLI binary (excluding bare shells)
+    return first_base not in ("sh", "bash", "zsh", "dash", "ash")
+
+
+def _select_multipart_field(
+    props: Mapping[str, dict[str, Any]],
+) -> tuple[str | None, dict[str, Any] | None, bool]:
+    if not props:
+        return None, None, False
+    lower_to_orig = {k.lower(): k for k in props}
+    # 1. Binary/file field with a recognized media field name
+    for preferred in _MULTIPART_MEDIA_FIELD_PRIORITY:
+        orig = lower_to_orig.get(preferred)
+        if orig is not None and _is_binary_schema(props[orig]):
+            return orig, props[orig], True
+    # 2. Any binary/file field
+    for orig, schema in props.items():
+        if _is_binary_schema(schema):
+            return orig, schema, True
+    # 3. Recognized media field name even without format: binary
+    for preferred in _MULTIPART_MEDIA_FIELD_PRIORITY:
+        orig = lower_to_orig.get(preferred)
+        if orig is not None:
+            return orig, props[orig], False
+    # 4. Fallback to first declared property
+    first_key = next(iter(props))
+    return first_key, props[first_key], False
+
+
+def _select_json_contract_field(
+    props: Mapping[str, dict[str, Any]],
+) -> tuple[str | None, dict[str, Any] | None, bool]:
+    if not props:
+        return None, None, False
+    lower_to_orig = {k.lower(): k for k in props}
+    for name in _JSON_MEDIA_FIELDS_HIGH:
+        orig = lower_to_orig.get(name)
+        if orig is not None:
+            return orig, props[orig], True
+    for name in _JSON_MEDIA_FIELDS_GENERIC:
+        orig = lower_to_orig.get(name)
+        if orig is not None:
+            return orig, props[orig], False
+    return None, None, False
+
+
+def detect_agent_contract_candidates(
+    openapi_specs: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    runtime_info: Mapping[str, Any] | None = None,
+    image_config: Mapping[str, Any] | None = None,
+    *,
+    exported_files: Sequence[str] | None = None,
+) -> list[AgentContractCandidate]:
+    """Detect candidate agent invocation contracts from OpenAPI specs, runtime.json, and image config.
+
+    Scans exported OpenAPI/Swagger specs for:
+    - ``POST /invoke`` matching the ``fi.alk`` chat shape (``messages`` / ``thread_id``) → ``http_alk_invoke``
+    - ``POST`` with ``multipart/form-data`` → ``http_multipart``
+    - ``POST`` with ``application/json`` carrying recognized media/chat input fields → ``http_json``
+
+    Also inspects ``image_config`` (``ExposedPorts``, ``Entrypoint``, ``Cmd``) and ``runtime_info``
+    to extract HTTP ports and emit ``cli_subprocess`` candidates with ``{ALK_MEDIA_PATH}`` when
+    no HTTP endpoint is found or when ``Entrypoint``/``Cmd`` looks like a CLI script.
+    """
+    specs: list[Mapping[str, Any]] = []
+    if isinstance(openapi_specs, Mapping):
+        specs.append(openapi_specs)
+    elif isinstance(openapi_specs, Sequence) and not isinstance(
+        openapi_specs, (str, bytes)
+    ):
+        for item in openapi_specs:
+            if isinstance(item, Mapping):
+                specs.append(item)
+
+    exposed_port, exposed_port_ev = _extract_exposed_port(image_config)
+    runtime_port, runtime_port_ev = _extract_runtime_port(runtime_info)
+
+    candidates: list[AgentContractCandidate] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+
+    def _add(candidate: AgentContractCandidate) -> None:
+        key = (
+            candidate.protocol,
+            candidate.method,
+            candidate.path,
+            candidate.port,
+            candidate.field_name,
+            candidate.content_type,
+            tuple(candidate.command),
+        )
+        if key not in seen_keys:
+            seen_keys.add(key)
+            candidates.append(candidate)
+
+    for spec in specs:
+        paths = spec.get("paths")
+        if not isinstance(paths, Mapping):
+            continue
+        spec_port, spec_port_ev = _extract_openapi_port(spec)
+        if exposed_port is not None:
+            effective_port, port_ev = exposed_port, exposed_port_ev
+        elif runtime_port is not None:
+            effective_port, port_ev = runtime_port, runtime_port_ev
+        else:
+            effective_port, port_ev = spec_port, spec_port_ev
+
+        top_consumes = (
+            [str(c).lower() for c in spec["consumes"] if isinstance(c, str)]
+            if isinstance(spec.get("consumes"), list)
+            else []
+        )
+
+        for raw_path in sorted(str(p) for p in paths):
+            path_item = paths.get(raw_path)
+            if not isinstance(path_item, Mapping):
+                continue
+            methods_upper = {str(k).upper(): v for k, v in path_item.items()}
+            operation = methods_upper.get("POST")
+            if not isinstance(operation, Mapping):
+                continue
+
+            # Gather request body representations across OpenAPI 3.x and Swagger 2.0.
+            multipart_props: dict[str, dict[str, Any]] | None = None
+            json_props: dict[str, dict[str, Any]] | None = None
+
+            raw_rb = operation.get("requestBody")
+            if isinstance(raw_rb, Mapping):
+                rb, rb_seen = _resolve_ref(raw_rb, spec)
+                content = rb.get("content")
+                if isinstance(content, Mapping):
+                    for raw_ct, media_obj in content.items():
+                        if not isinstance(raw_ct, str) or not isinstance(
+                            media_obj, Mapping
+                        ):
+                            continue
+                        base_ct = raw_ct.split(";", 1)[0].strip().lower()
+                        media_schema = media_obj.get("schema")
+                        if base_ct == "multipart/form-data":
+                            multipart_props = _extract_schema_properties(
+                                media_schema, spec, rb_seen
+                            )
+                        elif base_ct == "application/json" or base_ct.endswith("+json"):
+                            json_props = _extract_schema_properties(
+                                media_schema, spec, rb_seen
+                            )
+
+            # Swagger 2.0 fallback (`consumes` + `parameters` with in=formData / in=body).
+            op_consumes = (
+                [str(c).lower() for c in operation["consumes"] if isinstance(c, str)]
+                if isinstance(operation.get("consumes"), list)
+                else top_consumes
+            )
+            op_params = (
+                operation.get("parameters")
+                if isinstance(operation.get("parameters"), list)
+                else []
+            )
+            if multipart_props is None:
+                form_props: dict[str, dict[str, Any]] = {}
+                has_form_file = False
+                for raw_param in op_params:
+                    param, _ = _resolve_ref(raw_param, spec)
+                    if str(param.get("in") or "") == "formData":
+                        pname = str(param.get("name") or "").strip()
+                        if pname:
+                            form_props[pname] = dict(param)
+                            if str(param.get("type") or "").lower() == "file":
+                                has_form_file = True
+                if form_props and (
+                    has_form_file
+                    or any("multipart/form-data" in c for c in op_consumes)
+                ):
+                    multipart_props = form_props
+
+            if json_props is None:
+                for raw_param in op_params:
+                    param, p_seen = _resolve_ref(raw_param, spec)
+                    if str(param.get("in") or "") == "body" and isinstance(
+                        param.get("schema"), Mapping
+                    ):
+                        json_props = _extract_schema_properties(
+                            param["schema"], spec, p_seen
+                        )
+                        break
+
+            normalized_path = raw_path.rstrip("/") or "/"
+            matched_alk_invoke = False
+
+            # 1. fi.alk `/invoke` chat contract
+            if json_props is not None and (
+                normalized_path == "/invoke" or normalized_path.endswith("/invoke")
+            ):
+                lower_keys = {k.lower(): k for k in json_props}
+                if "messages" in lower_keys or "thread_id" in lower_keys:
+                    matched_alk_invoke = True
+                    field_name = lower_keys.get("messages") or lower_keys.get(
+                        "thread_id"
+                    )
+                    both = "messages" in lower_keys and "thread_id" in lower_keys
+                    confidence = (
+                        0.98
+                        if (normalized_path == "/invoke" and both)
+                        else 0.95
+                    )
+                    modality = _infer_input_modality(
+                        field_name=field_name,
+                        field_schema=(
+                            json_props.get(field_name) if field_name else None
+                        ),
+                        all_field_names=list(json_props.keys()),
+                        path=raw_path,
+                        operation=operation,
+                        spec=spec,
+                        runtime_info=runtime_info,
+                        exported_files=exported_files,
+                        default_if_none="text",
+                    )
+                    ev = [
+                        f"POST {raw_path} application/json matches fi.alk /invoke shape "
+                        f"({', '.join(sorted(json_props.keys()))})"
+                    ]
+                    if port_ev:
+                        ev.append(port_ev)
+                    _add(
+                        AgentContractCandidate(
+                            protocol="http_alk_invoke",
+                            method="POST",
+                            path=raw_path,
+                            port=effective_port,
+                            field_name=field_name,
+                            content_type="application/json",
+                            detected_input_modality=modality,
+                            confidence=confidence,
+                            evidence=ev,
+                        )
+                    )
+
+            # 2. HTTP multipart/form-data upload contract
+            if multipart_props is not None:
+                field_name, field_schema, is_binary = _select_multipart_field(
+                    multipart_props
+                )
+                modality = _infer_input_modality(
+                    field_name=field_name,
+                    field_schema=field_schema,
+                    all_field_names=list(multipart_props.keys()),
+                    path=raw_path,
+                    operation=operation,
+                    spec=spec,
+                    runtime_info=runtime_info,
+                    exported_files=exported_files,
+                    default_if_none="ocr_document",
+                )
+                confidence = 0.90 if is_binary else 0.85
+                if effective_port is not None:
+                    confidence = min(0.94, round(confidence + 0.02, 2))
+                ev = [
+                    f"POST {raw_path} accepts multipart/form-data"
+                    + (f" field {field_name!r}" if field_name else "")
+                ]
+                if port_ev:
+                    ev.append(port_ev)
+                _add(
+                    AgentContractCandidate(
+                        protocol="http_multipart",
+                        method="POST",
+                        path=raw_path,
+                        port=effective_port,
+                        field_name=field_name,
+                        content_type="multipart/form-data",
+                        detected_input_modality=modality,
+                        confidence=confidence,
+                        evidence=ev,
+                    )
+                )
+
+            # 3. HTTP application/json contract with recognized input field
+            if json_props is not None and not matched_alk_invoke:
+                field_name, field_schema, is_media_field = _select_json_contract_field(
+                    json_props
+                )
+                if field_name is not None:
+                    default_mod = (
+                        "text"
+                        if field_name.lower() in ("prompt", "messages", "content")
+                        else None
+                    )
+                    modality = _infer_input_modality(
+                        field_name=field_name,
+                        field_schema=field_schema,
+                        all_field_names=list(json_props.keys()),
+                        path=raw_path,
+                        operation=operation,
+                        spec=spec,
+                        runtime_info=runtime_info,
+                        exported_files=exported_files,
+                        default_if_none=default_mod,
+                    )
+                    path_tokens = set(_tokenize_hints([raw_path]))
+                    if is_media_field:
+                        confidence = 0.87 if effective_port is not None else 0.85
+                    elif path_tokens & _INFERENCE_PATH_TOKENS:
+                        confidence = 0.80
+                    else:
+                        confidence = 0.72
+                    ev = [
+                        f"POST {raw_path} application/json schema defines input field {field_name!r}"
+                    ]
+                    if port_ev:
+                        ev.append(port_ev)
+                    _add(
+                        AgentContractCandidate(
+                            protocol="http_json",
+                            method="POST",
+                            path=raw_path,
+                            port=effective_port,
+                            field_name=field_name,
+                            content_type="application/json",
+                            detected_input_modality=modality,
+                            confidence=confidence,
+                            evidence=ev,
+                        )
+                    )
+
+    # 4. CLI subprocess candidate from image Entrypoint / Cmd (or runtime_info fallback)
+    inner_cfg = _unwrap_image_config(image_config)
+    entrypoint_tokens = _normalize_cmd_tokens(inner_cfg.get("Entrypoint"))
+    cmd_tokens = _normalize_cmd_tokens(inner_cfg.get("Cmd"))
+    if not entrypoint_tokens and not cmd_tokens and isinstance(runtime_info, Mapping):
+        entrypoint_tokens = _normalize_cmd_tokens(runtime_info.get("entrypoint"))
+        cmd_tokens = _normalize_cmd_tokens(runtime_info.get("command"))
+    base_cmd = [*entrypoint_tokens, *cmd_tokens]
+
+    has_http_candidates = bool(candidates)
+    is_cli_script = _looks_like_cli_script(base_cmd)
+    if base_cmd and (not has_http_candidates or is_cli_script):
+        command = list(base_cmd)
+        if _ALK_MEDIA_PLACEHOLDER not in command:
+            command.append(_ALK_MEDIA_PLACEHOLDER)
+        modality = _infer_input_modality(
+            command=base_cmd,
+            runtime_info=runtime_info,
+            exported_files=exported_files,
+            default_if_none=None,
+        )
+        if not has_http_candidates and is_cli_script and exposed_port is None:
+            confidence = 0.80
+        elif not has_http_candidates and is_cli_script:
+            confidence = 0.68
+        elif not has_http_candidates:
+            confidence = 0.50
+        else:
+            confidence = 0.40
+        ev = [f"container command: {' '.join(base_cmd)}"]
+        if exposed_port is None:
+            ev.append("no ExposedPorts declared")
+        _add(
+            AgentContractCandidate(
+                protocol="cli_subprocess",
+                method="",
+                path=None,
+                port=None,
+                field_name=None,
+                content_type=None,
+                detected_input_modality=modality,
+                command=command,
+                confidence=confidence,
+                evidence=ev,
+            )
+        )
+
+    candidates.sort(
+        key=lambda c: (
+            -c.confidence,
+            c.protocol,
+            c.path or "",
+            c.field_name or "",
+            tuple(c.command),
+        )
+    )
+    return candidates
+
+
 def inspect_container_image(
     image_ref: str,
     runtime: str | ContainerRuntime = AUTO_RUNTIME,
     *,
+    purpose: ContainerImagePurpose = "world",
     runner: ImageProbeRunner | None = None,
     backend: Literal["docker", "oci"] = "docker",
     deadline_seconds: float | None = None,
@@ -2763,6 +3787,16 @@ def inspect_container_image(
     pids_limit: int | None = None,
 ) -> ContainerImageInspection:
     """Validate and inspect a container image (pinning tags to digest) into a canonical ``SourceModel``."""
+    if purpose not in ("world", "agent"):
+        detail = (
+            f"unsupported inspection purpose {purpose!r}; expected 'world' or 'agent'"
+        )
+        raise ContainerImageError(
+            "probe_config_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
     if backend not in ("docker", "oci"):
         detail = (
             f"unsupported inspection backend {backend!r}; expected 'docker' or 'oci'"
@@ -2940,9 +3974,34 @@ def inspect_container_image(
     effective_output = (
         output.model_copy(update=overlay_updates) if overlay_updates else output
     )
-    resolved_runtime, detect_detail = _resolve_and_verify_runtime(
-        requested_runtime, effective_output
+    agent_contract_candidates = detect_agent_contract_candidates(
+        effective_output.openapi_spec,
+        effective_output.runtime_info,
+        effective_output.image_config,
+        exported_files=effective_output.exported_files,
     )
+
+    if purpose == "agent":
+        try:
+            resolved_runtime, detect_detail = _resolve_and_verify_runtime(
+                requested_runtime, effective_output
+            )
+        except ContainerImageError as exc:
+            if exc.code != "runtime_unsupported":
+                raise
+            resolved_runtime = requested_runtime or (
+                ContainerRuntime.SQLITE_MCP
+                if effective_output.mcp_tools is not None
+                else ContainerRuntime.SQLITE_REST
+            )
+            detect_detail = (
+                f"agent container image ({len(agent_contract_candidates)} contract "
+                f"candidate{'s' if len(agent_contract_candidates) != 1 else ''} detected)"
+            )
+    else:
+        resolved_runtime, detect_detail = _resolve_and_verify_runtime(
+            requested_runtime, effective_output
+        )
 
     openapi_pair: tuple[list[ToolDefinition], list[SourceAction]] = (
         parse_openapi_tools(effective_output.openapi_spec)
@@ -2960,7 +4019,7 @@ def inspect_container_image(
         mcp_pair,
     )
 
-    if not effective_output.tables or not tools:
+    if purpose == "world" and (not effective_output.tables or not tools):
         missing = [
             label
             for label, items in (("tables", effective_output.tables), ("tools", tools))
@@ -2988,10 +4047,16 @@ def inspect_container_image(
         else (effective_output.resolved_image_digest or pinned_digest)
     )
     supplied_parts = [k for k, v in artifact_sources.items() if v == "supplied"]
-    schema_stage_detail = (
-        f"{len(source_model.tables)} tables, {len(tools)} tools, "
-        f"{len(personal_data)} personal data columns"
-    )
+    if purpose == "agent":
+        schema_stage_detail = (
+            f"{len(agent_contract_candidates)} agent contract candidates, "
+            f"{len(tools)} tools, {len(source_model.tables)} tables"
+        )
+    else:
+        schema_stage_detail = (
+            f"{len(source_model.tables)} tables, {len(tools)} tools, "
+            f"{len(personal_data)} personal data columns"
+        )
     if supplied_parts:
         schema_stage_detail += f" (supplied: {', '.join(supplied_parts)})"
     stages = build_completed_stages(
@@ -3019,6 +4084,8 @@ def inspect_container_image(
         stages=stages,
         not_read=default_not_read_items(),
         artifact_sources=artifact_sources,
+        purpose=purpose,
+        agent_contract_candidates=agent_contract_candidates,
     )
     if (
         effective_output.probe_source in TRUSTED_PROBE_SOURCES

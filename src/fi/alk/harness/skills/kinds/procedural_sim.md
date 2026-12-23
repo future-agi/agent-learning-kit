@@ -22,18 +22,20 @@ A `procedural_sim` environment flows through the **unified design → scenario �
    - Call `configure_materialization` with `domain`:
      - `"portsim"` — CP-SAT verified maritime berth & quay scheduling (`solver: "cp_sat"`)
      - `"airops"` — HiGHS verified airline disruption recovery (`solver: "highs"`)
-     - `"wordle"` — dictionary-calibrated 5-letter deduction tasks (`solver: "dictionary"`)
-     - `"cards"` / `"card_arithmetic"` — exact-rational verified card arithmetic deals (`solver: "exact_rational"`)
-   - Specify `default_difficulty` (`"easy"`, `"medium"`, `"hard"`, `"mixed"`) and domain knobs in `extra` (`quays`, `vessels`, `congestion`, `storm_windows`, `capacity_drop`, `delay_scale`, `n_cards`, `reward_shape`).
+     - `"wordle"` — dictionary-calibrated 5-letter deduction tasks (`solver: "dictionary"`, ~2,315 common answers / ~11,500 allowed guesses, hard-mode & adversarial rhyming families)
+     - `"cards"` / `"card_arithmetic"` — exact-rational verified card arithmetic deals (`solver: "exact_rational"`, including `fraction_trap` and `prime_target` hard tiers)
+     - `"sqlfix"` — pure-stdlib SQLite analytics & dbt-style SQL debugging tasks (`verifier_id: "sqlfix_result.v1"`, 4 bug classes: `join_fanout`, `null_semantics`, `date_window_off_by_one`, `timezone_shift`)
+   - Specify `default_difficulty` (`"easy"`, `"medium"`, `"hard"`, `"mixed"`) and domain knobs in `extra`.
 
 4. **Plan diverse, named operational crisis scenarios across EVERY approved `use_case`.**
    - Every scenario MUST populate a human-readable Title Case `name` (e.g. `"Fraction-Intermediate Card Arithmetic Deal (Hard)"`), a concise `brief` describing the operational constraints (without leaking test-split solutions), `use_case`, `tags`, **2–4 specific `sub_goals`** (never empty!), `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "procedural_task", "spec": {...}}`).
    - Craft rich, domain-authentic operational stress cases using ONLY each domain's supported `parameters` (unknown parameter keys raise `ValueError`):
-     - `portsim`: `quays` / `quay`, `vessels`, `congestion`, `storm_windows`, `urgent_cargo`, `time_limit`, `workers` (e.g. `{"vessels": 14, "congestion": 0.72, "storm_windows": 2, "urgent_cargo": true}`).
-     - `airops`: `capacity_drop`, `delay_scale`, `time_limit`, `step` (e.g. `{"capacity_drop": 2, "delay_scale": 1.4}`).
-     - `wordle`: `target_word` (optional explicit 5-letter English target word; redacted from public `scenario.json` on `test` split).
-     - `cards` / `card_arithmetic`: `level` (`"24"`, `"three-digit"`, `"year"`, `"four-digit"`), `n_cards`, `solver_time_limit` (defaults to `None` for deterministic exhaustive search).
-   - Define explicit, readable sub-goals (e.g. `"Zero crane overlap"`, `"Respect storm outage window"`, `"Within 10% of solver optimal"`, `"Medical cargo unloaded on time"`).
+     - `portsim`: `quays` / `quay`, `vessels`, `congestion`, `storm_windows`, `crane_breakdown` (enables 1–4 crane requirements per vessel, binding quay-wide shared `crane_pool`, and real `crane_outages` windows), `crane_pool`, `closed_blocks` / `berth_closure` (`int`, `bool`, or explicit `[(berth, t0, t1)]` closures), `urgent_cargo` / `priority_diversion` (elevated priority weights + mid-horizon ETA diversion shift), `tight_turnaround` (shrinks departure deadlines to `[0.0, 0.3] × service_time` slack), `time_limit`, `workers`. Every knob enforces 100% CP-SAT ↔ `PortSimWorld` replay parity.
+     - `airops`: `capacity_drop` (relative fraction in `(0.0, 1.0)`, e.g. `0.25`–`0.50`, or integer drop relative to scaled nominal station capacity — hard tier scales to **20–40 flights and 8–12 tails**), `delay_scale`, `crew_timeout` (shortens remaining FAR 117 Table B FDP and standby expiry windows for `k` crews via `_sim/crews.py`), `time_limit`, `step`.
+     - `wordle`: `target_word` (optional explicit 5-letter English target word; redacted from public `scenario.json` on `test` split), `hard_mode` (`true` enforces locked greens and reused yellows — violations return an explicit error AND still consume a guess), `enforce_dictionary` (`true` validates guesses against the bundled ~11,500-word public-domain 5-letter English dictionary), `adversarial` (`true` / `hard` / `adversarial` tier selects rhyming-family traps such as `_IGHT`, `_ATCH`, `_OUND`, `_AKE`, `_ILL`, `_OWER` with ≥ 40% greedy hard-mode failure rate), `reward_shape`.
+     - `cards` / `card_arithmetic`: `level` (`"24"`, `"three-digit"`, `"year"`, `"four-digit"`, `"fraction_trap"` [4–5 cards, strictly requires non-integer rational intermediates, 1–3 canonical solutions], `"prime_target"` [5–6 cards, prime target in `101..997`, 1–5 canonical solutions]), `n_cards`, `solver_time_limit` (defaults to `None` for deterministic exhaustive search), `reward_shape`. Task metadata records exact `solution_count` and `requires_fraction`.
+     - `sqlfix`: `bug_class` (`"join_fanout"`, `"null_semantics"`, `"date_window_off_by_one"`, `"timezone_shift"`), `order_sensitive`, `accept_json_rows`. Graded via sandboxed read-only in-memory SQLite (`sqlfix_result.v1`) with strict authorizer & timeout protection and zero oracle leaks.
+   - Define explicit, readable sub-goals (e.g. `"Zero crane pool or berth overlap"`, `"Respect storm outage and crane breakdown windows"`, `"Prevent 1:N join fan-out in revenue rollup"`, `"Respect FAR 117 FDP limits under crew timeout"`).
 
 5. **Materialize and verify solver proofs.**
    - Optionally check parameter feasibility with `preview_materialization`, then materialize your planned suite via **`materialize_batch`** or `materialize_scenario`.

@@ -52,20 +52,33 @@ from .charts import (
     ChartType,
     chart_summary_metadata,
     chart_to_html,
+    compute_chart_mark_geometry,
     detect_colliding_value_labels,
     generate_chart_spec,
     render_chart_png,
 )
-from .qa import ChartQA, generate_chart_qa
+from .critic import critique_vqa
+from .dashboard import (
+    DASHBOARD_HEIGHT,
+    DASHBOARD_WIDTH,
+    RenderedDashboard,
+    generate_dashboard_spec,
+    render_dashboard,
+)
+from .qa import ChartQA, generate_chart_qa, generate_dashboard_qa
 from .ui import (
+    ALL_UI_TASK_TYPES,
+    SAAS_SKINS,
     SCREEN_TYPES,
     TEST_UI_THEMES,
     TRAIN_UI_THEMES,
     UI_TASK_TYPES,
+    UI_VIEWPORT_PRESETS,
     RenderedUIScreen,
     ScreenType,
     UITaskKind,
     build_ui_tasks,
+    extract_ui_grounding_targets,
     generate_ui_screen_spec,
     render_ui_screen,
     validate_ui_readback_and_extract_boxes,
@@ -73,13 +86,14 @@ from .ui import (
 
 SUPPORTED_MULTIMODAL_DOMAINS: tuple[str, ...] = (
     "charts",
+    "dashboard",
     "ui",
     "mixed",
     "design_briefs",
     "watercolour_briefs",
 )
 
-MULTIMODAL_GENERATOR_VERSION = "1.0.0"
+MULTIMODAL_GENERATOR_VERSION = "2.0.0"
 
 
 def _ensure_prompt_has_field_keys(custom_prompt: str, expected_keys: Sequence[str]) -> str:
@@ -139,7 +153,7 @@ def _resolve_allowed_screen_types(spec: SynthSpec) -> tuple[ScreenType, ...]:
 def _resolve_ui_task_types(spec: SynthSpec) -> tuple[UITaskKind, ...]:
     raw = (spec.extra or {}).get("ui_task_types")
     if isinstance(raw, Sequence) and not isinstance(raw, str):
-        valid = tuple(t for t in raw if t in UI_TASK_TYPES)
+        valid = tuple(t for t in raw if t in ALL_UI_TASK_TYPES)
         if valid:
             return valid  # type: ignore[return-value]
     return UI_TASK_TYPES
@@ -370,12 +384,147 @@ def _generate_ui_rows(
     return rows, stats
 
 
+def _generate_dashboard_rows(
+    spec: SynthSpec,
+    doc_ids: Sequence[str],
+    split_map: Mapping[str, str],
+    *,
+    seed_offset: int = 0,
+) -> tuple[list[SynthRow], QualityStats]:
+    extra = spec.extra or {}
+    questions_per_dashboard = max(1, int(extra.get("questions_per_dashboard", 3)))
+    raw_qa_types = extra.get("qa_types")
+    qa_types_filter = (
+        list(raw_qa_types)
+        if isinstance(raw_qa_types, Sequence) and not isinstance(raw_qa_types, str)
+        else None
+    )
+    vp_w = int(extra.get("viewport_width", DASHBOARD_WIDTH))
+    vp_h = int(extra.get("viewport_height", DASHBOARD_HEIGHT))
+
+    stats = QualityStats()
+    rows: list[SynthRow] = []
+
+    for i, doc_id in enumerate(doc_ids):
+        split = split_map[doc_id]
+
+        def _gen(
+            seed: int,
+            *,
+            _split: str = split,
+        ) -> tuple[RenderedDashboard | None, list[ChartQA], list[str], str | None]:
+            dash = generate_dashboard_spec(
+                spec,
+                seed=seed,
+                split=_split,
+                viewport_width=vp_w,
+                viewport_height=vp_h,
+            )
+            qas = generate_dashboard_qa(
+                dash,
+                seed=seed ^ 0x3A4B5C6D,
+                qa_types=qa_types_filter,
+                max_questions=questions_per_dashboard,
+            )
+            rendered_dash, err = render_dashboard(dash, seed=seed & 0xFFFFFFFF)
+            if rendered_dash is None:
+                return None, qas, [], err or "dashboard_render_failed"
+            ok_png, png_err, _w, _h = _check_png_non_blank(rendered_dash.png)
+            if not ok_png:
+                return None, qas, [], png_err or "invalid_png"
+            gt_for_critic = {
+                **rendered_dash.ground_truth,
+                "qa_pairs": [
+                    {
+                        "qa_type": q.qa_type,
+                        "reference": q.reference,
+                        "verifier_id": q.verifier_id,
+                        "kind": q.kind,
+                        "evidence_panels": list(q.evidence_panels),
+                        "metadata": dict(q.metadata),
+                    }
+                    for q in qas
+                ],
+            }
+            critic_issues = critique_vqa(gt_for_critic)
+            return rendered_dash, qas, critic_issues, None
+
+        def _check(
+            cand: tuple[RenderedDashboard | None, list[ChartQA], list[str], str | None],
+        ) -> QualityGateResult:
+            rendered_dash, qas, critic_issues, err = cand
+            if rendered_dash is None or err is not None:
+                return QualityGateResult.reject(err or "dashboard_render_failed")
+            if not qas:
+                return QualityGateResult.reject("no_valid_qa")
+            if critic_issues:
+                return QualityGateResult.reject(f"vqa_critic:{critic_issues[0]}")
+            return QualityGateResult.ok(
+                width=rendered_dash.image_width,
+                height=rendered_dash.image_height,
+                panel_count=len(rendered_dash.spec.panels),
+                qa_count=len(qas),
+            )
+
+        accepted, _res, stats = run_with_rejection_sampling(
+            _gen,
+            _check,
+            base_seed=spec.task_seed(seed_offset + i),
+            max_retries=3,
+            stats=stats,
+        )
+        if accepted is None:
+            continue
+
+        rendered_dash, qas, _issues, _err = accepted
+        assert rendered_dash is not None
+        base_meta = {
+            "domain": "dashboard",
+            "palette_id": rendered_dash.spec.palette_id,
+            "panel_count": len(rendered_dash.spec.panels),
+            "image_width": rendered_dash.image_width,
+            "image_height": rendered_dash.image_height,
+        }
+        for q_idx, qa in enumerate(qas):
+            meta = {**base_meta, **qa.metadata}
+            labels = {
+                "domain": "dashboard",
+                "palette_id": rendered_dash.spec.palette_id,
+                "qa_type": qa.qa_type,
+                "difficulty": spec.difficulty,
+            }
+            rows.append(
+                SynthRow(
+                    row_key=f"dashboard:{doc_id}:{q_idx}",
+                    doc_id=doc_id,
+                    split=split,
+                    family=f"dashboard_{qa.qa_type}",
+                    language=spec.languages[0],
+                    script="Latn",
+                    prompt=qa.prompt,
+                    reference_json=json.dumps(qa.reference),
+                    kind=qa.kind,
+                    verifier_id=qa.verifier_id,
+                    error_unit="",
+                    labels_json=json.dumps(labels, sort_keys=True),
+                    metadata_json=json.dumps(meta, sort_keys=True),
+                    media_kind="image",
+                    media_bytes=rendered_dash.png,
+                    media_mime="image/png",
+                    sample_rate=None,
+                )
+            )
+
+    return rows, stats
+
+
 def generate_multimodal_rows(spec: SynthSpec) -> tuple[list[SynthRow], QualityStats]:
     """Generate deterministic ``SynthRow`` records and ``QualityStats`` for a multimodal spec.
 
     Supported ``spec.domain`` values:
-    * ``"charts"``: Pure-SVG charts across all 7 chart types with exact data-table Q&A.
-    * ``"ui"``: Deterministic web UI screens with DOM GT readback (fields, layout, action MCQ).
+    * ``"charts"``: Pure-SVG charts across all 12 chart types with exact data-table Q&A.
+    * ``"dashboard"``: Dense 1440x900 6-panel BI dashboards with multi-hop & footnote Q&A.
+    * ``"ui"``: Deterministic web UI screens with DOM GT readback (fields, layout, action MCQ, grounding).
     * ``"mixed"``: Combined charts + UI screens sharing joint document-level split planning.
     * ``"design_briefs"``: Seeded DesignWorld design tasks reusing ``designworld.pack``.
     * ``"watercolour_briefs"``: Seeded Watercolour painting briefs reusing ``watercolour.pack``.
@@ -396,6 +545,11 @@ def generate_multimodal_rows(spec: SynthSpec) -> tuple[list[SynthRow], QualitySt
         doc_ids = [f"chart_doc_{i:04d}" for i in range(spec.count)]
         split_map = plan_doc_splits(doc_ids, spec.splits, seed=spec.seed)
         return _generate_chart_rows(spec, doc_ids, split_map, seed_offset=0)
+
+    if domain == "dashboard":
+        doc_ids = [f"dash_doc_{i:04d}" for i in range(spec.count)]
+        split_map = plan_doc_splits(doc_ids, spec.splits, seed=spec.seed)
+        return _generate_dashboard_rows(spec, doc_ids, split_map, seed_offset=0)
 
     if domain == "ui":
         doc_ids = [f"ui_doc_{i:04d}" for i in range(spec.count)]
@@ -553,9 +707,9 @@ def _render_html_with_optional_renderer(
         raise TypeError(
             f"renderer must be ChromiumPagePool, callable, or None; got {type(renderer).__name__}"
         )
-    if width < 500:
-        # Headless Chrome enforces a ~500px minimum OS window width unless CDP device
-        # metrics override is applied; ChromiumPagePool sets exact mobile device metrics.
+    if width < 500 or width >= 1400:
+        # Headless Chrome enforces OS window size limits / window chrome height unless CDP
+        # device metrics override is applied; ChromiumPagePool sets exact viewport dimensions.
         with ChromiumPagePool() as pool:
             return pool.render_page(
                 html,
@@ -626,16 +780,9 @@ def _apply_html_visual_mutations(
                 raise ValueError(
                     "multimodal visual mutation 'dual_axis_trap' is only supported for chart visuals"
                 )
-            # Inject a subtle right-side secondary axis scale banner inside the chart container.
+            # Dual-axis charts render a real independent right-hand SVG Y-axis (never a fake HTML badge).
             scale_factor = float(params.get("secondary_scale", 10.0))
-            body_overlays.append(
-                '<div class="alk-dual-axis-badge" style="'
-                "position:fixed;top:10px;right:12px;padding:4px 8px;border:1px solid #94a3b8;"
-                'background:rgba(255,255,255,0.92);color:#334155;font-size:11px;font-family:sans-serif;z-index:50;">'
-                f"Right Axis: Index x{scale_factor:g}"
-                "</div>"
-            )
-            applied.append({"operator": op, "secondary_scale": scale_factor})
+            applied.append({"operator": op, "secondary_scale": scale_factor, "svg_dual_axis": True})
         elif op == "mobile_viewport":
             css_snippets.append("body { overflow-x: hidden; }")
             applied.append({"operator": op, **params})
@@ -667,12 +814,23 @@ def materialize_visual(
     split: str = "train",
     renderer: Any = None,
 ) -> MaterializationResult:
-    """Materialize a single Multimodal VQA scenario (charts, UI, design/watercolour brief, or custom HTML)."""
-    parsed = (
-        spec
-        if isinstance(spec, VisualMaterializationSpec)
-        else VisualMaterializationSpec.model_validate(spec)
-    )
+    """Materialize a single Multimodal VQA scenario (charts, dashboard, UI, briefs, or custom HTML)."""
+    is_dashboard_request = False
+    if isinstance(spec, Mapping) and str(spec.get("domain") or "").strip().lower() == "dashboard":
+        coerced = dict(spec)
+        coerced["domain"] = "charts"
+        coerced.setdefault("chart_type", "dashboard")
+        parsed = VisualMaterializationSpec.model_validate(coerced)
+        is_dashboard_request = True
+    else:
+        parsed = (
+            spec
+            if isinstance(spec, VisualMaterializationSpec)
+            else VisualMaterializationSpec.model_validate(spec)
+        )
+        if parsed.chart_type == "dashboard" or bool((parsed.extra or {}).get("dashboard")):
+            is_dashboard_request = True
+
     eff_split = str(split or "train").strip().lower() or "train"
     if eff_split in ("val", "dev"):
         eff_split = "validation"
@@ -686,6 +844,140 @@ def materialize_visual(
             f"(supported: {', '.join(SUPPORTED_VISUAL_MUTATIONS)})"
         )
     is_mobile = "mobile_viewport" in mut_ops
+
+    if is_dashboard_request:
+        vp_w = int(parsed.viewport_width or parsed.width or DASHBOARD_WIDTH)
+        vp_h = int(parsed.viewport_height or parsed.height or DASHBOARD_HEIGHT)
+        synth_spec = SynthSpec(
+            modality="multimodal_vqa",
+            domain="dashboard",
+            count=1,
+            seed=int(seed),
+            languages=[parsed.language],
+            difficulty=parsed.difficulty,
+            field_schema=dict(parsed.field_schema),
+            extra=dict(parsed.extra),
+        )
+        dash = generate_dashboard_spec(
+            synth_spec,
+            seed=int(seed),
+            split=eff_split,
+            viewport_width=vp_w,
+            viewport_height=vp_h,
+        )
+        qas = generate_dashboard_qa(
+            dash,
+            seed=int(seed) ^ 0x3A4B5C6D,
+            qa_types=parsed.qa_types,
+            max_questions=int((parsed.extra or {}).get("max_questions", 3)),
+        )
+        rendered_dash, dash_err = render_dashboard(
+            dash,
+            seed=int(seed) & 0xFFFFFFFF,
+            renderer=renderer,
+        )
+        if rendered_dash is None:
+            raise RuntimeError(f"dashboard render failed: {dash_err}")
+        ok_png, png_err, png_w, png_h = _check_png_non_blank(rendered_dash.png)
+        primary_qa = qas[0] if qas else None
+        verifier_id = primary_qa.verifier_id if primary_qa is not None else "numeric_answer.v1"
+        prompt = parsed.prompt or (
+            primary_qa.prompt if primary_qa is not None else f"Analyze dashboard: {dash.title}"
+        )
+        dash_tasks_payload = [
+            {
+                "task_id": f"dq{idx}_{q.qa_type}",
+                "qa_type": q.qa_type,
+                "prompt": q.prompt,
+                "expected": q.reference,
+                "reference": q.reference,
+                "kind": q.kind,
+                "verifier_id": q.verifier_id,
+                "abs_tol": q.metadata.get("abs_tol"),
+                "rel_tol": q.metadata.get("rel_tol"),
+                "unit": q.metadata.get("unit"),
+                "evidence_panels": list(q.evidence_panels),
+                "required": True,
+                "metadata": dict(q.metadata),
+            }
+            for idx, q in enumerate(qas)
+        ]
+        gt: dict[str, Any] = {
+            **rendered_dash.ground_truth,
+            "reference": primary_qa.reference if primary_qa is not None else None,
+            "tasks": dash_tasks_payload,
+            "qa_pairs": [
+                {
+                    "qa_type": q.qa_type,
+                    "prompt": q.prompt,
+                    "reference": q.reference,
+                    "verifier_id": q.verifier_id,
+                    "evidence_panels": list(q.evidence_panels),
+                }
+                for q in qas
+            ],
+            "mutations_applied": [],
+            "verifier_id": verifier_id,
+        }
+        if primary_qa is not None:
+            p_vc: dict[str, Any] = {}
+            for tol_key in ("abs_tol", "rel_tol", "unit"):
+                if primary_qa.metadata.get(tol_key) is not None:
+                    p_vc[tol_key] = primary_qa.metadata[tol_key]
+            if p_vc:
+                gt["verifier_config"] = p_vc
+                for k, v in p_vc.items():
+                    gt[k] = v
+        critic_issues = critique_vqa(gt)
+        gt["critic_issues"] = critic_issues
+        passed = bool(ok_png and primary_qa is not None and not critic_issues)
+        return MaterializationResult(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=rendered_dash.png,
+            sample_rate=None,
+            ground_truth=gt,
+            prompt=prompt,
+            verifier_id=verifier_id,
+            quality={
+                "passed": passed,
+                "gate_results": [
+                    {
+                        "gate": "png_non_blank",
+                        "passed": bool(ok_png),
+                        "reason": png_err,
+                        "metrics": {"width": png_w, "height": png_h},
+                    },
+                    {
+                        "gate": "vqa_critic",
+                        "passed": len(critic_issues) == 0,
+                        "reason": critic_issues[0] if critic_issues else None,
+                        "metrics": {
+                            "panel_count": len(dash.panels),
+                            "issue_count": len(critic_issues),
+                        },
+                    },
+                ],
+            },
+            digest=compute_materialization_digest(
+                media_kind="image",
+                media_mime="image/png",
+                media_bytes=rendered_dash.png,
+                sample_rate=None,
+                ground_truth=gt,
+                prompt=prompt,
+                verifier_id=verifier_id,
+            ),
+            metadata={
+                "domain": "dashboard",
+                "split": eff_split,
+                "palette_id": dash.palette_id,
+                "panel_count": len(dash.panels),
+                "image_width": png_w,
+                "image_height": png_h,
+                "seed": int(seed),
+            },
+        )
 
     domain = parsed.domain
     if domain in ("design_brief", "design_briefs"):
@@ -905,18 +1197,35 @@ def materialize_visual(
         )
 
     if domain == "ui":
+        extra_ui = dict(parsed.extra)
+        raw_skin = extra_ui.get("skin") or extra_ui.get("saas_skin")
+        if parsed.screen_type in SAAS_SKINS and not raw_skin:
+            raw_skin = parsed.screen_type
         screen_type: ScreenType = (
             parsed.screen_type  # type: ignore[assignment]
             if parsed.screen_type in SCREEN_TYPES
             else SCREEN_TYPES[int(seed) % len(SCREEN_TYPES)]
         )
         ui_task_types = (
-            tuple(t for t in parsed.ui_task_types if t in UI_TASK_TYPES)
+            tuple(t for t in parsed.ui_task_types if t in ALL_UI_TASK_TYPES)
             if parsed.ui_task_types
             else UI_TASK_TYPES
         )
-        vp_w = int(parsed.viewport_width or parsed.width or (390 if is_mobile else 1280))
-        vp_h = int(parsed.viewport_height or parsed.height or (844 if is_mobile else 840))
+        vp_preset = extra_ui.get("viewport_preset")
+        if vp_preset in UI_VIEWPORT_PRESETS:
+            def_w, def_h = UI_VIEWPORT_PRESETS[vp_preset]
+        elif raw_skin and not is_mobile:
+            def_w, def_h = UI_VIEWPORT_PRESETS["desktop_1440"]
+        elif is_mobile:
+            def_w, def_h = (390, 844)
+        else:
+            def_w, def_h = (1280, 840)
+        vp_w = int(parsed.viewport_width or parsed.width or def_w)
+        vp_h = int(parsed.viewport_height or parsed.height or def_h)
+        if raw_skin:
+            extra_ui["skin"] = raw_skin
+            if is_mobile and "viewport_preset" not in extra_ui:
+                extra_ui["viewport_preset"] = "mobile_375"
         synth_spec = SynthSpec(
             modality="multimodal_vqa",
             domain="ui",
@@ -925,7 +1234,7 @@ def materialize_visual(
             languages=[parsed.language],
             difficulty=parsed.difficulty,
             field_schema=dict(parsed.field_schema),
-            extra=dict(parsed.extra),
+            extra=extra_ui,
         )
         screen = generate_ui_screen_spec(synth_spec, seed=int(seed), split=eff_split, screen_type=screen_type)
         mutated_html, applied_muts = _apply_html_visual_mutations(screen.html, mut_dicts, is_chart=False)
@@ -944,6 +1253,9 @@ def materialize_visual(
         )
         # Mobile viewport intentionally narrows layouts and may wrap/scroll; allow if PNG + DOM GT valid.
         effective_ok = bool(ok_png and (ok_ui or (is_mobile and readback is not None)))
+        grounding_info = extract_ui_grounding_targets(
+            readback, image_width=png_w or vp_w, image_height=png_h or vp_h
+        )
         tasks = build_ui_tasks(
             screen,
             image_width=png_w or vp_w,
@@ -987,11 +1299,18 @@ def materialize_visual(
             "fields": dict(screen.fields),
             "field_types": dict(screen.field_types),
             "layout_regions": regions or [],
+            "interactive_elements": grounding_info["interactive_elements"],
+            "grounding_targets": grounding_info["clickable_targets"],
+            "occluded_targets": grounding_info["occluded_targets"],
+            "excluded_occluded_ids": grounding_info["excluded_occluded_ids"],
+            "excluded_disabled_ids": grounding_info["excluded_disabled_ids"],
             "primary_reference": primary_task.reference if primary_task is not None else dict(screen.fields),
             "tasks": ui_tasks_payload,
             "mutations_applied": applied_muts,
             "verifier_id": verifier_id,
         }
+        critic_issues = critique_vqa(gt)
+        gt["critic_issues"] = critic_issues
         return MaterializationResult(
             media_kind="image",
             media_mime="image/png",
@@ -1001,10 +1320,11 @@ def materialize_visual(
             prompt=prompt,
             verifier_id=verifier_id,
             quality={
-                "passed": effective_ok and bool(tasks),
+                "passed": effective_ok and bool(tasks) and not critic_issues,
                 "gate_results": [
                     {"gate": "png_non_blank", "passed": bool(ok_png), "reason": png_err, "metrics": {"width": png_w, "height": png_h}},
                     {"gate": "ui_dom_readback", "passed": effective_ok, "reason": None if effective_ok else ui_err, "metrics": {"regions": len(regions or ())}},
+                    {"gate": "vqa_critic", "passed": len(critic_issues) == 0, "reason": critic_issues[0] if critic_issues else None, "metrics": {"issue_count": len(critic_issues)}},
                 ],
             },
             digest=compute_materialization_digest(
@@ -1019,6 +1339,7 @@ def materialize_visual(
             metadata={
                 "domain": "ui",
                 "screen_type": screen.screen_type,
+                "skin": screen.skin,
                 "theme_id": screen.theme_id,
                 "split": eff_split,
                 "image_width": png_w,
@@ -1040,11 +1361,14 @@ def materialize_visual(
             "LATAM Retail",
             "Partner Indirect",
         ]
-    chart_type: ChartType = (
-        parsed.chart_type  # type: ignore[assignment]
-        if parsed.chart_type in CHART_TYPES
-        else ("grouped_bar" if "dense_legend" in mut_ops else CHART_TYPES[int(seed) % len(CHART_TYPES)])
-    )
+    if "dual_axis_trap" in mut_ops:
+        chart_type: ChartType = "dual_axis"
+    elif parsed.chart_type in CHART_TYPES:
+        chart_type = parsed.chart_type  # type: ignore[assignment]
+    elif "dense_legend" in mut_ops:
+        chart_type = "grouped_bar"
+    else:
+        chart_type = CHART_TYPES[int(seed) % len(CHART_TYPES)]
     svg_w = int(parsed.width or (370 if is_mobile else 960))
     svg_h = int(parsed.height or (520 if is_mobile else 560))
     vp_w = int(parsed.viewport_width or (390 if is_mobile else 1024))
@@ -1079,6 +1403,7 @@ def materialize_visual(
         renderer=renderer,
     )
     ok_png, png_err, png_w, png_h = _check_png_non_blank(rendered_page.png)
+    mark_geom = compute_chart_mark_geometry(chart, width=svg_w, height=svg_h)
     primary_qa = qas[0] if qas else None
     verifier_id = primary_qa.verifier_id if primary_qa is not None else "numeric_answer.v1"
     prompt = parsed.prompt or (primary_qa.prompt if primary_qa is not None else f"Analyze the chart: {chart.title}")
@@ -1124,21 +1449,43 @@ def materialize_visual(
             }
         )
 
-    gt: dict[str, Any] = {
+    gt = {
         "title": chart.title,
         "categories": list(chart.categories),
         "series": [{"name": s.name, "values": list(s.values)} for s in chart.series],
+        "marks": mark_geom["marks"],
+        "label_boxes": mark_geom["label_boxes"],
+        "min_text_px": mark_geom["min_font_px"],
         "reference": primary_qa.reference if primary_qa is not None else None,
         "qa_pairs": qa_pairs_payload,
         "tasks": chart_tasks_payload,
         "mutations_applied": applied_muts,
         "verifier_id": verifier_id,
     }
+    if chart.secondary_y_label:
+        gt["secondary_y_label"] = chart.secondary_y_label
+        gt["secondary_unit"] = chart.secondary_unit
+        gt["secondary_series_indices"] = list(chart.secondary_series_indices)
+    if chart.waterfall_cumulative:
+        gt["waterfall_roles"] = list(chart.waterfall_roles)
+        gt["waterfall_cumulative"] = list(chart.waterfall_cumulative)
+    if chart.regression_stats:
+        gt["regression_stats"] = dict(chart.regression_stats)
+    if chart.event_annotations:
+        gt["event_annotations"] = [dict(e) for e in chart.event_annotations]
+    if chart.regime_bands:
+        gt["regime_bands"] = [dict(b) for b in chart.regime_bands]
     if primary_verifier_config:
         gt["verifier_config"] = dict(primary_verifier_config)
         for tol_key, tol_val in primary_verifier_config.items():
             gt[tol_key] = tol_val
-    passed = bool(ok_png and not rendered_page.errors and primary_qa is not None)
+    # Skip label-collision critic failure only when the user explicitly injected overlapping_labels stress.
+    critic_gt = dict(gt)
+    if "overlapping_labels" in mut_ops:
+        critic_gt.pop("label_boxes", None)
+    critic_issues = critique_vqa(critic_gt)
+    gt["critic_issues"] = critic_issues
+    passed = bool(ok_png and not rendered_page.errors and primary_qa is not None and not critic_issues)
     chart_meta: dict[str, Any] = {
         "domain": "charts",
         "split": eff_split,
@@ -1164,6 +1511,7 @@ def materialize_visual(
             "gate_results": [
                 {"gate": "png_non_blank", "passed": bool(ok_png), "reason": png_err, "metrics": {"width": png_w, "height": png_h}},
                 {"gate": "chart_qa_generated", "passed": primary_qa is not None, "reason": None if primary_qa is not None else "no_valid_qa", "metrics": {"qa_count": len(qas)}},
+                {"gate": "vqa_critic", "passed": len(critic_issues) == 0, "reason": critic_issues[0] if critic_issues else None, "metrics": {"issue_count": len(critic_issues)}},
             ],
         },
         digest=compute_materialization_digest(

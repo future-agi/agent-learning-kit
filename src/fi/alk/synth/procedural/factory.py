@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import inspect
 import json
 import math
 import secrets
 import shutil
-import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +28,7 @@ from ..spec import SynthDifficulty, SynthSpec
 DIFFICULTY_TIERS: tuple[str, ...] = ("easy", "medium", "hard")
 VALID_DIFFICULTIES: frozenset[str] = frozenset({"easy", "medium", "hard", "mixed"})
 SUPPORTED_PROCEDURAL_DOMAINS: frozenset[str] = frozenset(
-    {"portsim", "airops", "wordle", "cards", "card_arithmetic"}
+    {"portsim", "airops", "wordle", "cards", "card_arithmetic", "sqlfix"}
 )
 PROCEDURAL_DOMAIN_PARAMETERS: dict[str, frozenset[str]] = {
     "portsim": frozenset(
@@ -40,7 +38,13 @@ PROCEDURAL_DOMAIN_PARAMETERS: dict[str, frozenset[str]] = {
             "vessels",
             "congestion",
             "storm_windows",
+            "crane_breakdown",
+            "crane_pool",
+            "closed_blocks",
+            "berth_closure",
             "urgent_cargo",
+            "priority_diversion",
+            "tight_turnaround",
             "time_limit",
             "workers",
         }
@@ -49,6 +53,7 @@ PROCEDURAL_DOMAIN_PARAMETERS: dict[str, frozenset[str]] = {
         {
             "capacity_drop",
             "delay_scale",
+            "crew_timeout",
             "time_limit",
             "step",
         }
@@ -56,6 +61,10 @@ PROCEDURAL_DOMAIN_PARAMETERS: dict[str, frozenset[str]] = {
     "wordle": frozenset(
         {
             "target_word",
+            "hard_mode",
+            "enforce_dictionary",
+            "adversarial",
+            "reward_shape",
         }
     ),
     "cards": frozenset(
@@ -63,6 +72,7 @@ PROCEDURAL_DOMAIN_PARAMETERS: dict[str, frozenset[str]] = {
             "level",
             "n_cards",
             "solver_time_limit",
+            "reward_shape",
         }
     ),
     "card_arithmetic": frozenset(
@@ -70,19 +80,27 @@ PROCEDURAL_DOMAIN_PARAMETERS: dict[str, frozenset[str]] = {
             "level",
             "n_cards",
             "solver_time_limit",
+            "reward_shape",
+        }
+    ),
+    "sqlfix": frozenset(
+        {
+            "bug_class",
+            "order_sensitive",
+            "accept_json_rows",
         }
     ),
 }
 PROCEDURAL_SPLIT_RULE = "synthetic-procedural-split-v1"
 PROCEDURAL_UPSTREAM_REVISION = "alk-synth-procedural-v1"
 _MIN_SEAL_SECRET_BYTES = 16
-_PORTSIM_URGENT_LOCK = threading.Lock()
 _VALID_PROCEDURAL_VERIFIER_IDS: frozenset[str] = frozenset(
     {
         "portsim_berth.v1",
         "airops_recovery.v1",
         "wordle_exact.v1",
         "card_arithmetic.v1",
+        "sqlfix_result.v1",
     }
 )
 
@@ -317,9 +335,8 @@ def build_procedural_env(
     eff_secret = resolve_seal_secret(seal_secret)
     extra = dict(spec.extra)
     if domain_key == "portsim":
-        from . import portsim as portsim_mod  # noqa: PLC0415
+        from .portsim import generate_portsim_tasks  # noqa: PLC0415
 
-        gen_fn = portsim_mod.generate_portsim_tasks
         portsim_kwargs = _extract_extra_kwargs(
             extra,
             (
@@ -327,57 +344,25 @@ def build_procedural_env(
                 "vessels",
                 "congestion",
                 "storm_windows",
+                "crane_breakdown",
+                "crane_pool",
+                "closed_blocks",
+                "berth_closure",
                 "urgent_cargo",
+                "priority_diversion",
+                "tight_turnaround",
                 "time_limit",
                 "workers",
             ),
         )
-        sig_params = inspect.signature(gen_fn).parameters
-        accepts_urgent = "urgent_cargo" in sig_params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        batch = generate_portsim_tasks(
+            spec.count,
+            seed=spec.seed,
+            difficulty=spec.difficulty,
+            splits=spec.splits,
+            seal_secret=eff_secret,
+            **portsim_kwargs,
         )
-        if "urgent_cargo" in portsim_kwargs and not accepts_urgent:
-            urgent_flag = bool(portsim_kwargs.pop("urgent_cargo"))
-            if urgent_flag:
-                with _PORTSIM_URGENT_LOCK:
-                    orig_builder = portsim_mod.build_procedural_portsim_task
-
-                    def _urgent_builder(*args: Any, **kwargs: Any) -> Any:
-                        built = orig_builder(*args, **kwargs)
-                        if built.ships:
-                            built.ships[0].weight = max(int(built.ships[0].weight), 4)
-                        return built
-
-                    portsim_mod.build_procedural_portsim_task = _urgent_builder  # type: ignore[assignment]
-                    try:
-                        batch = gen_fn(
-                            spec.count,
-                            seed=spec.seed,
-                            difficulty=spec.difficulty,
-                            splits=spec.splits,
-                            seal_secret=eff_secret,
-                            **portsim_kwargs,
-                        )
-                    finally:
-                        portsim_mod.build_procedural_portsim_task = orig_builder  # type: ignore[assignment]
-            else:
-                batch = gen_fn(
-                    spec.count,
-                    seed=spec.seed,
-                    difficulty=spec.difficulty,
-                    splits=spec.splits,
-                    seal_secret=eff_secret,
-                    **portsim_kwargs,
-                )
-        else:
-            batch = gen_fn(
-                spec.count,
-                seed=spec.seed,
-                difficulty=spec.difficulty,
-                splits=spec.splits,
-                seal_secret=eff_secret,
-                **portsim_kwargs,
-            )
     elif domain_key == "airops":
         from .airops import generate_airops_tasks  # noqa: PLC0415
 
@@ -389,7 +374,7 @@ def build_procedural_env(
             seal_secret=eff_secret,
             **_extract_extra_kwargs(
                 extra,
-                ("capacity_drop", "delay_scale", "time_limit", "step"),
+                ("capacity_drop", "delay_scale", "crew_timeout", "time_limit", "step"),
             ),
         )
     elif domain_key == "wordle":
@@ -401,7 +386,21 @@ def build_procedural_env(
             difficulty=spec.difficulty,
             splits=spec.splits,
             seal_secret=eff_secret,
-            **_extract_extra_kwargs(extra, ("reward_shape",)),
+            **_extract_extra_kwargs(
+                extra,
+                ("reward_shape", "hard_mode", "enforce_dictionary", "adversarial"),
+            ),
+        )
+    elif domain_key == "sqlfix":
+        from .sqlfix import generate_sqlfix_tasks  # noqa: PLC0415
+
+        batch = generate_sqlfix_tasks(
+            spec.count,
+            seed=spec.seed,
+            difficulty=spec.difficulty,
+            splits=spec.splits,
+            seal_secret=eff_secret,
+            **_extract_extra_kwargs(extra, ("bug_class", "order_sensitive")),
         )
     else:
         from .cards import generate_card_tasks  # noqa: PLC0415
@@ -413,7 +412,7 @@ def build_procedural_env(
             splits=spec.splits,
             seal_secret=eff_secret,
             **_extract_extra_kwargs(
-                extra, ("n_cards", "reward_shape", "solver_time_limit")
+                extra, ("level", "n_cards", "reward_shape", "solver_time_limit")
             ),
         )
 
@@ -572,6 +571,17 @@ def _validate_procedural_materialization_gate(
             reasons.append("missing_world_init")
         if not isinstance(ground_truth.get("verifier_payload"), Mapping) or not ground_truth.get("verifier_payload"):
             reasons.append("missing_verifier_payload")
+    elif norm_domain == "sqlfix":
+        for req_key in ("ddl_sql", "seed_sql", "buggy_sql", "oracle_sql"):
+            val = ground_truth.get(req_key)
+            if not isinstance(val, str) or not val.strip():
+                reasons.append(f"missing_{req_key}")
+        exp_cols = ground_truth.get("expected_columns")
+        exp_rows = ground_truth.get("expected_rows")
+        if not isinstance(exp_cols, Sequence) or isinstance(exp_cols, (str, bytes)) or not exp_cols:
+            reasons.append("invalid_expected_columns")
+        if not isinstance(exp_rows, Sequence) or isinstance(exp_rows, (str, bytes)) or not exp_rows:
+            reasons.append("invalid_expected_rows")
 
     passed = len(reasons) == 0
     return {
@@ -592,28 +602,44 @@ def materialize_task(
     seed: int,
     split: str = "train",
 ) -> MaterializationResult:
-    """Materialize a single certified procedural task (portsim, airops, wordle, or cards).
+    """Materialize a single certified procedural task (portsim, airops, wordle, cards, or sqlfix).
 
     Produces a deterministic task instance, runs the domain's exact solver/certificate
-    verifier (CP-SAT / HiGHS / greedy Wordle / rational Cards solver), and returns a
-    :class:`MaterializationResult` with ``media_kind='none'`` and ``sha256:...`` digest.
+    verifier (CP-SAT / HiGHS / greedy Wordle / rational Cards solver / SQLite oracle),
+    and returns a :class:`MaterializationResult` with ``media_kind='none'`` and
+    ``sha256:...`` digest.
     """
-    parsed = (
-        spec
-        if isinstance(spec, ProceduralTaskMaterializationSpec)
-        else ProceduralTaskMaterializationSpec.model_validate(spec)
-    )
+    if isinstance(spec, Mapping) and str(spec.get("domain") or "").strip().lower() == "sqlfix":
+        raw_d = dict(spec)
+        domain = "sqlfix"
+        raw_tier = str(raw_d.get("difficulty_tier") or raw_d.get("difficulty") or "medium").strip().lower()
+        difficulty_tier = raw_tier if raw_tier in VALID_DIFFICULTIES else "medium"
+        params = dict(raw_d.get("parameters") or {})
+        parsed_task_id = raw_d.get("task_id")
+        parsed_prompt = raw_d.get("prompt")
+        parsed_brief = raw_d.get("operational_brief")
+    else:
+        parsed = (
+            spec
+            if isinstance(spec, ProceduralTaskMaterializationSpec)
+            else ProceduralTaskMaterializationSpec.model_validate(spec)
+        )
+        domain = parsed.domain
+        difficulty_tier = parsed.difficulty_tier
+        params = dict(parsed.parameters or {})
+        parsed_task_id = parsed.task_id
+        parsed_prompt = parsed.prompt
+        parsed_brief = parsed.operational_brief
+
     eff_split = str(split or "train").strip().lower() or "train"
     if eff_split in ("val", "dev"):
         eff_split = "validation"
 
-    domain = parsed.domain
     tier = (
         ("easy", "medium", "hard")[int(seed) % 3]
-        if parsed.difficulty_tier == "mixed"
-        else parsed.difficulty_tier
+        if difficulty_tier == "mixed"
+        else difficulty_tier
     )
-    params = dict(parsed.parameters or {})
     allowed_params = PROCEDURAL_DOMAIN_PARAMETERS.get(domain)
     if allowed_params is None:
         raise ValueError(
@@ -626,7 +652,7 @@ def materialize_task(
             f"unknown procedural_sim parameter(s) for domain {domain!r}: "
             f"{', '.join(unknown_params)} (allowed: {', '.join(sorted(allowed_params))})"
         )
-    task_id = parsed.task_id or f"{domain}-{tier}-{int(seed) & 0xFFFFFFFF:08x}"
+    task_id = parsed_task_id or f"{domain}-{tier}-{int(seed) & 0xFFFFFFFF:08x}"
 
     if domain == "portsim":
         from ...bench.runners.discrete_event import portsim_pack_entry_to_task_pair  # noqa: PLC0415
@@ -649,7 +675,13 @@ def materialize_task(
         vessels = params.get("vessels")
         congestion = params.get("congestion")
         storm_windows = params.get("storm_windows")
-        urgent_cargo = bool(params.get("urgent_cargo", False))
+        crane_breakdown = params.get("crane_breakdown")
+        crane_pool = params.get("crane_pool")
+        closed_blocks = params.get("closed_blocks")
+        berth_closure = params.get("berth_closure")
+        urgent_cargo = params.get("urgent_cargo", False)
+        priority_diversion = params.get("priority_diversion", False)
+        tight_turnaround = params.get("tight_turnaround", False)
         time_limit = float(params.get("time_limit", 30.0))
         workers = int(params.get("workers", 1))
 
@@ -663,10 +695,14 @@ def materialize_task(
             vessels=vessels,
             congestion=congestion,
             storm_windows=storm_windows,
+            crane_breakdown=crane_breakdown,
+            crane_pool=int(crane_pool) if crane_pool is not None else None,
+            closed_blocks=closed_blocks,
+            berth_closure=berth_closure,
+            urgent_cargo=urgent_cargo,
+            priority_diversion=priority_diversion,
+            tight_turnaround=tight_turnaround,
         )
-        if urgent_cargo and task.ships:
-            # Elevate priority weight on earliest vessel(s) for urgent medical/priority cargo scenarios.
-            task.ships[0].weight = max(int(task.ships[0].weight), 4)
 
         ref = dict(_solve_portsim_task(task, time_limit=time_limit, workers=workers))
         ref["unavoidable_cost"] = int(unavoidable_cost(task))
@@ -688,7 +724,7 @@ def materialize_task(
             f"across discrete berths respecting {len(task.rules.get('no_moves') or ())} storm no-move "
             f"window(s) while minimizing weighted turnaround delay."
         )
-        prompt = parsed.prompt or parsed.operational_brief or default_brief
+        prompt = parsed_prompt or parsed_brief or default_brief
         ground_truth: dict[str, Any] = {
             "task_id": task_id,
             "domain": "portsim",
@@ -726,7 +762,9 @@ def materialize_task(
             "quay": quay_code,
             "vessels": len(task.ships),
             "storm_windows": len(task.rules.get("no_moves") or ()),
-            "urgent_cargo": urgent_cargo,
+            "crane_outages": len(task.rules.get("crane_outages") or ()),
+            "urgent_cargo": bool(urgent_cargo or priority_diversion),
+            "tight_turnaround": bool(tight_turnaround),
             "seed": int(seed),
         }
 
@@ -742,16 +780,19 @@ def materialize_task(
 
         cap_drop = params.get("capacity_drop")
         delay_scale = params.get("delay_scale")
+        crew_timeout = params.get("crew_timeout")
         time_limit = float(params.get("time_limit", 30.0))
-        step = int(params.get("step", 1))
+        raw_step = params.get("step")
+        step = int(raw_step) if raw_step is not None else (5 if tier == "hard" else 1)
         task = build_procedural_airops_task(
             task_id,
             split=eff_split,
             tier=tier,
             task_seed=int(seed),
             day_index=int(seed) % 365,
-            capacity_drop=int(cap_drop) if cap_drop is not None else None,
+            capacity_drop=cap_drop,
             delay_scale=float(delay_scale) if delay_scale is not None else None,
+            crew_timeout=crew_timeout,
         )
         anchor_sol, floor_sol = _solve_airops_task(task, time_limit=time_limit, step=step)
         greedy_obj = greedy_airops_objective(task)
@@ -773,7 +814,7 @@ def materialize_task(
             f"{len(task['tails'])} aircraft tails under airport arrival/departure capacity drops "
             "while minimizing passenger delay and cancellation cost."
         )
-        prompt = parsed.prompt or parsed.operational_brief or default_brief
+        prompt = parsed_prompt or parsed_brief or default_brief
         ground_truth = {
             "task_id": task_id,
             "domain": "airops",
@@ -809,6 +850,7 @@ def materialize_task(
             "difficulty_tier": tier,
             "flights": len(task["flights"]),
             "tails": len(task["tails"]),
+            "crew_timeout_count": len(task.get("crew_timeout_metadata") or ()),
             "seed": int(seed),
         }
 
@@ -817,30 +859,48 @@ def materialize_task(
 
         from ...bench.runners.game import WORDLE_MAX_GUESSES, WORDLE_WORD_LENGTH  # noqa: PLC0415
         from .wordle import (  # noqa: PLC0415
+            ADVERSARIAL_MIN_FAILURE_RATE,
+            greedy_hard_mode_failure_rate,
             load_enable5_words,
+            load_wordle_answer_words,
             partition_wordle_tiers,
+            select_adversarial_wordle_targets,
             solve_wordle_greedy,
             word_difficulty_score,
         )
 
-        vocab = load_enable5_words()
+        hard_mode = bool(params.get("hard_mode", tier == "hard"))
+        enforce_dictionary = bool(params.get("enforce_dictionary", True))
+        adversarial = bool(params.get("adversarial", tier == "hard"))
+        vocab = load_wordle_answer_words() if adversarial else load_enable5_words()
         buckets = partition_wordle_tiers()
         explicit_word = params.get("target_word")
         if explicit_word is not None and str(explicit_word).strip():
             target_word = str(explicit_word).strip().lower()
+        elif adversarial:
+            adv_entries = select_adversarial_wordle_targets(
+                min_failure_rate=ADVERSARIAL_MIN_FAILURE_RATE
+            )
+            rng = _random.Random(int(seed))
+            target_word = str(rng.choice(adv_entries)["word"]) if adv_entries else str(rng.choice(buckets["hard"]))
         else:
             pool = buckets[tier]
             rng = _random.Random(int(seed))
             target_word = str(rng.choice(pool))
 
-        guesses_used, greedy_solved = solve_wordle_greedy(target_word, vocab)
+        guesses_used, greedy_solved = solve_wordle_greedy(
+            target_word, vocab, hard_mode=hard_mode
+        )
+        hm_fail_rate = (
+            greedy_hard_mode_failure_rate(target_word) if hard_mode else None
+        )
         diff_score = word_difficulty_score(target_word)
         answer_sha256 = hashlib.sha256(target_word.encode("utf-8")).hexdigest()
         default_brief = (
             f"Play Wordle ({tier} tier)! Guess the secret {WORDLE_WORD_LENGTH}-letter English word "
             f"within {WORDLE_MAX_GUESSES} guesses using per-letter feedback."
         )
-        prompt = parsed.prompt or parsed.operational_brief or default_brief
+        prompt = parsed_prompt or parsed_brief or default_brief
         ground_truth = {
             "task_id": task_id,
             "domain": "wordle",
@@ -850,6 +910,9 @@ def materialize_task(
             "difficulty_score": diff_score,
             "greedy_guesses": guesses_used,
             "greedy_solved": greedy_solved,
+            "hard_mode": hard_mode,
+            "enforce_dictionary": enforce_dictionary,
+            "greedy_hard_mode_failure_rate": hm_fail_rate,
             "solver": "wordle-greedy-verifier",
             "verifier_id": "wordle_exact.v1",
         }
@@ -859,7 +922,11 @@ def materialize_task(
                 "gate": "wordle_valid_target",
                 "passed": valid_word,
                 "reason": None if valid_word else "invalid_wordle_word",
-                "metrics": {"difficulty_score": diff_score, "greedy_guesses": guesses_used},
+                "metrics": {
+                    "difficulty_score": diff_score,
+                    "greedy_guesses": guesses_used,
+                    "greedy_hard_mode_failure_rate": hm_fail_rate,
+                },
             }
         ]
         verifier_id = "wordle_exact.v1"
@@ -868,6 +935,67 @@ def materialize_task(
             "task_id": task_id,
             "split": eff_split,
             "difficulty_tier": tier,
+            "hard_mode": hard_mode,
+            "enforce_dictionary": enforce_dictionary,
+            "seed": int(seed),
+        }
+
+    elif domain == "sqlfix":
+        from .sqlfix import build_sqlfix_task  # noqa: PLC0415
+
+        bug_class_param = params.get("bug_class")
+        order_sensitive_param = params.get("order_sensitive")
+        accept_json_rows = bool(params.get("accept_json_rows", True))
+        built = build_sqlfix_task(
+            task_id,
+            split=eff_split,
+            tier=tier,
+            task_seed=int(seed),
+            bug_class=str(bug_class_param) if bug_class_param is not None else None,
+            order_sensitive=(
+                bool(order_sensitive_param)
+                if order_sensitive_param is not None
+                else None
+            ),
+        )
+        prompt = parsed_prompt or parsed_brief or built["prompt"]
+        ground_truth = {
+            "task_id": task_id,
+            "domain": "sqlfix",
+            "difficulty_tier": tier,
+            "bug_class": built["bug_class"],
+            "ddl_sql": built["ddl_sql"],
+            "seed_sql": built["seed_sql"],
+            "buggy_sql": built["buggy_sql"],
+            "oracle_sql": built["oracle_sql"],
+            "expected_columns": built["expected_columns"],
+            "expected_rows": built["expected_rows"],
+            "order_sensitive": built["order_sensitive"],
+            "accept_json_rows": accept_json_rows,
+            "buggy_baseline_score": built["buggy_baseline_score"],
+            "solver": "sqlite-oracle-exact",
+            "verifier_id": "sqlfix_result.v1",
+        }
+        gate_results = [
+            {
+                "gate": "sqlfix_oracle_verified",
+                "passed": bool(built["expected_rows"] and built["buggy_baseline_score"] < 1.0),
+                "reason": None,
+                "metrics": {
+                    "bug_class": built["bug_class"],
+                    "oracle_row_count": built["oracle_row_count"],
+                    "buggy_baseline_score": built["buggy_baseline_score"],
+                },
+            }
+        ]
+        verifier_id = "sqlfix_result.v1"
+        meta = {
+            "domain": "sqlfix",
+            "task_id": task_id,
+            "split": eff_split,
+            "difficulty_tier": tier,
+            "bug_class": built["bug_class"],
+            "order_sensitive": built["order_sensitive"],
             "seed": int(seed),
         }
 
@@ -875,15 +1003,21 @@ def materialize_task(
         import random as _random  # noqa: PLC0415
 
         from ...bench.runners._cards.expr import check, steps, to_text  # noqa: PLC0415
-        from ...bench.runners._cards.solver import solve  # noqa: PLC0415
+        from ...bench.runners._cards.solver import (  # noqa: PLC0415
+            count_solutions,
+            requires_fraction,
+            solve,
+        )
         from ...bench.runners._cards.tasks import make_task  # noqa: PLC0415
-        from .cards import CARDS_TIER_TO_LEVELS  # noqa: PLC0415
+        from .cards import (  # noqa: PLC0415
+            CARDS_TIER_TO_LEVELS,
+            HARD_CARD_TIERS,
+            make_hard_card_task,
+        )
 
         level_choices = CARDS_TIER_TO_LEVELS[tier]
         level = str(params.get("level") or level_choices[int(seed) % len(level_choices)])
         n_cards = int(params["n_cards"]) if params.get("n_cards") is not None else None
-        # Use unlimited exhaustive search (time_limit=None, matching bench/runners/_cards/tasks.py)
-        # by default so identical seeds ALWAYS produce identical cards regardless of CPU load.
         raw_time_limit = params.get("solver_time_limit")
         solver_time_limit: float | None = (
             float(raw_time_limit) if raw_time_limit is not None else None
@@ -892,9 +1026,25 @@ def materialize_task(
         solved_raw: dict[str, Any] | None = None
         sol_text = ""
         sol_steps: list[str] = []
+        sol_count_val: int | None = None
+        req_frac_val = False
         for attempt in range(8):
             rng = _random.Random(int(seed) + attempt)
             try:
+                if level in HARD_CARD_TIERS:
+                    cand = make_hard_card_task(
+                        rng,
+                        level=level,
+                        n_cards=n_cards,
+                        task_id=task_id,
+                        time_limit=solver_time_limit,
+                    )
+                    solved_raw = cand
+                    sol_text = str(cand["solution"])
+                    sol_steps = list(cand["solution_steps"])
+                    sol_count_val = int(cand["solution_count"])
+                    req_frac_val = bool(cand["requires_fraction"])
+                    break
                 cand = make_task(
                     rng,
                     level=level,
@@ -914,6 +1064,14 @@ def materialize_task(
                 solved_raw = cand
                 sol_text = cand_text
                 sol_steps = list(steps(tree))
+                req_frac_val = requires_fraction(
+                    card_values, target_val, time_limit=solver_time_limit
+                )
+                sol_count_val = (
+                    count_solutions(card_values, target_val, cap=50, time_limit=solver_time_limit)
+                    if len(card_values) <= 6
+                    else None
+                )
                 break
             except Exception:
                 continue
@@ -928,7 +1086,7 @@ def materialize_task(
             f"Card Arithmetic ({tier}, level={level}): combine every card {card_ranks} exactly once "
             f"using +, -, *, / and parentheses to reach target {target_val}."
         )
-        prompt = parsed.prompt or parsed.operational_brief or default_brief
+        prompt = parsed_prompt or parsed_brief or default_brief
         final_chk = check(sol_text, card_ranks, target_val) if sol_text and card_ranks else None
         card_solution_valid = bool(
             final_chk is not None
@@ -946,6 +1104,8 @@ def materialize_task(
             "target": target_val,
             "solution": sol_text,
             "solution_steps": sol_steps,
+            "solution_count": sol_count_val,
+            "requires_fraction": req_frac_val,
             "proven_optimal": card_solution_valid,
             "solver": "card-rational-exact",
             "verifier_id": "card_arithmetic.v1",
@@ -959,6 +1119,8 @@ def materialize_task(
                     "target": target_val,
                     "n_cards": len(cards_public),
                     "solution_steps": len(sol_steps),
+                    "solution_count": sol_count_val,
+                    "requires_fraction": req_frac_val,
                 },
             }
         ]
@@ -969,6 +1131,8 @@ def materialize_task(
             "split": eff_split,
             "difficulty_tier": tier,
             "level": level,
+            "solution_count": sol_count_val,
+            "requires_fraction": req_frac_val,
             "seed": int(seed),
         }
 

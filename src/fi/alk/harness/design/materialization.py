@@ -20,11 +20,12 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 import sqlite3
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -54,9 +55,14 @@ from ..world.snapshot import DATABASE, HANDLERS, WORLD_MODULE, save, saved
 MATERIALIZATION_CONFIG = "materialization_config.json"
 PRIVATE_GROUND_TRUTH_DIR = "private/ground_truth"
 PRIVATE_SPECS_DIR = "private/specs"
+PRIVATE_CHECKS_DIR = "private/checks"
+HYBRID_WORLD_SEED_FILE = "world_seed.sql"
+CALIBRATION_FILE = "calibration.json"
 _PRIVATE_SPEC_STAGING_FILE = "materialization_spec.private.json"
 PREVIEW_DIR = ".previews"
 MATERIALIZE_CACHE_DIR = ".materialize-cache"
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CURRENCY_STRIP_RE = re.compile(r"[^\d.\-]")
 
 MODALITY_TO_DIRECTIVE_TYPE: dict[str, str] = {
     "ocr_document": "document",
@@ -314,13 +320,13 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
             "thermal_faded",
         ],
         "visual_mutations": {
-            "torn_corner": "Physically tears a corner off the page; occluded fields are dropped from GT into occluded_fields (INV-3). Params: corner ('top_left'|'top_right'|'bottom_left'|'bottom_right'), severity (0.05..0.35; alias: fraction).",
+            "torn_corner": "Physically tears a corner off the page; occluded fields are dropped from GT into occluded_fields (INV-3). Params: corner ('top_left'|'top_right'|'bottom_left'|'bottom_right'), severity (0.0..0.95; aliases: fraction, size, ratio).",
             "diagonal_stamp": "Overlays a bold diagonal rubber stamp across the document. Params: text ('VOID'|'CANCELLED'|'PAID'|'DUPLICATE'|'CONFIDENTIAL'), color, opacity, rotation_deg (alias: angle).",
             "handwritten_overwrite": "Strikes through a printed field value and renders a handwritten corrected value as authoritative GT. Params: target_field, corrected_text (alias: new_value), ink_color (alias: color).",
             "coffee_stain": "Adds a translucent ring/blotch stain over a region or target field. Params: position (normalized [x, y] or named region) or target_field, opacity, radius.",
             "black_redaction": "Draws an opaque black redaction bar over a field; occluded field moves to occluded_fields (INV-3). Params: target_field, padding.",
-            "creased_fold": "Adds realistic paper fold crease lines and shadow bands across the document. Params: axis ('horizontal'|'vertical'|'both'; alias: orientation), position (0.05..0.95), count (>=1), intensity.",
-            "partial_occlusion": "Partially covers a target field while keeping it legible below occlusion threshold. Params: target_field, coverage (0.05..0.30; alias: fraction).",
+            "creased_fold": "Adds realistic paper fold crease lines and shadow bands across the document. Params: axis ('horizontal'|'vertical'|'both'; alias: orientation), position (0.0..1.0), count (>=1), intensity.",
+            "partial_occlusion": "Partially covers a target field while keeping it legible below occlusion threshold. Params: target_field, coverage (0.0..1.0; aliases: fraction, ratio).",
             "low_dpi": "Downscales and re-upsamples image to simulate low-DPI messaging/WhatsApp compression. Params: dpi (72..150) or scale (0.48..0.85).",
             "heavy_blur": "Applies Gaussian/motion blur to simulate out-of-focus phone capture. Params: kernel_radius (alias: radius, sigma).",
             "skew_rotation": "Rotates scanned page slightly off-axis. Params: degrees (-12..12; alias: angle_deg, angle).",
@@ -350,8 +356,8 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
             "street_horn_burst": "Injects realistic sudden traffic/horn burst over part of the utterance. Params: snr_db, duration_ms, onset_ratio.",
             "call_center_crosstalk": "Blends background competing agent/caller chatter. Params: snr_db.",
             "fast_speech_rate": "Speeds up speech delivery cadence. Params: factor (1.15..1.45; alias: rate).",
-            "clipping_distortion": "Applies hard microphone overdrive / peak clipping. Params: threshold (0.0..1.0), drive_db, mode ('hard'|'soft').",
-            "packet_loss_jitter": "Drops short VoIP audio frames with PLC/jitter artifacts. Params: loss_rate (0.02..0.15), burst_ms.",
+            "clipping_distortion": "Applies hard or soft microphone overdrive / peak clipping. Params: threshold ((0.0, 1.0]), drive_db, mode ('hard'|'soft').",
+            "packet_loss_jitter": "Drops short VoIP audio frames with PLC/jitter artifacts. Params: loss_rate (0.0..0.5; alias: rate), burst_ms.",
             "whisper_low_snr": "Attenuates voice level into low-SNR quiet/whispered capture. Params: snr_db, target_dbfs.",
         },
         "utterance_edge_cases": [
@@ -378,21 +384,27 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
         ],
         "visual_mutations": {
             "overlapping_labels": "Crowds data labels / tick marks to test precise visual reading.",
-            "dual_axis_trap": "Uses two y-axes with different scales/units to test axis attribution.",
-            "low_contrast_theme": "Applies muted dark/low-contrast palette to test foreground reading.",
+            "dual_axis_trap": "Chart visuals only: overlays a secondary y-axis scale indicator to test axis attribution. Params: secondary_scale (default 10.0).",
+            "low_contrast_theme": "Applies muted dark/low-contrast filter to test foreground reading. Params: contrast (default 0.52), brightness (default 1.12).",
             "dense_legend": "Adds many similar series/legend entries to test color-to-series matching.",
-            "modal_occlusion": "Overlays a dismissible dialog/toast partially covering background UI.",
+            "modal_occlusion": "Overlays a dismissible dialog/toast partially covering background UI. Params: title, message, opacity (default 0.88).",
             "mobile_viewport": "Renders in narrow mobile viewport with wrapped/truncated controls.",
         },
         "qa_types": [
-            "arithmetic",
+            "value_readoff",
+            "argmax",
+            "argmin",
+            "difference",
+            "sum",
+            "ratio",
             "trend",
-            "extremum",
             "count",
             "legend_mapping",
-            "element_grounding",
-            "bbox_iou",
-            "state_reading",
+        ],
+        "ui_task_types": [
+            "fields",
+            "layout",
+            "mcq",
         ],
         "supports_custom_html_data_gt": True,
     },
@@ -401,12 +413,13 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
         "built_in_domains": {
             "portsim": "CP-SAT verified maritime berth & quay scheduling",
             "airops": "HiGHS verified airline disruption recovery",
-            "wordle": "Dictionary-calibrated 5-letter deduction tasks",
-            "cards": "Exact-rational verified card arithmetic deals",
+            "wordle": "Dictionary-calibrated 5-letter deduction tasks (supports hard_mode & adversarial families)",
+            "cards": "Exact-rational verified card arithmetic deals (including fraction_trap & prime_target)",
             "card_arithmetic": "Alias for 'cards' exact-rational verified card arithmetic deals",
+            "sqlfix": "Seeded SQLite query/dbt debugging across join_fanout, null_semantics, date_window_off_by_one, timezone_shift",
         },
         "spec_fields": {
-            "domain": "Built-in domain ('portsim' | 'airops' | 'wordle' | 'cards' | 'card_arithmetic').",
+            "domain": "Built-in domain ('portsim' | 'airops' | 'wordle' | 'cards' | 'card_arithmetic' | 'sqlfix').",
             "difficulty_tier": "Difficulty tier ('easy' | 'medium' | 'hard' | 'mixed'; alias: 'difficulty').",
             "parameters": "Domain-specific parameter dict (unknown keys raise ValueError).",
             "operational_brief": "Optional domain-authentic operational scenario brief.",
@@ -420,28 +433,46 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
                 "vessels": "Number of vessels to schedule (int).",
                 "congestion": "Arrival congestion intensity factor (float).",
                 "storm_windows": "Number of storm no-move weather windows (int).",
+                "crane_breakdown": "Enable mid-horizon quay crane pool outage windows (bool or int).",
+                "crane_pool": "Shared quay crane pool capacity (int).",
+                "closed_blocks": "Explicit berth closure windows [(berth, t0, t1)].",
+                "berth_closure": "Enable mid-horizon berth closure disruption (bool or list).",
                 "urgent_cargo": "Elevate priority weight on earliest vessel(s) (bool).",
+                "priority_diversion": "Enable priority diversion + mid-horizon ETA shift (bool).",
+                "tight_turnaround": "Shrink vessel due dates to [0.0, 0.3]x service-time slack (bool).",
                 "time_limit": "CP-SAT solver time limit in seconds (float).",
                 "workers": "CP-SAT solver worker thread count (int).",
             },
             "airops": {
-                "capacity_drop": "Airport arrival/departure capacity drop level (int).",
+                "capacity_drop": "Airport arrival/departure capacity drop (float fraction 0..0.9 or int).",
                 "delay_scale": "Inbound disruption delay multiplier (float).",
+                "crew_timeout": "Shorten remaining FDP duty time for k crews (bool or int).",
                 "time_limit": "HiGHS MIP solver time limit in seconds (float).",
                 "step": "Time discretization step size in minutes (int).",
             },
             "wordle": {
                 "target_word": "Explicit 5-letter English target word (redacted from public scenario.json on test split).",
+                "hard_mode": "Enforce hard-mode green-pin & yellow-reuse rules (bool).",
+                "enforce_dictionary": "Enforce 11,500-word dictionary validity on guesses (bool).",
+                "adversarial": "Select targets from adversarial rhyming families filtered by greedy hard-mode failure rate (bool).",
+                "reward_shape": "Reward shaping mode ('shaped' | 'binary').",
             },
             "cards": {
-                "level": "Card arithmetic level ('24' | 'three-digit' | 'year' | 'four-digit').",
+                "level": "Card arithmetic level ('24' | 'three-digit' | 'year' | 'four-digit' | 'fraction_trap' | 'prime_target').",
                 "n_cards": "Number of cards dealt per hand (int).",
                 "solver_time_limit": "Optional wall-clock cap in seconds (defaults to None for deterministic exhaustive search).",
+                "reward_shape": "Reward shaping mode ('shaped' | 'binary').",
             },
             "card_arithmetic": {
-                "level": "Card arithmetic level ('24' | 'three-digit' | 'year' | 'four-digit').",
+                "level": "Card arithmetic level ('24' | 'three-digit' | 'year' | 'four-digit' | 'fraction_trap' | 'prime_target').",
                 "n_cards": "Number of cards dealt per hand (int).",
                 "solver_time_limit": "Optional wall-clock cap in seconds (defaults to None for deterministic exhaustive search).",
+                "reward_shape": "Reward shaping mode ('shaped' | 'binary').",
+            },
+            "sqlfix": {
+                "bug_class": "SQL bug family ('join_fanout' | 'null_semantics' | 'date_window_off_by_one' | 'timezone_shift').",
+                "order_sensitive": "Whether row ordering matters during result-set grading (bool).",
+                "accept_json_rows": "Allow structured JSON rows submissions in addition to SQL queries (bool).",
             },
         },
         "solver_guarantees": "Every task carries a deterministic solver optimal certificate stored privately under INV-2.",
@@ -919,6 +950,606 @@ def _normalize_directive(
     return directive
 
 
+# --- Hybrid Multimodal + Stateful World Bindings -------------------------------------------------
+
+
+def _validate_sql_identifier(name: str, *, label: str) -> str:
+    cleaned = str(name or "").strip()
+    if not _SQL_IDENT_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"unsafe SQL {label} identifier {name!r}: must match ^[A-Za-z_][A-Za-z0-9_]*$"
+        )
+    return f'"{cleaned}"'
+
+
+def _sql_escape_literal(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite numeric SQL literal: {value!r}")
+        return repr(value)
+    if isinstance(value, (dict, list)):
+        encoded = json.dumps(value, sort_keys=True, ensure_ascii=False)
+        if "\x00" in encoded:
+            raise ValueError("NUL byte is forbidden in SQL JSONB literal")
+        return "'" + encoded.replace("'", "''") + "'::jsonb"
+    text = str(value)
+    if "\x00" in text:
+        raise ValueError("NUL byte is forbidden in SQL string literal")
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _lookup_fact_value(facts: Mapping[str, Any], path: str) -> tuple[bool, Any]:
+    if path in facts:
+        return True, facts[path]
+    if "." in path:
+        cursor: Any = facts
+        for part in path.split("."):
+            if isinstance(cursor, Mapping) and part in cursor:
+                cursor = cursor[part]
+            else:
+                return False, None
+        return True, cursor
+    return False, None
+
+
+def _coerce_numeric(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        f = float(value)
+        return f if math.isfinite(f) else None
+    if isinstance(value, str):
+        cleaned = _CURRENCY_STRIP_RE.sub("", value.strip())
+        if not cleaned or cleaned in ("-", ".", "-."):
+            return None
+        try:
+            f = float(cleaned)
+        except ValueError:
+            return None
+        return f if math.isfinite(f) else None
+    return None
+
+
+def _apply_discrepancy(
+    value: Any, discrepancy: Mapping[str, Any]
+) -> tuple[Any, dict[str, Any]]:
+    mode = str(discrepancy.get("mode") or "").strip().lower()
+    if mode == "scale":
+        factor_raw = discrepancy.get("factor")
+        factor = _coerce_numeric(factor_raw)
+        if factor is None:
+            raise ValueError(f"discrepancy mode='scale' requires numeric 'factor', got {factor_raw!r}")
+        base_num = _coerce_numeric(value)
+        if base_num is None:
+            raise ValueError(
+                f"discrepancy mode='scale' requires a numeric fact value, got {value!r}"
+            )
+        mutated = round(base_num * factor, 2)
+        return mutated, {"mode": "scale", "factor": factor, "original_numeric": base_num}
+    if mode in ("offset", "delta"):
+        delta_raw = discrepancy.get("delta", discrepancy.get("offset"))
+        delta = _coerce_numeric(delta_raw)
+        if delta is None:
+            raise ValueError(
+                f"discrepancy mode={mode!r} requires numeric 'delta'/'offset', got {delta_raw!r}"
+            )
+        base_num = _coerce_numeric(value)
+        if base_num is None:
+            raise ValueError(
+                f"discrepancy mode={mode!r} requires a numeric fact value, got {value!r}"
+            )
+        mutated = round(base_num + delta, 2)
+        return mutated, {"mode": mode, "delta": delta, "original_numeric": base_num}
+    if mode in ("replace", "set"):
+        if "value" not in discrepancy:
+            raise ValueError(f"discrepancy mode={mode!r} requires 'value'")
+        mutated = discrepancy["value"]
+        return mutated, {"mode": mode}
+    raise ValueError(f"unsupported discrepancy mode {mode!r} (expected scale, offset/delta, or replace/set)")
+
+
+def validate_world_bindings(world_bindings: Mapping[str, Any]) -> None:
+    """Validate structure and SQL identifiers of ``world_bindings``."""
+    if not isinstance(world_bindings, Mapping):
+        raise ValueError("world_bindings must be a JSON object")
+    tables = world_bindings.get("tables")
+    if tables is not None:
+        if not isinstance(tables, Sequence) or isinstance(tables, (str, bytes)):
+            raise ValueError("world_bindings.tables must be a list")
+        for idx, spec in enumerate(tables):
+            if not isinstance(spec, Mapping):
+                raise ValueError(f"world_bindings.tables[{idx}] must be an object")
+            _validate_sql_identifier(str(spec.get("table") or ""), label="table")
+            cols = spec.get("columns")
+            if not isinstance(cols, Mapping) or not cols:
+                raise ValueError(
+                    f"world_bindings.tables[{idx}].columns must be a non-empty object"
+                )
+            for col_name in cols:
+                _validate_sql_identifier(str(col_name), label="column")
+            defaults = spec.get("defaults") or spec.get("static")
+            if defaults is not None:
+                if not isinstance(defaults, Mapping):
+                    raise ValueError(
+                        f"world_bindings.tables[{idx}].defaults must be an object"
+                    )
+                for col_name in defaults:
+                    _validate_sql_identifier(str(col_name), label="column")
+            sc_col = spec.get("scenario_key_column")
+            if sc_col is not None:
+                _validate_sql_identifier(str(sc_col), label="column")
+
+
+def _plan_hybrid_seed_rows(
+    scenario_facts: Mapping[str, Any],
+    world_bindings: Mapping[str, Any],
+    *,
+    scenario_key: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically plan table INSERT rows and injected discrepancies from ``scenario_facts``."""
+    validate_world_bindings(world_bindings)
+    tables = world_bindings.get("tables") or ()
+    planned_rows: list[dict[str, Any]] = []
+    injected_discrepancies: list[dict[str, Any]] = []
+
+    for table_spec in tables:
+        table_name = str(table_spec["table"]).strip()
+        col_map: Mapping[str, Any] = table_spec["columns"]
+        defaults_raw = table_spec.get("defaults") or table_spec.get("static") or {}
+        row_values: dict[str, Any] = {}
+        fact_map: dict[str, str] = {}
+
+        for def_col, def_val in defaults_raw.items():
+            row_values[str(def_col).strip()] = def_val
+
+        for col_name_raw, source_spec in col_map.items():
+            col_name = str(col_name_raw).strip()
+            if isinstance(source_spec, Mapping):
+                if "literal" in source_spec:
+                    row_values[col_name] = source_spec["literal"]
+                    continue
+                fact_key = str(source_spec.get("fact") or "").strip()
+            else:
+                fact_key = str(source_spec).strip()
+            if not fact_key:
+                raise ValueError(
+                    f"world_bindings table {table_name!r} column {col_name!r} has empty fact key"
+                )
+            found, val = _lookup_fact_value(scenario_facts, fact_key)
+            if not found:
+                if isinstance(source_spec, Mapping) and "default" in source_spec:
+                    val = source_spec["default"]
+                else:
+                    raise ValueError(
+                        f"world_bindings table {table_name!r} column {col_name!r} references "
+                        f"missing scenario fact {fact_key!r}"
+                    )
+            row_values[col_name] = val
+            fact_map[col_name] = fact_key
+
+        sc_col = table_spec.get("scenario_key_column")
+        if sc_col and scenario_key:
+            row_values[str(sc_col).strip()] = scenario_key
+
+        raw_discrepancies: list[Mapping[str, Any]] = []
+        single_disc = table_spec.get("discrepancy")
+        if isinstance(single_disc, Mapping):
+            raw_discrepancies.append(single_disc)
+        multi_disc = table_spec.get("discrepancies")
+        if isinstance(multi_disc, Sequence) and not isinstance(multi_disc, (str, bytes)):
+            raw_discrepancies.extend(d for d in multi_disc if isinstance(d, Mapping))
+
+        for disc in raw_discrepancies:
+            if disc.get("enabled") is False:
+                continue
+            target_col = str(disc.get("column") or "").strip()
+            if target_col not in row_values:
+                raise ValueError(
+                    f"world_bindings discrepancy on table {table_name!r} targets unknown "
+                    f"column {target_col!r}"
+                )
+            orig_val = row_values[target_col]
+            mutated_val, disc_meta = _apply_discrepancy(orig_val, disc)
+            row_values[target_col] = mutated_val
+            injected_discrepancies.append(
+                {
+                    "table": table_name,
+                    "column": target_col,
+                    "fact_key": fact_map.get(target_col, target_col),
+                    "media_value": orig_val,
+                    "seed_value": mutated_val,
+                    **disc_meta,
+                }
+            )
+
+        on_conflict = str(table_spec.get("on_conflict") or "").strip()
+        planned_rows.append(
+            {
+                "table": table_name,
+                "columns": row_values,
+                "fact_map": fact_map,
+                "on_conflict": on_conflict,
+            }
+        )
+    return planned_rows, injected_discrepancies
+
+
+def generate_hybrid_world_seed_sql(
+    scenario_facts: Mapping[str, Any],
+    world_bindings: Mapping[str, Any],
+    *,
+    scenario_key: str | None = None,
+) -> str:
+    """Generate deterministic, safely SQL-escaped ``INSERT INTO`` rows from ``scenario_facts``."""
+    planned_rows, _ = _plan_hybrid_seed_rows(
+        scenario_facts, world_bindings, scenario_key=scenario_key
+    )
+    if not planned_rows:
+        return ""
+    lines: list[str] = []
+    if scenario_key:
+        safe_comment_key = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(scenario_key))
+        lines.append(f"-- hybrid_world_seed scenario={safe_comment_key}")
+    for row in planned_rows:
+        quoted_table = _validate_sql_identifier(row["table"], label="table")
+        cols = sorted(row["columns"].keys())
+        quoted_cols = ", ".join(_validate_sql_identifier(c, label="column") for c in cols)
+        escaped_vals = ", ".join(_sql_escape_literal(row["columns"][c]) for c in cols)
+        stmt = f"INSERT INTO {quoted_table} ({quoted_cols}) VALUES ({escaped_vals})"
+        on_conflict = row["on_conflict"]
+        if on_conflict:
+            if not re.fullmatch(r"DO\s+NOTHING", on_conflict, flags=re.IGNORECASE):
+                raise ValueError(
+                    f"unsupported on_conflict clause {on_conflict!r}; only 'DO NOTHING' is allowed"
+                )
+            stmt += " ON CONFLICT DO NOTHING"
+        lines.append(stmt + ";")
+    return "\n".join(lines) + "\n"
+
+
+def _split_sql_values(raw_values: str) -> list[Any]:
+    """Parse a comma-separated SQL VALUES list emitted by ``generate_hybrid_world_seed_sql``."""
+    items: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    i = 0
+    n = len(raw_values)
+    while i < n:
+        ch = raw_values[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and raw_values[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_quote = False
+            i += 1
+            continue
+        if ch == "'":
+            in_quote = True
+            buf.append(ch)
+        elif ch == ",":
+            items.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if buf or raw_values.strip():
+        items.append("".join(buf).strip())
+
+    parsed: list[Any] = []
+    for token in items:
+        upper = token.upper()
+        if upper == "NULL":
+            parsed.append(None)
+        elif upper == "TRUE":
+            parsed.append(True)
+        elif upper == "FALSE":
+            parsed.append(False)
+        elif token.startswith("'") and token.endswith("'::jsonb"):
+            inner = token[1 : -len("'::jsonb")].replace("''", "'")
+            parsed.append(json.loads(inner))
+        elif token.startswith("'") and token.endswith("'"):
+            parsed.append(token[1:-1].replace("''", "'"))
+        else:
+            try:
+                parsed.append(int(token))
+            except ValueError:
+                try:
+                    parsed.append(float(token))
+                except ValueError:
+                    parsed.append(token)
+    return parsed
+
+
+_INSERT_STMT_RE = re.compile(
+    r'^\s*INSERT\s+INTO\s+"([^"]+)"\s*\(([^)]+)\)\s*VALUES\s*\((.+?)\)\s*(?:ON\s+CONFLICT\s+DO\s+NOTHING)?\s*;\s*$',
+    re.IGNORECASE,
+)
+
+
+def _parse_insert_rows(seed_sql: str) -> list[tuple[str, dict[str, Any]]]:
+    rows: list[tuple[str, dict[str, Any]]] = []
+    for raw_line in seed_sql.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("--"):
+            continue
+        match = _INSERT_STMT_RE.match(line)
+        if not match:
+            continue
+        table = match.group(1)
+        cols = [c.strip().strip('"') for c in match.group(2).split(",")]
+        vals = _split_sql_values(match.group(3))
+        if len(cols) == len(vals):
+            rows.append((table, dict(zip(cols, vals, strict=True))))
+    return rows
+
+
+def _values_equivalent(left: Any, right: Any) -> bool:
+    if left == right:
+        return True
+    if left is None or right is None:
+        return False
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    ln = _coerce_numeric(left)
+    rn = _coerce_numeric(right)
+    if ln is not None and rn is not None:
+        return abs(ln - rn) <= 1e-6
+    return str(left).strip() == str(right).strip()
+
+
+def verify_hybrid_fact_consistency(
+    facts: Mapping[str, Any],
+    seed_sql: str,
+    ground_truth: Mapping[str, Any],
+    *,
+    world_bindings: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify media ``facts``, Postgres ``seed_sql``, and ``ground_truth`` stay consistent."""
+    mismatches: list[str] = []
+    checked_fields: set[str] = set()
+    discrepancies: list[dict[str, Any]] = []
+
+    gt_fields: Mapping[str, Any] = {}
+    if isinstance(ground_truth.get("fields"), Mapping):
+        gt_fields = ground_truth["fields"]
+    elif isinstance(ground_truth.get("entities"), Mapping):
+        gt_fields = ground_truth["entities"]
+    elif isinstance(ground_truth, Mapping):
+        gt_fields = ground_truth
+
+    occluded = {
+        str(k)
+        for k in (ground_truth.get("occluded_fields") or ())
+        if isinstance(k, str)
+    }
+
+    for fact_key, fact_val in facts.items():
+        if fact_key in occluded:
+            continue
+        if fact_key in gt_fields:
+            checked_fields.add(fact_key)
+            if not _values_equivalent(fact_val, gt_fields[fact_key]):
+                mismatches.append(
+                    f"fact {fact_key!r} diverges from ground_truth field"
+                )
+
+    parsed_rows = _parse_insert_rows(seed_sql)
+    if not parsed_rows and (
+        (world_bindings and world_bindings.get("tables")) or (seed_sql and seed_sql.strip())
+    ):
+        mismatches.append("seed_sql contains no parseable INSERT INTO rows")
+
+    if world_bindings is not None:
+        planned_rows, planned_discs = _plan_hybrid_seed_rows(facts, world_bindings)
+        disc_by_tc = {(d["table"], d["column"]): d for d in planned_discs}
+        discrepancies.extend(planned_discs)
+        parsed_by_table: dict[str, list[dict[str, Any]]] = {}
+        for tbl, cols in parsed_rows:
+            parsed_by_table.setdefault(tbl, []).append(cols)
+
+        for expected in planned_rows:
+            tbl = expected["table"]
+            candidates = parsed_by_table.get(tbl, [])
+            if not candidates:
+                mismatches.append(f"seed_sql missing INSERT row for table {tbl!r}")
+                continue
+            matched_row = False
+            for row in candidates:
+                if all(
+                    col in row and _values_equivalent(row[col], val)
+                    for col, val in expected["columns"].items()
+                ):
+                    matched_row = True
+                    break
+            if not matched_row:
+                mismatches.append(
+                    f"seed_sql row for table {tbl!r} does not match expected values from scenario_facts"
+                )
+            for col, fkey in expected["fact_map"].items():
+                checked_fields.add(fkey)
+                if (tbl, col) in disc_by_tc:
+                    d = disc_by_tc[(tbl, col)]
+                    if _values_equivalent(d["media_value"], d["seed_value"]):
+                        mismatches.append(
+                            f"injected discrepancy on {tbl}.{col} produced no difference from media fact"
+                        )
+    else:
+        recorded_discs = ground_truth.get("injected_discrepancies") or ()
+        disc_by_tc: dict[tuple[str, str], Mapping[str, Any]] = {}
+        if isinstance(recorded_discs, Sequence) and not isinstance(recorded_discs, (str, bytes)):
+            for d in recorded_discs:
+                if isinstance(d, Mapping) and d.get("table") and d.get("column"):
+                    disc_by_tc[(str(d["table"]), str(d["column"]))] = d
+                    discrepancies.append(dict(d))
+        for tbl, cols in parsed_rows:
+            for col, sql_val in cols.items():
+                if (tbl, col) in disc_by_tc:
+                    expected_seed = disc_by_tc[(tbl, col)].get("seed_value")
+                    checked_fields.add(str(disc_by_tc[(tbl, col)].get("fact_key") or col))
+                    if not _values_equivalent(sql_val, expected_seed):
+                        mismatches.append(
+                            f"seed_sql {tbl}.{col} does not match recorded discrepancy seed_value"
+                        )
+                    continue
+                if col in facts:
+                    checked_fields.add(col)
+                    if not _values_equivalent(sql_val, facts[col]):
+                        mismatches.append(
+                            f"seed_sql {tbl}.{col} diverges from scenario_facts[{col!r}]"
+                        )
+
+    return {
+        "consistent": len(mismatches) == 0,
+        "checked_fields": sorted(checked_fields),
+        "discrepancies": discrepancies,
+        "mismatches": mismatches,
+    }
+
+
+def _resolve_hybrid_predicates(
+    facts: Mapping[str, Any],
+    items: Sequence[Any] | None,
+) -> list[dict[str, Any]]:
+    """Resolve fact-key references inside declarative ``expected_state`` / ``expected_calls``."""
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        return []
+    resolved: list[dict[str, Any]] = []
+    for raw in items:
+        if not isinstance(raw, Mapping):
+            continue
+        entry = dict(raw)
+        for map_key in ("where", "args", "args_subset"):
+            raw_map = entry.get(map_key)
+            if isinstance(raw_map, Mapping):
+                concrete: dict[str, Any] = {}
+                for k, v in raw_map.items():
+                    if isinstance(v, str):
+                        found, fact_val = _lookup_fact_value(facts, v)
+                        concrete[str(k)] = fact_val if found else v
+                    else:
+                        concrete[str(k)] = v
+                entry[map_key] = concrete
+        resolved.append(entry)
+    return resolved
+
+
+def _refresh_combined_world_seed_sql(workspace: Path) -> None:
+    """Combine per-scenario ``scenarios/<key>/world_seed.sql`` into ``workspace/world_seed.sql``."""
+    scenarios_dir = workspace / SCENARIOS
+    if not scenarios_dir.is_dir():
+        return
+    chunks: list[str] = []
+    for sc_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
+        per_seed = sc_dir / HYBRID_WORLD_SEED_FILE
+        if per_seed.is_file() and not per_seed.is_symlink():
+            text = per_seed.read_text(encoding="utf-8").strip()
+            if text:
+                chunks.append(text)
+    combined_path = workspace / HYBRID_WORLD_SEED_FILE
+    if chunks:
+        combined_path.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
+    elif combined_path.exists():
+        combined_path.unlink(missing_ok=True)
+
+
+def _extract_scenario_facts_from_gt(
+    ground_truth: Mapping[str, Any],
+    explicit_facts: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the canonical ``scenario_facts`` dict from post-render GT + explicit facts."""
+    merged: dict[str, Any] = {}
+    if isinstance(explicit_facts, Mapping):
+        merged.update(dict(explicit_facts))
+    for nested_key in ("fields", "entities"):
+        nested = ground_truth.get(nested_key)
+        if isinstance(nested, Mapping):
+            for k, v in nested.items():
+                if v is not None:
+                    merged[str(k)] = v
+    return merged
+
+
+def _collect_workspace_calibration_inputs(workspace: Path) -> list[dict[str, Any]]:
+    """Gather controller-side scenario metadata + GT for structural calibration (never persisted raw)."""
+    scenarios_dir = workspace / SCENARIOS
+    if not scenarios_dir.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    for sc_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
+        sc_json = sc_dir / "scenario.json"
+        if not sc_json.is_file():
+            continue
+        try:
+            doc = json.loads(sc_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        key = str(doc.get("scenario_key") or doc.get("key") or sc_dir.name)
+        entry: dict[str, Any] = dict(doc)
+        for gt_candidate in (
+            sc_dir / "ground_truth.json",
+            workspace / PRIVATE_GROUND_TRUTH_DIR / f"{key}.json",
+        ):
+            if gt_candidate.is_file() and not gt_candidate.is_symlink():
+                try:
+                    gt_obj = json.loads(gt_candidate.read_text(encoding="utf-8"))
+                    if isinstance(gt_obj, Mapping):
+                        entry["ground_truth"] = dict(gt_obj)
+                        break
+                except (OSError, ValueError):
+                    pass
+        for spec_candidate in (
+            sc_dir / _PRIVATE_SPEC_STAGING_FILE,
+            workspace / PRIVATE_SPECS_DIR / f"{key}.json",
+        ):
+            if spec_candidate.is_file() and not spec_candidate.is_symlink():
+                try:
+                    spec_obj = json.loads(spec_candidate.read_text(encoding="utf-8"))
+                    if isinstance(spec_obj, Mapping):
+                        entry["materialization_spec"] = dict(spec_obj)
+                        break
+                except (OSError, ValueError):
+                    pass
+        records.append(entry)
+    return records
+
+
+def calibrate_materialized_workspace(
+    workspace: Path,
+    *,
+    modality: str,
+    probe_fn: Callable[[Sequence[Mapping[str, Any]]], Any] | None = None,
+    max_rounds: int = 2,
+    target_band: tuple[float, float] = (0.15, 0.55),
+    escalate_fn: Callable[[int], Sequence[Mapping[str, Any]] | None] | None = None,
+) -> dict[str, Any]:
+    """Run ``fi.alk.synth.calibrate.calibrate_suite`` over ``workspace`` and write ``calibration.json``."""
+    from ...synth.calibrate import calibrate_suite
+
+    records = _collect_workspace_calibration_inputs(workspace)
+    report = calibrate_suite(
+        records,
+        modality=modality,
+        probe_fn=probe_fn,
+        max_rounds=max_rounds,
+        target_band=target_band,
+        escalate_fn=escalate_fn,
+    )
+    report_dict = report.to_dict()
+    _atomic_write_json(workspace / CALIBRATION_FILE, report_dict)
+    return report_dict
+
+
 def _write_single_materialized_scenario(
     workspace: Path,
     *,
@@ -934,6 +1565,8 @@ def _write_single_materialized_scenario(
     directive: dict[str, Any],
     seed: int,
     result: Any,
+    world_bindings: Mapping[str, Any] | None = None,
+    scenario_facts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist media + canonical `scenario.json` + sealed `ground_truth.json` and return INV-2-safe summary."""
     quality = dict(_extract_attr_or_key(result, "quality", {}) or {})
@@ -956,10 +1589,58 @@ def _write_single_materialized_scenario(
     media_path = f"{SCENARIOS}/{key}/{media_filename}" if has_media else ""
     media_artifact_id = sha256_prefixed(media_bytes) if has_media and media_bytes is not None else ""
 
-    ground_truth = _extract_attr_or_key(result, "ground_truth", {})
-    if not isinstance(ground_truth, Mapping):
-        ground_truth = {"value": ground_truth}
-    gt_bytes = _canonical_json_bytes(dict(ground_truth))
+    raw_gt = _extract_attr_or_key(result, "ground_truth", {})
+    ground_truth: dict[str, Any] = (
+        dict(raw_gt) if isinstance(raw_gt, Mapping) else {"value": raw_gt}
+    )
+
+    # Mode 5 (Hybrid Multimodal + Stateful Tool World): generate deterministic Postgres
+    # seed rows and private expected_state / expected_calls from the EXACT scenario_facts
+    # that produced the media, then verify cross-artifact consistency before writing.
+    seed_sql = ""
+    canonical_facts: dict[str, Any] = {}
+    has_hybrid_bindings = isinstance(world_bindings, Mapping) and bool(
+        world_bindings.get("tables")
+        or world_bindings.get("expected_state_checks")
+        or world_bindings.get("expected_state")
+        or world_bindings.get("expected_calls")
+    )
+    if has_hybrid_bindings and world_bindings is not None:
+        canonical_facts = _extract_scenario_facts_from_gt(ground_truth, scenario_facts)
+        _, injected_discrepancies = _plan_hybrid_seed_rows(
+            canonical_facts, world_bindings, scenario_key=key
+        )
+        seed_sql = generate_hybrid_world_seed_sql(
+            canonical_facts, world_bindings, scenario_key=key
+        )
+        expected_state = _resolve_hybrid_predicates(
+            canonical_facts,
+            world_bindings.get("expected_state_checks")
+            or world_bindings.get("expected_state"),
+        )
+        expected_calls = _resolve_hybrid_predicates(
+            canonical_facts,
+            world_bindings.get("expected_calls"),
+        )
+        if expected_state:
+            ground_truth["expected_state"] = expected_state
+        if expected_calls:
+            ground_truth["expected_calls"] = expected_calls
+        if injected_discrepancies:
+            ground_truth["injected_discrepancies"] = injected_discrepancies
+        consistency = verify_hybrid_fact_consistency(
+            canonical_facts,
+            seed_sql,
+            ground_truth,
+            world_bindings=world_bindings,
+        )
+        if not consistency["consistent"]:
+            raise ValueError(
+                f"hybrid fact consistency failed for scenario {key!r}: "
+                + "; ".join(consistency["mismatches"])
+            )
+
+    gt_bytes = _canonical_json_bytes(ground_truth)
     ground_truth_digest = sha256_prefixed(gt_bytes)
 
     verifier_id = str(_extract_attr_or_key(result, "verifier_id", "") or "").strip()
@@ -982,21 +1663,31 @@ def _write_single_materialized_scenario(
     # Write sealed ground_truth.json in the workspace scenario dir (moved to suite private/ during seal_design).
     (scenario_dir / "ground_truth.json").write_bytes(gt_bytes)
 
-    # For held-out `test` scenarios, archive the full original `materialization_spec` under
-    # `private/specs/<key>.json` (mode 0600) and stage a private copy for `release_view` ->
-    # `verify_and_package_materialized_suite` relocation, while writing ONLY the display allowlist
-    # into public `scenario.json`.
+    # Persist per-scenario hybrid seed SQL and refresh combined workspace/world_seed.sql.
+    if seed_sql:
+        (scenario_dir / HYBRID_WORLD_SEED_FILE).write_text(seed_sql, encoding="utf-8")
+        _refresh_combined_world_seed_sql(workspace)
+    else:
+        (scenario_dir / HYBRID_WORLD_SEED_FILE).unlink(missing_ok=True)
+
+    # For held-out `test` scenarios OR hybrid scenarios (carrying private scenario_facts),
+    # archive the full original spec (+ scenario_facts) under `private/specs/<key>.json`
+    # (mode 0600) and stage a private copy for `verify_and_package_materialized_suite` relocation,
+    # while writing ONLY the INV-2-safe public spec into `scenario.json`.
     public_spec = _public_materialization_spec_for_split(directive, split)
     public_quality = _sanitize_public_quality(quality, split=split)
-    if split == "test":
+    private_spec_payload: dict[str, Any] = dict(directive)
+    if canonical_facts:
+        private_spec_payload["scenario_facts"] = canonical_facts
+    if split == "test" or has_hybrid_bindings:
         _atomic_write_json(
             workspace / PRIVATE_SPECS_DIR / f"{key}.json",
-            directive,
+            private_spec_payload,
             mode=0o600,
         )
         _atomic_write_json(
             scenario_dir / _PRIVATE_SPEC_STAGING_FILE,
-            directive,
+            private_spec_payload,
             mode=0o600,
         )
     else:
@@ -1081,12 +1772,245 @@ def _write_single_materialized_scenario(
     return summary
 
 
+_SAMPLE_IMAGE_EXTS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+)
+_SAMPLE_AUDIO_EXTS: frozenset[str] = frozenset({".wav", ".wave"})
+
+_DOCUMENT_EXTRA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "family",
+        "language",
+        "difficulty",
+        "template_variant",
+        "field_overrides",
+        "field_schema",
+        "perturb_profile",
+        "width",
+        "height",
+        "task_family",
+        "prompt",
+        "deadline_seconds",
+        "max_retries",
+        "max_destroyed_fraction",
+    }
+)
+_UTTERANCE_EXTRA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "domain",
+        "language",
+        "difficulty",
+        "tts_backend",
+        "voice",
+        "acoustic_profile",
+        "field_schema",
+        "prompt",
+        "target_sample_rate",
+        "max_retries",
+    }
+)
+_VISUAL_TOP_LEVEL_EXTRA_KEYS: frozenset[str] = frozenset(
+    {
+        "chart_type",
+        "screen_type",
+        "layout_variant",
+        "qa_types",
+        "ui_task_types",
+        "difficulty",
+        "language",
+        "field_schema",
+        "width",
+        "height",
+        "viewport_width",
+        "viewport_height",
+        "prompt",
+        "max_retries",
+    }
+)
+_PROCEDURAL_TOP_LEVEL_EXTRA_KEYS: frozenset[str] = frozenset(
+    {
+        "domain",
+        "difficulty_tier",
+        "operational_brief",
+        "prompt",
+    }
+)
+
+
+def _discover_workspace_samples(workspace: Path, *, modality: str) -> list[Path]:
+    """Locate uploaded sample media files beside `workspace` without storing paths in config."""
+    from .documents import parsed_root
+
+    if modality == "speech_asr":
+        wanted_exts = _SAMPLE_AUDIO_EXTS
+    elif modality in ("ocr_document", "multimodal_vqa"):
+        wanted_exts = _SAMPLE_IMAGE_EXTS
+    else:
+        return []
+
+    candidate_dirs: list[Path] = []
+    pointer = parsed_root(workspace) / ".documents-dir"
+    if pointer.is_file():
+        try:
+            raw = pointer.read_text(encoding="utf-8").strip()
+            if raw:
+                candidate_dirs.append(Path(raw))
+        except OSError:
+            pass
+    default_docs = Path(workspace).parent / "documents"
+    if default_docs not in candidate_dirs:
+        candidate_dirs.append(default_docs)
+
+    seen: set[Path] = set()
+    samples: list[Path] = []
+    for folder in candidate_dirs:
+        if not folder.is_dir():
+            continue
+        for entry in sorted(folder.iterdir()):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            if entry.suffix.lower() not in wanted_exts:
+                continue
+            resolved = entry.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                samples.append(entry)
+    return samples
+
+
+def _load_materialization_config(workspace: Path) -> dict[str, Any]:
+    path = Path(workspace) / MATERIALIZATION_CONFIG
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _apply_materialization_config_defaults(
+    directive: dict[str, Any],
+    config: Mapping[str, Any],
+    *,
+    modality: str,
+) -> dict[str, Any]:
+    """Apply defaults from `materialization_config.json` when omitted by a scenario spec.
+
+    Scenario-level fields ALWAYS win over workspace config defaults. Re-validates INV-1
+    and TTS backend policies on the merged directive.
+    """
+    if not config:
+        return directive
+    cfg_dtype = config.get("directive_type")
+    dtype = str(directive.get("type") or "")
+    if cfg_dtype and cfg_dtype != dtype:
+        return directive
+
+    spec = dict(directive.get("spec") or {})
+    default_difficulty = config.get("default_difficulty")
+    if isinstance(default_difficulty, str) and default_difficulty.strip():
+        if dtype == "procedural_task":
+            if "difficulty_tier" not in spec and "difficulty" not in spec:
+                spec["difficulty_tier"] = default_difficulty.strip()
+        elif "difficulty" not in spec:
+            spec["difficulty"] = default_difficulty.strip()
+
+    cfg_schema = config.get("field_schema")
+    if (
+        dtype in ("document", "utterance", "visual")
+        and isinstance(cfg_schema, Mapping)
+        and cfg_schema
+        and not spec.get("field_schema")
+    ):
+        spec["field_schema"] = dict(cfg_schema)
+
+    if dtype == "document":
+        default_scan = config.get("default_scan_profile")
+        if (
+            isinstance(default_scan, str)
+            and default_scan.strip()
+            and "perturb_profile" not in spec
+        ):
+            spec["perturb_profile"] = default_scan.strip()
+    elif dtype == "utterance":
+        default_acoustic = config.get("default_acoustic_profile")
+        if (
+            isinstance(default_acoustic, str)
+            and default_acoustic.strip()
+            and "acoustic_profile" not in spec
+            and "perturb_profile" not in spec
+        ):
+            spec["acoustic_profile"] = default_acoustic.strip()
+        target_sr = config.get("target_sample_rate")
+        if (
+            target_sr is not None
+            and not isinstance(target_sr, bool)
+            and isinstance(target_sr, int)
+            and "target_sample_rate" not in spec
+        ):
+            spec["target_sample_rate"] = int(target_sr)
+        cfg_tts = config.get("tts_backend")
+        if isinstance(cfg_tts, str) and cfg_tts.strip() and "tts_backend" not in spec:
+            spec["tts_backend"] = cfg_tts.strip()
+
+    cfg_extra = config.get("extra")
+    if isinstance(cfg_extra, Mapping) and cfg_extra:
+        if dtype == "visual":
+            existing_extra = (
+                dict(spec["extra"]) if isinstance(spec.get("extra"), Mapping) else {}
+            )
+            merged_extra = {**dict(cfg_extra), **existing_extra}
+            spec["extra"] = merged_extra
+            for key, val in cfg_extra.items():
+                if key in _VISUAL_TOP_LEVEL_EXTRA_KEYS and key not in spec:
+                    spec[key] = val
+        elif dtype == "document":
+            for key, val in cfg_extra.items():
+                if key in _DOCUMENT_EXTRA_ALLOWED_KEYS and key not in spec:
+                    spec[key] = val
+        elif dtype == "utterance":
+            if (
+                "sample_rate" in cfg_extra
+                and "target_sample_rate" not in spec
+                and isinstance(cfg_extra["sample_rate"], int)
+                and not isinstance(cfg_extra["sample_rate"], bool)
+            ):
+                spec["target_sample_rate"] = int(cfg_extra["sample_rate"])
+            for key, val in cfg_extra.items():
+                if key in _UTTERANCE_EXTRA_ALLOWED_KEYS and key not in spec:
+                    spec[key] = val
+        elif dtype == "procedural_task":
+            existing_params = (
+                dict(spec["parameters"])
+                if isinstance(spec.get("parameters"), Mapping)
+                else {}
+            )
+            param_defaults: dict[str, Any] = {}
+            for key, val in cfg_extra.items():
+                if key in _PROCEDURAL_TOP_LEVEL_EXTRA_KEYS:
+                    if key not in spec:
+                        spec[key] = val
+                elif key not in existing_params:
+                    param_defaults[key] = val
+            if param_defaults:
+                spec["parameters"] = {**param_defaults, **existing_params}
+
+    merged = {"type": dtype, "spec": spec}
+    validate_materialization_spec_inv1(merged)
+    if modality == "speech_asr":
+        if refusal := validate_tts_backend_in_mapping(merged):
+            raise ValueError(refusal)
+    return merged
+
+
 def configure_materialization_workspace(
     workspace: Path,
     *,
     design_name: str,
     modality: str,
     args: Mapping[str, Any],
+    samples: Sequence[str | Path] | None = None,
 ) -> dict[str, Any]:
     """Validate and persist `materialization_config.json`, returning mutation catalog + HTML skeleton."""
     if modality not in SYNTHETIC_MODALITIES:
@@ -1116,15 +2040,59 @@ def configure_materialization_workspace(
         "solver",
         "default_scan_profile",
         "default_acoustic_profile",
+        "target_sample_rate",
         "default_difficulty",
         "field_schema",
         "mutations",
+        "world_bindings",
         "extra",
     ):
         if opt_key in args and args[opt_key] is not None:
             config[opt_key] = args[opt_key]
+    if "world_bindings" in config:
+        validate_world_bindings(config["world_bindings"])
     if "languages" not in config:
         config["languages"] = ["en"]
+
+    # Prefill style profiles & target_sample_rate from uploaded samples via infer_synth_spec()
+    # when not explicitly overridden by the designer (zero sample paths/bytes enter config: INV-1).
+    sample_candidates = (
+        [Path(s) for s in samples]
+        if samples is not None
+        else _discover_workspace_samples(workspace, modality=modality)
+    )
+    supported_exts = (
+        _SAMPLE_AUDIO_EXTS if modality == "speech_asr" else _SAMPLE_IMAGE_EXTS
+    )
+    usable_samples = [
+        p
+        for p in sample_candidates
+        if p.is_file() and not p.is_symlink() and p.suffix.lower() in supported_exts
+    ]
+    inferred_sample_count = 0
+    if usable_samples and modality in ("ocr_document", "speech_asr"):
+        from ...synth.infer import infer_synth_spec
+
+        try:
+            inferred = infer_synth_spec(
+                samples=usable_samples,
+                modality=modality,
+                domain=domain,
+            )
+            inferred_sample_count = len(usable_samples)
+            if modality == "ocr_document":
+                if not config.get("default_scan_profile"):
+                    config["default_scan_profile"] = inferred.perturb_profile
+            elif modality == "speech_asr":
+                if not config.get("default_acoustic_profile"):
+                    config["default_acoustic_profile"] = inferred.perturb_profile
+                inferred_sr = (inferred.extra or {}).get("sample_rate")
+                if config.get("target_sample_rate") is None and isinstance(
+                    inferred_sr, int
+                ):
+                    config["target_sample_rate"] = int(inferred_sr)
+        except (OSError, ValueError):
+            inferred_sample_count = 0
 
     validate_materialization_spec_inv1(config, path="materialization_config")
     _atomic_write_json(workspace / MATERIALIZATION_CONFIG, config)
@@ -1137,6 +2105,8 @@ def configure_materialization_workspace(
         "config": config,
         "mutation_catalog": MUTATION_CATALOGS[modality],
     }
+    if inferred_sample_count > 0:
+        response["inferred_from_samples_count"] = inferred_sample_count
     if modality == "ocr_document":
         response["html_data_gt_skeleton"] = HTML_DATA_GT_SKELETON
     elif modality == "multimodal_vqa":
@@ -1242,6 +2212,37 @@ def _parse_scenario_request(
     if not isinstance(sub_goals, Sequence) or isinstance(sub_goals, (str, bytes)):
         raise ValueError(f"scenario {name!r}: 'sub_goals' must be a list")
     directive = _normalize_directive(modality, args.get("materialization"))
+    raw_facts = args.get("scenario_facts")
+    if raw_facts is not None and not isinstance(raw_facts, Mapping):
+        raise ValueError(f"scenario {name!r}: 'scenario_facts' must be a JSON object")
+    scenario_facts = dict(raw_facts) if isinstance(raw_facts, Mapping) else None
+    if scenario_facts:
+        validate_materialization_spec_inv1(scenario_facts, path=f"{key}.scenario_facts")
+        spec_mut = dict(directive.get("spec") or {})
+        dtype = str(directive.get("type") or "")
+        if dtype == "document":
+            existing_ov = (
+                dict(spec_mut["field_overrides"])
+                if isinstance(spec_mut.get("field_overrides"), Mapping)
+                else {}
+            )
+            spec_mut["field_overrides"] = {**scenario_facts, **existing_ov}
+        elif dtype == "utterance":
+            existing_ov = (
+                dict(spec_mut["slot_overrides"])
+                if isinstance(spec_mut.get("slot_overrides"), Mapping)
+                else {}
+            )
+            spec_mut["slot_overrides"] = {**scenario_facts, **existing_ov}
+        directive = {"type": dtype, "spec": spec_mut}
+
+    raw_wb = args.get("world_bindings")
+    if raw_wb is not None:
+        if not isinstance(raw_wb, Mapping):
+            raise ValueError(f"scenario {name!r}: 'world_bindings' must be a JSON object")
+        validate_world_bindings(raw_wb)
+    scenario_world_bindings = dict(raw_wb) if isinstance(raw_wb, Mapping) else None
+
     raw_seed = args.get("seed")
     if raw_seed is None:
         seed = _deterministic_seed(design_name, key)
@@ -1261,6 +2262,8 @@ def _parse_scenario_request(
         "sub_goals": list(sub_goals),
         "directive": directive,
         "seed": seed,
+        "scenario_facts": scenario_facts,
+        "world_bindings": scenario_world_bindings,
     }
 
 
@@ -1276,6 +2279,19 @@ def materialize_scenario_in_workspace(
     Returns ``(payload, is_error)``.
     """
     parsed = _parse_scenario_request(design_name, modality, args)
+    config = _load_materialization_config(workspace)
+    parsed["directive"] = _apply_materialization_config_defaults(
+        parsed["directive"], config, modality=modality
+    )
+    effective_world_bindings = (
+        parsed["world_bindings"]
+        if parsed["world_bindings"] is not None
+        else (
+            config.get("world_bindings")
+            if isinstance(config.get("world_bindings"), Mapping)
+            else None
+        )
+    )
     ensure_materialization_world(workspace, design_name)
     cache_dir = workspace / MATERIALIZE_CACHE_DIR
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1313,6 +2329,8 @@ def materialize_scenario_in_workspace(
         directive=parsed["directive"],
         seed=parsed["seed"],
         result=result,
+        world_bindings=effective_world_bindings,
+        scenario_facts=parsed["scenario_facts"],
     )
     return summary, False
 
@@ -1333,12 +2351,21 @@ def materialize_batch_in_workspace(
         raise ValueError("'base_seed' must be an integer")
     base_seed = raw_base_seed
 
+    config = _load_materialization_config(workspace)
+    cfg_world_bindings = (
+        config.get("world_bindings")
+        if isinstance(config.get("world_bindings"), Mapping)
+        else None
+    )
     parsed_items: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     for idx, item in enumerate(raw_items):
         if not isinstance(item, Mapping):
             raise ValueError(f"scenarios[{idx}] must be an object")
         parsed = _parse_scenario_request(design_name, modality, item)
+        parsed["directive"] = _apply_materialization_config_defaults(
+            parsed["directive"], config, modality=modality
+        )
         if parsed["key"] in seen_keys:
             raise ValueError(f"duplicate scenario_key {parsed['key']!r} in materialize_batch")
         seen_keys.add(parsed["key"])
@@ -1377,6 +2404,11 @@ def materialize_batch_in_workspace(
                 }
             )
             continue
+        effective_wb = (
+            parsed["world_bindings"]
+            if parsed["world_bindings"] is not None
+            else cfg_world_bindings
+        )
         summary = _write_single_materialized_scenario(
             workspace,
             key=parsed["key"],
@@ -1391,10 +2423,19 @@ def materialize_batch_in_workspace(
             directive=parsed["directive"],
             seed=parsed["seed"],
             result=result,
+            world_bindings=effective_wb,
+            scenario_facts=parsed["scenario_facts"],
         )
         succeeded.append(summary)
 
-    payload = {
+    calibration: dict[str, Any] | None = None
+    if succeeded and modality in SYNTHETIC_MODALITIES:
+        calibration = calibrate_materialized_workspace(
+            workspace,
+            modality=modality,
+        )
+
+    payload: dict[str, Any] = {
         "ok": len(failed) == 0,
         "total": len(parsed_items),
         "succeeded_count": len(succeeded),
@@ -1402,6 +2443,8 @@ def materialize_batch_in_workspace(
         "succeeded": succeeded,
         "failed": failed,
     }
+    if calibration is not None:
+        payload["calibration"] = calibration
     return payload, len(failed) > 0
 
 
@@ -1413,6 +2456,10 @@ def preview_materialization_in_workspace(
 ) -> tuple[dict[str, Any], bool]:
     """Render a quick preview of one directive into `.previews/` without registering a scenario."""
     directive = _normalize_directive(modality, args.get("materialization"))
+    config = _load_materialization_config(workspace)
+    directive = _apply_materialization_config_defaults(
+        directive, config, modality=modality
+    )
     raw_seed = args.get("seed", 42)
     if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
         raise ValueError("'seed' must be an integer")
@@ -1727,11 +2774,40 @@ def verify_and_package_materialized_suite(
         os.chmod(sealed_gt, 0o600)
         workspace_gt.unlink(missing_ok=True)
 
-        # For held-out `test` scenarios, archive the full original `materialization_spec` under
-        # `suite_root/private/specs/<key>.json` (mode 0600) and delete any staged copy inside `scenarios/`.
-        if split == "test":
+        # For held-out `test` scenarios or hybrid scenarios carrying private `scenario_facts`,
+        # archive the full original spec under `suite_root/private/specs/<key>.json` (mode 0600)
+        # and delete any staged copy inside `scenarios/`.
+        if split == "test" or isinstance(full_mat_spec.get("scenario_facts"), Mapping):
             _atomic_write_json(sealed_private_spec, dict(full_mat_spec), mode=0o600)
         staged_private_spec.unlink(missing_ok=True)
+
+        # Hybrid multimodal consistency check: verify media facts, world_seed.sql, and GT align.
+        per_seed = scenario_dir / HYBRID_WORLD_SEED_FILE
+        if per_seed.is_file() and not per_seed.is_symlink():
+            try:
+                gt_parsed = json.loads(gt_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ReleaseError(
+                    "design_ground_truth_invalid",
+                    f"{key}: unreadable sealed ground truth for hybrid consistency check: {exc}",
+                ) from exc
+            facts_for_check = _extract_scenario_facts_from_gt(
+                gt_parsed if isinstance(gt_parsed, Mapping) else {},
+                full_mat_spec.get("scenario_facts")
+                if isinstance(full_mat_spec.get("scenario_facts"), Mapping)
+                else None,
+            )
+            consistency = verify_hybrid_fact_consistency(
+                facts_for_check,
+                per_seed.read_text(encoding="utf-8"),
+                gt_parsed if isinstance(gt_parsed, Mapping) else {},
+            )
+            if not consistency["consistent"]:
+                raise ReleaseError(
+                    "design_hybrid_fact_mismatch",
+                    f"{key}: hybrid world_seed.sql diverges from media/GT: "
+                    + "; ".join(consistency["mismatches"]),
+                )
 
         # Scrub any raw GT keys, held-out spec secrets, and solver cost metrics out of public scenario.json (INV-2).
         sanitized_doc = _scrub_gt_keys_from_scenario_doc(doc)
@@ -1761,6 +2837,15 @@ def verify_and_package_materialized_suite(
             )
         # Preserve declared train/test splits inside splits.json before seal_suite_release().
         (suite_root / SPLITS).write_bytes(dump_splits(materialized_splits))
+        # Ensure deterministic structural calibration.json exists inside the sealed suite digest.
+        eff_modality = modality or str(
+            _load_materialization_config(suite_root).get("modality") or ""
+        ).strip()
+        if (
+            eff_modality in SYNTHETIC_MODALITIES
+            and not (suite_root / CALIBRATION_FILE).is_file()
+        ):
+            calibrate_materialized_workspace(suite_root, modality=eff_modality)
 
     return {
         "materialized_count": materialized_count,

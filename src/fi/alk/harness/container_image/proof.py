@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from ..catalogue import CATALOGUE, Catalogue, load_catalogue
 from ..folder import apply_setup, check_file_drift, read_all as read_scenarios
@@ -13,6 +14,7 @@ from ..scenario import Scenario, Step
 from ..world.snapshot import MANIFEST, restore as restore_world_snapshot
 from .models import (
     TRUSTED_PROBE_SOURCES,
+    AgentStartupProbeResult,
     ContainerImageError,
     ContainerImageInspection,
     ContainerProofReport,
@@ -92,10 +94,92 @@ def _load_authored_suite(
     return catalogue, scenarios, ""
 
 
+def _verify_agent_startup_probe(
+    pinned_digest: str,
+    digest_detail: str,
+    startup_probe_result: AgentStartupProbeResult | Mapping[str, Any] | None,
+) -> ProofCheck:
+    """Fail-closed verification that an agent container actually booted and passed readiness."""
+    if startup_probe_result is None:
+        return ProofCheck(
+            name="starts_from_pinned_image",
+            passed=False,
+            detail=(
+                "agent container image requires live startup_probe_result proving "
+                "container boot, readiness, and pinned digest match"
+            ),
+        )
+    if isinstance(startup_probe_result, AgentStartupProbeResult):
+        probe = startup_probe_result
+    elif isinstance(startup_probe_result, Mapping):
+        try:
+            probe = AgentStartupProbeResult.model_validate(dict(startup_probe_result))
+        except Exception as exc:
+            return ProofCheck(
+                name="starts_from_pinned_image",
+                passed=False,
+                detail=f"invalid agent startup_probe_result: {exc}",
+            )
+    else:
+        return ProofCheck(
+            name="starts_from_pinned_image",
+            passed=False,
+            detail=(
+                "invalid agent startup_probe_result type: "
+                f"{type(startup_probe_result).__name__}"
+            ),
+        )
+
+    if not probe.booted:
+        reason = probe.detail.strip() or "container did not boot"
+        return ProofCheck(
+            name="starts_from_pinned_image",
+            passed=False,
+            detail=f"agent container image failed to boot: {reason}",
+        )
+    if not probe.readiness_passed:
+        reason = probe.detail.strip() or "declared port/health readiness probe failed"
+        return ProofCheck(
+            name="starts_from_pinned_image",
+            passed=False,
+            detail=f"agent container image failed readiness probe: {reason}",
+        )
+
+    booted_digest = (probe.verified_digest or "").strip()
+    if not booted_digest or not (
+        booted_digest == pinned_digest or booted_digest.endswith(f"@{pinned_digest}")
+    ):
+        return ProofCheck(
+            name="starts_from_pinned_image",
+            passed=False,
+            detail=(
+                f"booted agent container digest {probe.verified_digest!r} "
+                f"does not match pinned {pinned_digest}"
+            ),
+        )
+
+    probe_parts = ["booted", "readiness passed"]
+    if probe.bound_port is not None:
+        probe_parts.append(f"port {probe.bound_port}")
+    if probe.probe_url:
+        probe_parts.append(f"url {probe.probe_url}")
+    if probe.http_status is not None:
+        probe_parts.append(f"HTTP {probe.http_status}")
+    return ProofCheck(
+        name="starts_from_pinned_image",
+        passed=True,
+        detail=(
+            f"{digest_detail}; agent startup probe verified "
+            f"({', '.join(probe_parts)})"
+        ),
+    )
+
+
 def _check_pinned_image(
     inspection: ContainerImageInspection,
     *,
     verify_digest: Callable[[str], str] | None = None,
+    startup_probe_result: AgentStartupProbeResult | Mapping[str, Any] | None = None,
 ) -> ProofCheck:
     """Verify the inspection came from a real pinned container image (Docker or OCI registry).
 
@@ -103,6 +187,10 @@ def _check_pinned_image(
     ``probe_source`` without in-process attestation are re-verified live via
     ``verify_oci_image_digest`` (for ``oci_registry``) or ``verify_docker_image_digest``
     (for ``docker``) so caller-set fields are never trusted blindly.
+
+    For ``purpose == "agent"``, digest verification alone is insufficient: a live
+    ``startup_probe_result`` proving container boot, port/readiness probe success, and
+    pinned digest match is required (fail-closed when missing or failed).
     """
     try:
         validated_ref = validate_pinned_image_ref(inspection.image_ref)
@@ -120,45 +208,51 @@ def _check_pinned_image(
         )
 
     pinned_digest = validated_ref.split("@", 1)[1]
+    digest_detail = ""
     if inspection.is_docker_verified_in_process:
         resolved = inspection.resolved_image_digest or ""
-        if resolved.endswith(f"@{pinned_digest}"):
+        if not resolved.endswith(f"@{pinned_digest}"):
             return ProofCheck(
                 name="starts_from_pinned_image",
-                passed=True,
-                detail=f"verified pinned {inspection.probe_source} digest {resolved}",
+                passed=False,
+                detail=f"container image digest {resolved!r} does not match pinned {pinned_digest}",
             )
-        return ProofCheck(
-            name="starts_from_pinned_image",
-            passed=False,
-            detail=f"container image digest {resolved!r} does not match pinned {pinned_digest}",
+        digest_detail = f"verified pinned {inspection.probe_source} digest {resolved}"
+    else:
+        verifier = verify_digest or (
+            verify_oci_image_digest
+            if inspection.probe_source == "oci_registry"
+            else verify_docker_image_digest
+        )
+        try:
+            live_digest = verifier(validated_ref)
+        except ContainerImageError as exc:
+            return ProofCheck(
+                name="starts_from_pinned_image",
+                passed=False,
+                detail=f"live {inspection.probe_source} digest verification failed: {exc.detail}",
+            )
+        if not isinstance(live_digest, str) or not live_digest.endswith(
+            f"@{pinned_digest}"
+        ):
+            return ProofCheck(
+                name="starts_from_pinned_image",
+                passed=False,
+                detail=f"live {inspection.probe_source} digest {live_digest!r} does not match pinned {pinned_digest}",
+            )
+        digest_detail = (
+            f"live-verified pinned {inspection.probe_source} digest {live_digest}"
         )
 
-    verifier = verify_digest or (
-        verify_oci_image_digest
-        if inspection.probe_source == "oci_registry"
-        else verify_docker_image_digest
-    )
-    try:
-        live_digest = verifier(validated_ref)
-    except ContainerImageError as exc:
-        return ProofCheck(
-            name="starts_from_pinned_image",
-            passed=False,
-            detail=f"live {inspection.probe_source} digest verification failed: {exc.detail}",
+    if inspection.purpose == "agent":
+        return _verify_agent_startup_probe(
+            pinned_digest, digest_detail, startup_probe_result
         )
-    if not isinstance(live_digest, str) or not live_digest.endswith(
-        f"@{pinned_digest}"
-    ):
-        return ProofCheck(
-            name="starts_from_pinned_image",
-            passed=False,
-            detail=f"live {inspection.probe_source} digest {live_digest!r} does not match pinned {pinned_digest}",
-        )
+
     return ProofCheck(
         name="starts_from_pinned_image",
         passed=True,
-        detail=f"live-verified pinned {inspection.probe_source} digest {live_digest}",
+        detail=digest_detail,
     )
 
 
@@ -530,6 +624,7 @@ def prove_snapshot(
     *,
     suite_dir: Path | None = None,
     verify_digest: Callable[[str], str] | None = None,
+    startup_probe_result: AgentStartupProbeResult | Mapping[str, Any] | None = None,
 ) -> ContainerProofReport:
     """Run all 4 mandatory checks using the harness-authored world and suite."""
     _require_non_empty(inspection)
@@ -547,7 +642,11 @@ def prove_snapshot(
     )
 
     checks: list[ProofCheck] = [
-        _check_pinned_image(inspection, verify_digest=verify_digest)
+        _check_pinned_image(
+            inspection,
+            verify_digest=verify_digest,
+            startup_probe_result=startup_probe_result,
+        )
     ]
 
     reset_check, baseline_digest, reset_digests = _check_double_reset(
@@ -575,6 +674,7 @@ def prove_container_world(
     *,
     suite_dir: Path | None = None,
     verify_digest: Callable[[str], str] | None = None,
+    startup_probe_result: AgentStartupProbeResult | Mapping[str, Any] | None = None,
 ) -> ContainerProofReport:
     """Run all 4 mandatory proof checks on a harness-authored container world and suite."""
     return prove_snapshot(
@@ -582,6 +682,7 @@ def prove_container_world(
         Path(world_dir),
         suite_dir=suite_dir,
         verify_digest=verify_digest,
+        startup_probe_result=startup_probe_result,
     )
 
 

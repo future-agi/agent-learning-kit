@@ -66,27 +66,94 @@ class _BrowserUnavailableError(RuntimeError):
 
 
 DOM_GT_READBACK_JS: str = """() => {
-  const elements = Array.from(document.querySelectorAll("[data-gt]"), (el) => {
+  const vw = window.innerWidth || 0;
+  const vh = window.innerHeight || 0;
+  const nodes = Array.from(document.querySelectorAll("[data-gt], [data-gt-id]"));
+  const elements = nodes.map((el) => {
     const r = el.getBoundingClientRect();
     const style = window.getComputedStyle(el);
+    const visible = (
+      style.visibility !== "hidden"
+      && style.display !== "none"
+      && parseFloat(style.opacity || "1") > 0
+      && r.width > 0
+      && r.height > 0
+    );
+    const disabled = Boolean(el.disabled)
+      || el.hasAttribute("disabled")
+      || el.getAttribute("aria-disabled") === "true";
+    const ariaDisabled = el.getAttribute("aria-disabled") === "true";
+    const pointerNone = style.pointerEvents === "none";
+
+    let centerHit = false;
+    let visibleProbeCount = 0;
+    let occludingId = null;
+
+    if (visible && typeof document.elementFromPoint === "function" && vw > 0 && vh > 0) {
+      const cx = r.x + r.width / 2;
+      const cy = r.y + r.height / 2;
+      const dx = Math.min(r.width * 0.2, 8);
+      const dy = Math.min(r.height * 0.2, 8);
+      const probes = [
+        [cx, cy, true],
+        [r.x + dx, r.y + dy, false],
+        [r.x + r.width - dx, r.y + dy, false],
+        [r.x + dx, r.y + r.height - dy, false],
+        [r.x + r.width - dx, r.y + r.height - dy, false],
+      ];
+      for (const [px, py, isCenter] of probes) {
+        if (px < 0 || py < 0 || px >= vw || py >= vh) {
+          continue;
+        }
+        const hit = document.elementFromPoint(px, py);
+        const matchesEl = Boolean(hit && (hit === el || el.contains(hit)));
+        if (matchesEl) {
+          visibleProbeCount += 1;
+          if (isCenter) {
+            centerHit = true;
+          }
+        } else if (hit && (isCenter || occludingId === null)) {
+          const holder = hit.closest ? hit.closest("[data-gt-id], [data-gt], [id]") : null;
+          occludingId = (holder && (
+            holder.getAttribute("data-gt-id")
+            || holder.getAttribute("data-gt")
+            || holder.id
+          )) || hit.id || (hit.tagName ? hit.tagName.toLowerCase() : "unknown");
+        }
+      }
+    }
+
+    const occluded = !visible || !centerHit || visibleProbeCount < 3;
+    const clickable = visible && !occluded && !disabled && !pointerNone;
+    const gtId = el.getAttribute("data-gt-id") || null;
+
     return {
       key: el.getAttribute("data-gt"),
+      gt_id: gtId,
       role: el.getAttribute("data-gt-role") || "field",
       field_type: el.getAttribute("data-gt-type") || "string",
       innerText: el.innerText !== undefined ? el.innerText : (el.textContent || ""),
       textContent: el.textContent,
       rect: { x: r.x, y: r.y, width: r.width, height: r.height },
       overflow: (el.scrollWidth > el.clientWidth + 1) || (el.scrollHeight > el.clientHeight + 1),
-      visible: style.visibility !== "hidden" && style.display !== "none" && r.width > 0 && r.height > 0,
+      visible,
       fontFamily: style.fontFamily,
+      fontSizePx: parseFloat(style.fontSize) || 0,
+      center_hit: centerHit,
+      visible_probe_count: visibleProbeCount,
+      occluded,
+      occluding_element_id: occluded ? occludingId : null,
+      disabled,
+      aria_disabled: ariaDisabled,
+      clickable,
     };
   });
   const docEl = document.documentElement;
   return {
     elements,
     viewport: {
-      width: window.innerWidth,
-      height: window.innerHeight,
+      width: vw,
+      height: vh,
       scrollWidth: docEl ? docEl.scrollWidth : 0,
       scrollHeight: docEl ? docEl.scrollHeight : 0,
       devicePixelRatio: window.devicePixelRatio,
@@ -593,26 +660,45 @@ def _validate_dom_gt_payload(payload: Any) -> dict[str, Any]:
                 raise PageRenderError(
                     f"DOM GT element[{idx}].rect.{coord} must be numeric"
                 )
-        elements.append(
-            {
-                "key": item.get("key"),
-                "role": str(item.get("role") or "field"),
-                "field_type": str(item.get("field_type") or "string"),
-                "innerText": "" if item.get("innerText") is None else str(item.get("innerText")),
-                "textContent": (
-                    "" if item.get("textContent") is None else str(item.get("textContent"))
-                ),
-                "rect": {
-                    "x": rect["x"],
-                    "y": rect["y"],
-                    "width": rect["width"],
-                    "height": rect["height"],
-                },
-                "overflow": bool(item.get("overflow", False)),
-                "visible": bool(item.get("visible", False)),
-                "fontFamily": str(item.get("fontFamily") or ""),
-            }
-        )
+        elem: dict[str, Any] = {
+            "key": item.get("key"),
+            "role": str(item.get("role") or "field"),
+            "field_type": str(item.get("field_type") or "string"),
+            "innerText": "" if item.get("innerText") is None else str(item.get("innerText")),
+            "textContent": (
+                "" if item.get("textContent") is None else str(item.get("textContent"))
+            ),
+            "rect": {
+                "x": rect["x"],
+                "y": rect["y"],
+                "width": rect["width"],
+                "height": rect["height"],
+            },
+            "overflow": bool(item.get("overflow", False)),
+            "visible": bool(item.get("visible", False)),
+            "fontFamily": str(item.get("fontFamily") or ""),
+        }
+        if "gt_id" in item:
+            elem["gt_id"] = None if item["gt_id"] is None else str(item["gt_id"])
+        if "fontSizePx" in item and isinstance(item["fontSizePx"], (int, float)):
+            elem["fontSizePx"] = item["fontSizePx"]
+        if "center_hit" in item:
+            elem["center_hit"] = bool(item["center_hit"])
+        if "visible_probe_count" in item and isinstance(item["visible_probe_count"], int):
+            elem["visible_probe_count"] = item["visible_probe_count"]
+        if "occluded" in item:
+            elem["occluded"] = bool(item["occluded"])
+        if "occluding_element_id" in item:
+            elem["occluding_element_id"] = (
+                None if item["occluding_element_id"] is None else str(item["occluding_element_id"])
+            )
+        if "disabled" in item:
+            elem["disabled"] = bool(item["disabled"])
+        if "aria_disabled" in item:
+            elem["aria_disabled"] = bool(item["aria_disabled"])
+        if "clickable" in item:
+            elem["clickable"] = bool(item["clickable"])
+        elements.append(elem)
 
     viewport: dict[str, Any] = {}
     for vp_key in ("width", "height", "scrollWidth", "scrollHeight", "devicePixelRatio"):

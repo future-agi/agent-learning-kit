@@ -9465,6 +9465,95 @@ def _folder_key(folder: Path) -> str:
     )
 
 
+def _restrict_private_tree(root: Path) -> None:
+    """Lock a private directory tree to owner-only permissions (0700 dirs, 0600 files)."""
+    if not root.exists():
+        return
+    if root.is_dir():
+        os.chmod(root, 0o700)
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            base = Path(dirpath)
+            os.chmod(base, 0o700)
+            for dname in dirnames:
+                dpath = base / dname
+                if not dpath.is_symlink():
+                    os.chmod(dpath, 0o700)
+            for fname in filenames:
+                fpath = base / fname
+                if not fpath.is_symlink():
+                    os.chmod(fpath, 0o600)
+    elif not root.is_symlink():
+        os.chmod(root, 0o600)
+
+
+def _is_oracle_graded_authoring(root: Path) -> bool:
+    """Return True when ``root`` carries oracle-graded / materialized private artifacts."""
+    return (
+        (root / "materialization_config.json").is_file()
+        or (root / "private" / "ground_truth").is_dir()
+    )
+
+
+def relocate_private_checks(staging: Path) -> int:
+    """Move deterministic scenario check sources under ``private/checks/`` locked ``0700``/``0600``.
+
+    For oracle-graded bundles, deterministic Python checks may assert ground-truth values
+    (e.g. ``row.total == 41300``) and must never remain inside agent-visible ``scenarios/``
+    paths. Returns the number of check files relocated.
+    """
+    scenarios_dir = staging / "scenarios"
+    if not scenarios_dir.is_dir():
+        return 0
+    relocated = 0
+    private_checks_root = staging / "private" / "checks"
+    for folder in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
+        checks_dir = folder / "checks"
+        if not checks_dir.is_dir() or checks_dir.is_symlink():
+            continue
+        dest_dir = private_checks_root / folder.name
+        for check_file in sorted(checks_dir.glob("*.py")):
+            if check_file.is_symlink() or not check_file.is_file():
+                continue
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_file = dest_dir / check_file.name
+            if not dest_file.exists():
+                shutil.copyfile(check_file, dest_file)
+            check_file.unlink(missing_ok=True)
+            relocated += 1
+        # Remove the now-empty checks directory from scenarios/<key>/.
+        if checks_dir.is_dir() and not any(checks_dir.iterdir()):
+            checks_dir.rmdir()
+    if (staging / "private").exists():
+        _restrict_private_tree(staging / "private")
+    return relocated
+
+
+def _strip_private_check_sources_from_catalogue(catalogue_path: Path) -> None:
+    """Strip inline Python ``check`` bodies from ``sub_goals.json`` once relocated to ``private/checks/``."""
+    if not catalogue_path.is_file() or catalogue_path.is_symlink():
+        return
+    try:
+        raw = json.loads(catalogue_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict):
+        return
+    entries = raw.get("sub_goals")
+    if not isinstance(entries, list):
+        return
+    changed = False
+    for entry in entries:
+        if isinstance(entry, dict) and str(entry.get("check") or "").strip():
+            entry["check"] = ""
+            changed = True
+    if changed:
+        catalogue_path.write_text(
+            json.dumps(raw, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    os.chmod(catalogue_path, 0o600)
+
+
 def _copy_scenarios(
     authoring: Path,
     staging: Path,
@@ -9527,6 +9616,18 @@ def _copy_scenarios(
             encoding="utf-8",
         )
 
+    # Copy any controller-only private/checks/ tree and relocate scenario check sources for
+    # oracle-graded bundles so check code never leaks to agent-readable paths (INV-2).
+    src_private_checks = authoring / "private" / "checks"
+    if src_private_checks.is_dir() and not src_private_checks.is_symlink():
+        dest_private_checks = staging / "private" / "checks"
+        shutil.copytree(src_private_checks, dest_private_checks, dirs_exist_ok=True)
+        _restrict_private_tree(staging / "private")
+    if _is_oracle_graded_authoring(authoring):
+        for stray_gt in target.rglob("ground_truth.json"):
+            stray_gt.unlink(missing_ok=True)
+        relocate_private_checks(staging)
+
 
 def _copy_sub_goal_catalogue(authoring: Path, staging: Path) -> list[str]:
     """Put the sub-goal catalogue beside the scenarios that name its entries.
@@ -9543,7 +9644,10 @@ def _copy_sub_goal_catalogue(authoring: Path, staging: Path) -> list[str]:
             authoring,
         )
         return []
-    shutil.copy2(catalogue, staging / CATALOGUE)
+    dest = staging / CATALOGUE
+    shutil.copy2(catalogue, dest)
+    if _is_oracle_graded_authoring(authoring) or (staging / "private" / "checks").is_dir():
+        _strip_private_check_sources_from_catalogue(dest)
     return [CATALOGUE]
 
 

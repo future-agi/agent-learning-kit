@@ -1067,9 +1067,14 @@ def _verify_seed_files_on_disk_and_listed(
 def _verify_no_sql_store(manifest: EnvironmentBundleV2) -> None:
     if manifest.runtime.kind is not RuntimeKindV2.PROCESS:
         return
-    if (manifest.metadata or {}).get("public_benchmark"):
-        # Public benchmark worlds own their per-trial domain state inside the benchmark world
-        # server / verifier rather than a managed Postgres store.
+    meta = manifest.metadata or {}
+    if (
+        meta.get("public_benchmark")
+        or meta.get("materialized_suite")
+        or meta.get("observation_only")
+    ):
+        # Public benchmark, materialized synthetic, and observation-only worlds own no managed
+        # Postgres store; they run under ObservationWorldFactory / native observation mode.
         return
     if not any(
         capability.protocol is CapabilityProtocol.POSTGRES

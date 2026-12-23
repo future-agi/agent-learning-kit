@@ -1,0 +1,739 @@
+"""Comprehensive tests for Wave 1E — Procedural Hard Tiers, PortSim/AirOps Scaling & SQLFix."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fi.alk.bench.runners._cards.expr import check as check_card_expr
+from fi.alk.bench.runners._cards.solver import (
+    canonicalize_tree,
+    count_solutions,
+    requires_fraction,
+    solve_integer_only,
+)
+from fi.alk.bench.runners._sim.crews import CrewUnit, check_crew_leg, standby_expired
+from fi.alk.bench.runners.discrete_event import portsim_pack_entry_to_task_pair
+from fi.alk.bench.runners.game import WORDLE_50_WORDS, StatefulGameRunner
+from fi.alk.bench.sealers.airops_solver import build_airops_mip_formulation, solve_airops_mip
+from fi.alk.bench.sealers.berth_solver import (
+    BerthTask,
+    evaluate_berth_plan,
+    naive_replan,
+    plan_to_list,
+    solve_reference,
+)
+from fi.alk.harness.corpora._verdict_sqlfix import (
+    compare_result_sets,
+    sqlfix_result_verifier,
+)
+from fi.alk.harness.corpora.verdict import PredictionRecord
+from fi.alk.harness.terminal_verdict import Status
+from fi.alk.synth import SynthSpec
+from fi.alk.synth.procedural import portsim as portsim_mod
+from fi.alk.synth.procedural._wordle_lists import (
+    WORDLE_ALLOWED_GUESS_COUNT,
+    WORDLE_ANSWER_COUNT,
+    load_wordle_allowed_guesses,
+    load_wordle_answer_words,
+)
+from fi.alk.synth.procedural.airops import (
+    build_procedural_airops_task,
+    greedy_airops_objective,
+)
+from fi.alk.synth.procedural.cards import (
+    _is_prime,
+    generate_card_tasks,
+)
+from fi.alk.synth.procedural.factory import (
+    build_procedural_env,
+    materialize_task,
+)
+from fi.alk.synth.procedural.portsim import (
+    build_procedural_portsim_task,
+    generate_portsim_tasks,
+    replay_portsim_plan_in_world,
+)
+from fi.alk.synth.procedural.sqlfix import (
+    SQLFIX_BUG_CLASSES,
+    SqlFixRunner,
+    build_sqlfix_task,
+    generate_sqlfix_tasks,
+)
+from fi.alk.synth.procedural.wordle import (
+    ADVERSARIAL_MIN_FAILURE_RATE,
+    RHYMING_FAMILIES,
+    generate_wordle_tasks,
+    greedy_hard_mode_failure_rate,
+    load_enable5_words,
+    match_rhyming_family,
+    select_adversarial_wordle_targets,
+)
+
+_HAS_ORTOOLS = importlib.util.find_spec("ortools") is not None
+_HAS_HIGHSPY = importlib.util.find_spec("highspy") is not None
+_TEST_SEAL_SECRET = b"\x22" * 32
+
+
+# ---------------------------------------------------------------------------
+# 1. Cards Hard Tiers & Exhaustive Canonical Solution Counting
+# ---------------------------------------------------------------------------
+
+
+def test_cards_canonical_count_solutions_and_requires_fraction() -> None:
+    """count_solutions canonicalizes commutative/associative trees and detects fraction-only deals."""
+    # Commutativity & associativity collapse to identical canonical trees
+    assert canonicalize_tree(("+", 2, 3)) == canonicalize_tree(("+", 3, 2))
+    assert canonicalize_tree(("+", ("+", 1, 2), 3)) == canonicalize_tree(("+", 1, ("+", 2, 3)))
+    assert canonicalize_tree(("*", 4, 5)) == canonicalize_tree(("*", 5, 4))
+    assert canonicalize_tree(("*", ("*", 2, 3), 4)) == canonicalize_tree(("*", 2, ("*", 3, 4)))
+    assert count_solutions([2, 3], 5) == 1
+    assert count_solutions([2, 3, 4], 9) == 1
+
+    # Classic fraction-trap 24 deals: NO integer-only solution, exactly 1 canonical rational solution
+    for hand in ([3, 3, 8, 8], [1, 3, 4, 6]):
+        assert solve_integer_only(hand, 24) is None
+        assert requires_fraction(hand, 24) is True
+        assert count_solutions(hand, 24, cap=50) == 1
+
+    # Standard integer-solvable deal and unsolvable deal
+    assert requires_fraction([2, 3, 4, 6], 24) is False
+    assert count_solutions([2, 3, 4, 6], 24, cap=50) >= 2
+    assert requires_fraction([1, 1, 1, 1], 24) is False
+    assert count_solutions([1, 1, 1, 1], 24, cap=50) == 0
+
+
+def test_cards_fraction_trap_and_prime_target_tiers() -> None:
+    """Every fraction_trap and prime_target deal satisfies its mathematical difficulty contract."""
+    ft_batch = generate_card_tasks(
+        8, seed=101, difficulty="fraction_trap", seal_secret=_TEST_SEAL_SECRET
+    )
+    assert len(ft_batch.tasks) == 8
+    ft_runner = ft_batch.build_runner()
+    try:
+        spec_by_id = {s.task_id: s for s in ft_runner.list_tasks(split=None)}
+        for td in ft_batch.tasks:
+            assert td.level == "fraction_trap"
+            assert 4 <= len(td.cards) <= 5
+            assert td.solution is not None
+            assert check_card_expr(td.solution, td.card_values, td.target).exact is True
+            assert solve_integer_only(td.card_values, td.target) is None
+            assert requires_fraction(td.card_values, td.target) is True
+            sol_cnt = count_solutions(td.card_values, td.target, cap=10)
+            assert 1 <= sol_cnt <= 3
+
+            meta = ft_batch.proofs["task_metadata"][td.task_id]
+            assert meta["requires_fraction"] is True
+            assert meta["solution_count"] == sol_cnt
+            assert spec_by_id[td.task_id].metadata["requires_fraction"] is True
+            assert spec_by_id[td.task_id].metadata["solution_count"] == sol_cnt
+    finally:
+        ft_runner.close()
+
+    pt_batch = generate_card_tasks(
+        8, seed=202, difficulty="prime_target", seal_secret=_TEST_SEAL_SECRET
+    )
+    assert len(pt_batch.tasks) == 8
+    for td in pt_batch.tasks:
+        assert td.level == "prime_target"
+        assert 5 <= len(td.cards) <= 6
+        assert 101 <= td.target <= 997 and _is_prime(td.target)
+        assert td.solution is not None
+        assert check_card_expr(td.solution, td.card_values, td.target).exact is True
+        sol_cnt = count_solutions(td.card_values, td.target, cap=10)
+        assert 1 <= sol_cnt <= 5
+        meta = pt_batch.proofs["task_metadata"][td.task_id]
+        assert meta["solution_count"] == sol_cnt
+        assert isinstance(meta["requires_fraction"], bool)
+
+    # Single-scenario materialize_task supports both new hard levels cleanly
+    mat_ft = materialize_task(
+        {"domain": "cards", "difficulty_tier": "hard", "parameters": {"level": "fraction_trap"}},
+        seed=77,
+        split="test",
+    )
+    assert mat_ft.quality["passed"] is True
+    assert mat_ft.metadata["requires_fraction"] is True
+    assert 1 <= mat_ft.metadata["solution_count"] <= 3
+
+    mat_pt = materialize_task(
+        {"domain": "cards", "difficulty_tier": "hard", "parameters": {"level": "prime_target"}},
+        seed=88,
+        split="test",
+    )
+    assert mat_pt.quality["passed"] is True
+    assert _is_prime(mat_pt.ground_truth["target"])
+    assert 1 <= mat_pt.metadata["solution_count"] <= 5
+
+
+# ---------------------------------------------------------------------------
+# 2. Wordle Extended Lists, Dictionary Validity, Hard Mode & Adversarial Family
+# ---------------------------------------------------------------------------
+
+
+def test_wordle_extended_lists_hygiene_and_superset() -> None:
+    """Bundled public-domain Wordle lists provide ~2.3k answers and 10k+ allowed guesses."""
+    answers = load_wordle_answer_words()
+    allowed = load_wordle_allowed_guesses()
+    enable5 = load_enable5_words()
+
+    assert len(answers) == WORDLE_ANSWER_COUNT >= 2_200
+    assert len(allowed) == WORDLE_ALLOWED_GUESS_COUNT >= 10_000
+    assert set(answers).issubset(allowed)
+    assert set(enable5).issubset(set(answers))
+    assert set(WORDLE_50_WORDS).issubset(set(answers))
+    for w in answers:
+        assert len(w) == 5 and w.isascii() and w.isalpha() and w.islower()
+
+
+def test_wordle_dictionary_rejection_and_hard_mode_enforcement(tmp_path: Path) -> None:
+    """Non-dictionary guesses are rejected cleanly; hard-mode violations error AND consume a guess."""
+    runner = StatefulGameRunner(
+        benchmark_id="wordle-hard",
+        hard_mode=True,
+        enforce_dictionary=True,
+    )
+    try:
+        # Target for wordle-001 is "apple"
+        ep = runner.open_episode("wordle-001")
+
+        # 1. Non-dictionary word is rejected cleanly and does NOT consume a guess
+        bad_dict = ep.call_tool("guess", {"word": "qxjzk"})
+        assert bad_dict.error is True
+        bad_payload = json.loads(bad_dict.output)
+        assert bad_payload["code"] == "invalid_dictionary_word"
+        assert bad_payload["guesses_remaining"] == 6
+
+        # 2. Valid guess "plead" -> 'p','l','e','a' are present (yellow), 'd' absent
+        g1 = ep.call_tool("guess", {"word": "plead"})
+        assert g1.error is False
+        assert json.loads(g1.output)["guess_number"] == 1
+
+        # 3. Hard-mode YELLOW violation: "stony" misses 'p','l','e','a' -> error AND consumes guess #2!
+        v_yellow = ep.call_tool("guess", {"word": "stony"})
+        assert v_yellow.error is True
+        vy = json.loads(v_yellow.output)
+        assert vy["code"] == "hard_mode_violation"
+        assert vy["guess_number"] == 2
+        assert vy["guesses_remaining"] == 4
+
+        # 4. Valid guess "apply" -> 4 greens (a, p, p, l) and 'y' absent
+        # Wait: "apply" misses yellow 'e' from guess 1! So "apply" ALSO triggers yellow violation on guess #3!
+        v_yellow2 = ep.call_tool("guess", {"word": "apply"})
+        assert v_yellow2.error is True
+        assert json.loads(v_yellow2.output)["guess_number"] == 3
+
+        # 5. Now test GREEN violation on fresh episode
+        ep.close()
+        ep2 = runner.open_episode("wordle-001")
+        g_green = ep2.call_tool("guess", {"word": "apply"})  # greens: a(0), p(1), p(2), l(3)
+        assert g_green.error is False
+        # "crane" violates green pos 1..4 -> rejected AND consumes guess #2
+        v_green = ep2.call_tool("guess", {"word": "crane"})
+        assert v_green.error is True
+        vg = json.loads(v_green.output)
+        assert vg["code"] == "hard_mode_violation"
+        assert "position 1 must be 'a'" in vg["error"]
+        assert vg["guess_number"] == 2
+        assert vg["guesses_remaining"] == 4
+
+        # Solve cleanly on guess #3
+        g_win = ep2.call_tool("guess", {"word": "apple"})
+        assert g_win.error is False and g_win.finished is True
+        verdict = ep2.grade()
+        ep2.close()
+        assert verdict["passed"] is True
+        assert verdict["details"]["guesses_used"] == 3
+
+        # Sealed round-trip preserves hard_mode and enforce_dictionary
+        bundle = runner.seal_release_bundle(tmp_path / "wordle_hm")
+        reloaded = StatefulGameRunner.from_sealed_release(
+            bundle["environment_release"], suite_archive=bundle["suite_release"]
+        )
+        try:
+            assert reloaded.hard_mode is True
+            assert reloaded.enforce_dictionary is True
+            ep3 = reloaded.open_episode("wordle-001")
+            assert ep3.call_tool("guess", {"word": "zzzzz"}).error is True
+            ep3.call_tool("guess", {"word": "apply"})
+            v_rel = ep3.call_tool("guess", {"word": "crane"})
+            assert v_rel.error is True and json.loads(v_rel.output)["guess_number"] == 2
+            ep3.close()
+        finally:
+            reloaded.close()
+    finally:
+        runner.close()
+
+
+def test_wordle_adversarial_rhyming_family_selection() -> None:
+    """Adversarial Wordle tier picks rhyming-family targets with >=40% greedy hard-mode failure rate."""
+    adv_targets = select_adversarial_wordle_targets(min_failure_rate=ADVERSARIAL_MIN_FAILURE_RATE)
+    assert len(adv_targets) >= 12
+    for item in adv_targets:
+        assert item["rhyming_family"] in RHYMING_FAMILIES
+        assert match_rhyming_family(item["word"]) == item["rhyming_family"]
+        assert item["greedy_hard_mode_failure_rate"] >= 0.40
+
+    batch = generate_wordle_tasks(
+        8, seed=55, difficulty="adversarial", seal_secret=_TEST_SEAL_SECRET
+    )
+    assert batch.proofs["hard_mode"] is True
+    assert batch.proofs["adversarial"] is True
+    for rec in batch.tasks:
+        assert rec["hard_mode"] is True
+        assert rec["rhyming_family"] in RHYMING_FAMILIES
+        assert rec["greedy_hard_mode_failure_rate"] >= 0.40
+        assert greedy_hard_mode_failure_rate(
+            rec["target_word"], opener=batch.proofs["greedy_opener"]
+        ) >= 0.40
+
+
+# ---------------------------------------------------------------------------
+# 3. PortSim Crane Pool, Outages, Closures, Priority Diversion & Turnaround
+# ---------------------------------------------------------------------------
+
+
+def test_portsim_knobs_replay_parity_and_monotonicity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All 4 PortSim knobs affect solver & simulation with 100% replay parity and monotonic cost."""
+    base_task = build_procedural_portsim_task(
+        "portsim-base",
+        split="test",
+        tier="medium",
+        task_seed=42,
+        quay_code="36A",
+        week=1,
+        crane_breakdown=False,
+        closed_blocks=0,
+    )
+    base_plan = naive_replan(base_task)
+    base_eval = evaluate_berth_plan(base_task, base_plan)
+    assert base_eval.feasible and base_eval.cost is not None
+
+    knob_cases: list[tuple[str, dict[str, Any]]] = [
+        ("crane_breakdown", {"crane_breakdown": True, "closed_blocks": 0}),
+        ("berth_closure", {"crane_breakdown": False, "closed_blocks": [(2, 10, 22), (3, 12, 24)]}),
+        ("priority_diversion", {"crane_breakdown": False, "closed_blocks": 0, "urgent_cargo": True}),
+        ("tight_turnaround", {"crane_breakdown": False, "closed_blocks": 0, "tight_turnaround": True}),
+    ]
+
+    for name, kwargs in knob_cases:
+        task = build_procedural_portsim_task(
+            f"portsim-{name}",
+            split="test",
+            tier="medium",
+            task_seed=42,
+            quay_code="36A",
+            week=1,
+            **kwargs,
+        )
+        plan = naive_replan(task)
+        ev = evaluate_berth_plan(task, plan)
+        assert ev.feasible and ev.cost is not None, f"{name} infeasible: {ev.violations}"
+        assert ev.cost >= base_eval.cost, f"{name} cost {ev.cost} < base {base_eval.cost}"
+
+        ref = {
+            "naive_cost": ev.cost,
+            "optimal_cost": ev.cost,
+            "optimal_plan": plan_to_list(plan),
+            "lower_bound": ev.cost,
+            "proven_optimal": True,
+            "unavoidable_cost": 0,
+        }
+        wi, vf = portsim_pack_entry_to_task_pair(task.to_dict(public=True), reference=ref)
+        charge, verdict = replay_portsim_plan_in_world(wi, vf, ref["optimal_plan"])
+        assert charge["feasible"] is True, f"{name} replay infeasible: {charge}"
+        assert abs(float(charge["charged_cost"]) - float(ev.cost)) <= 1e-6
+        assert verdict["passed"] is True
+
+        if name == "crane_breakdown":
+            assert len(task.rules["crane_outages"]) >= 1
+            assert any((s.min_cranes or 1) >= 2 for s in task.ships)
+            assert all(1 <= (s.min_cranes or 1) <= (s.max_cranes or 4) <= 4 for s in task.ships)
+            # Violating crane_pool is detected by BOTH evaluate_berth_plan and replay
+            bad_rows = [dict(r, cranes=4) for r in ref["optimal_plan"]]
+            bad_charge, _ = replay_portsim_plan_in_world(wi, vf, bad_rows)
+            assert bad_charge["feasible"] is False
+            assert bad_charge["crane_pool_problems"]
+        elif name == "berth_closure":
+            closed_only = [b for b in task.blocks if b.kind == "closed"]
+            assert len(closed_only) == 2
+        elif name == "priority_diversion":
+            assert task.ships[0].weight >= 4
+            assert any(d.get("kind") == "priority_diversion" for d in task.disruptions)
+        elif name == "tight_turnaround":
+            assert task.rules["deadline_on_departure"] is True
+            for sh in task.ships:
+                assert sh.berth_deadline is not None
+                slack = sh.berth_deadline - (sh.arrival + sh.handling)
+                assert 0 <= slack <= int(round(0.3 * sh.handling))
+                assert sh.deadline_penalty > 0
+
+    # Verify generate_portsim_tasks accepts urgent_cargo & all new knobs directly
+    def _stub_solver(task: BerthTask, *, time_limit: float = 30.0, workers: int = 1) -> dict[str, Any]:
+        _ = time_limit, workers
+        p = naive_replan(task)
+        r = evaluate_berth_plan(task, p)
+        assert r.feasible and r.cost is not None
+        return {
+            "naive_cost": int(r.cost),
+            "naive_plan": plan_to_list(p),
+            "optimal_cost": int(r.cost),
+            "optimal_plan": plan_to_list(p),
+            "lower_bound": int(r.cost),
+            "proven_optimal": True,
+            "solver": "ortools-cpsat",
+            "ortools_version": "stub",
+        }
+
+    monkeypatch.setattr(portsim_mod, "_solve_portsim_task", _stub_solver)
+    batch = generate_portsim_tasks(
+        2,
+        seed=9,
+        difficulty="easy",
+        crane_breakdown=True,
+        closed_blocks=[(3, 8, 16)],
+        urgent_cargo=True,
+        tight_turnaround=True,
+        seal_secret=_TEST_SEAL_SECRET,
+    )
+    assert len(batch.tasks) == 2
+    for t in batch.tasks:
+        assert t.ships[0].weight >= 4
+        assert len(t.rules["crane_outages"]) >= 1
+        assert t.rules["deadline_on_departure"] is True
+
+
+@pytest.mark.skipif(not _HAS_ORTOOLS, reason="ortools [bench-or] not installed in this venv")
+def test_portsim_real_cpsat_knob_monotonicity_and_replay() -> None:
+    """Real CP-SAT optimum with each knob >= optimum without knob, with exact replay parity."""
+    base = build_procedural_portsim_task(
+        "ps-mono-base",
+        split="test",
+        tier="easy",
+        task_seed=77,
+        quay_code="36A",
+        week=1,
+        crane_breakdown=False,
+        closed_blocks=0,
+    )
+    base_ref = solve_reference(base, time_limit=15.0, workers=1, require_optimal=True)
+
+    for label, kwargs in (
+        ("crane_breakdown", {"crane_breakdown": True, "closed_blocks": 0}),
+        ("berth_closure", {"crane_breakdown": False, "closed_blocks": [(2, 8, 20), (3, 8, 20)]}),
+        ("tight_turnaround", {"crane_breakdown": False, "closed_blocks": 0, "tight_turnaround": True}),
+    ):
+        mod = build_procedural_portsim_task(
+            f"ps-mono-{label}",
+            split="test",
+            tier="easy",
+            task_seed=77,
+            quay_code="36A",
+            week=1,
+            **kwargs,
+        )
+        mod_ref = solve_reference(mod, time_limit=15.0, workers=1, require_optimal=True)
+        assert mod_ref["optimal_cost"] >= base_ref["optimal_cost"]
+        wi, vf = portsim_pack_entry_to_task_pair(mod.to_dict(public=True), reference=mod_ref)
+        ch, vd = replay_portsim_plan_in_world(wi, vf, mod_ref["optimal_plan"])
+        assert ch["feasible"] is True
+        assert abs(float(ch["charged_cost"]) - float(mod_ref["optimal_cost"])) <= 1e-6
+        assert vd["passed"] is True
+
+
+# ---------------------------------------------------------------------------
+# 4. AirOps Hard Scale (20-40 Flights, 8-12 Tails), Relative Cap & Crew Timeout
+# ---------------------------------------------------------------------------
+
+
+def test_airops_hard_scale_relative_capacity_drop_and_crew_timeout() -> None:
+    """AirOps scales hard to 20-40 flights & 8-12 tails, uses relative cap drop, and binds crew FDP."""
+    for seed in (11, 22, 33, 44):
+        hard = build_procedural_airops_task(
+            f"airops-hard-{seed}",
+            split="test",
+            tier="hard",
+            task_seed=seed,
+            day_index=seed % 10,
+        )
+        assert 20 <= len(hard["flights"]) <= 40
+        assert 8 <= len(hard["tails"]) <= 12
+        # Compact MIP formulation builds cleanly at step=5
+        form = build_airops_mip_formulation(hard, step=5)
+        assert len(form.flight_ids) == len(hard["flights"])
+        assert len(form.cost) > 0 and len(form.rows) > 0
+        assert greedy_airops_objective(hard) >= 0
+
+    # Relative capacity drop no longer saturates medium and hard identically at cap=1
+    easy = build_procedural_airops_task("a-e", split="test", tier="easy", task_seed=5, day_index=0)
+    med = build_procedural_airops_task("a-m", split="test", tier="medium", task_seed=5, day_index=0)
+    hard = build_procedural_airops_task("a-h", split="test", tier="hard", task_seed=5, day_index=0)
+    assert easy["capacity_metadata"]["nominal_cap"] < med["capacity_metadata"]["nominal_cap"]
+    assert med["capacity_metadata"]["nominal_cap"] < hard["capacity_metadata"]["nominal_cap"]
+    assert med["capacity_metadata"]["storm_cap"] > 1
+    assert hard["capacity_metadata"]["storm_cap"] > 1
+    assert hard["capacity_metadata"]["drop_units"] > easy["capacity_metadata"]["drop_units"]
+
+    # crew_timeout binds FAR 117 Table B FDP and standby_expired in _sim/crews.py
+    ct_task = build_procedural_airops_task(
+        "a-ct",
+        split="test",
+        tier="hard",
+        task_seed=99,
+        day_index=1,
+        crew_timeout=3,
+    )
+    crews_by_id = {c["id"]: CrewUnit.from_dict(c) for c in ct_task["crews"]}
+    flights_by_id = {f["id"]: f for f in ct_task["flights"]}
+    fdp_recs = [r for r in ct_task["crew_timeout_metadata"] if r["kind"] == "fdp_timeout"]
+    stby_recs = [r for r in ct_task["crew_timeout_metadata"] if r["kind"] == "standby_expiry"]
+    assert len(fdp_recs) == 3
+    for rec in fdp_recs:
+        unit = crews_by_id[rec["crew_id"]]
+        fl = flights_by_id[rec["flight_id"]]
+        chk = check_crew_leg(
+            unit,
+            flight_id=fl["id"],
+            orig=fl["orig"],
+            dep_min=rec["binding_dep_min"],
+            sched_block=fl["duration_min"],
+            extend=True,
+        )
+        assert chk["legal"] is False
+        assert chk["reason"] == "far117_table_b_fdp"
+    assert stby_recs
+    latest_dep = max(int(f["earliest_dep_min"]) for f in ct_task["flights"])
+    for srec in stby_recs:
+        stby_unit = crews_by_id[srec["crew_id"]]
+        assert standby_expired(stby_unit, latest_dep) is True
+
+
+@pytest.mark.skipif(not _HAS_HIGHSPY, reason="highspy [bench-or] not installed in this venv")
+def test_airops_real_highs_hard_scale_and_capacity_monotonicity() -> None:
+    """Real HiGHS solves scaled hard schedule and respects capacity-drop monotonicity."""
+    t_no_drop = build_procedural_airops_task(
+        "air-nodrop", split="test", tier="medium", task_seed=17, day_index=0, capacity_drop=0.0
+    )
+    t_drop = build_procedural_airops_task(
+        "air-drop", split="test", tier="medium", task_seed=17, day_index=0, capacity_drop=0.50
+    )
+    sol_no_drop = solve_airops_mip(t_no_drop, step=5, time_limit=20.0, threads=1)
+    sol_drop = solve_airops_mip(t_drop, step=5, time_limit=20.0, threads=1)
+    assert sol_no_drop.proven and sol_drop.proven
+    assert sol_drop.objective >= sol_no_drop.objective
+
+
+# ---------------------------------------------------------------------------
+# 5. New Domain: SQLFix & Sandboxed sqlfix_result.v1 Verifier
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bug_class", SQLFIX_BUG_CLASSES)
+def test_sqlfix_all_four_bug_classes_oracle_vs_buggy_and_inv2(bug_class: str) -> None:
+    """Every SQLFix bug class: buggy fails (<1.0), oracle passes (1.0), zero oracle leaks."""
+    task = build_sqlfix_task(
+        f"sqlfix-{bug_class}-1",
+        split="test",
+        tier="medium",
+        task_seed=42,
+        bug_class=bug_class,
+    )
+    ref = {
+        "ddl_sql": task["ddl_sql"],
+        "seed_sql": task["seed_sql"],
+        "oracle_sql": task["oracle_sql"],
+        "expected_columns": task["expected_columns"],
+        "expected_rows": task["expected_rows"],
+        "order_sensitive": task["order_sensitive"],
+    }
+
+    # 1. Oracle SQL passes with score == 1.0
+    dec_oracle = sqlfix_result_verifier(
+        PredictionRecord(
+            task=task["task_id"],
+            family="sqlfix",
+            language="en",
+            script="Latn",
+            answer=f"```sql\n{task['oracle_sql']}\n```",
+            kind="text",
+            reference=ref,
+        )
+    )
+    assert dec_oracle.status is Status.PASSED
+    assert dec_oracle.score == pytest.approx(1.0)
+
+    # 2. Buggy SQL fails with score < 1.0 AND leaks ZERO oracle SQL or expected rows!
+    dec_buggy = sqlfix_result_verifier(
+        PredictionRecord(
+            task=task["task_id"],
+            family="sqlfix",
+            language="en",
+            script="Latn",
+            answer=f"```sql\n{task['buggy_sql']}\n```",
+            kind="text",
+            reference=ref,
+        )
+    )
+    assert dec_buggy.status is Status.FAILED
+    assert (dec_buggy.score or 0.0) < 1.0
+    prov_blob = json.dumps(dec_buggy.provenance or {})
+    assert task["oracle_sql"] not in prov_blob
+    assert "expected_rows" not in prov_blob
+    assert "expected_columns" not in prov_blob
+
+    # 3. JSON rows submission also works cleanly
+    json_answer = json.dumps(
+        {"columns": task["expected_columns"], "rows": task["expected_rows"]}
+    )
+    dec_json = sqlfix_result_verifier(
+        PredictionRecord(
+            task=task["task_id"],
+            family="sqlfix",
+            language="en",
+            script="Latn",
+            answer=json_answer,
+            kind="text",
+            reference=ref,
+        )
+    )
+    assert dec_json.status is Status.PASSED
+    assert dec_json.score == pytest.approx(1.0)
+
+
+def test_sqlfix_sandbox_blocks_malicious_sql_and_handles_multiset_float_tol() -> None:
+    """Read-only authorizer & progress handler safely block writes, ATTACH, PRAGMA, and DoS."""
+    task = build_sqlfix_task(
+        "sqlfix-sec-1",
+        split="test",
+        tier="easy",
+        task_seed=7,
+        bug_class="join_fanout",
+    )
+    ref = {
+        "ddl_sql": task["ddl_sql"],
+        "seed_sql": task["seed_sql"],
+        "oracle_sql": task["oracle_sql"],
+        "expected_columns": task["expected_columns"],
+        "expected_rows": task["expected_rows"],
+        "order_sensitive": False,
+    }
+
+    malicious_queries = [
+        ("DELETE FROM orders;", "sql_blocked_readonly"),
+        ("DROP TABLE orders;", "sql_blocked_readonly"),
+        ("UPDATE orders SET total_amount = 0;", "sql_blocked_readonly"),
+        ("ATTACH DATABASE ':memory:' AS hacked;", "sql_blocked_readonly"),
+        ("PRAGMA table_info(orders);", "sql_blocked_readonly"),
+        ("SELECT 1; DROP TABLE orders;", "sql_multiple_statements"),
+        (
+            "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf) SELECT COUNT(*) FROM inf;",
+            "sql_timeout",
+        ),
+    ]
+    for bad_sql, expected_code in malicious_queries:
+        dec = sqlfix_result_verifier(
+            PredictionRecord(
+                task="sqlfix-sec-1",
+                family="sqlfix",
+                language="en",
+                script="Latn",
+                answer=bad_sql,
+                kind="text",
+                reference=ref,
+            ),
+            timeout_seconds=0.15,
+        )
+        assert dec.status is Status.FAILED
+        assert dec.score == pytest.approx(0.0)
+        details = (dec.provenance or {}).get("details") or {}
+        assert details["status_code"] == expected_code
+
+    # Multiset order-insensitive comparison + float tolerance 1e-4
+    ok, score, code = compare_result_sets(
+        ["segment", "rev"],
+        [["smb", 100.00005], ["enterprise", 250.0]],
+        ["segment", "rev"],
+        [["enterprise", 250.0], ["smb", 100.0]],
+        order_sensitive=False,
+        float_tol=1e-4,
+    )
+    assert ok is True and score == 1.0 and code == "matched"
+
+
+def test_sqlfix_factory_seal_inv2_isolation_and_materialize_task(tmp_path: Path) -> None:
+    """build_procedural_env('sqlfix') seals with strict INV-2 isolation and reloads cleanly."""
+    spec = SynthSpec(
+        modality="procedural_sim",
+        domain="sqlfix",
+        count=8,
+        seed=123,
+        difficulty="mixed",
+        splits=(0.75, 0.125, 0.125),
+    )
+    res1 = build_procedural_env(spec, tmp_path / "sqlfix_r1", seal_secret=_TEST_SEAL_SECRET)
+    res2 = build_procedural_env(spec, tmp_path / "sqlfix_r2", seal_secret=_TEST_SEAL_SECRET)
+    assert res1.environment_release_digest == res2.environment_release_digest
+    assert res1.suite_release_digest == res2.suite_release_digest
+    assert len(res1.batch.tasks) == 8
+    assert set(t["bug_class"] for t in res1.batch.tasks) == set(SQLFIX_BUG_CLASSES)
+
+    # Strict INV-2: ZERO oracle_sql or expected_rows inside environment_release.tar.gz!
+    with tarfile.open(res1.environment_release, "r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            fp = tf.extractfile(member)
+            assert fp is not None
+            blob = fp.read().decode("utf-8", errors="replace")
+            assert "oracle_sql" not in blob
+            assert "expected_rows" not in blob
+            for task_rec in res1.batch.tasks:
+                assert task_rec["oracle_sql"] not in blob
+
+    # Reload sealed runner and play full episode (get_schema -> run_query -> submit_sql -> grade)
+    runner = SqlFixRunner.from_sealed_release(
+        res1.environment_release, suite_archive=res1.suite_release
+    )
+    try:
+        assert len(runner.list_tasks(split=None)) == 8
+        first = res1.batch.tasks[0]
+        ep = runner.open_episode(first["task_id"])
+        schema_step = ep.call_tool("get_schema", {})
+        assert schema_step.error is False
+        inspect_step = ep.call_tool("run_query", {"sql": "SELECT 1 AS ok"})
+        assert inspect_step.error is False
+        # Malicious run_query blocked safely
+        bad_step = ep.call_tool("run_query", {"sql": "DROP TABLE orders"})
+        assert bad_step.error is True
+        ep.call_tool("submit_sql", {"sql": first["oracle_sql"]})
+        verdict = ep.grade()
+        ep.close()
+        assert verdict["passed"] is True
+        assert verdict["reward"] == pytest.approx(1.0)
+    finally:
+        runner.close()
+
+    # Single-scenario materialize_task works for sqlfix
+    mat = materialize_task(
+        {
+            "domain": "sqlfix",
+            "difficulty_tier": "hard",
+            "parameters": {"bug_class": "timezone_shift"},
+        },
+        seed=55,
+        split="test",
+    )
+    assert mat.quality["passed"] is True
+    assert mat.verifier_id == "sqlfix_result.v1"
+    assert mat.metadata["bug_class"] == "timezone_shift"
+
+    # Also verify generate_sqlfix_tasks directly
+    direct = generate_sqlfix_tasks(4, seed=10, difficulty="hard", seal_secret=_TEST_SEAL_SECRET)
+    assert len(direct.tasks) == 4

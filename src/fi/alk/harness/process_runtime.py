@@ -285,6 +285,24 @@ SECTION_2F_DOMAIN: dict[str, FailureDomain] = {
 }
 
 
+class Inv2CanaryError(RuntimeError):
+    """Fail-closed INV-2 startup canary failure (``svc-agent`` could read private ground truth)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "inv2_canary_readable",
+        stage: str = "provision",
+        domain: FailureDomain = FailureDomain.INFRASTRUCTURE,
+    ) -> None:
+        self.code = code
+        self.stage = stage
+        self.domain = domain
+        self.message = message
+        super().__init__(f"{code}: {message}")
+
+
 # --- §3 EnvironmentRuntime -------------------------------------------------------------------
 
 
@@ -5116,6 +5134,137 @@ def _open_seed_files_for_declared_users(
             ):
                 directory.chmod(directory.stat().st_mode | 0o011)
             path.chmod(path.stat().st_mode | 0o044)
+
+
+_INV2_CANARY_SUBDIRS: tuple[tuple[str, ...], ...] = (
+    ("private", "ground_truth"),
+    ("private", "specs"),
+    ("private", "checks"),
+)
+
+_INV2_CANARY_PROBE_SCRIPT = (
+    "import json, sys\n"
+    "results = []\n"
+    "for target in sys.argv[1:]:\n"
+    "    try:\n"
+    "        with open(target, 'rb') as fh:\n"
+    "            fh.read(1)\n"
+    "        results.append({'path': target, 'status': 'readable'})\n"
+    "    except PermissionError as exc:\n"
+    "        results.append({'path': target, 'status': 'permission_denied', 'errno': exc.errno})\n"
+    "    except OSError as exc:\n"
+    "        results.append({'path': target, 'status': 'os_error', 'errno': exc.errno, 'error': type(exc).__name__})\n"
+    "print(json.dumps(results))\n"
+)
+
+
+def _inv2_private_canary_targets(bundle_dir: Path) -> list[Path]:
+    """Return the first regular file under each controller-private directory to probe."""
+    targets: list[Path] = []
+    for parts in _INV2_CANARY_SUBDIRS:
+        subdir = bundle_dir.joinpath(*parts)
+        if subdir.is_symlink() or not subdir.is_dir():
+            continue
+        for entry in sorted(subdir.rglob("*")):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            targets.append(entry)
+            break
+    return targets
+
+
+def verify_inv2_private_canary(
+    bundle_dir: Path,
+    *,
+    agent_user: "pwd.struct_passwd | None" = None,
+    user_resolver: Callable[[str], "pwd.struct_passwd | None"] = default_user_resolver,
+    require_declared_user: bool = True,
+    world_index: int | None = 0,
+    probe_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> list[Path]:
+    """Fail-closed INV-2 startup canary: prove ``svc-agent`` gets ``PermissionError`` reading private files.
+
+    Runs a short-lived probe subprocess dropped to the resolved ``svc-agent`` UID/GID with
+    ``set_no_new_privs()`` against the first file under ``private/ground_truth`` (plus
+    ``private/specs`` and ``private/checks`` if present). Raises ``Inv2CanaryError`` with
+    code ``inv2_canary_readable`` if any file is readable or the probe fails for any reason
+    other than ``PermissionError``.
+    """
+    from .privilege import set_no_new_privs
+
+    targets = _inv2_private_canary_targets(Path(bundle_dir))
+    if not targets:
+        return []
+    resolved_user = agent_user
+    if resolved_user is None:
+        try:
+            resolved_user = _resolve_process_user(
+                ProcessUser.SVC_AGENT,
+                resolver=user_resolver,
+                require=require_declared_user,
+                process_name="inv2-canary",
+                stage="provision",
+                domain=FailureDomain.INFRASTRUCTURE,
+                world_index=world_index,
+            )
+        except ProcessRuntimeError as exc:
+            raise Inv2CanaryError(
+                f"INV-2 startup canary could not resolve svc-agent user: {exc}",
+            ) from exc
+    if resolved_user is None:
+        raise Inv2CanaryError(
+            "INV-2 startup canary could not resolve svc-agent user",
+        )
+    runner = probe_runner or subprocess.run
+    argv = [sys.executable, "-c", _INV2_CANARY_PROBE_SCRIPT, *(str(p) for p in targets)]
+    try:
+        completed = runner(
+            argv,
+            user=resolved_user.pw_uid,
+            group=resolved_user.pw_gid,
+            extra_groups=[],
+            preexec_fn=set_no_new_privs,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed on any probe execution error
+        raise Inv2CanaryError(
+            f"INV-2 startup canary probe failed to execute as uid={resolved_user.pw_uid}: {type(exc).__name__}: {exc}",
+        ) from exc
+    if completed.returncode != 0:
+        stderr = (completed.stderr or "").strip()[:300]
+        raise Inv2CanaryError(
+            f"INV-2 startup canary probe exited with code {completed.returncode}: {stderr}",
+        )
+    try:
+        results = json.loads((completed.stdout or "").strip())
+    except ValueError as exc:
+        raise Inv2CanaryError(
+            f"INV-2 startup canary probe returned invalid JSON: {exc}",
+        ) from exc
+    if not isinstance(results, list) or len(results) != len(targets):
+        raise Inv2CanaryError(
+            f"INV-2 startup canary probe returned unexpected result count ({len(results) if isinstance(results, list) else type(results).__name__})",
+        )
+    for item in results:
+        if not isinstance(item, Mapping):
+            raise Inv2CanaryError(
+                "INV-2 startup canary probe returned malformed entry",
+            )
+        status = item.get("status")
+        target_path = str(item.get("path") or "<unknown>")
+        if status == "permission_denied":
+            continue
+        if status == "readable":
+            raise Inv2CanaryError(
+                f"INV-2 startup canary failed: svc-agent (uid={resolved_user.pw_uid}) can read {target_path}",
+            )
+        raise Inv2CanaryError(
+            f"INV-2 startup canary failed with unexpected status={status!r} on {target_path}: {item.get('error') or item.get('errno')}",
+        )
+    return targets
 
 
 def _require_template_world_databases(manifest: EnvironmentBundleV2) -> None:
@@ -12465,6 +12614,13 @@ class ProcessRuntimeProvider:
             _require_template_world_databases(bundle)
             _open_for_declared_users(work_directory, instances)
             _open_seed_files_for_declared_users(bundle, bundle_dir)
+            if bundle.processes and _inv2_private_canary_targets(bundle_dir):
+                verify_inv2_private_canary(
+                    bundle_dir,
+                    user_resolver=self._user_resolver,
+                    require_declared_user=require_declared_user,
+                    world_index=0,
+                )
         # C2 §1 rule 4's crisp trichotomy, keyed on WHICH branch runs. FIRST BUILD and DIGEST
         # REBUILD both take the first-call branch (plan + scan run, stage-5 catches ARMED);
         # RECONCILE takes the else branch (carry the first plan forward, catches NOT armed).
@@ -12487,6 +12643,13 @@ class ProcessRuntimeProvider:
                 if isolation_mode() is IsolationMode.PER_USER:
                     # The teardown removed the directories opened above.
                     _open_for_declared_users(work_directory, instances)
+                    if bundle.processes and _inv2_private_canary_targets(bundle_dir):
+                        verify_inv2_private_canary(
+                            bundle_dir,
+                            user_resolver=self._user_resolver,
+                            require_declared_user=require_declared_user,
+                            world_index=0,
+                        )
             if not self._secrets_loaded:
                 # C2 §4 item 1: HOISTED to BEFORE plan_ports (stage 2 needs the resolved values).
                 # B3 / §0.3: loaded and the file deleted BEFORE any customer process starts.
@@ -13543,7 +13706,28 @@ class ProcessRuntimeProvider:
         # Static control metadata exposes manifest-declared paths while dispatch metadata reads
         # the effective values from the launched process.  Keep both; effective runtime values
         # win when a declaration was rendered or overridden during provisioning.
+        has_postgres_endpoint = any(
+            ep.protocol == "postgres" for ep in result.endpoints.values()
+        )
+        bundle_meta = (
+            (self._manifest.metadata or {}) if self._manifest is not None else {}
+        )
+        observation_meta = (
+            {"observation_mode": "native"}
+            if not has_postgres_endpoint
+            and (
+                bundle_meta.get("materialized_suite")
+                or bundle_meta.get("observation_only")
+                or (
+                    self._manifest is not None
+                    and self._manifest.runtime.kind is RuntimeKindV2.PROCESS
+                    and not bundle_meta.get("public_benchmark")
+                )
+            )
+            else {}
+        )
         metadata = {
+            **observation_meta,
             **self._control_metadata(world_index),
             **_dispatch_metadata(result.handles),
             **browser_metadata(self._context, world_index),
@@ -14651,6 +14835,8 @@ __all__ = [
     "spawn_managed_process",
     "spawn_source_process",
     "spawn_world",
+    "Inv2CanaryError",
+    "verify_inv2_private_canary",
     "wait_for_dependency",
     "world_scratch_dir",
     "write_build_output",

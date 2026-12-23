@@ -46,6 +46,9 @@ _PROMPT_PARAMS = (
 )
 _MESSAGES_PARAMS = ("messages", "history", "conversation")
 _THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
+_METADATA_PARAMS = ("metadata",)
+_MEDIA_PATH_PARAMS = ("media_path",)
+_MEDIA_PARAMS = ("media",)
 _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
 
 
@@ -464,23 +467,140 @@ def _json_fields(value: dict[str, Any]) -> dict[str, Any]:
     return fields
 
 
-def _extract_content_blocks(value: Any) -> str:
+def _format_attached_media_line(entry: dict[str, Any]) -> str:
+    path = entry.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return ""
+    path = path.strip()
+    mime = entry.get("mime")
+    mime_str = mime.strip() if isinstance(mime, str) and mime.strip() else ""
+    if not mime_str:
+        input_audio = entry.get("input_audio")
+        if isinstance(input_audio, dict) and isinstance(input_audio.get("format"), str):
+            fmt = input_audio["format"].strip().lower()
+            if fmt:
+                mime_str = f"audio/{fmt}"
+    return (
+        f"Attached file: {path} ({mime_str})"
+        if mime_str
+        else f"Attached file: {path}"
+    )
+
+
+def _normalize_metadata(payload: dict[str, Any]) -> dict[str, Any]:
+    raw = payload.get("metadata")
+    if not isinstance(raw, dict):
+        return {}
+    metadata = dict(raw)
+    if "media" in metadata:
+        raw_media = metadata.get("media")
+        if isinstance(raw_media, dict):
+            metadata["media"] = [dict(raw_media)]
+        elif isinstance(raw_media, (list, tuple)):
+            metadata["media"] = [
+                dict(item) for item in raw_media if isinstance(item, dict)
+            ]
+        elif raw_media is None:
+            metadata["media"] = []
+    return metadata
+
+
+def _extract_media_entries(
+    payload: dict[str, Any],
+    messages: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    metadata = _normalize_metadata(payload)
+    raw_media = metadata.get("media")
+    if isinstance(raw_media, list) and raw_media:
+        return [dict(item) for item in raw_media if isinstance(item, dict)]
+    sources: list[Any] = []
+    new_message = payload.get("new_message")
+    if isinstance(new_message, dict) and isinstance(new_message.get("content"), list):
+        sources.append(new_message["content"])
+    if messages:
+        for item in reversed(messages):
+            if (
+                str(item.get("role") or "").lower() == "user"
+                and isinstance(item.get("content"), list)
+            ):
+                sources.append(item["content"])
+                break
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for parts in sources:
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            path = part.get("path")
+            if not isinstance(path, str) or not path.strip():
+                continue
+            norm_path = path.strip()
+            if norm_path in seen:
+                continue
+            seen.add(norm_path)
+            entry = dict(part)
+            entry["path"] = norm_path
+            entries.append(entry)
+    return entries
+
+
+def _first_media_path(media: list[dict[str, Any]]) -> str:
+    for entry in media:
+        path = entry.get("path")
+        if isinstance(path, str) and path.strip():
+            return path.strip()
+    return ""
+
+
+def _extract_content_blocks(
+    value: Any, *, media: list[dict[str, Any]] | None = None
+) -> str:
     """The caller's own words from a message's content. Only the input is read this way;
     a reply's text is read by ``_text_of``."""
+    pieces: list[str] = []
+    seen_paths: set[str] = set()
     if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        pieces: list[str] = []
+        if value:
+            pieces.append(value)
+    elif isinstance(value, list):
         for item in value:
             if isinstance(item, str):
-                pieces.append(item)
+                if item:
+                    pieces.append(item)
             elif isinstance(item, dict):
                 if isinstance(item.get("text"), str):
-                    pieces.append(item["text"])
+                    if item["text"]:
+                        pieces.append(item["text"])
                 elif isinstance(item.get("content"), str):
-                    pieces.append(item["content"])
-        return "\n".join(piece for piece in pieces if piece)
-    return str(value)
+                    if item["content"]:
+                        pieces.append(item["content"])
+                part_path = item.get("path")
+                if isinstance(part_path, str) and part_path.strip():
+                    norm_path = part_path.strip()
+                    if norm_path not in seen_paths:
+                        seen_paths.add(norm_path)
+                        line = _format_attached_media_line(item)
+                        if line:
+                            pieces.append(line)
+    elif value is not None:
+        rendered = str(value)
+        if rendered:
+            pieces.append(rendered)
+    if media:
+        for entry in media:
+            if not isinstance(entry, dict):
+                continue
+            raw_path = entry.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            norm_path = raw_path.strip()
+            if norm_path in seen_paths:
+                continue
+            seen_paths.add(norm_path)
+            line = _format_attached_media_line(entry)
+            if line:
+                pieces.append(line)
+    return "\n".join(piece for piece in pieces if piece)
 
 
 # --- begin readable (kept identical in the hosted adapters) ---
@@ -801,19 +921,34 @@ def _utterance_and_messages(
         if isinstance(raw_messages, list)
         else []
     )
+    media = _extract_media_entries(payload, messages)
     new_message = payload.get("new_message")
-    utterance = ""
+    raw_content: Any = None
     if isinstance(new_message, dict) and new_message.get("content") is not None:
-        utterance = _extract_content_blocks(new_message.get("content"))
-    if not utterance:
+        if _extract_content_blocks(new_message.get("content")):
+            raw_content = new_message.get("content")
+    if raw_content is None:
         for item in reversed(messages):
             if (
                 str(item.get("role") or "").lower() == "user"
                 and item.get("content") is not None
             ):
-                utterance = _extract_content_blocks(item.get("content"))
-                break
-    if not messages and utterance:
+                if _extract_content_blocks(item.get("content")):
+                    raw_content = item.get("content")
+                    break
+    utterance = _extract_content_blocks(raw_content, media=media)
+    if (
+        not messages
+        and isinstance(new_message, dict)
+        and isinstance(new_message.get("content"), list)
+    ):
+        messages = [
+            {
+                "role": str(new_message.get("role") or "user"),
+                "content": new_message["content"],
+            }
+        ]
+    elif not messages and utterance:
         messages = [{"role": "user", "content": utterance}]
     thread_id = str(payload.get("thread_id") or "")
     return utterance, messages, thread_id
@@ -821,6 +956,9 @@ def _utterance_and_messages(
 
 def _build_agent_input(payload: dict[str, Any]) -> Any:
     if AgentInput is not None:
+        if isinstance(payload.get("metadata"), dict) and "media" in payload["metadata"]:
+            normalized_payload = {**payload, "metadata": _normalize_metadata(payload)}
+            return AgentInput.model_validate(normalized_payload)
         return AgentInput.model_validate(payload)
     utterance, messages, thread_id = _utterance_and_messages(payload)
     return SimpleNamespace(
@@ -828,7 +966,7 @@ def _build_agent_input(payload: dict[str, Any]) -> Any:
         messages=messages,
         new_message=payload.get("new_message")
         or {"role": "user", "content": utterance},
-        metadata=payload.get("metadata") or {},
+        metadata=_normalize_metadata(payload),
     )
 
 
@@ -854,6 +992,10 @@ def _wants_agent_input(callback: Any, params: list[inspect.Parameter]) -> bool:
 
 def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
     utterance, messages, thread_id = _utterance_and_messages(payload)
+    metadata = _normalize_metadata(payload)
+    media = _extract_media_entries(payload, messages)
+    media_path = _first_media_path(media)
+    has_metadata_in_payload = isinstance(payload.get("metadata"), dict)
     try:
         sig = inspect.signature(callback)
     except (TypeError, ValueError):
@@ -888,12 +1030,42 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
         if name in param_map:
             bound_kwargs[name] = thread_id
             break
+    for name in _METADATA_PARAMS:
+        if name in param_map:
+            bound_kwargs[name] = metadata
+            break
+    for name in _MEDIA_PATH_PARAMS:
+        if name in param_map:
+            bound_kwargs[name] = media_path
+            break
+    for name in _MEDIA_PARAMS:
+        if name in param_map:
+            bound_kwargs[name] = media
+            break
     if not matched:
         for name in _PAYLOAD_PARAMS:
             if name in param_map:
                 bound_kwargs[name] = payload
                 matched = True
                 break
+    if not matched and any(
+        name in bound_kwargs
+        for name in (*_MEDIA_PATH_PARAMS, *_MEDIA_PARAMS, *_METADATA_PARAMS)
+    ):
+        required_unmatched = [
+            p
+            for p in params
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+            and p.default is inspect.Parameter.empty
+            and p.name not in bound_kwargs
+        ]
+        if not required_unmatched:
+            matched = True
 
     if matched:
         pos_args: list[Any] = []
@@ -904,6 +1076,8 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
                     pos_args.append(bound_kwargs[p.name])
                 else:
                     kw_args[p.name] = bound_kwargs[p.name]
+        if has_var_kw and "metadata" not in kw_args and has_metadata_in_payload:
+            kw_args["metadata"] = metadata
         return callback(*pos_args, **kw_args)
 
     positional = [
@@ -916,6 +1090,12 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
         p for p in positional if p.default is inspect.Parameter.empty
     ]
     if not required_positional and has_var_kw:
+        extra_kw: dict[str, Any] = {}
+        if has_metadata_in_payload:
+            extra_kw["metadata"] = metadata
+        if media:
+            extra_kw["media"] = media
+            extra_kw["media_path"] = media_path
         return callback(
             prompt=utterance,
             message=utterance,
@@ -924,9 +1104,22 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
             input=utterance,
             messages=messages,
             thread_id=thread_id,
+            **extra_kw,
         )
     if positional or has_var_pos:
-        return callback(utterance)
+        extra_kw = {
+            p.name: bound_kwargs[p.name]
+            for p in params[1:]
+            if p.name in bound_kwargs
+            and p.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        }
+        if has_var_kw and "metadata" not in extra_kw and has_metadata_in_payload:
+            extra_kw["metadata"] = metadata
+        return callback(utterance, **extra_kw)
     return callback()
 
 

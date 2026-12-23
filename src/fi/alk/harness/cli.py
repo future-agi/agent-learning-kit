@@ -256,8 +256,127 @@ def _missing_scenario_adjustments(
     ]
 
 
-def after_contract(destination: Path, source_path: Path, job: Any) -> None:
-    """What follows a saved contract: the source model a generic-harness job also records."""
+def _normalize_input_modality_override(raw: Any) -> str | None:
+    """Return an explicit ``input_modality`` override, or ``None`` for ``auto`` / unset."""
+    from .contract import INPUT_MODALITIES
+
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    if cleaned not in INPUT_MODALITIES:
+        raise ValueError(
+            f"Unsupported input_modality {raw!r}; expected 'auto' or one of {', '.join(INPUT_MODALITIES)}."
+        )
+    return cleaned
+
+
+def resolve_input_modality(
+    source_path: Path | str | None,
+    *,
+    job: Any = None,
+    override: str | None = None,
+) -> tuple[str | None, Any | None]:
+    """Resolve ``input_modality`` from explicit CLI/job override or static source detection."""
+    from fi.alk.synth.detect import detect_synth_modality
+
+    from .contract import SYNTHETIC_MODALITIES
+
+    explicit = _normalize_input_modality_override(override)
+    if explicit is None and job is not None:
+        metadata = getattr(job, "metadata", None)
+        if isinstance(metadata, Mapping):
+            explicit = _normalize_input_modality_override(
+                metadata.get("input_modality")
+            )
+    if explicit is not None:
+        return explicit, None
+
+    if source_path is None:
+        return None, None
+    scan_root = Path(source_path)
+    if job is not None:
+        subfolder = getattr(getattr(job, "source", None), "subfolder", None)
+        if isinstance(subfolder, str) and subfolder.strip():
+            candidate = scan_root / subfolder.strip()
+            if candidate.is_dir():
+                scan_root = candidate
+    if not scan_root.is_dir():
+        return None, None
+    detection = detect_synth_modality(scan_root)
+    if detection.modality in SYNTHETIC_MODALITIES:
+        return detection.modality, detection
+    return None, detection
+
+
+def apply_input_modality(
+    destination: Path,
+    source_path: Path | str | None,
+    *,
+    job: Any = None,
+    override: str | None = None,
+) -> str | None:
+    """Detect or apply an explicit ``input_modality`` onto ``destination/contract.json``."""
+    from .contract import write_contract
+
+    contract = load(destination)
+    if contract is None:
+        return None
+    resolved, _detection = resolve_input_modality(
+        source_path, job=job, override=override
+    )
+    if resolved is not None and contract.input_modality != resolved:
+        contract.input_modality = resolved
+        write_contract(contract, destination)
+    return contract.input_modality
+
+
+def attach_materialization_server(
+    stage: Any, contract: Any, destination: Path
+) -> bool:
+    """Expose DesignTools' materialization server on a code-authoring scenario stage when synthetic."""
+    from .scenario_tools import (
+        MATERIALIZATION_SERVER,
+        MATERIALIZATION_TOOL_NAMES,
+        materialization_tool_server,
+    )
+
+    mat_server = materialization_tool_server(contract, destination)
+    if mat_server is None:
+        return False
+    stage.spec.servers[MATERIALIZATION_SERVER] = mat_server
+    workers = getattr(stage.spec, "workers", None)
+    if isinstance(workers, dict):
+        for worker in workers.values():
+            worker_servers = getattr(worker, "servers", None)
+            if isinstance(worker_servers, dict):
+                worker_servers[MATERIALIZATION_SERVER] = mat_server
+    stage.spec.system_prompt += (
+        f"\n\n## Synthetic input modality ({contract.input_modality})\n\n"
+        f"This agent's detected/configured `input_modality` is `{contract.input_modality}`. "
+        "Use `bind_media_input` to record how the agent receives media (`entry`, `mode`, "
+        "`path_param`, `answer_mapping`), and use the `"
+        + "`, `".join(MATERIALIZATION_TOOL_NAMES)
+        + "` tools on the `materialization` server to configure and materialize sealed media scenarios."
+    )
+    return True
+
+
+def after_contract(
+    destination: Path,
+    source_path: Path,
+    job: Any,
+    *,
+    input_modality: str | None = None,
+) -> None:
+    """What follows a saved contract: input-modality detection and the source model a generic-harness job records."""
+    apply_input_modality(
+        destination,
+        source_path,
+        job=job,
+        override=input_modality,
+    )
     contract = load(destination)
     generic = bool(
         contract is not None
@@ -400,7 +519,13 @@ async def _understand(args: argparse.Namespace) -> int:
     if contract is None:
         print("\nNo contract was submitted.", file=sys.stderr)
         return 1
-    after_contract(destination, Path(args.path), job)
+    after_contract(
+        destination,
+        Path(args.path),
+        job,
+        input_modality=getattr(args, "input_modality", None),
+    )
+    contract = load(destination) or contract
     print(
         f"\ncontract: {len(contract.tools)} tools, "
         f"{len(contract.hard_constraints)} rules, "
@@ -768,6 +893,7 @@ async def _scenarios(args: argparse.Namespace) -> int:
         ask=permission_gate(_ask_operator) if args.interactive else None,
         reviewed=reviewed,
     )
+    attach_materialization_server(stage, contract, destination)
 
     def complete() -> bool:
         written = load_written(destination)
@@ -1404,6 +1530,11 @@ async def _auto(args: argparse.Namespace) -> int:
         }
         if getattr(args, "browser_local_world", False):
             metadata["browser_local_world"] = True
+        explicit_input_modality = _normalize_input_modality_override(
+            getattr(args, "input_modality", None)
+        )
+        if explicit_input_modality is not None:
+            metadata["input_modality"] = explicit_input_modality
         if getattr(args, "desktop_environment", False):
             metadata["desktop_environment"] = {
                 "enabled": True,
@@ -1734,6 +1865,7 @@ async def _auto_stages(
                     guidance=list(base_guidance),
                     job=job,
                     provider_profile=getattr(args, "provider_profile", None),
+                    input_modality=getattr(args, "input_modality", None),
                 ),
             )
         )
@@ -2466,6 +2598,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="run unattended instead of staying open for corrections",
     )
+    understand.add_argument(
+        "--input-modality",
+        default=None,
+        choices=(
+            "auto",
+            "text",
+            "ocr_document",
+            "speech_asr",
+            "multimodal_vqa",
+            "procedural_sim",
+        ),
+        help="agent input modality override ('auto' detects from source code)",
+    )
     understand.add_argument("--model", default=None, help=argparse.SUPPRESS)
     understand.set_defaults(run=_understand, interactive=True)
 
@@ -2682,6 +2827,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="explicitly enable a local Xvfb desktop environment for certified runs",
     )
+    auto.add_argument(
+        "--input-modality",
+        default=None,
+        choices=(
+            "auto",
+            "text",
+            "ocr_document",
+            "speech_asr",
+            "multimodal_vqa",
+            "procedural_sim",
+        ),
+        help="agent input modality override ('auto' detects from source code)",
+    )
     auto.add_argument("--model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--run-model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--keep-platform-secrets", action="store_true")
@@ -2715,6 +2873,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--out", required=True, help="fresh authoring artifact directory"
     )
     author.add_argument("--count", type=int, default=10, help="number of scenarios")
+    author.add_argument(
+        "--input-modality",
+        default=None,
+        choices=(
+            "auto",
+            "text",
+            "ocr_document",
+            "speech_asr",
+            "multimodal_vqa",
+            "procedural_sim",
+        ),
+        help="agent input modality override ('auto' detects from source code)",
+    )
     author.add_argument("--model", default=chosen_model(), help=argparse.SUPPRESS)
     author.set_defaults(run=_auto, authoring_only=True, run_model=None)
 

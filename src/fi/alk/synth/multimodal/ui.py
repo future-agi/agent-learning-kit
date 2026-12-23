@@ -32,10 +32,25 @@ from ...harness.page_render import (
 from ..spec import SynthSpec
 
 ScreenType = Literal["dashboard", "settings", "checkout", "orders"]
-UITaskKind = Literal["fields", "layout", "mcq"]
+SaasSkin = Literal["cloud_console", "payments_dashboard", "issue_tracker", "crm", "metrics"]
+UITaskKind = Literal["fields", "layout", "mcq", "grounding", "table_qa"]
+UIViewportPreset = Literal["default", "desktop_1440", "mobile_375"]
 
 SCREEN_TYPES: tuple[ScreenType, ...] = ("dashboard", "settings", "checkout", "orders")
+SAAS_SKINS: tuple[SaasSkin, ...] = (
+    "cloud_console",
+    "payments_dashboard",
+    "issue_tracker",
+    "crm",
+    "metrics",
+)
 UI_TASK_TYPES: tuple[UITaskKind, ...] = ("fields", "layout", "mcq")
+ALL_UI_TASK_TYPES: tuple[UITaskKind, ...] = ("fields", "layout", "mcq", "grounding", "table_qa")
+UI_VIEWPORT_PRESETS: dict[str, tuple[int, int]] = {
+    "default": (1280, 840),
+    "desktop_1440": (1440, 900),
+    "mobile_375": (375, 812),
+}
 
 TRAIN_UI_THEMES: tuple[str, ...] = ("saas_light", "warm_studio")
 TEST_UI_THEMES: tuple[str, ...] = ("midnight_console", "editorial_split")
@@ -225,6 +240,8 @@ class UIActionSpec:
     label: str
     intent: str
     style: Literal["primary", "secondary", "danger"] = "secondary"
+    disabled: bool = False
+    aria_disabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -241,6 +258,10 @@ class UIScreenSpec:
     actions: tuple[UIActionSpec, ...]
     html: str
     split: str = "train"
+    skin: SaasSkin | None = None
+    viewport_preset: UIViewportPreset = "default"
+    overlays: tuple[str, ...] = ()
+    table_cells: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -251,8 +272,14 @@ class UITask:
     family: str
     prompt: str
     reference: Any
-    kind: Literal["fields", "boxes", "choice"]
-    verifier_id: Literal["document_fields.v1", "layout_detection.v1", "mcq_vqa.v1"]
+    kind: Literal["fields", "boxes", "choice", "bbox", "table"]
+    verifier_id: Literal[
+        "document_fields.v1",
+        "layout_detection.v1",
+        "mcq_vqa.v1",
+        "bbox_grounding.v1",
+        "table_qa.v1",
+    ]
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -267,6 +294,7 @@ class RenderedUIScreen:
     readback: dict[str, Any]
     layout_regions: list[dict[str, Any]]
     tasks: tuple[UITask, ...]
+    grounding: dict[str, Any] = field(default_factory=dict)
 
 
 _BRANDS = ("Northstar Ops", "Meridian Cloud", "Vantage Ledger", "Helios Commerce", "Cinder Pay")
@@ -384,7 +412,7 @@ def _render_nav(theme: UITheme, brand: str, active_tab: str) -> str:
     tabs = ("Dashboard", "Orders", "Checkout", "Settings")
     items = "".join(
         f'<div class="nav-item{" active" if t.lower() == active_tab else ""}" '
-        f'data-gt="nav_tab_{idx}" data-gt-role="nav_item" '
+        f'data-gt="nav_tab_{idx}" data-gt-id="nav_tab_{idx}" data-gt-role="nav_item" '
         f'data-gt-type="{"nav_active" if t.lower() == active_tab else "nav_inactive"}">'
         f"{_esc(t)}</div>"
         for idx, t in enumerate(tabs)
@@ -393,7 +421,7 @@ def _render_nav(theme: UITheme, brand: str, active_tab: str) -> str:
     return (
         '<aside class="nav">'
         f'<div class="nav-brand">'
-        f'<div class="avatar" data-gt="brand_logo" data-gt-role="image" data-gt-type="image">{_esc(initials)}</div>'
+        f'<div class="avatar" data-gt="brand_logo" data-gt-id="brand_logo" data-gt-role="image" data-gt-type="image">{_esc(initials)}</div>'
         f'<span>{_esc(brand)}</span>'
         "</div>"
         f'<div class="nav-items">{items}</div>'
@@ -420,10 +448,26 @@ def _render_actions_bar(actions: Sequence[UIActionSpec]) -> str:
     btns: list[str] = []
     for act in actions:
         cls = f"btn btn-{act.style}"
-        btns.append(
-            f'<div class="{cls}" role="button" data-gt="{_esc(act.key)}" '
-            f'data-gt-role="button" data-gt-type="text">{_esc(act.label)}</div>'
-        )
+        if act.disabled or act.aria_disabled:
+            cls += " btn-disabled-lookalike"
+        if act.disabled:
+            btns.append(
+                f'<button type="button" class="{cls}" disabled '
+                f'data-gt="{_esc(act.key)}" data-gt-id="{_esc(act.key)}" '
+                f'data-gt-role="button" data-gt-type="text">{_esc(act.label)}</button>'
+            )
+        elif act.aria_disabled:
+            btns.append(
+                f'<button type="button" class="{cls}" aria-disabled="true" '
+                f'data-gt="{_esc(act.key)}" data-gt-id="{_esc(act.key)}" '
+                f'data-gt-role="button" data-gt-type="text">{_esc(act.label)}</button>'
+            )
+        else:
+            btns.append(
+                f'<div class="{cls}" role="button" data-gt="{_esc(act.key)}" '
+                f'data-gt-id="{_esc(act.key)}" data-gt-role="button" data-gt-type="text">'
+                f"{_esc(act.label)}</div>"
+            )
     return f'<div class="actions-bar">{"".join(btns)}</div>'
 
 
@@ -812,6 +856,527 @@ def _build_orders(theme: UITheme, brand: str, rng: random.Random, *, split: str)
     )
 
 
+@dataclass(frozen=True)
+class _SaasSkinProfile:
+    skin: SaasSkin
+    product_name: str
+    page_title: str
+    subtitle: str
+    nav_items: tuple[str, ...]
+    active_nav: str
+    filter_chips: tuple[str, ...]
+    table_columns: tuple[str, ...]
+    row_names: tuple[str, ...]
+    actions: tuple[UIActionSpec, ...]
+    tooltip_text: str
+    modal_title: str
+    modal_body: str
+    toast_text: str
+    accent_override: str
+
+
+_SAAS_SKIN_PROFILES: dict[SaasSkin, _SaasSkinProfile] = {
+    "cloud_console": _SaasSkinProfile(
+        skin="cloud_console",
+        product_name="Stratus Cloud Console",
+        page_title="Compute Instances & Clusters",
+        subtitle="Region us-east-1 • IAM Role: sre-admin",
+        nav_items=("Compute", "Kubernetes", "Storage", "IAM", "VPC"),
+        active_nav="Compute",
+        filter_chips=("All Regions", "Running", "GPU Nodes", "Autoscaled"),
+        table_columns=("Instance", "Zone", "vCPU", "Cost/hr ($)", "State"),
+        row_names=("prod-api-01", "gpu-train-04", "edge-proxy-09", "worker-batch-12"),
+        actions=(
+            UIActionSpec("btn_launch_instance", "Launch Instance", "provision a new VM", "primary"),
+            UIActionSpec("btn_scale_group", "Scale Group", "adjust cluster replicas", "secondary"),
+            UIActionSpec("btn_drain_node", "Drain Node", "cordon node", "secondary", disabled=True),
+            UIActionSpec("btn_terminate", "Terminate", "delete instance", "danger", aria_disabled=True),
+            UIActionSpec("btn_export_inventory", "Export Inventory", "download node list", "secondary"),
+        ),
+        tooltip_text="Autoscaler targets 68% CPU across active availability zones",
+        modal_title="Confirm Cluster Rollout",
+        modal_body="Rolling restart will drain 2 worker nodes sequentially.",
+        toast_text="Cluster snapshot snap-904a completed in us-east-1.",
+        accent_override="#0284c7",
+    ),
+    "payments_dashboard": _SaasSkinProfile(
+        skin="payments_dashboard",
+        product_name="Meridian Pay",
+        page_title="Payments & Payout Settlements",
+        subtitle="Live Mode • Merchant Acct acct_1N84K9",
+        nav_items=("Payments", "Balances", "Customers", "Disputes", "Webhooks"),
+        active_nav="Payments",
+        filter_chips=("Succeeded", "Uncaptured", "Refunded", "High Risk"),
+        table_columns=("Charge ID", "Customer", "Amount ($)", "Fee ($)", "Status"),
+        row_names=("ch_9182a", "ch_9183b", "ch_9184c", "ch_9185d"),
+        actions=(
+            UIActionSpec("btn_create_payout", "Create Payout", "initiate bank transfer", "primary"),
+            UIActionSpec("btn_capture_funds", "Capture Funds", "settle authorized payment", "secondary"),
+            UIActionSpec("btn_void_auth", "Void Auth", "release hold", "secondary", disabled=True),
+            UIActionSpec("btn_issue_refund", "Issue Refund", "refund charge", "danger", aria_disabled=True),
+            UIActionSpec("btn_download_ledger", "Download Ledger", "export settlement CSV", "secondary"),
+        ),
+        tooltip_text="Instant payouts settle within 30 minutes to verified debit rails",
+        modal_title="Approve Wire Settlement",
+        modal_body="Transfer $48,920.00 to Silicon Commercial Bank ****4412.",
+        toast_text="Webhook endpoint /v1/stripe-hooks returned 200 OK.",
+        accent_override="#635bff",
+    ),
+    "issue_tracker": _SaasSkinProfile(
+        skin="issue_tracker",
+        product_name="Linearity Issues",
+        page_title="Sprint 24 — Core Runtime Triage",
+        subtitle="Cycle ends Fri • 18 open issues",
+        nav_items=("Active Cycle", "Backlog", "Roadmap", "Triage", "Views"),
+        active_nav="Active Cycle",
+        filter_chips=("Priority: Urgent", "Unassigned", "In Review", "Regression"),
+        table_columns=("Issue", "Owner", "Points", "Age (d)", "Stage"),
+        row_names=("ENG-4102", "ENG-4119", "ENG-4127", "ENG-4135"),
+        actions=(
+            UIActionSpec("btn_new_issue", "New Issue", "create sprint ticket", "primary"),
+            UIActionSpec("btn_assign_me", "Assign to Me", "claim selected ticket", "secondary"),
+            UIActionSpec("btn_merge_dup", "Merge Duplicate", "close duplicate", "secondary", disabled=True),
+            UIActionSpec("btn_archive_cycle", "Archive Cycle", "lock sprint", "danger", aria_disabled=True),
+            UIActionSpec("btn_bulk_label", "Bulk Label", "tag selected issues", "secondary"),
+        ),
+        tooltip_text="SLA breach warning triggers after 48h without triage owner",
+        modal_title="Move Unfinished Issues",
+        modal_body="Carry 4 in-progress issues forward into Sprint 25.",
+        toast_text="ENG-4102 transitioned to In Review by Avery Chen.",
+        accent_override="#4f46e5",
+    ),
+    "crm": _SaasSkinProfile(
+        skin="crm",
+        product_name="Apex Revenue CRM",
+        page_title="Enterprise Pipeline & Accounts",
+        subtitle="Q3 Forecast • EMEA & Americas",
+        nav_items=("Pipeline", "Accounts", "Contacts", "Sequences", "Forecast"),
+        active_nav="Pipeline",
+        filter_chips=("Commit", "Closing <30d", "Enterprise", "Expansion"),
+        table_columns=("Account", "Stage", "ACV ($K)", "Prob (%)", "Owner"),
+        row_names=("Helios Bio", "Vantage Rail", "Northwind Fin", "Kestrel AI"),
+        actions=(
+            UIActionSpec("btn_new_deal", "New Deal", "add opportunity", "primary"),
+            UIActionSpec("btn_log_call", "Log Call", "record customer touch", "secondary"),
+            UIActionSpec("btn_send_quote", "Send Quote", "emit order form", "secondary", disabled=True),
+            UIActionSpec("btn_mark_lost", "Mark Lost", "close opportunity", "danger", aria_disabled=True),
+            UIActionSpec("btn_sync_erp", "Sync ERP", "push won deals", "secondary"),
+        ),
+        tooltip_text="Weighted pipeline multiplies ACV by stage probability",
+        modal_title="Submit Q3 Forecast Commit",
+        modal_body="Lock $1.42M commit forecast for executive review.",
+        toast_text="Helios Bio signed mutual NDA and moved to Legal Review.",
+        accent_override="#0f766e",
+    ),
+    "metrics": _SaasSkinProfile(
+        skin="metrics",
+        product_name="Pulse Telemetry",
+        page_title="Service Monitors & SLO Burn",
+        subtitle="Window: Last 24h • 99.95% Target",
+        nav_items=("Monitors", "Dashboards", "Traces", "Logs", "SLOs"),
+        active_nav="Monitors",
+        filter_chips=("Alerting", "P99 > 200ms", "Canary", "Prod-US"),
+        table_columns=("Monitor", "Cluster", "P99 (ms)", "Err (%)", "State"),
+        row_names=("auth-token-verify", "checkout-commit", "search-ranker", "ingest-stream"),
+        actions=(
+            UIActionSpec("btn_create_monitor", "Create Monitor", "define threshold alert", "primary"),
+            UIActionSpec("btn_mute_alert", "Mute Alert", "silence paging window", "secondary"),
+            UIActionSpec("btn_rollback_canary", "Rollback Canary", "revert deploy", "secondary", disabled=True),
+            UIActionSpec("btn_delete_monitor", "Delete Monitor", "remove check", "danger", aria_disabled=True),
+            UIActionSpec("btn_share_snapshot", "Share Snapshot", "copy permalink", "secondary"),
+        ),
+        tooltip_text="Error budget burn rate > 2.0x triggers PagerDuty escalation",
+        modal_title="Acknowledge Incident #882",
+        modal_body="Silence page for 30 minutes while canary drains traffic.",
+        toast_text="Canary latency returned below 85ms p99 threshold.",
+        accent_override="#c2410c",
+    ),
+}
+
+
+def _saas_kit_css(
+    theme: UITheme,
+    *,
+    accent: str,
+    is_mobile: bool,
+    vp_w: int,
+    vp_h: int,
+) -> str:
+    r = theme.radius_px
+    sidebar_css = (
+        "display: none;"
+        if is_mobile
+        else (
+            f"width: 210px; flex-shrink: 0; background: {theme.sidebar_bg}; "
+            f"color: {theme.sidebar_text}; padding: 14px 12px; display: flex; "
+            "flex-direction: column; gap: 6px; border-right: 1px solid rgba(255,255,255,0.08);"
+        )
+    )
+    kpi_cols = "1fr 1fr" if is_mobile else "repeat(4, 1fr)"
+    pad = "10px 12px" if is_mobile else "16px 22px"
+    return f"""
+    * {{ box-sizing: border-box; }}
+    html, body {{
+      margin: 0; padding: 0;
+      width: 100%; height: 100%;
+      background: {theme.page_bg}; color: {theme.text};
+      font-family: {theme.font_family}; font-size: 13px; line-height: 1.35;
+      overflow: hidden;
+    }}
+    .app-frame {{
+      width: 100%; height: 100%;
+      display: flex; flex-direction: column; overflow: hidden; position: relative;
+    }}
+    .topnav {{
+      height: 50px; flex-shrink: 0;
+      background: {theme.surface_bg}; border-bottom: 1px solid {theme.border};
+      padding: 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }}
+    .topnav-left, .topnav-right {{ display: flex; align-items: center; gap: 10px; }}
+    .icon-btn {{
+      padding: 6px 10px; border: 1px solid {theme.border}; border-radius: {r}px;
+      background: {theme.page_bg}; color: {theme.text}; font-size: 12px; font-weight: 600; cursor: pointer;
+    }}
+    .search-input {{
+      width: {"120px" if is_mobile else "260px"}; padding: 6px 10px;
+      border: 1px solid {theme.border}; border-radius: {r}px;
+      background: {theme.page_bg}; color: {theme.text}; font-size: 12px;
+    }}
+    .workspace {{ flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative; }}
+    .sidebar {{ {sidebar_css} }}
+    .nav-brand {{ font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }}
+    .nav-item {{ padding: 7px 10px; border-radius: {r}px; font-size: 12px; cursor: pointer; }}
+    .nav-item.active {{ background: rgba(255,255,255,0.16); font-weight: 700; }}
+    .main {{
+      flex: 1; min-width: 0; padding: {pad};
+      display: flex; flex-direction: column; gap: 12px; overflow: hidden; position: relative;
+    }}
+    .header-row {{
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      border-bottom: 1px solid {theme.border}; padding-bottom: 8px; flex-wrap: wrap;
+    }}
+    .title-block h1 {{ margin: 0; font-size: {"16px" if is_mobile else "20px"}; font-weight: 700; }}
+    .subtitle {{ font-size: 11px; color: {theme.muted}; margin-top: 2px; }}
+    .badge {{
+      display: inline-block; padding: 4px 10px; border-radius: {r}px;
+      background: {theme.badge_bg}; color: {theme.badge_text}; font-size: 11px; font-weight: 600;
+    }}
+    .kpi-grid {{ display: grid; grid-template-columns: {kpi_cols}; gap: 10px; }}
+    .card {{
+      background: {theme.surface_bg}; border: 1px solid {theme.border};
+      border-radius: {r}px; padding: {"8px 10px" if is_mobile else "12px 14px"};
+    }}
+    .card-label {{ font-size: 11px; color: {theme.muted}; text-transform: uppercase; margin-bottom: 4px; }}
+    .card-value {{ font-size: {"15px" if is_mobile else "19px"}; font-weight: 700; font-family: {theme.mono_font_family}; }}
+    .toolbar-row {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; position: relative; }}
+    .chip-bar {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+    .filter-chip {{
+      padding: 4px 10px; border-radius: 999px; border: 1px solid {theme.border};
+      background: {theme.surface_bg}; color: {theme.text}; font-size: 11px; font-weight: 600; cursor: pointer;
+    }}
+    .filter-chip.active {{ background: {accent}; color: #ffffff; border-color: {accent}; }}
+    .tooltip-pill {{
+      display: inline-block; padding: 5px 10px; border-radius: 6px;
+      background: #0f172a; color: #f8fafc; font-size: 11px; font-weight: 500;
+    }}
+    table {{ width: 100%; border-collapse: collapse; background: {theme.surface_bg}; }}
+    th, td {{ text-align: left; padding: {"5px 6px" if is_mobile else "8px 10px"}; border-bottom: 1px solid {theme.border}; font-size: {"11px" if is_mobile else "12px"}; }}
+    th {{ background: {theme.page_bg}; color: {theme.muted}; font-weight: 700; }}
+    th button.sort-btn {{
+      background: none; border: none; padding: 0; color: inherit; font: inherit; font-weight: 700; cursor: pointer;
+    }}
+    td.num, th.num {{ text-align: right; font-family: {theme.mono_font_family}; }}
+    .actions-bar {{
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding-top: 6px;
+      position: relative;
+    }}
+    .btn {{
+      display: inline-block; padding: 8px 14px; border-radius: {r}px;
+      font-size: 12px; font-weight: 600; border: 1px solid {theme.border};
+      cursor: pointer; line-height: 1.2; font-family: inherit;
+    }}
+    .btn-primary {{ background: {accent}; color: #ffffff; border-color: {accent}; }}
+    .btn-secondary {{ background: {theme.secondary_bg}; color: {theme.secondary_text}; }}
+    .btn-danger {{ background: {theme.danger_bg}; color: {theme.danger_text}; border-color: {theme.danger_text}; }}
+    .btn-disabled-lookalike {{ opacity: 0.58; cursor: not-allowed; }}
+    .avatar {{
+      width: 30px; height: 30px; border-radius: 50%; display: inline-flex;
+      align-items: center; justify-content: center; font-weight: 700; font-size: 11px;
+      background: {accent}; color: #ffffff;
+    }}
+    /* Real stacking overlays so document.elementFromPoint detects genuine occlusion! */
+    dialog.ui-modal {{
+      position: fixed;
+      left: {"18px" if is_mobile else "320px"};
+      top: {"220px" if is_mobile else "360px"};
+      width: {"336px" if is_mobile else "460px"};
+      margin: 0; padding: 18px 20px;
+      border: 1px solid {theme.border}; border-radius: 10px;
+      background: {theme.surface_bg}; color: {theme.text};
+      box-shadow: 0 20px 48px rgba(0,0,0,0.45);
+      z-index: 900;
+    }}
+    .dropdown-menu {{
+      position: absolute;
+      left: 0px;
+      top: -6px;
+      width: 220px;
+      background: {theme.surface_bg}; color: {theme.text};
+      border: 1px solid {theme.border}; border-radius: 8px;
+      box-shadow: 0 12px 28px rgba(0,0,0,0.28);
+      padding: 6px; z-index: 700;
+      display: flex; flex-direction: column; gap: 4px;
+    }}
+    .dropdown-item {{
+      padding: 7px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;
+      background: {theme.page_bg}; color: {theme.text}; border: none; text-align: left;
+    }}
+    .toast-banner {{
+      position: absolute;
+      right: 12px;
+      bottom: 8px;
+      width: {"260px" if is_mobile else "340px"};
+      background: #0f172a; color: #f8fafc;
+      border: 1px solid #334155; border-radius: 8px;
+      padding: 10px 14px;
+      box-shadow: 0 10px 26px rgba(0,0,0,0.35);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      z-index: 800; font-size: 12px;
+    }}
+    .toast-dismiss {{
+      padding: 4px 8px; border-radius: 4px; border: 1px solid #475569;
+      background: #1e293b; color: #f8fafc; font-size: 11px; cursor: pointer;
+    }}
+    """
+
+
+def build_saas_screen_spec(
+    *,
+    skin: SaasSkin,
+    seed: int,
+    split: str = "train",
+    viewport_preset: UIViewportPreset = "desktop_1440",
+    overlays: Sequence[str] = (),
+) -> UIScreenSpec:
+    """Build a realistic 1440x900 desktop or 375x812 mobile SaaS UI screen with real overlays."""
+    if skin not in _SAAS_SKIN_PROFILES:
+        raise ValueError(f"Unknown SaaS skin: {skin!r}; supported: {SAAS_SKINS}")
+    rng = random.Random(int(seed))
+    norm_split = str(split or "train").strip().lower() or "train"
+    theme = select_ui_theme_for_split(norm_split, rng)
+    profile = _SAAS_SKIN_PROFILES[skin]
+    vp_w, vp_h = UI_VIEWPORT_PRESETS.get(viewport_preset, (1440, 900))
+    is_mobile = viewport_preset == "mobile_375" or vp_w <= 520
+    norm_overlays = tuple(str(o).strip().lower() for o in overlays if str(o).strip())
+
+    m1 = round(rng.uniform(14_200.0, 198_400.0), 2)
+    m2 = rng.randint(140, 4800)
+    m3 = round(rng.uniform(97.5, 99.98), 2)
+    m4 = rng.randint(2, 36)
+    fields = {
+        "primary_metric": f"${m1:,.2f}",
+        "active_count": m2,
+        "health_pct": m3,
+        "open_items": m4,
+    }
+    field_types = {
+        "primary_metric": "currency",
+        "active_count": "int",
+        "health_pct": "decimal",
+        "open_items": "int",
+    }
+
+    kpi_defs = (
+        ("Primary Metric", "primary_metric", "currency", f"${m1:,.2f}"),
+        ("Active Count", "active_count", "int", str(m2)),
+        ("Health (%)", "health_pct", "decimal", f"{m3:.2f}"),
+        ("Open Items", "open_items", "int", str(m4)),
+    )
+    kpi_html = "".join(
+        f'<div class="card"><div class="card-label" data-gt="kpi_label_{idx}" '
+        f'data-gt-id="kpi_label_{idx}" data-gt-role="kpi_label" data-gt-type="kpi_label">{_esc(lbl)}</div>'
+        f'<div class="card-value" data-gt="{_esc(k)}" data-gt-id="{_esc(k)}" '
+        f'data-gt-role="field" data-gt-type="{_esc(ft)}">{_esc(val_s)}</div></div>'
+        for idx, (lbl, k, ft, val_s) in enumerate(kpi_defs)
+    )
+
+    # Sortable / filterable table with exact table_cells GT
+    cols = profile.table_columns[:3] if is_mobile else profile.table_columns
+    th_parts = []
+    for c_idx, col_name in enumerate(cols):
+        num_cls = "num" if c_idx in (2, 3) else ""
+        th_parts.append(
+            f'<th class="{num_cls}"><button type="button" class="sort-btn" '
+            f'data-gt="sort_col_{c_idx}" data-gt-id="sort_col_{c_idx}" '
+            f'data-gt-role="sort_header">{_esc(col_name)} ↕</button></th>'
+        )
+    table_cells_list: list[dict[str, Any]] = []
+    tr_parts = []
+    for r_idx, r_name in enumerate(profile.row_names):
+        col1_val = rng.choice(("us-east-1a", "eu-west-1b", "ap-south-1c", "us-west-2a"))
+        col2_val = rng.randint(4, 64)
+        col3_val = round(rng.uniform(1.2, 88.5), 2)
+        col4_val = rng.choice(("Healthy", "Active", "In Review", "Verified"))
+        full_vals = [r_name, col1_val, col2_val, col3_val, col4_val]
+        row_vals = full_vals[: len(cols)]
+        tds = []
+        for c_idx, (c_name, cell_v) in enumerate(zip(cols, row_vals)):
+            num_cls = "num" if c_idx in (2, 3) else ""
+            cid = f"cell_r{r_idx}_c{c_idx}"
+            tds.append(f'<td class="{num_cls}" data-gt="{cid}" data-gt-id="{cid}">{_esc(cell_v)}</td>')
+            if c_idx > 0:
+                ctype = "int" if isinstance(cell_v, int) else ("decimal" if isinstance(cell_v, float) else "string")
+                table_cells_list.append({"row": r_name, "col": c_name, "value": cell_v, "type": ctype})
+        tr_parts.append(f"<tr>{''.join(tds)}</tr>")
+
+    chips_html = "".join(
+        f'<button type="button" class="filter-chip{" active" if idx == 0 else ""}" '
+        f'data-gt="filter_chip_{idx}" data-gt-id="filter_chip_{idx}" data-gt-role="filter_chip">'
+        f"{_esc(ch)}</button>"
+        for idx, ch in enumerate(profile.filter_chips[: (2 if is_mobile else 4)])
+    )
+
+    nav_html = "".join(
+        f'<div class="nav-item{" active" if item == profile.active_nav else ""}" '
+        f'data-gt="nav_tab_{idx}" data-gt-id="nav_tab_{idx}" data-gt-role="nav_item" '
+        f'data-gt-type="{"nav_active" if item == profile.active_nav else "nav_inactive"}">'
+        f"{_esc(item)}</div>"
+        for idx, item in enumerate(profile.nav_items)
+    )
+
+    # Place actions bar (with enabled, disabled, and aria-disabled controls)
+    actions = profile.actions
+    actions_bar_html = _render_actions_bar(actions)
+
+    # Real stacking overlays (modal, dropdown, toast) positioned over controls!
+    dropdown_html = ""
+    if "dropdown" in norm_overlays:
+        dropdown_html = (
+            '<div class="dropdown-menu" role="menu" data-gt="dropdown_menu" '
+            'data-gt-id="dropdown_menu" data-gt-role="menu">'
+            '<button type="button" class="dropdown-item" role="menuitem" '
+            'data-gt="dropdown_opt_0" data-gt-id="dropdown_opt_0" data-gt-role="menu_item">Export as JSON</button>'
+            '<button type="button" class="dropdown-item" role="menuitem" '
+            'data-gt="dropdown_opt_1" data-gt-id="dropdown_opt_1" data-gt-role="menu_item">Schedule Weekly Digest</button>'
+            '<button type="button" class="dropdown-item" role="menuitem" '
+            'data-gt="dropdown_opt_2" data-gt-id="dropdown_opt_2" data-gt-role="menu_item">Copy Filter Query</button>'
+            "</div>"
+        )
+
+    toast_html = ""
+    if "toast" in norm_overlays:
+        toast_html = (
+            '<div class="toast-banner" role="status" data-gt="toast_banner" '
+            'data-gt-id="toast_banner" data-gt-role="toast">'
+            f'<span>{_esc(profile.toast_text)}</span>'
+            '<button type="button" class="toast-dismiss" data-gt="toast_dismiss" '
+            'data-gt-id="toast_dismiss" data-gt-role="toast_button">Dismiss</button>'
+            "</div>"
+        )
+
+    modal_html = ""
+    if "modal" in norm_overlays:
+        modal_html = (
+            '<dialog open class="ui-modal" data-gt="modal_dialog" '
+            'data-gt-id="modal_dialog" data-gt-role="dialog">'
+            f'<h2 style="margin:0 0 8px 0;font-size:16px;">{_esc(profile.modal_title)}</h2>'
+            f'<p style="margin:0 0 14px 0;font-size:12px;color:{theme.muted};">{_esc(profile.modal_body)}</p>'
+            '<div style="display:flex;gap:8px;justify-content:flex-end;">'
+            '<button type="button" class="btn btn-secondary" data-gt="modal_cancel" '
+            'data-gt-id="modal_cancel" data-gt-role="dialog_button">Cancel</button>'
+            '<button type="button" class="btn btn-primary" data-gt="modal_confirm" '
+            'data-gt-id="modal_confirm" data-gt-role="dialog_button">Confirm Action</button>'
+            "</div>"
+            "</dialog>"
+        )
+
+    initials = "".join(p[0] for p in profile.product_name.split()[:2]).upper()
+    tooltip_html = (
+        ""
+        if is_mobile
+        else (
+            f'<div class="tooltip-pill" role="tooltip" data-gt="tooltip_info" '
+            f'data-gt-id="tooltip_info" data-gt-role="tooltip">{_esc(profile.tooltip_text)}</div>'
+        )
+    )
+
+    body = f"""
+    <div class="app-frame">
+      <header class="topnav">
+        <div class="topnav-left">
+          <button type="button" class="icon-btn" data-gt="btn_sidebar_toggle" data-gt-id="btn_sidebar_toggle" data-gt-role="button">☰</button>
+          <div class="avatar" data-gt="brand_logo" data-gt-id="brand_logo" data-gt-role="image" data-gt-type="image">{_esc(initials)}</div>
+          <strong style="font-size:14px;">{_esc(profile.product_name)}</strong>
+        </div>
+        <div class="topnav-right">
+          <input class="search-input" type="text" value="status:active" readonly data-gt="global_search" data-gt-id="global_search" data-gt-role="input" />
+          <button type="button" class="icon-btn" data-gt="btn_notifications" data-gt-id="btn_notifications" data-gt-role="button">Alerts (2)</button>
+        </div>
+      </header>
+      <div class="workspace">
+        <aside class="sidebar" data-gt="sidebar_nav" data-gt-id="sidebar_nav" data-gt-role="navigation">
+          <div class="nav-brand">{_esc(profile.product_name)}</div>
+          {nav_html}
+        </aside>
+        <main class="main">
+          <div class="header-row">
+            <div class="title-block">
+              <h1 data-gt="page_title" data-gt-id="page_title" data-gt-role="title" data-gt-type="title">{_esc(profile.page_title)}</h1>
+              <div class="subtitle" data-gt="page_subtitle" data-gt-id="page_subtitle" data-gt-role="caption" data-gt-type="caption">{_esc(profile.subtitle)}</div>
+            </div>
+            <span class="badge" data-gt="skin_badge" data-gt-id="skin_badge" data-gt-role="caption" data-gt-type="caption">{_esc(skin.replace("_", " ").title())}</span>
+          </div>
+          <div class="kpi-grid">{kpi_html}</div>
+          <div class="toolbar-row">
+            <div class="chip-bar">{chips_html}</div>
+            {tooltip_html}
+          </div>
+          <div class="card">
+            <table data-gt="saas_data_table" data-gt-id="saas_data_table" data-gt-role="table" data-gt-type="table">
+              <thead><tr>{"".join(th_parts)}</tr></thead>
+              <tbody>{"".join(tr_parts)}</tbody>
+            </table>
+          </div>
+          <div style="position:relative;">
+            {actions_bar_html}
+            {dropdown_html}
+          </div>
+          {toast_html}
+        </main>
+      </div>
+      {modal_html}
+    </div>
+    """
+
+    full_html = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '<meta charset="utf-8" />\n'
+        f"<title>{_esc(profile.page_title)}</title>\n"
+        f"<style>{_saas_kit_css(theme, accent=profile.accent_override, is_mobile=is_mobile, vp_w=vp_w, vp_h=vp_h)}</style>\n"
+        "</head>\n"
+        f"<body>\n{body}\n</body>\n"
+        "</html>\n"
+    )
+    return UIScreenSpec(
+        screen_type="dashboard",
+        theme_id=theme.theme_id,
+        title=profile.page_title,
+        subtitle=profile.subtitle,
+        brand=profile.product_name,
+        fields=fields,
+        field_types=field_types,
+        actions=actions,
+        html=full_html,
+        split=norm_split,
+        skin=skin,
+        viewport_preset=viewport_preset,
+        overlays=norm_overlays,
+        table_cells=tuple(table_cells_list),
+    )
+
+
 def _wrap_html(theme: UITheme, title: str, body: str) -> str:
     return (
         "<!DOCTYPE html>\n"
@@ -832,10 +1397,32 @@ def generate_ui_screen_spec(
     seed: int,
     split: str,
     screen_type: ScreenType | None = None,
+    skin: SaasSkin | None = None,
+    viewport_preset: UIViewportPreset | None = None,
+    overlays: Sequence[str] | None = None,
 ) -> UIScreenSpec:
     """Deterministically generate one :class:`UIScreenSpec` with split-disjoint CSS theme."""
     rng = random.Random(int(seed))
     extra = spec.extra or {}
+
+    eff_skin = skin or extra.get("skin") or extra.get("saas_skin")
+    if isinstance(eff_skin, str) and eff_skin.strip():
+        s_norm = eff_skin.strip().lower()
+        if s_norm not in SAAS_SKINS:
+            raise ValueError(f"Unknown SaaS skin: {eff_skin!r}; supported: {SAAS_SKINS}")
+        eff_vp: UIViewportPreset = (
+            viewport_preset
+            or extra.get("viewport_preset")  # type: ignore[assignment]
+            or "desktop_1440"
+        )
+        eff_overlays = overlays if overlays is not None else (extra.get("overlays") or ())
+        return build_saas_screen_spec(
+            skin=s_norm,  # type: ignore[arg-type]
+            seed=int(seed),
+            split=split,
+            viewport_preset=eff_vp,
+            overlays=eff_overlays,
+        )
 
     if screen_type is not None:
         chosen_screen: ScreenType = screen_type
@@ -934,9 +1521,13 @@ def validate_ui_readback_and_extract_boxes(
         rh = float(rect["height"])
 
         if not el.get("visible", False):
+            # Sidebar nav items are intentionally display:none on 375px mobile layouts.
+            if screen.viewport_preset == "mobile_375" and role in ("navigation", "nav_item"):
+                continue
             return False, f"hidden_gt:{key}", png_w, png_h, readback, []
         if el.get("overflow", False):
-            return False, f"element_overflow:{key}", png_w, png_h, readback, []
+            if not (screen.viewport_preset == "mobile_375" and role in ("input", "table")):
+                return False, f"element_overflow:{key}", png_w, png_h, readback, []
         if rw <= 0.0 or rh <= 0.0:
             return False, f"empty_rect:{key}", png_w, png_h, readback, []
         if rx < -0.5 or ry < -0.5 or (rx + rw) > vp_w + 0.5 or (ry + rh) > vp_h + 0.5:
@@ -1236,6 +1827,118 @@ def _build_grounded_ui_mcq(
     )
 
 
+_INTERACTIVE_ROLES: frozenset[str] = frozenset(
+    {
+        "button",
+        "nav_item",
+        "input",
+        "sort_header",
+        "filter_chip",
+        "menu_item",
+        "dialog_button",
+        "toast_button",
+    }
+)
+
+
+def extract_ui_grounding_targets(
+    readback: dict[str, Any] | None,
+    *,
+    image_width: int,
+    image_height: int,
+) -> dict[str, Any]:
+    """Partition rendered interactive ``[data-gt-id]`` controls into clickable vs occluded/disabled.
+
+    Strictly excludes occluded elements (via real ``document.elementFromPoint`` stacking checks)
+    and ``disabled`` / ``aria-disabled`` elements from ``clickable_targets``.
+    """
+    if not readback or not isinstance(readback.get("elements"), list):
+        return {
+            "interactive_elements": [],
+            "clickable_targets": [],
+            "occluded_targets": [],
+            "disabled_targets": [],
+            "excluded_occluded_ids": [],
+            "excluded_disabled_ids": [],
+        }
+
+    vp = readback.get("viewport") or {}
+    vp_w = float(vp.get("width") or image_width or 1.0)
+    vp_h = float(vp.get("height") or image_height or 1.0)
+    sx = float(image_width) / max(1.0, vp_w)
+    sy = float(image_height) / max(1.0, vp_h)
+
+    interactive: list[dict[str, Any]] = []
+    clickable: list[dict[str, Any]] = []
+    occluded_list: list[dict[str, Any]] = []
+    disabled_list: list[dict[str, Any]] = []
+
+    for el in readback["elements"]:
+        role = str(el.get("role") or "")
+        if role not in _INTERACTIVE_ROLES:
+            continue
+        if not el.get("visible", False):
+            continue
+        gt_id = str(el.get("gt_id") or el.get("key") or "").strip()
+        if not gt_id:
+            continue
+        rect = el.get("rect") or {}
+        rx = float(rect.get("x", 0.0))
+        ry = float(rect.get("y", 0.0))
+        rw = float(rect.get("width", 0.0))
+        rh = float(rect.get("height", 0.0))
+        if rw <= 0.0 or rh <= 0.0:
+            continue
+
+        x0 = max(0, min(image_width - 1, int(round(rx * sx))))
+        y0 = max(0, min(image_height - 1, int(round(ry * sy))))
+        x1 = max(x0 + 1, min(image_width, int(round((rx + rw) * sx))))
+        y1 = max(y0 + 1, min(image_height, int(round((ry + rh) * sy))))
+
+        is_occluded = bool(el.get("occluded", False))
+        is_disabled = bool(el.get("disabled", False))
+        is_aria_disabled = bool(el.get("aria_disabled", False))
+        center_hit = bool(el.get("center_hit", not is_occluded))
+        is_clickable = bool(
+            el.get("clickable", not is_occluded and not is_disabled and not is_aria_disabled)
+            and not is_occluded
+            and not is_disabled
+            and not is_aria_disabled
+            and center_hit
+        )
+
+        entry: dict[str, Any] = {
+            "gt_id": gt_id,
+            "role": role,
+            "label": str(el.get("innerText") or el.get("textContent") or gt_id).strip(),
+            "bbox": [x0, y0, x1, y1],
+            "visible": True,
+            "clickable": is_clickable,
+            "occluded": is_occluded,
+            "occluding_element_id": el.get("occluding_element_id"),
+            "center_hit": center_hit,
+            "visible_probe_count": int(el.get("visible_probe_count", 5 if not is_occluded else 0)),
+            "disabled": is_disabled,
+            "aria_disabled": is_aria_disabled,
+        }
+        interactive.append(entry)
+        if is_occluded:
+            occluded_list.append(entry)
+        elif is_disabled or is_aria_disabled:
+            disabled_list.append(entry)
+        elif is_clickable:
+            clickable.append(entry)
+
+    return {
+        "interactive_elements": interactive,
+        "clickable_targets": clickable,
+        "occluded_targets": occluded_list,
+        "disabled_targets": disabled_list,
+        "excluded_occluded_ids": [e["gt_id"] for e in occluded_list],
+        "excluded_disabled_ids": [e["gt_id"] for e in disabled_list],
+    }
+
+
 def build_ui_tasks(
     screen: UIScreenSpec,
     *,
@@ -1247,16 +1950,20 @@ def build_ui_tasks(
     readback: dict[str, Any] | None = None,
     split: str | None = None,
 ) -> tuple[UITask, ...]:
-    """Build exact ground-truth UI field extraction, layout localization, and grounded MCQ tasks."""
+    """Build exact ground-truth UI field extraction, layout, MCQ, grounding, and table QA tasks."""
     rng = random.Random(int(seed))
     tasks: list[UITask] = []
 
-    base_meta = {
+    base_meta: dict[str, Any] = {
         "screen_type": screen.screen_type,
         "theme_id": screen.theme_id,
         "image_width": int(image_width),
         "image_height": int(image_height),
     }
+    if screen.skin:
+        base_meta["skin"] = screen.skin
+    if screen.overlays:
+        base_meta["overlays"] = list(screen.overlays)
 
     if "fields" in task_types:
         key_list = ", ".join(f'"{k}"' for k in screen.fields)
@@ -1316,6 +2023,68 @@ def build_ui_tasks(
         if mcq_task is not None:
             tasks.append(mcq_task)
 
+    if "grounding" in task_types:
+        g_info = extract_ui_grounding_targets(
+            readback, image_width=image_width, image_height=image_height
+        )
+        clickable = g_info["clickable_targets"]
+        # Prefer enabled unoccluded buttons (action/dialog/menu/toast controls) with visible labels.
+        preferred = [
+            c
+            for c in clickable
+            if c["role"] in ("button", "dialog_button", "menu_item", "toast_button")
+            and c["label"]
+            and c["gt_id"] != "btn_sidebar_toggle"
+        ]
+        pool = preferred or clickable
+        if pool:
+            target = rng.choice(pool)
+            prompt = (
+                f"Locate the enabled, unoccluded '{target['label']}' control in this "
+                f"{image_width}x{image_height} interface screenshot. Return its click point "
+                f'[x, y] or bounding box [x1, y1, x2, y2] in pixel coordinates as JSON.'
+            )
+            tasks.append(
+                UITask(
+                    task_kind="grounding",
+                    family="ui_grounding",
+                    prompt=prompt,
+                    reference=list(target["bbox"]),
+                    kind="bbox",
+                    verifier_id="bbox_grounding.v1",
+                    metadata={
+                        **base_meta,
+                        "target_gt_id": target["gt_id"],
+                        "target_role": target["role"],
+                        "excluded_occluded_ids": g_info["excluded_occluded_ids"],
+                        "excluded_disabled_ids": g_info["excluded_disabled_ids"],
+                        "iou_threshold": 0.5,
+                    },
+                )
+            )
+
+    if "table_qa" in task_types and screen.table_cells:
+        ref_cells = [dict(c) for c in screen.table_cells[:8]]
+        prompt = (
+            f"Extract the visible table cells from '{screen.title}' as a JSON array of "
+            '{"row", "col", "value"} objects.'
+        )
+        tasks.append(
+            UITask(
+                task_kind="table_qa",
+                family="ui_table_qa",
+                prompt=prompt,
+                reference=ref_cells,
+                kind="table",
+                verifier_id="table_qa.v1",
+                metadata={
+                    **base_meta,
+                    "abs_tol": 0.05,
+                    "rel_tol": 0.01,
+                },
+            )
+        )
+
     return tuple(tasks)
 
 
@@ -1323,26 +2092,63 @@ def render_ui_screen(
     screen: UIScreenSpec,
     *,
     seed: int = 0,
-    viewport_width: int = 1280,
-    viewport_height: int = 840,
+    viewport_width: int | None = None,
+    viewport_height: int | None = None,
     deadline_seconds: float = 45.0,
     task_types: Sequence[UITaskKind] = UI_TASK_TYPES,
+    renderer: Any = None,
 ) -> tuple[RenderedUIScreen | None, str | None]:
-    """Render a :class:`UIScreenSpec` via offline Chromium with DOM GT readback & overflow checks."""
-    rendered = render_page(
-        screen.html,
-        width=viewport_width,
-        height=viewport_height,
-        seed=seed,
-        deadline_seconds=deadline_seconds,
-        readback=DOM_GT_READBACK_JS,
-    )
+    """Render a :class:`UIScreenSpec` via offline Chromium with DOM GT readback & occlusion checks."""
+    preset_w, preset_h = UI_VIEWPORT_PRESETS.get(screen.viewport_preset, (1280, 840))
+    vp_w = int(viewport_width if viewport_width is not None else preset_w)
+    vp_h = int(viewport_height if viewport_height is not None else preset_h)
+
+    if renderer is not None and hasattr(renderer, "render_page"):
+        rendered = renderer.render_page(
+            screen.html,
+            width=vp_w,
+            height=vp_h,
+            seed=seed,
+            deadline_seconds=deadline_seconds,
+            readback=DOM_GT_READBACK_JS,
+        )
+    elif callable(renderer):
+        rendered = renderer(
+            screen.html,
+            width=vp_w,
+            height=vp_h,
+            seed=seed,
+            deadline_seconds=deadline_seconds,
+            readback=DOM_GT_READBACK_JS,
+        )
+    elif vp_w < 500 or screen.viewport_preset in ("desktop_1440", "mobile_375"):
+        from ..document.render import ChromiumPagePool  # noqa: PLC0415
+
+        with ChromiumPagePool() as pool:
+            rendered = pool.render_page(
+                screen.html,
+                width=vp_w,
+                height=vp_h,
+                seed=seed,
+                deadline_seconds=deadline_seconds,
+                readback=DOM_GT_READBACK_JS,
+            )
+    else:
+        rendered = render_page(
+            screen.html,
+            width=vp_w,
+            height=vp_h,
+            seed=seed,
+            deadline_seconds=deadline_seconds,
+            readback=DOM_GT_READBACK_JS,
+        )
     ok, reason, png_w, png_h, readback, regions = validate_ui_readback_and_extract_boxes(
         rendered, screen
     )
     if not ok:
         return None, reason or "ui_validation_failed"
 
+    grounding = extract_ui_grounding_targets(readback, image_width=png_w, image_height=png_h)
     tasks = build_ui_tasks(
         screen,
         image_width=png_w,
@@ -1365,6 +2171,7 @@ def render_ui_screen(
             readback=readback,
             layout_regions=regions,
             tasks=tasks,
+            grounding=grounding,
         ),
         None,
     )
@@ -1376,6 +2183,8 @@ def get_ui_theme(theme_id: str) -> UITheme:
 
 
 __all__ = [
+    "ALL_UI_TASK_TYPES",
+    "SAAS_SKINS",
     "SCREEN_TYPES",
     "TEST_UI_MCQ_TEMPLATE_IDS",
     "TEST_UI_THEMES",
@@ -1383,14 +2192,19 @@ __all__ = [
     "TRAIN_UI_THEMES",
     "UI_TASK_TYPES",
     "UI_THEMES",
+    "UI_VIEWPORT_PRESETS",
     "RenderedUIScreen",
+    "SaasSkin",
     "ScreenType",
     "UIActionSpec",
     "UIScreenSpec",
     "UITask",
     "UITaskKind",
     "UITheme",
+    "UIViewportPreset",
+    "build_saas_screen_spec",
     "build_ui_tasks",
+    "extract_ui_grounding_targets",
     "generate_ui_screen_spec",
     "get_ui_theme",
     "render_ui_screen",

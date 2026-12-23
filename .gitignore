@@ -24,3 +24,6 @@ examples/artifacts/
 
 # Written by the simulate tests
 /recordings/
+
+# Build-time fetched OFL handwriting TTFs (fetched in Dockerfile.hosted by SHA-256; never commit font binaries)
+src/fi/alk/synth/_assets/fonts/*.ttf

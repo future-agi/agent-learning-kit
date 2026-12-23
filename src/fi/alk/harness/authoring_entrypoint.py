@@ -1394,6 +1394,24 @@ def _validation_resume_fallback(
     return ("scenarios" if world_saved(output_dir) else "world"), written, wanted
 
 
+def detect_and_apply_source_input_modality(
+    source: Path,
+    output: Path,
+    *,
+    job: Any = None,
+    input_modality: str | None = None,
+) -> str | None:
+    """Detect or apply an explicit ``input_modality`` for ``source`` onto ``output/contract.json``."""
+    from .cli import apply_input_modality
+
+    return apply_input_modality(
+        output,
+        source,
+        job=job,
+        override=input_modality,
+    )
+
+
 def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> int:
     started = time.time()
     parser = argparse.ArgumentParser()
@@ -1493,6 +1511,19 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         type=Path,
         default=None,
         help="Optional non-secret JSON document carrying user answers supplied to resume the build",
+    )
+    parser.add_argument(
+        "--input-modality",
+        default=None,
+        choices=(
+            "auto",
+            "text",
+            "ocr_document",
+            "speech_asr",
+            "multimodal_vqa",
+            "procedural_sim",
+        ),
+        help="Optional agent input modality override ('auto' detects from --source)",
     )
     args = parser.parse_args(argv)
     from .grounding import publish_source_root
@@ -1706,6 +1737,12 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         reviewed=reviewed,
         target_secrets=str(args.target_secrets) if args.target_secrets else None,
         resume_stage=resume_stage,
+        input_modality=args.input_modality
+        or (
+            job.metadata.get("input_modality")
+            if isinstance(job.metadata, dict)
+            else None
+        ),
     )
     previous_profile_path = os.environ.get(PROVIDER_IMPORT_PROFILE_PATH_ENV)
     with tempfile.TemporaryDirectory(prefix="alk-provider-profile-") as temporary:
@@ -1764,6 +1801,13 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                             status = asyncio.run(_auto(namespace))
                 elif await_harness:
                     status = _await_harness(output_dir)
+                    if status == 0:
+                        detect_and_apply_source_input_modality(
+                            args.source.resolve(),
+                            output_dir,
+                            job=job,
+                            input_modality=namespace.input_modality,
+                        )
                 else:
                     with input_requests.use_input_policy(InputPolicy.from_job(job)):
                         status = asyncio.run(_auto(namespace))
