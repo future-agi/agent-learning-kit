@@ -466,8 +466,8 @@ def _strip_js_comments_preserving_lines(text: str) -> str:
     return "".join(out)
 
 
-def _env_read_patterns_for(name: str) -> tuple[re.Pattern[str], ...]:
-    """Env-read patterns matching PLAT-3 ``_env_read_patterns_for`` for admit parity."""
+def env_read_patterns_for(name: str) -> tuple[re.Pattern[str], ...]:
+    """Regex patterns matching environment variable reads shared with ``bundle_author_v2``."""
     esc = re.escape(name)
     return (
         re.compile(r"""\benviron\s*\[\s*["']""" + esc + r"""["']"""),
@@ -479,7 +479,8 @@ def _env_read_patterns_for(name: str) -> tuple[re.Pattern[str], ...]:
     )
 
 
-def _strip_comments_preserving_lines(path: str, text: str) -> str:
+def strip_comments_preserving_lines(path: str, text: str) -> str:
+    """Strip comments from Python, JS/TS, or config text while keeping line numbers."""
     lower = path.lower()
     if lower.endswith(".py"):
         return _python_code_only(text)
@@ -511,7 +512,7 @@ def _verified_env_evidence(
     """Return only evidence entries whose file exists inside ``source`` and reads ``env_name``
     within ``line ± 2`` (matching PLAT-3 ``admit_input_request``)."""
     root = source.resolve()
-    patterns = _env_read_patterns_for(env_name)
+    patterns = env_read_patterns_for(env_name)
     verified: list[InputEvidence] = []
     for ev in evidence:
         if not _is_admissible_relative_path(ev.path) or _is_skipped_archive_path(
@@ -525,7 +526,7 @@ def _verified_env_evidence(
             text = target.read_bytes().decode("utf-8", "ignore")
         except OSError:
             continue
-        cleaned = _strip_comments_preserving_lines(ev.path, text)
+        cleaned = strip_comments_preserving_lines(ev.path, text)
         lines = cleaned.splitlines()
         if ev.line < 1 or ev.line > len(lines):
             continue
