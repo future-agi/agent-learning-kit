@@ -896,7 +896,9 @@ class _DelegatingStub(_MessagesStub):
             n = len(_DelegatingStub.served_by)
             call = sum(1 for each in _DelegatingStub.served_by if each != "other")
             messages = request.get("messages") or []
-            earlier = sum(1 for message in messages if message.get("role") == "assistant")
+            earlier = sum(
+                1 for message in messages if message.get("role") == "assistant"
+            )
             _DelegatingStub.seen.append((who, earlier, _DelegatingStub.running))
             if who == "reader":
                 _DelegatingStub.running += 1
@@ -1069,7 +1071,9 @@ def _read_against_the_stub(
     monkeypatch.setattr(harness_session, "resolve", lambda *a, **k: ClaudeBackend())
     source = tmp_path / "source"
     source.mkdir()
-    (source / "agent.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (source / "agent.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
     job = tmp_path / "job.json"
     job.write_text(
         json.dumps(
@@ -1446,7 +1450,9 @@ class _RoutedReadingStub(_DelegatingStub):
     def do_POST(self) -> None:
         self.close_connection = True
         side = "backend" if self.path.startswith(_BACKEND_PREFIX) else "gateway"
-        expected_secret = _ROUTE_BACKEND_TOKEN if side == "backend" else _ROUTE_GATEWAY_KEY
+        expected_secret = (
+            _ROUTE_BACKEND_TOKEN if side == "backend" else _ROUTE_GATEWAY_KEY
+        )
         auth = self.headers.get("authorization") or ""
         raw = self.rfile.read(int(self.headers.get("content-length") or 0))
         try:
@@ -1618,7 +1624,9 @@ class _RoutedReadingStub(_DelegatingStub):
             n = len(_DelegatingStub.served_by)
             call = sum(1 for each in _DelegatingStub.served_by if each != "other")
             messages = request.get("messages") or []
-            earlier = sum(1 for message in messages if message.get("role") == "assistant")
+            earlier = sum(
+                1 for message in messages if message.get("role") == "assistant"
+            )
             _DelegatingStub.seen.append((who, earlier, _DelegatingStub.running))
             if who == "reader":
                 _DelegatingStub.running += 1
@@ -1670,7 +1678,9 @@ def _reset_routed_stub(
 def _make_reading_fixture(root: Path) -> tuple[Path, Path, Path]:
     source = root / "source"
     source.mkdir(parents=True, exist_ok=True)
-    (source / "agent.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (source / "agent.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
     job = root / "job.json"
     job.write_text(
         json.dumps(
@@ -1788,7 +1798,9 @@ def test_the_cli_reading_moves_to_backend_when_gateway_key_is_refused_partway(
     assert refused_files == clean_files
 
     clean_failure = json.loads((clean_out / "failure.json").read_text(encoding="utf-8"))
-    refused_failure = json.loads((refused_out / "failure.json").read_text(encoding="utf-8"))
+    refused_failure = json.loads(
+        (refused_out / "failure.json").read_text(encoding="utf-8")
+    )
     assert refused_failure == clean_failure
 
     clean_cost = json.loads((clean_out / "cost.json").read_text(encoding="utf-8"))
@@ -1866,8 +1878,12 @@ def test_the_cli_reading_from_hosted_entrypoint_main_uses_direct_key_without_exp
     monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets_file)
     monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", sim_secrets_file)
     monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
-    monkeypatch.setattr(entrypoint, "_FAILURE_CAUSE_PATH", tmp_path / "failure-cause.json")
-    monkeypatch.setattr(reading_entry, "_SECRET_FILES", (secrets_file, sim_secrets_file))
+    monkeypatch.setattr(
+        entrypoint, "_FAILURE_CAUSE_PATH", tmp_path / "failure-cause.json"
+    )
+    monkeypatch.setattr(
+        reading_entry, "_SECRET_FILES", (secrets_file, sim_secrets_file)
+    )
     monkeypatch.setattr(harness_session, "resolve", lambda *a, **k: ClaudeBackend())
     monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, "20")
     monkeypatch.setenv("ALK_READING_MAX_DURATION_SECONDS", "90")
@@ -1884,7 +1900,14 @@ def test_the_cli_reading_from_hosted_entrypoint_main_uses_direct_key_without_exp
     job, source, output = _make_reading_fixture(tmp_path / "entry")
     try:
         entrypoint.main(
-            [str(job), "--source", str(source), "--output", str(output), "--read-agent-only"]
+            [
+                str(job),
+                "--source",
+                str(source),
+                "--output",
+                str(output),
+                "--read-agent-only",
+            ]
         )
     finally:
         os.environ.clear()
@@ -1913,7 +1936,9 @@ def test_the_cli_reading_from_hosted_entrypoint_main_uses_direct_key_without_exp
             pass
 
 
-def test_the_cli_several_readers_refused_at_once_none_is_lost(cli, tmp_path, monkeypatch):
+def test_the_cli_several_readers_refused_at_once_none_is_lost(
+    cli, tmp_path, monkeypatch
+):
     barrier = threading.Barrier(3, timeout=15.0)
     _code, output, gw_calls, be_calls = _read_through_model_route(
         tmp_path / "concurrent",
@@ -1930,9 +1955,14 @@ def test_the_cli_several_readers_refused_at_once_none_is_lost(cli, tmp_path, mon
     be_streamed = [c for c in be_calls if c["streamed"]]
     # Main call 1 succeeded on gateway; 3 concurrent readers were refused at once; none hit gateway after.
     assert [c["who"] for c in gw_streamed if c["status"] == 200] == ["main"]
-    assert len([c for c in gw_streamed if c["who"] == "reader" and c["status"] == 401]) == 3
+    assert (
+        len([c for c in gw_streamed if c["who"] == "reader" and c["status"] == 401])
+        == 3
+    )
     # Every one of the 3 readers ran both its tool turn and its answer turn on backend (6 reader calls).
-    be_reader_ok = [c for c in be_streamed if c["who"] == "reader" and c["status"] == 200]
+    be_reader_ok = [
+        c for c in be_streamed if c["who"] == "reader" and c["status"] == 200
+    ]
     assert len(be_reader_ok) == 6
     assert _counted(output) == len(_streamed())
 
