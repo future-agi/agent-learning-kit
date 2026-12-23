@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from fi.alk import release_registry
 from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz
@@ -843,6 +844,133 @@ memory_mb = 512
     return root
 
 
+_PULL_RESPONSE_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "futureagi.env-hub-pull.v1",
+    "title": "Future AGI RL Environment Hub: pull response (version 1)",
+    "description": "Response shape returned by POST /simulate/api/hub/environments/{handle}/{name}/pull/. Produced by Platform serialize_pull_result and consumed by ALK pull and fork flows. Every object is closed.",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "ref",
+        "handle",
+        "name",
+        "version",
+        "expires_in",
+        "expires_at",
+        "yanked",
+        "yanked_reason",
+        "warning",
+        "urls",
+        "digests",
+    ],
+    "properties": {
+        "ref": {
+            "type": "string",
+            "pattern": "^@[a-z0-9][a-z0-9-]{0,38}/[a-z0-9][a-z0-9._-]{0,63}$",
+        },
+        "handle": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,38}$",
+        },
+        "name": {
+            "type": "string",
+            "minLength": 1,
+        },
+        "version": {
+            "type": "string",
+            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+        },
+        "expires_in": {
+            "type": "integer",
+            "minimum": 1,
+        },
+        "expires_at": {
+            "type": "string",
+            "format": "date-time",
+        },
+        "yanked": {
+            "type": "boolean",
+        },
+        "yanked_reason": {
+            "type": "string",
+        },
+        "warning": {
+            "type": ["string", "null"],
+        },
+        "urls": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["environment", "suite"],
+            "properties": {
+                "environment": {
+                    "type": "string",
+                    "format": "uri",
+                    "minLength": 1,
+                },
+                "suite": {
+                    "type": "string",
+                    "format": "uri",
+                    "minLength": 1,
+                },
+            },
+        },
+        "digests": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "environment_digest",
+                "suite_digest",
+                "package_digest",
+                "archive_sha256",
+            ],
+            "properties": {
+                "environment_digest": {
+                    "type": "string",
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                },
+                "suite_digest": {
+                    "type": "string",
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                },
+                "package_digest": {
+                    "type": "string",
+                    "pattern": "^(|sha256:[0-9a-f]{64})$",
+                },
+                "archive_sha256": {
+                    "type": "string",
+                    "pattern": "^(|sha256:[0-9a-f]{64})$",
+                },
+            },
+        },
+    },
+}
+
+_PULL_RESPONSE_SAMPLE: dict[str, Any] = {
+    "ref": "@acme/parcel-desk",
+    "handle": "acme",
+    "name": "parcel-desk",
+    "version": "1.0.0",
+    "expires_in": 600,
+    "expires_at": "2026-12-23T12:10:00Z",
+    "yanked": False,
+    "yanked_reason": "",
+    "warning": None,
+    "urls": {
+        "environment": "https://storage.futureagi.example/harness-releases/acme/environment/1111111111111111111111111111111111111111111111111111111111111111.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=600&X-Amz-Signature=sample-environment-signature",
+        "suite": "https://storage.futureagi.example/harness-releases/acme/suite/2222222222222222222222222222222222222222222222222222222222222222.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=600&X-Amz-Signature=sample-suite-signature",
+    },
+    "digests": {
+        "environment_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "suite_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "package_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        "archive_sha256": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+    },
+}
+
+_PULL_RESPONSE_VALIDATOR = Draft202012Validator(_PULL_RESPONSE_SCHEMA)
+
+
 class _FakePullHubServer:
     """Local ThreadingHTTPServer simulating the Hub pull endpoint and signed downloads."""
 
@@ -852,11 +980,14 @@ class _FakePullHubServer:
         pull_status: int = 200,
         pull_body_factory: Any = None,
         downloads: dict[str, tuple[int, bytes, str]] | None = None,
+        validate_response_schema: bool = True,
     ) -> None:
         self.pull_status = pull_status
         self.pull_body_factory = pull_body_factory
         self.downloads: dict[str, tuple[int, bytes, str]] = dict(downloads or {})
+        self.validate_response_schema = validate_response_schema
         self.requests: list[dict[str, Any]] = []
+        self.schema_errors: list[Exception] = []
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -899,6 +1030,14 @@ class _FakePullHubServer:
                     )
                 else:
                     status_code, payload = parent.pull_status, dict(parent.pull_body_factory or {})
+                if parent.validate_response_schema and 200 <= status_code < 300:
+                    try:
+                        _PULL_RESPONSE_VALIDATOR.validate(payload)
+                    except Exception as exc:
+                        with parent._lock:
+                            parent.schema_errors.append(exc)
+                        self._send_json(500, {"detail": f"Fake server schema drift: {exc}"})
+                        return
                 self._send_json(status_code, payload)
 
             def do_GET(self) -> None:  # noqa: N802
@@ -927,33 +1066,45 @@ class _FakePullHubServer:
             self._server.server_close()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
+        assert not self.schema_errors, f"Fake pull server emitted invalid schema: {self.schema_errors[0]}"
 
 
-def _package_pull_server(packed_archive: Path, packed_digest: str, handle: str, name: str, version: str) -> _FakePullHubServer:
-    archive_bytes = packed_archive.read_bytes()
-    archive_sha = _sha256_prefixed(archive_bytes)
-
+def _release_pair_pull_server(
+    *,
+    env_bytes: bytes,
+    suite_bytes: bytes,
+    handle: str,
+    name: str,
+    version: str,
+    environment_digest: str,
+    suite_digest: str,
+    package_digest: str = "",
+    archive_sha256: str = "",
+) -> _FakePullHubServer:
     def _factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        return (
-            200,
-            {
-                "handle": handle,
-                "name": name,
-                "version": version,
-                "package_digest": packed_digest,
-                "archive_sha256": archive_sha,
-                "downloads": {
-                    "package": {
-                        "url": f"{base_url}/signed/package.tar.gz",
-                        "sha256": archive_sha,
-                    }
-                },
-            },
-        )
+        payload = json.loads(json.dumps(_PULL_RESPONSE_SAMPLE))
+        payload["ref"] = f"@{handle}/{name}"
+        payload["handle"] = handle
+        payload["name"] = name
+        payload["version"] = version
+        payload["urls"] = {
+            "environment": f"{base_url}/signed/environment.tar.gz?X-Amz-Signature=fork-env",
+            "suite": f"{base_url}/signed/suite.tar.gz?X-Amz-Signature=fork-suite",
+        }
+        payload["digests"] = {
+            "environment_digest": environment_digest,
+            "suite_digest": suite_digest,
+            "package_digest": package_digest,
+            "archive_sha256": archive_sha256,
+        }
+        return 200, payload
 
     return _FakePullHubServer(
         pull_body_factory=_factory,
-        downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
+        downloads={
+            "/signed/environment.tar.gz": (200, env_bytes, "application/gzip"),
+            "/signed/suite.tar.gz": (200, suite_bytes, "application/gzip"),
+        },
     )
 
 
@@ -967,6 +1118,7 @@ def test_fork_remote_python_wheel_generates_base_manifest_strips_withheld_and_ex
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    _PULL_RESPONSE_VALIDATOR.validate(_PULL_RESPONSE_SAMPLE)
     side_effect_marker = tmp_path / "base_imported.marker"
     data_section = """
 [[license.data]]
@@ -985,10 +1137,29 @@ attribution = "Parcel dataset by Data Corp (CC BY 4.0)"
         ),
     )
     packed = pack(base_dir, tmp_path / "packed")
+    cert_out = tmp_path / "base_cert"
+    base_cert = certify_package(base_dir, output_dir=cert_out)
+    assert base_cert.exit_code == EXIT_CERTIFIED
+    assert base_cert.releases.environment is not None
+    assert base_cert.releases.public_suite is not None
+    env_bytes = (cert_out / ENVIRONMENT_RELEASE_ARCHIVE).read_bytes()
+    suite_bytes = (cert_out / PUBLIC_SUITE_RELEASE_ARCHIVE).read_bytes()
+    assert packed.archive_sha256 != _sha256_prefixed(env_bytes)
+
+    side_effect_marker.unlink(missing_ok=True)
+    __import__("sys").modules.pop("parcel_desk", None)
     fork_dir = tmp_path / "my_fork"
 
-    with _package_pull_server(
-        packed.archive_path, packed.package_digest, "acme", "parcel-desk", "1.0.0"
+    with _release_pair_pull_server(
+        env_bytes=env_bytes,
+        suite_bytes=suite_bytes,
+        handle="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        environment_digest=base_cert.releases.environment,
+        suite_digest=base_cert.releases.public_suite,
+        package_digest=packed.package_digest,
+        archive_sha256=packed.archive_sha256,
     ) as server:
         _set_platform_env(monkeypatch, server.base_url)
         exit_code = cli_main(
@@ -1065,40 +1236,20 @@ def test_fork_remote_release_pair_pull_strips_held_out_scenarios_and_sub_goals(
         for path in sorted(pub_dir.rglob("*"))
         if path.is_file()
     }
-    env_sha = _write_reproducible_tar_gz(env_archive, env_payload)
-    pub_sha = _write_reproducible_tar_gz(pub_archive, pub_payload)
-
-    def _rp_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        return (
-            200,
-            {
-                "handle": "acme",
-                "name": "ticket-desk",
-                "version": "1.0.0",
-                "environment_digest": base_env_digest,
-                "public_suite_digest": pub_result.digest,
-                "downloads": {
-                    "environment": {
-                        "url": f"{base_url}/signed/environment.tar.gz",
-                        "sha256": env_sha,
-                        "digest": base_env_digest,
-                    },
-                    "public_suite": {
-                        "url": f"{base_url}/signed/public_suite.tar.gz",
-                        "sha256": pub_sha,
-                        "digest": pub_result.digest,
-                    },
-                },
-            },
-        )
+    _write_reproducible_tar_gz(env_archive, env_payload)
+    _write_reproducible_tar_gz(pub_archive, pub_payload)
 
     fork_dir = tmp_path / "rp_fork"
-    with _FakePullHubServer(
-        pull_body_factory=_rp_factory,
-        downloads={
-            "/signed/environment.tar.gz": (200, env_archive.read_bytes(), "application/gzip"),
-            "/signed/public_suite.tar.gz": (200, pub_archive.read_bytes(), "application/gzip"),
-        },
+    with _release_pair_pull_server(
+        env_bytes=env_archive.read_bytes(),
+        suite_bytes=pub_archive.read_bytes(),
+        handle="acme",
+        name="ticket-desk",
+        version="1.0.0",
+        environment_digest=base_env_digest,
+        suite_digest=pub_result.digest,
+        package_digest="",
+        archive_sha256="",
     ) as server:
         _set_platform_env(monkeypatch, server.base_url)
         result = fork_package(
@@ -1124,14 +1275,40 @@ def test_fork_remote_release_pair_pull_strips_held_out_scenarios_and_sub_goals(
     assert not _tree_contains_text(fork_dir, "test_goal")
     assert not _tree_contains_text(fork_dir, "test-ticket")
 
-    # Also test remote package download that shipped full release_pair archive: withheld test stripped.
+    # Also test offline --registry pull of a full release_pair archive: withheld test stripped.
     packed_rp = pack(base_dir, tmp_path / "rp_packed")
+    rp_reg = tmp_path / "rp_full_reg"
+    ver_dir = rp_reg / "acme" / "ticket-desk" / "1.0.0"
+    ver_dir.mkdir(parents=True, exist_ok=True)
+    archive_dest = ver_dir / "release.tar.gz"
+    shutil.copyfile(packed_rp.archive_path, archive_dest)
+    (ver_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "kind": release_registry.AGENT_LEARNING_RELEASE_REGISTRY_KIND,
+                "ref": "acme/ticket-desk@1.0.0",
+                "owner": "acme",
+                "name": "ticket-desk",
+                "version": "1.0.0",
+                "visibility": "public",
+                "org": "acme",
+                "team": None,
+                "sha256": packed_rp.archive_sha256.removeprefix("sha256:"),
+                "file_count": len(packed_rp.lock.files) + 1,
+                "archive": str(archive_dest),
+                "published_at": "2026-12-23T00:00:00Z",
+                "metadata": {"package_digest": packed_rp.package_digest},
+            }
+        ),
+        encoding="utf-8",
+    )
     fork_from_pkg = tmp_path / "rp_fork_from_pkg"
-    with _package_pull_server(
-        packed_rp.archive_path, packed_rp.package_digest, "acme", "ticket-desk", "1.0.0"
-    ) as server:
-        _set_platform_env(monkeypatch, server.base_url)
-        fork_package("@acme/ticket-desk@1.0.0", fork_from_pkg, overrides=[ForkOverride.TASKS])
+    fork_package(
+        "@acme/ticket-desk@1.0.0",
+        fork_from_pkg,
+        overrides=[ForkOverride.TASKS],
+        registry_dir=rp_reg,
+    )
 
     manifest_pkg = load_manifest(fork_from_pkg)
     assert manifest_pkg.splits.test == 0
@@ -3185,11 +3362,13 @@ def test_audit_b3_hub_env_public_suite_wheel_pull_and_share_alike_and_missing_li
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. Remote Hub pull of a certified python_wheel returning downloads.environment + downloads.public_suite.
+    # 1. Remote Hub pull of a certified python_wheel returning urls.{environment, suite} + digests.
     pw_base = _build_python_base(tmp_path / "b3_pw_base", package_license="Apache-2.0")
     pw_cert_out = tmp_path / "b3_pw_cert"
     pw_cert = certify_package(pw_base, output_dir=pw_cert_out)
     assert pw_cert.exit_code == EXIT_CERTIFIED
+    assert pw_cert.releases.environment is not None
+    assert pw_cert.releases.public_suite is not None
     # Verify certify.py wrote license_spdx into environment/release.json metadata!
     pw_env_meta = json.loads((pw_cert_out / "environment" / ENVIRONMENT_MANIFEST).read_text(encoding="utf-8"))["metadata"]
     assert pw_env_meta["license_spdx"] == "Apache-2.0"
@@ -3197,33 +3376,18 @@ def test_audit_b3_hub_env_public_suite_wheel_pull_and_share_alike_and_missing_li
 
     env_bytes = (pw_cert_out / ENVIRONMENT_RELEASE_ARCHIVE).read_bytes()
     pub_bytes = (pw_cert_out / PUBLIC_SUITE_RELEASE_ARCHIVE).read_bytes()
-    env_sha = _sha256_prefixed(env_bytes)
-    pub_sha = _sha256_prefixed(pub_bytes)
-
-    def _pw_hub_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        return (
-            200,
-            {
-                "handle": "acme",
-                "name": "parcel-desk",
-                "version": "1.0.0",
-                "package_digest": pw_cert.certificate["package"]["digest"],
-                "environment_digest": pw_cert.releases.environment,
-                "public_suite_digest": pw_cert.releases.public_suite,
-                "downloads": {
-                    "environment": {"url": f"{base_url}/signed/env.tar.gz", "sha256": env_sha},
-                    "public_suite": {"url": f"{base_url}/signed/pub.tar.gz", "sha256": pub_sha},
-                },
-            },
-        )
 
     pw_fork_dir = tmp_path / "b3_pw_fork"
-    with _FakePullHubServer(
-        pull_body_factory=_pw_hub_factory,
-        downloads={
-            "/signed/env.tar.gz": (200, env_bytes, "application/gzip"),
-            "/signed/pub.tar.gz": (200, pub_bytes, "application/gzip"),
-        },
+    with _release_pair_pull_server(
+        env_bytes=env_bytes,
+        suite_bytes=pub_bytes,
+        handle="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        environment_digest=pw_cert.releases.environment,
+        suite_digest=pw_cert.releases.public_suite,
+        package_digest=pw_cert.certificate["package"]["digest"],
+        archive_sha256="sha256:" + "a" * 64,
     ) as server:
         _set_platform_env(monkeypatch, server.base_url)
         pw_fork_res = fork_package("@acme/parcel-desk@1.0.0", pw_fork_dir, overrides=[ForkOverride.TASKS])
@@ -3234,7 +3398,7 @@ def test_audit_b3_hub_env_public_suite_wheel_pull_and_share_alike_and_missing_li
     assert not (pw_fork_dir / "suite").exists()
     assert not _tree_contains_text(pw_fork_dir, "HELD-FORK-SECRET")
 
-    # 2. Remote Hub pull of share-alike (CC-BY-SA-4.0) release_pair via downloads.environment + public_suite
+    # 2. Remote Hub pull of share-alike (CC-BY-SA-4.0) release_pair via urls.{environment, suite}
     #    forked under --license MIT is REFUSED with license_fork_violation!
     sa_rp_base, _ = _build_presealed_release_pair_base(
         tmp_path / "b3_sa_rp", package_license="CC-BY-SA-4.0"
@@ -3242,32 +3406,21 @@ def test_audit_b3_hub_env_public_suite_wheel_pull_and_share_alike_and_missing_li
     sa_cert_out = tmp_path / "b3_sa_cert"
     sa_cert = certify_package(sa_rp_base, output_dir=sa_cert_out)
     assert sa_cert.exit_code == EXIT_CERTIFIED
+    assert sa_cert.releases.environment is not None
+    assert sa_cert.releases.public_suite is not None
     sa_env_bytes = (sa_cert_out / ENVIRONMENT_RELEASE_ARCHIVE).read_bytes()
     sa_pub_bytes = (sa_cert_out / PUBLIC_SUITE_RELEASE_ARCHIVE).read_bytes()
 
-    def _sa_rp_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        return (
-            200,
-            {
-                "handle": "acme",
-                "name": "ticket-desk",
-                "version": "1.0.0",
-                "package_digest": sa_cert.certificate["package"]["digest"],
-                "environment_digest": sa_cert.releases.environment,
-                "public_suite_digest": sa_cert.releases.public_suite,
-                "downloads": {
-                    "environment": {"url": f"{base_url}/signed/e.tar.gz", "sha256": _sha256_prefixed(sa_env_bytes)},
-                    "public_suite": {"url": f"{base_url}/signed/p.tar.gz", "sha256": _sha256_prefixed(sa_pub_bytes)},
-                },
-            },
-        )
-
-    with _FakePullHubServer(
-        pull_body_factory=_sa_rp_factory,
-        downloads={
-            "/signed/e.tar.gz": (200, sa_env_bytes, "application/gzip"),
-            "/signed/p.tar.gz": (200, sa_pub_bytes, "application/gzip"),
-        },
+    with _release_pair_pull_server(
+        env_bytes=sa_env_bytes,
+        suite_bytes=sa_pub_bytes,
+        handle="acme",
+        name="ticket-desk",
+        version="1.0.0",
+        environment_digest=sa_cert.releases.environment,
+        suite_digest=sa_cert.releases.public_suite,
+        package_digest=sa_cert.certificate["package"]["digest"],
+        archive_sha256="sha256:" + "b" * 64,
     ) as server:
         _set_platform_env(monkeypatch, server.base_url)
         with pytest.raises(ForkLicenseError) as exc_sa:
@@ -3288,37 +3441,25 @@ def test_audit_b3_hub_env_public_suite_wheel_pull_and_share_alike_and_missing_li
     nolic_pub_res = public_suite(nolic_dir, nolic_suite, nolic_pub)
     nolic_env_arc = tmp_path / "nolic_env.tar.gz"
     nolic_pub_arc = tmp_path / "nolic_pub.tar.gz"
-    nolic_env_sha = _write_reproducible_tar_gz(
+    _write_reproducible_tar_gz(
         nolic_env_arc,
         {p.relative_to(nolic_dir).as_posix(): p.read_bytes() for p in sorted(nolic_dir.rglob("*")) if p.is_file()},
     )
-    nolic_pub_sha = _write_reproducible_tar_gz(
+    _write_reproducible_tar_gz(
         nolic_pub_arc,
         {p.relative_to(nolic_pub).as_posix(): p.read_bytes() for p in sorted(nolic_pub.rglob("*")) if p.is_file()},
     )
 
-    def _nolic_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        return (
-            200,
-            {
-                "handle": "acme",
-                "name": "ticket-desk",
-                "version": "1.0.0",
-                "environment_digest": nolic_env.digest,
-                "public_suite_digest": nolic_pub_res.digest,
-                "downloads": {
-                    "environment": {"url": f"{base_url}/signed/e.tar.gz", "sha256": nolic_env_sha},
-                    "public_suite": {"url": f"{base_url}/signed/p.tar.gz", "sha256": nolic_pub_sha},
-                },
-            },
-        )
-
-    with _FakePullHubServer(
-        pull_body_factory=_nolic_factory,
-        downloads={
-            "/signed/e.tar.gz": (200, nolic_env_arc.read_bytes(), "application/gzip"),
-            "/signed/p.tar.gz": (200, nolic_pub_arc.read_bytes(), "application/gzip"),
-        },
+    with _release_pair_pull_server(
+        env_bytes=nolic_env_arc.read_bytes(),
+        suite_bytes=nolic_pub_arc.read_bytes(),
+        handle="acme",
+        name="ticket-desk",
+        version="1.0.0",
+        environment_digest=nolic_env.digest,
+        suite_digest=nolic_pub_res.digest,
+        package_digest="",
+        archive_sha256="",
     ) as server:
         _set_platform_env(monkeypatch, server.base_url)
         with pytest.raises(ForkLicenseError) as exc_nolic:
@@ -4149,15 +4290,24 @@ def test_cli_test_and_certify_ci_trust_pair_with_fork_and_pulled_base(
 
     base_source_dir = _build_python_base(tmp_path / "ci_trust_base_src")
     base_packed = pack(base_source_dir, tmp_path / "ci_trust_base_packed")
+    base_cert_out = tmp_path / "ci_trust_base_cert"
+    base_cert = certify_package(base_source_dir, output_dir=base_cert_out)
+    assert base_cert.exit_code == EXIT_CERTIFIED
+    assert base_cert.releases.environment is not None
+    assert base_cert.releases.public_suite is not None
     pulled_base_dir = tmp_path / "ci_pulled_base"
     fork_workspace_dir = tmp_path / "ci_fork_workspace"
 
-    with _package_pull_server(
-        base_packed.archive_path,
-        base_packed.package_digest,
-        "acme",
-        "parcel-desk",
-        "1.0.0",
+    with _release_pair_pull_server(
+        env_bytes=(base_cert_out / ENVIRONMENT_RELEASE_ARCHIVE).read_bytes(),
+        suite_bytes=(base_cert_out / PUBLIC_SUITE_RELEASE_ARCHIVE).read_bytes(),
+        handle="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        environment_digest=base_cert.releases.environment,
+        suite_digest=base_cert.releases.public_suite,
+        package_digest=base_packed.package_digest,
+        archive_sha256=base_packed.archive_sha256,
     ) as server:
         _set_platform_env(monkeypatch, server.base_url)
         assert (
@@ -4190,7 +4340,8 @@ def test_cli_test_and_certify_ci_trust_pair_with_fork_and_pulled_base(
         )
         _ = capsys.readouterr()
 
-    assert (pulled_base_dir / LOCK_FILENAME).is_file()
+    assert (pulled_base_dir / "environment" / ENVIRONMENT_MANIFEST).is_file()
+    assert (pulled_base_dir / "suite" / SUITE_MANIFEST).is_file()
 
     _write(fork_workspace_dir, "src/ci_trust_fork/tasks.py", _FORK_TASKS_SOURCE)
     _write(fork_workspace_dir, "src/ci_trust_fork/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
@@ -4380,7 +4531,9 @@ def test_cli_test_and_certify_ci_trust_pair_with_fork_and_pulled_base(
     _assert_actionable_error(invalid_args_cert_err)
     assert not cert_invalid_args_out.exists()
 
-    tampered_world_file = pulled_base_dir / "src" / "parcel_desk" / "world.py"
+    tampered_world_file = (
+        pulled_base_dir / "environment" / WORLD / "package" / "src" / "parcel_desk" / "world.py"
+    )
     tampered_world_file.write_text(
         tampered_world_file.read_text(encoding="utf-8") + "\n# tampered\n",
         encoding="utf-8",
