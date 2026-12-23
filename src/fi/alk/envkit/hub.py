@@ -121,7 +121,6 @@ from .package import (
     build_lock,
     pack,
     read_package,
-    serialize_lock,
     verify_lock,
 )
 from .refs import EnvRef, RefError, parse_ref, parse_semver
@@ -4831,7 +4830,7 @@ def _download_signed_archive(
     download_url: str,
     dest_file: Path,
     *,
-    expected_sha256: str,
+    expected_sha256: str | None = None,
     max_archive_bytes: int,
     label: str,
 ) -> str:
@@ -4904,7 +4903,9 @@ def _download_signed_archive(
         ) from None
 
     actual_sha256 = f"sha256:{hasher.hexdigest()}"
-    if not secrets.compare_digest(actual_sha256, expected_sha256):
+    if expected_sha256 is not None and not secrets.compare_digest(
+        actual_sha256, expected_sha256
+    ):
         dest_file.unlink(missing_ok=True)
         raise HubError(
             f"archive_sha256 mismatch for {label}: expected {expected_sha256}, got {actual_sha256}.",
@@ -5313,6 +5314,24 @@ def _pull_from_hub(
             code="invalid_response",
         ) from exc
 
+    if "ref" in body:
+        raw_resp_ref = body.get("ref")
+        if not isinstance(raw_resp_ref, str) or not raw_resp_ref.strip():
+            raise HubError(
+                "hub pull response returned an invalid ref field.",
+                "verify server compatibility and try again.",
+                exit_code=EXIT_REJECTED,
+                code="invalid_response",
+            )
+        cleaned_resp_ref = raw_resp_ref.strip()
+        if cleaned_resp_ref != parsed_ref.unversioned:
+            raise HubError(
+                f"hub pull response returned {cleaned_resp_ref!r}, expected {parsed_ref.unversioned!r}.",
+                "refusing mismatched package metadata.",
+                exit_code=EXIT_REJECTED,
+                code="ref_mismatch",
+            )
+
     if resolved_ref.handle != parsed_ref.handle or resolved_ref.name != parsed_ref.name:
         raise HubError(
             f"hub pull response returned {resolved_ref.unversioned!r}, expected {parsed_ref.unversioned!r}.",
@@ -5341,40 +5360,71 @@ def _pull_from_hub(
         raw_destination = Path.cwd() / resolved_ref.name
     final_destination = _validate_destination_ready(raw_destination, overwrite=overwrite)
 
-    downloads = body.get("downloads")
-    if not isinstance(downloads, Mapping) or not downloads:
+    urls = body.get("urls")
+    if not isinstance(urls, Mapping):
         raise HubError(
             "hub pull response did not include any signed download URLs.",
             "verify server compatibility and try again.",
             exit_code=EXIT_REJECTED,
             code="invalid_response",
         )
+    env_url = _validate_download_url(urls.get("environment"), label="environment")
+    suite_url = _validate_download_url(urls.get("suite"), label="suite")
 
-    environment_digest = _validate_digest_field(
-        body.get("environment_digest"),
-        label="environment_digest",
+    digests = body.get("digests")
+    if not isinstance(digests, Mapping):
+        raise HubError(
+            "hub pull response is missing required digests object.",
+            "verify server compatibility and try again.",
+            exit_code=EXIT_REJECTED,
+            code="invalid_response",
+        )
+    expected_env_digest = _validate_digest_field(
+        digests.get("environment_digest"),
+        label="digests.environment_digest",
+        required=True,
+    )
+    expected_pub_digest = _validate_digest_field(
+        digests.get("suite_digest"),
+        label="digests.suite_digest",
+        required=True,
+    )
+    response_pkg_digest = _validate_digest_field(
+        digests.get("package_digest"),
+        label="digests.package_digest",
         required=False,
     )
-    suite_digest = _validate_digest_field(
-        body.get("suite_digest"),
-        label="suite_digest",
+    _validate_digest_field(
+        digests.get("archive_sha256"),
+        label="digests.archive_sha256",
         required=False,
     )
-    public_suite_digest = _validate_digest_field(
-        body.get("public_suite_digest"),
-        label="public_suite_digest",
-        required=False,
-    )
+
     yanked = bool(body.get("yanked", False))
     yanked_reason = str(body.get("yanked_reason") or "").strip()
+    raw_warning = body.get("warning")
+    if raw_warning is not None and not isinstance(raw_warning, str):
+        raise HubError(
+            "hub pull response returned an invalid warning field.",
+            "verify server compatibility and try again.",
+            exit_code=EXIT_REJECTED,
+            code="invalid_response",
+        )
+    server_warning = (
+        _redact_text_with_secrets(raw_warning.strip(), tuple(secret_plan.values.values()))
+        if isinstance(raw_warning, str) and raw_warning.strip()
+        else ""
+    )
     warnings: list[str] = []
-    if yanked:
+    if server_warning:
+        warnings.append(server_warning)
+        print(f"warning: {server_warning}", file=sys.stderr)
+    elif yanked:
         reason_suffix = f": {yanked_reason}" if yanked_reason else ""
         warning_text = f"{resolved_ref.canonical} is yanked{reason_suffix}"
         warnings.append(warning_text)
         print(f"warning: {warning_text}", file=sys.stderr)
 
-    package_download = downloads.get("package")
     release_metadata: Mapping[str, Any] | None = None
     manifest_root: Path | None = None
 
@@ -5382,388 +5432,214 @@ def _pull_from_hub(
         scratch = Path(pull_tmp)
         manifest_obj: EnvPackageManifest | None = None
 
-        if isinstance(package_download, Mapping):
-            expected_package_digest = _validate_digest_field(
-                body.get("package_digest"),
-                label="package_digest",
-                required=True,
-            )
-            top_archive_sha = _validate_digest_field(
-                body.get("archive_sha256"),
-                label="archive_sha256",
-                required=False,
-            )
-            slot_archive_sha = _validate_digest_field(
-                package_download.get("sha256"),
-                label="downloads.package.sha256",
-                required=not bool(top_archive_sha),
-            )
-            if (
-                top_archive_sha
-                and slot_archive_sha
-                and not secrets.compare_digest(top_archive_sha, slot_archive_sha)
-            ):
-                raise HubError(
-                    "hub pull response has conflicting archive_sha256 values.",
-                    "refusing inconsistent digest metadata; try pulling again.",
-                    exit_code=EXIT_REJECTED,
-                    code="archive_sha256_mismatch",
-                )
-            expected_archive_sha = slot_archive_sha or top_archive_sha
-            package_url = _validate_download_url(
-                package_download.get("url"),
-                label="package",
-            )
-            tmp_archive = scratch / PACKAGE_ARCHIVE_FILENAME
-            verified_archive_sha = _download_signed_archive(
-                package_url,
-                tmp_archive,
-                expected_sha256=expected_archive_sha,
-                max_archive_bytes=max_archive_bytes,
-                label="package",
-            )
+        env_archive_path = scratch / "environment.tar.gz"
+        pub_archive_path = scratch / "public_suite.tar.gz"
+        verified_archive_sha = _download_signed_archive(
+            env_url,
+            env_archive_path,
+            expected_sha256=None,
+            max_archive_bytes=max_archive_bytes,
+            label="environment",
+        )
+        _download_signed_archive(
+            suite_url,
+            pub_archive_path,
+            expected_sha256=None,
+            max_archive_bytes=max_archive_bytes,
+            label="suite",
+        )
 
-            loaded = _read_verified_package(
-                tmp_archive,
-                expected_digest=expected_package_digest,
-                expected_archive_sha256=verified_archive_sha,
-                max_unpacked_bytes=max_unpacked_bytes,
-                max_archive_bytes=max_archive_bytes,
+        unpacked_budget = (
+            max_unpacked_bytes
+            if max_unpacked_bytes is not None
+            else MAX_UPLOAD_ARCHIVE_BYTES
+        )
+        env_entries = _read_tar_entries(
+            env_archive_path,
+            max_archive_bytes=max_archive_bytes,
+            max_unpacked_bytes=unpacked_budget,
+            label="environment",
+            require_gzip=True,
+            exit_code=EXIT_REJECTED,
+            invalid_code="package_integrity_error",
+        )
+        env_bytes_used = sum(len(content) for content in env_entries.values())
+        pub_entries = _read_tar_entries(
+            pub_archive_path,
+            max_archive_bytes=max_archive_bytes,
+            max_unpacked_bytes=max(0, unpacked_budget - env_bytes_used),
+            label="suite",
+            require_gzip=True,
+            exit_code=EXIT_REJECTED,
+            invalid_code="package_integrity_error",
+        )
+
+        verify_root = scratch / "verify_release_pair"
+        verify_env_dir = verify_root / "environment"
+        verify_suite_dir = verify_root / "suite"
+        _write_entries_to_directory(env_entries, verify_env_dir)
+        _write_entries_to_directory(pub_entries, verify_suite_dir)
+
+        verified_env = _verify_sealed_release_dir(
+            verify_env_dir,
+            ENVIRONMENT_MANIFEST,
+            expected_schema=ENVIRONMENT_RELEASE_SCHEMA,
+            is_suite=False,
+            exit_code=EXIT_REJECTED,
+        )
+        if not secrets.compare_digest(verified_env.digest, expected_env_digest):
+            raise HubError(
+                f"environment_digest mismatch: expected {expected_env_digest}, "
+                f"got {verified_env.digest}.",
+                "refusing corrupted or substituted environment release.",
                 exit_code=EXIT_REJECTED,
+                code="package_digest_mismatch",
             )
 
-            if (
-                loaded.manifest.handle != resolved_ref.handle
-                or loaded.manifest.package_name != resolved_ref.name
-                or loaded.manifest.version != resolved_ref.version
-            ):
-                raise HubError(
-                    f"pulled package manifest declares {loaded.manifest.ref.canonical!r}, "
-                    f"expected {resolved_ref.canonical!r}.",
-                    "refusing substituted package archive.",
-                    exit_code=EXIT_REJECTED,
-                    code="ref_mismatch",
-                )
-
-            unpacked_entries: dict[str, bytes] = dict(loaded.files)
-            unpacked_entries[LOCK_FILENAME] = serialize_lock(loaded.lock)
-            verified_package_digest = loaded.package_digest
-            manifest_obj = loaded.manifest
-            manifest_root = final_destination
-            record_pulled_package(
-                final_destination,
-                ref=resolved_ref.canonical,
-                handle=resolved_ref.handle,
-                name=resolved_ref.name,
-                version=resolved_ref.version,
-                package_digest=verified_package_digest,
-                archive_sha256=verified_archive_sha,
-                source=PullSource.HUB,
-                environment_digest=environment_digest,
-                public_suite_digest=public_suite_digest,
-                suite_digest=suite_digest,
-                locked=True,
-                ledger_path=ledger_path,
-                environ=environ,
-            )
-            files_unpacked = _commit_entries_atomically(
-                unpacked_entries,
-                raw_destination,
-                overwrite=overwrite,
-            )
-        else:
-            env_download = downloads.get("environment")
-            pub_suite_download = downloads.get("public_suite")
-            if not isinstance(env_download, Mapping) or not isinstance(pub_suite_download, Mapping):
-                raise HubError(
-                    "hub pull response must include either downloads.package or both "
-                    "downloads.environment and downloads.public_suite.",
-                    "verify server compatibility and try again.",
-                    exit_code=EXIT_REJECTED,
-                    code="invalid_response",
-                )
-
-            env_url = _validate_download_url(env_download.get("url"), label="environment")
-            env_archive_sha = _validate_digest_field(
-                env_download.get("sha256"),
-                label="downloads.environment.sha256",
-                required=True,
-            )
-            pub_url = _validate_download_url(pub_suite_download.get("url"), label="public_suite")
-            pub_archive_sha = _validate_digest_field(
-                pub_suite_download.get("sha256"),
-                label="downloads.public_suite.sha256",
-                required=True,
-            )
-
-            slot_env_digest = _validate_digest_field(
-                env_download.get("digest"),
-                label="downloads.environment.digest",
-                required=False,
-            )
-            if environment_digest and slot_env_digest and environment_digest != slot_env_digest:
-                raise HubError(
-                    "hub pull response has conflicting environment_digest values.",
-                    "refusing inconsistent digest metadata; try pulling again.",
-                    exit_code=EXIT_REJECTED,
-                    code="package_digest_mismatch",
-                )
-            expected_env_digest = environment_digest or slot_env_digest
-            if not expected_env_digest:
-                raise HubError(
-                    "hub pull response is missing required environment_digest.",
-                    "verify server compatibility and try again.",
-                    exit_code=EXIT_REJECTED,
-                    code="invalid_response",
-                )
-
-            slot_pub_digest = _validate_digest_field(
-                pub_suite_download.get("digest"),
-                label="downloads.public_suite.digest",
-                required=False,
-            )
-            if public_suite_digest and slot_pub_digest and public_suite_digest != slot_pub_digest:
-                raise HubError(
-                    "hub pull response has conflicting public_suite_digest values.",
-                    "refusing inconsistent digest metadata; try pulling again.",
-                    exit_code=EXIT_REJECTED,
-                    code="package_digest_mismatch",
-                )
-            expected_pub_digest = public_suite_digest or slot_pub_digest
-            if not expected_pub_digest:
-                raise HubError(
-                    "hub pull response is missing required public_suite_digest.",
-                    "verify server compatibility and try again.",
-                    exit_code=EXIT_REJECTED,
-                    code="invalid_response",
-                )
-
-            env_archive_path = scratch / "environment.tar.gz"
-            pub_archive_path = scratch / "public_suite.tar.gz"
-            verified_env_sha = _download_signed_archive(
-                env_url,
-                env_archive_path,
-                expected_sha256=env_archive_sha,
-                max_archive_bytes=max_archive_bytes,
-                label="environment",
-            )
-            _download_signed_archive(
-                pub_url,
-                pub_archive_path,
-                expected_sha256=pub_archive_sha,
-                max_archive_bytes=max_archive_bytes,
-                label="public_suite",
-            )
-
-            top_archive_sha = _validate_digest_field(
-                body.get("archive_sha256"),
-                label="archive_sha256",
-                required=False,
-            )
-            if top_archive_sha and not secrets.compare_digest(top_archive_sha, verified_env_sha):
-                raise HubError(
-                    "hub pull response archive_sha256 does not match verified environment archive.",
-                    "refusing inconsistent archive digest metadata; try pulling again.",
-                    exit_code=EXIT_REJECTED,
-                    code="archive_sha256_mismatch",
-                )
-            verified_archive_sha = verified_env_sha
-
-            unpacked_budget = (
-                max_unpacked_bytes
-                if max_unpacked_bytes is not None
-                else MAX_UPLOAD_ARCHIVE_BYTES
-            )
-            env_entries = _read_tar_entries(
-                env_archive_path,
-                max_archive_bytes=max_archive_bytes,
-                max_unpacked_bytes=unpacked_budget,
-                label="environment",
-                require_gzip=True,
+        verified_pub = _verify_sealed_release_dir(
+            verify_suite_dir,
+            SUITE_MANIFEST,
+            expected_schema=SUITE_RELEASE_SCHEMA,
+            is_suite=True,
+            exit_code=EXIT_REJECTED,
+        )
+        if not secrets.compare_digest(verified_pub.digest, expected_pub_digest):
+            raise HubError(
+                f"suite_digest mismatch: expected {expected_pub_digest}, "
+                f"got {verified_pub.digest}.",
+                "refusing corrupted or substituted public suite release.",
                 exit_code=EXIT_REJECTED,
-                invalid_code="package_integrity_error",
+                code="package_digest_mismatch",
             )
-            env_bytes_used = sum(len(content) for content in env_entries.values())
-            pub_entries = _read_tar_entries(
-                pub_archive_path,
-                max_archive_bytes=max_archive_bytes,
-                max_unpacked_bytes=max(0, unpacked_budget - env_bytes_used),
-                label="public_suite",
-                require_gzip=True,
+        if not secrets.compare_digest(verified_pub.environment_ref_digest, verified_env.digest):
+            raise HubError(
+                "public_suite release targets a different environment digest than downloaded.",
+                "refusing mismatched environment and public_suite pair.",
                 exit_code=EXIT_REJECTED,
-                invalid_code="package_integrity_error",
+                code="package_digest_mismatch",
             )
 
-            verify_root = scratch / "verify_release_pair"
-            verify_env_dir = verify_root / "environment"
-            verify_suite_dir = verify_root / "suite"
-            _write_entries_to_directory(env_entries, verify_env_dir)
-            _write_entries_to_directory(pub_entries, verify_suite_dir)
+        environment_digest = verified_env.digest
+        public_suite_digest = verified_pub.digest
+        suite_digest = verified_pub.digest
+        env_meta = verified_env.raw_manifest.get("metadata")
+        release_metadata = env_meta if isinstance(env_meta, Mapping) else None
 
-            verified_env = _verify_sealed_release_dir(
-                verify_env_dir,
-                ENVIRONMENT_MANIFEST,
-                expected_schema=ENVIRONMENT_RELEASE_SCHEMA,
-                is_suite=False,
-                exit_code=EXIT_REJECTED,
-            )
-            if not secrets.compare_digest(verified_env.digest, expected_env_digest):
-                raise HubError(
-                    f"environment_digest mismatch: expected {expected_env_digest}, "
-                    f"got {verified_env.digest}.",
-                    "refusing corrupted or substituted environment release.",
-                    exit_code=EXIT_REJECTED,
-                    code="package_digest_mismatch",
-                )
-
-            verified_pub = _verify_sealed_release_dir(
-                verify_suite_dir,
-                SUITE_MANIFEST,
-                expected_schema=SUITE_RELEASE_SCHEMA,
-                is_suite=True,
-                exit_code=EXIT_REJECTED,
-            )
-            if not secrets.compare_digest(verified_pub.digest, expected_pub_digest):
-                raise HubError(
-                    f"public_suite_digest mismatch: expected {expected_pub_digest}, "
-                    f"got {verified_pub.digest}.",
-                    "refusing corrupted or substituted public suite release.",
-                    exit_code=EXIT_REJECTED,
-                    code="package_digest_mismatch",
-                )
-            if not secrets.compare_digest(verified_pub.environment_ref_digest, verified_env.digest):
-                raise HubError(
-                    "public_suite release targets a different environment digest than downloaded.",
-                    "refusing mismatched environment and public_suite pair.",
-                    exit_code=EXIT_REJECTED,
-                    code="package_digest_mismatch",
-                )
-
-            environment_digest = verified_env.digest
-            public_suite_digest = verified_pub.digest
-            env_meta = verified_env.raw_manifest.get("metadata")
-            release_metadata = env_meta if isinstance(env_meta, Mapping) else None
-
-            if isinstance(release_metadata, Mapping):
-                meta_pkg_name = release_metadata.get("package_name")
-                if isinstance(meta_pkg_name, str) and meta_pkg_name.strip():
-                    if meta_pkg_name.strip() != resolved_ref.unversioned:
-                        raise HubError(
-                            f"environment manifest package_name {meta_pkg_name!r} does not match "
-                            f"{resolved_ref.unversioned!r}.",
-                            "refusing substituted environment release.",
-                            exit_code=EXIT_REJECTED,
-                            code="ref_mismatch",
-                        )
-                meta_pkg_version = release_metadata.get("package_version")
-                if isinstance(meta_pkg_version, str) and meta_pkg_version.strip():
-                    if meta_pkg_version.strip() != resolved_ref.version:
-                        raise HubError(
-                            f"environment manifest package_version {meta_pkg_version!r} does not match "
-                            f"{resolved_ref.version!r}.",
-                            "refusing substituted environment release.",
-                            exit_code=EXIT_REJECTED,
-                            code="version_mismatch",
-                        )
-
-            manifest_pkg_digest = _extract_manifest_package_digest(
-                verified_env.raw_manifest,
-                verified_pub.raw_manifest,
-                exit_code=EXIT_REJECTED,
-            )
-            response_pkg_digest = _validate_digest_field(
-                body.get("package_digest"),
-                label="package_digest",
-                required=False,
-            )
-            if response_pkg_digest:
-                if not manifest_pkg_digest or not secrets.compare_digest(
-                    response_pkg_digest, manifest_pkg_digest
-                ):
+        if isinstance(release_metadata, Mapping):
+            meta_pkg_name = release_metadata.get("package_name")
+            if isinstance(meta_pkg_name, str) and meta_pkg_name.strip():
+                if meta_pkg_name.strip() != resolved_ref.unversioned:
                     raise HubError(
-                        "hub pull response package_digest does not match verified release manifest metadata.",
-                        "refusing forged or inconsistent package_digest metadata.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_digest_mismatch",
-                    )
-                verified_package_digest = manifest_pkg_digest
-            elif manifest_pkg_digest:
-                verified_package_digest = manifest_pkg_digest
-            else:
-                verified_package_digest = _benchmark_release_digest(
-                    {
-                        "environment_digest": environment_digest,
-                        "public_suite_digest": public_suite_digest,
-                    }
-                )
-
-            embedded_pkg_dir = verify_env_dir / "world" / "package"
-            embedded_manifest_path = embedded_pkg_dir / MANIFEST_FILENAME
-            if embedded_manifest_path.exists() or embedded_manifest_path.is_symlink():
-                if embedded_manifest_path.is_symlink() or not embedded_manifest_path.is_file():
-                    raise HubError(
-                        f"embedded {MANIFEST_FILENAME} is not a regular file.",
-                        "refusing corrupted environment release.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_integrity_error",
-                    )
-                try:
-                    embedded_manifest = load_manifest(embedded_manifest_path)
-                except (ManifestError, ValidationError, OSError) as exc:
-                    raise HubError(
-                        f"invalid embedded {MANIFEST_FILENAME}: {exc}",
-                        "refusing corrupted environment release.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_integrity_error",
-                    ) from exc
-                if (
-                    embedded_manifest.handle != resolved_ref.handle
-                    or embedded_manifest.package_name != resolved_ref.name
-                    or embedded_manifest.version != resolved_ref.version
-                ):
-                    raise HubError(
-                        f"embedded package manifest declares {embedded_manifest.ref.canonical!r}, "
-                        f"expected {resolved_ref.canonical!r}.",
+                        f"environment manifest package_name {meta_pkg_name!r} does not match "
+                        f"{resolved_ref.unversioned!r}.",
                         "refusing substituted environment release.",
                         exit_code=EXIT_REJECTED,
                         code="ref_mismatch",
                     )
-                manifest_obj = embedded_manifest
+            meta_pkg_version = release_metadata.get("package_version")
+            if isinstance(meta_pkg_version, str) and meta_pkg_version.strip():
+                if meta_pkg_version.strip() != resolved_ref.version:
+                    raise HubError(
+                        f"environment manifest package_version {meta_pkg_version!r} does not match "
+                        f"{resolved_ref.version!r}.",
+                        "refusing substituted environment release.",
+                        exit_code=EXIT_REJECTED,
+                        code="version_mismatch",
+                    )
 
-            combined_entries: dict[str, bytes] = {}
-            for rel_path, content in env_entries.items():
-                combined_entries[f"environment/{rel_path}"] = content
-            for rel_path, content in pub_entries.items():
-                combined_entries[f"suite/{rel_path}"] = content
+        manifest_pkg_digest = _extract_manifest_package_digest(
+            verified_env.raw_manifest,
+            verified_pub.raw_manifest,
+            exit_code=EXIT_REJECTED,
+        )
+        if response_pkg_digest:
+            if not manifest_pkg_digest or not secrets.compare_digest(
+                response_pkg_digest, manifest_pkg_digest
+            ):
+                raise HubError(
+                    "hub pull response package_digest does not match verified release manifest metadata.",
+                    "refusing forged or inconsistent package_digest metadata.",
+                    exit_code=EXIT_REJECTED,
+                    code="package_digest_mismatch",
+                )
+            verified_package_digest = manifest_pkg_digest
+        elif manifest_pkg_digest:
+            verified_package_digest = manifest_pkg_digest
+        else:
+            verified_package_digest = _benchmark_release_digest(
+                {
+                    "environment_digest": environment_digest,
+                    "public_suite_digest": public_suite_digest,
+                }
+            )
 
-            record_pulled_package(
-                final_destination,
-                ref=resolved_ref.canonical,
-                handle=resolved_ref.handle,
-                name=resolved_ref.name,
-                version=resolved_ref.version,
-                package_digest=verified_package_digest,
-                archive_sha256=verified_archive_sha,
-                source=PullSource.HUB,
-                environment_digest=environment_digest,
-                public_suite_digest=public_suite_digest,
-                suite_digest=suite_digest,
-                locked=False,
-                staging_dir=verify_root,
-                ledger_path=ledger_path,
-                environ=environ,
-            )
-            files_unpacked = _commit_entries_atomically(
-                combined_entries,
-                raw_destination,
-                overwrite=overwrite,
-            )
+        embedded_pkg_dir = verify_env_dir / "world" / "package"
+        embedded_manifest_path = embedded_pkg_dir / MANIFEST_FILENAME
+        if embedded_manifest_path.exists() or embedded_manifest_path.is_symlink():
+            if embedded_manifest_path.is_symlink() or not embedded_manifest_path.is_file():
+                raise HubError(
+                    f"embedded {MANIFEST_FILENAME} is not a regular file.",
+                    "refusing corrupted environment release.",
+                    exit_code=EXIT_REJECTED,
+                    code="package_integrity_error",
+                )
+            try:
+                embedded_manifest = load_manifest(embedded_manifest_path)
+            except (ManifestError, ValidationError, OSError) as exc:
+                raise HubError(
+                    f"invalid embedded {MANIFEST_FILENAME}: {exc}",
+                    "refusing corrupted environment release.",
+                    exit_code=EXIT_REJECTED,
+                    code="package_integrity_error",
+                ) from exc
+            if (
+                embedded_manifest.handle != resolved_ref.handle
+                or embedded_manifest.package_name != resolved_ref.name
+                or embedded_manifest.version != resolved_ref.version
+            ):
+                raise HubError(
+                    f"embedded package manifest declares {embedded_manifest.ref.canonical!r}, "
+                    f"expected {resolved_ref.canonical!r}.",
+                    "refusing substituted environment release.",
+                    exit_code=EXIT_REJECTED,
+                    code="ref_mismatch",
+                )
+            manifest_obj = embedded_manifest
+
+        combined_entries: dict[str, bytes] = {}
+        for rel_path, content in env_entries.items():
+            combined_entries[f"environment/{rel_path}"] = content
+        for rel_path, content in pub_entries.items():
+            combined_entries[f"suite/{rel_path}"] = content
+
+        record_pulled_package(
+            final_destination,
+            ref=resolved_ref.canonical,
+            handle=resolved_ref.handle,
+            name=resolved_ref.name,
+            version=resolved_ref.version,
+            package_digest=verified_package_digest,
+            archive_sha256=verified_archive_sha,
+            source=PullSource.HUB,
+            environment_digest=environment_digest,
+            public_suite_digest=public_suite_digest,
+            suite_digest=suite_digest,
+            locked=False,
+            staging_dir=verify_root,
+            ledger_path=ledger_path,
+            environ=environ,
+        )
+        files_unpacked = _commit_entries_atomically(
+            combined_entries,
+            raw_destination,
+            overwrite=overwrite,
+        )
+        if manifest_obj is not None:
+            manifest_root = final_destination / "environment" / "world" / "package"
+        else:
+            manifest_obj = _load_manifest_if_present(final_destination)
             if manifest_obj is not None:
-                manifest_root = final_destination / "environment" / "world" / "package"
-            else:
-                manifest_obj = _load_manifest_if_present(final_destination)
-                if manifest_obj is not None:
-                    manifest_root = final_destination
+                manifest_root = final_destination
 
     license_package, license_data, license_notice = _extract_pull_licenses(
         manifest=manifest_obj,
