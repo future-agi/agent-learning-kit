@@ -1873,6 +1873,9 @@ def test_configure_authoring_credentials_strips_direct_names_from_env_and_keeps_
     monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
     monkeypatch.setenv(DIRECT_GATEWAY_URL_ENV, "https://stale-env.invalid")
     monkeypatch.setenv(DIRECT_GATEWAY_API_KEY_ENV, "stale-env-placeholder")
+    for name in ("AGENTCC_BASE_URL", "AGENTCC_API_KEY"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
     all_values, gateway_values = entrypoint.configure_authoring_credentials()
 
@@ -1922,7 +1925,8 @@ def test_start_model_route_resolves_backend_from_gateway_values_then_env_and_rew
             DIRECT_GATEWAY_URL_ENV,
             DIRECT_GATEWAY_API_KEY_ENV,
         ):
-            monkeypatch.delenv(name, raising=False)
+            monkeypatch.setenv(name, "")
+            monkeypatch.delenv(name)
 
         # File-only values (os.environ empty)
         route = entrypoint.start_model_route(

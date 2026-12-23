@@ -6189,6 +6189,35 @@ def _launcher_wrapped_script_index(parts: Sequence[str]) -> int | None:
 _SAFE_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 
 
+def _python_flag_cursor(tokens: Sequence[str], start: int = 1) -> int | None:
+    """Index of the first script or ``-m`` operand after Python interpreter flags."""
+    cursor = start
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        if token in {"-c", "--"}:
+            return None
+        if token == "-m" or (token.startswith("-m") and len(token) > 2):
+            return cursor
+        if token in _PYTHON_VALUE_FLAGS:
+            cursor += 2
+            continue
+        if any(
+            token.startswith(flag) and len(token) > len(flag)
+            for flag in _PYTHON_VALUE_FLAGS
+        ):
+            cursor += 1
+            continue
+        if (
+            token.startswith("-")
+            and len(token) > 1
+            and all(ch in _PYTHON_FLAGS for ch in token[1:])
+        ):
+            cursor += 1
+            continue
+        return cursor
+    return None
+
+
 def _python_bound_script_index(
     parts: Sequence[str], bound: list[dict[str, str]], folder: str
 ) -> int | None:
@@ -6213,30 +6242,14 @@ def _python_bound_script_index(
             cursor += 1
     if cursor >= len(parts) - 1 or not _INTERPRETER.fullmatch(Path(parts[cursor]).name):
         return None
-    cursor += 1
-    while cursor < len(parts):
-        token = parts[cursor]
-        if token == "-m" or token == "-c":
-            return None
-        if token in _PYTHON_VALUE_FLAGS:
-            cursor += 2
-            continue
-        if any(
-            token.startswith(flag) and len(token) > len(flag)
-            for flag in _PYTHON_VALUE_FLAGS
-        ):
-            cursor += 1
-            continue
-        if (
-            token.startswith("-")
-            and len(token) > 1
-            and all(ch in _PYTHON_FLAGS for ch in token[1:])
-        ):
-            cursor += 1
-            continue
-        if token.endswith(".py") and _bound_files([token], bound, folder):
-            return cursor
+    cursor = _python_flag_cursor(parts, cursor + 1)
+    if cursor is None:
         return None
+    token = parts[cursor]
+    if token == "-m" or token.startswith("-m"):
+        return None
+    if token.endswith(".py") and _bound_files([token], bound, folder):
+        return cursor
     return None
 
 

@@ -129,6 +129,49 @@ def test_a_start_file_outside_the_folder_or_through_a_link_is_never_named(
     assert start_file(source, "agents/a") is None
 
 
+def test_a_python_dockerfile_cmd_with_dash_m_names_the_module_file(tmp_path: Path) -> None:
+    source = _write(
+        tmp_path,
+        {
+            "agent/__init__.py": "",
+            "agent/graph.py": "from .tools import t\n",
+            "agent/tools.py": "t = 1\n",
+            "agent/server.py": "from .graph import t\n",
+            "Dockerfile": 'FROM python:3.12\nCMD ["python", "-m", "agent.server"]\n',
+        },
+    )
+
+    assert start_file(source, "") == "agent/server.py"
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "expected"),
+    [
+        ('FROM python:3.12\nCMD ["python3", "-u", "-m", "agent.server", "--port", "8080"]\n', "agent/server.py"),
+        ('FROM python:3.12\nCMD ["python3", "-magent.server"]\n', "agent/server.py"),
+        ('FROM python:3.12\nCMD ["uv", "run", "--no-sync", "python", "-m", "agent.server"]\n', "agent/server.py"),
+        ('FROM python:3.12\nCMD ["python", "-m", "agent"]\n', "agent/__main__.py"),
+        ('FROM python:3.12\nCMD ["python", "-m", "agent.missing"]\n', None),
+        ('FROM python:3.12\nCMD ["python", "-c", "import agent.server"]\n', None),
+        ('FROM python:3.12\nCMD ["python", "-m", "../outside"]\n', None),
+    ],
+)
+def test_a_python_module_start_command_resolves_only_valid_in_repo_modules(
+    tmp_path: Path, dockerfile: str, expected: str | None
+) -> None:
+    source = _write(
+        tmp_path,
+        {
+            "agent/__init__.py": "",
+            "agent/__main__.py": "print('main')\n",
+            "agent/server.py": "print('server')\n",
+            "Dockerfile": dockerfile,
+        },
+    )
+
+    assert start_file(source, "") == expected
+
+
 def test_a_python_procfile_web_line_names_the_entry(tmp_path: Path) -> None:
     source = _write(
         tmp_path,
