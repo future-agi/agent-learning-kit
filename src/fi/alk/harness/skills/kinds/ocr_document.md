@@ -35,7 +35,7 @@ An `ocr_document` environment flows through the **unified design → scenario �
 
 5. **Materialize and verify quality gates.**
    - Optionally iterate on custom HTML or mutation parameters with `preview_materialization`.
-   - Prefer **`materialize_batch`** to render your planned scenarios in a single pooled Chromium call (or `materialize_scenario` for individual additions/repairs).
+   - Prefer **`materialize_batch`** to render your planned scenarios in a pooled Chromium call (or `materialize_scenario` for individual additions/repairs). When authoring `custom_html` documents, keep each `materialize_batch` call to **2–4 scenarios per turn** so the tool-call payload stays compact and finishes well within LLM gateway timeouts.
    - Every scenario must pass its quality gates (`quality.passed == true`). If a scenario fails (e.g. >80% destruction or missing `data-gt`), adjust the mutation parameters or HTML and re-materialize.
    - **Held-out split isolation (INV-2):** include both `"train"` and `"test"` scenarios; never request, guess, or print raw `test`-split ground truth in chat or scenario descriptions.
 

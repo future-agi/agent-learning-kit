@@ -31,7 +31,7 @@ A `multimodal_vqa` environment flows through the **unified design → scenario �
    - Define explicit sub-goals for answer accuracy, numeric tolerance, bbox IoU, and element grounding.
 
 5. **Materialize and verify quality gates.**
-   - Optionally iterate with `preview_materialization`, then render your planned scenarios in one pooled Chromium call using **`materialize_batch`** (or `materialize_scenario` for individual additions/repairs).
+   - Optionally iterate with `preview_materialization`, then render your planned scenarios in pooled Chromium calls using **`materialize_batch`** (keep custom HTML/SVG calls to **2–4 scenarios per batch** so each turn finishes well within LLM gateway timeouts) or `materialize_scenario` for individual additions/repairs.
    - Verify `quality.passed == true` for every scenario; if visual occlusion or missing `data-gt` fails a gate, revise the directive and re-materialize.
    - **Held-out split isolation (INV-2):** include both `"train"` and `"test"` scenarios; never leak raw `test`-split answers or target coordinates into `brief`, `scenario.json`, or chat messages.
 
