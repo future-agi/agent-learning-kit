@@ -896,9 +896,7 @@ class _DelegatingStub(_MessagesStub):
             n = len(_DelegatingStub.served_by)
             call = sum(1 for each in _DelegatingStub.served_by if each != "other")
             messages = request.get("messages") or []
-            earlier = sum(
-                1 for message in messages if message.get("role") == "assistant"
-            )
+            earlier = sum(1 for message in messages if message.get("role") == "assistant")
             _DelegatingStub.seen.append((who, earlier, _DelegatingStub.running))
             if who == "reader":
                 _DelegatingStub.running += 1
@@ -1071,9 +1069,7 @@ def _read_against_the_stub(
     monkeypatch.setattr(harness_session, "resolve", lambda *a, **k: ClaudeBackend())
     source = tmp_path / "source"
     source.mkdir()
-    (source / "agent.py").write_text(
-        "def add(a, b):\n    return a + b\n", encoding="utf-8"
-    )
+    (source / "agent.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     job = tmp_path / "job.json"
     job.write_text(
         json.dumps(
