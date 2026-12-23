@@ -164,6 +164,10 @@ class VisualMaterializationSpec(BaseModel):
     ] = "charts"
     chart_type: str | None = None
     screen_type: str | None = None
+    title: str | None = None
+    data: dict[str, Any] | None = None
+    layout_variant: str | None = None
+    qa_tasks: list[dict[str, Any]] | None = None
     qa_types: list[str] | None = None
     ui_task_types: list[str] | None = None
     difficulty: SynthDifficulty = "medium"
@@ -213,7 +217,7 @@ class ProceduralTaskMaterializationSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     domain: Literal["portsim", "airops", "wordle", "cards", "card_arithmetic"] = "portsim"
-    difficulty_tier: Literal["easy", "medium", "hard"] = "medium"
+    difficulty_tier: Literal["easy", "medium", "hard", "mixed"] = "medium"
     parameters: dict[str, Any] = Field(default_factory=dict)
     operational_brief: str | None = None
     task_id: str | None = None
