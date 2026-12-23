@@ -2325,6 +2325,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         _READS + " (writes the not-applicable invariants file)",
     ),
+    (
+        "fi.alk.harness.source_data_invariants",
+        "author_invariants",
+        "_purge_world_batches",
+    ): (
+        1,
+        _READS
+        + " (deletes stale invariant batch JSON files under world/ before retrying review, not the contract)",
+    ),
     # Copies: each carries the authoring contract.json, already cleaned, into a bundle.
     ("fi.alk.harness.bundle", "export_session_bundle", "Path.replace"): (1, _COPIES),
     (
