@@ -1766,6 +1766,79 @@ def test_secrets_scrubbed_from_error_bodies_headers_and_logs(
             assert route.local_token not in all_output
 
 
+@pytest.mark.parametrize("error_kind", ["timeout", "oserror"])
+def test_gateway_transport_error_messages_scrub_all_route_secrets(
+    error_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Quotes exercise pre-JSON scrubbing because json.dumps escapes them before _send_json runs.
+    gateway_key = 'direct-gateway-"placeholder"-alpha'
+    backend_key = 'backend-route-"placeholder"-beta'
+    orig_getresponse = http.client.HTTPConnection.getresponse
+    gw_responses = 0
+
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _read_remaining_body(conn, head)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 200, "OK", b'{"object":"list","data":[]}')
+
+    with (
+        _RawGatewayStub(on_request=on_request, on_models=on_models) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, gateway_key, be.url, backend_key) as route:
+            leaked_detail = f"gw={gateway_key} be={backend_key} tok={route.local_token}"
+
+            def failing_getresponse(
+                self: http.client.HTTPConnection, *args: Any, **kwargs: Any
+            ) -> http.client.HTTPResponse:
+                nonlocal gw_responses
+                if self.port == gw.port:
+                    gw_responses += 1
+                    if gw_responses == 1:
+                        if error_kind == "timeout":
+                            raise TimeoutError(leaked_detail)
+                        raise OSError(leaked_detail)
+                return orig_getresponse(self, *args, **kwargs)
+
+            monkeypatch.setattr(
+                http.client.HTTPConnection, "getresponse", failing_getresponse
+            )
+
+            status, _, data, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=b'{"call":1}',
+            )
+
+            expected_status = 504 if error_kind == "timeout" else 502
+            expected_code = (
+                "upstream_timeout" if error_kind == "timeout" else "upstream_error"
+            )
+            assert status == expected_status
+            parsed = json.loads(data)
+            assert parsed["error"]["code"] == expected_code
+            message = parsed["error"]["message"]
+            assert "***" in message
+            for secret in (gateway_key, backend_key, route.local_token):
+                assert secret not in message
+                assert secret.encode("utf-8") not in data
+            assert route.using_backend is False
+            assert len(be.calls) == 0
+            assert gw.models_check_count == (0 if error_kind == "timeout" else 1)
+
+
 # -- Entrypoint wiring tests ---------------------------------------------------------------------
 
 
@@ -2997,6 +3070,65 @@ def test_send_failed_refused_and_backend_401_returns_no_retry_401_without_moving
             assert len(be.calls) == 2
 
 
+def test_moved_reading_after_refused_key_check_does_not_mark_later_backend_401_no_retry() -> (
+    None
+):
+    payload = _large_body()
+    be_statuses = [200, 401]
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    def be_reply(_h: Any, _c: Any, idx: int) -> StubResponse:
+        status = be_statuses[min(idx - 1, len(be_statuses) - 1)]
+        if status == 401:
+            return _error_response(401, "invalid_api_key", "be-401")
+        return StubResponse(status=200, body=b'{"route":"be"}')
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+        ) as gw,
+        StubServer(be_reply, base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            status1, _, data1, _ = _request(
+                route.base_url, token=route.local_token, body=payload, timeout=15.0
+            )
+            assert status1 == 200
+            assert data1 == b'{"route":"be"}'
+            assert route.using_backend is True
+            assert gw.call_count == 1
+            assert gw.models_check_count == 1
+            assert len(be.calls) == 1
+
+            status2, headers2, data2, _ = _request(
+                route.base_url, token=route.local_token, body=b'{"follow_up":true}'
+            )
+            assert status2 == 401
+            assert b"be-401" in data2
+            assert "x-should-retry" not in headers2
+            assert route.using_backend is True
+            assert gw.call_count == 1
+            assert gw.models_check_count == 1
+            assert len(be.calls) == 2
+
+
 @pytest.mark.parametrize(
     "check_case",
     [
@@ -4219,6 +4351,154 @@ def test_key_check_timeouts_clamp_to_shorter_route_timeouts(
                 release.set()
 
 
+def test_key_check_own_read_timeout_bounds_hanging_check_below_route_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    observed_open_args: list[tuple[float | None, float | None]] = []
+
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _read_remaining_body(conn, head)
+
+    def on_models(
+        _conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        release.wait(timeout=10.0)
+
+    with (
+        _RawGatewayStub(on_request=on_request, on_models=on_models) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            connect_timeout=5.0,
+            read_timeout=5.0,
+            key_check_connect_timeout=5.0,
+            key_check_read_timeout=0.25,
+        ) as route:
+            orig_open = route._open_upstream
+
+            def spy_open(
+                target: Any,
+                *,
+                connect_timeout: float | None = None,
+                read_timeout: float | None = None,
+            ) -> http.client.HTTPConnection:
+                if connect_timeout is not None or read_timeout is not None:
+                    observed_open_args.append((connect_timeout, read_timeout))
+                return orig_open(
+                    target,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                )
+
+            monkeypatch.setattr(route, "_open_upstream", spy_open)
+            try:
+                started = time.monotonic()
+                status, _, _, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=b'{"call":1}',
+                    timeout=10.0,
+                )
+                elapsed = time.monotonic() - started
+                assert status == 502
+                assert elapsed < 2.0
+                assert gw.models_check_count == 1
+                assert len(be.calls) == 0
+                assert route.using_backend is False
+                assert observed_open_args == [(5.0, 0.25)]
+            finally:
+                release.set()
+
+
+def test_key_check_own_connect_timeout_bounds_hanging_check_below_route_connect_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server_ctx, client_ctx = _self_signed_tls_contexts(tmp_path)
+    release = threading.Event()
+    connect_lock = threading.Lock()
+    check_connects = 0
+    observed_conn_timeouts: list[float | None] = []
+    orig_connect = http.client.HTTPSConnection.connect
+
+    def on_raw(
+        _conn: socket.socket,
+        raw_conn: socket.socket,
+        conn_idx: int,
+    ) -> None:
+        nonlocal check_connects
+        if conn_idx == 1:
+            tls_conn = server_ctx.wrap_socket(raw_conn, server_side=True)
+            try:
+                tls_conn.settimeout(5.0)
+                head = _read_http_head(tls_conn)
+                if head is not None:
+                    _read_remaining_body(tls_conn, head)
+            finally:
+                tls_conn.close()
+            return
+        with connect_lock:
+            check_connects += 1
+        release.wait(timeout=10.0)
+
+    with (
+        _RawGatewayStub(on_raw_connection=on_raw) as gw,
+        StubServer(
+            base_path="/simulate/api/agent-reading-model",
+            ssl_context=server_ctx,
+        ) as be,
+    ):
+
+        def spy_connect(self: http.client.HTTPSConnection) -> None:
+            if self.port == gw.port:
+                observed_conn_timeouts.append(self.timeout)
+            return orig_connect(self)
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", spy_connect)
+
+        with ModelRoute(
+            f"https://127.0.0.1:{gw.port}",
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            connect_timeout=5.0,
+            read_timeout=5.0,
+            key_check_connect_timeout=0.25,
+            key_check_read_timeout=5.0,
+            ssl_context=client_ctx,
+        ) as route:
+            try:
+                started = time.monotonic()
+                status, _, _, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=b'{"call":1}',
+                    timeout=10.0,
+                )
+                elapsed = time.monotonic() - started
+                assert status == 502
+                assert elapsed < 2.0
+                assert check_connects == 1
+                assert len(be.calls) == 0
+                assert route.using_backend is False
+                assert observed_conn_timeouts == [5.0, 0.25]
+            finally:
+                release.set()
+
+
 def test_key_check_200_with_huge_body_returns_promptly_without_reading_body() -> None:
     payload = _large_body()
     release = threading.Event()
@@ -4340,6 +4620,93 @@ def test_large_body_healthy_200_over_tls_completes_under_backpressure(
             assert json.loads(data) == {"len": len(payload), "sha256": expected_sha}
             assert received == {"len": len(payload), "sha256": expected_sha}
             assert route.using_backend is False
+            assert len(be.calls) == 0
+
+
+@pytest.mark.parametrize("use_tls", [False, True], ids=["plain_http", "tls"])
+def test_slow_healthy_upload_exceeding_send_timeout_completes_via_sliced_writes(
+    use_tls: bool,
+    tmp_path: Path,
+) -> None:
+    server_ctx, client_ctx = (
+        _self_signed_tls_contexts(tmp_path) if use_tls else (None, None)
+    )
+    payload = _large_body()
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    received: dict[str, Any] = {}
+
+    def slow_reader(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        content_length = int(head.headers["content-length"])
+        hasher = hashlib.sha256()
+        hasher.update(head.rest)
+        read_total = len(head.rest)
+        next_pause_at = 65536
+        while read_total < content_length:
+            piece = conn.recv(min(16384, content_length - read_total))
+            if not piece:
+                return
+            hasher.update(piece)
+            read_total += len(piece)
+            if read_total >= next_pause_at and read_total < content_length:
+                time.sleep(0.025)
+                next_pause_at = ((read_total // 65536) + 1) * 65536
+        received["len"] = read_total
+        received["sha256"] = hasher.hexdigest()
+        _write_raw_response(
+            conn,
+            200,
+            "OK",
+            json.dumps(received).encode("utf-8"),
+        )
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 200, "OK", b'{"object":"list","data":[]}')
+
+    with (
+        _RawGatewayStub(
+            on_request=slow_reader,
+            on_models=on_models,
+            ssl_context=server_ctx,
+            rcvbuf=16384,
+        ) as gw,
+        StubServer(
+            base_path="/simulate/api/agent-reading-model",
+            ssl_context=server_ctx,
+        ) as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            send_timeout=0.5,
+            read_timeout=15.0,
+            ssl_context=client_ctx,
+        ) as route:
+            started = time.monotonic()
+            status, _, data, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=payload,
+                timeout=20.0,
+            )
+            elapsed = time.monotonic() - started
+            assert elapsed > 0.5
+            assert status == 200
+            assert json.loads(data) == {"len": len(payload), "sha256": expected_sha}
+            assert received == {"len": len(payload), "sha256": expected_sha}
+            assert route.using_backend is False
+            assert gw.models_check_count == 0
             assert len(be.calls) == 0
 
 
