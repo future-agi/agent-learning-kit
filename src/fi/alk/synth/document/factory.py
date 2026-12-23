@@ -16,6 +16,11 @@ from ...harness.corpora.manifest import MAX_BLIND_TASKS, RenderPolicy
 from ...harness.corpora.verdict import PredictionRecord, document_fields_verifier
 from ...harness.page_render import PageRenderError
 from ...harness.terminal_verdict import Status
+from ..materialize import (
+    DocumentMaterializationSpec,
+    MaterializationResult,
+    compute_materialization_digest,
+)
 from ..quality import QualityGateResult, QualityStats, run_with_rejection_sampling
 from ..rows import DEFAULT_SYNTH_MAX_ROW_GROUP_BYTES, SynthRow, plan_doc_splits, write_synth_parquet
 from ..seal import SealedSyntheticCorpus, seal_synthetic_corpus
@@ -24,17 +29,31 @@ from ._pools import (
     is_indic_language,
     normalize_language_code,
     resolve_domain_families,
+    script_for_language,
 )
-from .degrade import VALID_SCAN_PROFILES, DegradedDocument, degrade_document
+from .degrade import (
+    VALID_SCAN_PROFILES,
+    DegradedDocument,
+    check_destructive_occlusion_budget,
+    degrade_document,
+)
 from .render import (
     RenderedDocument,
+    check_font_cmap_coverage,
+    check_gt_visibility_and_bounds,
+    check_non_blank_render,
+    check_zero_overflow,
     extract_fields_from_gt,
     extract_layout_regions_from_gt,
     extract_page_text_from_gt,
     make_document_quality_gate,
     render_document_html,
 )
-from .templates import RenderedTemplateSpec, build_document_template
+from .templates import (
+    RenderedTemplateSpec,
+    build_document_template,
+    prepare_custom_document_html,
+)
 
 GENERATOR_VERSION = "document_factory.v1"
 VALID_TASK_FAMILIES: tuple[str, ...] = ("fields", "page_ocr", "layout", "latex")
@@ -563,6 +582,363 @@ def build_document_corpus(
         )
 
 
+def _run_document_gates_detailed(
+    rendered: RenderedDocument,
+    degraded: DegradedDocument,
+    *,
+    font_paths: Sequence[str] | None,
+    max_destroyed_fraction: float,
+    task_family: str,
+    template_spec: RenderedTemplateSpec | None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Run all document quality gates and return ``(all_passed, gate_results_list)``."""
+    gates: list[tuple[str, QualityGateResult]] = [
+        ("non_blank_render", check_non_blank_render(rendered)),
+        ("zero_overflow", check_zero_overflow(rendered)),
+        ("gt_visibility_and_bounds", check_gt_visibility_and_bounds(rendered)),
+        ("font_cmap_coverage", check_font_cmap_coverage(rendered, font_paths=font_paths)),
+        (
+            "destructive_occlusion_budget",
+            check_destructive_occlusion_budget(
+                degraded, max_destroyed_fraction=max_destroyed_fraction
+            ),
+        ),
+    ]
+    # Verify non-empty surviving payload for the chosen task family.
+    if task_family == "fields":
+        surviving_fields, _ = extract_fields_from_gt(degraded.surviving_elements)
+        if not surviving_fields and not degraded.occluded_fields:
+            gates.append(("fields_present", QualityGateResult.reject("no_surviving_fields")))
+        else:
+            gates.append(
+                (
+                    "fields_present",
+                    QualityGateResult.ok(
+                        surviving_fields=len(surviving_fields),
+                        occluded_fields=len(degraded.occluded_fields),
+                    ),
+                )
+            )
+    elif task_family == "page_ocr":
+        page_text = extract_page_text_from_gt(degraded.surviving_elements)
+        if not page_text.strip():
+            gates.append(("page_ocr_non_empty", QualityGateResult.reject("empty_page_ocr_text")))
+        else:
+            gates.append(("page_ocr_non_empty", QualityGateResult.ok(chars=len(page_text))))
+    elif task_family == "layout":
+        regions = extract_layout_regions_from_gt(
+            degraded.surviving_elements,
+            width=degraded.image_width,
+            height=degraded.image_height,
+        )
+        if not regions:
+            gates.append(("layout_regions_present", QualityGateResult.reject("no_surviving_layout_regions")))
+        else:
+            gates.append(("layout_regions_present", QualityGateResult.ok(regions=len(regions))))
+    elif task_family == "latex" and template_spec is not None and template_spec.family == "latex_sheet":
+        formula_el = next((el for el in degraded.surviving_elements if el.role == "formula"), None)
+        if formula_el is None or not template_spec.latex_expressions:
+            gates.append(("latex_formula_present", QualityGateResult.reject("formula_occluded_or_missing")))
+        else:
+            gates.append(("latex_formula_present", QualityGateResult.ok()))
+
+    gate_results = [
+        {
+            "gate": name,
+            "passed": res.passed,
+            "reason": res.reason,
+            "metrics": dict(res.metrics),
+        }
+        for name, res in gates
+    ]
+    return all(r["passed"] for r in gate_results), gate_results
+
+
+def materialize_document(
+    spec: DocumentMaterializationSpec | Mapping[str, Any],
+    *,
+    seed: int,
+    split: str = "train",
+    renderer: Any = None,
+) -> MaterializationResult:
+    """Materialize a single OCR/document scenario into PNG bytes, DOM-derived GT, quality, and digest.
+
+    Supports both built-in families (8 templates + ``field_overrides`` + ``field_schema`` +
+    ``language`` + ``template_variant``) and arbitrary ``custom_html`` with ``data-gt`` elements.
+    """
+    parsed = (
+        spec
+        if isinstance(spec, DocumentMaterializationSpec)
+        else DocumentMaterializationSpec.model_validate(spec)
+    )
+    eff_split = str(split or "train").strip().lower() or "train"
+    if eff_split in ("val", "dev"):
+        eff_split = "validation"
+
+    lang = normalize_language_code(parsed.language)
+    font_paths_tuple = tuple(str(p) for p in parsed.font_paths if str(p).strip())
+    mutation_dicts = [m.to_op_dict() for m in parsed.mutations]
+
+    # Resolve profile: default "clean" unless specified on spec. Any scan profile included in
+    # ``mutations`` (e.g. ``{"op": "office_scan"}``) is expanded directly by image_perturb.
+    profile = parsed.perturb_profile.strip().lower() or "clean"
+    if profile not in VALID_SCAN_PROFILES:
+        raise ValueError(
+            f"unknown perturb_profile {parsed.perturb_profile!r}; expected one of {VALID_SCAN_PROFILES}"
+        )
+
+    is_custom = bool(parsed.custom_html and parsed.custom_html.strip())
+    if is_custom:
+        doc_family = parsed.family.strip().lower() or "custom"
+    else:
+        resolved_families = resolve_domain_families(parsed.family)
+        doc_family = resolved_families[0]
+        if doc_family == "indic_letter" and not is_indic_language(lang):
+            lang = "hi"
+
+    last_result: MaterializationResult | None = None
+    attempts = 1 if is_custom else max(1, int(parsed.max_retries) + 1)
+
+    for attempt in range(attempts):
+        attempt_seed = int(seed) + attempt
+        tmpl_spec: RenderedTemplateSpec | None = None
+        if is_custom:
+            assert parsed.custom_html is not None
+            html_doc, eff_fonts = prepare_custom_document_html(
+                parsed.custom_html,
+                split=eff_split,
+                language=lang,
+                font_paths=font_paths_tuple,
+            )
+            eff_w = int(parsed.width)
+            eff_h = int(parsed.height)
+            eff_script = script_for_language(lang)
+            eff_variant = "custom_html"
+            eff_diff = parsed.difficulty
+        else:
+            diff_rng = random.Random(attempt_seed ^ 0x5A5A5A5A)
+            doc_diff = (
+                parsed.difficulty
+                if parsed.difficulty in ("easy", "medium", "hard")
+                else diff_rng.choice(("easy", "medium", "hard"))
+            )
+            tmpl_spec = build_document_template(
+                family=doc_family,
+                split=eff_split,
+                seed=attempt_seed,
+                language=lang,
+                difficulty=doc_diff,
+                field_schema=parsed.field_schema or None,
+                katex_dir=parsed.katex_dir,
+                font_paths=font_paths_tuple,
+                template_variant=parsed.template_variant,
+                field_overrides=parsed.field_overrides or None,
+            )
+            html_doc = tmpl_spec.html
+            eff_w = tmpl_spec.width
+            eff_h = tmpl_spec.height
+            eff_fonts = tmpl_spec.font_paths
+            eff_script = tmpl_spec.script
+            eff_variant = tmpl_spec.variant
+            eff_diff = tmpl_spec.difficulty
+            lang = tmpl_spec.language
+
+        try:
+            rendered = render_document_html(
+                html_doc,
+                width=eff_w,
+                height=eff_h,
+                seed=attempt_seed & 0xFFFFFFFF,
+                template_family=doc_family,
+                template_variant=eff_variant,
+                font_paths=eff_fonts,
+                deadline_seconds=float(parsed.deadline_seconds),
+                renderer=renderer,
+            )
+        except PageRenderError as exc:
+            gate_results = [
+                {
+                    "gate": "chromium_render",
+                    "passed": False,
+                    "reason": "page_render_error",
+                    "metrics": {"detail": str(exc)},
+                }
+            ]
+            gt_err: dict[str, Any] = {
+                "fields": {},
+                "page_text": "",
+                "occluded_fields": [],
+                "field_metadata": {},
+                "mutations_applied": [],
+                "verifier_id": "document_fields.v1",
+            }
+            prompt_err = parsed.prompt or f"Extract fields from this {doc_family} document."
+            last_result = MaterializationResult(
+                media_kind="image",
+                media_mime="image/png",
+                media_bytes=b"",
+                sample_rate=None,
+                ground_truth=gt_err,
+                prompt=prompt_err,
+                verifier_id="document_fields.v1",
+                quality={"passed": False, "gate_results": gate_results},
+                digest=compute_materialization_digest(
+                    media_kind="image",
+                    media_mime="image/png",
+                    media_bytes=b"",
+                    sample_rate=None,
+                    ground_truth=gt_err,
+                    prompt=prompt_err,
+                    verifier_id="document_fields.v1",
+                ),
+                metadata={
+                    "family": doc_family,
+                    "template_variant": eff_variant,
+                    "split": eff_split,
+                    "language": lang,
+                    "script": eff_script,
+                    "seed": attempt_seed,
+                    "attempt": attempt,
+                },
+            )
+            continue
+
+        degraded = degrade_document(
+            rendered,
+            profile=profile,
+            extra_operators=mutation_dicts or None,
+            seed=(attempt_seed ^ 0x9E3779B9) & 0xFFFFFFFF,
+        )
+
+        # Determine primary task family.
+        if parsed.task_family is not None:
+            task_family = parsed.task_family
+        elif is_custom:
+            has_fields = any(el.role == "field" for el in rendered.gt_elements)
+            task_family = "fields" if has_fields else "page_ocr"
+        else:
+            task_family = default_task_families_for_domain(doc_family, (lang,))[0]
+
+        passed, gate_results = _run_document_gates_detailed(
+            rendered,
+            degraded,
+            font_paths=font_paths_tuple or None,
+            max_destroyed_fraction=float(parsed.max_destroyed_fraction),
+            task_family=task_family,
+            template_spec=tmpl_spec,
+        )
+
+        surviving_fields, field_types = extract_fields_from_gt(degraded.surviving_elements)
+        # Destructive-occlusion GT contract (INV-3): occluded fields are explicitly ``None``
+        # so evaluators test unreadable/manual-review detection and NEVER hallucinated text.
+        fields_gt: dict[str, Any] = dict(surviving_fields)
+        for occ_key in degraded.occluded_fields:
+            fields_gt[occ_key] = None
+            if occ_key not in field_types:
+                orig_el = next((el for el in rendered.gt_elements if el.key == occ_key), None)
+                if orig_el is not None:
+                    field_types[occ_key] = orig_el.field_type
+
+        page_text = extract_page_text_from_gt(degraded.surviving_elements)
+        layout_regions = extract_layout_regions_from_gt(
+            degraded.surviving_elements,
+            width=degraded.image_width,
+            height=degraded.image_height,
+        )
+
+        is_indic = doc_family == "indic_letter" or is_indic_language(lang)
+        if task_family == "fields":
+            verifier_id = (
+                "document_fields_with_damage.v1"
+                if degraded.occluded_fields
+                else "document_fields.v1"
+            )
+            key_list = ", ".join(sorted(fields_gt.keys()))
+            default_prompt = (
+                f"Extract the following fields from this {doc_family.replace('_', ' ')} "
+                f"image and return a single JSON object with exact keys: {key_list}."
+            )
+            if degraded.occluded_fields:
+                default_prompt += " Report null for any field that is torn off, redacted, or unreadable."
+        elif task_family == "layout":
+            verifier_id = "layout_detection.v1"
+            default_prompt = (
+                f"Detect all document layout regions on this {degraded.image_width}x{degraded.image_height} "
+                'page. Return a JSON array of objects with keys "label" and "bbox" ([x0, y0, x1, y1]).'
+            )
+        elif task_family == "latex":
+            verifier_id = "latex_ocr_cer.v1"
+            default_prompt = "Transcribe the displayed mathematical equation into canonical LaTeX."
+        else:
+            verifier_id = "multilingual_ocr.v1" if is_indic else "ocr_cer.v1"
+            default_prompt = (
+                f"Transcribe all visible text on this {doc_family.replace('_', ' ')} "
+                "document page in reading order."
+            )
+
+        prompt = parsed.prompt if parsed.prompt else default_prompt
+        ground_truth: dict[str, Any] = {
+            "fields": fields_gt,
+            "field_types": field_types,
+            "page_text": page_text,
+            "layout_regions": layout_regions,
+            "occluded_fields": list(degraded.occluded_fields),
+            "dropped_keys": list(degraded.dropped_keys),
+            "field_metadata": dict(degraded.field_metadata),
+            "mutations_applied": list(degraded.operators_applied),
+            "verifier_id": verifier_id,
+        }
+        if tmpl_spec is not None and tmpl_spec.latex_expressions:
+            ground_truth["latex"] = tmpl_spec.latex_expressions[0]
+
+        digest = compute_materialization_digest(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=degraded.png_bytes,
+            sample_rate=None,
+            ground_truth=ground_truth,
+            prompt=prompt,
+            verifier_id=verifier_id,
+        )
+
+        result = MaterializationResult(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=degraded.png_bytes,
+            sample_rate=None,
+            ground_truth=ground_truth,
+            prompt=prompt,
+            verifier_id=verifier_id,
+            quality={"passed": passed, "gate_results": gate_results},
+            digest=digest,
+            metadata={
+                "family": doc_family,
+                "task_family": task_family,
+                "template_variant": eff_variant,
+                "difficulty": eff_diff,
+                "split": eff_split,
+                "language": lang,
+                "script": eff_script,
+                "perturb_profile": profile,
+                "image_width": degraded.image_width,
+                "image_height": degraded.image_height,
+                "destroyed_fraction": degraded.destroyed_fraction,
+                "occlusion_fractions": dict(degraded.occlusion_fractions),
+                "seed": attempt_seed,
+                "attempt": attempt,
+            },
+        )
+        last_result = result
+        if passed:
+            return result
+        # Do not retry deterministic excessive GT destruction caused by caller's requested mutation.
+        if any(g["reason"] == "excessive_gt_destruction" for g in gate_results):
+            return result
+
+    assert last_result is not None
+    return last_result
+
+
 __all__ = [
     "GENERATOR_VERSION",
     "VALID_TASK_FAMILIES",
@@ -570,4 +946,5 @@ __all__ = [
     "build_document_corpus",
     "default_task_families_for_domain",
     "generate_document_rows",
+    "materialize_document",
 ]

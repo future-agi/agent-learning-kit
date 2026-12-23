@@ -15,6 +15,11 @@ from typing import Any
 
 from ...bench.tau_world_sealing import unpack_executable_benchmark_release
 from ...harness.corpora.manifest import canonical_json_bytes
+from ..materialize import (
+    MaterializationResult,
+    ProceduralTaskMaterializationSpec,
+    compute_materialization_digest,
+)
 from ..quality import QualityStats
 from ..rows import VALID_SPLITS, plan_doc_splits
 from ..seal import seal_procedural_bundle
@@ -390,6 +395,383 @@ def build_procedural_env(
     )
 
 
+def materialize_task(
+    spec: ProceduralTaskMaterializationSpec | Mapping[str, Any],
+    *,
+    seed: int,
+    split: str = "train",
+) -> MaterializationResult:
+    """Materialize a single certified procedural task (portsim, airops, wordle, or cards).
+
+    Produces a deterministic task instance, runs the domain's exact solver/certificate
+    verifier (CP-SAT / HiGHS / greedy Wordle / rational Cards solver), and returns a
+    :class:`MaterializationResult` with ``media_kind='none'`` and ``sha256:...`` digest.
+    """
+    parsed = (
+        spec
+        if isinstance(spec, ProceduralTaskMaterializationSpec)
+        else ProceduralTaskMaterializationSpec.model_validate(spec)
+    )
+    eff_split = str(split or "train").strip().lower() or "train"
+    if eff_split in ("val", "dev"):
+        eff_split = "validation"
+
+    domain = parsed.domain
+    tier = parsed.difficulty_tier
+    params = dict(parsed.parameters or {})
+    task_id = parsed.task_id or f"{domain}-{tier}-{int(seed) & 0xFFFFFFFF:08x}"
+
+    if domain == "portsim":
+        from ...bench.runners.discrete_event import portsim_pack_entry_to_task_pair  # noqa: PLC0415
+        from ...bench.sealers.berth_solver import QUAYS, unavoidable_cost  # noqa: PLC0415
+        from .portsim import (  # noqa: PLC0415
+            _solve_portsim_task,
+            build_procedural_portsim_task,
+            replay_portsim_plan_in_world,
+        )
+
+        quay_param = params.get("quays", params.get("quay"))
+        if isinstance(quay_param, str):
+            quay_code = quay_param.strip().upper()
+        elif isinstance(quay_param, Sequence) and quay_param:
+            quay_code = str(quay_param[0]).strip().upper()
+        else:
+            quay_list = sorted(QUAYS.keys())
+            quay_code = quay_list[int(seed) % len(quay_list)]
+
+        vessels = params.get("vessels")
+        congestion = params.get("congestion")
+        storm_windows = params.get("storm_windows")
+        urgent_cargo = bool(params.get("urgent_cargo", False))
+        time_limit = float(params.get("time_limit", 30.0))
+        workers = int(params.get("workers", 1))
+
+        task = build_procedural_portsim_task(
+            task_id,
+            split=eff_split,
+            tier=tier,
+            task_seed=int(seed),
+            quay_code=quay_code,
+            week=1 + (int(seed) % 52),
+            vessels=vessels,
+            congestion=congestion,
+            storm_windows=storm_windows,
+        )
+        if urgent_cargo and task.ships:
+            # Elevate priority weight on earliest vessel(s) for urgent medical/priority cargo scenarios.
+            task.ships[0].weight = max(int(task.ships[0].weight), 4)
+
+        ref = dict(_solve_portsim_task(task, time_limit=time_limit, workers=workers))
+        ref["unavoidable_cost"] = int(unavoidable_cost(task))
+        world_init, verifier_payload = portsim_pack_entry_to_task_pair(
+            task.to_dict(public=True), reference=ref
+        )
+        charge, verdict = replay_portsim_plan_in_world(
+            world_init, verifier_payload, ref.get("optimal_plan") or ()
+        )
+        parity_ok = bool(
+            ref.get("proven_optimal")
+            and charge.get("feasible")
+            and abs(float(charge.get("charged_cost", -1.0)) - float(ref["optimal_cost"])) <= 1e-6
+            and verdict.get("grading_status") == "graded"
+            and verdict.get("passed")
+        )
+        default_brief = (
+            f"PortSim Berth Allocation ({tier}, Quay {quay_code}): schedule {len(task.ships)} vessels "
+            f"across discrete berths respecting {len(task.rules.get('no_moves') or ())} storm no-move "
+            f"window(s) while minimizing weighted turnaround delay."
+        )
+        prompt = parsed.prompt or parsed.operational_brief or default_brief
+        ground_truth: dict[str, Any] = {
+            "task_id": task_id,
+            "domain": "portsim",
+            "difficulty_tier": tier,
+            "proven_optimal": bool(ref.get("proven_optimal")),
+            "optimal_cost": float(ref["optimal_cost"]),
+            "naive_cost": float(ref["naive_cost"]),
+            "unavoidable_cost": int(ref["unavoidable_cost"]),
+            "optimal_plan": list(ref.get("optimal_plan") or ()),
+            "solver": str(ref.get("solver") or "ortools-cpsat"),
+            "world_init": world_init,
+            "verifier_payload": verifier_payload,
+            "verifier_id": "portsim_berth.v1",
+        }
+        gate_results = [
+            {
+                "gate": "cpsat_proven_optimal",
+                "passed": bool(ref.get("proven_optimal")),
+                "reason": None if ref.get("proven_optimal") else "not_proven_optimal",
+                "metrics": {"optimal_cost": ref["optimal_cost"], "naive_cost": ref["naive_cost"]},
+            },
+            {
+                "gate": "portsim_world_replay_parity",
+                "passed": parity_ok,
+                "reason": None if parity_ok else "world_replay_mismatch",
+                "metrics": {"charged_cost": charge.get("charged_cost"), "feasible": charge.get("feasible")},
+            },
+        ]
+        verifier_id = "portsim_berth.v1"
+        meta = {
+            "domain": "portsim",
+            "task_id": task_id,
+            "split": eff_split,
+            "difficulty_tier": tier,
+            "quay": quay_code,
+            "vessels": len(task.ships),
+            "storm_windows": len(task.rules.get("no_moves") or ()),
+            "urgent_cargo": urgent_cargo,
+            "seed": int(seed),
+        }
+
+    elif domain == "airops":
+        from ...bench.runners.discrete_event import airops_pack_entry_to_task_pair  # noqa: PLC0415
+        from .airops import (  # noqa: PLC0415
+            _deterministic_mip_solution_dict,
+            _solve_airops_task,
+            airops_world_digest,
+            build_procedural_airops_task,
+            greedy_airops_objective,
+        )
+
+        cap_drop = params.get("capacity_drop")
+        delay_scale = params.get("delay_scale")
+        time_limit = float(params.get("time_limit", 30.0))
+        step = int(params.get("step", 1))
+        task = build_procedural_airops_task(
+            task_id,
+            split=eff_split,
+            tier=tier,
+            task_seed=int(seed),
+            day_index=int(seed) % 365,
+            capacity_drop=int(cap_drop) if cap_drop is not None else None,
+            delay_scale=float(delay_scale) if delay_scale is not None else None,
+        )
+        anchor_sol, floor_sol = _solve_airops_task(task, time_limit=time_limit, step=step)
+        greedy_obj = greedy_airops_objective(task)
+        ref = {
+            "anchor_cost": anchor_sol.objective,
+            "floor_cost": floor_sol.objective,
+            "lower_bound": anchor_sol.bound,
+            "proven_optimal": bool(anchor_sol.proven and floor_sol.proven),
+            "optimal_deps": dict(anchor_sol.deps),
+            "floor_deps": dict(floor_sol.deps),
+            "naive_cost": greedy_obj,
+            "solver": "highs-mip",
+            "anchor_solution": _deterministic_mip_solution_dict(anchor_sol),
+            "floor_solution": _deterministic_mip_solution_dict(floor_sol),
+        }
+        world_init, verifier_payload = airops_pack_entry_to_task_pair(task, reference=ref)
+        default_brief = (
+            f"AirOps Storm Recovery ({tier}): recover {len(task['flights'])} flights across "
+            f"{len(task['tails'])} aircraft tails under airport arrival/departure capacity drops "
+            "while minimizing passenger delay and cancellation cost."
+        )
+        prompt = parsed.prompt or parsed.operational_brief or default_brief
+        ground_truth = {
+            "task_id": task_id,
+            "domain": "airops",
+            "difficulty_tier": tier,
+            "proven_optimal": bool(anchor_sol.proven and floor_sol.proven),
+            "anchor_cost": anchor_sol.objective,
+            "floor_cost": floor_sol.objective,
+            "naive_cost": greedy_obj,
+            "solver": "highs-mip",
+            "world_digest": airops_world_digest(task),
+            "world_init": world_init,
+            "verifier_payload": verifier_payload,
+            "verifier_id": "airops_recovery.v1",
+        }
+        passed_opt = bool(anchor_sol.proven and floor_sol.proven)
+        gate_results = [
+            {
+                "gate": "highs_mip_proven_optimal",
+                "passed": passed_opt,
+                "reason": None if passed_opt else f"status={anchor_sol.status}/{floor_sol.status}",
+                "metrics": {
+                    "anchor_cost": anchor_sol.objective,
+                    "floor_cost": floor_sol.objective,
+                    "naive_cost": greedy_obj,
+                },
+            }
+        ]
+        verifier_id = "airops_recovery.v1"
+        meta = {
+            "domain": "airops",
+            "task_id": task_id,
+            "split": eff_split,
+            "difficulty_tier": tier,
+            "flights": len(task["flights"]),
+            "tails": len(task["tails"]),
+            "seed": int(seed),
+        }
+
+    elif domain == "wordle":
+        import random as _random  # noqa: PLC0415
+
+        from ...bench.runners.game import WORDLE_MAX_GUESSES, WORDLE_WORD_LENGTH  # noqa: PLC0415
+        from .wordle import (  # noqa: PLC0415
+            load_enable5_words,
+            partition_wordle_tiers,
+            solve_wordle_greedy,
+            word_difficulty_score,
+        )
+
+        vocab = load_enable5_words()
+        buckets = partition_wordle_tiers()
+        explicit_word = params.get("target_word")
+        if explicit_word is not None and str(explicit_word).strip():
+            target_word = str(explicit_word).strip().lower()
+        else:
+            pool = buckets[tier]
+            rng = _random.Random(int(seed))
+            target_word = str(rng.choice(pool))
+
+        guesses_used, greedy_solved = solve_wordle_greedy(target_word, vocab)
+        diff_score = word_difficulty_score(target_word)
+        answer_sha256 = hashlib.sha256(target_word.encode("utf-8")).hexdigest()
+        default_brief = (
+            f"Play Wordle ({tier} tier)! Guess the secret {WORDLE_WORD_LENGTH}-letter English word "
+            f"within {WORDLE_MAX_GUESSES} guesses using per-letter feedback."
+        )
+        prompt = parsed.prompt or parsed.operational_brief or default_brief
+        ground_truth = {
+            "task_id": task_id,
+            "domain": "wordle",
+            "difficulty_tier": tier,
+            "target_word": target_word,
+            "answer_sha256": answer_sha256,
+            "difficulty_score": diff_score,
+            "greedy_guesses": guesses_used,
+            "greedy_solved": greedy_solved,
+            "solver": "wordle-greedy-verifier",
+            "verifier_id": "wordle_exact.v1",
+        }
+        valid_word = len(target_word) == WORDLE_WORD_LENGTH and target_word.isalpha()
+        gate_results = [
+            {
+                "gate": "wordle_valid_target",
+                "passed": valid_word,
+                "reason": None if valid_word else "invalid_wordle_word",
+                "metrics": {"difficulty_score": diff_score, "greedy_guesses": guesses_used},
+            }
+        ]
+        verifier_id = "wordle_exact.v1"
+        meta = {
+            "domain": "wordle",
+            "task_id": task_id,
+            "split": eff_split,
+            "difficulty_tier": tier,
+            "seed": int(seed),
+        }
+
+    else:  # cards / card_arithmetic
+        import random as _random  # noqa: PLC0415
+
+        from ...bench.runners._cards.expr import check, steps, to_text  # noqa: PLC0415
+        from ...bench.runners._cards.solver import solve  # noqa: PLC0415
+        from ...bench.runners._cards.tasks import make_task  # noqa: PLC0415
+        from .cards import CARDS_TIER_TO_LEVELS  # noqa: PLC0415
+
+        level_choices = CARDS_TIER_TO_LEVELS[tier]
+        level = str(params.get("level") or level_choices[int(seed) % len(level_choices)])
+        n_cards = int(params["n_cards"]) if params.get("n_cards") is not None else None
+        solver_time_limit = float(params.get("solver_time_limit", 2.0))
+
+        solved_raw: dict[str, Any] | None = None
+        sol_text = ""
+        sol_steps: list[str] = []
+        for attempt in range(8):
+            rng = _random.Random(int(seed) + attempt)
+            try:
+                cand = make_task(
+                    rng,
+                    level=level,
+                    n_cards=n_cards,
+                    task_id=task_id,
+                    time_limit=solver_time_limit,
+                )
+                card_values = [int(c["rank"]) for c in cand["cards"]]
+                target_val = int(cand["target"])
+                tree = solve(card_values, target_val, time_limit=solver_time_limit)
+                if tree is None:
+                    continue
+                cand_text = to_text(tree)
+                chk = check(cand_text, card_values, target_val)
+                if not chk.exact:
+                    continue
+                solved_raw = cand
+                sol_text = cand_text
+                sol_steps = list(steps(tree))
+                break
+            except Exception:
+                continue
+
+        if solved_raw is None:
+            raise RuntimeError(f"failed to generate solvable card task {task_id!r} (tier={tier}, level={level})")
+
+        cards_public = list(solved_raw["cards"])
+        target_val = int(solved_raw["target"])
+        card_ranks = [int(c["rank"]) for c in cards_public]
+        default_brief = (
+            f"Card Arithmetic ({tier}, level={level}): combine every card {card_ranks} exactly once "
+            f"using +, -, *, / and parentheses to reach target {target_val}."
+        )
+        prompt = parsed.prompt or parsed.operational_brief or default_brief
+        ground_truth = {
+            "task_id": task_id,
+            "domain": "card_arithmetic",
+            "difficulty_tier": tier,
+            "level": level,
+            "cards": cards_public,
+            "target": target_val,
+            "solution": sol_text,
+            "solution_steps": sol_steps,
+            "proven_optimal": True,
+            "solver": "card-rational-exact",
+            "verifier_id": "card_arithmetic.v1",
+        }
+        gate_results = [
+            {
+                "gate": "card_exact_solution",
+                "passed": True,
+                "reason": None,
+                "metrics": {"target": target_val, "n_cards": len(cards_public), "solution_steps": len(sol_steps)},
+            }
+        ]
+        verifier_id = "card_arithmetic.v1"
+        meta = {
+            "domain": "card_arithmetic",
+            "task_id": task_id,
+            "split": eff_split,
+            "difficulty_tier": tier,
+            "level": level,
+            "seed": int(seed),
+        }
+
+    all_passed = all(bool(g["passed"]) for g in gate_results)
+    digest = compute_materialization_digest(
+        media_kind="none",
+        media_mime=None,
+        media_bytes=None,
+        sample_rate=None,
+        ground_truth=ground_truth,
+        prompt=prompt,
+        verifier_id=verifier_id,
+    )
+    return MaterializationResult(
+        media_kind="none",
+        media_mime=None,
+        media_bytes=None,
+        sample_rate=None,
+        ground_truth=ground_truth,
+        prompt=prompt,
+        verifier_id=verifier_id,
+        quality={"passed": all_passed, "gate_results": gate_results},
+        digest=digest,
+        metadata=meta,
+    )
+
+
 __all__ = [
     "DIFFICULTY_TIERS",
     "PROCEDURAL_SPLIT_RULE",
@@ -402,6 +784,7 @@ __all__ = [
     "count_splits",
     "count_tiers",
     "derive_seed",
+    "materialize_task",
     "normalize_difficulty",
     "plan_procedural_splits",
     "plan_tier_sequence",

@@ -38,8 +38,10 @@ from .charts import (
 from .factory import (
     MULTIMODAL_GENERATOR_VERSION,
     SUPPORTED_MULTIMODAL_DOMAINS,
+    SUPPORTED_VISUAL_MUTATIONS,
     build_multimodal_corpus,
     generate_multimodal_rows,
+    materialize_visual,
 )
 from .qa import (
     ALL_QA_TYPES,
@@ -85,6 +87,7 @@ __all__ = [
     "PALETTES",
     "SCREEN_TYPES",
     "SUPPORTED_MULTIMODAL_DOMAINS",
+    "SUPPORTED_VISUAL_MUTATIONS",
     "TEST_LAYOUT_VARIANTS",
     "TEST_PALETTES",
     "TEST_UI_THEMES",
@@ -125,6 +128,7 @@ __all__ = [
     "make_legend_mapping_qa",
     "make_trend_qa",
     "make_value_readoff_qa",
+    "materialize_visual",
     "mint_design_brief",
     "mint_design_briefs",
     "mint_watercolour_brief",

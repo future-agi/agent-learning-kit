@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import importlib
 import io
+import json
 import os
 import shutil
 import struct
+import tempfile
+import time
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -22,10 +25,18 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from ...harness.browser_door import BrowserSession
+from ...harness.cdp_transport import _CdpProtocolError
 from ...harness.corpora.layout import LAYOUT_LABELS
 from ...harness.page_render import (
+    _FONTS_AND_PAINT_SETTLE_JS,
     DOM_GT_READBACK_JS,
     PageRenderError,
+    RenderedPage,
+    _allocate_closed_loopback_port,
+    _build_readback_expression,
+    _format_exception_details,
+    _seed_and_error_bootstrap_script,
     extract_dom_gt_readback,
     render_page,
 )
@@ -104,6 +115,268 @@ class RenderedDocument:
     font_paths: tuple[str, ...] = ()
 
 
+class ChromiumPagePool:
+    """Reusable offline headless Chromium session for fast batched HTML/SVG rendering.
+
+    Starts at most ONE isolated ``BrowserSession`` (closed loopback proxy + fresh temp profile)
+    lazily on the first render and reuses it across dozens of documents/visuals via CDP
+    ``Emulation.setDeviceMetricsOverride`` + ``Page.setDocumentContent``.
+    """
+
+    def __init__(self, *, start_timeout: float = 20.0) -> None:
+        self._start_timeout = float(start_timeout)
+        self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._session: BrowserSession | None = None
+        self._frame_id: str = ""
+        self._cdp_errors: list[str] = []
+        self._last_script_id: str | None = None
+        self.browser_launches: int = 0
+        self.render_count: int = 0
+
+    def __enter__(self) -> ChromiumPagePool:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._session is not None:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+            self._session = None
+        self._frame_id = ""
+        self._last_script_id = None
+        if self._tmpdir is not None:
+            try:
+                self._tmpdir.cleanup()
+            except Exception:
+                pass
+            self._tmpdir = None
+
+    def _ensure_started(self, *, width: int, height: int) -> BrowserSession:
+        if self._session is not None:
+            return self._session
+        ensure_chromium_env()
+        closed_port = _allocate_closed_loopback_port()
+        proxy_url = f"http://127.0.0.1:{closed_port}"
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="alk-chromium-pool-")
+        work_dir = Path(self._tmpdir.name)
+        session = BrowserSession(
+            work_dir,
+            headless=True,
+            width=max(1, int(width)),
+            height=max(1, int(height)),
+            proxy_url=proxy_url,
+            start_timeout=self._start_timeout,
+        )
+        session.start()
+        self._session = session
+        self.browser_launches += 1
+
+        transport = getattr(session, "_transport", None)
+
+        def _on_cdp_event(msg: Any) -> None:
+            if not isinstance(msg, dict):
+                return
+            if msg.get("method") == "Runtime.exceptionThrown":
+                details = (msg.get("params") or {}).get("exceptionDetails") or {}
+                exc_obj = details.get("exception") or {}
+                text = (
+                    exc_obj.get("description")
+                    or exc_obj.get("value")
+                    or details.get("text")
+                    or "Runtime exception"
+                )
+                self._cdp_errors.append(str(text))
+
+        if transport is not None and callable(getattr(transport, "add_listener", None)):
+            transport.add_listener(_on_cdp_event)
+
+        session.cdp_call("Page.enable", {}, internal=True, timeout=5.0)
+        session.cdp_call("Runtime.enable", {}, internal=True, timeout=5.0)
+        tree = session.cdp_call("Page.getFrameTree", {}, internal=True, timeout=5.0)
+        self._frame_id = str(((tree.get("frameTree") or {}).get("frame") or {}).get("id") or "")
+        if not self._frame_id:
+            self.close()
+            raise PageRenderError("missing main frameId from pooled Chromium")
+        return session
+
+    def render_page(
+        self,
+        html: str,
+        *,
+        width: int = 1280,
+        height: int = 800,
+        seed: int = 0,
+        deadline_seconds: float = 60.0,
+        readback: str | None = None,
+    ) -> RenderedPage:
+        """Render one HTML document inside the pooled offline Chromium session."""
+        if readback is not None:
+            _build_readback_expression(readback)
+        eff_w = max(1, int(width))
+        eff_h = max(1, int(height))
+
+        for attempt in range(2):
+            try:
+                return self._render_on_session(
+                    html,
+                    width=eff_w,
+                    height=eff_h,
+                    seed=int(seed),
+                    deadline_seconds=float(deadline_seconds),
+                    readback=readback,
+                )
+            except PageRenderError:
+                raise
+            except Exception:
+                self.close()
+                if attempt == 1:
+                    break
+        # Fallback to standalone render_page if pooled transport failed twice.
+        return render_page(
+            html,
+            width=eff_w,
+            height=eff_h,
+            seed=int(seed),
+            deadline_seconds=float(deadline_seconds),
+            readback=readback,
+        )
+
+    def _render_on_session(
+        self,
+        html: str,
+        *,
+        width: int,
+        height: int,
+        seed: int,
+        deadline_seconds: float,
+        readback: str | None,
+    ) -> RenderedPage:
+        deadline = time.monotonic() + max(0.5, deadline_seconds)
+        session = self._ensure_started(width=width, height=height)
+        self._cdp_errors.clear()
+
+        session.cdp_call(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": 1,
+                "mobile": width < 500,
+            },
+            internal=True,
+            timeout=5.0,
+        )
+
+        # Reset prior page document/state cleanly before injecting the next HTML payload.
+        if self._last_script_id is not None:
+            try:
+                session.cdp_call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": self._last_script_id},
+                    internal=True,
+                    timeout=3.0,
+                )
+            except Exception:
+                pass
+            self._last_script_id = None
+
+        bootstrap = _seed_and_error_bootstrap_script(seed).replace(
+            "configurable: false", "configurable: true"
+        )
+        add_res = session.cdp_call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": bootstrap},
+            internal=True,
+            timeout=5.0,
+        )
+        self._last_script_id = str(add_res.get("identifier") or "") or None
+        session.cdp_call("Page.navigate", {"url": "about:blank"}, internal=True, timeout=5.0)
+        session.evaluate(bootstrap, internal=True)
+
+        remaining = max(0.5, deadline - time.monotonic())
+        session.cdp_call(
+            "Page.setDocumentContent",
+            {"frameId": self._frame_id, "html": html},
+            internal=True,
+            timeout=remaining,
+        )
+
+        # Wait for load + document.fonts.ready + 2 animation frames.
+        session.cdp_call(
+            "Runtime.evaluate",
+            {
+                "expression": _FONTS_AND_PAINT_SETTLE_JS,
+                "returnByValue": True,
+                "awaitPromise": True,
+            },
+            internal=True,
+            timeout=max(1.0, deadline - time.monotonic()),
+        )
+
+        page_errors: list[str] = []
+        try:
+            err_res = session.cdp_call(
+                "Runtime.evaluate",
+                {
+                    "expression": "Array.isArray(window.__alkRenderErrors) ? window.__alkRenderErrors.slice() : []",
+                    "returnByValue": True,
+                },
+                internal=True,
+                timeout=3.0,
+            )
+            raw_errs = (err_res.get("result") or {}).get("value")
+            if isinstance(raw_errs, list):
+                page_errors = [str(e) for e in raw_errs if e]
+        except Exception:
+            pass
+
+        merged_errors: list[str] = []
+        seen: set[str] = set()
+        for item in [*page_errors, *self._cdp_errors]:
+            if item and item not in seen:
+                seen.add(item)
+                merged_errors.append(item)
+
+        readback_value: Any = None
+        if readback is not None:
+            rb_expr = _build_readback_expression(readback)
+            try:
+                rb_res = session.cdp_call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": rb_expr,
+                        "returnByValue": True,
+                        "awaitPromise": True,
+                    },
+                    internal=True,
+                    timeout=min(15.0, max(1.0, deadline - time.monotonic())),
+                )
+            except (_CdpProtocolError, TimeoutError) as exc:
+                raise PageRenderError(f"readback evaluation failed: {exc}") from exc
+            if rb_res.get("exceptionDetails"):
+                detail = _format_exception_details(
+                    rb_res["exceptionDetails"], default="readback JS error"
+                )
+                raise PageRenderError(f"readback JS error: {detail}")
+            result_obj = rb_res.get("result") or {}
+            readback_value = result_obj.get("value")
+            json.dumps(readback_value)
+
+        png = bytes(session.screenshot() or b"")
+        self.render_count += 1
+        return RenderedPage(
+            png=png,
+            finished=True,
+            errors=tuple(merged_errors),
+            unavailable=False,
+            readback=readback_value,
+        )
+
+
 def render_document_html(
     html: str,
     *,
@@ -114,17 +387,53 @@ def render_document_html(
     template_variant: str = "",
     font_paths: Sequence[str] = (),
     deadline_seconds: float = 60.0,
+    renderer: Any = None,
 ) -> RenderedDocument:
-    """Render HTML offline via headless Chromium and extract strict DOM GT readback."""
-    ensure_chromium_env()
-    rendered = render_page(
-        html,
-        width=width,
-        height=height,
-        seed=seed,
-        deadline_seconds=deadline_seconds,
-        readback=_DOCUMENT_DOM_READBACK_JS,
-    )
+    """Render HTML offline via headless Chromium (or injected ``renderer``) and extract DOM GT."""
+    if renderer is not None:
+        if isinstance(renderer, ChromiumPagePool):
+            rendered = renderer.render_page(
+                html,
+                width=width,
+                height=height,
+                seed=seed,
+                deadline_seconds=deadline_seconds,
+                readback=_DOCUMENT_DOM_READBACK_JS,
+            )
+        elif callable(renderer):
+            custom_out = renderer(
+                html,
+                width=width,
+                height=height,
+                seed=seed,
+                template_family=template_family,
+                template_variant=template_variant,
+                font_paths=font_paths,
+                deadline_seconds=deadline_seconds,
+            )
+            if isinstance(custom_out, RenderedDocument):
+                return custom_out
+            if isinstance(custom_out, RenderedPage):
+                rendered = custom_out
+            else:
+                raise TypeError(
+                    "custom document renderer must return RenderedDocument or RenderedPage, "
+                    f"got {type(custom_out).__name__}"
+                )
+        else:
+            raise TypeError(
+                f"renderer must be ChromiumPagePool, callable, or None; got {type(renderer).__name__}"
+            )
+    else:
+        ensure_chromium_env()
+        rendered = render_page(
+            html,
+            width=width,
+            height=height,
+            seed=seed,
+            deadline_seconds=deadline_seconds,
+            readback=_DOCUMENT_DOM_READBACK_JS,
+        )
     if rendered.unavailable:
         err = "; ".join(rendered.errors) or "browser unavailable"
         raise PageRenderError(f"Chromium unavailable during document render: {err}")
@@ -497,6 +806,7 @@ def extract_page_text_from_gt(elements: Sequence[DomGtElement]) -> str:
 
 
 __all__ = [
+    "ChromiumPagePool",
     "DomGtElement",
     "RenderedDocument",
     "check_font_cmap_coverage",

@@ -16,11 +16,16 @@ from ...live._perturb import (
     apply_reverb_blend,
     apply_synth_acoustic_chain,
     bandpass_filter,
+    clipping_distortion,
+    fast_speech_rate,
     mix_babble,
     mix_colored_noise,
     normalize_loudness,
+    packet_loss_jitter,
     pitch_shift,
     speed_perturb,
+    street_horn_burst,
+    whisper_low_snr,
 )
 from ..quality import QualityGateResult
 
@@ -373,6 +378,99 @@ def check_audio_quality(
     return QualityGateResult.ok(**metrics)
 
 
+def _normalize_acoustic_mutation(
+    item: str | Mapping[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    if isinstance(item, str):
+        return item.strip().lower(), {}
+    if isinstance(item, Mapping):
+        op_name = str(item.get("op") or item.get("operator") or "").strip().lower()
+        if not op_name:
+            raise ValueError(f"acoustic mutation mapping missing 'op': {item!r}")
+        kwargs = {k: v for k, v in item.items() if k not in ("op", "operator")}
+        return op_name, kwargs
+    raise TypeError(f"invalid acoustic mutation spec {item!r}")
+
+
+def apply_acoustic_mutations(
+    pcm: np.ndarray,
+    *,
+    sample_rate: int,
+    mutations: Sequence[str | Mapping[str, Any]] = (),
+    seed: int = 0,
+    background_clips: Sequence[np.ndarray] = (),
+) -> tuple[np.ndarray, int, list[dict[str, Any]]]:
+    """Apply composable Wave 1 acoustic edge-case mutation operators deterministically."""
+    cur = np.asarray(pcm, dtype=np.float32).reshape(-1).copy()
+    cur_sr = int(sample_rate)
+    applied: list[dict[str, Any]] = []
+
+    for idx, raw_mut in enumerate(mutations):
+        op, kwargs = _normalize_acoustic_mutation(raw_mut)
+        op_seed = int(seed) + 1009 + idx * 17
+        if op == "street_horn_burst":
+            cur = street_horn_burst(cur, sr=cur_sr, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "clipping_distortion":
+            cur = clipping_distortion(cur, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "packet_loss_jitter":
+            cur = packet_loss_jitter(cur, sr=cur_sr, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op in ("fast_speech_rate", "speed_perturb"):
+            factor = float(kwargs.get("factor", kwargs.get("rate", 1.22)))
+            cur = fast_speech_rate(cur, sr=cur_sr, factor=factor, seed=op_seed)
+            applied.append({"operator": "fast_speech_rate", "factor": factor, "seed": op_seed})
+        elif op == "whisper_low_snr":
+            cur = whisper_low_snr(cur, sr=cur_sr, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "call_center_crosstalk":
+            snr_db = float(kwargs.get("snr_db", 12.0))
+            if background_clips:
+                cur = mix_babble(
+                    cur,
+                    background_clips=background_clips,
+                    snr_db=snr_db,
+                    sample_rate=cur_sr,
+                    seed=op_seed,
+                )
+            else:
+                # Synthesize deterministic shifted/pitch-altered self-crosstalk when no peer clips provided.
+                shifted = pitch_shift(cur, sample_rate=cur_sr, semitones=3.0, seed=op_seed)
+                cur = mix_babble(
+                    cur,
+                    background_clips=(shifted,),
+                    snr_db=snr_db,
+                    sample_rate=cur_sr,
+                    seed=op_seed,
+                )
+            applied.append({"operator": op, "snr_db": snr_db, "seed": op_seed})
+        elif op in SYNTH_ACOUSTIC_PROFILES:
+            target_sr = 8000 if op == "telephony_8k" else cur_sr
+            cur, cur_sr, prof_stanza = apply_synth_acoustic_chain(
+                cur,
+                src_sr=cur_sr,
+                target_sr=target_sr,
+                profile=op,
+                seed=op_seed,
+                background_clips=background_clips,
+            )
+            applied.append({"operator": op, "seed": op_seed, "profile_stanza": prof_stanza})
+        elif op == "reverb_blend":
+            cur = apply_reverb_blend(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "colored_noise":
+            cur = mix_colored_noise(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        elif op == "bandpass_filter":
+            cur = bandpass_filter(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
+            applied.append({"operator": op, "seed": op_seed, **kwargs})
+        else:
+            raise ValueError(f"Unknown acoustic mutation operator {op!r}")
+
+    return cur, cur_sr, applied
+
+
 def process_speech_audio(
     pcm: np.ndarray,
     *,
@@ -382,6 +480,7 @@ def process_speech_audio(
     seed: int = 0,
     background_clips: Sequence[np.ndarray] = (),
     overrides: Mapping[str, Any] | None = None,
+    mutations: Sequence[str | Mapping[str, Any]] = (),
     phoneme_estimate: int,
     policy: RenderPolicy | None = None,
 ) -> tuple[ProcessedAudio, QualityGateResult]:
@@ -463,6 +562,30 @@ def process_speech_audio(
         background_clips=background_clips,
         overrides=overrides,
     )
+    mut_records: list[dict[str, Any]] = []
+    has_intentional_clipping = False
+    has_fast_speech = False
+    if mutations:
+        out_pcm, out_sr, mut_records = apply_acoustic_mutations(
+            out_pcm,
+            sample_rate=out_sr,
+            mutations=mutations,
+            seed=int(seed),
+            background_clips=background_clips,
+        )
+        # Keep output safely below peak ceiling after mutations.
+        if out_pcm.size > 0:
+            peak_after = float(np.max(np.abs(out_pcm)))
+            if peak_after > 0.95:
+                out_pcm = (out_pcm * (0.95 / peak_after)).astype(np.float32, copy=False)
+        mut_ops = {str(r.get("operator") or "") for r in mut_records}
+        has_intentional_clipping = "clipping_distortion" in mut_ops
+        has_fast_speech = "fast_speech_rate" in mut_ops
+        stanza = dict(stanza)
+        stanza["mutations"] = mut_records
+        stanza["out_sr"] = int(out_sr)
+        stanza["output_samples"] = int(out_pcm.size)
+
     gate = check_audio_quality(
         out_pcm,
         out_sr,
@@ -470,6 +593,8 @@ def process_speech_audio(
         policy=eff_policy,
         pre_limiter_peak=pre_limiter_peak,
         clipped_fraction=clipped_fraction,
+        max_clipped_fraction=1.0 if has_intentional_clipping else DEFAULT_MAX_CLIPPED_FRACTION,
+        min_sec_per_phoneme=0.015 if has_fast_speech else DEFAULT_MIN_SEC_PER_PHONEME,
     )
     wav_bytes = encode_pcm16_wav(out_pcm, out_sr)
     duration_s = float(out_pcm.size) / float(out_sr) if out_sr > 0 else 0.0
@@ -495,6 +620,7 @@ __all__ = [
     "DEFAULT_MIN_SEC_PER_PHONEME",
     "DEFAULT_MIN_SPECTRAL_FLATNESS",
     "ProcessedAudio",
+    "apply_acoustic_mutations",
     "check_audio_quality",
     "process_speech_audio",
     "render_policy_for_profile",

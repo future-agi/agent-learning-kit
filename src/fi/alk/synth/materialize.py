@@ -1,0 +1,465 @@
+"""Unified single-scenario & batched materialization contract for ALK synthetic modalities.
+
+Exposes Pydantic v2 directives and results plus ``materialize_scenario()`` and
+``materialize_batch()`` dispatchers that reuse a pooled offline Chromium session
+across documents and visuals.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from ..harness.corpora.manifest import canonical_json_bytes
+from .spec import SynthDifficulty, TtsBackendName
+
+MaterializationType = Literal["document", "utterance", "visual", "procedural_task"]
+MediaKind = Literal["image", "audio", "none"]
+
+
+class MutationOp(BaseModel):
+    """Composable edge-case mutation directive accepting flat operator parameters.
+
+    Examples:
+        ``{"op": "diagonal_stamp", "text": "VOID", "color": "#cc0000", "opacity": 0.7}``
+        ``{"op": "torn_corner", "corner": "bottom_right", "severity": 0.3}``
+        ``{"op": "street_horn_burst", "snr_db": 8.0}``
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    op: str = Field(min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_mutation_input(cls, data: Any) -> Any:
+        if isinstance(data, MutationOp):
+            return data.model_dump()
+        if isinstance(data, str):
+            cleaned = data.strip()
+            if not cleaned:
+                raise ValueError("mutation op string must be non-empty")
+            return {"op": cleaned}
+        if isinstance(data, Mapping):
+            out = dict(data)
+            if "op" not in out and "operator" in out:
+                out["op"] = out.pop("operator")
+            if isinstance(out.get("params"), Mapping):
+                nested = dict(out.pop("params"))
+                for k, v in nested.items():
+                    out.setdefault(k, v)
+            return out
+        return data
+
+    @field_validator("op")
+    @classmethod
+    def _validate_op(cls, value: str) -> str:
+        cleaned = str(value).strip()
+        if not cleaned:
+            raise ValueError("MutationOp.op must be a non-empty string")
+        return cleaned
+
+    def params(self) -> dict[str, Any]:
+        """Return flat parameter kwargs (excluding ``op``)."""
+        return dict(self.model_extra or {})
+
+    def to_op_dict(self) -> dict[str, Any]:
+        """Return ``{"op": self.op, **params}`` suitable for perturbation dispatch."""
+        return {"op": self.op, **self.params()}
+
+
+def _coerce_mutations_list(value: Any) -> list[MutationOp]:
+    if value is None:
+        return []
+    if isinstance(value, (str, Mapping, MutationOp)):
+        return [MutationOp.model_validate(value)]
+    if isinstance(value, Sequence):
+        return [MutationOp.model_validate(item) for item in value]
+    raise ValueError(f"mutations must be a sequence of MutationOp/dict/str, got {type(value).__name__}")
+
+
+class DocumentMaterializationSpec(BaseModel):
+    """Single-scenario OCR / document materialization specification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    family: str = "invoice"
+    language: str = "en"
+    difficulty: SynthDifficulty = "medium"
+    template_variant: str | None = None
+    field_overrides: dict[str, Any] = Field(default_factory=dict)
+    field_schema: dict[str, Any] = Field(default_factory=dict)
+    perturb_profile: str = "clean"
+    mutations: list[MutationOp] = Field(default_factory=list)
+    custom_html: str | None = None
+    width: int = Field(default=860, ge=64, le=4096)
+    height: int = Field(default=1120, ge=64, le=4096)
+    task_family: Literal["fields", "page_ocr", "layout", "latex"] | None = None
+    prompt: str | None = None
+    font_paths: list[str] = Field(default_factory=list)
+    katex_dir: str | None = None
+    deadline_seconds: float = 60.0
+    max_retries: int = Field(default=3, ge=0, le=10)
+    max_destroyed_fraction: float = Field(default=0.80, gt=0.0, le=1.0)
+
+    @field_validator("mutations", mode="before")
+    @classmethod
+    def _parse_mutations(cls, value: Any) -> list[MutationOp]:
+        return _coerce_mutations_list(value)
+
+
+class UtteranceMaterializationSpec(BaseModel):
+    """Single-scenario Speech / ASR utterance materialization specification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str = "clinic_intake"
+    language: str = "en"
+    difficulty: SynthDifficulty = "medium"
+    text: str | None = None
+    written_form: str | None = None
+    tts_backend: TtsBackendName = "auto"
+    voice: str | None = None
+    acoustic_profile: str = "clean"
+    mutations: list[MutationOp] = Field(default_factory=list)
+    slot_overrides: dict[str, Any] = Field(default_factory=dict)
+    field_schema: dict[str, Any] = Field(default_factory=dict)
+    prompt: str | None = None
+    target_sample_rate: int | None = None
+    max_retries: int = Field(default=3, ge=0, le=10)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            out = dict(data)
+            if "perturb_profile" in out and "acoustic_profile" not in out:
+                out["acoustic_profile"] = out.pop("perturb_profile")
+            return out
+        return data
+
+    @field_validator("mutations", mode="before")
+    @classmethod
+    def _parse_mutations(cls, value: Any) -> list[MutationOp]:
+        return _coerce_mutations_list(value)
+
+
+class VisualMaterializationSpec(BaseModel):
+    """Single-scenario Multimodal VQA (charts, UI, design/watercolour briefs, custom HTML) spec."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: Literal[
+        "charts",
+        "ui",
+        "design_brief",
+        "design_briefs",
+        "watercolour",
+        "watercolour_briefs",
+        "custom_html",
+    ] = "charts"
+    chart_type: str | None = None
+    screen_type: str | None = None
+    qa_types: list[str] | None = None
+    ui_task_types: list[str] | None = None
+    difficulty: SynthDifficulty = "medium"
+    language: str = "en"
+    field_schema: dict[str, Any] = Field(default_factory=dict)
+    custom_html: str | None = None
+    visual_mutations: list[MutationOp] = Field(default_factory=list)
+    width: int | None = None
+    height: int | None = None
+    viewport_width: int | None = None
+    viewport_height: int | None = None
+    prompt: str | None = None
+    extra: dict[str, Any] = Field(default_factory=dict)
+    max_retries: int = Field(default=3, ge=0, le=10)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            out = dict(data)
+            raw_muts = out.pop("mutations", None)
+            if raw_muts is not None:
+                existing = out.get("visual_mutations") or []
+                if isinstance(existing, Sequence) and not isinstance(existing, (str, bytes)):
+                    merged = list(existing)
+                else:
+                    merged = [existing]
+                if isinstance(raw_muts, Sequence) and not isinstance(raw_muts, (str, bytes)):
+                    merged.extend(raw_muts)
+                else:
+                    merged.append(raw_muts)
+                out["visual_mutations"] = merged
+            if out.get("custom_html") and "domain" not in out:
+                out["domain"] = "custom_html"
+            return out
+        return data
+
+    @field_validator("visual_mutations", mode="before")
+    @classmethod
+    def _parse_visual_mutations(cls, value: Any) -> list[MutationOp]:
+        return _coerce_mutations_list(value)
+
+
+class ProceduralTaskMaterializationSpec(BaseModel):
+    """Single-scenario Procedural Simulation task materialization specification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: Literal["portsim", "airops", "wordle", "cards", "card_arithmetic"] = "portsim"
+    difficulty_tier: Literal["easy", "medium", "hard"] = "medium"
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    operational_brief: str | None = None
+    task_id: str | None = None
+    prompt: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            out = dict(data)
+            if "difficulty" in out and "difficulty_tier" not in out:
+                out["difficulty_tier"] = out.pop("difficulty")
+            return out
+        return data
+
+
+TypedMaterializationSpec = (
+    DocumentMaterializationSpec
+    | UtteranceMaterializationSpec
+    | VisualMaterializationSpec
+    | ProceduralTaskMaterializationSpec
+)
+
+_SPEC_CLASS_BY_TYPE: dict[str, type[BaseModel]] = {
+    "document": DocumentMaterializationSpec,
+    "utterance": UtteranceMaterializationSpec,
+    "visual": VisualMaterializationSpec,
+    "procedural_task": ProceduralTaskMaterializationSpec,
+}
+
+
+class MaterializationDirective(BaseModel):
+    """Unified scenario materialization directive embedded inside any Design scenario."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: MaterializationType
+    spec: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_spec_model(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            out = dict(data)
+            raw_spec = out.get("spec")
+            if isinstance(raw_spec, BaseModel):
+                out["spec"] = raw_spec.model_dump(mode="python")
+            return out
+        return data
+
+    @model_validator(mode="after")
+    def _validate_typed_spec(self) -> MaterializationDirective:
+        spec_cls = _SPEC_CLASS_BY_TYPE[self.type]
+        validated = spec_cls.model_validate(self.spec)
+        self.spec = validated.model_dump(mode="python")
+        return self
+
+    def typed_spec(self) -> TypedMaterializationSpec:
+        """Return the validated typed Pydantic specification model for ``self.type``."""
+        spec_cls = _SPEC_CLASS_BY_TYPE[self.type]
+        return spec_cls.model_validate(self.spec)  # type: ignore[return-value]
+
+
+class MaterializationResult(BaseModel):
+    """Deterministic output of materializing one scenario across any modality."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    media_kind: MediaKind
+    media_mime: str | None = None
+    media_bytes: bytes | None = None
+    sample_rate: int | None = None
+    ground_truth: dict[str, Any]
+    prompt: str
+    verifier_id: str
+    quality: dict[str, Any]
+    digest: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+def compute_materialization_digest(
+    *,
+    media_kind: str,
+    media_mime: str | None,
+    media_bytes: bytes | None,
+    sample_rate: int | None,
+    ground_truth: Mapping[str, Any],
+    prompt: str,
+    verifier_id: str,
+) -> str:
+    """Compute a deterministic ``sha256:...`` digest over media bytes + canonical GT + prompt."""
+    media_sha = hashlib.sha256(media_bytes).hexdigest() if media_bytes is not None else None
+    payload = {
+        "media_kind": str(media_kind),
+        "media_mime": media_mime,
+        "media_sha256": media_sha,
+        "sample_rate": int(sample_rate) if sample_rate is not None else None,
+        "ground_truth": dict(ground_truth),
+        "prompt": str(prompt),
+        "verifier_id": str(verifier_id),
+    }
+    digest_hex = hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+    return f"sha256:{digest_hex}"
+
+
+def _derive_batch_item_seed(base_seed: int, index: int) -> int:
+    """Derive a collision-free deterministic per-item seed from ``(base_seed, index)``."""
+    raw = hashlib.sha256(f"alk-materialize-batch:{int(base_seed)}:{int(index)}".encode("utf-8")).hexdigest()
+    return int(raw[:15], 16)
+
+
+def materialize_scenario(
+    directive: MaterializationDirective | Mapping[str, Any],
+    *,
+    seed: int,
+    split: str = "train",
+    cache_dir: Path | str | None = None,
+    renderer: Any = None,
+    tts_backend: Any = None,
+) -> MaterializationResult:
+    """Materialize a single scenario directive into deterministic media, GT, quality, and digest."""
+    parsed = (
+        directive
+        if isinstance(directive, MaterializationDirective)
+        else MaterializationDirective.model_validate(directive)
+    )
+    typed = parsed.typed_spec()
+
+    if parsed.type == "document":
+        from .document.factory import materialize_document  # noqa: PLC0415
+
+        assert isinstance(typed, DocumentMaterializationSpec)
+        return materialize_document(
+            typed,
+            seed=int(seed),
+            split=split,
+            renderer=renderer,
+        )
+
+    if parsed.type == "utterance":
+        from .speech.factory import materialize_utterance  # noqa: PLC0415
+
+        assert isinstance(typed, UtteranceMaterializationSpec)
+        return materialize_utterance(
+            typed,
+            seed=int(seed),
+            split=split,
+            tts_backend=tts_backend,
+            cache_dir=Path(cache_dir) if cache_dir is not None else None,
+        )
+
+    if parsed.type == "visual":
+        from .multimodal.factory import materialize_visual  # noqa: PLC0415
+
+        assert isinstance(typed, VisualMaterializationSpec)
+        return materialize_visual(
+            typed,
+            seed=int(seed),
+            split=split,
+            renderer=renderer,
+        )
+
+    if parsed.type == "procedural_task":
+        from .procedural.factory import materialize_task  # noqa: PLC0415
+
+        assert isinstance(typed, ProceduralTaskMaterializationSpec)
+        return materialize_task(
+            typed,
+            seed=int(seed),
+            split=split,
+        )
+
+    raise ValueError(f"unsupported materialization directive type {parsed.type!r}")
+
+
+def materialize_batch(
+    directives: Sequence[MaterializationDirective | Mapping[str, Any]],
+    *,
+    base_seed: int = 42,
+    splits: Sequence[str] | None = None,
+    cache_dir: Path | str | None = None,
+    renderer: Any = None,
+    tts_backend: Any = None,
+) -> list[MaterializationResult]:
+    """Materialize a sequence of directives, reusing a single pooled Chromium browser session."""
+    parsed_list = [
+        d if isinstance(d, MaterializationDirective) else MaterializationDirective.model_validate(d)
+        for d in directives
+    ]
+    if not parsed_list:
+        return []
+
+    if splits is not None:
+        if len(splits) != len(parsed_list):
+            raise ValueError(
+                f"splits length ({len(splits)}) must match directives length ({len(parsed_list)})"
+            )
+        eff_splits = [str(s).strip().lower() or "train" for s in splits]
+    else:
+        eff_splits = ["train"] * len(parsed_list)
+
+    needs_browser = renderer is None and any(
+        d.type in ("document", "visual") for d in parsed_list
+    )
+
+    if needs_browser:
+        from .document.render import ChromiumPagePool  # noqa: PLC0415
+
+        with ChromiumPagePool() as pool:
+            return [
+                materialize_scenario(
+                    item,
+                    seed=_derive_batch_item_seed(base_seed, idx),
+                    split=eff_splits[idx],
+                    cache_dir=cache_dir,
+                    renderer=pool,
+                    tts_backend=tts_backend,
+                )
+                for idx, item in enumerate(parsed_list)
+            ]
+
+    return [
+        materialize_scenario(
+            item,
+            seed=_derive_batch_item_seed(base_seed, idx),
+            split=eff_splits[idx],
+            cache_dir=cache_dir,
+            renderer=renderer,
+            tts_backend=tts_backend,
+        )
+        for idx, item in enumerate(parsed_list)
+    ]
+
+
+__all__ = [
+    "DocumentMaterializationSpec",
+    "MaterializationDirective",
+    "MaterializationResult",
+    "MaterializationType",
+    "MediaKind",
+    "MutationOp",
+    "ProceduralTaskMaterializationSpec",
+    "TypedMaterializationSpec",
+    "UtteranceMaterializationSpec",
+    "VisualMaterializationSpec",
+    "compute_materialization_digest",
+    "materialize_batch",
+    "materialize_scenario",
+]

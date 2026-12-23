@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from ..catalogue import load_catalogue, save_catalogue, unused_sub_goals
+from ..contract import SYNTHETIC_MODALITIES
 from ..folder import check_file_drift, read_all, write_index
 from ..releases import (
     _SLUG_PATTERN,
@@ -396,7 +397,7 @@ def release_view(workspace: str | Path, out: str | Path) -> tuple[Path, Path]:
         origin.close()
     suite.mkdir()
     _copy_tree(workspace / SCENARIOS, suite / SCENARIOS)
-    for name in (SUB_GOALS, SIMULATOR_PROMPT):
+    for name in (SUB_GOALS, SIMULATOR_PROMPT, "materialization_config.json"):
         if (workspace / name).is_file():
             shutil.copyfile(workspace / name, suite / name)
     return environment, suite
@@ -553,6 +554,11 @@ def seal_design(
 ) -> tuple[EnvironmentReleaseV1, SuiteReleaseV1]:
     """Seal the design into `out/environment` and `out/suite`, or raise `ReleaseError` and leave
     `out` as it was. Every scenario is proved on PostgreSQL, which hosted runs require."""
+    from .materialization import (
+        ensure_materialization_world,
+        has_materialized_scenarios,
+        verify_and_package_materialized_suite,
+    )
     from .reviewed_sources import check_grounded_suite, load_evidence
 
     workspace, out = Path(workspace), Path(out)
@@ -560,6 +566,15 @@ def seal_design(
         raise ReleaseError("design_output_exists", problem)
     design = load_design(workspace)
     check_grounded_suite(workspace, load_evidence(workspace, design), design)
+    is_synthetic = design.modality in SYNTHETIC_MODALITIES
+    has_materialized = has_materialized_scenarios(workspace)
+    if is_synthetic and not has_materialized:
+        raise ReleaseError(
+            "design_suite_incomplete",
+            "no materialized scenarios in workspace; call materialize_scenario or materialize_batch first",
+        )
+    if (is_synthetic or has_materialized) and not saved(workspace):
+        ensure_materialization_world(workspace, design.name)
     if not saved(workspace):
         raise ReleaseError("design_world_missing", "the design has no saved world yet")
     _derive_policy_rows(workspace)
@@ -578,17 +593,28 @@ def seal_design(
         if design.reviewed_source
         else {}
     )
-    suite_metadata = dict(source_metadata)
+    suite_metadata: dict[str, JsonValue] = dict(source_metadata)
     if design.template:
         suite_metadata["template_suite"] = design.template.suite.digest
+    if is_synthetic:
+        suite_metadata["modality"] = design.modality
     out.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
     try:
         environment_root, suite_root = release_view(workspace, staging)
+        if is_synthetic or has_materialized:
+            mat_summary = verify_and_package_materialized_suite(
+                suite_root,
+                environment_root,
+                modality=design.modality,
+            )
+            if mat_summary["materialized_count"] > 0:
+                suite_metadata["materialized_scenarios"] = mat_summary["materialized_count"]
         prune_unused_sub_goals(suite_root, design.policy_profile)
         environment_metadata: dict[str, JsonValue] = {
             **(_provenance(design, environment_root) or {}),
             **source_metadata,
+            **({"modality": design.modality} if is_synthetic else {}),
         }
         if container_image is not None:
             from ..container_image.sealer import container_design_metadata

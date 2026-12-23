@@ -36,8 +36,11 @@ def test_synth_kind_skill_reaches_builder_without_leaking(modality: str) -> None
     assert skill_path.is_file(), f"Missing kind file: {skill_path}"
 
     body = config.discovered_skills(modality=modality)
-    assert "submit_synthesis_spec" in body
-    assert "/work/authoring/synthesis.json" in body
+    assert "configure_materialization" in body
+    assert "materialize_scenario" in body
+    assert "materialize_batch" in body
+    assert "submit_synthesis_spec" not in body
+    assert "/work/authoring/synthesis.json" not in body
     assert "SQLite" in body
 
     # Verify other synthetic kind files do not leak into this modality.

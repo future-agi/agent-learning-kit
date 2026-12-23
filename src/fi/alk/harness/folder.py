@@ -140,6 +140,21 @@ def document_for(scenario: Scenario) -> dict:
         body.pop("restored_from", None)
     if body.get("surface_task") is None:
         body.pop("surface_task", None)
+    for mat_field in (
+        "brief",
+        "description",
+        "tags",
+        "split",
+        "materialization_spec",
+        "media_artifact_id",
+        "media_kind",
+        "media_mime",
+        "media_path",
+        "ground_truth_digest",
+        "verifier_id",
+    ):
+        if body.get(mat_field) is None:
+            body.pop(mat_field, None)
     return body
 
 
@@ -153,6 +168,7 @@ KEPT_SCENARIO_FIELDS = (
     "variables",
     "fixture",
     "surface_task",
+    "materialization_spec",
 )
 KEPT_PERSONA_FIELDS = ("metadata", "scripted_caller")
 

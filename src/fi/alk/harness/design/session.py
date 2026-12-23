@@ -28,12 +28,14 @@ from ..builder import (
     skill_index,
 )
 from ..composition_edit import FIXED_ENVIRONMENT_TOOLS
-from ..config import chosen_model, load_skill
+from ..config import chosen_model, discovered_skills, load_skill
+from ..contract import SYNTHETIC_MODALITIES
 from ..releases import WORLD_IMPLEMENTATION
 from ..session import Stage
-from ..world.snapshot import restore
+from ..world.snapshot import restore, saved
 from ..world.tools import WORLD_SERVER, world_tools
 from .contract import design_contract
+from .materialization import ensure_materialization_world
 from .proof import ViewProof
 from .reviewed_sources import bind_scenario, load_evidence, source_server
 from .tools import DESIGN_SERVER, Approve, DesignTools
@@ -93,7 +95,14 @@ def open_for_designing(
         "validation_update": validation_update,
         "container_image": container_image,
     }
+    kind_guidance = (
+        discovered_skills(modality=design.modality)
+        if design.modality in SYNTHETIC_MODALITIES
+        else ""
+    )
     if design.stage == "suite":
+        if design.modality in SYNTHETIC_MODALITIES and not saved(workspace):
+            ensure_materialization_world(workspace, design.name)
         tools = DesignTools(workspace, restore(workspace), contract, **options)
         stage = open_builder(
             contract,
@@ -103,7 +112,7 @@ def open_for_designing(
             scenario_problem=(lambda args: bind_scenario(evidence, args, workspace))
             if evidence
             else None,
-            hosted_prompt=hosted_prompt,
+            hosted_prompt=f"{hosted_prompt}\n\n{kind_guidance}" if kind_guidance else hosted_prompt,
             brief=f"## This design\n\n{tools.brief()}",
             sealed=False,
             more_servers={DESIGN_SERVER: tools.server(), **source_tools},
@@ -127,6 +136,7 @@ def open_for_designing(
             + "\n".join(f"- `{name}`: {about}" for name, about in skill_index().items())
             + f"\n\n## This design\n\n{tools.brief()}"
             + _FILES.format(out=workspace)
+            + (f"\n\n{kind_guidance}" if kind_guidance else "")
             + hosted_prompt
         ),
         servers={

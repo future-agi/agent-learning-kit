@@ -965,6 +965,20 @@ class Scenario(BaseModel):
     voicemail_style: str = ""
     # Optional Browser/Desktop CUA metadata & live perturbation spec. None on voice/chat scenarios.
     surface_task: SurfaceTask | None = None
+    # Optional unified synthetic-modality materialization fields (ocr_document, speech_asr,
+    # multimodal_vqa, procedural_sim). Omitted on interactive chat/voice/CUA scenarios so existing
+    # suites stay byte-unchanged.
+    brief: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    split: Literal["train", "test"] | None = None
+    materialization_spec: dict[str, Any] | None = None
+    media_artifact_id: str | None = None
+    media_kind: str | None = None
+    media_mime: str | None = None
+    media_path: str | None = None
+    ground_truth_digest: str | None = None
+    verifier_id: str | None = None
 
     # Slots the caller filled by the run rather than by the scenario. Listed so a template that
     # uses one is not rejected as unfillable at write time.

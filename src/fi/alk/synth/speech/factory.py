@@ -21,12 +21,17 @@ import numpy as np
 from ...harness.corpora.manifest import RenderPolicy
 from ...harness.corpora.verdict import error_unit_for
 from ...live._perturb import SYNTH_ACOUSTIC_PROFILES
+from ..materialize import (
+    MaterializationResult,
+    UtteranceMaterializationSpec,
+    compute_materialization_digest,
+)
 from ..quality import QualityGateResult, QualityStats, run_with_rejection_sampling
 from ..rows import SynthRow, plan_doc_splits, write_synth_parquet
 from ..seal import SealedSyntheticCorpus, seal_synthetic_corpus
 from ..spec import SynthSpec
 from .acoustic import ProcessedAudio, process_speech_audio, render_policy_for_profile
-from .scripts import SpeechScript, generate_speech_script
+from .scripts import SpeechScript, from_scenario_spec, generate_speech_script
 from .tts_base import (
     OutOfLexiconError,
     TtsBackend,
@@ -480,9 +485,185 @@ def build_speech_corpus(
         )
 
 
+def materialize_utterance(
+    spec: UtteranceMaterializationSpec | Mapping[str, Any],
+    *,
+    seed: int,
+    split: str = "train",
+    tts_backend: TtsBackend | None = None,
+    cache_dir: str | Path | None = None,
+) -> MaterializationResult:
+    """Materialize a single Speech/ASR utterance scenario into WAV bytes, exact GT, quality, and digest."""
+    parsed = (
+        spec
+        if isinstance(spec, UtteranceMaterializationSpec)
+        else UtteranceMaterializationSpec.model_validate(spec)
+    )
+    eff_split = str(split or "train").strip().lower() or "train"
+    if eff_split in ("val", "dev"):
+        eff_split = "validation"
+
+    profile = parsed.acoustic_profile.strip().lower() or "clean"
+    if profile not in SYNTH_ACOUSTIC_PROFILES:
+        raise ValueError(
+            f"Unknown speech acoustic_profile {parsed.acoustic_profile!r}; "
+            f"expected one of {tuple(SYNTH_ACOUSTIC_PROFILES)}"
+        )
+
+    backend = (
+        tts_backend
+        if tts_backend is not None
+        else resolve_tts_backend(parsed.tts_backend, cache_dir=cache_dir)
+    )
+    backend_name = check_tts_provider_allowed(backend.name)
+    if parsed.tts_backend != "auto" and backend_name != parsed.tts_backend:
+        raise ValueError(
+            f"TTS backend mismatch: spec.tts_backend={parsed.tts_backend!r} "
+            f"does not match resolved backend name={backend.name!r}"
+        )
+    cache = TtsDiskCache(cache_dir) if cache_dir is not None else None
+    eff_policy = render_policy_for_profile(profile)
+    target_sr = int(parsed.target_sample_rate) if parsed.target_sample_rate is not None else eff_policy.audio_sample_rate
+    mutation_dicts = [m.to_op_dict() for m in parsed.mutations]
+    prompt = parsed.prompt if parsed.prompt else DEFAULT_ASR_PROMPT
+    is_authored = bool((parsed.text and parsed.text.strip()) or (parsed.written_form and parsed.written_form.strip()))
+    attempts = 1 if is_authored else max(1, int(parsed.max_retries) + 1)
+
+    last_result: MaterializationResult | None = None
+    for attempt in range(attempts):
+        attempt_seed = int(seed) + attempt
+        script = from_scenario_spec(parsed, split=eff_split, seed=attempt_seed)
+        voice_id = (
+            parsed.voice.strip()
+            if parsed.voice and parsed.voice.strip()
+            else backend.select_voice(lang=script.language, split=eff_split, seed=attempt_seed)
+        )
+        try:
+            pcm, sr = _synthesize_with_optional_cache(
+                backend,
+                cache,
+                text=script.spoken_form,
+                voice=voice_id,
+                lang=script.language,
+                seed=attempt_seed,
+            )
+        except OutOfLexiconError as exc:
+            gate_results = [
+                {
+                    "gate": "tts_lexicon",
+                    "passed": False,
+                    "reason": "out_of_lexicon",
+                    "metrics": {"detail": str(exc)},
+                }
+            ]
+            gt_err = {
+                "written_form": script.written_form,
+                "spoken_form": script.spoken_form,
+                "verifier_id": "asr_error_rate.v1",
+                "mutations_applied": [],
+            }
+            last_result = MaterializationResult(
+                media_kind="audio",
+                media_mime="audio/wav",
+                media_bytes=b"",
+                sample_rate=target_sr,
+                ground_truth=gt_err,
+                prompt=prompt,
+                verifier_id="asr_error_rate.v1",
+                quality={"passed": False, "gate_results": gate_results},
+                digest=compute_materialization_digest(
+                    media_kind="audio",
+                    media_mime="audio/wav",
+                    media_bytes=b"",
+                    sample_rate=target_sr,
+                    ground_truth=gt_err,
+                    prompt=prompt,
+                    verifier_id="asr_error_rate.v1",
+                ),
+                metadata={
+                    "domain": script.domain,
+                    "language": _normalize_corpus_language(script.language),
+                    "script": script.script,
+                    "voice": voice_id,
+                    "tts_backend": backend.name,
+                    "seed": attempt_seed,
+                },
+            )
+            continue
+
+        processed, gate = process_speech_audio(
+            np.asarray(pcm, dtype=np.float32).reshape(-1),
+            src_sr=int(sr),
+            profile=profile,
+            target_sr=target_sr,
+            seed=attempt_seed,
+            mutations=mutation_dicts,
+            phoneme_estimate=script.phoneme_estimate,
+            policy=eff_policy,
+        )
+        gate_results = [
+            {
+                "gate": "audio_quality",
+                "passed": gate.passed,
+                "reason": gate.reason,
+                "metrics": dict(gate.metrics),
+            }
+        ]
+        corpus_lang = _normalize_corpus_language(script.language)
+        ground_truth: dict[str, Any] = {
+            "written_form": script.written_form,
+            "spoken_form": script.spoken_form,
+            "reference": script.spoken_form,
+            "error_unit": error_unit_for(corpus_lang),
+            "verifier_id": "asr_error_rate.v1",
+            "mutations_applied": list(processed.stanza.get("mutations") or ()),
+        }
+        digest = compute_materialization_digest(
+            media_kind="audio",
+            media_mime="audio/wav",
+            media_bytes=processed.wav_bytes,
+            sample_rate=processed.sample_rate,
+            ground_truth=ground_truth,
+            prompt=prompt,
+            verifier_id="asr_error_rate.v1",
+        )
+        res = MaterializationResult(
+            media_kind="audio",
+            media_mime="audio/wav",
+            media_bytes=processed.wav_bytes,
+            sample_rate=processed.sample_rate,
+            ground_truth=ground_truth,
+            prompt=prompt,
+            verifier_id="asr_error_rate.v1",
+            quality={"passed": gate.passed, "gate_results": gate_results},
+            digest=digest,
+            metadata={
+                "domain": script.domain,
+                "language": corpus_lang,
+                "script": script.script,
+                "voice": voice_id,
+                "acoustic_profile": profile,
+                "acoustic_stanza": processed.stanza,
+                "duration_s": round(processed.duration_s, 4),
+                "code_switched": script.code_switched,
+                "tts_backend": backend.name,
+                "tts_license_spdx": backend.license_spdx,
+                "seed": attempt_seed,
+                "attempt": attempt,
+            },
+        )
+        last_result = res
+        if gate.passed:
+            return res
+
+    assert last_result is not None
+    return last_result
+
+
 __all__ = [
     "DEFAULT_ASR_PROMPT",
     "SPEECH_FACTORY_VERSION",
     "build_speech_corpus",
     "generate_speech_rows",
+    "materialize_utterance",
 ]

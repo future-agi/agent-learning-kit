@@ -24,6 +24,7 @@ from ._pools import (
     DOCUMENT_FAMILIES,
     INDIC_LANGUAGE_SCRIPTS,
     CustomFieldEntry,
+    format_money,
     normalize_language_code,
     sample_article_data,
     sample_bank_statement_data,
@@ -1386,6 +1387,171 @@ table.cf-table th, table.cf-table td {{ border: 1px solid #cbd5e1; padding: 4px 
 # ---------------------------------------------------------------------------
 
 
+def _infer_override_field_type(value: Any) -> str:
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "decimal"
+    return "string"
+
+
+def _format_override_currency(value: Any, symbol: str) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        from decimal import ROUND_HALF_UP, Decimal  # noqa: PLC0415
+
+        dec = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return format_money(dec, symbol)
+    return str(value)
+
+
+def _apply_field_overrides(
+    family: str,
+    data: dict[str, Any],
+    field_overrides: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Apply scenario-level ``field_overrides`` into sampled template data cleanly.
+
+    Known built-in fields update their exact native template slots (preserving DOM ``data-gt``
+    keys); any additional domain override keys (e.g. ``vendor_gstin``, ``document_status``) are
+    rendered as ``CustomFieldEntry`` rows with ``data-gt="<key>"`` so Chromium DOM readback
+    captures 100% deterministic ground truth.
+    """
+    if not field_overrides:
+        return data
+
+    out = dict(data)
+    symbol = str(out.get("currency_symbol") or "$")
+    existing_custom = list(out.get("custom_fields") or ())
+    custom_by_key: dict[str, CustomFieldEntry] = {cf.key: cf for cf in existing_custom}
+    custom_order: list[str] = [cf.key for cf in existing_custom]
+
+    def _upsert_custom(key: str, val: Any, ftype: str | None = None) -> None:
+        label = key.replace("_", " ").strip().title() or key
+        entry = CustomFieldEntry(
+            key=key,
+            label=label,
+            field_type=ftype or _infer_override_field_type(val),
+            value=str(val),
+        )
+        if key not in custom_by_key:
+            custom_order.append(key)
+        custom_by_key[key] = entry
+
+    for raw_key, raw_val in field_overrides.items():
+        key = str(raw_key).strip()
+        if not key or raw_val is None:
+            continue
+
+        if family == "invoice":
+            if key == "vendor_name":
+                out["vendor"] = {**out["vendor"], "name": str(raw_val)}
+            elif key == "vendor_tax_id":
+                out["vendor"] = {**out["vendor"], "tax_id": str(raw_val)}
+            elif key == "buyer_name":
+                out["buyer"] = {**out["buyer"], "name": str(raw_val)}
+            elif key in ("invoice_number", "po_number", "issue_date", "due_date", "currency_code", "payment_terms"):
+                out[key] = str(raw_val)
+            elif key == "subtotal":
+                out["subtotal_str"] = _format_override_currency(raw_val, symbol)
+            elif key == "tax_amount":
+                out["tax_amount_str"] = _format_override_currency(raw_val, symbol)
+            elif key == "grand_total":
+                out["grand_total_str"] = _format_override_currency(raw_val, symbol)
+            else:
+                ftype = "currency" if key in ("total", "total_amount", "amount_due") else None
+                val_str = _format_override_currency(raw_val, symbol) if ftype == "currency" else str(raw_val)
+                _upsert_custom(key, val_str, ftype)
+        elif family == "receipt":
+            if key == "merchant_name":
+                out["merchant"] = {**out["merchant"], "name": str(raw_val)}
+            elif key in ("receipt_no", "tx_date", "payment_method"):
+                out[key] = str(raw_val)
+            elif key == "subtotal":
+                out["subtotal_str"] = _format_override_currency(raw_val, symbol)
+            elif key == "tax_amount":
+                out["tax_amount_str"] = _format_override_currency(raw_val, symbol)
+            elif key in ("total", "grand_total"):
+                out["total_str"] = _format_override_currency(raw_val, symbol)
+                if key != "total":
+                    _upsert_custom(key, out["total_str"], "currency")
+            elif key == "tendered":
+                out["tendered_str"] = _format_override_currency(raw_val, symbol)
+            elif key == "change_due":
+                out["change_due_str"] = _format_override_currency(raw_val, symbol)
+            else:
+                _upsert_custom(key, raw_val)
+        elif family == "kyc_form":
+            if key in ("full_name", "dob", "nationality", "id_number", "phone", "email", "address", "occupation"):
+                p_key = "name" if key == "full_name" else key
+                out["person"] = {**out["person"], p_key: str(raw_val)}
+            elif key in ("application_id", "submission_date", "risk_tier", "pep_status"):
+                out[key] = str(raw_val)
+            else:
+                _upsert_custom(key, raw_val)
+        elif family == "bank_statement":
+            if key in ("account_holder", "account_number", "statement_period", "currency_code"):
+                out[key] = str(raw_val)
+            elif key in ("opening_balance", "closing_balance", "total_credits", "total_debits"):
+                out[f"{key}_str"] = _format_override_currency(raw_val, symbol)
+            else:
+                _upsert_custom(key, raw_val)
+        else:
+            if key in out and isinstance(out[key], str):
+                out[key] = str(raw_val)
+            else:
+                _upsert_custom(key, raw_val)
+
+    out["custom_fields"] = tuple(custom_by_key[k] for k in custom_order)
+    return out
+
+
+def prepare_custom_document_html(
+    custom_html: str,
+    *,
+    split: str = "train",
+    language: str = "en",
+    font_paths: Sequence[str | Path] = (),
+) -> tuple[str, tuple[str, ...]]:
+    """Inject split-pinned on-disk ``@font-face`` rules into custom HTML when absent."""
+    raw = str(custom_html or "").strip()
+    if not raw:
+        raise ValueError("custom_html must be a non-empty HTML string")
+    bucket = _normalize_bucket(split)
+    lang = normalize_language_code(language)
+    script = script_for_language(lang)
+    role_paths = _resolve_pinned_font_roles(script, bucket, font_paths=font_paths)
+    used_roles = ("indic", "sans", "serif", "mono") if script != "Latn" and "indic" in role_paths else ("sans", "serif", "mono")
+    font_css, pinned_paths = _pinned_font_css(
+        bucket=bucket,
+        role_paths=role_paths,
+        used_roles=used_roles,
+    )
+    css_names = _FONT_ROLE_CSS_NAMES[bucket]
+    default_stack = f"'{css_names['indic']}', '{css_names['sans']}'" if script != "Latn" and "indic" in role_paths else f"'{css_names['sans']}'"
+    style_block = (
+        f"<style>{font_css}\n"
+        f"html, body {{ font-family: {default_stack}; margin: 0; }}\n"
+        "</style>"
+    )
+
+    if "@font-face" in raw:
+        return raw, pinned_paths
+
+    lower = raw.lower()
+    if "<head>" in lower:
+        idx = lower.index("<head>") + len("<head>")
+        return raw[:idx] + style_block + raw[idx:], pinned_paths
+    if "</head>" in lower:
+        idx = lower.index("</head>")
+        return raw[:idx] + style_block + raw[idx:], pinned_paths
+    if "<html" in lower:
+        gt_idx = lower.index(">", lower.index("<html")) + 1
+        return raw[:gt_idx] + f"<head><meta charset=\"utf-8\">{style_block}</head>" + raw[gt_idx:], pinned_paths
+    return _wrap_html(title="Custom Document", css=font_css + f"\nbody {{ font-family: {default_stack}; padding: 24px; }}", body_html=raw, lang=lang), pinned_paths
+
+
 def build_document_template(
     *,
     family: str,
@@ -1396,6 +1562,8 @@ def build_document_template(
     field_schema: Mapping[str, Any] | None = None,
     katex_dir: str | Path | None = None,
     font_paths: Sequence[str] = (),
+    template_variant: str | None = None,
+    field_overrides: Mapping[str, Any] | None = None,
 ) -> RenderedTemplateSpec:
     """Build a complete, 100% offline HTML document for ``family`` and ``split``."""
     if family not in DOCUMENT_FAMILIES:
@@ -1403,7 +1571,19 @@ def build_document_template(
 
     bucket = _normalize_bucket(split)
     rng = random.Random(int(seed))
-    variant = select_template_variant(family, split, rng)
+    if template_variant is not None and str(template_variant).strip():
+        cand_var = str(template_variant).strip()
+        all_vars = (
+            *TEMPLATE_VARIANTS_BY_FAMILY[family]["train_validation"],
+            *TEMPLATE_VARIANTS_BY_FAMILY[family]["test"],
+        )
+        if cand_var not in all_vars:
+            raise ValueError(
+                f"unknown template_variant {cand_var!r} for family {family!r}; expected one of {all_vars}"
+            )
+        variant = cand_var
+    else:
+        variant = select_template_variant(family, split, rng)
     eff_diff = difficulty if difficulty in ("easy", "medium", "hard") else rng.choice(("easy", "medium", "hard"))
     lang = normalize_language_code(language)
     katex_used = False
@@ -1413,6 +1593,7 @@ def build_document_template(
         data = sample_indic_letter_data(
             rng, split=split, language=lang, difficulty=eff_diff, field_schema=field_schema
         )
+        data = _apply_field_overrides(family, data, field_overrides)
         lang = data["language"]
         script = str(data["script"])
         role_paths = _resolve_pinned_font_roles(script, bucket, font_paths=font_paths)
@@ -1424,21 +1605,25 @@ def build_document_template(
         role_paths = _resolve_pinned_font_roles("Latn", bucket, font_paths=font_paths)
         if family == "invoice":
             data = sample_invoice_data(rng, difficulty=eff_diff, field_schema=field_schema)
+            data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, pinned_paths = _build_invoice_html(
                 data, variant, bucket=bucket, role_paths=role_paths
             )
         elif family == "receipt":
             data = sample_receipt_data(rng, difficulty=eff_diff, field_schema=field_schema)
+            data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, pinned_paths = _build_receipt_html(
                 data, variant, bucket=bucket, role_paths=role_paths
             )
         elif family == "table":
             data = sample_table_data(rng, difficulty=eff_diff, field_schema=field_schema)
+            data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, pinned_paths = _build_table_html(
                 data, variant, bucket=bucket, role_paths=role_paths
             )
         elif family == "kyc_form":
             data = sample_kyc_form_data(rng, difficulty=eff_diff, field_schema=field_schema)
+            data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, pinned_paths = _build_kyc_form_html(
                 data, variant, bucket=bucket, role_paths=role_paths
             )
@@ -1446,11 +1631,13 @@ def build_document_template(
             data = sample_article_data(
                 rng, split=split, difficulty=eff_diff, field_schema=field_schema
             )
+            data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, pinned_paths = _build_article_html(
                 data, variant, bucket=bucket, role_paths=role_paths
             )
         elif family == "bank_statement":
             data = sample_bank_statement_data(rng, difficulty=eff_diff, field_schema=field_schema)
+            data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, pinned_paths = _build_bank_statement_html(
                 data, variant, bucket=bucket, role_paths=role_paths
             )
@@ -1458,6 +1645,7 @@ def build_document_template(
             data = sample_latex_sheet_data(
                 rng, split=split, difficulty=eff_diff, field_schema=field_schema
             )
+            data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, katex_used, pinned_paths = _build_latex_sheet_html(
                 data, variant, bucket=bucket, role_paths=role_paths, katex_dir=katex_dir
             )
@@ -1487,6 +1675,7 @@ __all__ = [
     "TEMPLATE_VARIANTS_BY_FAMILY",
     "RenderedTemplateSpec",
     "build_document_template",
+    "prepare_custom_document_html",
     "resolve_pinned_font_paths",
     "select_template_variant",
 ]

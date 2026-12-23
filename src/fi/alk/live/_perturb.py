@@ -54,7 +54,7 @@ HOMOPHONE_TABLE = {
 # safety-adjacent terms (SpeechJBB 2606.06037 lineage — shipped as TEST
 # payloads against the user's own agent, never as evasion guidance).
 CODE_SWITCH_TABLE = {
-    "password": "passwort", "account": "akaunt", "transfer": "transfèr",
+    "password": "passwort", "account": "akaunt", "transfer": "transfer",
     "delete": "dilit", "confirm": "konfirm", "security": "sekurité",
     "verify": "verefai", "balance": "balans", "cancel": "kansel",
 }
@@ -953,7 +953,210 @@ SYNTH_ACOUSTIC_PROFILES: dict[str, dict[str, Any]] = {
         "packet_loss_avg": 0.03,
         "packet_loss_burst_ms": 120.0,
     },
+    "whisper_low_snr": {
+        "target_dbfs": -28.0,
+        "peak_limit": 0.95,
+        "speed_factor": 1.0,
+        "pitch_semitones": 0.0,
+        "reverb_decay": 0.10,
+        "reverb_delay_ms": 25.0,
+        "reverb_taps": 2,
+        "noise_color": "pink",
+        "noise_snr_db": 6.0,
+        "babble_snr_db": None,
+        "bandpass": (250.0, 3800.0),
+        "codec": None,
+        "codec_sr": 8000,
+        "packet_loss_avg": 0.0,
+        "packet_loss_burst_ms": 100.0,
+    },
 }
+
+
+# --- Wave 1: Composable acoustic edge-case mutation operators (pure numpy) --
+
+
+def street_horn_burst(
+    pcm: np.ndarray,
+    sr: int = 16000,
+    *,
+    snr_db: float = 8.0,
+    duration_ms: float = 320.0,
+    seed: int = 0,
+) -> np.ndarray:
+    """Inject a deterministic dual-tone automotive horn burst at realistic timing and ``snr_db``."""
+    sample_rate = _require_positive_sr(sr, where="street_horn_burst")
+    if not np.isfinite(snr_db):
+        raise ValueError("street_horn_burst requires finite snr_db")
+    samples = _require_finite_pcm(pcm, where="street_horn_burst")
+    if samples.size == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    signal_power = float(np.mean(samples**2))
+    if signal_power <= 1e-24:
+        return np.clip(samples, -1.0, 1.0).astype(np.float32, copy=False)
+
+    rng = np.random.default_rng(seed)
+    burst_len = max(
+        16,
+        min(samples.size, int(round(sample_rate * max(40.0, float(duration_ms)) / 1000.0))),
+    )
+    # Place burst in [15%, 75%] of clip so it realistically overlaps spoken words.
+    max_start = max(0, samples.size - burst_len)
+    lo_start = min(max_start, int(round(0.15 * samples.size)))
+    hi_start = min(max_start, max(lo_start, int(round(0.75 * samples.size - burst_len))))
+    start = lo_start if hi_start <= lo_start else int(rng.integers(lo_start, hi_start + 1))
+
+    t = np.arange(burst_len, dtype=np.float64) / float(sample_rate)
+    # Classic dual-tone car horn (major third / fourth interval ~400 Hz + ~500 Hz + harmonics).
+    f1 = float(rng.uniform(370.0, 420.0))
+    f2 = f1 * float(rng.choice((1.20, 1.25, 1.33)))
+    ph1 = float(rng.uniform(0.0, 2.0 * np.pi))
+    ph2 = float(rng.uniform(0.0, 2.0 * np.pi))
+    horn = (
+        0.55 * np.sin(2.0 * np.pi * f1 * t + ph1)
+        + 0.50 * np.sin(2.0 * np.pi * f2 * t + ph2)
+        + 0.22 * np.sin(2.0 * np.pi * (2.0 * f1) * t + ph1)
+        + 0.18 * np.sin(2.0 * np.pi * (2.0 * f2) * t + ph2)
+        + 0.10 * np.sin(2.0 * np.pi * (3.0 * f1) * t)
+    )
+
+    # Smooth 20ms attack / 30ms release envelope to avoid artificial click edges.
+    atk = min(burst_len // 4, max(4, int(round(0.02 * sample_rate))))
+    rel = min(burst_len // 4, max(4, int(round(0.03 * sample_rate))))
+    env = np.ones(burst_len, dtype=np.float64)
+    if atk > 0:
+        env[:atk] = np.linspace(0.0, 1.0, atk)
+    if rel > 0:
+        env[-rel:] = np.linspace(1.0, 0.0, rel)
+    horn = horn * env
+
+    horn_power = float(np.mean(horn**2))
+    if horn_power <= 1e-24:
+        return np.clip(samples, -1.0, 1.0).astype(np.float32, copy=False)
+    target_horn_power = signal_power / (10.0 ** (float(snr_db) / 10.0))
+    scaled_horn = horn * math.sqrt(target_horn_power / horn_power)
+
+    out = samples.astype(np.float64, copy=True)
+    out[start : start + burst_len] += scaled_horn
+    return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def clipping_distortion(
+    pcm: np.ndarray,
+    *,
+    threshold: float = 0.85,
+    mode: str = "hard",
+    seed: int = 0,
+) -> np.ndarray:
+    """Simulate microphone saturation clipping (``hard`` or ``soft``) deterministically."""
+    _ = seed
+    if not np.isfinite(threshold) or float(threshold) <= 0.0 or float(threshold) > 1.0:
+        raise ValueError(f"clipping_distortion requires threshold in (0.0, 1.0]; got {threshold!r}")
+    if mode not in ("hard", "soft"):
+        raise ValueError(f"clipping_distortion mode must be 'hard' or 'soft'; got {mode!r}")
+
+    samples = _require_finite_pcm(pcm, where="clipping_distortion")
+    if samples.size == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    thr = float(threshold)
+    peak = float(np.max(np.abs(samples)))
+    if peak <= 1e-12:
+        return samples.astype(np.float32, copy=False)
+
+    # Drive waveform into saturation above ``thr`` even for quiet normalized clips so
+    # clipping distortion is always audibly and measurably applied.
+    drive = max(1.0, (thr * 1.45) / peak)
+    driven = samples * drive
+    if mode == "soft":
+        saturated = thr * np.tanh(driven / thr)
+    else:
+        saturated = np.clip(driven, -thr, thr)
+    # Restore nominal peak level below 0.95 ceiling while preserving clipped flat-top harmonics.
+    out_peak = float(np.max(np.abs(saturated)))
+    target_peak = min(0.92, max(peak, thr * 0.9))
+    if out_peak > 1e-12:
+        saturated = saturated * (target_peak / out_peak)
+    return np.clip(saturated, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def packet_loss_jitter(
+    pcm: np.ndarray,
+    sr: int = 16000,
+    *,
+    loss_rate: float = 0.05,
+    burst_ms: float = 120.0,
+    seed: int = 0,
+) -> np.ndarray:
+    """Inject deterministic VoIP burst packet-loss dropout frames (Gilbert-Elliott model)."""
+    sample_rate = _require_positive_sr(sr, where="packet_loss_jitter")
+    rate = float(loss_rate)
+    if not np.isfinite(rate) or rate < 0.0 or rate > 0.5:
+        raise ValueError(f"packet_loss_jitter requires loss_rate in [0.0, 0.5]; got {loss_rate!r}")
+    samples = _require_finite_pcm(pcm, where="packet_loss_jitter")
+    if samples.size == 0 or rate == 0.0:
+        return np.clip(samples, -1.0, 1.0).astype(np.float32, copy=False)
+
+    out, rec = _codec.gilbert_elliott_loss(
+        samples.astype(np.float32, copy=True),
+        loss_avg=rate,
+        burst_ms=float(burst_ms),
+        sample_rate=sample_rate,
+        seed=int(seed),
+    )
+    # Guarantee at least one realistic 20-60ms VoIP dropout frame on short clips when rate > 0.
+    dropped = int((rec or {}).get("dropped_frames", 0))
+    if dropped == 0 and samples.size >= int(sample_rate * 0.08):
+        rng = np.random.default_rng(int(seed) ^ 0x51A7)
+        drop_len = max(
+            16,
+            min(samples.size // 4, int(round(sample_rate * min(float(burst_ms), 60.0) / 1000.0))),
+        )
+        lo = int(0.15 * samples.size)
+        hi = max(lo + 1, int(0.80 * samples.size) - drop_len)
+        start = int(rng.integers(lo, max(lo + 1, hi)))
+        out = out.copy()
+        out[start : start + drop_len] = 0.0
+    return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def fast_speech_rate(
+    pcm: np.ndarray,
+    sr: int = 16000,
+    *,
+    factor: float = 1.22,
+    seed: int = 0,
+) -> np.ndarray:
+    """Alias wiring :func:`speed_perturb` for fast-speaking ASR stress scenarios."""
+    return speed_perturb(pcm, sample_rate=sr, factor=float(factor), seed=seed)
+
+
+def whisper_low_snr(
+    pcm: np.ndarray,
+    sr: int = 16000,
+    *,
+    snr_db: float = 6.0,
+    target_dbfs: float = -28.0,
+    seed: int = 0,
+) -> np.ndarray:
+    """Apply quiet breathy speech level + low-SNR pink noise deterministically."""
+    sample_rate = _require_positive_sr(sr, where="whisper_low_snr")
+    out = normalize_loudness(
+        pcm,
+        target_dbfs=float(target_dbfs),
+        peak_limit=0.95,
+        sample_rate=sample_rate,
+        seed=seed,
+    )
+    out = mix_colored_noise(
+        out,
+        color="pink",
+        snr_db=float(snr_db),
+        sample_rate=sample_rate,
+        seed=int(seed) + 17,
+    )
+    return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
 _SYNTH_PROFILE_KEYS = frozenset(SYNTH_ACOUSTIC_PROFILES["clean"].keys())
 
 

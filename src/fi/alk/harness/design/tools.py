@@ -32,7 +32,7 @@ from pydantic import ValidationError
 
 from ..backends import ToolServer, tool, tool_server
 from ..catalogue import load_catalogue
-from ..contract import AgentContract
+from ..contract import SYNTHETIC_MODALITIES, AgentContract
 from ..folder import read_all
 from ..releases import (
     ATTACHED,
@@ -61,6 +61,13 @@ from ..world.tools import DRAFT
 from .contract import write_contract
 from .edits import Answer, DesignEditError, apply_edits, describe_changes
 from .handlers import ALLOWED_IMPORTS, behaviour_problems, source_problems
+from .materialization import (
+    MATERIALIZATION_CONFIG,
+    configure_materialization_workspace,
+    materialize_batch_in_workspace,
+    materialize_scenario_in_workspace,
+    preview_materialization_in_workspace,
+)
 from .proof import ViewProof
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, SOURCE_OUTCOME_GUIDANCE, action_code_guidance, record_role_problem, reveals_source_answer
 from .reviewed_sources import EVIDENCE, REVIEW_REQUIRED, load_evidence
@@ -183,6 +190,16 @@ BUILD_IT_NOW = (
     "tools already in tools.json), the rules with add_policy_rule, sequences, world checks, "
     "sub-goals and the simulator prompt, then save_world."
 )
+BUILD_MATERIALIZED_NOW = (
+    "Configure the materialization backend with configure_materialization (domain, families/voices/solver, "
+    "mutations), then plan diverse named edge-case scenarios covering every approved use case and "
+    "materialize them with materialize_scenario or materialize_batch, verify with check_design, "
+    "and seal with finish_design."
+)
+
+
+def _build_instruction(modality: str | None) -> str:
+    return BUILD_MATERIALIZED_NOW if modality in SYNTHETIC_MODALITIES else BUILD_IT_NOW
 
 
 def approved_with_changes(
@@ -196,7 +213,7 @@ def approved_with_changes(
         "people and the summary that mention it) so the design stays consistent.\n\n"
         + approval_question(name, built).split("\n\n", 1)[1]
         + "\n\n"
-        + BUILD_IT_NOW
+        + _build_instruction(built.modality)
     )
 
 
@@ -453,6 +470,18 @@ class DesignTools:
             f"Policy rules: {', '.join(rule.id for rule in self._policy().rules) or 'none yet'}. "
             f"Scenarios: {len(read_all(self.workspace))} (target: {design.scenario_count})."
         )
+        if design.modality in SYNTHETIC_MODALITIES:
+            mat_cfg = self.workspace / MATERIALIZATION_CONFIG
+            lines.append(
+                f"Materialization backend ({design.modality}): "
+                + (
+                    "configured (materialization_config.json present). Use materialize_scenario / "
+                    "materialize_batch / preview_materialization to generate edge-case scenarios."
+                    if mat_cfg.is_file()
+                    else "not configured yet. Call configure_materialization first, then materialize "
+                    "named edge-case scenarios with materialize_scenario or materialize_batch."
+                )
+            )
         if evidence := load_evidence(self.workspace, design):
             lines.append(SOURCE_OUTCOME_GUIDANCE + action_code_guidance(evidence["cases"]) + INDEPENDENT_SCENARIO_GUIDANCE)
             lines.append(
@@ -537,7 +566,8 @@ class DesignTools:
         if edits and edits.get("edits"):
             built = self.design().proposal or proposal
             return _ok(fixed + approved_with_changes(design.name, proposal, built, edits))
-        return _ok(fixed + "Approved. " + BUILD_IT_NOW)
+        approved_modality = self.design().modality or proposal.modality
+        return _ok(fixed + "Approved. " + _build_instruction(approved_modality))
 
     @staticmethod
     def _type_answer(answer: str) -> str:
@@ -919,6 +949,12 @@ class DesignTools:
             "design_world_missing",
             "design_world_unsafe",
             "design_output_exists",
+            "design_materialization_invalid",
+            "design_quality_gate_failed",
+            "design_media_digest_mismatch",
+            "design_ground_truth_digest_mismatch",
+            "design_inv1_violation",
+            "design_inv2_violation",
             "suite_scenario_invalid",
             "suite_policy_profile_invalid",
             "suite_release_invalid",
@@ -931,6 +967,7 @@ class DesignTools:
         root = self.workspace
         for name in (
             "design.json",
+            MATERIALIZATION_CONFIG,
             TOOLS,
             POLICY,
             SERVERS,
@@ -1285,6 +1322,109 @@ class DesignTools:
         )
         self.done = True
 
+    # --- synthetic materialization tools ------------------------------------------------------
+
+    async def configure_materialization(self, args: dict[str, Any]) -> dict[str, Any]:
+        if refused := self._unapproved():
+            return _err(refused)
+        design = self.design()
+        if design.modality not in SYNTHETIC_MODALITIES:
+            return _err(
+                f"configure_materialization is only available for synthetic modalities "
+                f"({', '.join(sorted(SYNTHETIC_MODALITIES))}), not {design.modality!r}."
+            )
+        try:
+            payload = await asyncio.to_thread(
+                configure_materialization_workspace,
+                self.workspace,
+                design_name=design.name,
+                modality=design.modality,
+                args=args,
+            )
+        except ValueError as exc:
+            return _err(f"Materialization config rejected: {exc}")
+        if design.stage == "world":
+            save_design(self.workspace, design.model_copy(update={"stage": "suite"}))
+            self.refresh_contract()
+            self.reopen = True
+            payload["stage"] = "suite"
+        else:
+            payload["stage"] = design.stage
+        return _ok(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+
+    async def materialize_scenario(self, args: dict[str, Any]) -> dict[str, Any]:
+        if refused := self._unapproved():
+            return _err(refused)
+        design = self.design()
+        if design.modality not in SYNTHETIC_MODALITIES:
+            return _err(
+                f"materialize_scenario is only available for synthetic modalities "
+                f"({', '.join(sorted(SYNTHETIC_MODALITIES))}), not {design.modality!r}."
+            )
+        try:
+            payload, is_error = await asyncio.to_thread(
+                materialize_scenario_in_workspace,
+                self.workspace,
+                design_name=design.name,
+                modality=design.modality,
+                args=args,
+            )
+        except ValueError as exc:
+            return _err(f"Scenario materialization rejected: {exc}")
+        if not is_error and design.stage == "world":
+            save_design(self.workspace, design.model_copy(update={"stage": "suite"}))
+            self.refresh_contract()
+            self.reopen = True
+        body = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+        return _err(body) if is_error else _ok(body)
+
+    async def materialize_batch(self, args: dict[str, Any]) -> dict[str, Any]:
+        if refused := self._unapproved():
+            return _err(refused)
+        design = self.design()
+        if design.modality not in SYNTHETIC_MODALITIES:
+            return _err(
+                f"materialize_batch is only available for synthetic modalities "
+                f"({', '.join(sorted(SYNTHETIC_MODALITIES))}), not {design.modality!r}."
+            )
+        try:
+            payload, is_error = await asyncio.to_thread(
+                materialize_batch_in_workspace,
+                self.workspace,
+                design_name=design.name,
+                modality=design.modality,
+                args=args,
+            )
+        except ValueError as exc:
+            return _err(f"Batch materialization rejected: {exc}")
+        if payload.get("succeeded_count", 0) > 0 and design.stage == "world":
+            save_design(self.workspace, design.model_copy(update={"stage": "suite"}))
+            self.refresh_contract()
+            self.reopen = True
+        body = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+        return _err(body) if is_error else _ok(body)
+
+    async def preview_materialization(self, args: dict[str, Any]) -> dict[str, Any]:
+        if refused := self._unapproved():
+            return _err(refused)
+        design = self.design()
+        if design.modality not in SYNTHETIC_MODALITIES:
+            return _err(
+                f"preview_materialization is only available for synthetic modalities "
+                f"({', '.join(sorted(SYNTHETIC_MODALITIES))}), not {design.modality!r}."
+            )
+        try:
+            payload, is_error = await asyncio.to_thread(
+                preview_materialization_in_workspace,
+                self.workspace,
+                modality=design.modality,
+                args=args,
+            )
+        except ValueError as exc:
+            return _err(f"Preview materialization rejected: {exc}")
+        body = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+        return _err(body) if is_error else _ok(body)
+
     def guard_world(self, server: ToolServer, left_out: frozenset[str]) -> ToolServer:
         """The world server for a design: without `left_out`, refusing to build before approval,
         writing the world back after every change, and opening the scenario tools on save."""
@@ -1371,9 +1511,35 @@ class DesignTools:
                 "description": "agent_policy only: the sub-goals that grade it",
             },
         }
-        return tool_server(
-            name=DESIGN_SERVER,
-            tools=[
+        materialization_directive_schema = {
+            "type": "object",
+            "properties": {
+                "type": {
+                    "type": "string",
+                    "enum": ["document", "utterance", "visual", "procedural_task"],
+                },
+                "spec": {"type": "object"},
+            },
+            "required": ["type", "spec"],
+        }
+        scenario_item_schema = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "scenario_key": {"type": "string"},
+                "brief": {"type": "string"},
+                "use_case": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "split": {"type": "string", "enum": ["train", "test"]},
+                "must_pass": {"type": "boolean"},
+                "persona": {"type": "object"},
+                "sub_goals": {"type": "array"},
+                "materialization": materialization_directive_schema,
+                "seed": {"type": "integer"},
+            },
+            "required": ["name", "brief", "use_case", "materialization"],
+        }
+        tools_list = [
                 tool(
                     "propose_design",
                     "Ask the person to approve the design before anything is built: a one-line "
@@ -1489,5 +1655,90 @@ class DesignTools:
                     "Stop: the design cannot be finished. Say why.",
                     schema({"reason": str}, ["reason"]),
                 )(_safe(self.stop_design)),
-            ],
+        ]
+        if self.design().modality in SYNTHETIC_MODALITIES:
+            tools_list.extend(
+                [
+                    tool(
+                        "configure_materialization",
+                        "Configure the deterministic materialization backend for ocr_document, "
+                        "speech_asr, multimodal_vqa, or procedural_sim. Writes materialization_config.json, "
+                        "advances the workspace to suite stage, and returns the composable mutation catalog "
+                        "plus an annotated HTML data-gt skeleton for custom layouts.",
+                        schema(
+                            {
+                                "domain": str,
+                                "families": {"type": "array", "items": {"type": "string"}},
+                                "languages": {"type": "array", "items": {"type": "string"}},
+                                "voices": {"type": "array", "items": {"type": "string"}},
+                                "tts_backend": str,
+                                "allow_training_with_cloud_tts": bool,
+                                "solver": str,
+                                "default_scan_profile": str,
+                                "default_acoustic_profile": str,
+                                "default_difficulty": str,
+                                "field_schema": {"type": "object"},
+                                "mutations": {"type": "array", "items": {"type": "string"}},
+                                "extra": {"type": "object"},
+                            },
+                            ["domain"],
+                        ),
+                    )(_safe(self.configure_materialization)),
+                    tool(
+                        "materialize_scenario",
+                        "Materialize one named edge-case scenario via fi.alk.synth.materialize, "
+                        "enforcing quality gates and INV-1/INV-2/INV-3. Writes media, canonical "
+                        "scenario.json, and sealed ground_truth.json into scenarios/<key>/ and "
+                        "returns a clean summary (never returning raw GT on test split).",
+                        schema(
+                            {
+                                "name": str,
+                                "scenario_key": str,
+                                "brief": str,
+                                "use_case": str,
+                                "tags": {"type": "array", "items": {"type": "string"}},
+                                "split": {"type": "string", "enum": ["train", "test"]},
+                                "must_pass": bool,
+                                "persona": {"type": "object"},
+                                "sub_goals": {"type": "array"},
+                                "materialization": materialization_directive_schema,
+                                "seed": int,
+                            },
+                            ["name", "brief", "use_case", "materialization"],
+                        ),
+                    )(_safe(self.materialize_scenario)),
+                    tool(
+                        "materialize_batch",
+                        "Materialize a batch of planned named edge-case scenarios in one pooled "
+                        "backend call (minimizing Chromium latency). Enforces quality gates and "
+                        "INV-1/INV-2/INV-3 for every scenario.",
+                        schema(
+                            {
+                                "scenarios": {
+                                    "type": "array",
+                                    "items": scenario_item_schema,
+                                    "minItems": 1,
+                                },
+                                "base_seed": int,
+                            },
+                            ["scenarios"],
+                        ),
+                    )(_safe(self.materialize_batch)),
+                    tool(
+                        "preview_materialization",
+                        "Render a quick preview of a single materialization directive into .previews/ "
+                        "for iteration without registering a scenario in the suite.",
+                        schema(
+                            {
+                                "materialization": materialization_directive_schema,
+                                "seed": int,
+                            },
+                            ["materialization"],
+                        ),
+                    )(_safe(self.preview_materialization)),
+                ]
+            )
+        return tool_server(
+            name=DESIGN_SERVER,
+            tools=tools_list,
         )

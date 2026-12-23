@@ -588,9 +588,80 @@ def generate_speech_script(
     )
 
 
+def from_scenario_spec(
+    spec: Mapping[str, Any] | Any,
+    *,
+    split: str = "train",
+    seed: int = 0,
+) -> SpeechScript:
+    """Build a deterministic :class:`SpeechScript` from an ``UtteranceMaterializationSpec`` or mapping.
+
+    When ``text`` or ``written_form`` is authored on ``spec``, normalizes it deterministically
+    via :func:`normalize_utterance` so ``written_form`` and ``spoken_form`` GT are 100% exact
+    (INV-3). Otherwise generates a domain utterance via :func:`generate_speech_script`.
+    """
+    if isinstance(spec, Mapping):
+        data = dict(spec)
+    elif hasattr(spec, "model_dump"):
+        data = spec.model_dump(mode="python")
+    else:
+        raise TypeError(f"from_scenario_spec expects a mapping or Pydantic model, got {type(spec).__name__}")
+
+    domain = canonical_speech_domain(str(data.get("domain") or "clinic_intake"))
+    lang = str(data.get("language") or "en").strip() or "en"
+    difficulty = str(data.get("difficulty") or "medium").strip().lower() or "medium"
+    authored_text = data.get("text")
+    explicit_written = data.get("written_form")
+
+    raw_written = (
+        str(explicit_written).strip()
+        if explicit_written is not None and str(explicit_written).strip()
+        else (str(authored_text).strip() if authored_text is not None and str(authored_text).strip() else "")
+    )
+    if raw_written:
+        norm = normalize_utterance(raw_written, lang=lang)
+        script_code = _detect_script(norm.spoken_form)
+        code_switched = domain == "hinglish_support" or (
+            script_code == "Deva" and any("a" <= ch.lower() <= "z" for ch in raw_written)
+        )
+        return SpeechScript(
+            domain=domain,
+            split=split,
+            language=lang,
+            script=script_code,
+            template_id=f"{domain}_authored",
+            template_family=f"{domain}_{split}_authored",
+            difficulty=difficulty,
+            written_form=norm.written_form,
+            spoken_form=norm.spoken_form,
+            phoneme_estimate=norm.phoneme_estimate,
+            code_switched=code_switched,
+            disfluency_applied=False,
+            slots={},
+        )
+
+    extra: dict[str, Any] = {}
+    slot_overrides = data.get("slot_overrides")
+    if isinstance(slot_overrides, Mapping) and slot_overrides:
+        extra["slot_overrides"] = dict(slot_overrides)
+    synth_spec = SynthSpec(
+        modality="speech_asr",
+        domain=domain,
+        count=1,
+        seed=int(seed),
+        languages=[lang],
+        difficulty=difficulty if difficulty in ("easy", "medium", "hard", "mixed") else "medium",
+        perturb_profile=str(data.get("acoustic_profile") or "clean"),
+        field_schema=dict(data.get("field_schema") or {}),
+        extra=extra,
+    )
+    return generate_speech_script(synth_spec, split=split, seed=int(seed), language=lang)
+
+
 __all__ = [
     "SUPPORTED_SPEECH_DOMAINS",
     "SpeechScript",
     "canonical_speech_domain",
+    "from_scenario_spec",
     "generate_speech_script",
 ]

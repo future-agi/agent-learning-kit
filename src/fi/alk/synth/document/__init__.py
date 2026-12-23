@@ -12,7 +12,12 @@ from ._pools import (
     resolve_domain_families,
     script_for_language,
 )
-from .degrade import VALID_SCAN_PROFILES, DegradedDocument, degrade_document
+from .degrade import (
+    VALID_SCAN_PROFILES,
+    DegradedDocument,
+    check_destructive_occlusion_budget,
+    degrade_document,
+)
 from .factory import (
     GENERATOR_VERSION,
     VALID_TASK_FAMILIES,
@@ -20,6 +25,7 @@ from .factory import (
     build_document_corpus,
     default_task_families_for_domain,
     generate_document_rows,
+    materialize_document,
 )
 from .latex import (
     LatexRenderResult,
@@ -31,6 +37,7 @@ from .latex import (
     render_latex_pillow,
 )
 from .render import (
+    ChromiumPagePool,
     DomGtElement,
     RenderedDocument,
     check_font_cmap_coverage,
@@ -48,6 +55,7 @@ from .templates import (
     TEMPLATE_VARIANTS_BY_FAMILY,
     RenderedTemplateSpec,
     build_document_template,
+    prepare_custom_document_html,
     select_template_variant,
 )
 
@@ -58,6 +66,7 @@ __all__ = [
     "TEMPLATE_VARIANTS_BY_FAMILY",
     "VALID_SCAN_PROFILES",
     "VALID_TASK_FAMILIES",
+    "ChromiumPagePool",
     "CustomFieldEntry",
     "DegradedDocument",
     "DomGtElement",
@@ -67,6 +76,7 @@ __all__ = [
     "SealResult",
     "build_document_corpus",
     "build_document_template",
+    "check_destructive_occlusion_budget",
     "check_font_cmap_coverage",
     "check_gt_visibility_and_bounds",
     "check_non_blank_render",
@@ -85,7 +95,9 @@ __all__ = [
     "latex_to_html_math",
     "latex_to_unicode_math",
     "make_document_quality_gate",
+    "materialize_document",
     "normalize_language_code",
+    "prepare_custom_document_html",
     "render_document_html",
     "render_latex_expression_png",
     "render_latex_pillow",

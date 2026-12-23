@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .acoustic import (
     ProcessedAudio,
+    apply_acoustic_mutations,
     check_audio_quality,
     process_speech_audio,
     render_policy_for_profile,
@@ -14,6 +15,7 @@ from .factory import (
     SPEECH_FACTORY_VERSION,
     build_speech_corpus,
     generate_speech_rows,
+    materialize_utterance,
 )
 from .normalize import (
     NormalizedUtterance,
@@ -30,6 +32,7 @@ from .scripts import (
     SUPPORTED_SPEECH_DOMAINS,
     SpeechScript,
     canonical_speech_domain,
+    from_scenario_spec,
     generate_speech_script,
 )
 from .tts_base import (
@@ -93,6 +96,7 @@ __all__ = [
     "TtsError",
     "TtsUnavailableError",
     "VertexTtsBackend",
+    "apply_acoustic_mutations",
     "build_speech_corpus",
     "canonical_speech_domain",
     "check_audio_quality",
@@ -105,10 +109,12 @@ __all__ = [
     "encode_kokoro_tokens",
     "estimate_phoneme_count",
     "fetch_kokoro_models",
+    "from_scenario_spec",
     "generate_speech_rows",
     "generate_speech_script",
     "integer_to_words",
     "lexicon_g2p",
+    "materialize_utterance",
     "normalize_spoken_text",
     "normalize_utterance",
     "ordinal_to_words",

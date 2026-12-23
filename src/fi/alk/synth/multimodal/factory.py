@@ -12,6 +12,21 @@ from typing import Any
 
 from PIL import Image, ImageStat
 
+from ...environments.designworld import pack as dw_pack
+from ...harness.page_render import DOM_GT_READBACK_JS, RenderedPage, render_page
+from ..document.render import (
+    ChromiumPagePool,
+    extract_fields_from_gt,
+    extract_layout_regions_from_gt,
+    extract_page_text_from_gt,
+    render_document_html,
+)
+from ..document.templates import prepare_custom_document_html
+from ..materialize import (
+    MaterializationResult,
+    VisualMaterializationSpec,
+    compute_materialization_digest,
+)
 from ..quality import QualityGateResult, QualityStats, run_with_rejection_sampling
 from ..rows import (
     DEFAULT_SYNTH_MAX_ROW_GROUP_BYTES,
@@ -21,7 +36,13 @@ from ..rows import (
 )
 from ..seal import SealedSyntheticCorpus, seal_synthetic_corpus
 from ..spec import SynthSpec
-from .briefs import generate_design_brief_rows, generate_watercolour_brief_rows
+from .briefs import (
+    _render_watercolour_brief_card_png,
+    generate_design_brief_rows,
+    generate_watercolour_brief_rows,
+    mint_design_brief,
+    mint_watercolour_brief,
+)
 from .charts import (
     CHART_TYPES,
     TEST_PALETTES,
@@ -29,6 +50,7 @@ from .charts import (
     ChartSpec,
     ChartType,
     chart_summary_metadata,
+    chart_to_html,
     detect_colliding_value_labels,
     generate_chart_spec,
     render_chart_png,
@@ -42,8 +64,10 @@ from .ui import (
     RenderedUIScreen,
     ScreenType,
     UITaskKind,
+    build_ui_tasks,
     generate_ui_screen_spec,
     render_ui_screen,
+    validate_ui_readback_and_extract_boxes,
 )
 
 SUPPORTED_MULTIMODAL_DOMAINS: tuple[str, ...] = (
@@ -464,9 +488,592 @@ def build_multimodal_corpus(
         )
 
 
+SUPPORTED_VISUAL_MUTATIONS: tuple[str, ...] = (
+    "overlapping_labels",
+    "low_contrast_theme",
+    "dense_legend",
+    "modal_occlusion",
+    "mobile_viewport",
+    "dual_axis_trap",
+)
+
+
+def _render_html_with_optional_renderer(
+    html: str,
+    *,
+    width: int,
+    height: int,
+    seed: int,
+    readback: str | None = None,
+    deadline_seconds: float = 45.0,
+    renderer: Any = None,
+) -> RenderedPage:
+    if renderer is not None:
+        if isinstance(renderer, ChromiumPagePool):
+            return renderer.render_page(
+                html,
+                width=width,
+                height=height,
+                seed=seed,
+                deadline_seconds=deadline_seconds,
+                readback=readback,
+            )
+        if callable(renderer):
+            out = renderer(
+                html,
+                width=width,
+                height=height,
+                seed=seed,
+                readback=readback,
+                deadline_seconds=deadline_seconds,
+            )
+            if isinstance(out, RenderedPage):
+                return out
+            raise TypeError(
+                f"custom visual renderer must return RenderedPage, got {type(out).__name__}"
+            )
+        raise TypeError(
+            f"renderer must be ChromiumPagePool, callable, or None; got {type(renderer).__name__}"
+        )
+    if width < 500:
+        # Headless Chrome enforces a ~500px minimum OS window width unless CDP device
+        # metrics override is applied; ChromiumPagePool sets exact mobile device metrics.
+        with ChromiumPagePool() as pool:
+            return pool.render_page(
+                html,
+                width=width,
+                height=height,
+                seed=seed,
+                deadline_seconds=deadline_seconds,
+                readback=readback,
+            )
+    return render_page(
+        html,
+        width=width,
+        height=height,
+        seed=seed,
+        deadline_seconds=deadline_seconds,
+        readback=readback,
+    )
+
+
+def _apply_html_visual_mutations(
+    html: str,
+    mutations: Sequence[Mapping[str, Any]],
+    *,
+    is_chart: bool = False,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Inject deterministic CSS/SVG/DOM visual edge-case mutations into chart/UI HTML."""
+    out = html
+    applied: list[dict[str, Any]] = []
+    css_snippets: list[str] = []
+    body_overlays: list[str] = []
+
+    for mut in mutations:
+        op = str(mut.get("op") or "").strip().lower()
+        params = {k: v for k, v in mut.items() if k != "op"}
+        if op == "low_contrast_theme":
+            contrast = float(params.get("contrast", 0.52))
+            brightness = float(params.get("brightness", 1.12))
+            css_snippets.append(
+                f"html, body {{ filter: contrast({contrast:.2f}) brightness({brightness:.2f}); }}"
+            )
+            applied.append({"operator": op, "contrast": contrast, "brightness": brightness})
+        elif op == "overlapping_labels":
+            css_snippets.append(
+                "text, .val-label, .val-label-inv, .axis-label { letter-spacing: -1.5px; font-size: 13px !important; }"
+            )
+            applied.append({"operator": op, **params})
+        elif op == "dense_legend":
+            css_snippets.append(
+                ".legend-item, g.legend text { font-size: 9px !important; }"
+            )
+            applied.append({"operator": op, **params})
+        elif op == "modal_occlusion":
+            title = str(params.get("title") or "Session Notice")
+            body = str(params.get("message") or "Background refresh in progress. Review metrics carefully.")
+            opacity = float(params.get("opacity", 0.88))
+            body_overlays.append(
+                '<div class="alk-modal-occlusion" style="'
+                "position:fixed;right:20px;bottom:20px;width:280px;padding:14px 16px;"
+                f"background:rgba(15,23,42,{opacity:.2f});color:#f8fafc;border-radius:8px;"
+                'box-shadow:0 8px 24px rgba(0,0,0,0.35);font-family:sans-serif;font-size:12px;z-index:9999;">'
+                f'<div style="font-weight:700;margin-bottom:4px;">{title}</div>'
+                f"<div>{body}</div>"
+                "</div>"
+            )
+            applied.append({"operator": op, "title": title, "opacity": opacity})
+        elif op == "dual_axis_trap" and is_chart:
+            # Inject a subtle right-side secondary axis scale banner inside the chart container.
+            scale_factor = float(params.get("secondary_scale", 10.0))
+            body_overlays.append(
+                '<div class="alk-dual-axis-badge" style="'
+                "position:fixed;top:10px;right:12px;padding:4px 8px;border:1px solid #94a3b8;"
+                'background:rgba(255,255,255,0.92);color:#334155;font-size:11px;font-family:sans-serif;z-index:50;">'
+                f"Right Axis: Index x{scale_factor:g}"
+                "</div>"
+            )
+            applied.append({"operator": op, "secondary_scale": scale_factor})
+        elif op == "mobile_viewport":
+            css_snippets.append("body { overflow-x: hidden; }")
+            applied.append({"operator": op, **params})
+        elif op:
+            applied.append({"operator": op, **params})
+
+    if css_snippets:
+        style_tag = "<style>\n" + "\n".join(css_snippets) + "\n</style>"
+        if "</head>" in out:
+            out = out.replace("</head>", style_tag + "\n</head>", 1)
+        else:
+            out = style_tag + "\n" + out
+    if body_overlays:
+        overlay_html = "\n".join(body_overlays)
+        if "</body>" in out:
+            out = out.replace("</body>", overlay_html + "\n</body>", 1)
+        else:
+            out = out + "\n" + overlay_html
+    return out, applied
+
+
+def materialize_visual(
+    spec: VisualMaterializationSpec | Mapping[str, Any],
+    *,
+    seed: int,
+    split: str = "train",
+    renderer: Any = None,
+) -> MaterializationResult:
+    """Materialize a single Multimodal VQA scenario (charts, UI, design/watercolour brief, or custom HTML)."""
+    parsed = (
+        spec
+        if isinstance(spec, VisualMaterializationSpec)
+        else VisualMaterializationSpec.model_validate(spec)
+    )
+    eff_split = str(split or "train").strip().lower() or "train"
+    if eff_split in ("val", "dev"):
+        eff_split = "validation"
+
+    mut_dicts = [m.to_op_dict() for m in parsed.visual_mutations]
+    mut_ops = {str(m["op"]).strip().lower() for m in mut_dicts}
+    is_mobile = "mobile_viewport" in mut_ops
+
+    domain = parsed.domain
+    if domain in ("design_brief", "design_briefs"):
+        synth_spec = SynthSpec(
+            modality="multimodal_vqa",
+            domain="design_briefs",
+            count=1,
+            seed=int(seed),
+            languages=[parsed.language],
+            difficulty=parsed.difficulty,
+            field_schema=dict(parsed.field_schema),
+            extra=dict(parsed.extra),
+        )
+        task, meta = mint_design_brief(synth_spec, index=0, seed=int(seed), split=eff_split)
+        png = dw_pack.render_synthetic_target_png(task.document, max_dim=640)
+        ok_png, png_err, png_w, png_h = _check_png_non_blank(png)
+        ref_fields = {
+            "headline": meta["headline"],
+            "subtitle": meta["subtitle"],
+            "element_count": meta["element_count"],
+        }
+        prompt = parsed.prompt or (
+            f"Inspect this DesignWorld target mockup ({meta['skin_label']}) and return a JSON "
+            'object with exact keys "headline", "subtitle", and "element_count".'
+        )
+        gt = {
+            "fields": ref_fields,
+            "field_types": {"headline": "string", "subtitle": "string", "element_count": "int"},
+            "task_id": task.task_id,
+            "mutations_applied": [],
+            "verifier_id": "document_fields.v1",
+        }
+        return MaterializationResult(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=png,
+            sample_rate=None,
+            ground_truth=gt,
+            prompt=prompt,
+            verifier_id="document_fields.v1",
+            quality={
+                "passed": bool(ok_png),
+                "gate_results": [
+                    {"gate": "png_non_blank", "passed": bool(ok_png), "reason": png_err, "metrics": {"width": png_w, "height": png_h}}
+                ],
+            },
+            digest=compute_materialization_digest(
+                media_kind="image",
+                media_mime="image/png",
+                media_bytes=png,
+                sample_rate=None,
+                ground_truth=gt,
+                prompt=prompt,
+                verifier_id="document_fields.v1",
+            ),
+            metadata={
+                "domain": "design_brief",
+                "split": eff_split,
+                "image_width": png_w,
+                "image_height": png_h,
+                "seed": int(seed),
+                **meta,
+            },
+        )
+
+    if domain in ("watercolour", "watercolour_briefs"):
+        synth_spec = SynthSpec(
+            modality="multimodal_vqa",
+            domain="watercolour_briefs",
+            count=1,
+            seed=int(seed),
+            languages=[parsed.language],
+            difficulty=parsed.difficulty,
+            field_schema=dict(parsed.field_schema),
+            extra=dict(parsed.extra),
+        )
+        task, meta = mint_watercolour_brief(synth_spec, index=0, seed=int(seed), split=eff_split)
+        png = _render_watercolour_brief_card_png(task, mood=meta["palette_mood"])
+        ok_png, png_err, png_w, png_h = _check_png_non_blank(png)
+        ref_fields = {"subject": task.subject, "palette_mood": meta["palette_mood"]}
+        prompt = parsed.prompt or (
+            "Extract the visible brief fields from this Watercolour brief card as a JSON "
+            'object with exact keys "subject" and "palette_mood".'
+        )
+        gt = {
+            "fields": ref_fields,
+            "field_types": {"subject": "string", "palette_mood": "string"},
+            "task_id": task.task_id,
+            "mutations_applied": [],
+            "verifier_id": "document_fields.v1",
+        }
+        return MaterializationResult(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=png,
+            sample_rate=None,
+            ground_truth=gt,
+            prompt=prompt,
+            verifier_id="document_fields.v1",
+            quality={
+                "passed": bool(ok_png),
+                "gate_results": [
+                    {"gate": "png_non_blank", "passed": bool(ok_png), "reason": png_err, "metrics": {"width": png_w, "height": png_h}}
+                ],
+            },
+            digest=compute_materialization_digest(
+                media_kind="image",
+                media_mime="image/png",
+                media_bytes=png,
+                sample_rate=None,
+                ground_truth=gt,
+                prompt=prompt,
+                verifier_id="document_fields.v1",
+            ),
+            metadata={
+                "domain": "watercolour",
+                "split": eff_split,
+                "image_width": png_w,
+                "image_height": png_h,
+                "seed": int(seed),
+                **meta,
+            },
+        )
+
+    if domain == "custom_html" or (parsed.custom_html and parsed.custom_html.strip()):
+        if not parsed.custom_html or not parsed.custom_html.strip():
+            raise ValueError("domain='custom_html' requires non-empty custom_html")
+        vp_w = int(parsed.viewport_width or parsed.width or (390 if is_mobile else 1024))
+        vp_h = int(parsed.viewport_height or parsed.height or (844 if is_mobile else 680))
+        html_doc, pinned_fonts = prepare_custom_document_html(
+            parsed.custom_html,
+            split=eff_split,
+            language=parsed.language,
+        )
+        html_doc, applied_muts = _apply_html_visual_mutations(html_doc, mut_dicts, is_chart=False)
+        rendered = render_document_html(
+            html_doc,
+            width=vp_w,
+            height=vp_h,
+            seed=int(seed) & 0xFFFFFFFF,
+            template_family="visual_custom_html",
+            template_variant="custom_html",
+            font_paths=pinned_fonts,
+            renderer=renderer,
+        )
+        ok_png, png_err, png_w, png_h = _check_png_non_blank(rendered.png_bytes)
+        fields, field_types = extract_fields_from_gt(rendered.gt_elements)
+        layout_regions = extract_layout_regions_from_gt(
+            rendered.gt_elements, width=rendered.image_width, height=rendered.image_height
+        )
+        page_text = extract_page_text_from_gt(rendered.gt_elements)
+        verifier_id = "document_fields.v1" if fields else "layout_detection.v1"
+        prompt = parsed.prompt or (
+            f"Extract the visible fields from this visual screen as JSON with keys: {', '.join(sorted(fields))}."
+            if fields
+            else "Analyze and transcribe the visible visual elements."
+        )
+        gt = {
+            "fields": fields,
+            "field_types": field_types,
+            "layout_regions": layout_regions,
+            "page_text": page_text,
+            "mutations_applied": applied_muts,
+            "verifier_id": verifier_id,
+        }
+        has_gt = len(rendered.gt_elements) > 0
+        passed = bool(ok_png and has_gt and not rendered.errors)
+        return MaterializationResult(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=rendered.png_bytes,
+            sample_rate=None,
+            ground_truth=gt,
+            prompt=prompt,
+            verifier_id=verifier_id,
+            quality={
+                "passed": passed,
+                "gate_results": [
+                    {"gate": "png_non_blank", "passed": bool(ok_png), "reason": png_err, "metrics": {"width": png_w, "height": png_h}},
+                    {"gate": "dom_gt_present", "passed": has_gt, "reason": None if has_gt else "no_gt_elements", "metrics": {"gt_count": len(rendered.gt_elements)}},
+                ],
+            },
+            digest=compute_materialization_digest(
+                media_kind="image",
+                media_mime="image/png",
+                media_bytes=rendered.png_bytes,
+                sample_rate=None,
+                ground_truth=gt,
+                prompt=prompt,
+                verifier_id=verifier_id,
+            ),
+            metadata={
+                "domain": "custom_html",
+                "split": eff_split,
+                "image_width": rendered.image_width,
+                "image_height": rendered.image_height,
+                "seed": int(seed),
+            },
+        )
+
+    if domain == "ui":
+        screen_type: ScreenType = (
+            parsed.screen_type  # type: ignore[assignment]
+            if parsed.screen_type in SCREEN_TYPES
+            else SCREEN_TYPES[int(seed) % len(SCREEN_TYPES)]
+        )
+        ui_task_types = (
+            tuple(t for t in parsed.ui_task_types if t in UI_TASK_TYPES)
+            if parsed.ui_task_types
+            else UI_TASK_TYPES
+        )
+        vp_w = int(parsed.viewport_width or parsed.width or (390 if is_mobile else 1280))
+        vp_h = int(parsed.viewport_height or parsed.height or (844 if is_mobile else 840))
+        synth_spec = SynthSpec(
+            modality="multimodal_vqa",
+            domain="ui",
+            count=1,
+            seed=int(seed),
+            languages=[parsed.language],
+            difficulty=parsed.difficulty,
+            field_schema=dict(parsed.field_schema),
+            extra=dict(parsed.extra),
+        )
+        screen = generate_ui_screen_spec(synth_spec, seed=int(seed), split=eff_split, screen_type=screen_type)
+        mutated_html, applied_muts = _apply_html_visual_mutations(screen.html, mut_dicts, is_chart=False)
+        screen = replace(screen, html=mutated_html)
+        rendered_page = _render_html_with_optional_renderer(
+            screen.html,
+            width=vp_w,
+            height=vp_h,
+            seed=int(seed) & 0xFFFFFFFF,
+            readback=DOM_GT_READBACK_JS,
+            renderer=renderer,
+        )
+        ok_png, png_err, png_w, png_h = _check_png_non_blank(rendered_page.png)
+        ok_ui, ui_err, _w, _h, readback, regions = validate_ui_readback_and_extract_boxes(
+            rendered_page, screen
+        )
+        # Mobile viewport intentionally narrows layouts and may wrap/scroll; allow if PNG + DOM GT valid.
+        effective_ok = bool(ok_png and (ok_ui or (is_mobile and readback is not None)))
+        tasks = build_ui_tasks(
+            screen,
+            image_width=png_w or vp_w,
+            image_height=png_h or vp_h,
+            layout_regions=regions or [],
+            seed=(int(seed) ^ 0x5A5A5A5A),
+            task_types=ui_task_types or UI_TASK_TYPES,
+            readback=readback,
+            split=eff_split,
+        )
+        primary_task = tasks[0] if tasks else None
+        verifier_id = primary_task.verifier_id if primary_task is not None else "document_fields.v1"
+        prompt = parsed.prompt or (primary_task.prompt if primary_task is not None else "Extract fields from UI.")
+        gt = {
+            "fields": dict(screen.fields),
+            "field_types": dict(screen.field_types),
+            "layout_regions": regions or [],
+            "primary_reference": primary_task.reference if primary_task is not None else dict(screen.fields),
+            "tasks": [
+                {
+                    "task_kind": t.task_kind,
+                    "family": t.family,
+                    "prompt": t.prompt,
+                    "reference": t.reference,
+                    "verifier_id": t.verifier_id,
+                }
+                for t in tasks
+            ],
+            "mutations_applied": applied_muts,
+            "verifier_id": verifier_id,
+        }
+        return MaterializationResult(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=rendered_page.png,
+            sample_rate=None,
+            ground_truth=gt,
+            prompt=prompt,
+            verifier_id=verifier_id,
+            quality={
+                "passed": effective_ok and bool(tasks),
+                "gate_results": [
+                    {"gate": "png_non_blank", "passed": bool(ok_png), "reason": png_err, "metrics": {"width": png_w, "height": png_h}},
+                    {"gate": "ui_dom_readback", "passed": effective_ok, "reason": None if effective_ok else ui_err, "metrics": {"regions": len(regions or ())}},
+                ],
+            },
+            digest=compute_materialization_digest(
+                media_kind="image",
+                media_mime="image/png",
+                media_bytes=rendered_page.png,
+                sample_rate=None,
+                ground_truth=gt,
+                prompt=prompt,
+                verifier_id=verifier_id,
+            ),
+            metadata={
+                "domain": "ui",
+                "screen_type": screen.screen_type,
+                "theme_id": screen.theme_id,
+                "split": eff_split,
+                "image_width": png_w,
+                "image_height": png_h,
+                "seed": int(seed),
+            },
+        )
+
+    # Default: charts
+    extra_cfg = dict(parsed.extra)
+    if "overlapping_labels" in mut_ops:
+        extra_cfg["data_labels_shown"] = True
+    field_schema_cfg = dict(parsed.field_schema)
+    if "dense_legend" in mut_ops and "series_names" not in field_schema_cfg:
+        field_schema_cfg["series_names"] = [
+            "North America Core",
+            "EMEA Enterprise",
+            "APAC Growth",
+            "LATAM Retail",
+            "Partner Indirect",
+        ]
+    chart_type: ChartType = (
+        parsed.chart_type  # type: ignore[assignment]
+        if parsed.chart_type in CHART_TYPES
+        else ("grouped_bar" if "dense_legend" in mut_ops else CHART_TYPES[int(seed) % len(CHART_TYPES)])
+    )
+    svg_w = int(parsed.width or (370 if is_mobile else 960))
+    svg_h = int(parsed.height or (520 if is_mobile else 560))
+    vp_w = int(parsed.viewport_width or (390 if is_mobile else 1024))
+    vp_h = int(parsed.viewport_height or (640 if is_mobile else 680))
+    synth_spec = SynthSpec(
+        modality="multimodal_vqa",
+        domain="charts",
+        count=1,
+        seed=int(seed),
+        languages=[parsed.language],
+        difficulty=parsed.difficulty,
+        field_schema=field_schema_cfg,
+        extra=extra_cfg,
+    )
+    chart = generate_chart_spec(synth_spec, seed=int(seed), split=eff_split, chart_type=chart_type)
+    if svg_w != 960 or svg_h != 560:
+        colliding = tuple(sorted(detect_colliding_value_labels(chart, width=svg_w, height=svg_h)))
+        chart = replace(chart, colliding_label_points=colliding)
+    qas = generate_chart_qa(
+        chart,
+        seed=int(seed) ^ 0x1F2E3D4C,
+        qa_types=parsed.qa_types,
+        max_questions=2,
+    )
+    doc_html = chart_to_html(chart, width=svg_w, height=svg_h)
+    doc_html, applied_muts = _apply_html_visual_mutations(doc_html, mut_dicts, is_chart=True)
+    rendered_page = _render_html_with_optional_renderer(
+        doc_html,
+        width=vp_w,
+        height=vp_h,
+        seed=int(seed) & 0xFFFFFFFF,
+        renderer=renderer,
+    )
+    ok_png, png_err, png_w, png_h = _check_png_non_blank(rendered_page.png)
+    primary_qa = qas[0] if qas else None
+    verifier_id = primary_qa.verifier_id if primary_qa is not None else "numeric_answer.v1"
+    prompt = parsed.prompt or (primary_qa.prompt if primary_qa is not None else f"Analyze the chart: {chart.title}")
+    gt = {
+        "title": chart.title,
+        "categories": list(chart.categories),
+        "series": [{"name": s.name, "values": list(s.values)} for s in chart.series],
+        "reference": primary_qa.reference if primary_qa is not None else None,
+        "qa_pairs": [
+            {
+                "qa_type": q.qa_type,
+                "prompt": q.prompt,
+                "reference": q.reference,
+                "verifier_id": q.verifier_id,
+            }
+            for q in qas
+        ],
+        "mutations_applied": applied_muts,
+        "verifier_id": verifier_id,
+    }
+    passed = bool(ok_png and not rendered_page.errors and primary_qa is not None)
+    return MaterializationResult(
+        media_kind="image",
+        media_mime="image/png",
+        media_bytes=rendered_page.png,
+        sample_rate=None,
+        ground_truth=gt,
+        prompt=prompt,
+        verifier_id=verifier_id,
+        quality={
+            "passed": passed,
+            "gate_results": [
+                {"gate": "png_non_blank", "passed": bool(ok_png), "reason": png_err, "metrics": {"width": png_w, "height": png_h}},
+                {"gate": "chart_qa_generated", "passed": primary_qa is not None, "reason": None if primary_qa is not None else "no_valid_qa", "metrics": {"qa_count": len(qas)}},
+            ],
+        },
+        digest=compute_materialization_digest(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=rendered_page.png,
+            sample_rate=None,
+            ground_truth=gt,
+            prompt=prompt,
+            verifier_id=verifier_id,
+        ),
+        metadata={
+            "domain": "charts",
+            "split": eff_split,
+            "image_width": png_w,
+            "image_height": png_h,
+            "seed": int(seed),
+            **chart_summary_metadata(chart),
+        },
+    )
+
+
 __all__ = [
     "MULTIMODAL_GENERATOR_VERSION",
     "SUPPORTED_MULTIMODAL_DOMAINS",
+    "SUPPORTED_VISUAL_MUTATIONS",
     "build_multimodal_corpus",
     "generate_multimodal_rows",
+    "materialize_visual",
 ]

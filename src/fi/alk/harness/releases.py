@@ -1835,6 +1835,10 @@ def _prove_all(
     catalogue: Any = None,
 ) -> dict[str, Any]:
     from .catalogue import load_catalogue
+    from .design.materialization import (
+        is_materialized_scenario_dir,
+        verify_materialized_scenario_sealed,
+    )
     from .prove import _WorldProofCache, prove
 
     catalogue = load_catalogue(root) if catalogue is None else catalogue
@@ -1854,6 +1858,14 @@ def _prove_all(
             for index, (entry, scenario) in enumerate(loaded):
                 if on_progress:
                     on_progress("sqlite", index, len(loaded))
+                if is_materialized_scenario_dir(root / entry.path):
+                    try:
+                        results[entry.key] = verify_materialized_scenario_sealed(
+                            root, entry.key, entry.path
+                        )
+                    except ReleaseError as exc:
+                        failures.append(f"{entry.key}: {exc.detail}")
+                    continue
                 proof = prove(
                     scenario,
                     catalogue,
@@ -2351,6 +2363,21 @@ def _prove_on_postgres(
     trusted_source: bool = False,
 ) -> dict[str, Any]:
     """Every scenario again, on PostgreSQL (`postgres_verdict`)."""
+    from .design.materialization import is_materialized_scenario_dir
+
+    interactive = [
+        (entry, scenario)
+        for entry, scenario in loaded
+        if not is_materialized_scenario_dir(root / entry.path)
+    ]
+    if not interactive:
+        if on_progress:
+            on_progress("postgres", len(loaded), len(loaded))
+        return {
+            "engine": "materialization",
+            "server_version": "",
+            "scenarios": {},
+        }
     results: dict[str, Any] = {}
     failures: list[str] = []
     with PostgresProof(
@@ -2361,16 +2388,16 @@ def _prove_on_postgres(
         catalogue=catalogue,
         trusted_source=trusted_source,
     ) as proof:
-        for index, (entry, scenario) in enumerate(loaded):
+        for index, (entry, scenario) in enumerate(interactive):
             if on_progress:
-                on_progress("postgres", index, len(loaded))
+                on_progress("postgres", index, len(interactive))
             results[entry.key], reason = postgres_verdict(
                 proof, scenario, catalogue=proof._catalogue
             )
             if reason:
                 failures.append(f"{entry.key}: {reason}")
     if on_progress:
-        on_progress("postgres", len(loaded), len(loaded))
+        on_progress("postgres", len(interactive), len(interactive))
     if failures:
         raise ReleaseError(
             "suite_scenario_unproved", "on postgres:\n" + "\n".join(failures)

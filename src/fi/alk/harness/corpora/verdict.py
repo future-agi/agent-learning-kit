@@ -1267,6 +1267,199 @@ def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decisio
 document_fields_verifier.verifier_id = "document_fields.v1"  # type: ignore[attr-defined]
 
 
+_UNREADABLE_FIELD_SENTINELS: frozenset[str] = frozenset(
+    {
+        "",
+        "null",
+        "none",
+        "n/a",
+        "na",
+        "unreadable",
+        "illegible",
+        "redacted",
+        "damaged",
+        "torn",
+        "missing",
+        "occluded",
+        "[redacted]",
+        "[unreadable]",
+    }
+)
+
+
+def _is_unreadable_prediction(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in _UNREADABLE_FIELD_SENTINELS
+    return False
+
+
+def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
+    """Damage-aware structured document field extraction verifier (``document_fields_with_damage.v1``).
+
+    Behaves identically to ``document_fields.v1`` for every readable (non-null) reference field,
+    while explicitly grading occluded/torn/redacted fields whose ground-truth value is ``None``:
+    predictions match when they report ``null`` (or a standard unreadable/redacted sentinel) and
+    fail if the model hallucinates a value for destroyed text.
+    """
+    meta = record.metadata or {}
+    raw_ref = record.reference
+    if raw_ref is None:
+        return _verifier_error()
+    if isinstance(raw_ref, str):
+        try:
+            raw_ref = _strict_json_loads(raw_ref)
+        except (ValueError, TypeError):
+            return _verifier_error()
+    if not isinstance(raw_ref, Mapping) or len(raw_ref) == 0:
+        return _verifier_error()
+
+    raw_field_types = kwargs.get("field_types", meta.get("field_types"))
+    field_types: dict[str, str] = {}
+    if raw_field_types is not None:
+        if not isinstance(raw_field_types, Mapping):
+            return _verifier_error()
+        for key, ftype in raw_field_types.items():
+            if not isinstance(ftype, str):
+                return _verifier_error()
+            norm_type = ftype.strip().lower()
+            if norm_type not in _SUPPORTED_FIELD_TYPES:
+                return _verifier_error()
+            field_types[str(key)] = norm_type
+
+    case_sensitive = bool(kwargs.get("case_sensitive", meta.get("case_sensitive", False)))
+    raw_date_order = kwargs.get("date_order", meta.get("date_order"))
+    date_order: str | None = None
+    if raw_date_order is not None:
+        if not isinstance(raw_date_order, str):
+            return _verifier_error()
+        norm_order = raw_date_order.strip().lower()
+        if norm_order not in ("dmy", "mdy"):
+            return _verifier_error()
+        date_order = norm_order
+
+    raw_abs_tol = kwargs.get("abs_tol", meta.get("abs_tol"))
+    raw_rel_tol = kwargs.get("rel_tol", meta.get("rel_tol"))
+    abs_tol_dec: Decimal | None = None
+    rel_tol_dec: Decimal | None = None
+    if raw_abs_tol is not None:
+        abs_tol_f = _parse_non_negative_float(raw_abs_tol)
+        if abs_tol_f is None:
+            return _verifier_error()
+        abs_tol_dec = Decimal(str(abs_tol_f))
+    if raw_rel_tol is not None:
+        rel_tol_f = _parse_non_negative_float(raw_rel_tol)
+        if rel_tol_f is None:
+            return _verifier_error()
+        rel_tol_dec = Decimal(str(rel_tol_f))
+
+    raw_threshold = kwargs.get("pass_threshold", meta.get("pass_threshold"))
+    if raw_threshold is None:
+        pass_threshold = 1.0
+    else:
+        if isinstance(raw_threshold, bool):
+            return _verifier_error()
+        try:
+            pass_threshold = float(raw_threshold)
+        except (TypeError, ValueError):
+            return _verifier_error()
+        if not math.isfinite(pass_threshold) or not (0.0 < pass_threshold <= 1.0):
+            return _verifier_error()
+
+    occluded_meta = set(str(k) for k in (kwargs.get("occluded_fields") or meta.get("occluded_fields") or ()))
+    ref_items = [(str(k), v) for k, v in raw_ref.items()]
+    resolved_types: dict[str, str] = {}
+    occluded_keys: set[str] = set()
+    for key, ref_val in ref_items:
+        if ref_val is None or key in occluded_meta:
+            occluded_keys.add(key)
+            continue
+        ftype = field_types.get(key) or _infer_field_type(ref_val)
+        resolved_types[key] = ftype
+        _, ref_ok = _compare_document_field(
+            None,
+            ref_val,
+            field_type=ftype,
+            case_sensitive=case_sensitive,
+            date_order=date_order,
+            abs_tol=abs_tol_dec,
+            rel_tol=rel_tol_dec,
+        )
+        if not ref_ok:
+            return _verifier_error()
+
+    total_fields = len(ref_items)
+    pred_obj, parse_err = _parse_json_object(str(record.answer or ""))
+    if pred_obj is None:
+        return scored_decision(
+            passed=False,
+            score=0.0,
+            verifier=verifier_id_of(document_fields_with_damage_verifier),
+            threshold=pass_threshold,
+            provenance={
+                "details": {
+                    "parsed_ok": False,
+                    "reason": parse_err or "invalid_json",
+                    "matched_fields": 0,
+                    "total_fields": total_fields,
+                    "field_matches": {key: False for key, _ in ref_items},
+                    "occluded_fields": sorted(occluded_keys),
+                }
+            },
+        )
+
+    field_matches: dict[str, bool] = {}
+    hallucinated_occluded: list[str] = []
+    matched_fields = 0
+    for key, ref_val in ref_items:
+        if key in occluded_keys:
+            if key not in pred_obj or _is_unreadable_prediction(pred_obj[key]):
+                field_matches[key] = True
+                matched_fields += 1
+            else:
+                field_matches[key] = False
+                hallucinated_occluded.append(key)
+            continue
+        if key not in pred_obj:
+            field_matches[key] = False
+            continue
+        matched, _ = _compare_document_field(
+            pred_obj[key],
+            ref_val,
+            field_type=resolved_types[key],
+            case_sensitive=case_sensitive,
+            date_order=date_order,
+            abs_tol=abs_tol_dec,
+            rel_tol=rel_tol_dec,
+        )
+        field_matches[key] = matched
+        if matched:
+            matched_fields += 1
+
+    score = max(0.0, min(1.0, matched_fields / total_fields))
+    passed = (matched_fields == total_fields) if pass_threshold >= 1.0 else (score >= pass_threshold)
+    return scored_decision(
+        passed=passed,
+        score=score,
+        verifier=verifier_id_of(document_fields_with_damage_verifier),
+        threshold=pass_threshold,
+        provenance={
+            "details": {
+                "parsed_ok": True,
+                "matched_fields": matched_fields,
+                "total_fields": total_fields,
+                "field_matches": field_matches,
+                "occluded_fields": sorted(occluded_keys),
+                "hallucinated_occluded_fields": sorted(hallucinated_occluded),
+            }
+        },
+    )
+
+
+document_fields_with_damage_verifier.verifier_id = "document_fields_with_damage.v1"  # type: ignore[attr-defined]
+
+
 def _parse_numeric_token(
     text: str,
     *,
@@ -1621,6 +1814,7 @@ VERIFIER_REGISTRY: dict[str, Verifier] = {
     "descriptive_vqa.v1": descriptive_vqa_verifier,
     "multilingual_ocr.v1": multilingual_ocr_verifier,
     "document_fields.v1": document_fields_verifier,
+    "document_fields_with_damage.v1": document_fields_with_damage_verifier,
     "numeric_answer.v1": numeric_answer_verifier,
     "synthetic_dispatch.v1": synthetic_dispatch_verifier,
 }
@@ -1662,6 +1856,7 @@ __all__ = [
     "asr_verifier",
     "descriptive_vqa_verifier",
     "document_fields_verifier",
+    "document_fields_with_damage_verifier",
     "error_unit_for",
     "exact_match",
     "haversine_km",
