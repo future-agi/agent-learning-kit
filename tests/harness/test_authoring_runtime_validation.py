@@ -6248,3 +6248,88 @@ def test_strict_pair_validation_still_rejects_the_same_case(tmp_path, monkeypatc
         _validate_invariants_with_stubs(
             tmp_path, monkeypatch, run_evidence={}, strict=True
         )
+
+
+@pytest.mark.parametrize(
+    ("case_name", "agent_source"),
+    [
+        (
+            "direct_print",
+            "print('Store loaded')\n\ndef run_agent(message: str) -> str:\n    return message\n",
+        ),
+        (
+            "setup_tracing",
+            "def setup_tracing():\n    print('tracing ready')\n\n"
+            "setup_tracing()\n\n"
+            "def run_agent(message: str) -> str:\n    return message\n",
+        ),
+        (
+            "otel_instrumentor",
+            "from openinference import OpenAIInstrumentor\n"
+            "OpenAIInstrumentor().instrument(tracer_provider=object())\n\n"
+            "def run_agent(message: str) -> str:\n    return message\n",
+        ),
+    ],
+)
+def test_probe_runtime_readiness_rejects_callable_only_python_command_before_false_pass(
+    tmp_path: Path, case_name: str, agent_source: str
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.authoring_runtime_validation import _probe_runtime_readiness
+    from fi.alk.harness.contract import AgentContract, Runtime, RuntimeInterface
+
+    source = tmp_path / f"src_{case_name}"
+    source.mkdir()
+    (source / "agent.py").write_text(agent_source, encoding="utf-8")
+    authoring = tmp_path / f"auth_{case_name}"
+    authoring.mkdir()
+
+    contract = AgentContract(
+        name="demo",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "agent.py"],
+            interface=RuntimeInterface(
+                kind="command",
+                protocol="fi.alk",
+                command_input={"mode": "stdin_text"},
+            ),
+        ),
+    )
+
+    factory_called = False
+
+    class _ExplodingFactory:
+        async def create(self, *_a, **_k):
+            nonlocal factory_called
+            factory_called = True
+            raise AssertionError("factory.create must not be called before CLI check fails")
+
+    runtime = SimpleNamespace(
+        endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:9999")}
+    )
+    job = SimpleNamespace(seed=0)
+    manifest = SimpleNamespace(digest="sha256:" + "0" * 64)
+
+    with pytest.raises(RuntimeValidationError, match="command-entrypoint-not-cli") as exc_info:
+        asyncio.run(
+            _probe_runtime_readiness(
+                job=job,
+                source=source,
+                authoring=authoring,
+                manifest=manifest,
+                contract=contract,
+                provider=SimpleNamespace(),
+                runtime=runtime,
+                factory=_ExplodingFactory(),
+                work=tmp_path,
+                values={},
+                redactions=[],
+            )
+        )
+    assert factory_called is False
+    assert exc_info.value.diagnostics
+    assert exc_info.value.diagnostics[0].code == "chat_ingress_failed"

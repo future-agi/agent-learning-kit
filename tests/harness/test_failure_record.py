@@ -296,3 +296,35 @@ def test_untyped_failure_records_nearest_diagnostic_code_or_cause(tmp_path):
         "agent",
         "chat_target_timeout",
     )
+
+
+def test_source_invariant_review_empty_diagnostic_and_failure_domain(tmp_path):
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import FailureDomain, HarnessFailure, HarnessStage
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="source_data_invariants",
+        code="source_invariant_review_empty",
+        message="Source data invariant review declared no executable check, so nothing was certified",
+    )
+    assert diagnostic.code == "source_invariant_review_empty"
+    assert diagnostic.domain is FailureDomain.INFRASTRUCTURE
+    assert diagnostic.retryable is False
+
+    failure = HarnessFailure(
+        domain=FailureDomain.INFRASTRUCTURE,
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        code="source_invariant_review_empty",
+        message=diagnostic.redacted_message,
+        retryable=False,
+    )
+    exc = RuntimeValidationError(
+        "environment",
+        diagnostic.redacted_message,
+        diagnostics=(diagnostic,),
+        failure=failure,
+    )
+    body = _written(tmp_path, "environment", exc)
+    assert body["domain"] == "harness"
+    assert body["code"] == "source_invariant_review_empty"

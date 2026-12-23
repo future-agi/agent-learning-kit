@@ -328,9 +328,36 @@ async def _converse(
     *,
     on_event: Any = None,
 ) -> None:
+    from .backends import is_trailing_model_turn_error
+
     # The session lives inside this task, so cancelling the task closes it.
     async with stage:
         await stage.say(message, on_event=on_event)
+        if (
+            not saved_file(output)
+            and not stopping.is_set()
+            and not stage.budget_reached.is_set()
+            and stage.done
+            and is_trailing_model_turn_error(
+                stage.done[-1].errors, stage.done[-1].api_error_status
+            )
+        ):
+            total_budget = int(stage.spec.call_budget or 0)
+            if total_budget > 0:
+                remaining_calls = total_budget - stage.calls_made()
+                can_retry = remaining_calls > 0
+                next_budget = remaining_calls
+            else:
+                can_retry = True
+                next_budget = 0
+            if can_retry:
+                logger.warning(
+                    "reading hit Vertex trailing-model-turn HTTP 400; retrying once in a fresh "
+                    "stateless session (remaining_call_budget=%d)",
+                    next_budget,
+                )
+                await stage.reset_stateless_session(call_budget=next_budget)
+                await stage.say(message, on_event=on_event)
         if _reminder_due(stage, output, stopping):
             logger.info("reading: prompting model to submit contract")
             await stage.say(SUBMIT_REMINDER, on_event=on_event)
