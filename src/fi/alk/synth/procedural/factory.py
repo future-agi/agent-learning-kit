@@ -417,7 +417,11 @@ def materialize_task(
         eff_split = "validation"
 
     domain = parsed.domain
-    tier = parsed.difficulty_tier
+    tier = (
+        ("easy", "medium", "hard")[int(seed) % 3]
+        if parsed.difficulty_tier == "mixed"
+        else parsed.difficulty_tier
+    )
     params = dict(parsed.parameters or {})
     task_id = parsed.task_id or f"{domain}-{tier}-{int(seed) & 0xFFFFFFFF:08x}"
 
