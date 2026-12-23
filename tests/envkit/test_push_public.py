@@ -763,7 +763,7 @@ class _FakeHubServer:
 
 
 # ---------------------------------------------------------------------------
-# 1. Happy path, Bearer auth isolation, and Flow F4 ("waiting for review")
+# 1. Happy path, Hub token header isolation, and Flow F4 ("waiting for review")
 # ---------------------------------------------------------------------------
 
 
@@ -772,7 +772,14 @@ def test_hub_token_env_var_exported() -> None:
     assert "HUB_TOKEN_ENV_VAR" in envkit_hub.__all__
 
 
-def test_push_public_happy_path_uses_bearer_token_only_and_stops_at_waiting_for_review(
+def test_hub_token_headers_uses_x_omega_hub_token_without_authorization() -> None:
+    headers = envkit_hub._hub_token_headers(_DEFAULT_HUB_TOKEN)
+    assert headers["X-Omega-Hub-Token"] == _DEFAULT_HUB_TOKEN
+    assert headers["Accept"] == "application/json"
+    assert not any(key.lower() == "authorization" for key in headers)
+
+
+def test_push_public_happy_path_uses_hub_token_header_only_and_stops_at_waiting_for_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -817,7 +824,8 @@ def test_push_public_happy_path_uses_bearer_token_only_and_stops_at_waiting_for_
 
     for req in hub_server.requests:
         headers = req["headers"]
-        assert headers.get("authorization") == f"Bearer {_DEFAULT_HUB_TOKEN}"
+        assert headers.get("x-omega-hub-token") == _DEFAULT_HUB_TOKEN
+        assert not any(key.lower() == "authorization" for key in headers)
         assert headers.get("accept") == "application/json"
         assert "agent-learning-kit/" in headers.get("user-agent", "")
         assert "x-api-key" not in headers
@@ -1193,7 +1201,8 @@ def test_push_private_does_not_send_hub_token_when_both_creds_set(
         for req in hub_server.requests:
             assert req["headers"].get("x-api-key") == "priv-api-key-12345678"
             assert req["headers"].get("x-secret-key") == "priv-secret-key-87654321"
-            assert "authorization" not in req["headers"]
+            assert not any(key.lower() == "x-omega-hub-token" for key in req["headers"])
+            assert not any(key.lower() == "authorization" for key in req["headers"])
 
 
 # ---------------------------------------------------------------------------
@@ -1440,7 +1449,7 @@ def test_push_public_redacts_hub_token_in_errors_and_submission_outputs(
                     "certification_status": "certified",
                     "review_status": "pending",
                     "published_at": None,
-                    "debug_echo": f"Bearer {hub_token}",
+                    "debug_echo": f"X-Omega-Hub-Token: {hub_token}",
                 },
             )
         ]
@@ -1449,6 +1458,9 @@ def test_push_public_redacts_hub_token_in_errors_and_submission_outputs(
         assert cli_main(["env", "push", "--public", str(pkg_dir), "--yes"]) == EXIT_CERTIFIED
         io_ok = capsys.readouterr()
         assert hub_token not in (io_ok.out + io_ok.err)
+        for req in hub_server.requests:
+            assert req["headers"].get("x-omega-hub-token") == hub_token
+            assert not any(key.lower() == "authorization" for key in req["headers"])
 
 
 def test_push_public_scrubs_hub_token_from_wheel_build_and_pip_subprocesses(

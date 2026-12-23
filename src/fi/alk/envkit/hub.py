@@ -961,7 +961,7 @@ def _resolve_hub_token(environ: Mapping[str, str]) -> str:
 def _hub_token_headers(hub_token: str) -> dict[str, str]:
     return with_alk_user_agent(
         {
-            "Authorization": f"Bearer {hub_token}",
+            "X-Omega-Hub-Token": hub_token,
             "Accept": "application/json",
         }
     )
