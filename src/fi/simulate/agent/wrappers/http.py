@@ -3411,7 +3411,10 @@ def _extract_async_text(
                     return text
     if final_only:
         return ""
-    if refusal_path:
+    if (
+        refusal_path
+        and _async_status_value(payload) not in _ASYNC_IN_PROGRESS_STATUSES
+    ):
         refusal = _select_refusal_text(payload, refusal_path).strip()
         if (
             refusal

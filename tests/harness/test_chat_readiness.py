@@ -894,6 +894,22 @@ def test_json_template_refusal_path_async():
         == "PII is not available."
     )
 
+    # Async detail-fetch payload still in progress with refusal text does not return early text.
+    in_progress_detail = {
+        "status": "running",
+        "answer": "",
+        "refused": "Still checking policy.",
+    }
+    assert (
+        _extract_async_text(
+            in_progress_detail,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == ""
+    )
+
 
 def test_json_template_refusal_path_probe(tmp_path, profile_app):
     url, state = profile_app
