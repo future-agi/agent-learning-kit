@@ -201,19 +201,17 @@ class Catalogue(BaseModel):
     # applies where a scenario names it.
     suite_evals: list[SuiteEval] = Field(default_factory=default_suite_evals)
     _by_name: dict[str, SubGoal] | None = PrivateAttr(default=None)
-    _by_name_len: int = PrivateAttr(default=-1)
+    _by_name_key: tuple[tuple[int, str], ...] = PrivateAttr(default=())
 
     def named(self, name: str) -> SubGoal | None:
-        if self._by_name is None or self._by_name_len != len(self.sub_goals):
+        current_key = tuple((id(one), one.name) for one in self.sub_goals)
+        if self._by_name is None or self._by_name_key != current_key:
             index: dict[str, SubGoal] = {}
             for one in self.sub_goals:
                 index.setdefault(one.name, one)
             self._by_name = index
-            self._by_name_len = len(self.sub_goals)
-        found = self._by_name.get(name)
-        if found is not None and found.name == name:
-            return found
-        return None
+            self._by_name_key = current_key
+        return self._by_name.get(name)
 
     def names(self) -> set[str]:
         return {one.name for one in self.sub_goals}

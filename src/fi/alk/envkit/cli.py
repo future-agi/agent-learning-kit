@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -168,6 +169,15 @@ def _try_load_python_wheel_serve_backend() -> tuple[Any, Any] | None:
     return runner_cls, bench_cls
 
 
+def _missing_python_wheel_serve_backend_error(package_dir: str | Path) -> EnvCliError:
+    return EnvCliError(
+        "serving python_wheel packages requires fi.alk.envkit.runner.PackageTaskRunner "
+        "and fi.alk.harness.bench_releases.BenchReleases, which could not be loaded.",
+        f"run 'alk env test {package_dir}' or 'alk env certify {package_dir}' locally, "
+        "or serve a release_pair package.",
+    )
+
+
 def _safe_extract_archive(archive_path: Path, destination: Path) -> None:
     resolved_dest = destination.resolve()
     resolved_dest.mkdir(parents=True, exist_ok=True)
@@ -308,12 +318,7 @@ def _load_python_wheel_releases(
 ) -> tuple[Any, Callable[[], None]]:
     backend = _try_load_python_wheel_serve_backend()
     if backend is None:
-        raise EnvCliError(
-            "serving python_wheel packages is not available in this build yet: "
-            "it awaits AK-21 (fi.alk.envkit.runner.PackageTaskRunner) and BenchReleases.",
-            f"run 'alk env test {package_dir}' or 'alk env certify {package_dir}' locally, "
-            "or serve a release_pair package.",
-        )
+        raise _missing_python_wheel_serve_backend_error(package_dir)
     _, bench_releases_cls = backend
     scratch_dir = tempfile.TemporaryDirectory(prefix="alk-env-serve-wheel-")
     scratch_root = Path(scratch_dir.name)
@@ -415,12 +420,7 @@ def build_serve_app(
 
     if manifest.kind is PackageKind.PYTHON_WHEEL:
         if _try_load_python_wheel_serve_backend() is None:
-            raise EnvCliError(
-                "serving python_wheel packages is not available in this build yet: "
-                "it awaits AK-21 (fi.alk.envkit.runner.PackageTaskRunner) and BenchReleases.",
-                f"run 'alk env test {package_dir}' or 'alk env certify {package_dir}' locally, "
-                "or serve a release_pair package.",
-            )
+            raise _missing_python_wheel_serve_backend_error(package_dir)
     elif manifest.kind is not PackageKind.RELEASE_PAIR:
         raise EnvCliError(
             f"local serving is not supported for '{manifest.kind.value}' packages yet.",
@@ -1888,6 +1888,170 @@ def inspect_path_requirements(
     }
 
 
+_HOST_STORE_BINARIES: tuple[tuple[str, str], ...] = (
+    (
+        "postgres",
+        "Install PostgreSQL (`brew install postgresql` or `apt install postgresql`).",
+    ),
+    (
+        "initdb",
+        "Ensure PostgreSQL server binaries (including `initdb`) are on PATH.",
+    ),
+    (
+        "redis-server",
+        "Install Redis (e.g. `brew install redis` or `apt-get install redis-server`).",
+    ),
+)
+
+
+def _check_host_store_binaries() -> dict[str, dict[str, Any]]:
+    checks: dict[str, dict[str, Any]] = {}
+    for binary, hint in _HOST_STORE_BINARIES:
+        resolved = shutil.which(binary)
+        entry: dict[str, Any] = {
+            "available": resolved is not None,
+            "path": resolved,
+        }
+        if resolved is None:
+            entry["install_hint"] = hint
+        checks[binary] = entry
+    return checks
+
+
+def _check_docker_bind_mount(agent_path: Path | None) -> dict[str, Any]:
+    docker_bin = shutil.which("docker")
+    if agent_path is None:
+        return {
+            "status": "skipped",
+            "docker_available": docker_bin is not None,
+            "reason": "pass --agent-path to verify Docker bind-mount access",
+        }
+    target = agent_path.expanduser().resolve()
+    if not target.exists():
+        return {
+            "status": "failed",
+            "docker_available": docker_bin is not None,
+            "path": str(target),
+            "error": f"agent path does not exist: {target}",
+        }
+    if docker_bin is None:
+        return {
+            "status": "failed",
+            "docker_available": False,
+            "path": str(target),
+            "error": "docker is not on PATH",
+        }
+    try:
+        probe = subprocess.run(
+            [
+                docker_bin,
+                "run",
+                "--rm",
+                "--mount",
+                f"type=bind,source={target},target=/alk-check,readonly",
+                "alpine:3.20",
+                "test",
+                "-r",
+                "/alk-check",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "status": "failed",
+            "docker_available": True,
+            "path": str(target),
+            "error": str(exc),
+        }
+    if probe.returncode == 0:
+        return {
+            "status": "passed",
+            "docker_available": True,
+            "path": str(target),
+        }
+    detail = (probe.stderr or probe.stdout or "").strip() or f"exit {probe.returncode}"
+    return {
+        "status": "failed",
+        "docker_available": True,
+        "path": str(target),
+        "error": f"Docker could not bind-mount {target}: {detail}",
+    }
+
+
+def _check_stray_containers(
+    *, probe: bool = False, cleanup: bool = False
+) -> dict[str, Any]:
+    if not probe and not cleanup:
+        return {
+            "status": "skipped",
+            "running": [],
+            "removed": [],
+            "reason": (
+                "pass --strict-local, --agent-path, or --cleanup-strays to "
+                "inspect stray alk-store-* containers"
+            ),
+        }
+    if shutil.which("docker") is None:
+        return {"status": "skipped", "running": [], "removed": []}
+    from fi.alk.harness.world.stores import container as store_containers
+
+    try:
+        found = store_containers.strays()
+        if cleanup and found:
+            removed = store_containers.cleanup_strays(found)
+            return {
+                "status": "cleaned",
+                "running": [],
+                "removed": removed,
+            }
+        result: dict[str, Any] = {
+            "status": "warning" if found else "clean",
+            "running": found,
+            "removed": [],
+        }
+        if found:
+            result["hint"] = (
+                "Run `agent-learn doctor --cleanup-strays` to remove stray "
+                "alk-store-* containers."
+            )
+        return result
+    except Exception as exc:  # noqa: BLE001 - doctor reports diagnostics only
+        return {
+            "status": "unavailable",
+            "running": [],
+            "removed": [],
+            "error": str(exc),
+        }
+
+
+def _local_runtime_checks(
+    *,
+    agent_path: Path | None = None,
+    cleanup_strays: bool = False,
+    probe_strays: bool = False,
+) -> dict[str, Any]:
+    host_binaries = _check_host_store_binaries()
+    docker_bind = _check_docker_bind_mount(agent_path)
+    stray_info = _check_stray_containers(
+        probe=probe_strays or agent_path is not None,
+        cleanup=cleanup_strays,
+    )
+    missing_binaries = [
+        name for name, info in host_binaries.items() if not info["available"]
+    ]
+    local_ok = not missing_binaries and docker_bind.get("status") != "failed"
+    return {
+        "status": "passed" if local_ok else "warning",
+        "host_binaries": host_binaries,
+        "missing_host_binaries": missing_binaries,
+        "docker_bind_mount": docker_bind,
+        "stray_containers": stray_info,
+    }
+
+
 def _emit_doctor_payload(payload: Dict[str, Any], parsed: argparse.Namespace) -> None:
     if parsed.output:
         output_path = Path(parsed.output).expanduser().resolve()
@@ -1932,6 +2096,24 @@ def doctor_cli(args: Sequence[str] = ()) -> int:
         action="store_true",
         help="Do not print the status payload to stdout.",
     )
+    parser.add_argument(
+        "--agent-path",
+        default=None,
+        help="Optional agent folder to verify Docker bind-mount access.",
+    )
+    parser.add_argument(
+        "--cleanup-strays",
+        action="store_true",
+        help="Force-remove any stray alk-store-* containers left by prior runs.",
+    )
+    parser.add_argument(
+        "--strict-local",
+        action="store_true",
+        help=(
+            "Return non-zero if local runtime checks (host postgres/initdb/"
+            "redis-server or --agent-path Docker bind-mount) fail."
+        ),
+    )
     parsed = parser.parse_args(list(args))
 
     on_platform = parsed.on == _DoctorExecutionTarget.PLATFORM.value
@@ -1963,6 +2145,12 @@ def doctor_cli(args: Sequence[str] = ()) -> int:
     from fi.alk import trinity
 
     payload = trinity.trinity_status()
+    local_runtime = _local_runtime_checks(
+        agent_path=Path(parsed.agent_path) if parsed.agent_path else None,
+        cleanup_strays=bool(parsed.cleanup_strays),
+        probe_strays=bool(parsed.strict_local),
+    )
+    payload["local_runtime"] = local_runtime
     _emit_doctor_payload(payload, parsed)
     summary = payload.get("summary") or {}
     status = str(payload.get("status", "unknown"))
@@ -1974,6 +2162,8 @@ def doctor_cli(args: Sequence[str] = ()) -> int:
         f"missing engine modules: {missing_engine}",
         file=sys.stderr,
     )
-    if status == "passed":
-        return 0
-    return int(payload.get("exit_code") or 1)
+    if status != "passed":
+        return int(payload.get("exit_code") or 1)
+    if parsed.strict_local and local_runtime["status"] != "passed":
+        return 1
+    return 0

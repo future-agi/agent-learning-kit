@@ -142,7 +142,11 @@ def seal(world: str, out: Path, *, postgres_dsn: str) -> dict[str, Any]:
         sealed = Path(scratch)
         environment = build_environment(here, sealed / "environment")
         suite = build_suite(
-            here, sealed / "suite", sealed / "environment", postgres_dsn=postgres_dsn
+            here,
+            sealed / "suite",
+            sealed / "environment",
+            postgres_dsn=postgres_dsn,
+            trusted_source=True,
         )
         body = pack(sealed)
     if len(body) > MAX_ARCHIVE_BYTES:

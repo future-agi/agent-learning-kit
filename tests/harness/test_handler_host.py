@@ -710,6 +710,31 @@ def test_the_handler_process_failing_is_never_a_refusal_whatever_the_signature_n
     assert not _is_refusal(HandlerHostError("the isolated handler process exited"), "raises RuntimeError when not found")
 
 
+def test_process_command_argv_elements_stay_well_below_linux_max_arg_strlen():
+    # Linux caps any single argv string at MAX_ARG_STRLEN (128 KiB). world_door.py is sent over
+    # stdin during child bootstrap so every argv element stays well below 96 KiB.
+    cmd = handler_host._command("process")
+    assert all(len(arg.encode("utf-8")) < 96 * 1024 for arg in cmd), [
+        len(arg.encode("utf-8")) for arg in cmd
+    ]
+
+
+def test_isolated_authored_check_bootstraps_world_door_over_stdin():
+    world = _world(HANDLERS, isolated=True)
+    call = world.call("get_order", {"order_id": "O1"})
+    outcome = handler_host.run_authored(
+        "def check(world, calls=None):\n"
+        "    assert calls and calls[0].name == 'get_order'\n"
+        "    return None\n",
+        world,
+        kind="check",
+        name="check_world_door_bootstrap",
+        calls=[call],
+        mode="process",
+    )
+    assert outcome.ok, outcome.said
+
+
 def _configure_subordinate_ids(monkeypatch, tmp_path):
     subuid, subgid = tmp_path / "subuid", tmp_path / "subgid"
     subuid.write_text("svc-tools:655360:1\n", encoding="utf-8")
@@ -732,18 +757,16 @@ def test_command_defaults_match_handler_child_and_1m_tmp(monkeypatch, tmp_path):
         "-I",
         "-c",
         handler_host._CHILD,
-        handler_host._WORLD_DOOR,
     ]
     namespace_command = handler_host._command("namespace")
     mount_script = namespace_command[namespace_command.index("-ec") + 1]
     for hidden_path in ("/work", "/run", "/home", "/tmp"):
         assert f"mount -t tmpfs -o size=1m,mode=0755 none {hidden_path}" in mount_script
-    assert namespace_command[-5:] == [
+    assert namespace_command[-4:] == [
         sys.executable,
         "-I",
         "-c",
         handler_host._CHILD,
-        handler_host._WORLD_DOOR,
     ]
 
 

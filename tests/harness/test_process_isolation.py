@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import pwd
 import shutil
@@ -215,6 +216,44 @@ def test_an_entrypoint_that_cannot_isolate_exits_as_infrastructure(
 
 
 # --- the declared-user seams -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("worker", ["authored", "phase", "source_handler"])
+def test_per_user_namespace_identity(worker, per_user, monkeypatch, tmp_path):
+    from fi.alk.harness import isolated_process
+    from fi.alk.harness.world import handler_host
+
+    class LaunchCaptured(Exception):
+        pass
+
+    def capture(command, **kwargs):
+        raise LaunchCaptured(command, kwargs)
+
+    monkeypatch.setattr(handler_host, "_subordinate_id", lambda path: 165536)
+    monkeypatch.setattr(handler_host.subprocess, "Popen", capture)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *args, **kw: capture(args, **kw))
+    with pytest.raises(LaunchCaptured) as launch:
+        if worker == "authored":
+            handler_host.run_authored("", None, kind="setup", name="setup", mode="namespace")
+        elif worker == "phase":
+            asyncio.run(isolated_process.run_json_worker(
+                "fi.alk.harness.phase_worker", {"world": {"kind": "hosted"}},
+                environ={}, work_directory=tmp_path,
+            ))
+        else:
+            handler_host.run_handler("", "tool", {}, None, mode="namespace", source_root=tmp_path)
+
+    command, kwargs = launch.value.args
+    assert "--no-new-privs" in command
+    if worker == "source_handler":
+        assert kwargs["user"] == kwargs["group"] == "svc-agent"
+        assert kwargs["extra_groups"] == []
+        assert "--map-root-user" in command
+    else:
+        assert "--map-users=0:165536:1" in command
+        assert "--map-groups=0:165536:1" in command
+        assert "--map-root-user" not in command
+        assert not {"user", "group", "extra_groups", "preexec_fn"}.intersection(kwargs)
 
 
 def test_a_declared_user_runs_with_no_groups_and_the_usual_umask(per_user, monkeypatch):
@@ -598,7 +637,7 @@ phases = [
         "    import os\n"
         "    try:\n"
         f"        os.listdir({str(root)!r})\n"
-        "    except PermissionError:\n"
+        "    except (PermissionError, FileNotFoundError):\n"
         "        return world.read_file('project', 'native.txt') == 'from child'\n"
         "    return 'the phase worker opened the workspace itself'\n"
     ), world.read_only()),

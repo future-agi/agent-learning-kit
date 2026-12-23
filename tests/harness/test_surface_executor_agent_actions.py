@@ -111,6 +111,7 @@ def test_every_browser_cua_tool_dispatches(monkeypatch: pytest.MonkeyPatch) -> N
     sample_args: dict[str, dict[str, Any]] = {
         "browser_navigate": {"url": "https://portal.acme.test/orders"},
         "browser_click": {"selector": "#approve"},
+        "browser_drag": {"x1": 10, "y1": 20, "x2": 210, "y2": 120},
         "browser_type": {"text": "hello", "submit": True},
         "browser_press_key": {"key": "Tab"},
         "browser_scroll": {"dx": 10, "dy": 250},
@@ -142,7 +143,20 @@ def test_browser_click_normalized_1000_scaling_and_validation() -> None:
         {"x": 500, "y": 250, "coord_space": "normalized_1000", "button": "right"},
     )
     assert res == {"ok": True, "x": 640.0, "y": 200.0}
-    assert ("click", (640.0, 200.0, "right")) in browser.calls
+    mouse_calls = [
+        payload
+        for kind, payload in browser.calls
+        if kind == "cdp_call" and payload[0] == "Input.dispatchMouseEvent"
+    ]
+    assert [p[1]["type"] for p in mouse_calls] == [
+        "mouseMoved",
+        "mousePressed",
+        "mouseReleased",
+    ]
+    assert all(p[2] is False for p in mouse_calls)
+    assert mouse_calls[1][1]["x"] == 640.0
+    assert mouse_calls[1][1]["y"] == 200.0
+    assert mouse_calls[1][1]["button"] == "right"
 
     with pytest.raises(ValueError, match="requires selector or"):
         executor.run_agent_action("browser_click", {})
@@ -160,6 +174,8 @@ def test_every_desktop_cua_tool_dispatches_as_agent() -> None:
         "desktop_scroll": {"dx": 0, "dy": -3},
         "desktop_screenshot": {},
         "desktop_wait": {"ms": 100},
+        "desktop_get_screen_size": {},
+        "desktop_terminate": {"status": "success"},
     }
     assert set(sample_args) == {t.name for t in DESKTOP_CUA_TOOLS}
 

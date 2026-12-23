@@ -218,6 +218,9 @@ class SourceProcess(BaseModel):
     # the plan-time-W=1 compatibility port. Serialized omit-when-default (see `_serialize`) so every
     # previously sealed manifest re-serializes byte-for-byte, digest unchanged.
     fixed_port_consumable: bool = False
+    # Selected Node.js major version (e.g. "20" or "22") derived from package.json engines.node
+    # or .nvmrc against the hosted snapshot catalog. Omitted when None for byte-identical manifests.
+    node_version: str | None = None
     started_check: StartedCheck | None = None
     secret_purposes: list[SecretPurpose] = Field(default_factory=list)
     user: ProcessUser
@@ -255,6 +258,8 @@ class SourceProcess(BaseModel):
         # validation error, not a silent no-op.
         if self.fixed_port_consumable and self.fixed_port is None:
             raise ValueError("fixed_port_consumable_requires_fixed_port")
+        if self.node_version is not None and not re.fullmatch(r"\d+", self.node_version):
+            raise ValueError("source_process_node_version_invalid")
         return self
 
     @model_serializer(mode="wrap")
@@ -275,6 +280,8 @@ class SourceProcess(BaseModel):
             data.pop("workspaces", None)
         if not self.fixed_port_consumable:
             data.pop("fixed_port_consumable", None)
+        if self.node_version is None:
+            data.pop("node_version", None)
         return data
 
 

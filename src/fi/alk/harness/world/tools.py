@@ -3100,6 +3100,7 @@ def world_tools(
     native_runtime: bool = False,
     include_site_tools: bool | None = None,
     isolate_source: bool | None = None,
+    keep_contract_tools: bool = False,
 ) -> Any:
     """A server exposing the world-building surface for one agent.
 
@@ -3237,6 +3238,7 @@ def world_tools(
                     world.handlers[tname] = handler_file.read_text(encoding="utf-8")
     kind = for_contract(contract)
     catalogue = catalogue if catalogue is not None else load_catalogue(destination)
+    initial_tools = tuple(contract.tool_names())
     check_failures: list[tuple[str, ...]] = []
     # The checks that decide whether this world is usable, written here rather than fixed in
     # advance, because what makes a world usable is a judgement about this agent.
@@ -3875,9 +3877,9 @@ def world_tools(
 
     @tool(
         "add_rule",
-        "Give the agent a hard rule its source did not state, when the operator asks for one. "
-        "The agent under test is told every rule and the judge grades against them, so this "
-        "changes what is being tested. To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why in one line; it is recorded on the contract.",
+        "Record a hard rule on the harness contract that its source did not state, when the operator asks for one. "
+        "This updates the contract and grading only; it never changes a hosted agent's prompt, model, voice, or tools "
+        "(refuse requests to change a hosted agent instead of calling add_rule). To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why in one line; it is recorded on the contract.",
         {
             "rule": str,
             "why": str,
@@ -4002,33 +4004,52 @@ def world_tools(
             else _err(refused_drop(drops_refused, str(args.get("rule") or ""), said))
         )
 
-    @tool(
-        "fix_tool",
-        "Correct a tool that was read wrong, or remove one the agent does not have. `args` "
+    fix_tool_description = (
+        "Correct a tool that was read wrong. `args` "
+        "replaces its argument names in order; `arg_types`, `arg_units` (the unit or format of a field, a "
+        "currency's minor or major unit, seconds or milliseconds) and `description` update those. "
+        "Never remove contract tools during build to pass coverage; if a tool cannot be bound or "
+        "reached, stop and report why instead. Everything downstream is built from these, so "
+        "a wrong argument name produces a world that refuses everything. "
+        "`refusals` replaces the refusals that turn on a record's field (each: `status`, `table`, `column`, "
+        "`argument`, `field`, `values`, `message`); the world answers each the way the tool does. Say why."
+        if keep_contract_tools
+        else "Correct a tool that was read wrong, or remove one the agent does not have. `args` "
         "replaces its argument names in order; `arg_types`, `arg_units` (the unit or format of a field, a "
         "currency's minor or major unit, seconds or milliseconds) and `description` update those. Set "
         "`remove` to take the tool away entirely. Everything downstream is built from these, so "
         "a wrong argument name produces a world that refuses everything. "
         "`refusals` replaces the refusals that turn on a record's field (each: `status`, `table`, `column`, "
-        "`argument`, `field`, `values`, `message`); the world answers each the way the tool does. Say why.",
-        schema(
-            {
-                "tool_name": str,
-                "args": list,
-                "arg_types": dict,
-                "arg_units": dict,
-                "description": str,
-                "refuses": str,
-                "refusals": list,
-                "effects": str,
-                "inputs_from": dict,
-                "remove": bool,
-                "why": str,
-            },
-            ["tool_name", "why"],
-        ),
+        "`argument`, `field`, `values`, `message`); the world answers each the way the tool does. Say why."
+    )
+    fix_tool_schema_fields: dict[str, Any] = {
+        "tool_name": str,
+        "args": list,
+        "arg_types": dict,
+        "arg_units": dict,
+        "description": str,
+        "refuses": str,
+        "refusals": list,
+        "effects": str,
+        "inputs_from": dict,
+        "why": str,
+    }
+    if not keep_contract_tools:
+        fix_tool_schema_fields["remove"] = bool
+
+    @tool(
+        "fix_tool",
+        fix_tool_description,
+        schema(fix_tool_schema_fields, ["tool_name", "why"]),
     )
     async def fix_tool_tool(args: dict[str, Any]) -> dict[str, Any]:
+        if keep_contract_tools and bool(args.get("remove")):
+            tool_name = str(args.get("tool_name") or "").strip() or "unknown"
+            reason = str(args.get("why") or "").strip() or "could not be bound"
+            return _err(
+                "Refused: never remove contract tools to pass coverage. "
+                f"tool {tool_name} could not be reached: {reason}"
+            )
         done, said = fix_tool(
             contract,
             destination,
@@ -4192,6 +4213,11 @@ def world_tools(
         ]
         catalogue.sub_goals.append(sub_goal)
         save_catalogue(catalogue, destination)
+        # Keep any scenario folders already on disk (e.g. template customization) in step
+        # with the updated sub-goal check so sealing never sees stale checks/*.py drift.
+        from ..folder import refresh_check
+
+        refresh_check(destination, sub_goal)
         if sub_goal.covers_rules:
             for rid in sub_goal.covers_rules:
                 untestable_rules.pop(rid, None)
@@ -5606,6 +5632,19 @@ def world_tools(
         schema({"notes": str}, []),
     )
     async def save_world(args: dict[str, Any]) -> dict[str, Any]:
+        if keep_contract_tools:
+            missing_initial = [
+                name for name in initial_tools if name not in contract.tool_names()
+            ]
+            if missing_initial:
+                details = "; ".join(
+                    f"tool {name} could not be reached: removed from contract"
+                    for name in missing_initial
+                )
+                return _err(
+                    "Not saved. Never remove contract tools to pass coverage: "
+                    + details
+                )
         if _requires_simulated_site(contract) and not site_saved:
             return _err("site_required: call scaffold_site/save_site first")
         # The caller is an actor like any other, listed from the first build so the editor always shows it.

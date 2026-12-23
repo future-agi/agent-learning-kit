@@ -42,6 +42,85 @@ def test_writes_every_key_and_survives_one_crash(monkeypatch, tmp_path):
     assert proofs["two"]["why"] == "ValueError: the world exploded"
 
 
+@pytest.mark.parametrize("source_mode", [0o755, 0o750, 0o700])
+def test_saved_binding_imports_agent_source_only_in_child(monkeypatch, tmp_path, scenario_launcher, source_mode):
+    import os
+    import sys
+
+    from fi.alk.harness.grounding import SOURCE_ROOT_ENV
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+    from fi.alk.harness.world.tools import _binding
+    from proof_world import LOOKUP_O10, check
+
+    source = tmp_path / "source"
+    folder = source / "shop"
+    folder.mkdir(parents=True)
+    source.chmod(source_mode)
+    (folder / "shoptools.py").write_text(
+        "import os\ndef lookup_order(order_id):\n    return [order_id, os.getpid()]\n"
+    )
+    monkeypatch.setenv(SOURCE_ROOT_ENV, str(source))
+    world = GeneratedWorld(kind="sqlite")
+    try:
+        world.source_root = str(source)
+        world.source_subfolder = "shop"
+        world.handlers["lookup_order"] = _binding(
+            module="shoptools", called="lookup_order", style="function", first_arg="", factory=""
+        )
+        save(world, tmp_path)
+    finally:
+        world.close()
+
+    case = scenario([LOOKUP_O10], name="lookup", sub_goals=["looked_up"])
+    _suite(monkeypatch, [case])
+    goal = check(
+        "if not calls or not calls[0].ok: return 'missing lookup'\n"
+        "order, pid = calls[0].result\n"
+        f"if not same_id(order, 'O-10') or pid == {os.getpid()}: return 'wrong order or process'"
+    )
+    monkeypatch.setattr(suite_module, "load_catalogue", lambda path: catalogue(looked_up=goal))
+    proof = prove_suite(tmp_path, tmp_path / "proofs.json")["lookup"]
+    assert proof["solvable"] and not proof["assumed"], proof
+    assert proof["kept_as_written"], proof
+    assert source.stat().st_mode & 0o777 == source_mode
+    assert str(folder) not in sys.path and "shoptools" not in sys.modules
+
+
+@pytest.mark.parametrize("folder_mode,file_mode", [(0o700, 0o644), (0o755, 0o600)])
+def test_public_source_with_private_entries_is_staged(tmp_path, folder_mode, file_mode):
+    from fi.alk.harness.world.handler_host import mountable_source
+
+    folder = tmp_path / "source" / "shop"
+    folder.mkdir(parents=True)
+    folder.parent.chmod(0o755)
+    folder.chmod(folder_mode)
+    module = folder / "tools.py"
+    module.touch()
+    module.chmod(file_mode)
+    with mountable_source(folder.parent) as staged:
+        assert staged != folder.parent
+        assert (staged / "shop").stat().st_mode & 0o005 == 0o005
+        assert (staged / "shop/tools.py").stat().st_mode & 0o004
+    assert folder.stat().st_mode & 0o777 == folder_mode
+    assert module.stat().st_mode & 0o777 == file_mode
+
+
+def test_private_source_staging_leaves_external_links_alone(tmp_path):
+    from fi.alk.harness.world.handler_host import mountable_source
+
+    source = tmp_path / "source"
+    source.mkdir(mode=0o700)
+    outside = tmp_path / "outside"
+    outside.touch(mode=0o600)
+    (source / "link").symlink_to(outside)
+    with mountable_source(source) as staged:
+        assert staged != source and (staged / "link").is_symlink()
+        assert staged.parent.stat().st_mode & 0o077 == 0
+    assert not staged.exists()
+    assert outside.stat().st_mode & 0o777 == 0o600
+
+
 def test_missing_record_reads_not_ready(monkeypatch, tmp_path):
     install(monkeypatch, ready=False, ready_said="order O-999 is not in the world")
     _suite(monkeypatch, [refund_case(name="o999", scenario_key="o999")])
@@ -332,7 +411,7 @@ def test_world_mcp_endpoint_binds_for_live_proving_and_marks_suite_proven(monkey
 
 @real_postgres
 def test_prove_live_with_real_world_mcp_and_tool_entrypoints_marks_scenario_proved(
-    monkeypatch, tmp_path, door_worlds  # noqa: F811
+    monkeypatch, tmp_path, door_worlds, scenario_launcher  # noqa: F811
 ):
     """Proving with a real `world-mcp` subprocess and a real `AgentContract.tool_entrypoints`
     plays the stood-in tool through `prove_live` and marks the scenario `proved=True`. world-mcp

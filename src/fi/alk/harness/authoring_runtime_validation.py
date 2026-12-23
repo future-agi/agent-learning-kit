@@ -2439,6 +2439,68 @@ def _readiness_probe_opening_message(contract) -> str:
     return "Hello"
 
 
+def early_readiness_refusal(
+    exc: RuntimeValidationError,
+    *,
+    job: HarnessJob,
+    source: Path,
+    authoring: Path,
+) -> HarnessFailure | None:
+    """Return a terminal failure only when end-of-build repair cannot fix ``exc``."""
+    from .diagnostics import RepairOwner
+    from .input_requests import InputPolicy
+    from .job import FailureDomain, HarnessFailure, HarnessStage
+    from .repair_controller import (
+        CandidateObservation,
+        RepairAction,
+        RepairController,
+        RepairPhase,
+    )
+
+    if _is_soft_only_error(exc) or exc.input_request is not None:
+        return None
+    diagnostics = exc.diagnostics or (_fallback_diagnostic(exc, authoring=authoring),)
+    phase = (
+        RepairPhase.SCENARIOS
+        if exc.phase == "scenarios"
+        else RepairPhase.RUNTIME
+        if exc.phase == "runtime"
+        else RepairPhase.ENVIRONMENT
+    )
+    decision = RepairController(input_policy=InputPolicy.from_job(job)).decide(
+        CandidateObservation(
+            candidate_hash=_generic_candidate_hash(source, authoring),
+            phase=phase,
+            diagnostics=diagnostics,
+        ),
+        error=exc,
+        source=source,
+    )
+    if decision.action is not RepairAction.REJECT:
+        return None
+    if exc.failure is not None:
+        return exc.failure
+    code = (
+        exc.reason.code.value
+        if exc.reason is not None
+        else (diagnostics[0].code if diagnostics else f"early_readiness_{exc.phase}")
+    )
+    owner = diagnostics[0].owner if diagnostics else RepairOwner.ENVIRONMENT
+    domain = (
+        FailureDomain.AGENT
+        if owner is RepairOwner.AGENT
+        else FailureDomain.ENVIRONMENT
+    )
+    return HarnessFailure(
+        domain=domain,
+        stage=HarnessStage.CONNECTING_AGENT,
+        code=code,
+        message=str(exc),
+        retryable=False,
+        cause=exc.cause,
+    )
+
+
 async def _probe_runtime_readiness(
     *,
     job,
@@ -3064,17 +3126,48 @@ async def validate_once(
             )
             egress_sensitive = False
             if review is not None:
-                # Only the source data review, against this world, while scenarios are written.
+                # Source data review against this world while scenarios are written,
+                # preceded once by the existing readiness probe on the running stack.
                 await provider.reset(runtimes[0], work_directory=work)
                 surface_lookup = getattr(provider, "world_surface", None)
-                world = await ProcessWorldFactory(
+                factory = ProcessWorldFactory(
                     work,
+                    bundle,
                     **(
                         {"surface_lookup": surface_lookup}
                         if surface_lookup is not None
                         else {}
                     ),
-                ).create(runtimes[0], rng=random.Random(job.seed or 0))
+                )
+                if (
+                    getattr(review, "_probe_readiness", False)
+                    and generic
+                    and not external_provider
+                    and remote_cua_surface(job) is None
+                ):
+                    contract = AgentContract.model_validate_json(
+                        (bundle / "contract.json").read_text(encoding="utf-8")
+                    )
+                    if contract.modality != "voice":
+                        clear_runtime_proxy_blocked_hosts(runtimes[0])
+                        egress_sensitive = True
+                        await _probe_runtime_readiness(
+                            job=job,
+                            source=source,
+                            authoring=authoring,
+                            manifest=manifest,
+                            contract=contract,
+                            provider=provider,
+                            runtime=runtimes[0],
+                            factory=factory,
+                            work=work,
+                            values=target_secret_values,
+                            redactions=redaction_values,
+                        )
+                        egress_sensitive = False
+                world = await factory.create(
+                    runtimes[0], rng=random.Random(job.seed or 0)
+                )
                 await review(world.read_only(), runtimes[0].endpoints)
                 return ValidationOutcome(0)
             # From here onward the generated build/start plan has succeeded. Failures belong to

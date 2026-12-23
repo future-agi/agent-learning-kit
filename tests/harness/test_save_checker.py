@@ -1276,3 +1276,95 @@ def test_a_call_waiting_when_the_checker_closes_runs_in_this_process(
     # Not left to wait out its deadline: a closed checker runs the call here.
     assert isinstance(result, Saved)
     assert checker.ran_in_child == 0
+
+
+def test_thread_fallback_scan_returns_not_in_time_when_deadline_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warnings: pytest.LogCaptureFixture
+) -> None:
+    from fi.alk.harness import tools
+
+    release = threading.Event()
+
+    def slow_scan(*_args: Any, **_kwargs: Any) -> tuple[list[str], frozenset[str]]:
+        release.wait(10.0)
+        return ["in-thread"], frozenset()
+
+    monkeypatch.setattr(tools, "_tools_in_agent_folder", slow_scan)
+    checker = SaveChecker(scan_root=tmp_path, source_root=tmp_path, subfolder=None, mode="thread")
+
+    try:
+        result = asyncio.run(_scan(checker, seconds=0.05))
+    finally:
+        release.set()
+
+    assert isinstance(result, NotInTime)
+    assert "not checked in time" in result.response["content"][0]["text"]
+    assert "save checker: the save's deadline passed in session" in warnings.text
+
+
+def test_thread_fallback_check_returns_not_in_time_when_deadline_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warnings: pytest.LogCaptureFixture
+) -> None:
+    from fi.alk.harness import tools
+
+    release = threading.Event()
+
+    def slow_check(*_args: Any, **_kwargs: Any) -> Any:
+        release.wait(10.0)
+        return AgentContract.model_validate(CONTRACT)
+
+    monkeypatch.setattr(tools, "_checked_contract", slow_check)
+    checker = SaveChecker(scan_root=tmp_path, source_root=tmp_path, subfolder=None, mode="thread")
+
+    try:
+        result = asyncio.run(_save(checker, seconds=0.05))
+    finally:
+        release.set()
+
+    assert isinstance(result, NotInTime)
+    assert "not checked in time" in result.response["content"][0]["text"]
+    assert "save checker: the save's deadline passed in" in warnings.text
+def test_thread_fallback_caches_slow_instrumentation_across_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warnings: pytest.LogCaptureFixture
+) -> None:
+    from fi.alk.harness import instrumentation_evidence, tools
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+    seen_instrumentation: list[str | None] = []
+
+    def slow_detect(*_args: Any, **_kwargs: Any) -> str:
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(10.0)
+        return "traceai"
+
+    def fast_check(*_args: Any, **kwargs: Any) -> Any:
+        seen_instrumentation.append(kwargs.get("instrumentation"))
+        return AgentContract.model_validate(CONTRACT)
+
+    monkeypatch.setattr(instrumentation_evidence, "detect_instrumentation", slow_detect)
+    monkeypatch.setattr(tools, "_checked_contract", fast_check)
+    checker = SaveChecker(scan_root=tmp_path, source_root=tmp_path, subfolder=None, mode="thread")
+
+    async def main() -> tuple[Any, Any]:
+        try:
+            first = await _save(checker, seconds=0.05)
+            assert started.wait(2.0)
+            release.set()
+            second = await _save(checker, seconds=2.0)
+            third = await _save(checker, seconds=2.0)
+            return first, (second, third)
+        finally:
+            release.set()
+
+    first, (second, third) = asyncio.run(main())
+
+    assert isinstance(first, NotInTime)
+    assert "not checked in time" in first.response["content"][0]["text"]
+    assert isinstance(second, Saved)
+    assert isinstance(third, Saved)
+    assert calls == 1
+    assert seen_instrumentation == ["traceai", "traceai"]

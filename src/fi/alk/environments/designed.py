@@ -171,7 +171,12 @@ def catalogue(here: Path, environment: Path) -> dict[str, Any]:
 
 
 def build_suite(
-    here: Path, destination: Path, environment: Path, *, postgres_dsn: str | None = None
+    here: Path,
+    destination: Path,
+    environment: Path,
+    *,
+    postgres_dsn: str | None = None,
+    trusted_source: bool = False,
 ) -> str:
     source = here / SUITE
     shutil.copytree(
@@ -187,6 +192,7 @@ def build_suite(
             (source / POLICY_PROFILE).read_text(encoding="utf-8")
         ),
         postgres_dsn=postgres_dsn,
+        trusted_source=trusted_source,
     )
     return sealed.digest
 
@@ -208,7 +214,11 @@ def main(here: Path, argv: list[str] | None = None) -> int:
     try:
         environment = build_environment(here, out / "environment")
         suite_digest = build_suite(
-            here, out / "suite", out / "environment", postgres_dsn=args.postgres_dsn
+            here,
+            out / "suite",
+            out / "environment",
+            postgres_dsn=args.postgres_dsn,
+            trusted_source=here.resolve().parent == Path(__file__).resolve().parent,
         )
     except ReleaseError as exc:
         print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
