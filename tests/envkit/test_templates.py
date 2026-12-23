@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tarfile
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,8 @@ from fi.alk.envkit.package import pack
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DOCS_PATH = _REPO_ROOT / "docs" / "env-sdk.md"
+_INTERNAL_TICKET_PATTERN = re.compile(r"\bTH-\d{4,}\b")
+_PULL_REQUEST_NUMBER_PATTERN = re.compile(r"(?<![\w/])#\d{3,}\b")
 
 _MODEL_KEY_NAMES = (
     "AGENTCC_API_KEY",
@@ -198,7 +201,8 @@ def test_skill_file_exists_and_is_canonical() -> None:
     content = SKILL_PATH.read_text(encoding="utf-8")
     assert "name: alk-env" in content
     assert "Done means `alk env certify` exits 0." in content
-    assert "TH-14049" not in content
+    assert _INTERNAL_TICKET_PATTERN.search(content) is None
+    assert _PULL_REQUEST_NUMBER_PATTERN.search(content) is None
 
 
 @pytest.mark.parametrize("template", ["python", "cua", "agent"])
@@ -606,5 +610,5 @@ def test_env_sdk_docs_exist_and_cover_core_topics() -> None:
         ".cursor/rules/alk-env.mdc",
     ):
         assert required_term in text, f"docs/env-sdk.md missing topic {required_term!r}"
-    assert "TH-14049" not in text
-    assert "#910" not in text
+    assert _INTERNAL_TICKET_PATTERN.search(text) is None
+    assert _PULL_REQUEST_NUMBER_PATTERN.search(text) is None
