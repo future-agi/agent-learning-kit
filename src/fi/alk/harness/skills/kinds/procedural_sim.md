@@ -28,16 +28,17 @@ A `procedural_sim` environment flows through the **unified design → scenario �
 
 4. **Plan diverse, named operational crisis scenarios across EVERY approved `use_case`.**
    - Every scenario MUST populate a human-readable Title Case `name` (e.g. `"Fraction-Intermediate Card Arithmetic Deal (Hard)"`), a concise `brief` describing the operational constraints (without leaking test-split solutions), `use_case`, `tags`, **2–4 specific `sub_goals`** (never empty!), `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "procedural_task", "spec": {...}}`).
-   - Craft rich, domain-authentic operational stress cases — for example:
-     - `portsim`: *"Category-4 typhoon closing berths 2–3 + urgent medical cargo vessel with 6h deadline"* (`storm_outage`, `urgent_deadline`, `capacity_drop`).
-     - `airops`: *"Hub ground-stop cascade cutting runway capacity 50% with crew duty-time limits"* (`delay_cascade`, `capacity_drop`, `tight_constraint`).
-     - `wordle` / `cards`: high-branching-factor deduction traps and tight exact-rational arithmetic deals.
+   - Craft rich, domain-authentic operational stress cases using ONLY each domain's supported `parameters` (unknown parameter keys raise `ValueError`):
+     - `portsim`: `quays` / `quay`, `vessels`, `congestion`, `storm_windows`, `urgent_cargo`, `time_limit`, `workers` (e.g. `{"vessels": 14, "congestion": 0.72, "storm_windows": 2, "urgent_cargo": true}`).
+     - `airops`: `capacity_drop`, `delay_scale`, `time_limit`, `step` (e.g. `{"capacity_drop": 2, "delay_scale": 1.4}`).
+     - `wordle`: `target_word` (optional explicit 5-letter English target word; redacted from public `scenario.json` on `test` split).
+     - `cards` / `card_arithmetic`: `level` (`"24"`, `"three-digit"`, `"year"`, `"four-digit"`), `n_cards`, `solver_time_limit` (defaults to `None` for deterministic exhaustive search).
    - Define explicit, readable sub-goals (e.g. `"Zero crane overlap"`, `"Respect storm outage window"`, `"Within 10% of solver optimal"`, `"Medical cargo unloaded on time"`).
 
 5. **Materialize and verify solver proofs.**
    - Optionally check parameter feasibility with `preview_materialization`, then materialize your planned suite via **`materialize_batch`** or `materialize_scenario`.
    - Every scenario must pass solver feasibility and quality gates (`quality.passed == true`), producing a deterministic optimal certificate stored privately under `ground_truth_digest`.
-   - **Held-out proof isolation (INV-2):** include both `"train"` and `"test"` scenarios; optimal solutions and certificates are sealed strictly inside the suite's private verifier path (`private/ground_truth/<key>.json`) and are NEVER placed in `scenario.json`, the agent-visible environment release, or `test`-split responses.
+   - **Held-out proof isolation (INV-2):** include both `"train"` and `"test"` scenarios; optimal solutions and certificates are sealed strictly inside the suite's private verifier path (`private/ground_truth/<key>.json`), full `test`-split specs (including `parameters` like `target_word`) are archived under `private/specs/<key>.json`, and solver cost metrics (`optimal_cost`, `naive_cost`, `anchor_cost`) are stripped from public `scenario.json` and never placed in the agent-visible environment release or `test`-split responses.
 
 6. **Validate and seal (`check_design` → `finish_design`).**
    - Run `check_design` to verify solver certificates, `ground_truth_digest`, quality gates, use-case coverage, and INV-1/INV-2 isolation, then call `finish_design`.

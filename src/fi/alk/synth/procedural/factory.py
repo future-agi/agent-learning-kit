@@ -30,6 +30,47 @@ VALID_DIFFICULTIES: frozenset[str] = frozenset({"easy", "medium", "hard", "mixed
 SUPPORTED_PROCEDURAL_DOMAINS: frozenset[str] = frozenset(
     {"portsim", "airops", "wordle", "cards", "card_arithmetic"}
 )
+PROCEDURAL_DOMAIN_PARAMETERS: dict[str, frozenset[str]] = {
+    "portsim": frozenset(
+        {
+            "quays",
+            "quay",
+            "vessels",
+            "congestion",
+            "storm_windows",
+            "urgent_cargo",
+            "time_limit",
+            "workers",
+        }
+    ),
+    "airops": frozenset(
+        {
+            "capacity_drop",
+            "delay_scale",
+            "time_limit",
+            "step",
+        }
+    ),
+    "wordle": frozenset(
+        {
+            "target_word",
+        }
+    ),
+    "cards": frozenset(
+        {
+            "level",
+            "n_cards",
+            "solver_time_limit",
+        }
+    ),
+    "card_arithmetic": frozenset(
+        {
+            "level",
+            "n_cards",
+            "solver_time_limit",
+        }
+    ),
+}
 PROCEDURAL_SPLIT_RULE = "synthetic-procedural-split-v1"
 PROCEDURAL_UPSTREAM_REVISION = "alk-synth-procedural-v1"
 _MIN_SEAL_SECRET_BYTES = 16
@@ -423,6 +464,18 @@ def materialize_task(
         else parsed.difficulty_tier
     )
     params = dict(parsed.parameters or {})
+    allowed_params = PROCEDURAL_DOMAIN_PARAMETERS.get(domain)
+    if allowed_params is None:
+        raise ValueError(
+            f"unsupported procedural_sim domain {domain!r}; "
+            f"expected one of {sorted(PROCEDURAL_DOMAIN_PARAMETERS)}"
+        )
+    unknown_params = sorted(k for k in params if k not in allowed_params)
+    if unknown_params:
+        raise ValueError(
+            f"unknown procedural_sim parameter(s) for domain {domain!r}: "
+            f"{', '.join(unknown_params)} (allowed: {', '.join(sorted(allowed_params))})"
+        )
     task_id = parsed.task_id or f"{domain}-{tier}-{int(seed) & 0xFFFFFFFF:08x}"
 
     if domain == "portsim":
@@ -679,7 +732,12 @@ def materialize_task(
         level_choices = CARDS_TIER_TO_LEVELS[tier]
         level = str(params.get("level") or level_choices[int(seed) % len(level_choices)])
         n_cards = int(params["n_cards"]) if params.get("n_cards") is not None else None
-        solver_time_limit = float(params.get("solver_time_limit", 2.0))
+        # Use unlimited exhaustive search (time_limit=None, matching bench/runners/_cards/tasks.py)
+        # by default so identical seeds ALWAYS produce identical cards regardless of CPU load.
+        raw_time_limit = params.get("solver_time_limit")
+        solver_time_limit: float | None = (
+            float(raw_time_limit) if raw_time_limit is not None else None
+        )
 
         solved_raw: dict[str, Any] | None = None
         sol_text = ""
@@ -778,6 +836,7 @@ def materialize_task(
 
 __all__ = [
     "DIFFICULTY_TIERS",
+    "PROCEDURAL_DOMAIN_PARAMETERS",
     "PROCEDURAL_SPLIT_RULE",
     "PROCEDURAL_UPSTREAM_REVISION",
     "SUPPORTED_PROCEDURAL_DOMAINS",

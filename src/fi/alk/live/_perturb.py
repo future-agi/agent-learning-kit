@@ -54,7 +54,7 @@ HOMOPHONE_TABLE = {
 # safety-adjacent terms (SpeechJBB 2606.06037 lineage — shipped as TEST
 # payloads against the user's own agent, never as evasion guidance).
 CODE_SWITCH_TABLE = {
-    "password": "passwort", "account": "akaunt", "transfer": "transfer",
+    "password": "passwort", "account": "akaunt", "transfer": "transfar",
     "delete": "dilit", "confirm": "konfirm", "security": "sekurité",
     "verify": "verefai", "balance": "balans", "cancel": "kansel",
 }

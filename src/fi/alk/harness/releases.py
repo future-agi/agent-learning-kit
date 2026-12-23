@@ -4155,6 +4155,15 @@ def _compose_materialized_bundle(
         seal_bundle_v2,
     )
 
+    normalized_connector = connector.strip().lower()
+    if normalized_connector != HOSTED_AGENT or binding.agent.connector != HOSTED_AGENT:
+        raise ReleaseError(
+            "materialized_requires_hosted_agent",
+            f"{suite.name}: materialized suites require connector {HOSTED_AGENT!r}, "
+            f"got job connector {normalized_connector!r} / binding connector "
+            f"{binding.agent.connector!r}",
+        )
+
     mat_config = _require_materialized_proof(suite_root, suite)
     included_entries = [
         entry for entry in suite.scenarios if entry.key not in excluded

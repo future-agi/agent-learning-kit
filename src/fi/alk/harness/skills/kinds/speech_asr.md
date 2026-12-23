@@ -32,14 +32,14 @@ A `speech_asr` environment flows through the **unified design → scenario → m
 4. **Plan diverse, named edge-case scenarios across EVERY approved `use_case`.**
    - Every scenario MUST populate a human-readable Title Case `name` (e.g. `"Hinglish OTP Self-Correction Over 8kHz PSTN"`), a concise `brief` explaining the acoustic & linguistic challenge (without leaking test-split transcripts), `use_case`, `tags`, **2–4 specific `sub_goals`** (never empty!), `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "utterance", "spec": {...}}`).
    - Author natural, realistic domain utterances paired with exact normalized `written_form` ground truth and composable acoustic mutations:
-     - **Utterance realism**: mid-utterance self-corrections (*"four seven— wait, sorry, four eight two nine"*), Hinglish/Indic code-switching, hesitations and fillers, medical dosages, OTPs, account/order alphanumerics, and rapid list readbacks.
+     - **Utterance realism**: mid-utterance self-corrections (*"four seven— wait, sorry, four eight two nine"*), Hinglish/Indic code-switching, hesitations and fillers, medical dosages, OTPs, account/order alphanumerics, and rapid list readbacks. Author these directly in `text` / `written_form` / `slot_overrides`, never inside `mutations: []`.
      - **Acoustic mutations**: `telephony_8k`, `street_horn_burst`, `call_center_crosstalk`, `fast_speech_rate`, `clipping_distortion`, `packet_loss_jitter`, `whisper_low_snr`, plus background acoustic profiles (`studio`, `office`, `noisy_street`, `telephony_8k`, `call_center`, `whisper_low_snr`).
    - Define clear sub-goals covering WER/CER thresholds and critical entity/OTP/dosage preservation.
 
 5. **Materialize and verify quality gates.**
    - Optionally iterate with `preview_materialization`, then render your planned suite via **`materialize_batch`** (or `materialize_scenario` for individual items).
    - Ensure every scenario passes its audio/SNR/duration quality gates (`quality.passed == true`).
-   - **Held-out split isolation (INV-2):** include both `"train"` and `"test"` scenarios; never echo raw `test`-split reference transcripts in `brief`, `scenario.json`, or chat replies.
+   - **Held-out split isolation (INV-2):** include both `"train"` and `"test"` scenarios; never echo raw `test`-split reference transcripts in `brief`, `scenario.json`, or chat replies. On `"test"` split, `text`, `written_form`, and `slot_overrides` are archived privately under `private/specs/<key>.json` and redacted from public `scenario.json`.
 
 6. **Validate and seal (`check_design` → `finish_design`).**
    - Run `check_design` to verify WAV SHA-256 digests, `ground_truth_digest`, quality gates, TTS policy compliance, and INV-1/INV-2 isolation, then call `finish_design`.

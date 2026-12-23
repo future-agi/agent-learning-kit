@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import os
 import re
 import sqlite3
 import uuid
@@ -52,6 +53,8 @@ from ..world.snapshot import DATABASE, HANDLERS, WORLD_MODULE, save, saved
 
 MATERIALIZATION_CONFIG = "materialization_config.json"
 PRIVATE_GROUND_TRUTH_DIR = "private/ground_truth"
+PRIVATE_SPECS_DIR = "private/specs"
+_PRIVATE_SPEC_STAGING_FILE = "materialization_spec.private.json"
 PREVIEW_DIR = ".previews"
 MATERIALIZE_CACHE_DIR = ".materialize-cache"
 
@@ -101,6 +104,103 @@ _FORBIDDEN_PUBLIC_GT_KEYS: frozenset[str] = frozenset(
         "optimal_solution",
         "optimal_certificate",
         "answer_key",
+    }
+)
+
+# Answer-bearing keys forbidden anywhere inside public `test`-split `scenario.json` (INV-2).
+_FORBIDDEN_TEST_ANSWER_KEYS: frozenset[str] = frozenset(
+    {
+        "target_word",
+        "written_form",
+        "spoken_form",
+        "slot_overrides",
+        "field_overrides",
+        "corrected_text",
+        "new_value",
+        "custom_html",
+        "ground_truth",
+        "optimal_cost",
+        "naive_cost",
+        "anchor_cost",
+        "floor_cost",
+        "charged_cost",
+        "unavoidable_cost",
+        "lower_bound",
+        "solution",
+        "optimal_solution",
+        "optimal_plan",
+        "parameters",
+    }
+)
+
+# Quality gate metric keys stripped from public `test`-split `quality.gate_results[].metrics`.
+_FORBIDDEN_TEST_QUALITY_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "optimal_cost",
+        "naive_cost",
+        "anchor_cost",
+        "floor_cost",
+        "charged_cost",
+        "unavoidable_cost",
+        "lower_bound",
+        "solution",
+        "optimal_solution",
+        "optimal_plan",
+        "target_word",
+        "answer",
+        "written_form",
+        "spoken_form",
+        "ground_truth",
+    }
+)
+
+# Strict display-only allowlist for `materialization_spec["spec"]` on held-out `test` split.
+_PUBLIC_TEST_SPEC_SCALAR_KEYS: frozenset[str] = frozenset(
+    {
+        "domain",
+        "family",
+        "template",
+        "template_variant",
+        "layout",
+        "layout_variant",
+        "document_type",
+        "task_family",
+        "chart_type",
+        "screen_type",
+        "theme",
+        "viewport_width",
+        "viewport_height",
+        "width",
+        "height",
+        "scan_profile",
+        "perturb_profile",
+        "acoustic_profile",
+        "difficulty",
+        "difficulty_tier",
+        "language",
+        "script",
+        "tts_backend",
+    }
+)
+_PUBLIC_TEST_SPEC_LIST_STR_KEYS: frozenset[str] = frozenset(
+    {
+        "qa_types",
+        "ui_task_types",
+    }
+)
+_PUBLIC_TEST_SPEC_MUTATION_KEYS: frozenset[str] = frozenset(
+    {
+        "mutations",
+        "visual_mutations",
+        "perturbations",
+    }
+)
+_PUBLIC_TEST_VIEWPORT_KEYS: frozenset[str] = frozenset(
+    {
+        "width",
+        "height",
+        "scale",
+        "device_scale_factor",
     }
 )
 
@@ -225,11 +325,6 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
             "heavy_blur": "Applies Gaussian/motion blur to simulate out-of-focus phone capture. Params: kernel_radius (alias: radius, sigma).",
             "skew_rotation": "Rotates scanned page slightly off-axis. Params: degrees (-12..12; alias: angle_deg, angle).",
         },
-        "semantic_anomalies": [
-            "arithmetic_mismatch_deliberate",
-            "credit_note_negative",
-            "missing_mandatory_field",
-        ],
         "supports_custom_html_data_gt": True,
     },
     "speech_asr": {
@@ -308,20 +403,53 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
             "airops": "HiGHS verified airline disruption recovery",
             "wordle": "Dictionary-calibrated 5-letter deduction tasks",
             "cards": "Exact-rational verified card arithmetic deals",
+            "card_arithmetic": "Alias for 'cards' exact-rational verified card arithmetic deals",
         },
-        "stress_operators": {
-            "storm_outage": "Closes specific berths/runways during a weather window.",
-            "urgent_deadline": "Injects high-priority cargo/flight with tight SLA deadline.",
-            "capacity_drop": "Reduces available crane/aircraft/crew capacity mid-horizon.",
-            "delay_cascade": "Propagates inbound arrival delays across dependent legs.",
-            "tight_constraint": "Narrows feasible slack to near-zero while preserving solver feasibility.",
+        "spec_fields": {
+            "domain": "Built-in domain ('portsim' | 'airops' | 'wordle' | 'cards' | 'card_arithmetic').",
+            "difficulty_tier": "Difficulty tier ('easy' | 'medium' | 'hard' | 'mixed'; alias: 'difficulty').",
+            "parameters": "Domain-specific parameter dict (unknown keys raise ValueError).",
+            "operational_brief": "Optional domain-authentic operational scenario brief.",
+            "task_id": "Optional deterministic task identifier.",
+            "prompt": "Optional explicit task prompt override.",
+        },
+        "domain_parameters": {
+            "portsim": {
+                "quays": "Quay code or sequence of quay codes (e.g. '36A', '24B'; alias: 'quay').",
+                "quay": "Single quay code (alias for 'quays').",
+                "vessels": "Number of vessels to schedule (int).",
+                "congestion": "Arrival congestion intensity factor (float).",
+                "storm_windows": "Number of storm no-move weather windows (int).",
+                "urgent_cargo": "Elevate priority weight on earliest vessel(s) (bool).",
+                "time_limit": "CP-SAT solver time limit in seconds (float).",
+                "workers": "CP-SAT solver worker thread count (int).",
+            },
+            "airops": {
+                "capacity_drop": "Airport arrival/departure capacity drop level (int).",
+                "delay_scale": "Inbound disruption delay multiplier (float).",
+                "time_limit": "HiGHS MIP solver time limit in seconds (float).",
+                "step": "Time discretization step size in minutes (int).",
+            },
+            "wordle": {
+                "target_word": "Explicit 5-letter English target word (redacted from public scenario.json on test split).",
+            },
+            "cards": {
+                "level": "Card arithmetic level ('24' | 'three-digit' | 'year' | 'four-digit').",
+                "n_cards": "Number of cards dealt per hand (int).",
+                "solver_time_limit": "Optional wall-clock cap in seconds (defaults to None for deterministic exhaustive search).",
+            },
+            "card_arithmetic": {
+                "level": "Card arithmetic level ('24' | 'three-digit' | 'year' | 'four-digit').",
+                "n_cards": "Number of cards dealt per hand (int).",
+                "solver_time_limit": "Optional wall-clock cap in seconds (defaults to None for deterministic exhaustive search).",
+            },
         },
         "solver_guarantees": "Every task carries a deterministic solver optimal certificate stored privately under INV-2.",
     },
 }
 
 
-def _atomic_write_json(path: Path, payload: Any) -> None:
+def _atomic_write_json(path: Path, payload: Any, *, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
@@ -329,6 +457,8 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
             json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
+        if mode is not None:
+            os.chmod(tmp, mode)
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -578,6 +708,152 @@ def _parse_and_upsert_sub_goals(
     return names
 
 
+def _strip_forbidden_gt_recursive(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            str(k): _strip_forbidden_gt_recursive(v)
+            for k, v in value.items()
+            if str(k).lower() not in _FORBIDDEN_PUBLIC_GT_KEYS
+            and "ground_truth" not in str(k).lower()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_strip_forbidden_gt_recursive(item) for item in value]
+    return value
+
+
+def _public_materialization_spec_for_split(
+    materialization_spec: Mapping[str, Any], split: str
+) -> dict[str, Any]:
+    """Return the INV-2-safe public `materialization_spec` for `scenario.json`.
+
+    - ``train`` split: preserves display & authoring fields while still stripping any
+      embedded raw ``ground_truth`` dicts.
+    - ``test`` split (held-out): retains ONLY a strict non-answer display allowlist
+      (``type``, ``domain``, and allowlisted ``spec`` display metadata with
+      ``mutations``/``visual_mutations``/``perturbations`` narrowed to ``op``/``name``).
+    """
+    eff_split = normalize_split(split, default="train")
+    if eff_split == "train":
+        return _strip_forbidden_gt_recursive(dict(materialization_spec))
+
+    public: dict[str, Any] = {}
+    raw_type = materialization_spec.get("type")
+    if isinstance(raw_type, str) and raw_type.strip():
+        public["type"] = raw_type.strip()
+    raw_domain = materialization_spec.get("domain")
+    if isinstance(raw_domain, str) and raw_domain.strip():
+        public["domain"] = raw_domain.strip()
+
+    filtered_spec: dict[str, Any] = {}
+    raw_spec = materialization_spec.get("spec")
+    if isinstance(raw_spec, Mapping):
+        for key, val in raw_spec.items():
+            key_str = str(key)
+            if val is None:
+                continue
+            if key_str in _PUBLIC_TEST_SPEC_SCALAR_KEYS:
+                if isinstance(val, (str, int, float, bool)):
+                    filtered_spec[key_str] = val
+            elif key_str == "viewport":
+                if isinstance(val, str):
+                    filtered_spec[key_str] = val
+                elif isinstance(val, Mapping):
+                    vp = {
+                        str(vk): vv
+                        for vk, vv in val.items()
+                        if str(vk) in _PUBLIC_TEST_VIEWPORT_KEYS
+                        and isinstance(vv, (int, float))
+                        and not isinstance(vv, bool)
+                    }
+                    if vp:
+                        filtered_spec[key_str] = vp
+            elif key_str in _PUBLIC_TEST_SPEC_LIST_STR_KEYS:
+                if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                    filtered_spec[key_str] = [item for item in val if isinstance(item, str)]
+            elif key_str in _PUBLIC_TEST_SPEC_MUTATION_KEYS:
+                if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                    safe_muts: list[dict[str, str]] = []
+                    for item in val:
+                        if isinstance(item, str) and item.strip():
+                            safe_muts.append({"op": item.strip()})
+                        elif isinstance(item, Mapping):
+                            entry: dict[str, str] = {}
+                            op_val = item.get("op") or item.get("operator")
+                            if isinstance(op_val, str) and op_val.strip():
+                                entry["op"] = op_val.strip()
+                            name_val = item.get("name")
+                            if isinstance(name_val, str) and name_val.strip():
+                                entry["name"] = name_val.strip()
+                            if entry:
+                                safe_muts.append(entry)
+                    filtered_spec[key_str] = safe_muts
+    public["spec"] = filtered_spec
+    return public
+
+
+def _sanitize_public_quality(
+    raw_quality: Mapping[str, Any] | None, *, split: str
+) -> dict[str, Any]:
+    """Strip solver/answer metrics from `quality` on held-out `test` scenarios (P2-1 / INV-2)."""
+    if not isinstance(raw_quality, Mapping):
+        return {}
+    eff_split = normalize_split(split, default="train")
+    cleaned: dict[str, Any] = {}
+    for key, value in raw_quality.items():
+        key_l = str(key).lower()
+        if key_l in _FORBIDDEN_PUBLIC_GT_KEYS or "ground_truth" in key_l:
+            continue
+        if eff_split == "test" and key_l in _FORBIDDEN_TEST_QUALITY_METRIC_KEYS:
+            continue
+        if key_l == "gate_results" and isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            clean_gates: list[Any] = []
+            for gate in value:
+                if not isinstance(gate, Mapping):
+                    clean_gates.append(gate)
+                    continue
+                clean_gate: dict[str, Any] = {}
+                for gk, gv in gate.items():
+                    gk_l = str(gk).lower()
+                    if gk_l in _FORBIDDEN_PUBLIC_GT_KEYS or "ground_truth" in gk_l:
+                        continue
+                    if eff_split == "test" and gk_l in _FORBIDDEN_TEST_QUALITY_METRIC_KEYS:
+                        continue
+                    if gk_l == "metrics" and isinstance(gv, Mapping):
+                        clean_metrics: dict[str, Any] = {}
+                        for mk, mv in gv.items():
+                            mk_l = str(mk).lower()
+                            if mk_l in _FORBIDDEN_PUBLIC_GT_KEYS or "ground_truth" in mk_l:
+                                continue
+                            if eff_split == "test" and mk_l in _FORBIDDEN_TEST_QUALITY_METRIC_KEYS:
+                                continue
+                            clean_metrics[str(mk)] = mv
+                        clean_gate[str(gk)] = clean_metrics
+                    else:
+                        clean_gate[str(gk)] = gv
+                clean_gates.append(clean_gate)
+            cleaned[str(key)] = clean_gates
+        else:
+            cleaned[str(key)] = value
+    return cleaned
+
+
+def _find_forbidden_keys(
+    node: Any, forbidden: frozenset[str], *, path: str = ""
+) -> list[str]:
+    hits: list[str] = []
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            key_str = str(key)
+            child_path = f"{path}.{key_str}" if path else key_str
+            if key_str.lower() in forbidden:
+                hits.append(child_path)
+            hits.extend(_find_forbidden_keys(value, forbidden, path=child_path))
+    elif isinstance(node, (list, tuple)):
+        for idx, item in enumerate(node):
+            hits.extend(_find_forbidden_keys(item, forbidden, path=f"{path}[{idx}]"))
+    return hits
+
+
 def _sanitize_public_metadata(
     raw_metadata: Mapping[str, Any] | None, *, split: str
 ) -> dict[str, Any]:
@@ -585,20 +861,18 @@ def _sanitize_public_metadata(
     if not isinstance(raw_metadata, Mapping):
         return {}
     cleaned: dict[str, Any] = {}
+    test_forbidden = _FORBIDDEN_TEST_ANSWER_KEYS | {
+        "answer",
+        "expected",
+        "transcript",
+        "optimal_value",
+        "fields",
+    }
     for key, value in raw_metadata.items():
         key_l = str(key).lower()
         if key_l in _FORBIDDEN_PUBLIC_GT_KEYS or "ground_truth" in key_l:
             continue
-        if split == "test" and key_l in {
-            "answer",
-            "expected",
-            "transcript",
-            "written_form",
-            "spoken_form",
-            "solution",
-            "optimal_value",
-            "fields",
-        }:
+        if split == "test" and key_l in test_forbidden:
             continue
         cleaned[str(key)] = value
     return cleaned
@@ -708,6 +982,26 @@ def _write_single_materialized_scenario(
     # Write sealed ground_truth.json in the workspace scenario dir (moved to suite private/ during seal_design).
     (scenario_dir / "ground_truth.json").write_bytes(gt_bytes)
 
+    # For held-out `test` scenarios, archive the full original `materialization_spec` under
+    # `private/specs/<key>.json` (mode 0600) and stage a private copy for `release_view` ->
+    # `verify_and_package_materialized_suite` relocation, while writing ONLY the display allowlist
+    # into public `scenario.json`.
+    public_spec = _public_materialization_spec_for_split(directive, split)
+    public_quality = _sanitize_public_quality(quality, split=split)
+    if split == "test":
+        _atomic_write_json(
+            workspace / PRIVATE_SPECS_DIR / f"{key}.json",
+            directive,
+            mode=0o600,
+        )
+        _atomic_write_json(
+            scenario_dir / _PRIVATE_SPEC_STAGING_FILE,
+            directive,
+            mode=0o600,
+        )
+    else:
+        (scenario_dir / _PRIVATE_SPEC_STAGING_FILE).unlink(missing_ok=True)
+
     # Write setup.py, ready.py, and any deterministic Python check files.
     (scenario_dir / "setup.py").write_text(EMPTY_SETUP, encoding="utf-8")
     (scenario_dir / "ready.py").write_text(EMPTY_READY, encoding="utf-8")
@@ -750,14 +1044,14 @@ def _write_single_materialized_scenario(
         "sub_goals": list(sub_goal_names),
         "instruction": prompt,
         "tests": brief,
-        "materialization_spec": directive,
+        "materialization_spec": public_spec,
         "media_artifact_id": media_artifact_id,
         "media_kind": media_kind,
         "media_mime": media_mime,
         "media_path": media_path,
         "ground_truth_digest": ground_truth_digest,
         "verifier_id": verifier_id,
-        "quality": quality,
+        "quality": public_quality,
         "metadata": public_metadata,
     }
     _atomic_write_json(scenario_dir / "scenario.json", scenario_doc)
@@ -778,7 +1072,7 @@ def _write_single_materialized_scenario(
         "media_mime": media_mime,
         "media_path": media_path,
         "verifier_id": verifier_id,
-        "quality": quality,
+        "quality": public_quality,
         "ground_truth_digest": ground_truth_digest,
         "sub_goals": list(sub_goal_names),
     }
@@ -1000,7 +1294,7 @@ def materialize_scenario_in_workspace(
                 "scenario_key": parsed["key"],
                 "name": parsed["name"],
                 "split": parsed["split"],
-                "quality": quality,
+                "quality": _sanitize_public_quality(quality, split=parsed["split"]),
                 "occluded_fields": _extract_occluded_fields(result),
             },
             True,
@@ -1078,7 +1372,7 @@ def materialize_batch_in_workspace(
                     "name": parsed["name"],
                     "split": parsed["split"],
                     "error": "quality_gate_failed",
-                    "quality": quality,
+                    "quality": _sanitize_public_quality(quality, split=parsed["split"]),
                     "occluded_fields": _extract_occluded_fields(result),
                 }
             )
@@ -1195,16 +1489,23 @@ def has_materialized_scenarios(root: Path) -> bool:
 
 
 def _scrub_gt_keys_from_scenario_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    split = normalize_split(doc.get("split"), default="train")
     cleaned = {
         key: value
         for key, value in doc.items()
         if key.lower() not in _FORBIDDEN_PUBLIC_GT_KEYS
     }
+    mat_spec = cleaned.get("materialization_spec")
+    if isinstance(mat_spec, Mapping):
+        cleaned["materialization_spec"] = _public_materialization_spec_for_split(
+            mat_spec, split
+        )
+    quality = cleaned.get("quality")
+    if isinstance(quality, Mapping):
+        cleaned["quality"] = _sanitize_public_quality(quality, split=split)
     meta = cleaned.get("metadata")
     if isinstance(meta, Mapping):
-        cleaned["metadata"] = _sanitize_public_metadata(
-            meta, split=str(cleaned.get("split") or "train")
-        )
+        cleaned["metadata"] = _sanitize_public_metadata(meta, split=split)
     return cleaned
 
 
@@ -1255,9 +1556,12 @@ def verify_and_package_materialized_suite(
     if not scenarios_dir.is_dir():
         return {"materialized_count": 0, "splits": {}}
 
-    # INV-2 check on environment release: never leak ground_truth.json or private/ into env!
+    # INV-2 check on environment release: never leak ground_truth.json, private specs, or private/ into env!
     for env_file in environment_root.rglob("*"):
-        if env_file.name == "ground_truth.json" or "private" in env_file.relative_to(environment_root).parts:
+        if (
+            env_file.name in ("ground_truth.json", _PRIVATE_SPEC_STAGING_FILE)
+            or "private" in env_file.relative_to(environment_root).parts
+        ):
             raise ReleaseError(
                 "design_inv2_violation",
                 f"agent-visible environment release contains forbidden ground-truth path: "
@@ -1265,6 +1569,7 @@ def verify_and_package_materialized_suite(
             )
 
     private_gt_root = suite_root / PRIVATE_GROUND_TRUTH_DIR
+    private_specs_root = suite_root / PRIVATE_SPECS_DIR
     materialized_splits: dict[str, str] = {}
     materialized_count = 0
 
@@ -1315,19 +1620,45 @@ def verify_and_package_materialized_suite(
             raise ReleaseError("design_materialization_invalid", f"{key}: {exc}") from exc
         doc["split"] = split
 
-        # INV-1 validation on materialization_spec.
+        # INV-1 validation on materialization_spec (and staged full private spec when present).
         mat_spec = doc.get("materialization_spec")
         if not isinstance(mat_spec, Mapping):
             raise ReleaseError(
                 "design_materialization_invalid",
                 f"{key}: materialization_spec must be an object",
             )
+        staged_private_spec = scenario_dir / _PRIVATE_SPEC_STAGING_FILE
+        sealed_private_spec = private_specs_root / f"{key}.json"
+        full_mat_spec: Mapping[str, Any] = mat_spec
+        if staged_private_spec.is_file():
+            try:
+                loaded_private_spec = json.loads(staged_private_spec.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ReleaseError(
+                    "design_materialization_invalid",
+                    f"{key}: unreadable {_PRIVATE_SPEC_STAGING_FILE}: {exc}",
+                ) from exc
+            if not isinstance(loaded_private_spec, Mapping):
+                raise ReleaseError(
+                    "design_materialization_invalid",
+                    f"{key}: {_PRIVATE_SPEC_STAGING_FILE} must be a JSON object",
+                )
+            full_mat_spec = loaded_private_spec
+        elif split == "test" and sealed_private_spec.is_file():
+            try:
+                loaded_private_spec = json.loads(sealed_private_spec.read_text(encoding="utf-8"))
+                if isinstance(loaded_private_spec, Mapping):
+                    full_mat_spec = loaded_private_spec
+            except (OSError, ValueError):
+                pass
         try:
             validate_materialization_spec_inv1(mat_spec, path=f"{key}.materialization_spec")
+            if full_mat_spec is not mat_spec:
+                validate_materialization_spec_inv1(full_mat_spec, path=f"{key}.materialization_spec")
         except ValueError as exc:
             raise ReleaseError("design_inv1_violation", str(exc)) from exc
-        if modality == "speech_asr" or mat_spec.get("type") == "utterance":
-            if refusal := validate_tts_backend_in_mapping(mat_spec):
+        if modality == "speech_asr" or full_mat_spec.get("type") == "utterance":
+            if refusal := validate_tts_backend_in_mapping(full_mat_spec):
                 raise ReleaseError("design_materialization_invalid", f"{key}: {refusal}")
 
         # Quality gate verification.
@@ -1393,16 +1724,23 @@ def verify_and_package_materialized_suite(
             )
         private_gt_root.mkdir(parents=True, exist_ok=True)
         sealed_gt.write_bytes(gt_bytes)
+        os.chmod(sealed_gt, 0o600)
         workspace_gt.unlink(missing_ok=True)
 
-        # Scrub any raw GT keys out of public scenario.json (INV-2).
+        # For held-out `test` scenarios, archive the full original `materialization_spec` under
+        # `suite_root/private/specs/<key>.json` (mode 0600) and delete any staged copy inside `scenarios/`.
+        if split == "test":
+            _atomic_write_json(sealed_private_spec, dict(full_mat_spec), mode=0o600)
+        staged_private_spec.unlink(missing_ok=True)
+
+        # Scrub any raw GT keys, held-out spec secrets, and solver cost metrics out of public scenario.json (INV-2).
         sanitized_doc = _scrub_gt_keys_from_scenario_doc(doc)
         _atomic_write_json(scenario_json_path, sanitized_doc)
 
         materialized_splits[key] = split
 
     if materialized_count > 0:
-        # INV-2 final sweep: guarantee zero ground_truth.json files remain under scenarios/.
+        # INV-2 final sweep: guarantee zero ground_truth.json or staged private specs remain under scenarios/.
         stray_gt = [
             p.relative_to(suite_root).as_posix()
             for p in scenarios_dir.rglob("ground_truth.json")
@@ -1411,6 +1749,15 @@ def verify_and_package_materialized_suite(
             raise ReleaseError(
                 "design_inv2_violation",
                 f"unisolated ground_truth.json inside scenarios/: {', '.join(stray_gt)}",
+            )
+        stray_private_specs = [
+            p.relative_to(suite_root).as_posix()
+            for p in scenarios_dir.rglob(_PRIVATE_SPEC_STAGING_FILE)
+        ]
+        if stray_private_specs:
+            raise ReleaseError(
+                "design_inv2_violation",
+                f"unisolated private materialization spec inside scenarios/: {', '.join(stray_private_specs)}",
             )
         # Preserve declared train/test splits inside splits.json before seal_suite_release().
         (suite_root / SPLITS).write_bytes(dump_splits(materialized_splits))
@@ -1434,16 +1781,38 @@ def verify_materialized_scenario_sealed(
         raise ReleaseError("suite_scenario_invalid", f"{entry_key}: scenario.json missing")
     doc = json.loads(scenario_json_path.read_text(encoding="utf-8"))
 
-    if any(k.lower() in _FORBIDDEN_PUBLIC_GT_KEYS for k in doc):
+    if gt_hits := _find_forbidden_keys(doc, _FORBIDDEN_PUBLIC_GT_KEYS):
         raise ReleaseError(
             "suite_inv2_violation",
-            f"{entry_key}: raw ground truth key present in public scenario.json",
+            f"{entry_key}: raw ground truth key(s) present in public scenario.json: {', '.join(gt_hits)}",
         )
     if (scenario_dir / "ground_truth.json").exists():
         raise ReleaseError(
             "suite_inv2_violation",
             f"{entry_key}: raw ground_truth.json must live in {PRIVATE_GROUND_TRUTH_DIR}/, not {entry_path}/",
         )
+    if (scenario_dir / _PRIVATE_SPEC_STAGING_FILE).exists():
+        raise ReleaseError(
+            "suite_inv2_violation",
+            f"{entry_key}: private materialization spec must live in {PRIVATE_SPECS_DIR}/, not {entry_path}/",
+        )
+
+    split = normalize_split(doc.get("split"), default="train")
+    if split == "test":
+        if answer_hits := _find_forbidden_keys(doc, _FORBIDDEN_TEST_ANSWER_KEYS):
+            raise ReleaseError(
+                "suite_inv2_violation",
+                f"{entry_key}: held-out test scenario.json contains forbidden answer-bearing key(s): "
+                f"{', '.join(answer_hits)}",
+            )
+        mat_spec = doc.get("materialization_spec")
+        if isinstance(mat_spec, Mapping):
+            expected_public = _public_materialization_spec_for_split(mat_spec, "test")
+            if dict(mat_spec) != expected_public:
+                raise ReleaseError(
+                    "suite_inv2_violation",
+                    f"{entry_key}: held-out test materialization_spec contains non-allowlisted fields",
+                )
 
     quality = doc.get("quality")
     if not isinstance(quality, Mapping) or quality.get("passed") is not True:

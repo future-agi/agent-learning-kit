@@ -241,3 +241,238 @@ def test_unknown_profiles_still_raise(bad_profile: str):
         ip.apply_document_scan_perturbations(_sample_doc_raster(), profile=bad_profile)
     with pytest.raises(ValueError):
         ap.apply_synth_acoustic_chain(_sample_pcm(), src_sr=16000, profile=bad_profile)
+
+
+def test_low_dpi_and_heavy_blur_cap_is_order_independent():
+    """P1-7: Stacked low_dpi/fax + heavy_blur must cap kernel_radius <= 1.05 regardless of order."""
+    raster = _sample_doc_raster()
+
+    res_low_first = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[{"op": "low_dpi"}, {"op": "heavy_blur", "radius": 3.0}],
+        seed=17,
+    )
+    res_blur_first = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[{"op": "heavy_blur", "radius": 3.0}, {"op": "low_dpi"}],
+        seed=17,
+    )
+    blur_rec_low_first = next(
+        op for op in res_low_first.operators_applied if op["operator"] == "heavy_blur"
+    )
+    blur_rec_blur_first = next(
+        op for op in res_blur_first.operators_applied if op["operator"] == "heavy_blur"
+    )
+    assert blur_rec_low_first["kernel_radius"] == pytest.approx(1.05)
+    assert blur_rec_blur_first["kernel_radius"] == pytest.approx(1.05)
+
+    # Also applies when base profile or composable profile operator introduces resolution_drop (fax).
+    res_fax_profile = ip.apply_document_scan_perturbations(
+        raster,
+        profile="fax_degraded",
+        operators=[{"op": "heavy_blur", "radius": 3.0}],
+        seed=17,
+    )
+    res_blur_before_fax = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[{"op": "heavy_blur", "radius": 3.0}, {"op": "fax_degraded"}],
+        seed=17,
+    )
+    for res in (res_fax_profile, res_blur_before_fax):
+        blur_rec = next(op for op in res.operators_applied if op["operator"] == "heavy_blur")
+        assert blur_rec["kernel_radius"] == pytest.approx(1.05)
+
+    # Standalone heavy_blur without low-res stays uncapped.
+    res_standalone = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[{"op": "heavy_blur", "radius": 3.0}],
+        seed=17,
+    )
+    assert res_standalone.operators_applied[0]["kernel_radius"] == pytest.approx(3.0)
+
+
+def test_handwritten_overwrite_unknown_target_field_raises_value_error():
+    """P1-8: Explicit unknown target_field in handwritten_overwrite must raise ValueError cleanly."""
+    raster = _sample_doc_raster()
+    boxes = [[20.0, 40.0, 140.0, 65.0], [110.0, 160.0, 185.0, 190.0]]
+    keys = ["vendor_name", "grand_total"]
+    values = ["Acme Trading Co.", "₹52,340.00"]
+
+    with pytest.raises(ValueError, match="nonexistent_field"):
+        ip.apply_document_scan_perturbations(
+            raster,
+            operators=[
+                {
+                    "op": "handwritten_overwrite",
+                    "target_field": "nonexistent_field",
+                    "corrected_text": "₹99,999.00",
+                }
+            ],
+            boxes=boxes,
+            protected_rects=boxes,
+            field_keys=keys,
+            field_values=values,
+            seed=42,
+        )
+
+    # Standalone fallback without target_field or field maps still succeeds.
+    res_fallback = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[{"op": "handwritten_overwrite", "corrected_text": "₹99,999.00"}],
+        seed=42,
+    )
+    assert res_fallback.raster.shape == raster.shape
+    assert len(res_fallback.operators_applied) == 1
+
+
+def test_handwritten_overwrite_multiple_alias_keys_no_typeerror():
+    """P2-6: Passing multiple alias keys simultaneously must pop all aliases with zero TypeError."""
+    raster = _sample_doc_raster()
+    boxes = [[20.0, 40.0, 140.0, 65.0], [110.0, 160.0, 185.0, 190.0]]
+    keys = ["vendor_name", "grand_total"]
+    values = ["Acme Trading Co.", "₹52,340.00"]
+
+    res_a = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[
+            {
+                "op": "handwritten_overwrite",
+                "target_field": "grand_total",
+                "corrected_text": "₹58,420.00",
+                "new_value": "₹61,200.00",
+                "replacement": "₹70,000.00",
+                "ink_color": "#1e3a8a",
+                "color": "#0f172a",
+                "original_text": "₹52,340.00",
+                "original": "₹50,000.00",
+            }
+        ],
+        boxes=boxes,
+        protected_rects=boxes,
+        field_keys=keys,
+        field_values=values,
+        seed=42,
+    )
+    assert res_a.handwritten_overwrites[1]["corrected_text"] == "₹58,420.00"
+    assert res_a.handwritten_overwrites[1]["original_text"] == "₹52,340.00"
+
+    res_b = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[
+            {
+                "op": "handwritten_overwrite",
+                "target_field": "grand_total",
+                "new_value": "₹61,200.00",
+                "replacement": "₹70,000.00",
+                "color": "#0f172a",
+            }
+        ],
+        boxes=boxes,
+        protected_rects=boxes,
+        field_keys=keys,
+        field_values=values,
+        seed=42,
+    )
+    assert res_b.handwritten_overwrites[1]["corrected_text"] == "₹61,200.00"
+
+
+def test_derive_realistic_overwrite_text_always_differs_and_preserves_dates():
+    """P2-7: Auto-derived overwrite values always differ from original and never corrupt dates."""
+    for seed in range(10):
+        # Small integer: must strictly differ (never "1" -> "1").
+        out_one = ip._derive_realistic_overwrite_text("1", seed)
+        assert out_one != "1"
+        assert out_one.isdigit() and int(out_one) > 1
+
+        # Small decimal: must strictly differ and keep 2 decimals (never "0.01" -> "0.01").
+        out_cent = ip._derive_realistic_overwrite_text("0.01", seed)
+        assert out_cent != "0.01"
+        assert "." in out_cent and len(out_cent.split(".", 1)[1]) == 2
+        assert float(out_cent) > 0.01
+
+        # Indian-grouped currency: keeps ₹ prefix, 2 decimals, Indian grouping, strictly differs.
+        out_inr = ip._derive_realistic_overwrite_text("₹1,48,680.00", seed)
+        assert out_inr != "₹1,48,680.00"
+        assert out_inr.startswith("₹")
+        assert len(out_inr.split(".", 1)[1]) == 2
+        assert float(out_inr[1:].replace(",", "")) > 148680.0
+
+        # ISO date YYYY-MM-DD: preserves valid year/month and adjusts day within [1..28].
+        out_iso = ip._derive_realistic_overwrite_text("2026-05-18", seed)
+        assert out_iso != "2026-05-18"
+        parts_iso = out_iso.split("-")
+        assert len(parts_iso) == 3
+        assert parts_iso[0] == "2026" and parts_iso[1] == "05"
+        assert len(parts_iso[2]) == 2 and 1 <= int(parts_iso[2]) <= 28
+
+        # Slash date DD/MM/YYYY: preserves valid year/month and adjusts day within [1..28].
+        out_dmy = ip._derive_realistic_overwrite_text("18/05/2026", seed)
+        assert out_dmy != "18/05/2026"
+        parts_dmy = out_dmy.split("/")
+        assert len(parts_dmy) == 3
+        assert parts_dmy[1] == "05" and parts_dmy[2] == "2026"
+        assert len(parts_dmy[0]) == 2 and 1 <= int(parts_dmy[0]) <= 28
+
+        # Dash date DD-MM-YYYY and US date MM/DD/YYYY also preserve year and valid day.
+        out_dmy_dash = ip._derive_realistic_overwrite_text("18-05-2026", seed)
+        assert out_dmy_dash != "18-05-2026"
+        assert out_dmy_dash.endswith("-05-2026")
+        assert 1 <= int(out_dmy_dash.split("-")[0]) <= 28
+
+        out_mdy = ip._derive_realistic_overwrite_text("05/18/2026", seed)
+        assert out_mdy != "05/18/2026"
+        parts_mdy = out_mdy.split("/")
+        assert parts_mdy[0] == "05" and parts_mdy[2] == "2026"
+        assert 1 <= int(parts_mdy[1]) <= 28
+
+
+def test_build_speech_corpus_pstn_8khz_alias_renders_at_8khz(tmp_path):
+    """P2-6: build_speech_corpus must resolve acoustic_profile aliases before picking 8 kHz rate."""
+    import json
+
+    from fi.alk.synth.spec import SynthSpec
+    from fi.alk.synth.speech.factory import build_speech_corpus
+
+    class _FakeLocalBackend:
+        name = "kokoro_onnx"
+        license_spdx = "Apache-2.0"
+        is_cloud = False
+        deterministic = True
+
+        def select_voice(self, *, lang: str, split: str, seed: int) -> str:
+            _ = (lang, split, seed)
+            return "af_heart"
+
+        def synthesize(self, text: str, voice: str, *, lang: str, seed: int):
+            _ = (voice, lang)
+            sr = 24_000
+            n_words = max(4, len(text.split()))
+            dur_s = min(6.0, max(1.2, n_words * 0.25))
+            n = int(round(sr * dur_s))
+            t = np.arange(n, dtype=np.float64) / float(sr)
+            rng = np.random.default_rng(seed)
+            # Multi-formant speech-like waveform passing all 4 acoustic formant bands.
+            sig = np.zeros(n, dtype=np.float64)
+            for freq, amp in ((180.0, 0.25), (650.0, 0.22), (1450.0, 0.18), (2800.0, 0.14)):
+                sig += amp * np.sin(2.0 * np.pi * freq * t + float(rng.uniform(0, 6.28)))
+            env = 0.55 + 0.45 * np.sin(2.0 * np.pi * 3.5 * t)
+            pcm = (sig * env * 0.45).astype(np.float32)
+            return pcm, sr
+
+    spec = SynthSpec(
+        modality="speech_asr",
+        domain="logistics",
+        count=3,
+        seed=55,
+        perturb_profile="pstn_8khz",
+        tts_backend="kokoro_onnx",
+    )
+    sealed = build_speech_corpus(
+        spec,
+        tmp_path / "pstn_8khz_corpus",
+        tts_backend=_FakeLocalBackend(),  # type: ignore[arg-type]
+    )
+    assert sealed.document.render.audio_sample_rate == 8_000
+    proofs = json.loads((sealed.suite_dir / "proofs.json").read_text(encoding="utf-8"))
+    assert proofs["audio_sample_rate"] == 8_000
+    assert proofs["acoustic_profile"] == "telephony_8k"

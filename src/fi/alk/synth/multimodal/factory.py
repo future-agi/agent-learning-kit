@@ -603,7 +603,11 @@ def _apply_html_visual_mutations(
                 "</div>"
             )
             applied.append({"operator": op, "title": title, "opacity": opacity})
-        elif op == "dual_axis_trap" and is_chart:
+        elif op == "dual_axis_trap":
+            if not is_chart:
+                raise ValueError(
+                    "multimodal visual mutation 'dual_axis_trap' is only supported for chart visuals"
+                )
             # Inject a subtle right-side secondary axis scale banner inside the chart container.
             scale_factor = float(params.get("secondary_scale", 10.0))
             body_overlays.append(
@@ -618,7 +622,10 @@ def _apply_html_visual_mutations(
             css_snippets.append("body { overflow-x: hidden; }")
             applied.append({"operator": op, **params})
         elif op:
-            applied.append({"operator": op, **params})
+            raise ValueError(
+                f"unknown multimodal visual mutation: {op!r} "
+                f"(supported: {', '.join(SUPPORTED_VISUAL_MUTATIONS)})"
+            )
 
     if css_snippets:
         style_tag = "<style>\n" + "\n".join(css_snippets) + "\n</style>"
@@ -654,6 +661,12 @@ def materialize_visual(
 
     mut_dicts = [m.to_op_dict() for m in parsed.visual_mutations]
     mut_ops = {str(m["op"]).strip().lower() for m in mut_dicts}
+    unknown_muts = sorted(op for op in mut_ops if op and op not in SUPPORTED_VISUAL_MUTATIONS)
+    if unknown_muts:
+        raise ValueError(
+            f"unknown multimodal visual mutation: {unknown_muts[0]!r} "
+            f"(supported: {', '.join(SUPPORTED_VISUAL_MUTATIONS)})"
+        )
     is_mobile = "mobile_viewport" in mut_ops
 
     domain = parsed.domain

@@ -524,3 +524,17 @@ def test_acoustic_mutation_catalog_kwarg_aliases_and_profile_aliases():
         assert sr_alias == sr_canon
         assert np.array_equal(out_alias, out_canon)
         assert st_alias == st_canon
+
+
+def test_code_switch_and_homophone_tables_have_no_identity_mappings():
+    """P2-6: Every entry in CODE_SWITCH_TABLE and HOMOPHONE_TABLE must mutate its key."""
+    for key, val in _perturb.CODE_SWITCH_TABLE.items():
+        assert key != val, f"CODE_SWITCH_TABLE maps {key!r} to itself"
+    for key, val in _perturb.HOMOPHONE_TABLE.items():
+        assert key != val, f"HOMOPHONE_TABLE maps {key!r} to itself"
+
+    assert _perturb.CODE_SWITCH_TABLE["transfer"] == "transfar"
+    assert "transfèr" not in _perturb.CODE_SWITCH_TABLE.values()
+    assert _perturb.apply_code_switch("Please transfer funds", rate=1.0, seed=0) == (
+        "Please transfar funds"
+    )

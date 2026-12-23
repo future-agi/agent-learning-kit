@@ -108,15 +108,16 @@ def _build_synth_row(
     corpus_lang = _normalize_corpus_language(script.language)
     unit = error_unit_for(corpus_lang)
 
+    resolved_profile = resolve_synth_acoustic_profile(spec.perturb_profile)
     labels = {
         "domain": script.domain,
         "template_family": script.template_family,
         "voice_id": voice_id,
-        "noise_tier": spec.perturb_profile,
+        "noise_tier": resolved_profile,
         "difficulty": script.difficulty,
     }
     metadata = {
-        "acoustic_profile": spec.perturb_profile,
+        "acoustic_profile": resolved_profile,
         "acoustic_stanza": processed.stanza,
         "code_switched": script.code_switched,
         "domain": script.domain,
@@ -435,7 +436,8 @@ def build_speech_corpus(
         tts_backend=tts_backend,
         cache_dir=cache_dir,
     )
-    eff_policy = render_policy_for_profile(spec.perturb_profile, base=render_policy)
+    resolved_profile = resolve_synth_acoustic_profile(spec.perturb_profile)
+    eff_policy = render_policy_for_profile(resolved_profile, base=render_policy)
 
     rows, stats = generate_speech_rows(
         spec,
@@ -461,7 +463,7 @@ def build_speech_corpus(
             "tts_license_spdx": backend.license_spdx,
             "tts_is_cloud": backend.is_cloud,
             "tts_deterministic": backend.deterministic,
-            "acoustic_profile": spec.perturb_profile,
+            "acoustic_profile": resolved_profile,
             "audio_sample_rate": eff_policy.audio_sample_rate,
             "evaluation_only": enforce_eval_only,
             "spec_digest": spec.spec_digest,

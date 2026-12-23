@@ -3538,9 +3538,12 @@ async def run_job(
         # pre-allocation CLIENT (ScenariosClient) is.
         adapter.stage_changed(HarnessStage.VALIDATING_SCENARIOS)
         await adapter.aflush_events()
+        from .materialized_runner import is_materialized_bundle
+
+        is_materialized = is_materialized_bundle(bundle_dir)
         world_factory = (
             ObservationWorldFactory(bundle_dir)
-            if manifest.runtime.kind in {RuntimeKindV2.COMPOSE, RuntimeKindV2.EXTERNAL}
+            if manifest.runtime.kind == RuntimeKindV2.COMPOSE or is_materialized
             else deps.build_world_factory(
                 work_directory,
                 bundle_dir,
@@ -3686,10 +3689,8 @@ async def run_job(
 
         from .cli_harness import CliHarnessDriver
         from .job import CliHarnessPlan, HarnessJobMetadata
-        from .materialized_runner import (
-            MaterializedSuiteRunner,
-            is_materialized_bundle,
-        )
+        from .materialized_runner import MaterializedSuiteRunner
+        from .releases import HOSTED_AGENT
 
         cli_harness_plan: CliHarnessPlan | None = None
         policy_served_model: str | None = None
@@ -3710,9 +3711,21 @@ async def run_job(
                 policy_served_model = parsed_meta.policy_endpoint.model
 
         materialized_runner: MaterializedSuiteRunner | None = None
-        is_materialized = is_materialized_bundle(bundle_dir)
         try:
             if is_materialized and cli_harness_plan is None:
+                connector = str(
+                    getattr(job.agent, "connector", "") or ""
+                ).strip().lower()
+                if connector != HOSTED_AGENT:
+                    return await _fail(
+                        domain=FailureDomain.AGENT,
+                        fail_stage=HarnessStage.RUNNING,
+                        code="materialized_requires_hosted_agent",
+                        message=(
+                            f"materialized suites require connector {HOSTED_AGENT!r}, "
+                            f"got {connector!r}"
+                        ),
+                    )
                 materialized_runner = MaterializedSuiteRunner(
                     bundle_dir=bundle_dir,
                     adapter=adapter,

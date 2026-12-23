@@ -2092,32 +2092,110 @@ def _parse_operator_spec(
     )
 
 
+def _format_int_with_grouping(value: int, *, indian: bool) -> str:
+    """Format an integer with Western (3,3) or Indian (2,2,3) comma grouping."""
+    s = str(abs(value))
+    if not indian or len(s) <= 3:
+        return f"{value:,d}"
+    head, tail = s[:-3], s[-3:]
+    groups: list[str] = []
+    while len(head) > 2:
+        groups.append(head[-2:])
+        head = head[:-2]
+    if head:
+        groups.append(head)
+    groups.reverse()
+    grouped = ",".join(groups) + "," + tail
+    return f"-{grouped}" if value < 0 else grouped
+
+
 def _derive_realistic_overwrite_text(original: str | None, seed: int) -> str:
-    """Derive a realistic non-zero handwritten correction from ``original`` when omitted."""
+    """Derive a realistic non-zero handwritten correction from ``original`` when omitted.
+
+    Guarantees:
+    - Date strings (``YYYY-MM-DD``, ``DD/MM/YYYY``, ``DD-MM-YYYY``, ``MM/DD/YYYY``) adjust
+      the day within ``[1..28]`` while preserving valid year, month, separator, and padding.
+    - Numeric/currency values preserve currency prefix, grouping, and decimal precision,
+      and are ALWAYS strictly different from ``original`` (even for ``"1"`` or ``"0.01"``).
+    """
     import re as _re
 
     rng = np.random.default_rng(seed)
     raw = str(original or "").strip()
     if raw:
-        # Preserve currency symbol & decimal formatting for monetary/numeric fields.
-        m = _re.match(r"^([₹$€£¥]?\s*)(\d[\d,]*(?:\.\d+)?)(.*)$", raw)
-        if m:
-            prefix, num_str, suffix = m.group(1), m.group(2), m.group(3)
-            try:
-                val = float(num_str.replace(",", ""))
-                if val > 0:
-                    factor = float(rng.uniform(1.06, 1.18))
-                    new_val = round(val * factor, 2 if "." in num_str else 0)
-                    has_comma = "," in num_str
-                    if "." in num_str:
-                        decimals = len(num_str.split(".", 1)[1])
-                        fmt = f"{new_val:,.{decimals}f}" if has_comma else f"{new_val:.{decimals}f}"
+        # 1. Date strings (ISO: YYYY-MM-DD / YYYY/MM/DD).
+        m_iso = _re.match(r"^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})$", raw)
+        if m_iso:
+            y_s, sep, m_s, d_s = m_iso.groups()
+            month, day = int(m_s), int(d_s)
+            if 1 <= month <= 12 and 1 <= day <= 31:
+                delta = int(rng.integers(1, 7))
+                new_day = ((day - 1 + delta) % 28) + 1
+                return f"{y_s}{sep}{m_s}{sep}{new_day:0{len(d_s)}d}"
+
+        # 2. Date strings (DD/MM/YYYY, DD-MM-YYYY, MM/DD/YYYY, MM-DD-YYYY).
+        m_dmy = _re.match(r"^(\d{1,2})([-/.])(\d{1,2})\2(\d{4})$", raw)
+        if m_dmy:
+            a_s, sep, b_s, y_s = m_dmy.groups()
+            a_val, b_val = int(a_s), int(b_s)
+            if a_val > 12 and 1 <= a_val <= 31 and 1 <= b_val <= 12:
+                # Unambiguously DD/MM/YYYY: adjust day within [1..28].
+                delta = int(rng.integers(1, 7))
+                new_day = ((a_val - 1 + delta) % 28) + 1
+                return f"{new_day:0{len(a_s)}d}{sep}{b_s}{sep}{y_s}"
+            if b_val > 12 and 1 <= b_val <= 31 and 1 <= a_val <= 12:
+                # Unambiguously MM/DD/YYYY: adjust day within [1..28].
+                delta = int(rng.integers(1, 7))
+                new_day = ((b_val - 1 + delta) % 28) + 1
+                return f"{a_s}{sep}{new_day:0{len(b_s)}d}{sep}{y_s}"
+            if 1 <= a_val <= 12 and 1 <= b_val <= 12:
+                # Ambiguous DMY/MDY: adjust first component within [1..12] so output stays valid in both.
+                delta = int(rng.integers(1, 6))
+                new_a = ((a_val - 1 + delta) % 12) + 1
+                return f"{new_a:0{len(a_s)}d}{sep}{b_s}{sep}{y_s}"
+
+        # 3. Monetary / numeric fields (preserve currency prefix, grouping & decimal precision).
+        m_num = _re.match(
+            r"^([₹$€£¥]?\s*-?\s*|-?\s*[₹$€£¥]?\s*)(\d[\d,]*(?:\.\d+)?)([^\d]*)$",
+            raw,
+        )
+        if m_num:
+            prefix, num_str, suffix = m_num.group(1), m_num.group(2), m_num.group(3)
+            # Only treat as standalone number/currency if suffix doesn't look like a date/code separator.
+            if not suffix.startswith(("-", "/")):
+                try:
+                    int_str, _, frac_str = num_str.partition(".")
+                    decimals = len(frac_str)
+                    scale = 10**decimals
+                    clean_int = int_str.replace(",", "")
+                    scaled = int(clean_int) * scale + (int(frac_str) if frac_str else 0)
+                    if scaled > 0:
+                        factor = float(rng.uniform(1.06, 1.18))
+                        new_scaled = int(round(scaled * factor))
+                        if new_scaled == scaled:
+                            new_scaled = scaled + 1
                     else:
-                        fmt = f"{int(round(new_val)):,d}" if has_comma else f"{int(round(new_val))}"
-                    return f"{prefix}{fmt}{suffix}"
-            except ValueError:
-                pass
-        # Mutate trailing digits on IDs/dates/codes deterministically.
+                        new_scaled = int(rng.integers(1, 5))
+
+                    has_comma = "," in int_str
+                    is_indian = bool(_re.search(r",\d{2},", int_str)) or ("₹" in prefix)
+                    new_int = new_scaled // scale
+                    if has_comma:
+                        int_fmt = _format_int_with_grouping(new_int, indian=is_indian)
+                    else:
+                        int_fmt = str(new_int)
+                    if decimals > 0:
+                        frac_fmt = f"{new_scaled % scale:0{decimals}d}"
+                        fmt = f"{int_fmt}.{frac_fmt}"
+                    else:
+                        fmt = int_fmt
+                    candidate = f"{prefix}{fmt}{suffix}"
+                    if candidate != raw:
+                        return candidate
+                except ValueError:
+                    pass
+
+        # 4. Mutate trailing digits on IDs/codes deterministically.
         m_tail = _re.search(r"(\d+)(\D*)$", raw)
         if m_tail:
             digits = m_tail.group(1)
@@ -2182,6 +2260,11 @@ def apply_document_scan_perturbations(
                 steps.append((op_name, op_kwargs))
 
     override_params = dict(params or {})
+    # Pre-scan ALL requested steps (including expanded profile steps) so stacked low-res +
+    # heavy_blur capping is strictly order-independent.
+    has_low_res = any(
+        step_op in ("low_dpi", "resolution_drop") for step_op, _ in steps
+    )
     h_total = np.eye(3, dtype=np.float64)
     applied: list[dict[str, Any]] = []
     unreadable_set: set[int] = set()
@@ -2202,14 +2285,27 @@ def apply_document_scan_perturbations(
             return None
         return transform_boxes_homography(protected_rects, h_total, image_size=(w, h))
 
-    def _resolve_target_bbox(kwargs: dict[str, Any]) -> tuple[list[float] | None, int | None]:
+    def _resolve_target_bbox(
+        kwargs: dict[str, Any],
+        *,
+        strict_field: bool = False,
+        operator_name: str = "operator",
+    ) -> tuple[list[float] | None, int | None]:
         target_idx: int | None = None
         target_field = kwargs.pop("target_field", None)
-        if target_field is not None and str(target_field) in key_to_idx:
-            target_idx = key_to_idx[str(target_field)]
-            cur_b = _current_boxes()
-            if cur_b is not None and 0 <= target_idx < len(cur_b):
-                return list(cur_b[target_idx]), target_idx
+        if target_field is not None:
+            field_name = str(target_field).strip()
+            if field_name:
+                if field_name in key_to_idx:
+                    target_idx = key_to_idx[field_name]
+                    cur_b = _current_boxes()
+                    if cur_b is not None and 0 <= target_idx < len(cur_b):
+                        return list(cur_b[target_idx]), target_idx
+                if strict_field and kwargs.get("target_bbox") is None:
+                    raise ImagePerturbationError(
+                        f"{operator_name} target_field {target_field!r} not found in document fields: "
+                        f"{sorted(key_to_idx)}"
+                    )
         raw_bbox = kwargs.pop("target_bbox", None)
         if raw_bbox is not None:
             bbox_list = [float(v) for v in raw_bbox]
@@ -2338,19 +2434,32 @@ def apply_document_scan_perturbations(
             )
         elif op_name == "handwritten_overwrite":
             call_kw = dict(merged_kwargs)
-            if "new_value" in call_kw and "corrected_text" not in call_kw:
-                call_kw["corrected_text"] = call_kw.pop("new_value")
-            elif "corrected" in call_kw and "corrected_text" not in call_kw:
-                call_kw["corrected_text"] = call_kw.pop("corrected")
-            elif "replacement" in call_kw and "corrected_text" not in call_kw:
-                call_kw["corrected_text"] = call_kw.pop("replacement")
-            elif "text" in call_kw and "corrected_text" not in call_kw:
-                call_kw["corrected_text"] = call_kw.pop("text")
-            if "original" in call_kw and "original_text" not in call_kw:
-                call_kw["original_text"] = call_kw.pop("original")
-            if "color" in call_kw and "ink_color" not in call_kw:
-                call_kw["ink_color"] = call_kw.pop("color")
-            resolved_bbox, resolved_idx = _resolve_target_bbox(call_kw)
+            # Pop ALL alias keys cleanly in precedence order so passing multiple aliases never
+            # leaks an unexpected kwarg into handwritten_overwrite().
+            corr_candidates = [
+                call_kw.pop(k, None)
+                for k in ("corrected_text", "new_value", "corrected", "replacement", "text")
+            ]
+            eff_corr = next(
+                (v for v in corr_candidates if v is not None and str(v).strip() != ""),
+                None,
+            )
+            if eff_corr is not None:
+                call_kw["corrected_text"] = eff_corr
+
+            orig_candidates = [call_kw.pop(k, None) for k in ("original_text", "original")]
+            eff_orig = next((v for v in orig_candidates if v is not None), None)
+            if eff_orig is not None:
+                call_kw["original_text"] = eff_orig
+
+            color_candidates = [call_kw.pop(k, None) for k in ("ink_color", "color")]
+            eff_color = next((v for v in color_candidates if v is not None), None)
+            if eff_color is not None:
+                call_kw["ink_color"] = eff_color
+
+            resolved_bbox, resolved_idx = _resolve_target_bbox(
+                call_kw, strict_field=True, operator_name="handwritten_overwrite"
+            )
             if (
                 "original_text" not in call_kw
                 and resolved_idx is not None
@@ -2387,21 +2496,23 @@ def apply_document_scan_perturbations(
                         float(np.clip(cy_norm, 0.0, 1.0)),
                     )
             elif op_name == "heavy_blur":
-                # Keep stacked low_dpi + heavy_blur human-legible rather than an unreadable smudge.
-                prior_low_res = any(
-                    a.get("operator") in ("low_dpi", "resolution_drop") for a in applied
-                )
-                if "radius" in call_kw and "kernel_radius" not in call_kw:
-                    call_kw["kernel_radius"] = call_kw.pop("radius")
-                elif "sigma" in call_kw and "kernel_radius" not in call_kw:
-                    call_kw["kernel_radius"] = call_kw.pop("sigma")
-                if prior_low_res:
-                    cur_r = float(call_kw.get("kernel_radius", 1.45))
+                # Keep stacked low_dpi/resolution_drop + heavy_blur human-legible regardless of order.
+                raw_kr = call_kw.pop("kernel_radius", None)
+                raw_rad = call_kw.pop("radius", None)
+                raw_sig = call_kw.pop("sigma", None)
+                eff_r = next((v for v in (raw_kr, raw_rad, raw_sig) if v is not None), None)
+                if has_low_res:
+                    cur_r = float(eff_r) if eff_r is not None else 1.45
                     call_kw["kernel_radius"] = min(cur_r, 1.05)
+                elif eff_r is not None:
+                    call_kw["kernel_radius"] = eff_r
             elif op_name == "low_dpi":
-                if "dpi" in call_kw and "scale" not in call_kw:
-                    raw_dpi = float(call_kw.pop("dpi"))
-                    call_kw["scale"] = float(np.clip(raw_dpi / 180.0, 0.48, 0.85))
+                raw_scale = call_kw.pop("scale", None)
+                raw_dpi = call_kw.pop("dpi", None)
+                if raw_scale is not None:
+                    call_kw["scale"] = float(raw_scale)
+                elif raw_dpi is not None:
+                    call_kw["scale"] = float(np.clip(float(raw_dpi) / 180.0, 0.48, 0.85))
             out = _DOCUMENT_PHOTOMETRIC_FNS[op_name](
                 out, seed=op_seed, **call_kw
             )

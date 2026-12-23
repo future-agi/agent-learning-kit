@@ -751,3 +751,381 @@ def test_check_design_and_finish_design_on_materialized_suite(
     finally:
         world.close()
 
+
+def _all_public_scenario_text(suite_root: Path) -> str:
+    scenarios_dir = suite_root / "scenarios"
+    chunks: list[str] = []
+    for path in sorted(scenarios_dir.rglob("*")):
+        if path.is_file() and path.suffix in (".json", ".py", ".md", ".txt"):
+            chunks.append(path.read_text(encoding="utf-8"))
+    return "\n".join(chunks)
+
+
+def test_p1_1_and_p2_1_held_out_test_specs_and_cost_metrics_never_leak_into_public_scenarios(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for P1-1 & P2-1 across Wordle, Speech, and Document test-split scenarios."""
+    import stat
+
+    # --- 1. Procedural Wordle (real Wave 0 backend!) + PortSim-style solver cost metrics ---
+    proc_ws = tmp_path / "proc_ws"
+    proc_out = tmp_path / "proc_out"
+    tools, world = _make_design_tools(
+        proc_ws,
+        name="wordle_inv2_test",
+        modality="procedural_sim",
+        stage="world",
+        use_cases=["Held-Out Deduction", "Train Deduction"],
+    )
+    try:
+        cfg = asyncio.run(tools.configure_materialization({"domain": "wordle", "solver": "dictionary"}))
+        assert not cfg.get("is_error"), cfg
+        batch = asyncio.run(
+            tools.materialize_batch(
+                {
+                    "base_seed": 42,
+                    "scenarios": [
+                        {
+                            "name": "Wordle Held Out",
+                            "scenario_key": "wordle-held-out",
+                            "brief": "Held-out 5-letter Wordle puzzle.",
+                            "use_case": "Held-Out Deduction",
+                            "tags": ["wordle"],
+                            "split": "test",
+                            "must_pass": True,
+                            "sub_goals": ["solve_wordle"],
+                            "materialization": {
+                                "type": "procedural_task",
+                                "spec": {
+                                    "domain": "wordle",
+                                    "difficulty_tier": "medium",
+                                    "parameters": {"target_word": "crane"},
+                                },
+                            },
+                        },
+                        {
+                            "name": "Wordle Train Example",
+                            "scenario_key": "wordle-train-ex",
+                            "brief": "Train 5-letter Wordle puzzle.",
+                            "use_case": "Train Deduction",
+                            "tags": ["wordle"],
+                            "split": "train",
+                            "must_pass": True,
+                            "sub_goals": ["solve_wordle"],
+                            "materialization": {
+                                "type": "procedural_task",
+                                "spec": {
+                                    "domain": "wordle",
+                                    "difficulty_tier": "easy",
+                                    "parameters": {"target_word": "slate"},
+                                },
+                            },
+                        },
+                    ],
+                }
+            )
+        )
+        assert not batch.get("is_error"), batch
+    finally:
+        world.close()
+
+    # Inject solver cost metrics into the workspace test scenario's quality before sealing
+    # to confirm P2-1 stripping during verify_and_package_materialized_suite as well.
+    test_sc_path = proc_ws / "scenarios" / "wordle-held-out" / "scenario.json"
+    test_sc_doc = json.loads(test_sc_path.read_text(encoding="utf-8"))
+    # Already redacted at materialize time!
+    assert "crane" not in json.dumps(test_sc_doc)
+    assert "parameters" not in test_sc_doc["materialization_spec"]["spec"]
+    test_sc_doc["quality"]["gate_results"][0]["metrics"].update(
+        {"optimal_cost": 123.0, "naive_cost": 456.0, "anchor_cost": 789.0, "solution": "crane"}
+    )
+    test_sc_path.write_text(json.dumps(test_sc_doc, indent=2) + "\n", encoding="utf-8")
+
+    seal_design(proc_ws, proc_out, postgres_dsn="postgresql://unused@localhost/unused")
+    proc_suite = proc_out / "suite"
+    public_text = _all_public_scenario_text(proc_suite)
+    assert "crane" not in public_text
+    assert "target_word" not in json.dumps(
+        json.loads((proc_suite / "scenarios" / "wordle-held-out" / "scenario.json").read_text(encoding="utf-8"))
+    )
+    sealed_test_doc = json.loads(
+        (proc_suite / "scenarios" / "wordle-held-out" / "scenario.json").read_text(encoding="utf-8")
+    )
+    gate_metrics = sealed_test_doc["quality"]["gate_results"][0]["metrics"]
+    for secret_metric in ("optimal_cost", "naive_cost", "anchor_cost", "solution", "target_word"):
+        assert secret_metric not in gate_metrics
+    assert sealed_test_doc["materialization_spec"] == {
+        "type": "procedural_task",
+        "spec": {"domain": "wordle", "difficulty_tier": "medium"},
+    }
+    # Train split keeps authoring parameters while still never containing raw ground_truth
+    sealed_train_doc = json.loads(
+        (proc_suite / "scenarios" / "wordle-train-ex" / "scenario.json").read_text(encoding="utf-8")
+    )
+    assert sealed_train_doc["materialization_spec"]["spec"]["parameters"]["target_word"] == "slate"
+
+    # Full original test spec is archived in private/specs/<key>.json with mode 0600
+    private_spec = proc_suite / "private" / "specs" / "wordle-held-out.json"
+    assert private_spec.is_file()
+    assert stat.S_IMODE(private_spec.stat().st_mode) == 0o600
+    assert json.loads(private_spec.read_text(encoding="utf-8"))["spec"]["parameters"]["target_word"] == "crane"
+    assert not (proc_suite / "scenarios" / "wordle-held-out" / "materialization_spec.private.json").exists()
+
+    # --- 2. Speech ASR split="test" with text / written_form / slot_overrides ---
+    speech_ws = tmp_path / "speech_ws"
+    speech_out = tmp_path / "speech_out"
+    s_tools, s_world = _make_design_tools(
+        speech_ws,
+        name="speech_inv2_test",
+        modality="speech_asr",
+        stage="world",
+        use_cases=["Held-Out OTP Readback"],
+    )
+    monkeypatch.setattr(
+        mat_mod,
+        "_materialize_many",
+        lambda directives, *, base_seed, splits, cache_dir: [
+            _fake_result(
+                tag=f"speech-{idx}",
+                media_kind="audio",
+                media_mime="audio/wav",
+                media_bytes=b"RIFF\x24\x00\x00\x00WAVEfmt ",
+                ground_truth={"written_form": "OTP 482913", "spoken_form": "oh tee pee four eight two nine one three"},
+                prompt="Transcribe the audio.",
+                verifier_id="asr_error_rate.v1",
+            )
+            for idx, _ in enumerate(directives)
+        ],
+    )
+    try:
+        cfg = asyncio.run(
+            s_tools.configure_materialization(
+                {"domain": "banking_ivr", "tts_backend": "auto", "languages": ["en"]}
+            )
+        )
+        assert not cfg.get("is_error"), cfg
+        s_batch = asyncio.run(
+            s_tools.materialize_batch(
+                {
+                    "base_seed": 11,
+                    "scenarios": [
+                        {
+                            "name": "Banking OTP Test",
+                            "scenario_key": "banking-otp-test",
+                            "brief": "Held-out telephony OTP transcription.",
+                            "use_case": "Held-Out OTP Readback",
+                            "tags": ["otp", "telephony"],
+                            "split": "test",
+                            "must_pass": True,
+                            "sub_goals": ["exact_otp_digits"],
+                            "materialization": {
+                                "type": "utterance",
+                                "spec": {
+                                    "domain": "banking_ivr",
+                                    "language": "en",
+                                    "acoustic_profile": "telephony_8k",
+                                    "text": "OTP 482913",
+                                    "written_form": "OTP 482913",
+                                    "slot_overrides": {"otp": "482913"},
+                                    "mutations": [{"op": "street_horn_burst", "snr_db": 8.0}],
+                                },
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+        assert not s_batch.get("is_error"), s_batch
+    finally:
+        s_world.close()
+
+    seal_design(speech_ws, speech_out, postgres_dsn="postgresql://unused@localhost/unused")
+    speech_suite = speech_out / "suite"
+    speech_public = _all_public_scenario_text(speech_suite)
+    for secret in ("482913", "OTP 482913", "written_form", "slot_overrides"):
+        assert secret not in speech_public
+    speech_doc = json.loads(
+        (speech_suite / "scenarios" / "banking-otp-test" / "scenario.json").read_text(encoding="utf-8")
+    )
+    assert "text" not in speech_doc["materialization_spec"]["spec"]
+    assert speech_doc["materialization_spec"]["spec"]["mutations"] == [{"op": "street_horn_burst"}]
+    speech_priv = speech_suite / "private" / "specs" / "banking-otp-test.json"
+    assert speech_priv.is_file() and stat.S_IMODE(speech_priv.stat().st_mode) == 0o600
+    assert json.loads(speech_priv.read_text(encoding="utf-8"))["spec"]["text"] == "OTP 482913"
+
+    # --- 3. OCR Document split="test" with field_overrides, custom_html, handwritten_overwrite.corrected_text ---
+    doc_ws = tmp_path / "doc_ws"
+    doc_out = tmp_path / "doc_out"
+    d_tools, d_world = _make_design_tools(
+        doc_ws,
+        name="doc_inv2_test",
+        modality="ocr_document",
+        stage="world",
+        use_cases=["Held-Out Handwritten Correction"],
+    )
+    monkeypatch.setattr(
+        mat_mod,
+        "_materialize_many",
+        lambda directives, *, base_seed, splits, cache_dir: [
+            _fake_result(
+                tag=f"doc-{idx}",
+                ground_truth={"fields": {"grand_total": "₹88,776.00", "secret_code": "DOC_SECRET_777"}},
+            )
+            for idx, _ in enumerate(directives)
+        ],
+    )
+    try:
+        cfg = asyncio.run(d_tools.configure_materialization({"domain": "invoice", "languages": ["en"]}))
+        assert not cfg.get("is_error"), cfg
+        d_batch = asyncio.run(
+            d_tools.materialize_batch(
+                {
+                    "base_seed": 21,
+                    "scenarios": [
+                        {
+                            "name": "Handwritten Overwrite Invoice",
+                            "scenario_key": "hw-overwrite-test",
+                            "brief": "Held-out handwritten overwrite extraction.",
+                            "use_case": "Held-Out Handwritten Correction",
+                            "tags": ["handwritten_overwrite"],
+                            "split": "test",
+                            "must_pass": True,
+                            "sub_goals": ["extract_corrected_total"],
+                            "materialization": {
+                                "type": "document",
+                                "spec": {
+                                    "family": "invoice",
+                                    "language": "en",
+                                    "perturb_profile": "office_scan",
+                                    "field_overrides": {"grand_total": "₹99,887.00"},
+                                    "custom_html": "<div><span data-gt='secret_code'>DOC_SECRET_777</span></div>",
+                                    "mutations": [
+                                        {
+                                            "op": "handwritten_overwrite",
+                                            "target_field": "grand_total",
+                                            "corrected_text": "₹88,776.00",
+                                        }
+                                    ],
+                                },
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+        assert not d_batch.get("is_error"), d_batch
+    finally:
+        d_world.close()
+
+    seal_design(doc_ws, doc_out, postgres_dsn="postgresql://unused@localhost/unused")
+    doc_suite = doc_out / "suite"
+    doc_public = _all_public_scenario_text(doc_suite)
+    for secret in ("99,887", "DOC_SECRET_777", "88,776", "field_overrides", "custom_html", "corrected_text"):
+        assert secret not in doc_public
+    sealed_doc = json.loads(
+        (doc_suite / "scenarios" / "hw-overwrite-test" / "scenario.json").read_text(encoding="utf-8")
+    )
+    assert sealed_doc["materialization_spec"]["spec"]["mutations"] == [{"op": "handwritten_overwrite"}]
+    doc_priv = doc_suite / "private" / "specs" / "hw-overwrite-test.json"
+    assert doc_priv.is_file() and stat.S_IMODE(doc_priv.stat().st_mode) == 0o600
+    assert (
+        json.loads(doc_priv.read_text(encoding="utf-8"))["spec"]["mutations"][0]["corrected_text"]
+        == "₹88,776.00"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutator_label", "mutate_doc"),
+    [
+        ("target_word", lambda d: d["materialization_spec"]["spec"].update({"target_word": "crane"})),
+        ("written_form", lambda d: d["materialization_spec"]["spec"].update({"written_form": "OTP 123"})),
+        ("slot_overrides", lambda d: d["materialization_spec"]["spec"].update({"slot_overrides": {"otp": "123"}})),
+        ("field_overrides", lambda d: d["materialization_spec"]["spec"].update({"field_overrides": {"total": "99"}})),
+        (
+            "corrected_text",
+            lambda d: d["materialization_spec"]["spec"].update(
+                {"mutations": [{"op": "handwritten_overwrite", "corrected_text": "$50"}]}
+            ),
+        ),
+        ("custom_html", lambda d: d["materialization_spec"]["spec"].update({"custom_html": "<div>x</div>"})),
+        ("ground_truth", lambda d: d["metadata"].update({"ground_truth": {"a": 1}})),
+        (
+            "optimal_cost",
+            lambda d: d["quality"]["gate_results"][0].setdefault("metrics", {}).update({"optimal_cost": 42.0}),
+        ),
+    ],
+)
+def test_verify_materialized_scenario_sealed_rejects_test_answer_keys(
+    tmp_path: Path, mutator_label: str, mutate_doc: Any
+) -> None:
+    """verify_materialized_scenario_sealed must fail closed if test scenario.json leaks answer keys."""
+    ws = tmp_path / f"ws_{mutator_label}"
+    out = tmp_path / f"out_{mutator_label}"
+    tools, world = _make_design_tools(
+        ws,
+        name=f"verify_{mutator_label}",
+        modality="procedural_sim",
+        stage="world",
+        use_cases=["Held-Out Deduction"],
+    )
+    try:
+        asyncio.run(tools.configure_materialization({"domain": "wordle"}))
+        asyncio.run(
+            tools.materialize_scenario(
+                {
+                    "name": "Wordle Test",
+                    "scenario_key": "wordle-test",
+                    "brief": "Held-out Wordle task.",
+                    "use_case": "Held-Out Deduction",
+                    "split": "test",
+                    "sub_goals": ["solve"],
+                    "materialization": {
+                        "type": "procedural_task",
+                        "spec": {"domain": "wordle", "difficulty_tier": "easy"},
+                    },
+                    "seed": 7,
+                }
+            )
+        )
+    finally:
+        world.close()
+
+    seal_design(ws, out, postgres_dsn="postgresql://unused@localhost/unused")
+    suite_root = out / "suite"
+    sc_path = suite_root / "scenarios" / "wordle-test" / "scenario.json"
+    tampered = json.loads(sc_path.read_text(encoding="utf-8"))
+    mutate_doc(tampered)
+    sc_path.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(ReleaseError) as exc_info:
+        mat_mod.verify_materialized_scenario_sealed(
+            suite_root, "wordle-test", "scenarios/wordle-test"
+        )
+    assert exc_info.value.code == "suite_inv2_violation"
+
+
+def test_p1_9_mutation_catalogs_have_zero_phantom_operators() -> None:
+    """P1-9: MUTATION_CATALOGS must advertise ZERO phantom OCR or procedural operators."""
+    from fi.alk.synth.procedural.factory import PROCEDURAL_DOMAIN_PARAMETERS
+
+    ocr_catalog = mat_mod.MUTATION_CATALOGS["ocr_document"]
+    assert "semantic_anomalies" not in ocr_catalog
+    ocr_serialized = json.dumps(ocr_catalog)
+    for phantom_ocr in (
+        "arithmetic_mismatch_deliberate",
+        "credit_note_negative",
+        "missing_mandatory_field",
+    ):
+        assert phantom_ocr not in ocr_serialized
+
+    proc_catalog = mat_mod.MUTATION_CATALOGS["procedural_sim"]
+    assert "stress_operators" not in proc_catalog
+    proc_serialized = json.dumps(proc_catalog)
+    for phantom_proc in ("storm_outage", "urgent_deadline", "delay_cascade", "tight_constraint"):
+        assert phantom_proc not in proc_serialized
+
+    assert set(proc_catalog["domain_parameters"].keys()) == set(PROCEDURAL_DOMAIN_PARAMETERS.keys())
+    for dom, param_docs in proc_catalog["domain_parameters"].items():
+        assert set(param_docs.keys()) == set(PROCEDURAL_DOMAIN_PARAMETERS[dom])
+
+

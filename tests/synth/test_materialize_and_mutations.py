@@ -793,7 +793,7 @@ def test_g1_every_acoustic_mutation_deterministic_and_passes_gate(
 
 
 def test_g1_hinglish_transfer_accent_typo_fixed() -> None:
-    assert live_perturb.CODE_SWITCH_TABLE["transfer"] == "transfer"
+    assert live_perturb.CODE_SWITCH_TABLE["transfer"] == "transfar"
     assert "transfèr" not in live_perturb.CODE_SWITCH_TABLE.values()
 
     spec = SynthSpec(
@@ -809,3 +809,97 @@ def test_g1_hinglish_transfer_accent_typo_fixed() -> None:
             s = generate_speech_script(spec, split=split, seed=spec.task_seed(idx))
             assert "transfèr" not in s.written_form.lower()
             assert "transfèr" not in s.spoken_form.lower()
+
+
+@pytest.mark.parametrize(
+    ("domain", "bad_param"),
+    [
+        ("portsim", "storm_outage"),
+        ("portsim", "urgent_deadline"),
+        ("airops", "delay_cascade"),
+        ("airops", "tight_constraint"),
+        ("wordle", "unknown_knob"),
+        ("cards", "phantom_stress_op"),
+        ("card_arithmetic", "nonexistent_param"),
+    ],
+)
+def test_p1_9_procedural_materialize_task_rejects_unknown_parameters(
+    domain: str, bad_param: str
+) -> None:
+    """P1-9: materialize_task must raise ValueError on unknown/phantom procedural parameters."""
+    with pytest.raises(ValueError, match="unknown procedural_sim parameter"):
+        materialize_task(
+            {
+                "domain": domain,
+                "difficulty_tier": "easy",
+                "parameters": {bad_param: True},
+            },
+            seed=42,
+            split="train",
+        )
+
+
+def test_p2_6_multimodal_rejects_unknown_visual_mutation_ops() -> None:
+    """P2-6: unknown multimodal visual mutations must raise ValueError, never silently record."""
+    from fi.alk.synth.multimodal.factory import _apply_html_visual_mutations
+
+    html = "<html><head></head><body><div>Sample</div></body></html>"
+    with pytest.raises(ValueError, match="unknown multimodal visual mutation"):
+        _apply_html_visual_mutations(html, [{"op": "phantom_vqa_op"}], is_chart=True)
+
+    with pytest.raises(ValueError, match="dual_axis_trap"):
+        _apply_html_visual_mutations(html, [{"op": "dual_axis_trap"}], is_chart=False)
+
+    with pytest.raises(ValueError, match="unknown multimodal visual mutation"):
+        materialize_visual(
+            {
+                "domain": "design_brief",
+                "visual_mutations": [{"op": "phantom_vqa_op"}],
+            },
+            seed=42,
+            split="train",
+        )
+
+
+def test_p1_10_card_task_materialization_is_deterministic_without_wall_clock_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-10: materialize_task(cards) uses time_limit=None by default and is 100% deterministic."""
+    from fi.alk.bench.runners._cards import solver as cards_solver
+    from fi.alk.bench.runners._cards import tasks as cards_tasks
+
+    seen_limits: list[tuple[str, float | None]] = []
+    orig_make_task = cards_tasks.make_task
+    orig_solve = cards_solver.solve
+
+    def _spy_make_task(*args: Any, **kwargs: Any) -> Any:
+        seen_limits.append(("make_task", kwargs.get("time_limit")))
+        return orig_make_task(*args, **kwargs)
+
+    def _spy_solve(*args: Any, **kwargs: Any) -> Any:
+        seen_limits.append(("solve", kwargs.get("time_limit")))
+        return orig_solve(*args, **kwargs)
+
+    monkeypatch.setattr(cards_tasks, "make_task", _spy_make_task)
+    monkeypatch.setattr(cards_solver, "solve", _spy_solve)
+
+    for tier, seed in (("easy", 101), ("medium", 202), ("hard", 303)):
+        seen_limits.clear()
+        res_a = materialize_task(
+            {"domain": "cards", "difficulty_tier": tier},
+            seed=seed,
+            split="test",
+        )
+        res_b = materialize_task(
+            {"domain": "cards", "difficulty_tier": tier},
+            seed=seed,
+            split="test",
+        )
+        assert res_a.quality["passed"] is True
+        assert res_a.ground_truth["cards"] == res_b.ground_truth["cards"]
+        assert res_a.ground_truth["target"] == res_b.ground_truth["target"]
+        assert res_a.ground_truth["solution"] == res_b.ground_truth["solution"]
+        assert res_a.digest == res_b.digest
+        assert seen_limits
+        assert all(limit is None for _fn, limit in seen_limits), seen_limits
+

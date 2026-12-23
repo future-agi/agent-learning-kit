@@ -1484,3 +1484,844 @@ def test_card_arithmetic_extracts_latex_markdown_and_prose_responses() -> None:
     assert g_frac.passed is True, f"Expected PASS for LaTeX fraction, got {g_frac}"
     assert g_frac.score == 1.0
 
+
+# --- 5. Audit regression tests (P1-5, P1-6, P1-11, P2-3, P2-4, P2-5) -------------------------
+
+
+def test_p1_5_card_arithmetic_always_appends_cards_and_target_when_target_in_prompt(
+    tmp_path: Path,
+) -> None:
+    """P1-5: Canonical Cards/Target block must be appended even if the target number appears in prompt."""
+    scenarios = [
+        {
+            "key": "01_cards_target_in_prompt",
+            "prompt": "Play the 24 game using the 4 dealt cards to reach 24.",
+            "media_kind": "",
+            "media_mime": "",
+            "media_bytes": None,
+            "verifier_id": "card_arithmetic.v1",
+            "ground_truth": {
+                "cards": [{"rank": 8}, {"rank": 2}, {"rank": 5}, {"rank": 1}],
+                "target": 24,
+                "solution": "(8 - 2) * (5 - 1)",
+            },
+        },
+    ]
+
+    seen_prompts: list[str] = []
+
+    def _handler(req: dict[str, Any], _call_no: int) -> str:
+        prompt_text = str(req["messages"][1]["content"])
+        seen_prompts.append(prompt_text)
+        assert "Cards: [8, 2, 5, 1]" in prompt_text
+        assert "Target: 24" in prompt_text
+        assert "<answer>...</answer>" in prompt_text
+        assert "(8 - 2) * (5 - 1)" not in prompt_text
+        return "<answer>(8 - 2) * (5 - 1)</answer>"
+
+    receipts, _, _ = _run_composed_suite(
+        tmp_path,
+        modality="procedural_sim",
+        domain="cards",
+        scenarios=scenarios,
+        llm_handler=_handler,
+    )
+    assert len(seen_prompts) == 1
+    assert receipts[0].status == "passed"
+    assert receipts[0].evaluations[0].score == 1.0
+
+
+def test_p1_6_card_arithmetic_extracts_bold_prefix_and_multi_math_scratchpad() -> None:
+    """P1-6: Exact Opus repros for bold prefixes and multi-math scratchpads."""
+    from fi.alk.harness.materialized_runner import (
+        _extract_card_expression,
+        grade_materialized_response,
+    )
+
+    scenario = {"scenario_key": "cards_opus", "verifier_id": "card_arithmetic.v1"}
+    gt = {"cards": [8, 2, 5, 1], "target": 24}
+
+    # Opus repro (a): bold label prefix "**Answer:**" must not leave "**" in candidate
+    repro_a = "**Answer:** (8-2)*(5-1) = 24"
+    assert _extract_card_expression(repro_a) == "(8-2)*(5-1)"
+    grade_a = grade_materialized_response(scenario, gt, answer=repro_a)
+    assert grade_a.passed is True, f"Repro A failed: {grade_a}"
+    assert grade_a.score == 1.0
+
+    # Opus repro (b): multiple inline math expressions -> prefer the LAST/final one
+    repro_b = "Try $4\\times6=24$ ... Final: $(8-2)\\times(5-1)$"
+    assert _extract_card_expression(repro_b) == "(8-2)*(5-1)"
+    grade_b = grade_materialized_response(scenario, gt, answer=repro_b)
+    assert grade_b.passed is True, f"Repro B failed: {grade_b}"
+    assert grade_b.score == 1.0
+
+    # Additional label/emphasis and reverse-order priority tier checks
+    for resp in (
+        "Answer: (8-2)*(5-1) = 24",
+        "Final: (8-2)*(5-1)",
+        "__Solution:__ (8-2)*(5-1)",
+        "- **Final Answer**: (8-2)*(5-1) = 24",
+        "**Answer: (8-2)*(5-1) = 24**",
+        "<answer>4 * 6</answer>\nCorrection: <answer>(8-2)*(5-1)</answer>",
+        "$$4 \\times 6 = 24$$\nActually:\n$$(8 - 2) \\times (5 - 1) = 24$$",
+    ):
+        g = grade_materialized_response(scenario, gt, answer=resp)
+        assert g.passed is True, f"Expected PASS for {resp!r}, got {g}"
+        assert g.score == 1.0
+
+    # Genuine exponentiation operator (**) must still be rejected
+    power_grade = grade_materialized_response(scenario, gt, answer="**Answer:** 2**3 * (5 - 2)")
+    assert power_grade.passed is False
+
+
+def test_p1_11_compose_bundle_materialized_refuses_non_hosted_connector(tmp_path: Path) -> None:
+    """P1-11: Composing a materialized suite with a non-hosted connector fails closed."""
+    from fi.alk.harness.adaptation.profile import http_chat_profile
+    from fi.alk.harness.provider_import import provider_profile_digest
+    from fi.alk.harness.releases import AgentBindingV1, RunManifestV1, _sealed
+
+    releases_root, _, _, env_rel, suite_rel = _build_sealed_materialized_release_pair(
+        tmp_path,
+        modality="ocr_document",
+        domain="invoice",
+        scenarios=[
+            {
+                "key": "inv_non_hosted",
+                "prompt": "Extract total as JSON.",
+                "media_kind": "image",
+                "media_mime": "image/png",
+                "media_bytes": _TINY_PNG,
+                "verifier_id": "document_fields.v1",
+                "ground_truth": {"fields": {"total": "42.00"}},
+            }
+        ],
+        runtime_proof={"engine": "materialization", "server_version": "", "scenarios": {}},
+    )
+    http_cfg = {"url": "https://agent.example.com/chat"}
+    profile_digest = provider_profile_digest(http_chat_profile(http_cfg))
+    agent_block = {
+        "agent_definition_id": "def-http-001",
+        "agent_version_id": "ver-http-001",
+        "connector": "http",
+        "configuration_digest": profile_digest,
+        "agent_config_digest": profile_digest,
+        "provider_target_id": http_cfg["url"],
+        "provider_digest": profile_digest,
+    }
+    binding_model = _sealed(
+        AgentBindingV1.model_validate(
+            {
+                "schema_version": AGENT_BINDING_SCHEMA,
+                "digest": "sha256:" + "0" * 64,
+                "environment": {"digest": env_rel.digest},
+                "agent": agent_block,
+                "mode": "canonical",
+                "agent_tools": [],
+            }
+        )
+    )
+    binding_path = tmp_path / "binding_http.json"
+    _write_json(binding_path, binding_model.model_dump(mode="json"))
+
+    manifest_model = _sealed(
+        RunManifestV1.model_validate(
+            {
+                "schema_version": RUN_MANIFEST_SCHEMA,
+                "digest": "sha256:" + "0" * 64,
+                "environment": [{"digest": env_rel.digest, "name": env_rel.name}],
+                "suite": {"digest": suite_rel.digest},
+                "binding": {"digest": binding_model.digest},
+                "agent": agent_block,
+                "selection": {"scenario_keys": ["inv_non_hosted"], "trials": 1},
+                "simulator": {"llm": {"provider": "vertex_ai", "model": "gemini-3.7-flash"}},
+                "scorer": {"alk_version": "test", "evals": []},
+                "runtime": {
+                    "provider": "e2b",
+                    "image_name": "test",
+                    "image_digest": "sha256:" + "a" * 64,
+                },
+            }
+        )
+    )
+    manifest_path = tmp_path / "manifest_http.json"
+    _write_json(manifest_path, manifest_model.model_dump(mode="json"))
+
+    job_path = tmp_path / "job_http.json"
+    _write_json(
+        job_path,
+        {
+            "schema_version": "futureagi.harness-job.v1",
+            "job_id": "job-http-001",
+            "run_id": "run-http-001",
+            "execution": "hosted",
+            "seed": 42,
+            "scenario_count": 1,
+            "source": {"kind": "provider"},
+            "agent": {"connector": "http", "config": http_cfg, "secret_refs": {}},
+            "runtime": {
+                "parallelism": 1,
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "isolation": "dedicated_vm",
+            },
+        },
+    )
+
+    with pytest.raises(ReleaseError) as exc_info:
+        compose_bundle(
+            releases_root,
+            binding_path=binding_path,
+            manifest_path=manifest_path,
+            job_path=job_path,
+            output=tmp_path / "bundle_http",
+        )
+    assert exc_info.value.code == "materialized_requires_hosted_agent"
+
+
+def _make_entrypoint_fakes(
+    tmp_path: Path,
+    *,
+    bundle_dir: Path,
+    job_payload: dict[str, Any],
+) -> tuple[Path, Path, Path, Any, list[dict[str, Any]], list[Any], list[str]]:
+    """Build lightweight HostedEntrypointDeps fakes for run_job unit tests."""
+    from datetime import datetime, timedelta, timezone
+
+    from fi.alk.harness import hosted_entrypoint as he
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+
+    work_dir = tmp_path / "work"
+    source_dir = tmp_path / "src"
+    output_dir = tmp_path / "out"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    source_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    job_path = work_dir / "job.json"
+    _write_json(job_path, job_payload)
+    secrets_path = work_dir / "secrets.json"
+    secrets_path.write_text("{}\n", encoding="utf-8")
+
+    posted_events: list[dict[str, Any]] = []
+    seen_world_factories: list[Any] = []
+    custom_factory_calls: list[str] = []
+
+    class _FakeTransport:
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json_body: dict[str, Any] | None = None,
+            data: Any = None,
+            timeout: float = 30.0,
+        ) -> ob.TransportResponse:
+            del method, headers, timeout
+            if "/events/" in url and isinstance(data, (bytes, bytearray)):
+                parsed = json.loads(bytes(data).decode("utf-8"))
+                events = parsed.get("events") or []
+                for ev in events:
+                    if isinstance(ev, dict):
+                        posted_events.append({"url": url, "body": ev})
+                watermark = max(
+                    (e["sequence"] for e in events if isinstance(e, dict) and "sequence" in e),
+                    default=0,
+                )
+                return ob.TransportResponse(
+                    status_code=200,
+                    body={"acked_through_sequence": watermark, "rejected": []},
+                    headers={},
+                )
+            if isinstance(json_body, dict):
+                posted_events.append({"url": url, "body": json_body})
+            return ob.TransportResponse(status_code=200, body={}, headers={})
+
+    class _FakeBundleSource:
+        def load(self, job: Any, *, source: Path, work_directory: Path) -> tuple[Any, Path]:
+            del job, source, work_directory
+            return load_bundle_v2(bundle_dir), bundle_dir
+
+    class _FakeProvider:
+        async def provision(
+            self,
+            manifest: Any,
+            *,
+            source: Path,
+            bundle_dir: Path,
+            work_directory: Path,
+            contract: Any | None = None,
+            instances: int = 1,
+        ) -> list[EnvironmentRuntime]:
+            del source, bundle_dir, work_directory, contract
+            return [
+                EnvironmentRuntime(
+                    runtime_id=f"rt-{i}",
+                    world_index=i,
+                    bundle_digest=manifest.digest,
+                    state=RuntimeState.READY,
+                    endpoints={},
+                    metadata={},
+                )
+                for i in range(instances)
+            ]
+
+        async def reset(
+            self,
+            runtime: EnvironmentRuntime,
+            *,
+            work_directory: Path,
+            keep_processes: bool = False,
+        ) -> None:
+            del runtime, work_directory, keep_processes
+            return None
+
+        async def healthy(
+            self, runtime: EnvironmentRuntime, *, work_directory: Path
+        ) -> bool:
+            del runtime, work_directory
+            return True
+
+        async def close(self, *, work_directory: Path) -> None:
+            del work_directory
+            return None
+
+    class _RecordingScenarioSource:
+        async def build(
+            self,
+            job: Any,
+            manifest: Any,
+            client: Any,
+            *,
+            pool: Any,
+            world_factory: Any,
+            bundle_dir: Path,
+        ) -> list[Any]:
+            del job, manifest, client, pool, bundle_dir
+            seen_world_factories.append(world_factory)
+            return [
+                SimpleNamespace(
+                    scenario_key="sc_01",
+                    scenario_id="sc-id-01",
+                    sub_goals=(),
+                    setup=lambda _w: None,
+                    ready=lambda _w: None,
+                )
+            ]
+
+    def _custom_world_factory(work_dir_arg: Path, bundle_dir_arg: Path, **kwargs: Any) -> Any:
+        del work_dir_arg, kwargs
+        custom_factory_calls.append(str(bundle_dir_arg))
+        return SimpleNamespace(kind="custom_process_world_factory")
+
+    caps = ob.HostedCapabilities(
+        schema_version=ob.CAPABILITIES_SCHEMA_VERSION,
+        job_id=str(job_payload["job_id"]),
+        attempt_id="attempt-mat-001",
+        attempt_number=1,
+        fence="fence-mat-001",
+        token="tok-secret",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        endpoints=ob.HostedEndpoints(
+            events="https://callback.example.test/events/",
+            results="https://callback.example.test/results/",
+            artifacts="https://callback.example.test/artifacts/",
+            scenarios="https://callback.example.test/scenarios/",
+        ),
+    )
+    deps = he.HostedEntrypointDeps(
+        load_capabilities=lambda: caps,
+        bundle_source=_FakeBundleSource(),  # type: ignore[arg-type]
+        scenario_source=_RecordingScenarioSource(),  # type: ignore[arg-type]
+        build_transport=lambda: _FakeTransport(),  # type: ignore[arg-type]
+        build_provider=lambda _c, _t: _FakeProvider(),  # type: ignore[arg-type]
+        build_world_factory=_custom_world_factory,  # type: ignore[arg-type]
+        cancel_path=work_dir / "cancel",
+        secrets_path=secrets_path,
+    )
+    return job_path, source_dir, output_dir, deps, posted_events, seen_world_factories, custom_factory_calls
+
+
+def test_p1_11_and_p2_5_hosted_entrypoint_refuses_non_hosted_and_scopes_world_factory(
+    tmp_path: Path,
+) -> None:
+    """P1-11 & P2-5: Runtime refuses non-hosted connectors on materialized bundles and
+    scopes ObservationWorldFactory strictly to COMPOSE or materialized bundles."""
+    from fi.alk.harness import hosted_entrypoint as he
+    from fi.alk.harness.bundle_v2 import (
+        BUNDLE_V2_MANIFEST,
+        BUNDLE_V2_SCHEMA_VERSION,
+        BundleProvenanceV2,
+        BundleRuntimeV2,
+        EnvironmentBundleV2,
+        seal_bundle_v2,
+    )
+    from fi.alk.harness.world.observation import ObservationWorldFactory
+
+    # 1. Materialized EXTERNAL bundle with non-hosted connector ("http"):
+    #    - ObservationWorldFactory IS selected (P2-5)
+    #    - Run fails closed with materialized_requires_hosted_agent (P1-11)
+    mat_tmp = tmp_path / "mat"
+    releases_root, _, _, env_rel, suite_rel = _build_sealed_materialized_release_pair(
+        mat_tmp,
+        modality="ocr_document",
+        domain="invoice",
+        scenarios=[
+            {
+                "key": "inv_rt_01",
+                "prompt": "Extract total.",
+                "media_kind": "image",
+                "media_mime": "image/png",
+                "media_bytes": _TINY_PNG,
+                "verifier_id": "document_fields.v1",
+                "ground_truth": {"fields": {"total": "10.00"}},
+            }
+        ],
+        runtime_proof={"engine": "materialization", "server_version": "", "scenarios": {}},
+    )
+    spec = AgentSpec(name="a", instructions="b", model="vertex_ai/gemini-3.7-flash")
+    binding_path, manifest_path, job_path = _write_compose_inputs(
+        mat_tmp,
+        env_release=env_rel,
+        suite_release=suite_rel,
+        spec=spec,
+        scenario_keys=["inv_rt_01"],
+    )
+    mat_bundle_dir = mat_tmp / "bundle"
+    compose_bundle(
+        releases_root,
+        binding_path=binding_path,
+        manifest_path=manifest_path,
+        job_path=job_path,
+        output=mat_bundle_dir,
+    )
+
+    non_hosted_job = json.loads(job_path.read_text(encoding="utf-8"))
+    non_hosted_job["agent"] = {
+        "connector": "http",
+        "config": {"url": "https://agent.example.com/chat"},
+        "secret_refs": {},
+    }
+    # Direct MaterializedSuiteRunner construction also refuses non-hosted connectors
+    with pytest.raises(ValueError, match="materialized_requires_hosted_agent"):
+        MaterializedSuiteRunner(
+            bundle_dir=mat_bundle_dir,
+            adapter=_FakeOutbound(),
+            context=CallRunnerContext(
+                job=HarnessJob.model_validate(non_hosted_job),
+                bundle_dir=mat_bundle_dir,
+                work_directory=mat_tmp,
+                evidence_seam=None,
+                target_provider_secret_values={},
+                simulator_provider_secret_values={},
+                attempt_number=1,
+                source_directory=mat_tmp,
+                usage_reporter=None,
+                stop_requested=lambda: False,
+            ),
+        )
+
+    j_path, s_dir, o_dir, deps, posted, factories, custom_calls = _make_entrypoint_fakes(
+        mat_tmp / "run",
+        bundle_dir=mat_bundle_dir,
+        job_payload=non_hosted_job,
+    )
+    exit_code = asyncio.run(he.run_job(j_path, s_dir, o_dir, deps=deps))
+    assert exit_code == he.EXIT_OK
+    assert len(factories) == 1
+    assert isinstance(factories[0], ObservationWorldFactory)
+    assert custom_calls == []
+    terminal_failures = [
+        ev["body"]["payload"]["failure"]
+        for ev in posted
+        if ev["body"].get("type") == "terminal"
+        and ev["body"].get("payload", {}).get("stage") == "failed"
+    ]
+    assert len(terminal_failures) == 1
+    assert terminal_failures[0]["code"] == "materialized_requires_hosted_agent"
+    assert terminal_failures[0]["domain"] == "agent"
+
+    # 2. Non-materialized EXTERNAL bundle (P2-5):
+    #    Must NOT select ObservationWorldFactory; must call deps.build_world_factory!
+    ext_tmp = tmp_path / "ext"
+    ext_bundle_dir = ext_tmp / "bundle"
+    ext_bundle_dir.mkdir(parents=True, exist_ok=True)
+    ext_bundle = EnvironmentBundleV2(
+        schema_version=BUNDLE_V2_SCHEMA_VERSION,
+        digest="sha256:" + "0" * 64,
+        name="plain_external_bundle",
+        runtime=BundleRuntimeV2(kind=RuntimeKindV2.EXTERNAL),
+        processes=[],
+        seed=None,
+        capabilities={},
+        readiness=[],
+        files=[],
+        provenance=BundleProvenanceV2(
+            source_kind="directory",
+            source_digest="0" * 64,
+            generator="test",
+            generator_version="1",
+            adopted_files=[],
+            generated_files=[BUNDLE_V2_MANIFEST],
+        ),
+        metadata={},
+    )
+    ext_bundle = ext_bundle.model_copy(update={"digest": seal_bundle_v2(ext_bundle)})
+    _write_json(ext_bundle_dir / BUNDLE_V2_MANIFEST, ext_bundle.model_dump(mode="json"))
+
+    ext_job = {
+        "schema_version": "futureagi.harness-job.v1",
+        "job_id": "job-ext-001",
+        "run_id": "run-ext-001",
+        "execution": "hosted",
+        "seed": 42,
+        "scenario_count": 1,
+        "source": {"kind": "provider"},
+        "agent": {
+            "connector": "hosted_agent",
+            "config": spec.model_dump(),
+            "secret_refs": {},
+        },
+        "runtime": {
+            "parallelism": 1,
+            "cpu_units": 2,
+            "memory_mb": 4096,
+            "isolation": "dedicated_vm",
+        },
+    }
+    ej_path, es_dir, eo_dir, edeps, _, e_factories, e_custom_calls = _make_entrypoint_fakes(
+        ext_tmp / "run",
+        bundle_dir=ext_bundle_dir,
+        job_payload=ext_job,
+    )
+    asyncio.run(he.run_job(ej_path, es_dir, eo_dir, deps=edeps))
+    assert len(e_factories) == 1
+    assert not isinstance(e_factories[0], ObservationWorldFactory)
+    assert e_custom_calls == [str(ext_bundle_dir)]
+
+
+def test_p2_3_wordle_malformed_tool_args_return_structured_error_and_recover(
+    tmp_path: Path,
+) -> None:
+    """P2-3: Non-dict or malformed JSON Wordle tool arguments return a structured error, never crash."""
+    scenarios = [
+        {
+            "key": "01_wordle_bad_args",
+            "prompt": "Play Wordle and deduce the secret 5-letter word.",
+            "media_kind": "",
+            "media_mime": "",
+            "media_bytes": None,
+            "verifier_id": "wordle_exact.v1",
+            "ground_truth": {"target_word": "crane", "max_guesses": 6},
+        }
+    ]
+    bad_args_sequence = ["[]", "null", '"crane"', "123", "{not-json"]
+    tool_error_payloads: list[dict[str, Any]] = []
+
+    def _handler(req: dict[str, Any], _call_no: int) -> _FakeMessage:
+        msgs = req["messages"]
+        tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+        if tool_msgs:
+            last_payload = json.loads(tool_msgs[-1]["content"])
+            if "error" in last_payload:
+                tool_error_payloads.append(last_payload)
+        turn = len(tool_msgs)
+        if turn < len(bad_args_sequence):
+            return _FakeMessage(
+                tool_calls=[
+                    _FakeToolCall(
+                        id=f"tc-bad-{turn}",
+                        function=_FakeToolCallFn("guess", bad_args_sequence[turn]),
+                    )
+                ]
+            )
+        return _FakeMessage(
+            tool_calls=[
+                _FakeToolCall(
+                    id="tc-good",
+                    function=_FakeToolCallFn("guess", json.dumps({"word": "crane"})),
+                )
+            ]
+        )
+
+    receipts, _, _ = _run_composed_suite(
+        tmp_path,
+        modality="procedural_sim",
+        domain="wordle",
+        scenarios=scenarios,
+        llm_handler=_handler,
+    )
+    assert len(tool_error_payloads) == len(bad_args_sequence)
+    for err_obj in tool_error_payloads:
+        assert "JSON object" in err_obj["error"]
+    assert receipts[0].status == "passed"
+
+
+def test_p2_3_controller_bundle_io_errors_blamed_on_environment_not_agent(
+    tmp_path: Path,
+) -> None:
+    """P2-3: Missing media or corrupt private ground truth fails under ENVIRONMENT domain."""
+    # Subcase A: Missing media file
+    media_dir = tmp_path / "missing_media"
+    releases_root, _, _, env_rel, suite_rel = _build_sealed_materialized_release_pair(
+        media_dir,
+        modality="ocr_document",
+        domain="invoice",
+        scenarios=[
+            {
+                "key": "doc_missing_media",
+                "prompt": "Extract total.",
+                "media_kind": "image",
+                "media_mime": "image/png",
+                "media_bytes": _TINY_PNG,
+                "verifier_id": "document_fields.v1",
+                "ground_truth": {"fields": {"total": "10.00"}},
+            }
+        ],
+        runtime_proof={"engine": "materialization", "server_version": "", "scenarios": {}},
+    )
+    spec = AgentSpec(name="a", instructions="b", model="vertex_ai/gemini-3.7-flash")
+    binding_path, manifest_path, job_path = _write_compose_inputs(
+        media_dir,
+        env_release=env_rel,
+        suite_release=suite_rel,
+        spec=spec,
+        scenario_keys=["doc_missing_media"],
+    )
+    bundle_dir = media_dir / "bundle"
+    compose_bundle(
+        releases_root,
+        binding_path=binding_path,
+        manifest_path=manifest_path,
+        job_path=job_path,
+        output=bundle_dir,
+    )
+    # Delete the media file after composition to simulate bundle corruption
+    (bundle_dir / "scenarios" / "doc_missing_media" / "media.png").unlink()
+
+    job = HarnessJob.model_validate_json(job_path.read_text(encoding="utf-8"))
+    scenario = load_scenarios(bundle_dir, defer_execution=True)[0]
+    called = False
+
+    def _never_called() -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("LLM client should not be constructed when bundle media is missing")
+
+    runner = MaterializedSuiteRunner(
+        bundle_dir=bundle_dir,
+        adapter=_FakeOutbound(),
+        context=CallRunnerContext(
+            job=job,
+            bundle_dir=bundle_dir,
+            work_directory=media_dir,
+            evidence_seam=None,
+            target_provider_secret_values={},
+            simulator_provider_secret_values={},
+            attempt_number=1,
+            source_directory=media_dir,
+            usage_reporter=None,
+            stop_requested=lambda: False,
+        ),
+        client_factory=_never_called,
+    )
+    receipt = asyncio.run(runner.run_scenario(scenario))
+    assert not called
+    assert receipt.status == "errored"
+    assert receipt.failure is not None
+    assert receipt.failure.domain == "environment"
+    assert receipt.failure.code == "scenario_entry_invalid"
+
+    # Subcase B: Corrupt private/ground_truth JSON on wordle oracle
+    gt_dir = tmp_path / "corrupt_gt"
+    releases_root2, _, _, env_rel2, suite_rel2 = _build_sealed_materialized_release_pair(
+        gt_dir,
+        modality="procedural_sim",
+        domain="wordle",
+        scenarios=[
+            {
+                "key": "wordle_corrupt_gt",
+                "prompt": "Play Wordle.",
+                "media_kind": "",
+                "media_mime": "",
+                "media_bytes": None,
+                "verifier_id": "wordle_exact.v1",
+                "ground_truth": {"target_word": "crane", "max_guesses": 6},
+            }
+        ],
+        runtime_proof={"engine": "materialization", "server_version": "", "scenarios": {}},
+    )
+    b2, m2, j2 = _write_compose_inputs(
+        gt_dir,
+        env_release=env_rel2,
+        suite_release=suite_rel2,
+        spec=spec,
+        scenario_keys=["wordle_corrupt_gt"],
+    )
+    bundle2 = gt_dir / "bundle"
+    compose_bundle(releases_root2, binding_path=b2, manifest_path=m2, job_path=j2, output=bundle2)
+    gt_path = bundle2 / "private" / "ground_truth" / "wordle_corrupt_gt.json"
+    gt_path.chmod(0o600)
+    gt_path.write_text("{corrupt-json", encoding="utf-8")
+
+    job2 = HarnessJob.model_validate_json(j2.read_text(encoding="utf-8"))
+    scenario2 = load_scenarios(bundle2, defer_execution=True)[0]
+    runner2 = MaterializedSuiteRunner(
+        bundle_dir=bundle2,
+        adapter=_FakeOutbound(),
+        context=CallRunnerContext(
+            job=job2,
+            bundle_dir=bundle2,
+            work_directory=gt_dir,
+            evidence_seam=None,
+            target_provider_secret_values={},
+            simulator_provider_secret_values={},
+            attempt_number=1,
+            source_directory=gt_dir,
+            usage_reporter=None,
+            stop_requested=lambda: False,
+        ),
+        client_factory=_never_called,
+    )
+    receipt2 = asyncio.run(runner2.run_scenario(scenario2))
+    assert not called
+    assert receipt2.status == "errored"
+    assert receipt2.failure is not None
+    assert receipt2.failure.domain == "environment"
+    assert receipt2.failure.code == "scenario_entry_invalid"
+
+
+def test_p2_4_client_timeouts_close_and_sanitized_verifier_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-4: Bounded client timeout/max_retries, wall-clock scenario timeout, client.close(),
+    and sanitized verifier exception messages (no GT leak)."""
+    import openai
+
+    import fi.agentcc as agentcc
+    from fi.alk.harness import materialized_runner as mr
+
+    # 1. Default OpenAI client enforces timeout=120.0 and max_retries=2
+    captured_kwargs: dict[str, Any] = {}
+
+    def _fake_async_openai(**kwargs: Any) -> Any:
+        captured_kwargs.update(kwargs)
+        return SimpleNamespace(kwargs=kwargs)
+
+    monkeypatch.setattr(
+        agentcc,
+        "gateway",
+        lambda: SimpleNamespace(openai_base_url="https://gw.test/v1", api_key="k-test"),
+    )
+    monkeypatch.setattr(openai, "AsyncOpenAI", _fake_async_openai)
+    mr._default_openai_client()
+    assert captured_kwargs["timeout"] == 120.0
+    assert captured_kwargs["max_retries"] == 2
+
+    # 2. Scenario wall-clock timeout + client.close() invoked in finally (both pass & timeout)
+    releases_root, _, _, env_rel, suite_rel = _build_sealed_materialized_release_pair(
+        tmp_path,
+        modality="ocr_document",
+        domain="invoice",
+        scenarios=[
+            {
+                "key": "doc_p2_4",
+                "prompt": "Extract total.",
+                "media_kind": "image",
+                "media_mime": "image/png",
+                "media_bytes": _TINY_PNG,
+                "verifier_id": "document_fields.v1",
+                "ground_truth": {"fields": {"total": "SECRET_GT_999888"}},
+            }
+        ],
+        runtime_proof={"engine": "materialization", "server_version": "", "scenarios": {}},
+    )
+    spec = AgentSpec(name="a", instructions="b", model="vertex_ai/gemini-3.7-flash")
+    binding_path, manifest_path, job_path = _write_compose_inputs(
+        tmp_path,
+        env_release=env_rel,
+        suite_release=suite_rel,
+        spec=spec,
+        scenario_keys=["doc_p2_4"],
+    )
+    bundle_dir = tmp_path / "bundle"
+    compose_bundle(
+        releases_root,
+        binding_path=binding_path,
+        manifest_path=manifest_path,
+        job_path=job_path,
+        output=bundle_dir,
+    )
+    job = HarnessJob.model_validate_json(job_path.read_text(encoding="utf-8"))
+    scenario = load_scenarios(bundle_dir, defer_execution=True)[0]
+    context = CallRunnerContext(
+        job=job,
+        bundle_dir=bundle_dir,
+        work_directory=tmp_path,
+        evidence_seam=None,
+        target_provider_secret_values={},
+        simulator_provider_secret_values={},
+        attempt_number=1,
+        source_directory=tmp_path,
+        usage_reporter=None,
+        stop_requested=lambda: False,
+    )
+
+    class _ClosableClient:
+        def __init__(self, *, sleep_s: float = 0.0, reply: str = "{}") -> None:
+            self.sleep_s = sleep_s
+            self.reply = reply
+            self.closed = 0
+
+            async def _create(**_kwargs: Any) -> Any:
+                if self.sleep_s > 0:
+                    await asyncio.sleep(self.sleep_s)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=_FakeMessage(content=self.reply))],
+                    usage=SimpleNamespace(prompt_tokens=5, completion_tokens=5),
+                )
+
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=_create))
+
+        async def close(self) -> None:
+            self.closed += 1
+
+    # 2a. Slow client hits wall-clock scenario timeout and still closes cleanly
+    slow_client = _ClosableClient(sleep_s=5.0)
+    slow_runner = MaterializedSuiteRunner(
+        bundle_dir=bundle_dir,
+        adapter=_FakeOutbound(),
+        context=context,
+        client_factory=lambda: slow_client,
+        scenario_timeout_s=0.05,
+    )
+    timeout_receipt = asyncio.run(slow_runner.run_scenario(scenario))
+    assert slow_client.closed == 1
+    assert timeout_receipt.status == "errored"
+    assert timeout_receipt.failure is not None
+    assert timeout_receipt.failure.domain == "infrastructure"
+    assert timeout_receipt.failure.code == "call_failed"
+
+    # 2b. Normal execution closes client AND verifier exception strips raw str(exc) (INV-2)
+    fast_client = _ClosableClient(reply='{"total": "SECRET_GT_999888"}')
+
+    def _boom_verifier(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("unexpected mismatch on SECRET_GT_999888")
+
+    monkeypatch.setattr(mr, "grade_materialized_response", _boom_verifier)
+    fast_runner = MaterializedSuiteRunner(
+        bundle_dir=bundle_dir,
+        adapter=_FakeOutbound(),
+        context=context,
+        client_factory=lambda: fast_client,
+    )
+    ver_receipt = asyncio.run(fast_runner.run_scenario(scenario))
+    assert fast_client.closed == 1
+    assert ver_receipt.status == "errored"
+    assert ver_receipt.failure is not None
+    assert ver_receipt.failure.domain == "environment"
+    assert ver_receipt.failure.code == "verifier_failed"
+    assert ver_receipt.reason == "document_fields.v1: verifier_exception (RuntimeError)"
+    assert "SECRET_GT_999888" not in (ver_receipt.reason or "")
+    assert "SECRET_GT_999888" not in ver_receipt.failure.message
+
+

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import re
@@ -58,8 +59,9 @@ from .corpora.verdict import (
     ocr_cer_verifier,
     resolve_verifier,
 )
-from .hosted_agent import AgentSpec, _client as _default_openai_client
+from .hosted_agent import AgentSpec
 from .hosted_scheduler import (
+    CallAborted,
     CallSummary,
     Evaluation,
     ReceiptFailure,
@@ -69,6 +71,7 @@ from .hosted_scheduler import (
 )
 from .job import FailureDomain, HarnessStage
 from .outbound import ArtifactKind, format_rfc3339_millis
+from .releases import HOSTED_AGENT
 from .run.conversation import Exchange, Transcript
 from .terminal_verdict import Decision, Status
 from .usage import simulator_funding
@@ -94,7 +97,68 @@ _AUDIO_FORMAT_BY_MIME: dict[str, str] = {
 _MAX_WORDLE_TOOL_ROUNDS = 12
 _MAX_DISCRETE_EVENT_TOOL_ROUNDS = 30
 _PASS_SCORE_THRESHOLD_DISCRETE = 0.5
+_DEFAULT_CLIENT_TIMEOUT_S = 120.0
+_DEFAULT_CLIENT_MAX_RETRIES = 2
+_DEFAULT_SCENARIO_TIMEOUT_S = 300.0
 _VERIFIER_SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+_CARD_LABEL_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:\*\*|__|\*|_)\s*)?"
+    r"(?:the\s+)?"
+    r"(?:(?:final|exact|my)\s+)?"
+    r"(?:answer|solution|expression|result|final)"
+    r"\s*(?::\s*(?:\*\*|__|\*|_)|(?:\*\*|__|\*|_)?\s*[:=\-])\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def _default_openai_client() -> Any:
+    """Build a bounded AsyncOpenAI client routed through Agent Command Center."""
+    from openai import AsyncOpenAI  # noqa: PLC0415
+
+    from fi.agentcc import gateway  # noqa: PLC0415
+
+    configured = gateway()
+    if configured is None:
+        raise CallAborted(
+            "hosted_agent_model_unavailable: AGENTCC_API_KEY is not set",
+            code="hosted_agent_model_unavailable",
+        )
+    return AsyncOpenAI(
+        base_url=configured.openai_base_url,
+        api_key=configured.api_key,
+        timeout=_DEFAULT_CLIENT_TIMEOUT_S,
+        max_retries=_DEFAULT_CLIENT_MAX_RETRIES,
+    )
+
+
+async def _close_client(client: Any) -> None:
+    """Close an async/sync OpenAI client cleanly without masking prior exceptions."""
+    close_fn = getattr(client, "close", None) or getattr(client, "aclose", None)
+    if not callable(close_fn):
+        return
+    try:
+        maybe_coro = close_fn()
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
+    except Exception:  # noqa: BLE001
+        logger.debug("materialized runner client close failed", exc_info=True)
+
+
+def _parse_tool_arguments(raw_args: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse tool-call arguments strictly into a JSON object (dict)."""
+    if raw_args is None or raw_args == "":
+        return {}, None
+    if isinstance(raw_args, Mapping):
+        return dict(raw_args), None
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+        except ValueError:
+            return None, "arguments must be valid JSON"
+        if not isinstance(parsed, dict):
+            return None, "arguments must be a JSON object"
+        return parsed, None
+    return None, "arguments must be a JSON object"
 
 
 def is_materialized_bundle(bundle_dir: Path) -> bool:
@@ -353,26 +417,49 @@ def _looks_like_card_expr(candidate: str) -> bool:
     )
 
 
+def _strip_card_candidate_wrappers(candidate: str) -> str:
+    """Remove leading Markdown list/label prefixes and outer emphasis wrappers."""
+    s = str(candidate or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^\s*(?:[-*•>]\s+)+", "", s)
+    for _ in range(2):
+        updated = _CARD_LABEL_PREFIX_RE.sub("", s).strip()
+        if updated == s:
+            break
+        s = updated
+    for delim in ("**", "__", "`"):
+        if len(s) > 2 * len(delim) and s.startswith(delim) and s.endswith(delim):
+            inner = s[len(delim) : -len(delim)].strip()
+            if delim not in inner:
+                s = inner
+    return s
+
+
 def _extract_card_expression(answer: str) -> str:
-    """Extract a clean arithmetic expression from prose/Markdown/LaTeX LLM responses."""
+    """Extract a clean arithmetic expression from prose/Markdown/LaTeX LLM responses.
+
+    Inside each priority tier, matches are checked in reverse order so final answers
+    win over earlier scratchpad work.
+    """
     raw = str(answer or "").strip()
     if not raw:
         return ""
 
     candidates: list[str] = []
-    for m in re.finditer(r"<answer>\s*(.*?)\s*</answer>", raw, flags=re.IGNORECASE | re.DOTALL):
-        candidates.append(m.group(1))
-    for m in re.finditer(r"\\boxed\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", raw):
-        candidates.append(m.group(1))
-    for pat in (r"\$\$(.*?)\$\$", r"\\\[(.*?)\\\]", r"\$([^$\n]+)\$"):
-        for m in re.finditer(pat, raw, flags=re.DOTALL):
-            candidates.append(m.group(1))
-    for pat in (
-        r"```(?:[a-zA-Z0-9_-]*)\n(.*?)```",
-        r"`([^`\n]+)`",
-        r"\*\*((?:(?!\*\*)[^\n])+?)\*\*",
-    ):
-        for m in re.finditer(pat, raw, flags=re.DOTALL):
+    tier_patterns: tuple[tuple[str, int], ...] = (
+        (r"<answer>\s*(.*?)\s*</answer>", re.IGNORECASE | re.DOTALL),
+        (r"\\boxed\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", 0),
+        (r"\$\$(.*?)\$\$", re.DOTALL),
+        (r"\\\[(.*?)\\\]", re.DOTALL),
+        (r"(?<!\$)\$(?!\$)([^$\n]+)(?<!\$)\$(?!\$)", 0),
+        (r"```(?:[a-zA-Z0-9_-]*)\n(.*?)```", re.DOTALL),
+        (r"`([^`\n]+)`", 0),
+        (r"\*\*((?:(?!\*\*)[^\n])+?)\*\*", 0),
+    )
+    for pat, flags in tier_patterns:
+        matches = list(re.finditer(pat, raw, flags=flags))
+        for m in reversed(matches):
             candidates.append(m.group(1))
     for line in reversed(raw.splitlines()):
         stripped = line.strip()
@@ -380,11 +467,12 @@ def _extract_card_expression(answer: str) -> str:
             candidates.append(stripped)
 
     for cand in candidates:
-        norm = _normalize_latex_arithmetic(cand)
+        cleaned = _strip_card_candidate_wrappers(cand)
+        norm = _normalize_latex_arithmetic(cleaned)
         if _looks_like_card_expr(norm):
             return norm
 
-    norm_full = _normalize_latex_arithmetic(raw)
+    norm_full = _normalize_latex_arithmetic(_strip_card_candidate_wrappers(raw))
     if _looks_like_card_expr(norm_full):
         return norm_full
     return raw
@@ -953,12 +1041,34 @@ async def _run_wordle_interactive(
         messages.append(msg.model_dump(exclude_none=True))
         for tc in tool_calls:
             fn_name = tc.function.name
-            raw_args = tc.function.arguments or "{}"
-            try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except ValueError:
-                args = {}
+            raw_args = tc.function.arguments
+            args, parse_err = _parse_tool_arguments(raw_args)
             call_at = time.time()
+            if parse_err is not None or args is None:
+                err_msg = (
+                    f"arguments must be a JSON object with a {WORDLE_WORD_LENGTH}-letter 'word' field"
+                    if fn_name == "guess"
+                    else f"invalid tool arguments: {parse_err}"
+                )
+                result_str = json.dumps({"error": err_msg})
+                calls.append(
+                    Call(
+                        name=fn_name,
+                        arguments={},
+                        result=result_str,
+                        ok=False,
+                        error=err_msg,
+                        at=call_at,
+                    )
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": result_str,
+                    }
+                )
+                continue
             if fn_name == "get_state":
                 result_obj = {
                     "word_length": WORDLE_WORD_LENGTH,
@@ -1168,14 +1278,33 @@ async def _run_discrete_event_interactive(
         messages.append(msg.model_dump(exclude_none=True))
         for tc in tool_calls:
             fn_name = tc.function.name
-            raw_args = tc.function.arguments or "{}"
-            try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except ValueError:
-                args = {}
+            raw_args = tc.function.arguments
+            args, parse_err = _parse_tool_arguments(raw_args)
             call_at = time.time()
             ok = True
             err_msg: str | None = None
+            if parse_err is not None or args is None:
+                ok = False
+                err_msg = f"invalid tool arguments: {parse_err}"
+                result_str = json.dumps({"error": err_msg})
+                calls.append(
+                    Call(
+                        name=fn_name,
+                        arguments={},
+                        result=result_str,
+                        ok=False,
+                        error=err_msg,
+                        at=call_at,
+                    )
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": result_str,
+                    }
+                )
+                continue
             try:
                 if isinstance(world, PortSimWorld) and fn_name != MESSAGE_TOOL:
                     world.planner_calls += 1
@@ -1309,11 +1438,21 @@ class MaterializedSuiteRunner:
         adapter: ArtifactUploader,
         context: CallRunnerContext,
         client_factory: Callable[[], Any] | None = None,
+        scenario_timeout_s: float = _DEFAULT_SCENARIO_TIMEOUT_S,
     ) -> None:
+        connector = str(
+            getattr(context.job.agent, "connector", "") or ""
+        ).strip().lower()
+        if connector != HOSTED_AGENT:
+            raise ValueError(
+                f"materialized_requires_hosted_agent: materialized suites require connector "
+                f"{HOSTED_AGENT!r}, got {connector!r}"
+            )
         self._bundle_dir = Path(bundle_dir)
         self._adapter = adapter
         self._context = context
         self._client_factory = client_factory or _default_openai_client
+        self._scenario_timeout_s = float(scenario_timeout_s)
         self._spec = AgentSpec.from_config(context.job.agent.config)
 
     async def run_scenario(
@@ -1353,57 +1492,23 @@ class MaterializedSuiteRunner:
         agent_tokens = 0
         failure_exc: Exception | None = None
 
-        try:
-            client = self._client_factory()
-        except Exception as exc:  # noqa: BLE001
-            code = getattr(exc, "code", None) or "hosted_agent_model_unavailable"
-            return self._errored_receipt(
-                scenario,
-                attempt=attempt,
-                domain=FailureDomain.INFRASTRUCTURE.value,
-                code=str(code),
-                message=str(exc),
-            )
-
+        # Load controller-owned bundle inputs (private oracle/puzzle state and media files)
+        # BEFORE invoking the agent so bundle/I/O corruption is classified as ENVIRONMENT,
+        # never blamed on AGENT.
+        gt_for_oracle: dict[str, Any] | None = None
+        user_content: str | list[dict[str, Any]] = prompt
+        transcript_user_text: str = prompt
         try:
             if verifier_id == "wordle_exact.v1":
                 gt_for_oracle = await asyncio.to_thread(
                     _load_private_ground_truth, self._bundle_dir, source_key
                 )
-                (
-                    final_answer,
-                    transcript,
-                    calls,
-                    procedural_state,
-                    agent_tokens,
-                ) = await _run_wordle_interactive(
-                    client=client,
-                    model=self._spec.model,
-                    instructions=self._spec.instructions,
-                    prompt=prompt,
-                    ground_truth=gt_for_oracle,
-                )
             elif verifier_id in ("portsim_berth.v1", "airops_recovery.v1"):
                 gt_for_oracle = await asyncio.to_thread(
                     _load_private_ground_truth, self._bundle_dir, source_key
                 )
-                sim_domain = (
-                    "airops" if verifier_id == "airops_recovery.v1" else "portsim"
-                )
-                (
-                    final_answer,
-                    transcript,
-                    calls,
-                    procedural_state,
-                    agent_tokens,
-                ) = await _run_discrete_event_interactive(
-                    client=client,
-                    model=self._spec.model,
-                    instructions=self._spec.instructions,
-                    prompt=prompt,
-                    sim_domain=sim_domain,
-                    ground_truth=gt_for_oracle,
-                )
+                if not isinstance(gt_for_oracle.get("world_init"), Mapping):
+                    raise ValueError(f"{verifier_id} ground truth missing world_init")
             else:
                 effective_prompt = prompt
                 if verifier_id in ("card_arithmetic.v1", "card_expression_verifier.v1"):
@@ -1417,12 +1522,13 @@ class MaterializedSuiteRunner:
                         int(c["rank"]) if isinstance(c, Mapping) else int(c)
                         for c in raw_cards
                     ]
-                    if target_val is not None and str(target_val) not in effective_prompt:
+                    if target_val is not None and card_ranks:
                         effective_prompt = (
                             f"{effective_prompt}\n\n"
                             f"Cards: {card_ranks}\n"
                             f"Target: {target_val}\n"
-                            "Return your final arithmetic expression inside <answer>...</answer>."
+                            "Return ONLY your final plain arithmetic expression using +, -, *, /, (, ) "
+                            "inside <answer>...</answer>."
                         )
                     elif "<answer>" not in effective_prompt.lower():
                         effective_prompt = (
@@ -1437,36 +1543,103 @@ class MaterializedSuiteRunner:
                     scenario_doc,
                     effective_prompt,
                 )
-                user_at = time.time()
-                response = await client.chat.completions.create(
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "materialized scenario %s controller bundle input load failed (%s)",
+                source_key,
+                type(exc).__name__,
+            )
+            return self._errored_receipt(
+                scenario,
+                attempt=attempt,
+                domain=FailureDomain.ENVIRONMENT.value,
+                code="scenario_entry_invalid",
+                message=f"{source_key}: controller bundle input error ({type(exc).__name__})",
+            )
+
+        try:
+            client = self._client_factory()
+        except Exception as exc:  # noqa: BLE001
+            code = getattr(exc, "code", None) or "hosted_agent_model_unavailable"
+            return self._errored_receipt(
+                scenario,
+                attempt=attempt,
+                domain=FailureDomain.INFRASTRUCTURE.value,
+                code=str(code),
+                message=str(exc),
+            )
+
+        async def _execute_agent() -> tuple[
+            str, Transcript, list[Call], dict[str, Any] | None, int
+        ]:
+            if verifier_id == "wordle_exact.v1":
+                assert gt_for_oracle is not None
+                return await _run_wordle_interactive(
+                    client=client,
                     model=self._spec.model,
-                    messages=[
-                        {"role": "system", "content": self._spec.instructions},
-                        {"role": "user", "content": user_content},
-                    ],
+                    instructions=self._spec.instructions,
+                    prompt=prompt,
+                    ground_truth=gt_for_oracle,
                 )
-                agent_at = time.time()
-                agent_tokens = _usage_tokens(response)
-                final_answer = _message_text(response.choices[0].message)
-                transcript = Transcript(
-                    exchanges=[
-                        Exchange(speaker="customer", text=transcript_user_text, at=user_at),
-                        Exchange(speaker="agent", text=final_answer, at=agent_at),
-                    ],
-                    ended="finished",
+            if verifier_id in ("portsim_berth.v1", "airops_recovery.v1"):
+                assert gt_for_oracle is not None
+                sim_domain = (
+                    "airops" if verifier_id == "airops_recovery.v1" else "portsim"
                 )
+                return await _run_discrete_event_interactive(
+                    client=client,
+                    model=self._spec.model,
+                    instructions=self._spec.instructions,
+                    prompt=prompt,
+                    sim_domain=sim_domain,
+                    ground_truth=gt_for_oracle,
+                )
+            user_at = time.time()
+            response = await client.chat.completions.create(
+                model=self._spec.model,
+                messages=[
+                    {"role": "system", "content": self._spec.instructions},
+                    {"role": "user", "content": user_content},
+                ],
+            )
+            agent_at = time.time()
+            tokens = _usage_tokens(response)
+            answer_text = _message_text(response.choices[0].message)
+            tr = Transcript(
+                exchanges=[
+                    Exchange(speaker="customer", text=transcript_user_text, at=user_at),
+                    Exchange(speaker="agent", text=answer_text, at=agent_at),
+                ],
+                ended="finished",
+            )
+            return answer_text, tr, [], None, tokens
+
+        try:
+            (
+                final_answer,
+                transcript,
+                calls,
+                procedural_state,
+                agent_tokens,
+            ) = await asyncio.wait_for(
+                _execute_agent(),
+                timeout=self._scenario_timeout_s,
+            )
         except Exception as exc:  # noqa: BLE001
             failure_exc = exc
         finally:
-            await _record_text_usage(
-                self._context.usage_reporter,
-                scenario_key=scenario.scenario_key,
-                started=started,
-                funding=funding,
-                transcript=transcript,
-                failure=failure_exc,
-                agent_tokens=agent_tokens,
-            )
+            try:
+                await _close_client(client)
+            finally:
+                await _record_text_usage(
+                    self._context.usage_reporter,
+                    scenario_key=scenario.scenario_key,
+                    started=started,
+                    funding=funding,
+                    transcript=transcript,
+                    failure=failure_exc,
+                    agent_tokens=agent_tokens,
+                )
 
         ended = datetime.now(timezone.utc)
         if failure_exc is not None:
@@ -1533,12 +1706,19 @@ class MaterializedSuiteRunner:
                 procedural_state=procedural_state,
             )
         except Exception as exc:  # noqa: BLE001
+            label = verifier_id or "materialized_verifier"
+            logger.warning(
+                "materialized scenario %s (%s) verifier raised %s",
+                source_key,
+                label,
+                type(exc).__name__,
+            )
             return self._errored_receipt(
                 scenario,
                 attempt=attempt,
                 domain=FailureDomain.ENVIRONMENT.value,
                 code="verifier_failed",
-                message=f"{source_key}: deterministic verifier failed: {type(exc).__name__}: {exc}",
+                message=f"{label}: verifier_exception ({type(exc).__name__})",
                 call_summary=call_summary,
             )
 
