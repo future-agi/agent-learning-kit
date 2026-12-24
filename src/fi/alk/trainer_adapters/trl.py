@@ -346,7 +346,8 @@ class FutureAgiEnvironment:
     _tool_name_map: Mapping[str, str] = {}
     _listed_tool_schemas: Mapping[str, Mapping[str, Any]] = {}
     _speech_tool: str | None = None
-    # The environment's brief for its agent, as the probe episode's tool listing served it; None when it has none.
+    # The environment's brief for its agent, as the probe episode's tool listing served it (one per class, see
+    # `environment_factory`); None when it has none.
     _agent_brief: str | None = None
     _terminal_tool: str | None = None
     _terminal_arg: str | None = None
@@ -784,6 +785,12 @@ def environment_factory(
     The probe's tool listing also carries the environment's ``agent_brief`` (the agent's role, the world's clock,
     its policy), which opens the default system prompt. With ``tools=`` nothing reads it: pass ``agent_brief=`` too
     ("" for none), or the model is told only how to use the tools.
+
+    The brief is read once, from the probe episode, and opens the prompt of every episode of this class. That is
+    the same text each episode's own listing serves as long as every task of the environment starts on the same
+    clock, which holds for every packaged environment (no scenario setup writes the ``clock`` table;
+    ``test_no_scenario_setup_moves_the_world_clock`` keeps it so). An environment whose tasks start on different
+    dates needs a ``system`` message per row instead.
 
     Weighted reward::
 

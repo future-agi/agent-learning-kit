@@ -4,6 +4,7 @@ under their IDs, documents them in its README's coverage map, and still seals.""
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -90,3 +91,20 @@ def test_renamed_scenarios_seal(tmp_path: Path) -> None:
     sealed = json.loads((tmp_path / "suite" / "suite.json").read_text(encoding="utf-8"))
     keys = {entry["key"] for entry in sealed["scenarios"]}
     assert {f"v16-s{case:02d}" for case in range(1, 6)} <= {key[:7] for key in keys}
+
+
+_CLOCK_WRITE = re.compile(r"""["']clock["']|\b(?:update|into|from)\s+clock\b""", re.IGNORECASE)
+
+
+def test_no_scenario_setup_moves_the_world_clock() -> None:
+    """The trainer adapter reads an environment's agent brief, with the world's date, once per environment
+    (`trl.environment_factory`), while the sandbox serves it per episode. The two agree only while every task of
+    an environment starts on the same clock, so a scenario setup that writes the `clock` table fails here."""
+    assert _CLOCK_WRITE.search('world.put("clock", {"now": "2027-01-01T00:00:00Z"})')
+    assert _CLOCK_WRITE.search("world.store.apply(\"UPDATE clock SET now = '2027-01-01T00:00:00Z'\")")
+    assert not _CLOCK_WRITE.search("# on 1 November the clocks go back; 'clock_in' rows")
+    root = Path(environments.__file__).parent
+    setups = sorted(root.glob("*/suite/scenarios/*/setup.py"))
+    assert len(setups) > 1000
+    moved = [str(one.relative_to(root)) for one in setups if _CLOCK_WRITE.search(one.read_text(encoding="utf-8"))]
+    assert moved == []

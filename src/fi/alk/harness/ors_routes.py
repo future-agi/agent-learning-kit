@@ -532,7 +532,8 @@ def ors_router(
             terminal=seen.terminal or _terminal_for(environment),
         )
         brief = getattr(releases, "agent_brief", None)
-        if "format" in listing and callable(brief) and (text := brief(environment, episode)):
+        provider_shape = (format or "ors").strip().lower() != "ors"
+        if provider_shape and callable(brief) and (text := brief(environment, episode)):
             listing["agent_brief"] = text
         return listing
 

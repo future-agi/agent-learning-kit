@@ -24,6 +24,7 @@ from typing import Any
 
 from fi.alk.harness.releases import (
     AGENT_BRIEF,
+    load_agent_brief,
     ATTACHED,
     POLICY,
     POLICY_TABLE,
@@ -61,6 +62,7 @@ def build_environment(here: Path, destination: Path) -> str:
     if (here / SAMPLE_AGENT).is_file():
         # Sealed with the release, so a trainer that drives episodes itself is served the same brief the sample agent has.
         shutil.copyfile(here / SAMPLE_AGENT, destination / AGENT_BRIEF)
+        load_agent_brief(destination)  # an unreadable or oversized brief never becomes a release
     if (here / SERVERS).is_file():
         shutil.copyfile(here / SERVERS, destination / SERVERS)
     if (here / ATTACHED).is_dir():

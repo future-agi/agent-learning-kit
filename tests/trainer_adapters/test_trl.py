@@ -1792,7 +1792,7 @@ def test_trl_run_nograd_parity_check_rejects_too_few_graded_even_when_rate_match
 def test_trl_default_system_prompt_leads_with_the_environments_agent_brief() -> None:
     """The listing's `agent_brief` (the agent's role, the world's clock, its policy) opens the default system prompt;
     an environment that serves none keeps the generic line. A model given only the generic line cannot know the
-    world's date: in round-2 training (24 Dec) 22 of 46 clinic episodes that passed a date used the wrong year."""
+    world's date: in one training run 22 of 46 clinic episodes that passed a date used the wrong year."""
     from fi.alk.trainer_adapters.trl import _default_system_prompt, _with_default_system_prompt
 
     brief = "You are the clinic front desk. It is Monday 26 October 2026. Verify the patient first."
@@ -2502,4 +2502,19 @@ def test_a_dropped_episode_logs_why(caplog: pytest.LogCaptureFixture) -> None:
     assert (
         "episode dropped (sandbox_unavailable): TrainerError: sandbox busy"
         in caplog.text
+    )
+
+
+def test_the_generic_prompt_lines_are_the_ones_the_platform_evaluation_uses() -> None:
+    """A checkpoint is evaluated on the platform under the prompt it trained on only while both sides build it
+    from the same words. The platform pins the same two strings in its own test; change them together."""
+    import fi.alk.trainer_adapters.trl as alk_trl
+    from fi.alk import trainer as sdk
+
+    assert alk_trl.DEFAULT_EVAL_SYSTEM_PROMPT == (
+        "You are an agent helping a customer. Use the tools to act. {speech_line}"
+        "When the conversation is over, call {terminal}."
+    )
+    assert sdk.CORPUS_SYSTEM_PROMPT == (
+        "Follow the instructions in the prompt carefully and provide your final answer directly."
     )
