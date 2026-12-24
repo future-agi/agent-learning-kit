@@ -13,6 +13,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,
   closed with the date and time of that episode's world. Absent when the environment has no brief; the `ors`
   shape is unchanged. Packaged environments get new digests and need a re-seal.
+- Open the TRL default system prompt with the environment's agent brief (`fi.alk.trainer_adapters.trl`):
+  `environment_factory` reads `agent_brief` from the probe episode's listing and puts it before the generic
+  tool-use lines. With `tools=`, pass `agent_brief=` too ("" for none); a row with its own `system` message is
+  left as it is.
 - Wire read `*_PORT` env aliases to per-world port placeholders (`fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.scenario_tools`, `fi.alk.harness.input_requests`): non-LiveKit control `*_PORT`
   variables equal to the contract port without a remote or malformed `*_HOST`/`*_URL` peer now resolve
