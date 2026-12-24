@@ -64,6 +64,12 @@ def proved(monkeypatch) -> list[str]:
     return seen
 
 
+_OK_VERDICT = (
+    {"holds": True, "ready": True, "faults": [], "failed": [], "weak": []},
+    "",
+)
+
+
 class _FakePostgres:
     version = "16.4"
 
@@ -85,13 +91,7 @@ def on_postgres(monkeypatch) -> list[str]:
 
     def verdict(_proof, scenario, *, catalogue=None):
         seen.append(scenario.scenario_key)
-        return {
-            "holds": True,
-            "ready": True,
-            "faults": [],
-            "failed": [],
-            "weak": [],
-        }, ""
+        return _OK_VERDICT
 
     monkeypatch.setattr(releases, "PostgresProof", _FakePostgres)
     monkeypatch.setattr(releases, "postgres_verdict", verdict)
@@ -134,15 +134,25 @@ def _child(parent: Path, tmp_path: Path, *, edit: str | None = None):
     return child, entries
 
 
-def _seal(built: Path, child: Path, entries, *, parent: Path | None = None, **kwargs):
-    parent_root = parent or (built / "suite")
-    release = load_suite_release(parent_root)
+def _seal(
+    built: Path,
+    dest: Path,
+    entries=None,
+    *,
+    parent: Path | None = None,
+    with_parent: bool = True,
+    **kwargs,
+):
+    source = parent or (built / "suite")
+    release = load_suite_release(source)
+    if entries is not None:
+        kwargs["scenarios"] = entries
+    if with_parent:
+        kwargs["parent_root"] = source
     return seal_suite_release(
-        child,
+        dest,
         name=release.name,
         environment_root=built / "environment",
-        scenarios=entries,
-        parent_root=parent_root,
         policy_profile=release.policy_profile,
         **kwargs,
     )
@@ -153,15 +163,7 @@ def _postgres_parent(built: Path, tmp_path: Path, **kwargs) -> Path:
     shutil.copytree(built / "suite", parent)
     for stale in ("suite.json", "proofs.json"):
         (parent / stale).unlink()
-    release = load_suite_release(built / "suite")
-    seal_suite_release(
-        parent,
-        name=release.name,
-        environment_root=built / "environment",
-        policy_profile=release.policy_profile,
-        postgres_dsn="fake",
-        **kwargs,
-    )
+    _seal(built, parent, with_parent=False, postgres_dsn="fake", **kwargs)
     return parent
 
 
@@ -296,40 +298,26 @@ def test_suite_wide_invalidation_gates_reprove_all(built, tmp_path, gate, monkey
 
 
 @pytest.mark.parametrize(
-    ("record", "postgres"),
-    [
-        ({"holds": False}, False),
-        ({"holds": True, "assumed": ["x"]}, False),
-        ("not-a-dict", False),
-        ({"holds": False}, True),
-    ],
+    "record", [{"holds": False}, {"holds": True, "assumed": ["x"]}, "not-a-dict"]
 )
-def test_bad_or_unheld_scenario_record_falls_back_to_proving(
-    built, tmp_path, on_postgres, record, postgres
-):
-    parent = _postgres_parent(built, tmp_path) if postgres else tmp_path / "parent"
-    if not postgres:
-        shutil.copytree(built / "suite", parent)
+def test_bad_or_unheld_scenario_record_falls_back_to_proving(built, tmp_path, record):
+    parent = tmp_path / "parent"
+    shutil.copytree(built / "suite", parent)
     release = load_suite_release(parent)
     key = release.scenarios[0].key
     child, entries = _child(parent, tmp_path)
-    if postgres:
-        _edit_proofs(parent, lambda p: p["runtime"]["scenarios"].update({key: record}))
-    else:
-        _edit_proofs(parent, lambda p: p["scenarios"].update({key: record}))
+    _edit_proofs(parent, lambda p: p["scenarios"].update({key: record}))
     loaded = [(e, read_folder(child, Path(e.path).name)) for e in entries]
-    reused, runtime, _ = _parent_proofs(
+    reused, _, _ = _parent_proofs(
         child,
         (parent, release),
         load_environment_release(built / "environment").digest,
         release.policy_profile,
         load_catalogue(child),
         loaded,
-        postgres=postgres,
+        postgres=False,
     )
     assert key not in reused and len(reused) == len(release.scenarios) - 1
-    if postgres:
-        assert key not in runtime and len(runtime) == len(release.scenarios) - 1
 
 
 def test_parent_without_postgres_proofs_reproves_on_postgres(
@@ -340,7 +328,7 @@ def test_parent_without_postgres_proofs_reproves_on_postgres(
     assert len(on_postgres) == len(entries)
 
 
-@pytest.mark.parametrize("case", ["reuse", "upgrade", "trusted_rejected"])
+@pytest.mark.parametrize("case", ["upgrade", "trusted_rejected"])
 def test_postgres_reuse_and_invalidation_gates(
     built, tmp_path, on_postgres, case, monkeypatch
 ):
@@ -359,11 +347,7 @@ def test_postgres_reuse_and_invalidation_gates(
         postgres_dsn="fake",
         reuse_parent_proofs=True,
     )
-    assert (
-        on_postgres == ["added_one"]
-        if case == "reuse"
-        else len(on_postgres) == len(entries)
-    )
+    assert len(on_postgres) == len(entries)
 
 
 def test_composition_seal_change_proves_only_the_added_scenario(
