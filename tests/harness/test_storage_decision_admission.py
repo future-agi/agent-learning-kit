@@ -825,3 +825,386 @@ def test_adk_run_and_eval_refused_at_contract_save(tmp_path, command, include_in
     assert "adk-interactive-cli-unsupported" in text
     assert "adk api_server" in text
     assert not (out / "contract.json").exists()
+
+
+def test_callable_accepted_with_explicit_interface_entrypoint_and_empty_command(
+    tmp_path,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text(
+        "def setup_tracing():\n    pass\n\n"
+        "setup_tracing()\n\n"
+        "def run_agent(message: str) -> str:\n"
+        "    return f'echo:{message}'\n",
+        encoding="utf-8",
+    )
+    (source / "star_mod.py").write_text("from agent import *\n", encoding="utf-8")
+    (source / "dyn_mod.py").write_text(
+        "def __getattr__(name):\n    return lambda msg: msg\n", encoding="utf-8"
+    )
+    (source / "backend").mkdir()
+    (source / "backend" / "svc.py").write_text(
+        "def run_agent(message: str) -> str:\n    return message\n", encoding="utf-8"
+    )
+
+    # 1. Explicit entrypoint + execution='auto' + command=[] succeeds
+    ok = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={
+                "execution": "auto",
+                "command": [],
+                "interface": {
+                    "kind": "callable",
+                    "protocol": "fi.alk",
+                    "entrypoint": "agent:run_agent",
+                },
+            },
+        ),
+        tmp_path / "out_ok",
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert not ok.get("is_error"), ok["content"][0]["text"]
+
+    # 2. Wildcard re-export and __getattr__ modules accepted
+    for mod in ("star_mod:run_agent", "dyn_mod:dynamic_fn"):
+        res = accept_contract(
+            payload(
+                data_store={"kind": "none"},
+                runtime={
+                    "execution": "auto",
+                    "command": [],
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "entrypoint": mod,
+                    },
+                },
+            ),
+            tmp_path / f"out_{mod.replace(':', '_')}",
+            source_root=source,
+            require_setup_contract=True,
+        )
+        assert not res.get("is_error"), res["content"][0]["text"]
+
+    # 3. Backward-compatible execution='native' + non-empty command + explicit entrypoint accepted
+    ok_native = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={
+                "execution": "native",
+                "command": ["python", "agent.py"],
+                "interface": {
+                    "kind": "callable",
+                    "protocol": "fi.alk",
+                    "entrypoint": "agent:run_agent",
+                },
+            },
+        ),
+        tmp_path / "out_native",
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert not ok_native.get("is_error"), ok_native["content"][0]["text"]
+
+    # 4. Rejects non-existent symbol or module
+    for bad_ep in ("agent:does_not_exist", "missing_mod:run_agent"):
+        bad = accept_contract(
+            payload(
+                data_store={"kind": "none"},
+                runtime={
+                    "execution": "auto",
+                    "command": [],
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "entrypoint": bad_ep,
+                    },
+                },
+            ),
+            tmp_path / f"out_bad_{bad_ep.replace(':', '_')}",
+            source_root=source,
+            require_setup_contract=True,
+        )
+        assert bad.get("is_error")
+        assert "callable-entrypoint-invalid" in bad["content"][0]["text"]
+
+    # 5. Rejects workdir='backend' without subfolder (matches bundle import root at repo root)
+    bad_wd = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={
+                "execution": "auto",
+                "workdir": "backend",
+                "command": [],
+                "interface": {
+                    "kind": "callable",
+                    "protocol": "fi.alk",
+                    "entrypoint": "svc:run_agent",
+                },
+            },
+        ),
+        tmp_path / "out_bad_wd",
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert bad_wd.get("is_error")
+    assert "callable-entrypoint-invalid" in bad_wd["content"][0]["text"]
+
+    # 6. Rejects execution='compose', non-empty dockerfile, and execution='auto' with docker-compose.yml
+    (source / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+    bad_df = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={
+                "execution": "auto",
+                "dockerfile": "Dockerfile",
+                "command": [],
+                "interface": {
+                    "kind": "callable",
+                    "protocol": "fi.alk",
+                    "entrypoint": "agent:run_agent",
+                },
+            },
+        ),
+        tmp_path / "out_bad_df",
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert bad_df.get("is_error")
+    assert "callable-entrypoint-invalid" in bad_df["content"][0]["text"]
+
+    (source / "docker-compose.yml").write_text(
+        "services:\n  agent:\n    build: .\n", encoding="utf-8"
+    )
+    for rt_override in (
+        {"execution": "compose", "compose_file": "docker-compose.yml", "service": "agent"},
+        {"execution": "auto"},
+    ):
+        bad_topo = accept_contract(
+            payload(
+                data_store={"kind": "none"},
+                runtime={
+                    **rt_override,
+                    "command": [],
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "entrypoint": "agent:run_agent",
+                    },
+                },
+            ),
+            tmp_path / f"out_bad_topo_{rt_override['execution']}",
+            source_root=source,
+            require_setup_contract=True,
+        )
+        assert bad_topo.get("is_error")
+        assert "callable-entrypoint-invalid" in bad_topo["content"][0]["text"]
+
+
+def test_command_rejected_at_save_contract_for_callable_only_python_module(tmp_path):
+    rejected_sources = {
+        "setup_tracing": (
+            "def setup_tracing():\n    pass\n\n"
+            "setup_tracing()\n\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+        ),
+        "otel_instrumentor": (
+            "from openinference import OpenAIInstrumentor\n"
+            "from opentelemetry import trace\n"
+            "import logging\n\n"
+            "tp = object()\n"
+            "trace.set_tracer_provider(tp)\n"
+            "tp.add_span_processor(object())\n"
+            "logging.getLogger().setLevel('INFO')\n"
+            "OpenAIInstrumentor().instrument(tracer_provider=tp)\n\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+        ),
+        "nest_asyncio": (
+            "import nest_asyncio\n"
+            "nest_asyncio.apply()\n\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+        ),
+        "direct_print": (
+            "print('Store loaded')\n\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+        ),
+        "openai_ctor_and_register": (
+            "import os\n"
+            "import logging\n"
+            "from openai import OpenAI\n"
+            "from fi_instrumentation import register\n\n"
+            "API_KEY = os.getenv('OPENAI_API_KEY')\n"
+            "logger = logging.getLogger(__name__)\n"
+            "client = OpenAI()\n"
+            "tracer_provider = register(project_name='travel')\n\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+        ),
+    }
+    for case_name, code in rejected_sources.items():
+        src = tmp_path / f"rej_{case_name}"
+        src.mkdir()
+        (src / "agent.py").write_text(code, encoding="utf-8")
+        res = accept_contract(
+            payload(
+                data_store={"kind": "none"},
+                runtime={
+                    "execution": "native",
+                    "command": ["python", "agent.py"],
+                    "interface": {
+                        "kind": "command",
+                        "protocol": "fi.alk",
+                        "command_input": {"mode": "stdin_text"},
+                    },
+                },
+            ),
+            tmp_path / f"out_rej_{case_name}",
+            source_root=src,
+            require_setup_contract=True,
+        )
+        assert res.get("is_error"), case_name
+        text = res["content"][0]["text"]
+        assert "command-entrypoint-not-cli" in text, case_name
+        assert "agent:run_agent" in text, case_name
+
+    allowed_sources = {
+        "main_guard": (
+            "def run_agent(message: str) -> str:\n    return message\n"
+            "if __name__ == '__main__':\n    print(run_agent('hi'))\n"
+        ),
+        "sys_stdin": (
+            "import sys\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+            "print(run_agent(sys.stdin.read()))\n"
+        ),
+        "open_fd0": (
+            "def run_agent(message: str) -> str:\n    return message\n"
+            "print(run_agent(open(0).read()))\n"
+        ),
+        "dev_stdin": (
+            "def run_agent(message: str) -> str:\n    return message\n"
+            "print(run_agent(open('/dev/stdin').read()))\n"
+        ),
+        "os_read_fd0": (
+            "import os\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+            "print(run_agent(os.read(0, 4096).decode()))\n"
+        ),
+        "argparse_cli": (
+            "import argparse\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+            "argparse.ArgumentParser()\n"
+        ),
+        "fileinput_cli": (
+            "import fileinput\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+        ),
+        "thin_wrapper": (
+            "from app.cli import chat_loop\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+            "chat_loop()\n"
+        ),
+        "nested_prompt_reader": (
+            "def read_prompt():\n    return input()\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+            "print(run_agent(read_prompt()))\n"
+        ),
+        "synthetic_no_callable": "print('ready')\n",
+        "assigned_imported_reader": (
+            "from app.io import read_message\n"
+            "def respond(msg):\n    return msg\n"
+            "msg = read_message()\n"
+            "print(respond(msg))\n"
+        ),
+        "for_loop_imported_reader": (
+            "from app.io import read_lines\n"
+            "def respond(msg):\n    return msg\n"
+            "for line in read_lines():\n    print(line)\n"
+        ),
+        "with_imported_session": (
+            "from app.cli import session\n"
+            "def respond(msg):\n    return msg\n"
+            "with session():\n    pass\n"
+        ),
+        "compound_main_guard": (
+            "def run_agent(message: str) -> str:\n    return message\n"
+            "if __name__ == '__main__' and True:\n    print('ok')\n"
+        ),
+        "aliased_sys_stdin": (
+            "import sys as _sys\n"
+            "def run_agent(message: str) -> str:\n    return message\n"
+            "data = _sys.stdin.read()\n"
+        ),
+        "private_local_runner": (
+            "from app.io import read_stdin_json, write_stdout\n"
+            "def respond(message):\n    return message\n"
+            "def _run():\n    write_stdout(respond(read_stdin_json()))\n"
+            "_run()\n"
+        ),
+        "zero_arg_public_runner": (
+            "from app.io import read_stdin_json\n"
+            "def respond(message):\n    return message\n"
+            "def run_cli():\n    print(respond(read_stdin_json()))\n"
+            "run_cli()\n"
+        ),
+        "module_bound_object_method": (
+            "from app.bot import ChatBot\n"
+            "def respond(message):\n    return message\n"
+            "bot = ChatBot(respond)\n"
+            "bot.interact()\n"
+        ),
+    }
+    for case_name, code in allowed_sources.items():
+        src = tmp_path / f"ok_{case_name}"
+        src.mkdir()
+        (src / "agent.py").write_text(code, encoding="utf-8")
+        res = accept_contract(
+            payload(
+                data_store={"kind": "none"},
+                runtime={
+                    "execution": "native",
+                    "command": ["python", "agent.py"],
+                    "interface": {
+                        "kind": "command",
+                        "protocol": "fi.alk",
+                        "command_input": {"mode": "stdin_text"},
+                    },
+                },
+            ),
+            tmp_path / f"out_ok_{case_name}",
+            source_root=src,
+            require_setup_contract=True,
+        )
+        assert not res.get("is_error"), f"{case_name}: {res['content'][0]['text']}"
+
+    # Console script from [project.scripts] is never rejected
+    src_script = tmp_path / "ok_console_script"
+    src_script.mkdir()
+    (src_script / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        '[project.scripts]\ndemo-cli = "agent:run_agent"\n',
+        encoding="utf-8",
+    )
+    (src_script / "agent.py").write_text(
+        "def run_agent(message: str) -> str:\n    return message\n", encoding="utf-8"
+    )
+    res_script = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={
+                "execution": "native",
+                "command": ["demo-cli"],
+                "interface": {
+                    "kind": "command",
+                    "protocol": "fi.alk",
+                    "command_input": {"mode": "stdin_text"},
+                },
+            },
+        ),
+        tmp_path / "out_ok_script",
+        source_root=src_script,
+        require_setup_contract=True,
+    )
+    assert not res_script.get("is_error"), res_script["content"][0]["text"]

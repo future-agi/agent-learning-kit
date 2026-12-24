@@ -984,3 +984,186 @@ def test_local_empty_source_with_business_tables_does_not_skip_invariant_review(
         asyncio.run(subject.author_invariants(source, out, world))
     assert called is True
 
+
+def test_author_invariants_retries_full_review_with_feedback_when_cached_batches_yield_zero_checks(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text(
+        "SEED_ORDER = ('ord-bad-seed', 'unverified-seed')\n"
+        "def query_orders():\n"
+        "    return 'SELECT id, note FROM orders WHERE status IS NULL'\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "authoring"
+    sc_dir = out / "scenarios" / "s1"
+    sc_dir.mkdir(parents=True)
+    (sc_dir / "scenario.json").write_text(json.dumps({"name": "s1"}), encoding="utf-8")
+    (out / "contract.json").write_text(
+        json.dumps({"agent": "demo", "modality": "chat", "tools": [{"name": "t"}]}),
+        encoding="utf-8",
+    )
+    world_key = subject.world_digest(out)
+    sc_hash = subject.scenario_digest(sc_dir)
+    # Pre-populate BATCHES with a world_key batch whose check is violated by submitted seed data
+    # AND an unrelated world's batch (which must be preserved on purge).
+    cached_check = subject.validate_evidence(
+        {
+            "name": "order_status_not_null",
+            "violations_sql": "SELECT id, note FROM orders WHERE status IS NULL",
+            "scenarios": [],
+            "evidence": [
+                {
+                    "path": "app.py",
+                    "quote": "SELECT id, note FROM orders WHERE status IS NULL",
+                }
+            ],
+        },
+        subject.source_files(source),
+    )
+    (out / subject.BATCHES).parent.mkdir(parents=True, exist_ok=True)
+    (out / subject.BATCHES).write_text(
+        json.dumps(
+            [
+                {
+                    "world": world_key,
+                    "session": "stale",
+                    "scenarios": {"s1": sc_hash},
+                    "checks": [cached_check],
+                    "probes": [],
+                },
+                {
+                    "world": "other-world-digest",
+                    "session": "keep",
+                    "scenarios": {},
+                    "checks": [],
+                    "probes": [],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeWorld:
+        def state(self):
+            return {"orders": [{"id": "ord-bad-seed", "status": None}]}
+
+        def query(self, sql: str):
+            if "status IS NULL" in sql:
+                return [{"id": "ord-bad-seed", "note": "unverified-seed"}]
+            return []
+
+    calls: list[dict] = []
+
+    async def _fake_review(
+        files, scenarios, world, services, *, world_key, known=(), retry_feedback=""
+    ):
+        calls.append(
+            {
+                "scenarios": sorted(scenarios),
+                "known": list(known),
+                "retry_feedback": retry_feedback,
+            }
+        )
+        if not retry_feedback:
+            return {"world": world_key, "session": "s0", "scenarios": {}, "checks": [], "probes": []}
+        return {
+            "world": world_key,
+            "session": "s1",
+            "scenarios": {"s1": sc_hash},
+            "checks": [
+                {
+                    "name": "order_id_present",
+                    "violations_sql": "SELECT id FROM orders WHERE id IS NULL",
+                    "scenarios": ["s1"],
+                    "evidence": [{"path": "app.py", "quote": "def query_orders():"}],
+                }
+            ],
+            "probes": [],
+        }
+
+    # Test both first-share and parallel-share propagation by setting share size to 1 with 2 scenarios.
+    sc2_dir = out / "scenarios" / "s2"
+    sc2_dir.mkdir(parents=True)
+    (sc2_dir / "scenario.json").write_text(json.dumps({"name": "s2"}), encoding="utf-8")
+    monkeypatch.setenv("ALK_INVARIANT_REVIEW_SHARE", "1")
+    monkeypatch.setattr(subject, "_review", _fake_review)
+
+    checks = asyncio.run(subject.author_invariants(source, out, _FakeWorld()))
+    assert len(checks) == 1
+    assert checks[0]["name"] == "order_id_present"
+    # Cached world_key batch was purged while other-world-digest remained.
+    remaining_batches = json.loads((out / subject.BATCHES).read_text(encoding="utf-8"))
+    assert [b["world"] for b in remaining_batches] == ["other-world-digest"]
+    # Retry calls covered BOTH shares (first share and parallel share) with retry_feedback naming dropped check.
+    retry_calls = [c for c in calls if c["retry_feedback"]]
+    assert len(retry_calls) == 2
+    assert all("order_status_not_null" in c["retry_feedback"] for c in retry_calls)
+    assert sorted(s for c in retry_calls for s in c["scenarios"]) == ["s1", "s2"]
+
+
+def test_review_session_appends_retry_feedback_to_prompt(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    app = source / "app.py"
+    app.write_text("x = 1\n", encoding="utf-8")
+    captured_prompts: list[str] = []
+
+    class _FakeStage:
+        def __init__(self, spec, *, name=""):
+            captured_prompts.append(spec.system_prompt)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return None
+
+        async def say(self, _msg):
+            return None
+
+    monkeypatch.setattr(subject, "Stage", _FakeStage)
+    asyncio.run(
+        subject._review_session(
+            {"app.py": app},
+            {},
+            SimpleNamespace(),
+            {},
+            retry_feedback="Prior universal checks were violated by seed data.",
+        )
+    )
+    assert len(captured_prompts) == 1
+    assert "Retry feedback from prior attempt:" in captured_prompts[0]
+    assert "Prior universal checks were violated by seed data." in captured_prompts[0]
+
+
+def test_author_invariants_raises_typed_value_error_after_single_retry(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text("x = 1\n", encoding="utf-8")
+    out = tmp_path / "authoring"
+    sc_dir = out / "scenarios" / "s1"
+    sc_dir.mkdir(parents=True)
+    (sc_dir / "scenario.json").write_text(json.dumps({"name": "s1"}), encoding="utf-8")
+    (out / "contract.json").write_text(
+        json.dumps({"agent": "demo", "modality": "chat", "tools": [{"name": "t"}]}),
+        encoding="utf-8",
+    )
+    world = SimpleNamespace(state=lambda: {"orders": [{"id": "1"}]})
+    attempts = 0
+
+    async def _always_empty(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        return []
+
+    monkeypatch.setattr(subject, "review_missing", _always_empty)
+    with pytest.raises(subject.SourceInvariantReviewEmptyError) as exc_info:
+        asyncio.run(subject.author_invariants(source, out, world))
+    assert isinstance(exc_info.value, ValueError)
+    assert "declared no executable check" in str(exc_info.value)
+    assert attempts == 2
+

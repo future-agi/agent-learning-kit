@@ -14181,6 +14181,40 @@ def test_the_tool_trace_is_read_from_the_process_that_writes_it(tmp_path: Path, 
     assert "tool_spans_join" not in metadata
 
 
+def _traced_agent(body: dict[str, Any]) -> dict[str, Any]:
+    for process in body["processes"]:
+        if process["name"] == "agent":
+            process["environment"]["HARNESS_TOOL_TRACE"] = "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    return body
+
+
+@pytest.mark.parametrize("instances", [1, 2], ids=["one world", "after the conformance gate"])
+def test_the_reader_holds_the_token_of_the_agent_now_running(tmp_path: Path, instances: int) -> None:
+    source, bundle_dir = _provision_dirs(tmp_path)
+    provider = _sql_spy_provider()
+    runtimes = asyncio.run(
+        provider.provision(
+            _manifest(_traced_agent),
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=instances,
+            require_declared_user=False,
+        )
+    )
+
+    def running_token(runtime: Any) -> str:
+        return provider.agent_process(runtime).environment["ALK_HOOK_AUTH_TOKEN"]
+
+    assert len(runtimes) == instances
+    for runtime in runtimes:
+        started_with = running_token(runtime)
+        assert runtime.metadata["hook_auth_token"] == started_with
+        asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+        assert running_token(runtime) != started_with
+        assert runtime.metadata["hook_auth_token"] == running_token(runtime)
+
+
 def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_starts(tmp_path: Path) -> None:
     world_dir = tmp_path / "worlds" / "w0" / "svc"
     world_dir.mkdir(parents=True)

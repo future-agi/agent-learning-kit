@@ -110,7 +110,70 @@ MODALITY_OPTIONS = [
     {"id": "voice", "label": "Voice call", "description": "People speak to the agent on a call"},
 ]
 
+# Asked in place of APPROVAL_OPTIONS while external dependencies remain unresolved:
+# "Build this" must never be offered until dependencies are resolved and cleared.
+DEPENDENCY_OPTIONS = [
+    {
+        "id": "simulate",
+        "label": "Simulate in world tables",
+        "description": "Model these integrations in the environment's own tables and tools",
+    },
+    {
+        "id": "omit",
+        "label": "Omit them",
+        "description": "Drop these integrations from the environment scope",
+    },
+]
+
 Approve = Callable[[str, list[dict[str, str]]], Awaitable[str | Answer]]
+
+
+def _proposal_options(proposal: Proposal) -> list[dict[str, str]]:
+    if not proposal.modality:
+        return MODALITY_OPTIONS
+    if proposal.dependencies:
+        return DEPENDENCY_OPTIONS
+    return APPROVAL_OPTIONS
+
+
+def _type_answer(answer: str) -> str:
+    if chosen := chosen_option(answer, MODALITY_OPTIONS):
+        return (
+            f"\nThe person's answer is the agent type: {chosen}. Propose again with "
+            f"modality {chosen}."
+        )
+    return (
+        "\nThe agent type (chat or voice) is not set: ask how people reach this agent, "
+        "then propose again with modality."
+    )
+
+
+def proposal_rejection_note(proposal: Proposal | None, answer: str) -> str:
+    """Guidance appended when a proposal is not approved because modality or dependencies block it."""
+    if proposal is None:
+        return ""
+    if not proposal.modality:
+        return _type_answer(answer)
+    if proposal.dependencies:
+        deps = ", ".join(proposal.dependencies)
+        choice = chosen_option(answer, DEPENDENCY_OPTIONS)
+        if choice == "simulate":
+            return (
+                f"\nThe person chose to simulate the listed dependencies ({deps}) in world "
+                "tables/tools. Update the design to model them in world tables and tools, "
+                "then call propose_design again with dependencies=[]."
+            )
+        if choice == "omit":
+            return (
+                f"\nThe person chose to omit the listed dependencies ({deps}). Remove them "
+                "from the design, then call propose_design again with dependencies=[]."
+            )
+        return (
+            f"\nThe design cannot be approved while dependencies remain listed ({deps}). "
+            "Apply the person's choice above for each dependency (simulate in world "
+            "tables/tools or omit), then call propose_design again with dependencies=[]."
+        )
+    return ""
 
 
 def chosen_option(answer: str, options: list[dict[str, str]]) -> str | None:
@@ -149,6 +212,11 @@ def approval_question(name: str, proposal: Proposal) -> str:
         items = getattr(proposal, section)
         if items:
             question += f"\n\n{section.capitalize()}:\n- " + "\n- ".join(items)
+    if proposal.modality and proposal.dependencies:
+        question += (
+            "\n\nUnresolved external dependencies must be simulated in world tables or "
+            "omitted before this design can be built. How should these be handled?"
+        )
     return question
 
 
@@ -493,7 +561,7 @@ class DesignTools:
         )
         answer = await self.approve(
             approval_question(design.name, proposal),
-            APPROVAL_OPTIONS if proposal.modality else MODALITY_OPTIONS,
+            _proposal_options(proposal),
         )
         if (self.workspace / PENDING_QUESTION).is_file():
             return _err(PARKED)
@@ -506,24 +574,12 @@ class DesignTools:
             return _ok(
                 fixed + f"Not approved. The person said: {said or '(nothing)'}\n"
                 "Change the design accordingly and propose it again; ask if it is unclear."
-                + ("" if proposal.modality else self._type_answer(said))
+                + proposal_rejection_note(proposal, said)
             )
         if edits and edits.get("edits"):
             built = self.design().proposal or proposal
             return _ok(fixed + approved_with_changes(design.name, proposal, built, edits))
         return _ok(fixed + "Approved. " + BUILD_IT_NOW)
-
-    @staticmethod
-    def _type_answer(answer: str) -> str:
-        if chosen := chosen_option(answer, MODALITY_OPTIONS):
-            return (
-                f"\nThe person's answer is the agent type: {chosen}. Propose again with "
-                f"modality {chosen}."
-            )
-        return (
-            "\nThe agent type (chat or voice) is not set: ask how people reach this agent, "
-            "then propose again with modality."
-        )
 
     def answer_proposal(self, answer: str, edits: dict[str, Any] | None = None) -> bool:
         approved = settle_proposal(self.workspace, answer, edits)
@@ -1354,7 +1410,7 @@ class DesignTools:
                     "tool and what it changes, the rules, the data, what failure looks like) and "
                     "the use cases every scenario belongs to. List the proposed records (tables, not real personal data), "
                     "tools, rules and people (roles, not names), one readable line per item. Use empty lists "
-                    "where none are needed. When directly proposing an approved public document rule, keep its wording so its source page can be linked. Never copy private content. List unsupported external integrations in dependencies so the person can choose to simulate or omit each. Set modality (chat or voice) with modality_reason when the cues settle it; leave it out when not. Waits for their answer.",
+                    "where none are needed. When directly proposing an approved public document rule, keep its wording so its source page can be linked. Never copy private content. List unsupported external integrations in dependencies so the person can choose to simulate or omit each — note that a non-empty dependencies list blocks approval until you apply their choice and call propose_design again with dependencies: []. Set modality (chat or voice) with modality_reason when the cues settle it; leave it out when not. Waits for their answer.",
                     schema(
                         {
                             "one_liner": str,

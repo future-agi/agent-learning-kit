@@ -4,7 +4,8 @@ This is the lowest-common-denominator runtime boundary for a repository that shi
 command but no server or importable ``agent_callback``.  The submitted command remains the code
 under test.  Each turn is supplied via ``ALK_SUBPROCESS_INPUT`` (JSON stdin by default, raw text
 stdin, a literal argv slot, or a private per-turn temp file path) alongside explicit environment
-variables, and its stdout is returned as the assistant response.
+variables, and its stdout, without a tracing SDK's start-up banner, is returned as the assistant
+response.
 
 Repositories can opt into the richer callback or HTTP contracts without using this adapter.
 """
@@ -131,10 +132,23 @@ COMMAND_ARGS = COMMAND[1:]
 INPUT_SPEC = _input_spec(COMMAND)
 
 
+_TRACING_BANNER = re.compile(
+    r"^(?:\U0001F52D )?OpenTelemetry Tracing Details(?: \U0001F52D)?[ \t]*"
+    r"(?:\n\|(?:  .*|[ \t]*$))+"
+    r"(?:\n+`register` has set this TracerProvider.*\nTo disable this behavior.*)?\n?",
+    re.MULTILINE,
+)
+
+
 def _response_text(stdout: str, stderr: str) -> str:
     cleaned = _ANSI.sub("", stdout).strip()
     if cleaned:
-        return cleaned[-20_000:]
+        reply = _TRACING_BANNER.sub("", cleaned).strip()
+        if not reply:
+            raise RuntimeError(
+                "submitted command produced only an OpenTelemetry tracing startup banner and no chat response"
+            )
+        return reply[-20_000:]
     detail = _ANSI.sub("", stderr).strip()
     if detail:
         raise RuntimeError(f"submitted command produced no stdout: {detail[-2000:]}")
