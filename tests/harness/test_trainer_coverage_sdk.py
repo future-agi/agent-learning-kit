@@ -204,6 +204,23 @@ def test_start_evaluation_sends_the_checkpoint_once_and_keeps_the_model_key_in_t
     assert "model-key" not in url and "model-key" not in headers.values()
 
 
+def test_start_evaluation_names_its_training_run_only_when_given() -> None:
+    transport = _Recorder((202, {"evaluation_id": "ev1"}), (202, {"evaluation_id": "ev2"}))
+    for training_run in (" run-a ", None):
+        trainer.start_evaluation(
+            "retail", "c1", mode="policy_only", policy_base_url="https://gw.example/v1", policy_api_key="x",
+            policy_model="qwen", training_run=training_run, transport=transport, **KEYS,
+        )  # fmt: skip
+    assert transport.sent[0][3]["training_run"] == "run-a"
+    assert "training_run" not in transport.sent[1][3]
+    with pytest.raises(ValueError, match="training_run"):
+        trainer.start_evaluation(
+            "retail", "c1", mode="policy_only", policy_base_url="https://gw.example/v1", policy_api_key="x",
+            training_run="", transport=transport, **KEYS,
+        )  # fmt: skip
+    assert len(transport.sent) == 2
+
+
 def test_a_refused_evaluation_raises_with_the_services_code() -> None:
     transport = _Recorder((400, {"error": "evaluation_tasks_fixed", "message": "The whole test split is scored."}))
     with pytest.raises(TrainerError) as refused:
@@ -398,6 +415,17 @@ def test_eval_start_sends_the_mode_and_checkpoint(keys: None, monkeypatch: pytes
     assert code == 0
     body = transport.sent[0][3]
     assert (body["checkpoint_id"], body["mode"], body["policy"]["model"]) == ("c1", "policy_only", "qwen")
+
+
+def test_eval_start_sends_the_training_run_only_when_given(keys: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FI_POLICY_API_KEY", "model-key")
+    transport = _Recorder((202, {"evaluation_id": "ev1"}), (202, {"evaluation_id": "ev2"}))
+    args = ["eval-start", "retail", "c1", "--mode", "policy_only", "--policy-base-url", "https://gw.example/v1",
+            "--policy-model", "qwen"]  # fmt: skip
+    assert _cli(transport, *args, "--training-run", "run-a") == 0
+    assert _cli(transport, *args) == 0
+    assert transport.sent[0][3]["training_run"] == "run-a"
+    assert "training_run" not in transport.sent[1][3]
 
 
 def test_finish_without_a_model_endpoint_sends_no_policy(keys: None) -> None:
