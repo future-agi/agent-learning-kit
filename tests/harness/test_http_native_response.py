@@ -90,7 +90,9 @@ def native_app():
                 if self.path == "/setup"
                 else (200, state["payload"])
             )
-            encoded = json.dumps(response).encode()
+            encoded = (
+                response if isinstance(response, bytes) else json.dumps(response).encode()
+            )
             self.send_response(status)
             self.send_header("Content-Length", str(len(encoded)))
             self.end_headers()
@@ -792,6 +794,11 @@ def _adk_wrapper(**changes):
             "RuntimeError: model refused",
         ),
         ('{"error": {"message": "quota exhausted", "code": 429}}\n{"done": true}\n', "quota exhausted"),
+        (
+            'data: {"errorCode": "SAFETY", "errorMessage": "The response was blocked."}\n\n',
+            "SAFETY: The response was blocked.",
+        ),
+        ('data: {"errorCode": "MALFORMED_FUNCTION_CALL", "finishReason": "MALFORMED_FUNCTION_CALL"}\n\n', "MALFORMED_FUNCTION_CALL"),
     ],
 )
 def test_a_stream_that_ends_in_an_error_reports_that_error(body, message):
@@ -812,6 +819,30 @@ def test_a_stream_that_ends_in_an_error_reports_that_error(body, message):
 def test_a_reply_without_a_streamed_error_still_names_the_missing_path(body):
     with pytest.raises(ValueError, match="response_path segment not found"):
         _adk_wrapper()._agent_response_from_payload(_decode_json_or_sse(body))
+
+
+def test_a_call_reports_the_error_its_agent_streamed(native_app):
+    base, state = native_app
+    state["payload"] = (
+        b'data: {"content": {"role": "model"}}\n\ndata: {"error": "PermissionDeniedError: Error code: 403"}\n\n'
+    )
+    result = invoke(
+        create_chat_wrapper(
+            interface(
+                response_path="content.parts.0.text", completed_tools=None, failure_rule=None
+            ),
+            base,
+            secret_values={},
+        )
+    )
+    trace = result.metadata["external_agent"]
+    assert result.content == ""
+    assert (trace["success"], trace["status_code"], trace["failure_stage"]) == (
+        False, 200, "application",
+    )
+    assert trace["error"] == (
+        "agent streamed an error instead of a reply: PermissionDeniedError: Error code: 403"
+    )
 
 
 def test_a_streamed_error_never_hides_a_reply_or_a_refusal():
