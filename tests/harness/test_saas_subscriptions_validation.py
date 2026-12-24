@@ -1230,19 +1230,29 @@ def test_a_slack_post_replays_with_its_key_and_posts_once(built: Path) -> None:
 
 
 
-def test_tool_schemas_never_offer_a_real_actor_or_tenant_id_as_an_example():
+def test_tool_schemas_never_offer_a_seeded_id_as_an_example():
     """A model copies an id a schema gives as an example. `actor_id` said "e.g. U01_ADMIN": in round-2 training
-    (24 Dec) 802 calls carried that id and 781 were refused, the person signed in being someone else."""
+    (24 Dec) 802 calls carried that id and 781 were refused, the person signed in being someone else. No
+    description at any depth of any tool may give, as an example, a value the seeded world holds."""
     import re
 
     here = Path(environments.__file__).parent / "saas_subscriptions"
     world = (here / "world.sql").read_text(encoding="utf-8")
     offered = []
+
+    def walk(tool, node, path):
+        if isinstance(node, dict):
+            text = node.get("description")
+            if isinstance(text, str):
+                for example in re.findall(r"e\.g\.,?\s+[\"'`]?([A-Za-z0-9_.@-]+)", text):
+                    if f"'{example.rstrip('.')}'" in world:
+                        offered.append((tool, path, example))
+            for key, value in node.items():
+                walk(tool, value, f"{path}.{key}" if path else key)
+        elif isinstance(node, list):
+            for value in node:
+                walk(tool, value, path)
+
     for tool in json.loads((here / "tools.json").read_text(encoding="utf-8")):
-        for name, spec in (tool.get("parameters", {}).get("properties") or {}).items():
-            if name not in ("actor_id", "tenant_id", "user_id"):
-                continue
-            for example in re.findall(r"e\.g\.\s+([A-Za-z0-9_-]+)", str(spec.get("description") or "")):
-                if f"'{example}'" in world:
-                    offered.append((tool["name"], name, example))
+        walk(tool["name"], tool, "")
     assert offered == []

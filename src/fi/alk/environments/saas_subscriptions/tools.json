@@ -677,7 +677,7 @@
         },
         "invoice_id": {
           "type": "string",
-          "description": "Invoice id, e.g. inv_09_addon"
+          "description": "Invoice id, as list_invoices or the person gave it; never guess one."
         }
       }
     },
@@ -985,7 +985,7 @@
         },
         "case_id": {
           "type": "string",
-          "description": "Case id, e.g. BC-301"
+          "description": "Case id, as create_billing_case returned it or the person gave it; never guess one."
         }
       }
     },
