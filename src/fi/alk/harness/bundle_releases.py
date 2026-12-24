@@ -54,12 +54,12 @@ from .judge import INCONCLUSIVE, UNMEASURED, judge_sub_goal
 from .ors_adapter import Split, SplitType, is_train_split
 from .prove import executes, has_actors, prepared
 from .releases import (
-    AGENT_BRIEF,
     WORLD,
     ReleaseError,
     ToolDefinition,
     apply_policy_profile,
     load_environment_release,
+    load_agent_brief,
     load_policy,
     load_suite_release,
     load_tools,
@@ -132,6 +132,20 @@ class _Release:
     identity: Mapping[str, Any]
     # The environment's brief for its agent ("" when the release carries none): served with the tool listing.
     agent_brief: str = ""
+
+
+def _brief_with_clock(brief: str, world: Any) -> str:
+    """The brief, closed with the date and time the world's own clock holds: no tool returns it, and a brief's prose
+    may not say it. Read from the world, so the two never drift apart; a world without a clock adds nothing."""
+    try:
+        rows = world.store.query("SELECT now FROM clock LIMIT 1")
+    except Exception:  # noqa: BLE001 - a world with no clock table has no date to give
+        rows = []
+    now = str((rows[0] if rows else {}).get("now") or "").strip()
+    if not now:
+        return brief
+    clock = f"The systems' clock reads {now}. Judge every date and time by that clock, never by your own."
+    return f"{brief}\n\n{clock}" if brief else clock
 
 
 class _Catalogue:
@@ -507,7 +521,7 @@ class Served:
 
     def agent_brief(self, environment: str) -> str:
         """The brief this environment gives its agent, or "" when its release carries none."""
-        return self._release(environment).agent_brief
+        return str(getattr(self._release(environment), "agent_brief", "") or "")
 
     def tools(self, environment: str) -> list[PublicTool]:
         return list(self._release(environment).tools.published())
@@ -610,6 +624,7 @@ class BundleReleases(Served):
         probe = restore(world_root)
         try:
             tools = _Catalogue(load_tools(environment_root), probe, speaks=self._customer is not None)
+            agent_brief = _brief_with_clock(load_agent_brief(environment_root), probe)
         finally:
             probe.close()
         if tools.hollow_writes:
@@ -637,11 +652,7 @@ class BundleReleases(Served):
                 "environment": {"name": environment.name, "digest": environment.digest},
                 "suite": {"name": suite.name, "digest": suite.digest},
             },
-            agent_brief=(
-                (environment_root / AGENT_BRIEF).read_text(encoding="utf-8").strip()
-                if (environment_root / AGENT_BRIEF).is_file()
-                else ""
-            ),
+            agent_brief=agent_brief,
         )
 
     def close(self) -> None:

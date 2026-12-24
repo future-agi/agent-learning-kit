@@ -6,6 +6,7 @@ import json
 import keyword
 import sys
 import types
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator, Mapping
@@ -1815,6 +1816,20 @@ def test_trl_default_system_prompt_leads_with_the_environments_agent_brief() -> 
 
     plain = environment_factory(ENV, transport=Service(), keepalive_seconds=None, **KEYS)
     assert _default_system_prompt(plain).startswith("You are an agent helping a customer.")
+
+    # `tools=` opens no probe episode, so nothing reads the brief: it says so, and takes the brief by name instead.
+    tools = [{"name": "say", "description": "Speak.", "input_schema": {}}]
+    with pytest.warns(UserWarning, match="agent brief"):
+        blind = environment_factory(ENV, tools=tools, transport=Service(), keepalive_seconds=None, **KEYS)
+    assert _default_system_prompt(blind).startswith("You are an agent helping a customer.")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        told = environment_factory(
+            ENV, tools=tools, agent_brief=brief, transport=Service(), keepalive_seconds=None, **KEYS
+        )
+        none = environment_factory(ENV, tools=tools, agent_brief="", transport=Service(), keepalive_seconds=None, **KEYS)
+    assert _default_system_prompt(told).startswith(brief + "\n\n")
+    assert _default_system_prompt(none).startswith("You are an agent helping a customer.")
 
 
 def test_trl_default_system_prompt_uses_sanitized_tool_names() -> None:

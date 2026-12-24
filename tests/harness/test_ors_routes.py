@@ -1038,15 +1038,48 @@ def _call_terminal(client: TestClient, sid: str, *, task_id: str | None = None) 
 
 
 def test_task_tools_serves_the_agent_brief_in_provider_shapes_only() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_releases import Served
+    from fi.alk.harness.sandbox_server import _ServedReleases
+
+    said = "You are the returns desk. It is Monday 26 October 2026."
+
     class _Briefed(_Releases):
         def agent_brief(self, environment: str) -> str:
-            return "You are the returns desk. It is Monday 26 October 2026."
+            return said
 
-    for releases, expected in ((_Briefed(), "You are the returns desk. It is Monday 26 October 2026."), (_Releases(), None)):
+    class _BuiltOnly(_Releases):
+        """As `LaneReleases` serves a built environment: `Served.agent_brief` over a release with no brief at all."""
+
+        _releases = {"retail-returns": SimpleNamespace(name="retail-returns")}
+        agent_brief = Served.agent_brief
+        _release = Served._release
+
+    class _InSandbox(_Releases):
+        """As a hosted sandbox serves: every call goes through `_ServedReleases`, which forwards by name."""
+
+        def __init__(self, loaded) -> None:
+            super().__init__()
+            self._wrapper = _ServedReleases()
+            self._wrapper._loaded = loaded
+
+        def agent_brief(self, environment: str) -> str:
+            return self._wrapper.agent_brief(environment)
+
+    cases = (
+        (_Briefed(), said),
+        (_Releases(), None),
+        (_BuiltOnly(), None),
+        (_InSandbox(_Briefed()), said),
+        (_InSandbox(_Releases()), None),
+    )
+    for releases, expected in cases:
         client = _client(releases)
         sid = _open(client)
-        shaped = client.get("/retail-returns/task_tools?format=openai", headers={"X-Session-ID": sid}).json()
-        assert shaped.get("agent_brief") == expected
+        resp = client.get("/retail-returns/task_tools?format=openai", headers={"X-Session-ID": sid})
+        assert resp.status_code == 200, resp.text
+        assert resp.json().get("agent_brief") == expected
         # The plain ORS shape is the standard's own and never carries it.
         plain = client.get("/retail-returns/task_tools", headers={"X-Session-ID": sid}).json()
         assert "agent_brief" not in plain

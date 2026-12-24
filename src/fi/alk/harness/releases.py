@@ -83,6 +83,8 @@ TOOLS = "tools.json"
 POLICY = "policy.json"
 # The brief the environment gives the agent that works in it: its role, the world's clock, what it may and may not do.
 AGENT_BRIEF = "agent_brief.md"
+# It opens every episode's system prompt, so it is bounded: the longest shipped brief is about 5,000 characters.
+AGENT_BRIEF_LIMIT = 16_000
 SERVERS = "servers.json"
 SITE = "site"
 SITE_MANIFEST = "site.json"
@@ -202,6 +204,24 @@ class AttachedServer(_Strict):
 
     def tool_names(self) -> list[str]:
         return [f"{self.id}__{tool}" for tool in self.tools]
+
+
+def load_agent_brief(root: str | Path) -> str:
+    """The release's `agent_brief.md`, stripped; "" for a release that carries none (every release sealed before
+    the brief was, and any environment that never wrote one)."""
+    path = Path(root) / AGENT_BRIEF
+    if not path.is_file():
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ReleaseError("environment_agent_brief_invalid", f"{AGENT_BRIEF} is not readable UTF-8 text: {exc}") from exc
+    if len(text) > AGENT_BRIEF_LIMIT:
+        raise ReleaseError(
+            "environment_agent_brief_invalid",
+            f"{AGENT_BRIEF} is {len(text)} characters; a system prompt's share is at most {AGENT_BRIEF_LIMIT}",
+        )
+    return text
 
 
 def load_servers(root: Path) -> list[AttachedServer]:

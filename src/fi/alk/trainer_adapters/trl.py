@@ -773,12 +773,17 @@ def environment_factory(
     max_concurrent_sessions: int = DEFAULT_MAX_CONCURRENT_SESSIONS,
     reward_fn: RewardFn | None = None,
     tools: list[Mapping[str, Any]] | None = None,
+    agent_brief: str | None = None,
     **sdk_options: Any,
 ) -> type[FutureAgiEnvironment]:
     """A class for ``environment_factory``. Reads the tools from one short episode unless ``tools`` is given.
 
     When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
+
+    The probe's tool listing also carries the environment's ``agent_brief`` (the agent's role, the world's clock,
+    its policy), which opens the default system prompt. With ``tools=`` nothing reads it: pass ``agent_brief=`` too
+    ("" for none), or the model is told only how to use the tools.
 
     Weighted reward::
 
@@ -790,7 +795,6 @@ def environment_factory(
         )
     """
     openai_by_name: dict[str, Mapping[str, Any]] = {}
-    agent_brief: str | None = None
     if training_run is not None:
         training_run = sdk._validate_label_str("training_run", training_run)
     if round is not None:
@@ -813,7 +817,8 @@ def environment_factory(
             terminal = probe.terminal_tool
             terminal_arg = getattr(probe, "terminal_arg", None)
             openai_listing = probe._listing(format="openai")
-            agent_brief = str(openai_listing.get("agent_brief") or "") or None
+            if agent_brief is None:
+                agent_brief = str(openai_listing.get("agent_brief") or "") or None
             for entry in openai_listing.get("tools") or []:
                 if isinstance(entry, Mapping):
                     ename = str(_function_part(entry).get("name") or "")
@@ -835,6 +840,14 @@ def environment_factory(
         terminal = None
         terminal_arg = None
         speech_tool = _speech_tool_from_specs(tools)
+        if agent_brief is None:
+            # No probe episode opened, so nothing read the environment's own brief for its agent.
+            warnings.warn(
+                "environment_factory(tools=...) opens no probe episode, so the environment's agent brief (its role, "
+                "the world's clock, its policy) was not read: pass agent_brief= (the tool listing's `agent_brief`) or "
+                "put your own system prompt in every prompt, or the model is told only how to use the tools",
+                stacklevel=2,
+            )
     gate = SessionGate.for_process(max_concurrent_sessions)
     namespace: dict[str, Any] = {
         "environment": environment,

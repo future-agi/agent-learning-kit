@@ -1045,14 +1045,60 @@ def test_weighted_reward_exception_preserves_official_decision_opted_in_and_plai
 
 
 def test_release_carries_the_environments_agent_brief(built):
-    """`sample_agent.md` is sealed into the environment release as its agent brief and served by name."""
+    """`sample_agent.md` is sealed into the environment release as its agent brief and served by name, closed with
+    the date and time the world's own clock holds (retail's brief never says it, and no tool returns it)."""
     from fi.alk import environments
     from fi.alk.harness.releases import AGENT_BRIEF
+    from fi.alk.harness.world.snapshot import restore
 
     source = (Path(environments.__file__).parent / "retail" / "sample_agent.md").read_text(encoding="utf-8")
     assert (built / "environment" / AGENT_BRIEF).read_text(encoding="utf-8") == source
     made = BundleReleases([(built / "environment", built / "suite")], judge=_Judge(), customer=_scripted())
     try:
-        assert made.agent_brief(ENV) == source.strip()
+        brief = made.agent_brief(ENV)
+        probe = restore(made._releases[ENV].world_root)
+        try:
+            now = probe.store.query("SELECT now FROM clock")[0]["now"]
+        finally:
+            probe.close()
+        assert now == "2026-10-26T12:00:00Z"
+        assert brief.startswith(source.strip() + "\n\n")
+        assert brief.endswith(f"The systems' clock reads {now}. Judge every date and time by that clock, never by your own.")
     finally:
         made.close()
+
+
+def test_a_release_without_a_brief_or_a_clock_serves_none(tmp_path):
+    """Every release sealed before the brief was, and every environment `Served` holds that is not a sealed bundle
+    (a built one has no `agent_brief` at all), serves "" and never fails."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_releases import Served, _brief_with_clock
+    from fi.alk.harness.releases import AGENT_BRIEF, AGENT_BRIEF_LIMIT, ReleaseError, load_agent_brief
+
+    class _Clockless:
+        def query(self, sql, params=()):
+            raise RuntimeError("no such table: clock")
+
+    class _Clocked:
+        def query(self, sql, params=()):
+            return [{"now": "2026-10-15T12:00:00Z"}]
+
+    clockless, clocked = SimpleNamespace(store=_Clockless()), SimpleNamespace(store=_Clocked())
+    assert load_agent_brief(tmp_path) == ""
+    assert _brief_with_clock("", clockless) == ""
+    assert _brief_with_clock("Be kind.", clockless) == "Be kind."
+    assert _brief_with_clock("", clocked).startswith("The systems' clock reads 2026-10-15T12:00:00Z.")
+
+    class _Built(Served):
+        _releases = {"built": SimpleNamespace(name="built")}
+
+    assert _Built().agent_brief("built") == ""
+
+    (tmp_path / AGENT_BRIEF).write_bytes(b"\xff\xfe not utf-8")
+    with pytest.raises(ReleaseError) as bad:
+        load_agent_brief(tmp_path)
+    assert bad.value.code == "environment_agent_brief_invalid"
+    (tmp_path / AGENT_BRIEF).write_text("x" * (AGENT_BRIEF_LIMIT + 1), encoding="utf-8")
+    with pytest.raises(ReleaseError):
+        load_agent_brief(tmp_path)
