@@ -134,14 +134,18 @@ class _Release:
     agent_brief: str = ""
 
 
-def _brief_with_clock(brief: str, world: Any) -> str:
-    """The brief, closed with the date and time the world's own clock holds: no tool returns it, and a brief's prose
-    may not say it. Read from the world, so the two never drift apart; a world without a clock adds nothing."""
+def _world_clock(world: Any) -> str:
+    """The date and time the world's own clock holds, or "" for a world that keeps none."""
     try:
         rows = world.store.query("SELECT now FROM clock LIMIT 1")
     except Exception:  # noqa: BLE001 - a world with no clock table has no date to give
-        rows = []
-    now = str((rows[0] if rows else {}).get("now") or "").strip()
+        return ""
+    return str((rows[0] if rows else {}).get("now") or "").strip()
+
+
+def _brief_with_clock(brief: str, now: str) -> str:
+    """The brief, closed with the date and time of the episode's world: no tool returns it, and a brief's prose may
+    not say it. Read from the world the task runs on, so the two never drift apart; no clock adds nothing."""
     if not now:
         return brief
     clock = f"The systems' clock reads {now}. Judge every date and time by that clock, never by your own."
@@ -201,6 +205,8 @@ class _Trial:
         self.provenance = dict(provenance or {})
         self.speech_tool = speech_tool
         self.world = world
+        # Read once, on the thread that prepared the world and after the scenario's setup ran on it.
+        self.clock = _world_clock(world)
         self.checked = world if checked is None else checked
         self.catalogue = catalogue
         self.faults = routed_faults([one.model_dump(mode="json") for one in scenario.faults], None)
@@ -519,9 +525,11 @@ class Served:
         names = sorted(set(self._release(environment).splits.values()))
         return [Split(name, _SPLIT_TYPES.get(name, SplitType.VALIDATION)) for name in names]
 
-    def agent_brief(self, environment: str) -> str:
-        """The brief this environment gives its agent, or "" when its release carries none."""
-        return str(getattr(self._release(environment), "agent_brief", "") or "")
+    def agent_brief(self, environment: str, episode: Any = None) -> str:
+        """The brief this environment gives its agent, closed with the clock of that episode's world; "" when the
+        release carries no brief and the episode's world keeps no clock (or no episode is given)."""
+        brief = str(getattr(self._release(environment), "agent_brief", "") or "")
+        return _brief_with_clock(brief, str(getattr(getattr(episode, "door", None), "clock", "") or ""))
 
     def tools(self, environment: str) -> list[PublicTool]:
         return list(self._release(environment).tools.published())
@@ -624,7 +632,7 @@ class BundleReleases(Served):
         probe = restore(world_root)
         try:
             tools = _Catalogue(load_tools(environment_root), probe, speaks=self._customer is not None)
-            agent_brief = _brief_with_clock(load_agent_brief(environment_root), probe)
+            agent_brief = load_agent_brief(environment_root)
         finally:
             probe.close()
         if tools.hollow_writes:

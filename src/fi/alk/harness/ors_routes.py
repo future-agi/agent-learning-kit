@@ -62,6 +62,7 @@ class Releases(Protocol):
     # Optional release extensions (checked via getattr so existing implementations stay valid):
     # - terminal(environment: str) -> TerminalSpec | None
     # - task_groups(environment: str, split: str) -> list[dict[str, Any]]
+    # - agent_brief(environment: str, episode: Episode | None) -> str
 
     def open_episode(
         self, environment: str, *, split: str | None, index: int | None, task: str | None
@@ -522,7 +523,8 @@ def ors_router(
         carries `agent_brief` when the environment has one: the agent's role, the world's clock and what it may do,
         which no tool returns. The `ors` shape stays the standard's own."""
         environment = _environment(environment)
-        seen = _episode(x_session_id).observe()
+        episode = _episode(x_session_id)
+        seen = episode.observe()
         listing = _shaped(
             seen.tools,
             format,
@@ -530,7 +532,7 @@ def ors_router(
             terminal=seen.terminal or _terminal_for(environment),
         )
         brief = getattr(releases, "agent_brief", None)
-        if "format" in listing and callable(brief) and (text := brief(environment)):
+        if "format" in listing and callable(brief) and (text := brief(environment, episode)):
             listing["agent_brief"] = text
         return listing
 

@@ -1046,7 +1046,9 @@ def test_task_tools_serves_the_agent_brief_in_provider_shapes_only() -> None:
     said = "You are the returns desk. It is Monday 26 October 2026."
 
     class _Briefed(_Releases):
-        def agent_brief(self, environment: str) -> str:
+        def agent_brief(self, environment: str, episode: Any = None) -> str:
+            # The route hands over the session's own episode, whose world dates the brief.
+            assert isinstance(episode, Episode)
             return said
 
     class _BuiltOnly(_Releases):
@@ -1064,8 +1066,8 @@ def test_task_tools_serves_the_agent_brief_in_provider_shapes_only() -> None:
             self._wrapper = _ServedReleases()
             self._wrapper._loaded = loaded
 
-        def agent_brief(self, environment: str) -> str:
-            return self._wrapper.agent_brief(environment)
+        def agent_brief(self, environment: str, episode: Any = None) -> str:
+            return self._wrapper.agent_brief(environment, episode)
 
     cases = (
         (_Briefed(), said),

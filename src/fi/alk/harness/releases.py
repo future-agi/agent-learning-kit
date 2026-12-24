@@ -1380,6 +1380,7 @@ def _check_environment_contents(
 ) -> tuple[list[ToolDefinition], Policy]:
     tools = load_tools(root)
     policy = load_policy(root)
+    load_agent_brief(root)  # a brief that is unreadable or over its limit fails the seal and the load alike
     names = {tool.name for tool in tools}
     if set(handlers) != names:
         raise ReleaseError(
