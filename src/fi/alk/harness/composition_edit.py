@@ -568,6 +568,9 @@ def seal_change(plan: ChangePlan, *, postgres_dsn: str) -> dict[str, Any]:
             parent_root=composition.suite_root,
             policy_profile=profile,
             postgres_dsn=postgres_dsn,
+            # Only added or changed scenarios are proved again: a full re-prove outgrows the
+            # save's time limit as the suite grows.
+            reuse_parent_proofs=True,
         )
     except ReleaseError as exc:
         shutil.rmtree(change, ignore_errors=True)

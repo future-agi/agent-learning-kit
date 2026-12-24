@@ -1833,6 +1833,7 @@ def _prove_all(
     on_progress: Callable[[str, int, int], None] | None = None,
     *,
     catalogue: Any = None,
+    reused: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .catalogue import load_catalogue
     from .prove import _WorldProofCache, prove
@@ -1854,6 +1855,9 @@ def _prove_all(
             for index, (entry, scenario) in enumerate(loaded):
                 if on_progress:
                     on_progress("sqlite", index, len(loaded))
+                if reused and entry.key in reused:
+                    results[entry.key] = reused[entry.key]
+                    continue
                 proof = prove(
                     scenario,
                     catalogue,
@@ -1890,6 +1894,77 @@ def _prove_all(
 
 
 RUNTIME_ENGINE = "postgres"
+
+
+def _folder_digest(folder: Path) -> str:
+    """Every file under one scenario folder (scenario.json and its checks), path and bytes."""
+    digest = hashlib.sha256()
+    for path in sorted(one for one in folder.rglob("*") if one.is_file()):
+        digest.update(path.relative_to(folder).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def _parent_proofs(
+    root: Path,
+    parent: tuple[Path, Any],
+    environment_digest: str,
+    profile: PolicyProfile,
+    catalogue: Any,
+    loaded: Sequence[tuple[SuiteScenario, Any]],
+    *,
+    postgres: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The parent's proofs, SQLite and PostgreSQL, of the scenarios whose every proof input is
+    the parent's. Suite-wide, the environment release digest (world, tools, policy) and the policy
+    profile must match the ones the parent's proofs record, and the suite evals must be the
+    parent's. Per scenario, its folder (scenario.json and its check files) must be byte for byte
+    the parent's folder for the same key, each sub-goal it names must be defined as in the parent's
+    catalogue, and the parent's proof must hold on every engine this seal proves. Anything else is
+    proved again."""
+    from .catalogue import load_catalogue
+
+    parent_root, parent_suite = parent
+    proofs = _read_json(parent_root / PROOFS, "suite_release_invalid")
+    runtime = proofs.get("runtime") or {}
+    if (
+        proofs.get("environment") != environment_digest
+        or proofs.get("policy_profile") != profile.model_dump(mode="json")
+        or (postgres and runtime.get("engine") != RUNTIME_ENGINE)
+    ):
+        return {}, {}
+    before = load_catalogue(parent_root)
+    if [one.model_dump(mode="json") for one in before.suite_evals] != [
+        one.model_dump(mode="json") for one in catalogue.suite_evals
+    ]:
+        return {}, {}
+
+    def defined(source: Any, name: str) -> Any:
+        goal = source.named(name)
+        return None if goal is None else goal.model_dump(mode="json")
+
+    paths = {entry.key: entry.path for entry in parent_suite.scenarios}
+    sqlite, on_postgres = {}, {}
+    for entry, scenario in loaded:
+        record = (proofs.get("scenarios") or {}).get(entry.key)
+        runtime_record = (runtime.get("scenarios") or {}).get(entry.key)
+        if (
+            entry.key not in paths
+            or not (record or {}).get("holds")
+            or (record or {}).get("assumed")
+            or (postgres and not (runtime_record or {}).get("holds"))
+            or _folder_digest(root / entry.path)
+            != _folder_digest(parent_root / paths[entry.key])
+            or any(
+                defined(catalogue, name) != defined(before, name)
+                for name in scenario.sub_goals
+            )
+        ):
+            continue
+        sqlite[entry.key] = record
+        if postgres:
+            on_postgres[entry.key] = runtime_record
+    return sqlite, on_postgres
 
 
 @dataclass
@@ -2349,8 +2424,9 @@ def _prove_on_postgres(
     *,
     catalogue: Any = None,
     trusted_source: bool = False,
+    reused: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Every scenario again, on PostgreSQL (`postgres_verdict`)."""
+    """Every scenario again, on PostgreSQL (`postgres_verdict`), but those in `reused`."""
     results: dict[str, Any] = {}
     failures: list[str] = []
     with PostgresProof(
@@ -2364,6 +2440,9 @@ def _prove_on_postgres(
         for index, (entry, scenario) in enumerate(loaded):
             if on_progress:
                 on_progress("postgres", index, len(loaded))
+            if reused and entry.key in reused:
+                results[entry.key] = reused[entry.key]
+                continue
             results[entry.key], reason = postgres_verdict(
                 proof, scenario, catalogue=proof._catalogue
             )
@@ -2396,6 +2475,7 @@ def seal_suite_release(
     postgres_dsn: str | None = None,
     trusted_source: bool = False,
     on_progress: Callable[[str, int, int], None] | None = None,
+    reuse_parent_proofs: bool = False,
 ) -> SuiteReleaseV1:
     """Prove every scenario against the environment, then write `proofs.json`, `splits.json` and
     `suite.json`. A re-seal keeps every split `splits.json` already holds; a derived suite (with
@@ -2406,6 +2486,8 @@ def seal_suite_release(
     may create databases) every scenario is also proved on PostgreSQL, which hosted runs require.
     Only kit builds from packaged sources may set `trusted_source` to honor local isolation settings.
     `on_progress` runs at scenario boundaries on both engines; it may raise to stop validation.
+    With `reuse_parent_proofs`, a scenario whose proof inputs are the parent's keeps the parent's
+    proof instead of being proved again (`_parent_proofs`).
     """
     from .catalogue import load_catalogue
     from .folder import check_file_drift, read_folder
@@ -2476,6 +2558,19 @@ def seal_suite_release(
         root, name, loaded, parent[0] if parent else None, catalogue=catalogue
     )
     (root / PROOFS).unlink(missing_ok=True)
+    reused, reused_runtime = (
+        _parent_proofs(
+            root,
+            parent,
+            environment.digest,
+            profile,
+            catalogue,
+            loaded,
+            postgres=bool(postgres_dsn),
+        )
+        if reuse_parent_proofs and parent is not None
+        else ({}, {})
+    )
     proofs = _prove_all(
         root,
         environment_root,
@@ -2484,6 +2579,7 @@ def seal_suite_release(
         loaded,
         on_progress=on_progress,
         catalogue=catalogue,
+        reused=reused,
     )
     if not postgres_dsn and any(
         entry.get("postgres_only") for entry in proofs.values()
@@ -2503,6 +2599,7 @@ def seal_suite_release(
             on_progress=on_progress,
             catalogue=catalogue,
             trusted_source=trusted_source,
+            reused=reused_runtime,
         )
         if postgres_dsn
         else None
