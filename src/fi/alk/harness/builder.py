@@ -811,9 +811,7 @@ def suite_health(
                 kept,
                 attached=attached,
             )
-            if composition is not None
-            and composition.environments
-            and getattr(composition.suite, "policy_profile", None) is not None
+            if composition is not None and composition.environments
             else set()
         )
         to_prove = [one for one in kept if one.scenario_key not in reused]

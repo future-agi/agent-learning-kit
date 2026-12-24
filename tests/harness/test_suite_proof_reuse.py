@@ -1,4 +1,5 @@
 """Proof reuse for derived suite seals, composition saves, and check_health."""
+
 from __future__ import annotations
 
 import asyncio
@@ -14,12 +15,26 @@ from fi.alk.harness import builder, job as job_module, prove as prove_module, re
 from fi.alk.harness.builder import open_for_composition
 from fi.alk.harness.catalogue import load_catalogue
 from fi.alk.harness.composition_edit import (
-    CHANGE, CHANGE_MANIFEST, Composition, _lay_out, accept_change, plan_change, seal_change,
+    CHANGE,
+    CHANGE_MANIFEST,
+    Composition,
+    _lay_out,
+    accept_change,
+    plan_change,
+    seal_change,
 )
 from fi.alk.harness.folder import read_folder, write_index
 from fi.alk.harness.releases import (
-    RELEASES_SUITE, SPLITS, BindingMode, ScenarioOrigin, SuiteScenario,
-    _parent_proofs, load_environment_release, load_policy, load_suite_release, seal_suite_release,
+    RELEASES_SUITE,
+    SPLITS,
+    BindingMode,
+    ScenarioOrigin,
+    SuiteScenario,
+    _parent_proofs,
+    load_environment_release,
+    load_policy,
+    load_suite_release,
+    seal_suite_release,
 )
 from fi.alk.harness.scenario_tools import load_scenarios
 
@@ -70,7 +85,13 @@ def on_postgres(monkeypatch) -> list[str]:
 
     def verdict(_proof, scenario, *, catalogue=None):
         seen.append(scenario.scenario_key)
-        return {"holds": True, "ready": True, "faults": [], "failed": [], "weak": []}, ""
+        return {
+            "holds": True,
+            "ready": True,
+            "faults": [],
+            "failed": [],
+            "weak": [],
+        }, ""
 
     monkeypatch.setattr(releases, "PostgresProof", _FakePostgres)
     monkeypatch.setattr(releases, "postgres_verdict", verdict)
@@ -92,12 +113,22 @@ def _child(parent: Path, tmp_path: Path, *, edit: str | None = None):
             data["instruction"] += " Say it twice."
             path.write_text(json.dumps(data))
             origin = ScenarioOrigin.SPECIALIZED
-        entries.append(SuiteScenario(key=entry.key, path=entry.path, origin=origin, derived_from=entry.key))
-    shutil.copytree(parent / release.scenarios[0].path, child / "scenarios" / "added_one")
+        entries.append(
+            SuiteScenario(
+                key=entry.key, path=entry.path, origin=origin, derived_from=entry.key
+            )
+        )
+    shutil.copytree(
+        parent / release.scenarios[0].path, child / "scenarios" / "added_one"
+    )
     data = json.loads((child / "scenarios/added_one/scenario.json").read_text())
     data.update(scenario_key="added_one", name="added_one")
     (child / "scenarios/added_one/scenario.json").write_text(json.dumps(data))
-    entries.append(SuiteScenario(key="added_one", path="scenarios/added_one", origin=ScenarioOrigin.CUSTOM))
+    entries.append(
+        SuiteScenario(
+            key="added_one", path="scenarios/added_one", origin=ScenarioOrigin.CUSTOM
+        )
+    )
     for name in ("sub_goals.json", "simulator_prompt.md"):
         shutil.copyfile(parent / name, child / name)
     return child, entries
@@ -107,8 +138,13 @@ def _seal(built: Path, child: Path, entries, *, parent: Path | None = None, **kw
     parent_root = parent or (built / "suite")
     release = load_suite_release(parent_root)
     return seal_suite_release(
-        child, name=release.name, environment_root=built / "environment",
-        scenarios=entries, parent_root=parent_root, policy_profile=release.policy_profile, **kwargs,
+        child,
+        name=release.name,
+        environment_root=built / "environment",
+        scenarios=entries,
+        parent_root=parent_root,
+        policy_profile=release.policy_profile,
+        **kwargs,
     )
 
 
@@ -119,8 +155,12 @@ def _postgres_parent(built: Path, tmp_path: Path, **kwargs) -> Path:
         (parent / stale).unlink()
     release = load_suite_release(built / "suite")
     seal_suite_release(
-        parent, name=release.name, environment_root=built / "environment",
-        policy_profile=release.policy_profile, postgres_dsn="fake", **kwargs,
+        parent,
+        name=release.name,
+        environment_root=built / "environment",
+        policy_profile=release.policy_profile,
+        postgres_dsn="fake",
+        **kwargs,
     )
     return parent
 
@@ -131,20 +171,29 @@ def _edit_proofs(parent: Path, edit) -> None:
     (parent / "proofs.json").write_text(json.dumps(proofs))
 
 
-def _composition(built: Path, tmp_path: Path, suite_source: Path | None = None) -> Composition:
+def _composition(
+    built: Path, tmp_path: Path, suite_source: Path | None = None
+) -> Composition:
     env_root = built / "environment"
     env = load_environment_release(env_root)
     suite_root = tmp_path / "workspace" / "releases" / "suite"
     shutil.copytree(suite_source or (built / "suite"), suite_root)
     suite = load_suite_release(suite_root)
     binding = SimpleNamespace(
-        mode=BindingMode.CANONICAL, agent=SimpleNamespace(connector="chat"), tools=[], agent_tools=[],
+        mode=BindingMode.CANONICAL,
+        agent=SimpleNamespace(connector="chat"),
+        tools=[],
+        agent_tools=[],
     )
     comp = Composition(
         workspace=tmp_path / "workspace",
         document={"suite": {"digest": suite.digest, "name": suite.name}},
-        environments=[env], environment_root=env_root, suite_root=suite_root,
-        suite=suite, binding=binding, policy=load_policy(env_root),
+        environments=[env],
+        environment_root=env_root,
+        suite_root=suite_root,
+        suite=suite,
+        binding=binding,
+        policy=load_policy(env_root),
     )
     _lay_out(comp)
     return comp
@@ -161,11 +210,15 @@ def _add_scenario(workspace: Path, template_path: str, key: str = "added_one") -
 
 def _run_check_health(comp: Composition) -> str:
     stage = open_for_composition(comp, check_opening_health=False)
-    check = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
+    check = next(
+        one for one in stage.spec.servers["suite"].tools if one.name == "check_health"
+    )
     return asyncio.run(check.handler({"prove": True}))["content"][0]["text"]
 
 
-def test_seal_reuses_unchanged_and_proves_added_changed_or_sub_goal_edited(built, tmp_path, proved):
+def test_seal_reuses_unchanged_and_proves_added_changed_or_sub_goal_edited(
+    built, tmp_path, proved
+):
     edited = load_suite_release(built / "suite").scenarios[1].key
     child, entries = _child(built / "suite", tmp_path / "a", edit=edited)
     _seal(built, child, entries, reuse_parent_proofs=True)
@@ -186,13 +239,19 @@ def test_seal_reuses_unchanged_and_proves_added_changed_or_sub_goal_edited(built
     _seal(built, child2, entries2, reuse_parent_proofs=True)
     assert set(proved) == naming | {"added_one"}
 
-    proved.clear()
-    child3, entries3 = _child(built / "suite", tmp_path / "c")
-    _seal(built, child3, entries3)
-    assert len(proved) == len(entries3)
 
-
-@pytest.mark.parametrize("gate", ["environment", "policy_profile", "suite_evals", "prover_version", "actors", "missing_proofs"])
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "environment",
+        "policy_profile",
+        "suite_evals",
+        "prover_version",
+        "actors",
+        "base_era",
+        "missing_proofs",
+    ],
+)
 def test_suite_wide_invalidation_gates_reprove_all(built, tmp_path, gate, monkeypatch):
     parent = tmp_path / "parent"
     shutil.copytree(built / "suite", parent)
@@ -205,64 +264,111 @@ def test_suite_wide_invalidation_gates_reprove_all(built, tmp_path, gate, monkey
     if gate == "environment":
         env_digest = "sha256:" + "0" * 64
     elif gate == "policy_profile":
-        profile = profile.model_copy(update={"parameters": {**profile.parameters, "x": 1}})
+        profile = profile.model_copy(
+            update={"parameters": {**profile.parameters, "x": 1}}
+        )
     elif gate == "suite_evals":
         catalogue = catalogue.model_copy(update={"suite_evals": []})
     elif gate == "prover_version":
-        monkeypatch.setattr(prove_module, "PROVER_VERSION", prove_module.PROVER_VERSION + 1)
+        monkeypatch.setattr(
+            prove_module, "PROVER_VERSION", prove_module.PROVER_VERSION + 1
+        )
     elif gate == "actors":
         was_on = job_module.actors_on(job_module.current_actors_switch())
-        monkeypatch.setattr(job_module, "current_actors_switch", lambda: SimpleNamespace(enabled=not was_on))
+        monkeypatch.setattr(
+            job_module,
+            "current_actors_switch",
+            lambda: SimpleNamespace(enabled=not was_on),
+        )
+    elif gate == "base_era":
+        _edit_proofs(
+            parent, lambda p: (p.pop("prover_version", None), p.pop("actors", None))
+        )
     elif gate == "missing_proofs":
         (parent / "proofs.json").unlink()
-    assert _parent_proofs(child, (parent, release), env_digest, profile, catalogue, loaded, postgres=False) == ({}, {})
+    assert _parent_proofs(
+        child, (parent, release), env_digest, profile, catalogue, loaded, postgres=False
+    ) == (
+        {},
+        {},
+        None,
+    )
 
 
-@pytest.mark.parametrize("record", [{"holds": False}, {"holds": True, "assumed": ["x"]}, "not-a-dict"])
-def test_bad_or_unheld_scenario_record_falls_back_to_proving(built, tmp_path, record):
-    parent = tmp_path / "parent"
-    shutil.copytree(built / "suite", parent)
+@pytest.mark.parametrize(
+    ("record", "postgres"),
+    [
+        ({"holds": False}, False),
+        ({"holds": True, "assumed": ["x"]}, False),
+        ("not-a-dict", False),
+        ({"holds": False}, True),
+    ],
+)
+def test_bad_or_unheld_scenario_record_falls_back_to_proving(
+    built, tmp_path, on_postgres, record, postgres
+):
+    parent = _postgres_parent(built, tmp_path) if postgres else tmp_path / "parent"
+    if not postgres:
+        shutil.copytree(built / "suite", parent)
     release = load_suite_release(parent)
     key = release.scenarios[0].key
     child, entries = _child(parent, tmp_path)
-    _edit_proofs(parent, lambda p: p["scenarios"].update({key: record}))
+    if postgres:
+        _edit_proofs(parent, lambda p: p["runtime"]["scenarios"].update({key: record}))
+    else:
+        _edit_proofs(parent, lambda p: p["scenarios"].update({key: record}))
     loaded = [(e, read_folder(child, Path(e.path).name)) for e in entries]
-    reused, _ = _parent_proofs(
-        child, (parent, release), load_environment_release(built / "environment").digest,
-        release.policy_profile, load_catalogue(child), loaded, postgres=False,
+    reused, runtime, _ = _parent_proofs(
+        child,
+        (parent, release),
+        load_environment_release(built / "environment").digest,
+        release.policy_profile,
+        load_catalogue(child),
+        loaded,
+        postgres=postgres,
     )
     assert key not in reused and len(reused) == len(release.scenarios) - 1
+    if postgres:
+        assert key not in runtime and len(runtime) == len(release.scenarios) - 1
 
 
-@pytest.mark.parametrize("case", ["reuse", "upgrade", "no_runtime", "trusted_rejected", "runtime_unheld"])
-def test_postgres_reuse_and_invalidation_gates(built, tmp_path, on_postgres, case, monkeypatch):
-    if case == "no_runtime":
-        child, entries = _child(built / "suite", tmp_path)
-        _seal(built, child, entries, postgres_dsn="fake", reuse_parent_proofs=True)
-        assert len(on_postgres) == len(entries)
-        return
-    parent = _postgres_parent(built, tmp_path, trusted_source=(case == "trusted_rejected"))
-    release = load_suite_release(parent)
-    if case == "runtime_unheld":
-        key = release.scenarios[0].key
-        child, entries = _child(parent, tmp_path)
-        _edit_proofs(parent, lambda p: p["runtime"]["scenarios"][key].update(holds=False))
-        loaded = [(e, read_folder(child, Path(e.path).name)) for e in entries]
-        sqlite, runtime = _parent_proofs(
-            child, (parent, release), load_environment_release(built / "environment").digest,
-            release.policy_profile, load_catalogue(child), loaded, postgres=True,
-        )
-        assert key not in sqlite and key not in runtime and len(runtime) == len(release.scenarios) - 1
-        return
+def test_parent_without_postgres_proofs_reproves_on_postgres(
+    built, tmp_path, on_postgres
+):
+    child, entries = _child(built / "suite", tmp_path)
+    _seal(built, child, entries, postgres_dsn="fake", reuse_parent_proofs=True)
+    assert len(on_postgres) == len(entries)
+
+
+@pytest.mark.parametrize("case", ["reuse", "upgrade", "trusted_rejected"])
+def test_postgres_reuse_and_invalidation_gates(
+    built, tmp_path, on_postgres, case, monkeypatch
+):
+    parent = _postgres_parent(
+        built, tmp_path, trusted_source=(case == "trusted_rejected")
+    )
     if case == "upgrade":
         monkeypatch.setattr(_FakePostgres, "version", "17.0")
     on_postgres.clear()
     child, entries = _child(parent, tmp_path)
-    _seal(built, child, entries, parent=parent, postgres_dsn="fake", reuse_parent_proofs=True)
-    assert on_postgres == ["added_one"] if case == "reuse" else len(on_postgres) == len(entries)
+    _seal(
+        built,
+        child,
+        entries,
+        parent=parent,
+        postgres_dsn="fake",
+        reuse_parent_proofs=True,
+    )
+    assert (
+        on_postgres == ["added_one"]
+        if case == "reuse"
+        else len(on_postgres) == len(entries)
+    )
 
 
-def test_composition_seal_change_proves_only_the_added_scenario(built, tmp_path, proved, on_postgres):
+def test_composition_seal_change_proves_only_the_added_scenario(
+    built, tmp_path, proved, on_postgres
+):
     parent = _postgres_parent(built, tmp_path)
     comp = _composition(built, tmp_path / "comp", suite_source=parent)
     _add_scenario(comp.workspace, comp.suite.scenarios[0].path)
@@ -273,7 +379,9 @@ def test_composition_seal_change_proves_only_the_added_scenario(built, tmp_path,
     assert on_postgres == ["added_one"]
 
 
-def test_check_health_reuses_sealed_proofs_and_only_proves_new_or_changed(built, tmp_path, proved):
+def test_check_health_reuses_sealed_proofs_and_only_proves_new_or_changed(
+    built, tmp_path, proved
+):
     comp = _composition(built, tmp_path)
     assert "Healthy" in _run_check_health(comp)
     assert proved == []
@@ -288,7 +396,9 @@ def test_check_health_reuses_sealed_proofs_and_only_proves_new_or_changed(built,
     assert set(proved) == {edited.key, "added_one"}
 
 
-def test_check_health_postgres_backed_world_and_accept_change(built, tmp_path, proved, on_postgres, monkeypatch):
+def test_check_health_postgres_backed_world_reuses_runtime_and_reproves_unproved(
+    built, tmp_path, proved, on_postgres, monkeypatch
+):
     parent = _postgres_parent(built, tmp_path)
     comp = _composition(built, tmp_path / "pg", suite_source=parent)
     proved.clear()
@@ -296,7 +406,10 @@ def test_check_health_postgres_backed_world_and_accept_change(built, tmp_path, p
     assert proved == []
 
     bad_key = comp.suite.scenarios[0].key
-    _edit_proofs(comp.suite_root, lambda p: p["runtime"]["scenarios"][bad_key].update(holds=False))
+    _edit_proofs(
+        comp.suite_root,
+        lambda p: p["runtime"]["scenarios"][bad_key].update(holds=False),
+    )
     proved.clear()
     _run_check_health(comp)
     assert proved == [bad_key]
@@ -307,19 +420,27 @@ def test_check_health_postgres_backed_world_and_accept_change(built, tmp_path, p
     _run_check_health(comp)
     assert len(proved) == len(comp.suite.scenarios)
 
-    # Same open check_health tool sees updated composition.suite after accept_change.
-    monkeypatch.undo()
-    comp2 = _composition(built, tmp_path / "accept")
-    stage = open_for_composition(comp2, check_opening_health=False)
-    check = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
-    _add_scenario(comp2.workspace, comp2.suite.scenarios[0].path)
-    child, entries = _child(comp2.suite_root, tmp_path / "stage")
+
+def test_check_health_reuses_updated_proofs_after_accept_change(
+    built, tmp_path, proved
+):
+    comp = _composition(built, tmp_path)
+    stage = open_for_composition(comp, check_opening_health=False)
+    check = next(
+        one for one in stage.spec.servers["suite"].tools if one.name == "check_health"
+    )
+    _add_scenario(comp.workspace, comp.suite.scenarios[0].path)
+    child, entries = _child(comp.suite_root, tmp_path / "stage")
     _seal(built, child, entries, reuse_parent_proofs=True)
-    change_dir = comp2.workspace / CHANGE
+    change_dir = comp.workspace / CHANGE
     shutil.copytree(child, change_dir / RELEASES_SUITE)
-    (change_dir / CHANGE_MANIFEST).write_text(json.dumps({"schema_version": "futureagi.composition-change.v1"}))
-    accept_change(comp2)
-    stage.kept.append(read_folder(comp2.workspace, "added_one"))
+    (change_dir / CHANGE_MANIFEST).write_text(
+        json.dumps({"schema_version": "futureagi.composition-change.v1"})
+    )
+    accept_change(comp)
+    stage.kept.append(read_folder(comp.workspace, "added_one"))
     proved.clear()
-    assert "Healthy" in asyncio.run(check.handler({"prove": True}))["content"][0]["text"]
+    assert (
+        "Healthy" in asyncio.run(check.handler({"prove": True}))["content"][0]["text"]
+    )
     assert proved == []

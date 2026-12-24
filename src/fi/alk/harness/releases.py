@@ -32,7 +32,11 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from .catalogue import Catalogue
+    from .scenario import Scenario
 from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
@@ -1898,15 +1902,15 @@ RUNTIME_ENGINE = "postgres"
 
 def _parent_proofs(
     root: Path,
-    parent: tuple[Path, Any],
+    parent: tuple[Path, SuiteReleaseV1],
     environment_digest: str,
     profile: PolicyProfile,
-    catalogue: Any,
-    loaded: Sequence[tuple[SuiteScenario, Any]],
+    catalogue: Catalogue,
+    loaded: Sequence[tuple[SuiteScenario, Scenario]],
     *,
-    postgres: bool,
+    postgres: bool | None,
     trusted_source: bool = False,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], str | None]:
     """Parent SQLite and PostgreSQL proofs for scenarios whose proof inputs are unchanged."""
     from . import job as job_module
     from . import prove as prove_module
@@ -1916,26 +1920,27 @@ def _parent_proofs(
     try:
         proofs = _read_json(parent_root / PROOFS, "suite_release_invalid")
     except ReleaseError:
-        return {}, {}
+        return {}, {}, None
     if not isinstance(proofs, dict):
-        return {}, {}
+        return {}, {}, None
     runtime = proofs.get("runtime") if isinstance(proofs.get("runtime"), dict) else {}
+    require_pg = bool(runtime.get("engine")) if postgres is None else postgres
     if (
         proofs.get("environment") != environment_digest
         or proofs.get("policy_profile") != profile.model_dump(mode="json")
         or proofs.get("prover_version") != prove_module.PROVER_VERSION
         or proofs.get("actors") != job_module.actors_on(job_module.current_actors_switch())
-        or (postgres and runtime.get("engine") != RUNTIME_ENGINE)
-        or (postgres and runtime.get("trusted_source") and not trusted_source)
+        or (require_pg and runtime.get("engine") != RUNTIME_ENGINE)
+        or (require_pg and runtime.get("trusted_source") and not trusted_source)
     ):
-        return {}, {}
+        return {}, {}, None
     before = load_catalogue(parent_root)
     if [one.model_dump(mode="json") for one in before.suite_evals] != [
         one.model_dump(mode="json") for one in catalogue.suite_evals
     ]:
-        return {}, {}
+        return {}, {}, None
 
-    def definitions(source: Any) -> dict[str, Any]:
+    def definitions(source: Catalogue) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for goal in source.sub_goals:
             out.setdefault(goal.name, goal.model_dump(mode="json"))
@@ -1956,7 +1961,7 @@ def _parent_proofs(
             or not record.get("holds")
             or record.get("assumed")
             or (
-                postgres
+                require_pg
                 and (not isinstance(runtime_record, dict) or not runtime_record.get("holds"))
             )
             or _scenario_files(root, entry.path)
@@ -1968,9 +1973,10 @@ def _parent_proofs(
         ):
             continue
         sqlite[entry.key] = record
-        if postgres:
+        if require_pg:
             on_postgres[entry.key] = runtime_record
-    return sqlite, on_postgres
+    server_version = runtime.get("server_version") if on_postgres else None
+    return sqlite, on_postgres, server_version if isinstance(server_version, str) else None
 
 
 def reusable_proof_keys(
@@ -1978,17 +1984,16 @@ def reusable_proof_keys(
     suite_root: Path,
     suite: SuiteReleaseV1,
     environment_digest: str,
-    catalogue: Any,
-    scenarios: Sequence[Any],
+    catalogue: Catalogue,
+    scenarios: Sequence[Scenario],
     *,
     attached: Collection[str] = (),
 ) -> set[str]:
     """Scenario keys in `root` whose sealed proof in `suite_root` still covers the working copy."""
-    counts = Counter(getattr(one, "scenario_key", "") for one in scenarios)
-    loaded = []
+    counts = Counter(one.scenario_key for one in scenarios)
+    loaded: list[tuple[SuiteScenario, Scenario]] = []
     for scenario in scenarios:
-        key = getattr(scenario, "scenario_key", "") or ""
-        name = getattr(scenario, "name", "") or ""
+        key, name = scenario.scenario_key, scenario.name
         if counts[key] != 1 or not key or not name:
             continue
         try:
@@ -1998,23 +2003,14 @@ def reusable_proof_keys(
         loaded.append((entry, scenario))
     if not loaded:
         return set()
-    try:
-        proofs = _read_json(suite_root / PROOFS, "suite_release_invalid")
-    except ReleaseError:
-        return set()
-    if not isinstance(proofs, dict):
-        return set()
-    postgres = bool(attached) or bool(
-        isinstance(proofs.get("runtime"), dict) and proofs["runtime"].get("engine")
-    )
-    sqlite, _ = _parent_proofs(
+    sqlite, _, _ = _parent_proofs(
         root,
         (suite_root, suite),
         environment_digest,
         suite.policy_profile,
         catalogue,
         loaded,
-        postgres=postgres,
+        postgres=True if attached else None,
     )
     return set(sqlite)
 
@@ -2615,7 +2611,7 @@ def seal_suite_release(
         root, name, loaded, parent[0] if parent else None, catalogue=catalogue
     )
     (root / PROOFS).unlink(missing_ok=True)
-    reused, reused_runtime = (
+    reused, reused_runtime, reused_on = (
         _parent_proofs(
             root,
             parent,
@@ -2627,7 +2623,7 @@ def seal_suite_release(
             trusted_source=trusted_source,
         )
         if reuse_parent_proofs and parent is not None
-        else ({}, {})
+        else ({}, {}, None)
     )
     proofs = _prove_all(
         root,
@@ -2658,11 +2654,7 @@ def seal_suite_release(
             catalogue=catalogue,
             trusted_source=trusted_source,
             reused=reused_runtime,
-            reused_on=(
-                _read_json(parent[0] / PROOFS, "suite_release_invalid").get("runtime") or {}
-            ).get("server_version")
-            if reused_runtime and parent is not None
-            else None,
+            reused_on=reused_on,
         )
         if postgres_dsn
         else None
