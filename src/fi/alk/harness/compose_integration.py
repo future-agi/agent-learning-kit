@@ -6,6 +6,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -24,6 +25,107 @@ from .bundle_v2 import (
 )
 from .process_preflight import preflight_bundle
 from .runtime_selection import ComposeSelection, select_runtime
+
+
+_COMPOSE_HYBRID_SEED_TARGET = "/docker-entrypoint-initdb.d/zz-alk-hybrid-world-seed.sql"
+_POSTGRES_IMAGE_RE = re.compile(
+    r"(?:^|/)(?:postgres|pgvector|postgis|timescaledb)(?:[:@]|$)",
+    re.IGNORECASE,
+)
+
+
+def _compose_postgres_services(services: dict) -> list[str]:
+    """Return sorted Compose service names that run PostgreSQL and accept initdb SQL scripts."""
+    matched: list[str] = []
+    for name, service in sorted(services.items()):
+        if not isinstance(service, dict):
+            continue
+        image = str(service.get("image") or "").strip()
+        if image and _POSTGRES_IMAGE_RE.search(image):
+            matched.append(name)
+            continue
+        mounts = service.get("volumes") or []
+        if any(
+            (isinstance(m, str) and "/docker-entrypoint-initdb.d" in m)
+            or (
+                isinstance(m, dict)
+                and "/docker-entrypoint-initdb.d" in str(m.get("target") or "")
+            )
+            for m in mounts
+        ):
+            matched.append(name)
+            continue
+        env = service.get("environment") or {}
+        if isinstance(env, dict):
+            env_keys = set(env.keys())
+        elif isinstance(env, list):
+            env_keys = {
+                str(item).partition("=")[0].strip()
+                for item in env
+                if isinstance(item, str)
+            }
+        else:
+            env_keys = set()
+        if env_keys & {"POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD"}:
+            matched.append(name)
+    return matched
+
+
+def _apply_compose_hybrid_seed(
+    authoring: Path,
+    temporary: Path,
+    document: dict,
+    *,
+    include_scenarios: bool,
+    mat_cfg: dict[str, object],
+) -> tuple[bool, list[str]]:
+    """Stage and wire hybrid ``world_seed.sql`` into Compose PostgreSQL service(s), enforcing INV-2."""
+    from .bundle_author_v2 import BundleAuthorError
+    from .design.materialization import HYBRID_WORLD_SEED_FILE, verify_hybrid_world_seed_inv2
+
+    if not include_scenarios:
+        return False, []
+    seed_leaks = verify_hybrid_world_seed_inv2(authoring)
+    if seed_leaks:
+        raise BundleAuthorError("bundle_inv2_violation: " + "; ".join(seed_leaks[:8]))
+
+    hybrid_seed_path = authoring / HYBRID_WORLD_SEED_FILE
+    if hybrid_seed_path.is_symlink():
+        raise BundleAuthorError(
+            f"bundle_inv2_violation: {HYBRID_WORLD_SEED_FILE} must not be a symlink"
+        )
+    hybrid_seed_sql = (
+        hybrid_seed_path.read_text(encoding="utf-8").strip()
+        if hybrid_seed_path.is_file()
+        else ""
+    )
+    wb = mat_cfg.get("world_bindings")
+    requires_seed = bool(hybrid_seed_sql) or (isinstance(wb, dict) and bool(wb.get("tables")))
+    if not requires_seed:
+        return False, []
+    if not hybrid_seed_sql:
+        raise BundleAuthorError(
+            "compose_hybrid_seed_missing: materialization_config declares world_bindings.tables "
+            "but authoring/world_seed.sql is empty or missing"
+        )
+    pg_services = _compose_postgres_services(document.get("services") or {})
+    if not pg_services:
+        raise BundleAuthorError(
+            "compose_hybrid_seed_db_service_missing: hybrid world_seed.sql requires a PostgreSQL "
+            "service in compose.yaml so scenario seed rows can be applied"
+        )
+    seed_dir = temporary / "seed"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(seed_dir, 0o700)
+    staged_seed = seed_dir / "hybrid-world-seed.sql"
+    staged_seed.write_text(hybrid_seed_sql + "\n", encoding="utf-8")
+    os.chmod(staged_seed, 0o600)
+    for svc_name in pg_services:
+        document["services"][svc_name]["x-alk-hybrid-seed"] = {
+            "destination": _COMPOSE_HYBRID_SEED_TARGET,
+            "content": hybrid_seed_sql + "\n",
+        }
+    return True, pg_services
 
 
 def enabled() -> bool:
@@ -297,9 +399,20 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
             # Sealed as on a native build, after door.json, so the platform reads each worker's flag and what each
             # scenario relies on.
             write_worker_limits(temporary)
-        (temporary / "compose.json").write_text(json.dumps(document, indent=2))
         materialized_metadata: dict[str, object] = {}
+        adopted_materialized: list[str] = []
         if include_scenarios and _is_oracle_graded_authoring(authoring):
+            for mat_name in (
+                "materialization_config.json",
+                "proofs.json",
+                "splits.json",
+                "calibration.json",
+            ):
+                if (temporary / mat_name).is_file():
+                    adopted_materialized.append(mat_name)
+            for priv_dir in ("private/ground_truth", "private/specs", "private/checks"):
+                if (temporary / priv_dir).is_dir():
+                    adopted_materialized.append(priv_dir + "/")
             mat_cfg_path = temporary / "materialization_config.json"
             mat_cfg: dict[str, object] = {}
             if mat_cfg_path.is_file():
@@ -309,6 +422,15 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
                         mat_cfg = parsed_cfg
                 except (OSError, ValueError):
                     mat_cfg = {}
+            hybrid_seeded, pg_services = _apply_compose_hybrid_seed(
+                Path(authoring),
+                temporary,
+                document,
+                include_scenarios=include_scenarios,
+                mat_cfg=mat_cfg,
+            )
+            if hybrid_seeded:
+                adopted_materialized.append("seed/hybrid-world-seed.sql")
             materialized_metadata = {
                 "materialized_suite": True,
                 **(
@@ -321,7 +443,21 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
                     if mat_cfg.get("domain")
                     else {}
                 ),
+                **(
+                    {"private_checks": True}
+                    if (temporary / "private" / "checks").is_dir()
+                    else {}
+                ),
+                **(
+                    {
+                        "hybrid_world_seed": True,
+                        "hybrid_world_seed_services": pg_services,
+                    }
+                    if hybrid_seeded
+                    else {}
+                ),
             }
+        (temporary / "compose.json").write_text(json.dumps(document, indent=2))
         manifest = EnvironmentBundleV2(
             schema_version=BUNDLE_V2_SCHEMA_VERSION,
             digest="sha256:" + "0" * 64,
@@ -355,7 +491,11 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
                 source_digest=source_fingerprint(source),
                 generator="fi.alk.harness.compose_integration",
                 generator_version="1",
-                adopted_files=(["scenarios/"] if include_scenarios else []) + ["contract.json"],
+                adopted_files=(
+                    (["scenarios/"] if include_scenarios else [])
+                    + ["contract.json"]
+                    + adopted_materialized
+                ),
                 generated_files=["compose.json", "manifest.json"],
             ),
             metadata={
@@ -584,6 +724,9 @@ async def validate_native(
                     timeout=_chat_target_timeout_seconds(),
                     job=job,
                     runtime=runtime,
+                    bundle=bundle,
+                    work_directory=work,
+                    contract=contract,
                 )
         evidence_path = authoring / "generic-harness" / "native-no-action.json"
         evidence_path.parent.mkdir(parents=True, exist_ok=True)

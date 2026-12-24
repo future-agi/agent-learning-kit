@@ -114,12 +114,20 @@ def _populate_materialized_workspace(
         "_materialize_many",
         lambda directives, **_kw: [
             _fake_ocr_result(
-                fields={
-                    "vendor_gstin": "27AABCU9603R1ZM",
-                    "invoice_number": f"INV-2026-00{idx + 1}",
-                    "po_number": f"PO-44{idx + 1}",
-                    "grand_total": 10000.0 + idx * 500.0,
-                }
+                fields=(
+                    {
+                        "vendor_gstin": f"27AABCU9603R1Z{idx + 1}",
+                        "invoice_number": f"INV-2026-00{idx + 1}",
+                        "grand_total": 10000.0 + idx * 500.0,
+                    }
+                    if with_world_bindings
+                    else {
+                        "vendor_gstin": "27AABCU9603R1ZM",
+                        "invoice_number": f"INV-2026-00{idx + 1}",
+                        "po_number": f"PO-44{idx + 1}",
+                        "grand_total": 10000.0 + idx * 500.0,
+                    }
+                )
             )
             for idx, _ in enumerate(directives)
         ],
@@ -128,12 +136,20 @@ def _populate_materialized_workspace(
         "domain": "invoice",
         "languages": ["en"],
         "default_scan_profile": "phone_photo",
-        "field_schema": {
-            "vendor_gstin": "string",
-            "invoice_number": "string",
-            "po_number": "string",
-            "grand_total": "currency",
-        },
+        "field_schema": (
+            {
+                "vendor_gstin": "string",
+                "invoice_number": "string",
+                "grand_total": "currency",
+            }
+            if with_world_bindings
+            else {
+                "vendor_gstin": "string",
+                "invoice_number": "string",
+                "po_number": "string",
+                "grand_total": "currency",
+            }
+        ),
     }
     if with_world_bindings:
         cfg_args["world_bindings"] = {
@@ -142,10 +158,14 @@ def _populate_materialized_workspace(
                     "table": "purchase_orders",
                     "columns": {
                         "po_number": "po_number",
-                        "vendor_gstin": "vendor_gstin",
                         "expected_total": "grand_total",
                     },
                     "defaults": {"status": "open"},
+                    "discrepancy": {
+                        "column": "expected_total",
+                        "mode": "scale",
+                        "factor": 0.85,
+                    },
                 }
             ],
             "expected_state_checks": [
@@ -177,6 +197,7 @@ def _populate_materialized_workspace(
                     "tags": ["gst", "duplicate"],
                     "split": "train",
                     "must_pass": True,
+                    **({"scenario_facts": {"po_number": "PO-441"}} if with_world_bindings else {}),
                     "sub_goals": [
                         "field:vendor_gstin",
                         "field:grand_total",
@@ -203,6 +224,7 @@ def _populate_materialized_workspace(
                     "tags": ["handwritten", "test"],
                     "split": "test",
                     "must_pass": True,
+                    **({"scenario_facts": {"po_number": "PO-442"}} if with_world_bindings else {}),
                     "sub_goals": ["field:vendor_gstin", "field:grand_total"],
                     "materialization": {
                         "type": "document",
@@ -837,3 +859,696 @@ def test_build_materialized_corpus_episode_is_inv2_safe_and_attached_in_schedule
     assert receipt.benchmark_artifacts is not None
     assert receipt.benchmark_artifacts["corpus_episode"]["media_artifact_id"] == ce["media_artifact_id"]
     assert receipt.benchmark_artifacts["corpus_episode"]["reference_redacted"] is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Opus Audit Regressions: P0-2, P1-1, P1-4, P2-4, P2-5, and Zero-Retry Schema/Brief Polish
+# ---------------------------------------------------------------------------
+
+
+def test_p0_2_refuses_test_split_world_bindings_and_seed_sql_leaking_graded_gt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from fi.alk.harness.bundle_author_v2 import BundleAuthorError
+    from fi.alk.harness.releases import ReleaseError
+
+    ws = tmp_path / "p02_ws"
+    _seed_minimal_world(ws)
+    monkeypatch.setattr(
+        mat,
+        "_materialize_one",
+        lambda directive, **_kw: _fake_ocr_result(
+            fields={
+                "vendor_gstin": "27AABCU9603R1ZM",
+                "invoice_number": "INV-2026-0099",
+                "grand_total": 10500.0,
+            }
+        ),
+    )
+    mat.configure_materialization_workspace(
+        ws,
+        design_name="ap_invoice_agent",
+        modality="ocr_document",
+        args={
+            "domain": "invoice",
+            "field_schema": {
+                "vendor_gstin": "string",
+                "invoice_number": "string",
+                "grand_total": "currency",
+            },
+        },
+    )
+
+    # 1. Refused at authoring time when test-split binds graded grand_total without discrepancy.
+    with pytest.raises(ValueError, match="INV-2 holdout contamination"):
+        mat.materialize_scenario_in_workspace(
+            ws,
+            design_name="ap_invoice_agent",
+            modality="ocr_document",
+            args={
+                "name": "Leaking Test Invoice",
+                "scenario_key": "leaking_test_invoice",
+                "brief": "Handwritten total overwrite with ERP lookup.",
+                "use_case": "Handwritten Total Correction",
+                "split": "test",
+                "sub_goals": ["field:grand_total"],
+                "scenario_facts": {"po_number": "PO-901"},
+                "world_bindings": {
+                    "tables": [
+                        {
+                            "table": "purchase_orders",
+                            "columns": {
+                                "po_number": "po_number",
+                                "expected_total": "grand_total",
+                            },
+                        }
+                    ]
+                },
+                "materialization": {"type": "document", "spec": {"family": "invoice"}},
+            },
+        )
+
+    # 2. Refused when test-split discrepancy produces no actual difference (factor=1.0).
+    with pytest.raises(ValueError, match="INV-2 holdout contamination"):
+        mat.materialize_scenario_in_workspace(
+            ws,
+            design_name="ap_invoice_agent",
+            modality="ocr_document",
+            args={
+                "name": "Noop Discrepancy Test Invoice",
+                "scenario_key": "noop_disc_test_invoice",
+                "brief": "Zero-effect discrepancy must still be refused on test split.",
+                "use_case": "Handwritten Total Correction",
+                "split": "test",
+                "sub_goals": ["field:grand_total"],
+                "scenario_facts": {"po_number": "PO-902"},
+                "world_bindings": {
+                    "tables": [
+                        {
+                            "table": "purchase_orders",
+                            "columns": {
+                                "po_number": "po_number",
+                                "expected_total": "grand_total",
+                            },
+                            "discrepancy": {
+                                "column": "expected_total",
+                                "mode": "scale",
+                                "factor": 1.0,
+                            },
+                        }
+                    ]
+                },
+                "materialization": {"type": "document", "spec": {"family": "invoice"}},
+            },
+        )
+
+    # 3. Allowed on test split when graded key has an explicit differing discrepancy and
+    #    non-graded lookup key (po_number) is bound verbatim.
+    summary, is_err = mat.materialize_scenario_in_workspace(
+        ws,
+        design_name="ap_invoice_agent",
+        modality="ocr_document",
+        args={
+            "name": "Clean Discrepancy Test Invoice",
+            "scenario_key": "clean_disc_test_invoice",
+            "brief": "PO total differs from handwritten invoice total by 15%.",
+            "use_case": "Handwritten Total Correction",
+            "split": "test",
+            "sub_goals": ["field:grand_total"],
+            "scenario_facts": {"po_number": "PO-903"},
+            "world_bindings": {
+                "tables": [
+                    {
+                        "table": "purchase_orders",
+                        "columns": {
+                            "po_number": "po_number",
+                            "expected_total": "grand_total",
+                        },
+                        "discrepancy": {
+                            "column": "expected_total",
+                            "mode": "scale",
+                            "factor": 0.85,
+                        },
+                    }
+                ]
+            },
+            "materialization": {"type": "document", "spec": {"family": "invoice"}},
+        },
+    )
+    assert not is_err, summary
+    fin = mat.finalize_materialized_workspace(ws, modality="ocr_document")
+    assert fin["ok"] is True
+
+    # 4. Fail-closed across packaging, sealing, bundle authoring, and runtime validation
+    #    if a tampered world_seed.sql leaks the held-out grand_total or vendor_gstin.
+    tampered_seed = (
+        'INSERT INTO "purchase_orders" ("expected_total", "po_number") '
+        "VALUES (10500.0, 'PO-903') ON CONFLICT DO NOTHING;\n"
+    )
+    per_seed = ws / "scenarios" / "clean_disc_test_invoice" / "world_seed.sql"
+    orig_seed = per_seed.read_text(encoding="utf-8")
+    per_seed.write_text(tampered_seed, encoding="utf-8")
+    (ws / "world_seed.sql").write_text(tampered_seed, encoding="utf-8")
+
+    with pytest.raises(ReleaseError, match="INV-2 holdout contamination"):
+        mat.verify_and_package_materialized_suite(ws, modality="ocr_document")
+    with pytest.raises(ReleaseError, match="INV-2 holdout contamination"):
+        mat.verify_materialized_scenario_sealed(
+            ws, "clean_disc_test_invoice", "scenarios/clean_disc_test_invoice"
+        )
+
+    # Runtime validation gate rejects leaked seed/world.sql even when per-scenario seed is clean.
+    per_seed.write_text(orig_seed, encoding="utf-8")
+    (ws / "world_seed.sql").write_text(orig_seed, encoding="utf-8")
+    bundle = tmp_path / "tampered_bundle"
+    bundle.mkdir()
+    _copy_scenarios(ws, bundle, count=1)
+    write_contract(_synth_contract("ocr_document"), ws)
+    (bundle / "contract.json").write_text(
+        (ws / "contract.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (bundle / "seed").mkdir()
+    (bundle / "seed" / "world.sql").write_text(
+        'INSERT INTO "vendors" ("gstin") VALUES (\'27AABCU9603R1ZM\');\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeValidationError, match="INV-2"):
+        _verify_materialized_bundle_gates(ws, bundle)
+
+    # author_bundle_v2 refuses authoring workspace whose combined world_seed.sql leaks test GT.
+    (ws / "world_seed.sql").write_text(tampered_seed, encoding="utf-8")
+    source = tmp_path / "repo_p02"
+    source.mkdir()
+    (source / "agent.py").write_text(
+        "def agent_callback(messages, **kwargs):\n    return {'content': '{}'}\n",
+        encoding="utf-8",
+    )
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-p02",
+            "run_id": "run-p02",
+            "execution": "hosted",
+            "source": {"kind": "archive", "archive_artifact_id": "src-p02"},
+            "agent": {"connector": "chat", "secret_refs": {}},
+            "scenario_count": 1,
+            "metadata": {"name": "ap-p02"},
+            "runtime": {"isolation": "dedicated_vm", "cpu_units": 2, "memory_mb": 4096, "parallelism": 1},
+        }
+    )
+    with pytest.raises(BundleAuthorError, match="bundle_inv2_violation"):
+        author_bundle_v2(
+            source=source,
+            job=job,
+            authoring=ws,
+            output=ws / "environment-bundle",
+            include_scenarios=True,
+        )
+
+
+def test_p1_1_compose_compile_bundle_wires_hybrid_seed_and_validate_native_attaches_media(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from fi.alk.harness import compose_integration
+    from fi.alk.harness.bundle_author_v2 import BundleAuthorError
+    from fi.alk.harness.certified_compose_runtime import normalize_compose
+    from fi.alk.harness.compose_image_lock import ResolvedComposeImage
+
+    source = tmp_path / "compose_src"
+    source.mkdir()
+    (source / "compose.yaml").write_text(
+        "services:\n"
+        "  app:\n"
+        "    image: example/ap-agent:1\n"
+        "    ports: ['3000:3000']\n"
+        "    depends_on: [db]\n"
+        "  db:\n"
+        "    image: postgres:16\n"
+        "    environment:\n"
+        "      POSTGRES_DB: erp\n",
+        encoding="utf-8",
+    )
+    authoring = tmp_path / "compose_auth"
+    _seed_minimal_world(authoring)
+    runtime_cfg = {
+        "execution": "compose",
+        "compose_file": "compose.yaml",
+        "service": "app",
+        "interface": {
+            "kind": "http",
+            "protocol": "json_template",
+            "port": 3000,
+            "path": "/chat",
+            "request_template": {"message": "{{new_message_content}}"},
+        },
+    }
+    contract = _synth_contract("ocr_document", runtime=runtime_cfg)
+    write_contract(contract, authoring)
+    _populate_materialized_workspace(
+        monkeypatch, authoring, finalize=True, with_world_bindings=True
+    )
+    contract_dict = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "compose-hybrid",
+            "run_id": "compose-hybrid",
+            "execution": "local",
+            "source": {"kind": "local_repository", "local_path": str(source)},
+            "agent": {"connector": "auto"},
+            "scenario_count": 2,
+        }
+    )
+
+    class _FakeComposeProvider:
+        def resolve_images(self, *, manifest, document, runtime, source):
+            del manifest, runtime, source
+            doc = json.loads(document)
+            return [
+                ResolvedComposeImage(
+                    service=name,
+                    declared_reference=svc["image"],
+                    immutable_reference=f"{svc['image'].split(':', 1)[0]}@sha256:{'a' * 64}",
+                    platform="linux/amd64",
+                    correspondence="dependency",
+                )
+                for name, svc in sorted(doc["services"].items())
+                if svc.get("image")
+            ]
+
+    monkeypatch.setenv("ALK_TRUSTED_COMPOSE_SOCKET", "/private/alk/docker.sock")
+    monkeypatch.setattr(compose_integration, "provider", lambda *_a, **_kw: _FakeComposeProvider())
+
+    bundle_out = tmp_path / "compose_bundle"
+    manifest = compose_integration.compile_bundle(
+        source=source,
+        job=job,
+        authoring=authoring,
+        output=bundle_out,
+        contract=contract_dict,
+        include_scenarios=True,
+    )
+    assert manifest is not None
+    assert manifest.metadata["hybrid_world_seed"] is True
+    assert manifest.metadata["hybrid_world_seed_services"] == ["db"]
+    assert manifest.metadata.get("private_checks") is True
+    staged_seed = bundle_out / "seed" / "hybrid-world-seed.sql"
+    assert staged_seed.is_file()
+    assert stat.S_IMODE(staged_seed.stat().st_mode) == 0o600
+    assert "purchase_orders" in staged_seed.read_text(encoding="utf-8")
+
+    compose_doc = json.loads((bundle_out / "compose.json").read_text(encoding="utf-8"))
+    seed_cfg = compose_doc["services"]["db"]["x-alk-hybrid-seed"]
+    assert seed_cfg["destination"] == "/docker-entrypoint-initdb.d/zz-alk-hybrid-world-seed.sql"
+    assert "purchase_orders" in seed_cfg["content"]
+
+    # normalize_compose accepts x-alk-hybrid-seed cleanly.
+    normalized = normalize_compose(compose_doc, source, capabilities=manifest.capabilities)
+    assert "x-alk-hybrid-seed" in normalized["services"]["db"]
+
+    # Runtime validation gate accepts wired compose hybrid bundle, and fails loud if seed wiring is stripped.
+    _verify_materialized_bundle_gates(authoring, bundle_out)
+    staged_seed.unlink()
+    with pytest.raises(RuntimeValidationError, match="hybrid world_seed.sql"):
+        _verify_materialized_bundle_gates(authoring, bundle_out)
+
+    # Compose repo without a PostgreSQL service fails loud rather than silently dropping world_seed.sql.
+    no_db_source = tmp_path / "compose_no_db"
+    no_db_source.mkdir()
+    (no_db_source / "compose.yaml").write_text(
+        "services:\n  app:\n    image: example/ap-agent:1\n    ports: ['3000:3000']\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="compose_hybrid_seed_db_service_missing"):
+        compose_integration.compile_bundle(
+            source=no_db_source,
+            job=job,
+            authoring=authoring,
+            output=tmp_path / "compose_no_db_bundle",
+            contract=contract_dict,
+            include_scenarios=True,
+        )
+
+    # validate_native passes bundle, work_directory, and contract to probe_chat_ingress.
+    captured_probe_kwargs: list[dict[str, object]] = []
+
+    async def _fake_probe(**kwargs):
+        captured_probe_kwargs.append(kwargs)
+
+    class _FakeNativeProvider:
+        async def provision(self, *_a, **_kw):
+            return [
+                SimpleNamespace(
+                    world_index=0,
+                    endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:3000")},
+                )
+            ]
+
+        async def healthy(self, *_a, **_kw):
+            return True
+
+        async def reset(self, *_a, **_kw):
+            return None
+
+        async def close(self, *_a, **_kw):
+            return None
+
+    class _FakeWorld:
+        def read_only(self):
+            return self
+
+    class _FakeFactory:
+        def __init__(self, _bundle):
+            pass
+
+        async def create(self, *_a, **_kw):
+            return _FakeWorld()
+
+    monkeypatch.setattr(compose_integration, "provider", lambda *_a, **_kw: _FakeNativeProvider())
+    monkeypatch.setattr("fi.alk.harness.chat_readiness.probe_chat_ingress", _fake_probe)
+    monkeypatch.setattr(
+        "fi.alk.harness.world.observation.ObservationWorldFactory", _FakeFactory
+    )
+    monkeypatch.setattr(
+        "fi.alk.harness.tool_certification.certify_tool_inventory",
+        lambda *_a, **_kw: SimpleNamespace(tools=[]),
+    )
+    monkeypatch.setattr(
+        "fi.alk.harness.authoring_runtime_validation._write_runtime_evidence",
+        lambda **_kw: None,
+    )
+    monkeypatch.setattr(
+        "fi.alk.harness.authoring_runtime_validation._freeze_certified_bundle",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        "fi.alk.harness.scenario_source.load_scenarios",
+        lambda *_a, **_kw: [
+            SimpleNamespace(
+                scenario_key="tally_gst_duplicate_blocked",
+                source_scenario_key="tally_gst_duplicate_blocked",
+                scenario_id="sc-1",
+                setup=lambda _w: None,
+                ready=lambda _w: True,
+                sub_goals=[],
+            )
+        ],
+    )
+    work_dir = tmp_path / "compose_work"
+    work_dir.mkdir()
+    job_one = job.model_copy(update={"scenario_count": 1})
+    count = asyncio.run(
+        compose_integration.validate_native(
+            job=job_one,
+            source=source,
+            authoring=authoring,
+            bundle=bundle_out,
+            manifest=manifest,
+            work=work_dir,
+            values={},
+            redactions={},
+            executor=None,
+            readiness_only=False,
+        )
+    )
+    assert count == 1
+    assert len(captured_probe_kwargs) == 1
+    assert captured_probe_kwargs[0]["bundle"] == bundle_out
+    assert captured_probe_kwargs[0]["work_directory"] == work_dir
+    assert isinstance(captured_probe_kwargs[0]["contract"], AgentContract)
+
+
+def test_p1_4_intermediate_symlink_traversal_rejected_in_media_ready_and_delete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from fi.alk.harness.releases import ReleaseError
+
+    ws = tmp_path / "sym_ws"
+    _seed_minimal_world(ws)
+    _populate_materialized_workspace(monkeypatch, ws, finalize=True)
+
+    external = tmp_path / "external_secret_dir"
+    external.mkdir()
+    ext_media = external / "media.png"
+    ext_media.write_bytes(_PNG_1X1)
+    ext_marker = external / "keep_me.txt"
+    ext_marker.write_text("must not be deleted", encoding="utf-8")
+
+    # Replace scenarios/<key> with a symlink to external directory (leaf media.png is NOT a symlink!).
+    key = "tally_gst_duplicate_blocked"
+    sc_dir = ws / "scenarios" / key
+    orig_doc = (sc_dir / "scenario.json").read_text(encoding="utf-8")
+    (external / "scenario.json").write_text(orig_doc, encoding="utf-8")
+    import shutil as _shutil
+
+    _shutil.rmtree(sc_dir)
+    sc_dir.symlink_to(external)
+
+    with pytest.raises(ReleaseError, match="symlink"):
+        mat._verify_relative_media_path(ws, f"scenarios/{key}/media.png", key)
+
+    ready, problems = mat.materialized_suite_ready(ws, modality="ocr_document", wanted=2)
+    assert not ready
+    assert any("symlink" in p for p in problems)
+
+    with pytest.raises(ReleaseError, match="symlink"):
+        mat.verify_and_package_materialized_suite(ws, modality="ocr_document")
+
+    with pytest.raises(ReleaseError, match="symlink"):
+        mat.verify_materialized_scenario_sealed(ws, key, f"scenarios/{key}")
+
+    with pytest.raises(ValueError, match="symlink"):
+        mat.delete_materialized_scenario_in_workspace(ws, key)
+    # External directory and its contents MUST remain completely intact!
+    assert ext_marker.is_file()
+
+    # Also guard symlinked private/checks/<key> on delete.
+    sc_dir.unlink()
+    ext_checks = tmp_path / "external_checks"
+    ext_checks.mkdir()
+    (ext_checks / "sentinel.py").write_text("# keep\n", encoding="utf-8")
+    priv_checks_dir = ws / "private" / "checks" / key
+    priv_checks_dir.parent.mkdir(parents=True, exist_ok=True)
+    priv_checks_dir.symlink_to(ext_checks)
+    with pytest.raises(ValueError, match="symlink"):
+        mat.delete_materialized_scenario_in_workspace(ws, key)
+    assert (ext_checks / "sentinel.py").is_file()
+
+
+def test_p2_4_reseal_refreshes_hybrid_world_seed_and_restores_skipped_private_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    authoring = tmp_path / "auth_p24"
+    _seed_minimal_world(authoring)
+    write_contract(_synth_contract("ocr_document"), authoring)
+    _populate_materialized_workspace(
+        monkeypatch, authoring, finalize=True, with_world_bindings=True
+    )
+    source = tmp_path / "repo_p24"
+    source.mkdir()
+    (source / "agent.py").write_text(
+        "def agent_callback(messages, **kwargs):\n    return {'content': '{}'}\n",
+        encoding="utf-8",
+    )
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-p24",
+            "run_id": "run-p24",
+            "execution": "hosted",
+            "source": {"kind": "archive", "archive_artifact_id": "src-p24"},
+            "agent": {"connector": "chat", "secret_refs": {}},
+            "scenario_count": 2,
+            "metadata": {"name": "ap-p24"},
+            "runtime": {"isolation": "dedicated_vm", "cpu_units": 2, "memory_mb": 4096, "parallelism": 1},
+        }
+    )
+    bundle_dir = authoring / "environment-bundle"
+    author_bundle_v2(
+        source=source, job=job, authoring=authoring, output=bundle_dir, include_scenarios=True
+    )
+    world_sql_before = (bundle_dir / "seed" / "world.sql").read_text(encoding="utf-8")
+    assert "PO-441" in world_sql_before
+    assert "PO-442" in world_sql_before
+
+    # Dropping scenario 2 + resealing removes stale PO-442 row from seed/world.sql!
+    mat.delete_materialized_scenario_in_workspace(
+        authoring, "handwritten_kalam_total_overwrite"
+    )
+    reseal_scenarios(authoring)
+    world_sql_after = (bundle_dir / "seed" / "world.sql").read_text(encoding="utf-8")
+    assert "PO-441" in world_sql_after
+    assert "PO-442" not in world_sql_after
+
+    # _copy_scenarios(..., skip=..., sealed=...) restores private/checks/<key> for skipped keys.
+    restored = tmp_path / "restored_skip"
+    restored.mkdir()
+    _copy_scenarios(
+        authoring,
+        restored,
+        count=1,
+        skip=frozenset({"tally_gst_duplicate_blocked"}),
+        sealed=bundle_dir,
+    )
+    assert (
+        restored / "private" / "checks" / "tally_gst_duplicate_blocked" / "state_no_duplicate_post.py"
+    ).is_file()
+
+
+def test_p2_5_single_turn_handles_target_conversation_ended_and_continuation_cap(
+    tmp_path: Path,
+):
+    from fi.alk.harness.chat_call_runner import HostedChatTarget
+    from fi.alk.harness.run.conversation import TargetConversationEnded
+
+    contract = _synth_contract("procedural_sim")
+    world = GeneratedWorld()
+    world.name = "portsim_test"
+    world.tools = []
+    world.handlers = {"step": lambda _args, _db: {"ok": True}}
+    try:
+        # 1. HostedChatTarget with max_tool_continuations=30 runs 12 tool rounds cleanly.
+        class _MultiRoundWrapper:
+            def __init__(self, rounds: int) -> None:
+                self.rounds = rounds
+                self.calls = 0
+
+            async def call(self, _agent_input):
+                self.calls += 1
+                if self.calls <= self.rounds:
+                    return SimpleNamespace(
+                        content="",
+                        tool_calls=[
+                            {"id": f"tc-{self.calls}", "name": "step", "arguments": {}}
+                        ],
+                        tool_responses=[],
+                        metadata={},
+                    )
+                return SimpleNamespace(
+                    content="done after 12 rounds",
+                    tool_calls=[],
+                    tool_responses=[],
+                    metadata={},
+                )
+
+        target_30 = HostedChatTarget(
+            wrapper=_MultiRoundWrapper(12),
+            contract=contract,
+            world=world,
+            scenario_key="portsim_1",
+            scenario_id="sc-1",
+            max_tool_continuations=30,
+        )
+        assert asyncio.run(target_30.say("schedule vessels")) == "done after 12 rounds"
+
+        # Default cap (8) still refuses >8 rounds.
+        target_8 = HostedChatTarget(
+            wrapper=_MultiRoundWrapper(10),
+            contract=contract,
+            world=world,
+            scenario_key="portsim_2",
+            scenario_id="sc-2",
+        )
+        with pytest.raises(RuntimeError, match="exceeded 8 tool continuations"):
+            asyncio.run(target_8.say("schedule vessels"))
+
+        # 2. Target ending conversation intentionally raises TargetConversationEnded.
+        class _EndingWrapper:
+            async def call(self, _agent_input):
+                return SimpleNamespace(
+                    content="{\"grand_total\": 52340.0}",
+                    tool_calls=[],
+                    tool_responses=[],
+                    metadata={"conversation_ended": True},
+                )
+
+        target_end = HostedChatTarget(
+            wrapper=_EndingWrapper(),
+            contract=contract,
+            world=world,
+            scenario_key="end_1",
+            scenario_id="sc-end",
+        )
+        with pytest.raises(TargetConversationEnded) as exc_info:
+            asyncio.run(target_end.say("extract fields"))
+        assert exc_info.value.final_message == '{"grand_total": 52340.0}'
+    finally:
+        world.close()
+
+
+def test_zero_retry_directive_aliases_and_tool_schema_and_brief_guidance(tmp_path: Path):
+    from fi.alk.synth.materialize import DocumentMaterializationSpec, MaterializationDirective
+
+    # 1. Alias normalization in _normalize_directive + Pydantic DocumentMaterializationSpec.
+    normalized = mat._normalize_directive(
+        "ocr_document",
+        {
+            "type": "document",
+            "spec": {
+                "domain": "invoice_gst_tally",
+                "scan_profile": "phone_photo",
+                "mutations": [
+                    {"name": "diagonal_stamp", "text": "DUPLICATE"},
+                    {"op": "low_dpi", "dpi": 110},
+                ],
+            },
+        },
+    )
+    assert normalized["spec"]["family"] == "invoice"
+    assert normalized["spec"]["template_variant"] == "invoice_gst_tally"
+    assert "domain" not in normalized["spec"]
+    assert normalized["spec"]["perturb_profile"] == "phone_photo"
+    assert "scan_profile" not in normalized["spec"]
+    assert normalized["spec"]["mutations"][0] == {"op": "diagonal_stamp", "text": "DUPLICATE"}
+
+    # Validates cleanly through strict Pydantic MaterializationDirective (extra="forbid")!
+    parsed_dir = MaterializationDirective.model_validate(normalized)
+    assert parsed_dir.spec["family"] == "invoice"
+    assert parsed_dir.spec["template_variant"] == "invoice_gst_tally"
+    assert parsed_dir.spec["perturb_profile"] == "phone_photo"
+
+    # Direct Pydantic validation also accepts the aliases cleanly without retries.
+    direct_doc = DocumentMaterializationSpec.model_validate(
+        {
+            "domain": "invoice_gst_tally",
+            "scan_profile": "fax",
+            "mutations": [{"name": "coffee_stain", "opacity": 0.4}],
+        }
+    )
+    assert direct_doc.family == "invoice"
+    assert direct_doc.template_variant == "invoice_gst_tally"
+    assert direct_doc.perturb_profile == "fax"
+    assert direct_doc.mutations[0].op == "coffee_stain"
+
+    # configure_materialization normalizes document template variant passed in domain.
+    cfg_ws = tmp_path / "cfg_alias_ws"
+    cfg_res = mat.configure_materialization_workspace(
+        cfg_ws,
+        design_name="ap_alias_test",
+        modality="ocr_document",
+        args={"domain": "invoice_gst_tally"},
+    )
+    assert cfg_res["config"]["domain"] == "invoice"
+    assert cfg_res["config"]["families"] == ["invoice_gst_tally"]
+
+    # 2. Tool schemas & prompts explicitly document op/perturb_profile/family/subject/brief rules.
+    _seed_minimal_world(tmp_path / "stage_ws")
+    contract = _synth_contract("ocr_document")
+    write_contract(contract, tmp_path / "stage_ws")
+    stage, _ = open_stage(contract, out=tmp_path / "stage_ws", wanted=4)
+
+    mat_tools = {t.name: t for t in stage.spec.servers[MATERIALIZATION_SERVER].tools}
+    helper_tools = {t.name: t for t in stage.spec.servers[SCENARIO_SERVER].tools}
+
+    batch_item = mat_tools["materialize_batch"].input_schema["properties"]["scenarios"]["items"]
+    spec_schema = batch_item["properties"]["materialization"]["properties"]["spec"]
+    assert "perturb_profile" in spec_schema["properties"]
+    assert "family" in spec_schema["properties"]
+    assert "template_variant" in spec_schema["properties"]
+    assert "op" in spec_schema["properties"]["mutations"]["items"]["required"]
+    assert "NEVER prefix it with 'Held-out evaluation...'" in batch_item["properties"]["brief"]["description"]
+    sub_goal_obj = batch_item["properties"]["sub_goals"]["items"]["anyOf"][1]
+    assert sub_goal_obj["properties"]["subject"]["enum"] == ["task"]
+    add_sg_subject_enum = helper_tools["add_sub_goal"].input_schema["properties"]["subject"]["enum"]
+    assert "task" in add_sg_subject_enum
+    assert set(add_sg_subject_enum) <= {"task", None}
+
+    assert "NEVER prefix it with 'Held-out evaluation...'" in stage.spec.system_prompt
+    assert "NEVER prefix with 'Held-out evaluation...'" in opening(contract, wanted=4, existing=0)

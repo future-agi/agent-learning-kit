@@ -46,8 +46,11 @@ class MutationOp(BaseModel):
             return {"op": cleaned}
         if isinstance(data, Mapping):
             out = dict(data)
-            if "op" not in out and "operator" in out:
-                out["op"] = out.pop("operator")
+            if not out.get("op"):
+                if "operator" in out:
+                    out["op"] = out.pop("operator")
+                elif "name" in out:
+                    out["op"] = out.pop("name")
             if isinstance(out.get("params"), Mapping):
                 nested = dict(out.pop("params"))
                 for k, v in nested.items():
@@ -105,6 +108,56 @@ class DocumentMaterializationSpec(BaseModel):
     deadline_seconds: float = 60.0
     max_retries: int = Field(default=3, ge=0, le=10)
     max_destroyed_fraction: float = Field(default=0.80, gt=0.0, le=1.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        out = dict(data)
+        if "scan_profile" in out:
+            raw_scan = out.pop("scan_profile")
+            if not out.get("perturb_profile") and isinstance(raw_scan, str) and raw_scan.strip():
+                out["perturb_profile"] = raw_scan.strip()
+        from .document._pools import DOCUMENT_FAMILIES, resolve_domain_families
+        from .document.templates import TEMPLATE_VARIANTS_BY_FAMILY, V2_MULTIPAGE_VARIANTS
+
+        variant_to_family: dict[str, str] = {}
+        for fam, buckets in TEMPLATE_VARIANTS_BY_FAMILY.items():
+            for variants in buckets.values():
+                for v in variants:
+                    variant_to_family[v] = fam
+        for fam, variants in V2_MULTIPAGE_VARIANTS.items():
+            for v in variants:
+                variant_to_family[v] = fam
+
+        if "domain" in out:
+            raw_domain = out.pop("domain")
+            if isinstance(raw_domain, str) and raw_domain.strip():
+                dom_clean = raw_domain.strip()
+                dom_key = dom_clean.lower().replace("-", "_").replace(" ", "_")
+                if dom_key in variant_to_family:
+                    out.setdefault("family", variant_to_family[dom_key])
+                    out.setdefault("template_variant", dom_clean)
+                elif dom_key in DOCUMENT_FAMILIES:
+                    out.setdefault("family", dom_key)
+                else:
+                    try:
+                        resolved = resolve_domain_families(dom_clean)
+                    except ValueError:
+                        resolved = ()
+                    if resolved:
+                        out.setdefault("family", resolved[0])
+                    else:
+                        out.setdefault("family", dom_clean)
+        raw_family = out.get("family")
+        if isinstance(raw_family, str) and raw_family.strip():
+            fam_clean = raw_family.strip()
+            fam_key = fam_clean.lower().replace("-", "_").replace(" ", "_")
+            if fam_key in variant_to_family:
+                out["family"] = variant_to_family[fam_key]
+                out.setdefault("template_variant", fam_clean)
+        return out
 
     @field_validator("mutations", mode="before")
     @classmethod

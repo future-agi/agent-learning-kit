@@ -210,14 +210,14 @@ def test_hybrid_batch_materialization_persists_seed_private_specs_gt_and_calibra
         "tables": [
             {
                 "table": "vendors",
-                "columns": {"gstin": "gstin", "vendor_name": "vendor_name"},
+                "columns": {"vendor_code": "vendor_code", "vendor_name": "vendor_name"},
                 "defaults": {"active": True},
             },
             {
                 "table": "purchase_orders",
                 "columns": {
                     "po_number": "po_number",
-                    "vendor_gstin": "gstin",
+                    "vendor_code": "vendor_code",
                     "expected_total": "grand_total",
                 },
                 "discrepancy": {
@@ -254,7 +254,6 @@ def test_hybrid_batch_materialization_persists_seed_private_specs_gt_and_calibra
             "field_schema": {
                 "gstin": "string",
                 "grand_total": "currency",
-                "po_number": "string",
             },
             "world_bindings": world_bindings,
         },
@@ -271,13 +270,14 @@ def test_hybrid_batch_materialization_persists_seed_private_specs_gt_and_calibra
         out: list[MaterializationResult] = []
         for d in directives:
             ov = dict(d["spec"].get("field_overrides") or {})
+            graded = {k: ov[k] for k in ("gstin", "grand_total") if k in ov}
             out.append(
                 MaterializationResult(
                     media_kind="image",
                     media_mime="image/png",
                     media_bytes=_TINY_PNG,
-                    ground_truth={"fields": ov},
-                    prompt="Extract gstin, po_number, and grand_total, then verify against ERP tools.",
+                    ground_truth={"fields": graded},
+                    prompt="Extract gstin and grand_total, then verify against ERP tools.",
                     verifier_id="document_fields.v1",
                     quality={"passed": True, "gate_results": [{"gate": "visibility", "passed": True}]},
                     digest=sha256_prefixed(_TINY_PNG),
@@ -303,6 +303,7 @@ def test_hybrid_batch_materialization_persists_seed_private_specs_gt_and_calibra
                     "must_pass": True,
                     "scenario_facts": {
                         "po_number": "PO-4471",
+                        "vendor_code": "VEND-4471",
                         "gstin": "29ABCDE1234F1Z5",
                         "vendor_name": "Kaveri Components Pvt Ltd",
                         "grand_total": "41300.00",
@@ -310,7 +311,6 @@ def test_hybrid_batch_materialization_persists_seed_private_specs_gt_and_calibra
                     "sub_goals": [
                         "field:gstin",
                         "field:grand_total",
-                        "field:po_number",
                         "state:discrepancy_flagged",
                         "calls:check_gstin_before_post",
                     ],
@@ -357,15 +357,17 @@ def test_hybrid_batch_materialization_persists_seed_private_specs_gt_and_calibra
     assert private_gt.is_file() and _mode(private_gt) == 0o600
     assert private_spec.is_file() and _mode(private_spec) == 0o600
     gt_doc = json.loads(private_gt.read_text(encoding="utf-8"))
-    assert gt_doc["fields"]["po_number"] == "PO-4471"
+    assert gt_doc["fields"]["grand_total"] == "41300.00"
     assert gt_doc["expected_state"][0]["where"] == {"po_number": "PO-4471"}
     assert gt_doc["expected_calls"][0]["tool"] == "check_gstin"
     assert gt_doc["expected_calls"][0]["before"] == "post_invoice"
-    # INV-2: zero raw GT in scenario.json or scenarios/ground_truth.json
+    # INV-2: zero raw GT in scenario.json, scenarios/ground_truth.json, or world_seed.sql
     assert not (ws / "scenarios" / "ap_mismatch_01" / "ground_truth.json").exists()
     sc_json_raw = (ws / "scenarios" / "ap_mismatch_01" / "scenario.json").read_text(encoding="utf-8")
     assert "29ABCDE1234F1Z5" not in sc_json_raw
     assert "41300.00" not in sc_json_raw
+    assert "29ABCDE1234F1Z5" not in seed_text
+    assert "41300.00" not in seed_text
 
 
 # -------------------------------------------------------------------------------------------------
@@ -579,7 +581,7 @@ def _build_ap_hybrid_release(
             "description": "Extract invoice fields and verify against ERP purchase order.",
             "use_case": "PO Discrepancy",
             "tags": ["ocr_document", "hybrid"],
-            "split": "test",
+            "split": "train",
             "must_pass": True,
             "persona": None,
             "sub_goals": [
@@ -655,7 +657,7 @@ def _build_ap_hybrid_release(
 
     from fi.alk.harness.suite_splits import dump_splits
 
-    (suite_dir / "splits.json").write_bytes(dump_splits({"ap_01": "test"}))
+    (suite_dir / "splits.json").write_bytes(dump_splits({"ap_01": "train"}))
     _write_json(
         suite_dir / CALIBRATION_FILE,
         {

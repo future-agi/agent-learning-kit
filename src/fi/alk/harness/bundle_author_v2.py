@@ -9696,6 +9696,18 @@ def _copy_scenarios(
                 private_specs_dest.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(spec_src, private_specs_dest / f"{key}.json")
 
+            if (
+                key in skip
+                and sealed is not None
+                and (sealed / "private" / "checks" / key).is_dir()
+                and not (sealed / "private" / "checks" / key).is_symlink()
+            ):
+                shutil.copytree(
+                    sealed / "private" / "checks" / key,
+                    staging / "private" / "checks" / key,
+                    dirs_exist_ok=True,
+                )
+
         for stray_gt in target.rglob("ground_truth.json"):
             stray_gt.unlink(missing_ok=True)
         for stray_spec in target.rglob("materialization_spec.private.json"):
@@ -10376,7 +10388,7 @@ def _author_bundle_v2_impl(
                 ):
                     if (temporary / mat_name).is_file():
                         adopted_materialized.append(mat_name)
-                for priv_dir in ("private/ground_truth", "private/checks"):
+                for priv_dir in ("private/ground_truth", "private/specs", "private/checks"):
                     if (temporary / priv_dir).is_dir():
                         adopted_materialized.append(priv_dir + "/")
                 mat_cfg_path = temporary / "materialization_config.json"
@@ -10621,13 +10633,20 @@ def _author_bundle_v2_impl(
         generic_pipeline = job.metadata.get("generic_harness_v1") is True
         hybrid_seed_path = authoring_root / "world_seed.sql"
         hybrid_seed_sql = ""
-        if (
-            include_scenarios
-            and _is_oracle_graded_authoring(authoring_root)
-            and hybrid_seed_path.is_file()
-            and not hybrid_seed_path.is_symlink()
-        ):
-            hybrid_seed_sql = hybrid_seed_path.read_text(encoding="utf-8").strip()
+        if include_scenarios and _is_oracle_graded_authoring(authoring_root):
+            from .design.materialization import verify_hybrid_world_seed_inv2
+
+            seed_leaks = verify_hybrid_world_seed_inv2(authoring_root)
+            if seed_leaks:
+                raise BundleAuthorError(
+                    "bundle_inv2_violation: " + "; ".join(seed_leaks[:8])
+                )
+            if hybrid_seed_path.is_symlink():
+                raise BundleAuthorError(
+                    "bundle_inv2_violation: world_seed.sql must not be a symlink"
+                )
+            if hybrid_seed_path.is_file():
+                hybrid_seed_sql = hybrid_seed_path.read_text(encoding="utf-8").strip()
         if generic_pipeline:
             migrations, seed_files, adopted_seed = _generic_postgres_seed_artifacts(
                 authoring_root,
@@ -10661,7 +10680,12 @@ def _author_bundle_v2_impl(
                 job=job,
             )
             if hybrid_seed_sql:
-                schema = (schema.rstrip() + "\n\n" + hybrid_seed_sql + "\n").lstrip()
+                hybrid_block = (
+                    "-- BEGIN ALK_HYBRID_WORLD_SEED\n"
+                    + hybrid_seed_sql
+                    + "\n-- END ALK_HYBRID_WORLD_SEED\n"
+                )
+                schema = (schema.rstrip() + "\n\n" + hybrid_block).lstrip()
                 adopted_seed = [*adopted_seed, "world_seed.sql"]
             seed_path.write_text(prefix + schema + suffix, encoding="utf-8")
             migrations = ["seed/world.sql"]
@@ -11335,7 +11359,7 @@ def _reseeded(manifest: EnvironmentBundleV2, authoring: Path, staging: Path) -> 
     }
     stores = []
     for store in manifest.seed.stores:
-        if not changed.intersection(store.seed_files):
+        if not changed.intersection([*store.migrations, *store.seed_files]):
             stores.append(store)
             continue
         managed = engines.get("world-db") or next(iter(engines.values()), None)
@@ -11387,21 +11411,71 @@ def world_ir_is_imported(authoring: Path) -> bool:
     )
 
 
+def _carried_hybrid_seed(authoring: Path, staging: Path) -> set[str]:
+    """Refresh sealed hybrid seed SQL on reseal and enforce INV-2 holdout isolation."""
+    if not _is_oracle_graded_authoring(authoring):
+        return set()
+    from .design.materialization import verify_hybrid_world_seed_inv2
+
+    seed_leaks = verify_hybrid_world_seed_inv2(authoring)
+    if seed_leaks:
+        raise BundleAuthorError("bundle_inv2_violation: " + "; ".join(seed_leaks[:8]))
+    hybrid_src = authoring / "world_seed.sql"
+    if hybrid_src.is_symlink():
+        raise BundleAuthorError(
+            "bundle_inv2_violation: world_seed.sql must not be a symlink"
+        )
+    new_sql = hybrid_src.read_text(encoding="utf-8").strip() if hybrid_src.is_file() else ""
+    changed: set[str] = set()
+    sealed_hybrid = staging / "seed" / "hybrid-world-seed.sql"
+    if sealed_hybrid.is_file():
+        expected = (new_sql + "\n") if new_sql else ""
+        if sealed_hybrid.read_text(encoding="utf-8") != expected:
+            sealed_hybrid.write_text(expected, encoding="utf-8")
+            changed.add("seed/hybrid-world-seed.sql")
+    sealed_world_sql = staging / "seed" / "world.sql"
+    if sealed_world_sql.is_file():
+        current_world = sealed_world_sql.read_text(encoding="utf-8")
+        begin_marker = "-- BEGIN ALK_HYBRID_WORLD_SEED"
+        end_marker = "-- END ALK_HYBRID_WORLD_SEED"
+        if begin_marker in current_world and end_marker in current_world:
+            before, _, rest = current_world.partition(begin_marker)
+            _, _, after = rest.partition(end_marker)
+            replacement = (
+                f"{begin_marker}\n{new_sql}\n{end_marker}" if new_sql else ""
+            )
+            updated_world = before.rstrip("\n") + (
+                ("\n\n" + replacement) if replacement else ""
+            ) + after
+            if updated_world != current_world:
+                sealed_world_sql.write_text(updated_world, encoding="utf-8")
+                changed.add("seed/world.sql")
+        elif new_sql and not sealed_hybrid.is_file():
+            updated_world = (
+                current_world.rstrip("\n")
+                + f"\n\n{begin_marker}\n{new_sql}\n{end_marker}\n"
+            )
+            sealed_world_sql.write_text(updated_world, encoding="utf-8")
+            changed.add("seed/world.sql")
+    return changed
+
+
 def _carried_world(authoring: Path, staging: Path) -> set[str]:
     """Write a changed authoring world into the staged seed; the seed files it changed."""
+    changed = _carried_hybrid_seed(authoring, staging)
     world = authoring / "world.sqlite"
     if not world.is_file():
-        return set()
+        return changed
     sealed = staging / "seed" / "world.sqlite"
     if sealed.is_file():
         if world.read_bytes() == sealed.read_bytes():
-            return set()
+            return changed
         shutil.copy2(world, sealed)
-        return {"seed/world.sqlite"}
+        return changed | {"seed/world.sqlite"}
     ir = staging / "seed" / "world-ir.json"
     source = staging / "seed" / "source-model.json"
     if not ir.is_file() or not source.is_file():
-        return set()
+        return changed
     from .source_model import SourceModel
     from .world_import.sqlite import import_sqlite_world
 
@@ -11412,13 +11486,13 @@ def _carried_world(authoring: Path, staging: Path) -> set[str]:
             validate=False,
         ).world.model_dump(mode="json")
     if imported == json.loads(ir.read_text(encoding="utf-8")):
-        return set()
+        return changed
     body = json.dumps(imported, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
     ir.write_text(body, encoding="utf-8")
     canonical = authoring / "generic-harness" / "world-ir.json"
     if canonical.is_file():
         canonical.write_text(body, encoding="utf-8")
-    return {"seed/world-ir.json"}
+    return changed | {"seed/world-ir.json"}
 
 
 def _recertify_scenarios(

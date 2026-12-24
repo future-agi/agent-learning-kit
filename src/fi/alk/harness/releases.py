@@ -4183,10 +4183,28 @@ def _hybrid_world_seed_sql(
     mat_config: Mapping[str, Any],
 ) -> str:
     """Collect or synthesize hybrid world seed SQL for ``included_entries`` without leaking private GT."""
+    from .design.materialization import (
+        _extract_scenario_facts_from_gt,
+        check_hybrid_seed_sql_test_leak,
+        generate_hybrid_world_seed_sql,
+        normalize_split,
+        validate_test_split_world_bindings,
+        verify_hybrid_world_seed_inv2,
+    )
+
+    pre_leaks = verify_hybrid_world_seed_inv2(suite_root)
+    if pre_leaks:
+        raise ReleaseError("suite_inv2_violation", "; ".join(pre_leaks[:8]))
+
     chunks: list[str] = []
     for entry in sorted(included_entries, key=lambda e: str(e.key)):
         per_seed = suite_root / entry.path / _HYBRID_WORLD_SEED_FILE
-        if per_seed.is_file() and not per_seed.is_symlink():
+        if per_seed.is_symlink():
+            raise ReleaseError(
+                "suite_inv2_violation",
+                f"{entry.key}: {_HYBRID_WORLD_SEED_FILE} must not be a symlink",
+            )
+        if per_seed.is_file():
             text = per_seed.read_text(encoding="utf-8").strip()
             if text:
                 chunks.append(text)
@@ -4194,20 +4212,27 @@ def _hybrid_world_seed_sql(
         return "\n\n".join(chunks) + "\n"
 
     combined_seed = suite_root / _HYBRID_WORLD_SEED_FILE
-    if combined_seed.is_file() and not combined_seed.is_symlink():
+    if combined_seed.is_symlink():
+        raise ReleaseError(
+            "suite_inv2_violation",
+            f"{_HYBRID_WORLD_SEED_FILE} must not be a symlink",
+        )
+    if combined_seed.is_file():
         text = combined_seed.read_text(encoding="utf-8").strip()
         if text:
             return text + "\n"
 
     world_bindings = mat_config.get("world_bindings")
     if isinstance(world_bindings, Mapping) and world_bindings.get("tables"):
-        from .design.materialization import (
-            _extract_scenario_facts_from_gt,
-            generate_hybrid_world_seed_sql,
-        )
-
         generated_chunks: list[str] = []
         for entry in sorted(included_entries, key=lambda e: str(e.key)):
+            sc_doc_path = suite_root / entry.path / "scenario.json"
+            sc_doc: dict[str, Any] = {}
+            if sc_doc_path.is_file() and not sc_doc_path.is_symlink():
+                raw_sc = _read_json(sc_doc_path, "suite_runtime_unproved")
+                if isinstance(raw_sc, Mapping):
+                    sc_doc = dict(raw_sc)
+            split = normalize_split(sc_doc.get("split"), default="train")
             gt_path = suite_root / _MATERIALIZED_PRIVATE_GT_DIR / f"{entry.key}.json"
             gt_doc: dict[str, Any] = {}
             if gt_path.is_file() and not gt_path.is_symlink():
@@ -4216,18 +4241,49 @@ def _hybrid_world_seed_sql(
                     gt_doc = dict(raw_gt)
             spec_path = suite_root / "private" / "specs" / f"{entry.key}.json"
             spec_facts: Mapping[str, Any] | None = None
+            entry_wb: Mapping[str, Any] = world_bindings
             if spec_path.is_file() and not spec_path.is_symlink():
                 raw_spec = _read_json(spec_path, "suite_runtime_unproved")
-                if isinstance(raw_spec, Mapping) and isinstance(
-                    raw_spec.get("scenario_facts"), Mapping
-                ):
-                    spec_facts = raw_spec["scenario_facts"]
+                if isinstance(raw_spec, Mapping):
+                    if isinstance(raw_spec.get("scenario_facts"), Mapping):
+                        spec_facts = raw_spec["scenario_facts"]
+                    if isinstance(raw_spec.get("world_bindings"), Mapping):
+                        entry_wb = raw_spec["world_bindings"]
             facts = _extract_scenario_facts_from_gt(gt_doc, spec_facts)
             if facts:
+                if split == "test":
+                    leaks = validate_test_split_world_bindings(
+                        split=split,
+                        scenario_facts=facts,
+                        world_bindings=entry_wb,
+                        ground_truth=gt_doc,
+                        field_schema=mat_config.get("field_schema")
+                        if isinstance(mat_config.get("field_schema"), Mapping)
+                        else None,
+                        sub_goals=sc_doc.get("sub_goals"),
+                        scenario_key=str(entry.key),
+                    )
+                    if leaks:
+                        raise ReleaseError("suite_inv2_violation", "; ".join(leaks[:8]))
                 sql = generate_hybrid_world_seed_sql(
-                    facts, world_bindings, scenario_key=str(entry.key)
+                    facts, entry_wb, scenario_key=str(entry.key)
                 ).strip()
                 if sql:
+                    if split == "test":
+                        sql_leaks = check_hybrid_seed_sql_test_leak(
+                            seed_sql=sql,
+                            ground_truth=gt_doc,
+                            split=split,
+                            scenario_key=str(entry.key),
+                            world_bindings=entry_wb,
+                            scenario_facts=facts,
+                            field_schema=mat_config.get("field_schema")
+                            if isinstance(mat_config.get("field_schema"), Mapping)
+                            else None,
+                            sub_goals=sc_doc.get("sub_goals"),
+                        )
+                        if sql_leaks:
+                            raise ReleaseError("suite_inv2_violation", "; ".join(sql_leaks[:8]))
                     generated_chunks.append(sql)
         if generated_chunks:
             return "\n\n".join(generated_chunks) + "\n"

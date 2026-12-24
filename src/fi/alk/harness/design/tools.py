@@ -402,8 +402,10 @@ BUILD_IT_NOW = (
 BUILD_MATERIALIZED_NOW = (
     "Configure the materialization backend with configure_materialization (domain, families/voices/solver, "
     "mutations), then plan diverse named edge-case scenarios covering every approved use case and "
-    "materialize them with materialize_scenario or materialize_batch, verify with check_design, "
-    "and seal with finish_design."
+    "materialize them with materialize_scenario or materialize_batch (write `brief` as a concise 1–2 "
+    "sentence description of the edge case being tested — NEVER prefix it with 'Held-out evaluation...' "
+    "or 'Test split...' since the UI already displays the Held out split badge), verify with "
+    "check_design, and seal with finish_design."
 )
 
 
@@ -2319,6 +2321,21 @@ class DesignTools:
                 "description": "agent_policy only: the sub-goals that grade it",
             },
         }
+        mutation_op_schema = {
+            "type": "object",
+            "description": (
+                "Mutation operator object. MUST use key 'op' (NOT 'name'), e.g. "
+                "{'op': 'diagonal_stamp', 'text': 'VOID'} or {'op': 'handwritten_overwrite', "
+                "'target_field': 'grand_total', 'corrected_text': '12500.00'}."
+            ),
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "description": "Required mutation operator name from mutation_catalog (use 'op', NOT 'name').",
+                },
+            },
+            "required": ["op"],
+        }
         materialization_directive_schema = {
             "type": "object",
             "properties": {
@@ -2326,22 +2343,126 @@ class DesignTools:
                     "type": "string",
                     "enum": ["document", "utterance", "visual", "procedural_task"],
                 },
-                "spec": {"type": "object"},
+                "spec": {
+                    "type": "object",
+                    "description": (
+                        "Typed materialization spec. "
+                        "For 'document': use 'family' ('invoice'|'receipt'|'table'|'kyc_form'|"
+                        "'bank_statement'|'article'|'latex_sheet'|'indic_letter'|'lab_report'), "
+                        "optional 'template_variant' (e.g. 'invoice_gst_tally', NOT in 'domain'), "
+                        "'perturb_profile' (NOT 'scan_profile': 'clean'|'office_scan'|'phone_photo'|"
+                        "'fax'|'thermal_faded'), and 'mutations' items using key 'op' (NOT 'name'). "
+                        "For 'utterance': use 'domain' ('clinic_intake'|'pharmacy_refill'|"
+                        "'banking_ivr'|'logistics'|'hinglish_support'), 'acoustic_profile', and "
+                        "'mutations' with 'op'. "
+                        "For 'visual': use 'domain' ('charts'|'ui'|'design_briefs'|"
+                        "'watercolour_briefs'|'custom_html') and 'visual_mutations' with 'op'. "
+                        "For 'procedural_task': use 'domain' ('portsim'|'airops'|'wordle'|'cards'|"
+                        "'card_arithmetic'|'sqlfix'), 'difficulty_tier', and 'parameters'."
+                    ),
+                    "properties": {
+                        "family": {
+                            "type": "string",
+                            "description": (
+                                "Document family (for type='document'): 'invoice', 'receipt', "
+                                "'table', 'kyc_form', 'bank_statement', 'article', 'latex_sheet', "
+                                "'indic_letter', or 'lab_report'."
+                            ),
+                        },
+                        "template_variant": {
+                            "type": "string",
+                            "description": (
+                                "Optional document template variant (e.g. 'invoice_gst_tally', "
+                                "'invoice_gst_zoho', 'invoice_gst_sap_b1')."
+                            ),
+                        },
+                        "domain": {
+                            "type": "string",
+                            "description": (
+                                "Domain for utterance/visual/procedural_task specs (do NOT put "
+                                "document template variants here; use 'family' + 'template_variant' "
+                                "for type='document')."
+                            ),
+                        },
+                        "perturb_profile": {
+                            "type": "string",
+                            "description": (
+                                "Document capture/scan profile (use 'perturb_profile', NOT "
+                                "'scan_profile'): 'clean', 'office_scan', 'phone_photo', 'fax', "
+                                "or 'thermal_faded'."
+                            ),
+                        },
+                        "acoustic_profile": {
+                            "type": "string",
+                            "description": (
+                                "Speech acoustic profile (for type='utterance'): 'clean', 'studio', "
+                                "'office', 'noisy_street', 'telephony_8k', 'call_center', or "
+                                "'whisper_low_snr'."
+                            ),
+                        },
+                        "mutations": {
+                            "type": "array",
+                            "items": mutation_op_schema,
+                            "description": "Composable mutations; each object MUST specify 'op' (NOT 'name').",
+                        },
+                        "visual_mutations": {
+                            "type": "array",
+                            "items": mutation_op_schema,
+                            "description": "Visual mutations for type='visual'; each object MUST specify 'op' (NOT 'name').",
+                        },
+                    },
+                },
             },
             "required": ["type", "spec"],
+        }
+        brief_field_schema = {
+            "type": "string",
+            "description": (
+                "Write `brief` as a concise 1–2 sentence description of the edge case being "
+                "tested — NEVER prefix it with 'Held-out evaluation...' or 'Test split...' "
+                "(the UI already displays the Held out split badge)."
+            ),
+        }
+        sub_goals_field_schema = {
+            "type": "array",
+            "description": (
+                "List of 2–4 sub-goal names (e.g. 'field:grand_total') or objects "
+                "({name, what, check?, judged?, subject?}). When providing subject on a SubGoal, "
+                "use enum value 'task' (or 'worker:<id>' only for a declared worker)."
+            ),
+            "items": {
+                "anyOf": [
+                    {"type": "string"},
+                    {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "what": {"type": "string"},
+                            "check": {"type": "string"},
+                            "judged": {"type": "string"},
+                            "subject": {
+                                "type": "string",
+                                "enum": ["task"],
+                                "description": "SubGoal subject enum: 'task'.",
+                            },
+                        },
+                        "required": ["name"],
+                    },
+                ]
+            },
         }
         scenario_item_schema = {
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
                 "scenario_key": {"type": "string"},
-                "brief": {"type": "string"},
+                "brief": brief_field_schema,
                 "use_case": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "split": {"type": "string", "enum": ["train", "test"]},
                 "must_pass": {"type": "boolean"},
                 "persona": {"type": "object"},
-                "sub_goals": {"type": "array"},
+                "sub_goals": sub_goals_field_schema,
                 "materialization": materialization_directive_schema,
                 "scenario_facts": {"type": "object"},
                 "world_bindings": {"type": "object"},
@@ -2523,13 +2644,13 @@ class DesignTools:
                             {
                                 "name": str,
                                 "scenario_key": str,
-                                "brief": str,
+                                "brief": brief_field_schema,
                                 "use_case": str,
                                 "tags": {"type": "array", "items": {"type": "string"}},
                                 "split": {"type": "string", "enum": ["train", "test"]},
                                 "must_pass": bool,
                                 "persona": {"type": "object"},
-                                "sub_goals": {"type": "array"},
+                                "sub_goals": sub_goals_field_schema,
                                 "materialization": materialization_directive_schema,
                                 "scenario_facts": {"type": "object"},
                                 "world_bindings": {"type": "object"},

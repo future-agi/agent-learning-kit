@@ -1074,6 +1074,7 @@ class HostedChatTarget:
         call_execution_id: str | None = None,
         include_tools: bool | None = None,
         first_turn_media: Mapping[str, Any] | None = None,
+        max_tool_continuations: int = 8,
     ) -> None:
         from .chat_transport import filter_request_variables
 
@@ -1084,6 +1085,7 @@ class HostedChatTarget:
         self._scenario_key = scenario_key
         self._scenario_id = scenario_id
         self._include_tools = include_tools
+        self._max_tool_continuations = max(1, int(max_tool_continuations))
         self._first_turn_media: dict[str, Any] | None = (
             dict(first_turn_media) if isinstance(first_turn_media, Mapping) else None
         )
@@ -1200,7 +1202,7 @@ class HostedChatTarget:
         ):
             turn_metadata["media_input"] = dict(contract_media_input)
         self._messages.append({"role": "user", "content": user_content})
-        for continuation in range(8):
+        for continuation in range(self._max_tool_continuations):
             response = await self._wrapper.call(
                 AgentInput(
                     thread_id=self._scenario_key,
@@ -1311,7 +1313,7 @@ class HostedChatTarget:
                 self._turn += 1
                 return answer
         raise RuntimeError(
-            "submitted chat agent exceeded 8 tool continuations in one turn"
+            f"submitted chat agent exceeded {self._max_tool_continuations} tool continuations in one turn"
         )
 
     async def close(self) -> None:
@@ -1926,26 +1928,26 @@ class HostedChatCallRunner:
             await asyncio.to_thread(
                 _set_trial_faults, runtime, faults, deadline, deadlines
             )
+        from .materialized_runner import (
+            is_materialized_bundle,
+            prepare_scenario_media_input,
+        )
+
+        bundle_is_materialized = is_materialized_bundle(self._context.bundle_dir)
         first_turn_media: dict[str, Any] | None = None
         raw_media_input = runtime_meta.get("media_input")
         if isinstance(raw_media_input, Mapping):
             first_turn_media = dict(raw_media_input)
-        else:
-            from .materialized_runner import (
-                is_materialized_bundle,
+        elif bundle_is_materialized:
+            prepared_media = await asyncio.to_thread(
                 prepare_scenario_media_input,
+                self._context.bundle_dir,
+                self._context.work_directory,
+                source_key,
+                world_index=runtime.world_index,
             )
-
-            if is_materialized_bundle(self._context.bundle_dir):
-                prepared_media = await asyncio.to_thread(
-                    prepare_scenario_media_input,
-                    self._context.bundle_dir,
-                    self._context.work_directory,
-                    source_key,
-                    world_index=runtime.world_index,
-                )
-                if prepared_media is not None:
-                    first_turn_media = prepared_media.as_dict()
+            if prepared_media is not None:
+                first_turn_media = prepared_media.as_dict()
         target: Any
         if mcp_driver_kind == "reference_host":
             from . import hosted_agent
@@ -1976,6 +1978,7 @@ class HostedChatCallRunner:
                 else None,
                 call_execution_id=call_execution_id,
                 first_turn_media=first_turn_media,
+                max_tool_continuations=30 if bundle_is_materialized else 8,
             )
             self.received = target.received
         try:
@@ -2004,13 +2007,8 @@ class HostedChatCallRunner:
                     and str(bench_obs.get("mode") or "") == "multi_turn"
                 )
             )
-            from .materialized_runner import is_materialized_bundle
-
             is_materialized_single_turn = (
-                (
-                    first_turn_media is not None
-                    or is_materialized_bundle(self._context.bundle_dir)
-                )
+                bundle_is_materialized
                 and (
                     conversation_scenario.persona is None
                     or not self._contract.tools
@@ -2039,7 +2037,16 @@ class HostedChatCallRunner:
                     else direct_prompt
                 )
                 t_user = time.time()
-                reply_text = await target.say(direct_prompt)
+                ended_reason = (
+                    "materialized_single_turn"
+                    if is_materialized_single_turn
+                    else "benchmark_single_turn"
+                )
+                try:
+                    reply_text = await target.say(direct_prompt)
+                except TargetConversationEnded as ended:
+                    reply_text = ended.final_message
+                    ended_reason = "target_ended"
                 t_agent = time.time()
                 transcript = Transcript(
                     exchanges=[
@@ -2047,11 +2054,7 @@ class HostedChatCallRunner:
                         Exchange(speaker="agent", text=str(reply_text or ""), at=t_agent),
                     ],
                     calls=list(target.received),
-                    ended=(
-                        "materialized_single_turn"
-                        if is_materialized_single_turn
-                        else "benchmark_single_turn"
-                    ),
+                    ended=ended_reason,
                 )
             else:
                 transcript = await _drive_conversation(

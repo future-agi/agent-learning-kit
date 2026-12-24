@@ -5245,7 +5245,19 @@ def scenario_tools(
                 "output": str,
                 "overlay": str,
                 "actor": str,
-                "subject": str,
+                "subject": (
+                    {
+                        "type": "string",
+                        "enum": ["task", *(f"worker:{w.id}" for w in contract.workers)],
+                        "description": "Use 'task' (default) or 'worker:<id>' for a declared worker.",
+                    }
+                    if contract.workers
+                    else {
+                        "type": "string",
+                        "enum": ["task"],
+                        "description": "Use 'task' (the only valid SubGoal.subject value when no workers are declared).",
+                    }
+                ),
                 "covers_rules": list,
                 **CONTRACT_SCHEMA,
             },

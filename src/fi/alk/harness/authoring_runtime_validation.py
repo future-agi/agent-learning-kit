@@ -2808,9 +2808,11 @@ def _verify_materialized_bundle_gates(authoring: Path, bundle: Path) -> None:
     from .bundle_author_v2 import _is_oracle_graded_authoring
     from .contract import SYNTHETIC_MODALITIES, AgentContract, validate_contract
     from .design.materialization import (
+        HYBRID_WORLD_SEED_FILE,
         MATERIALIZATION_CONFIG,
         has_materialized_scenarios,
         is_materialized_scenario_dir,
+        verify_hybrid_world_seed_inv2,
         verify_materialized_scenario_sealed,
     )
     from .releases import ReleaseError
@@ -2891,6 +2893,75 @@ def _verify_materialized_bundle_gates(authoring: Path, bundle: Path) -> None:
             "scenarios",
             "Materialized suite verification failed: " + "; ".join(failures[:8]),
         )
+
+    # INV-2 fail-closed check: held-out test-split answers must never leak into live DB seed SQL.
+    seed_leaks = verify_hybrid_world_seed_inv2(bundle)
+    if seed_leaks:
+        raise RuntimeValidationError(
+            "scenarios",
+            "INV-2 violation in hybrid world seed: " + "; ".join(seed_leaks[:8]),
+        )
+
+    # P1-1 fail-closed check: Compose materialized bundles with hybrid world_seed.sql / bindings
+    # MUST wire seed/hybrid-world-seed.sql + x-alk-hybrid-seed into compose.json.
+    manifest_path = bundle / "manifest.json"
+    if manifest_path.is_file() and not manifest_path.is_symlink():
+        try:
+            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest_doc = {}
+        runtime_kind = (
+            str((manifest_doc.get("runtime") or {}).get("kind") or "").strip().lower()
+            if isinstance(manifest_doc, Mapping)
+            else ""
+        )
+        if runtime_kind == "compose":
+            try:
+                mat_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                mat_cfg = {}
+            wb = mat_cfg.get("world_bindings") if isinstance(mat_cfg, Mapping) else None
+            authoring_seed = authoring / HYBRID_WORLD_SEED_FILE
+            has_hybrid_seed = (
+                (
+                    authoring_seed.is_file()
+                    and not authoring_seed.is_symlink()
+                    and bool(authoring_seed.read_text(encoding="utf-8").strip())
+                )
+                or (isinstance(wb, Mapping) and bool(wb.get("tables")))
+                or any(
+                    (p / HYBRID_WORLD_SEED_FILE).is_file()
+                    for p in scenarios_dir.iterdir()
+                    if p.is_dir() and not p.is_symlink()
+                )
+            )
+            if has_hybrid_seed:
+                staged_seed = bundle / "seed" / "hybrid-world-seed.sql"
+                compose_doc_path = bundle / "compose.json"
+                compose_wired = False
+                if compose_doc_path.is_file() and not compose_doc_path.is_symlink():
+                    try:
+                        compose_doc = json.loads(compose_doc_path.read_text(encoding="utf-8"))
+                        services = (
+                            compose_doc.get("services")
+                            if isinstance(compose_doc, Mapping)
+                            else {}
+                        )
+                        if isinstance(services, Mapping):
+                            compose_wired = any(
+                                isinstance(svc, Mapping)
+                                and isinstance(svc.get("x-alk-hybrid-seed"), Mapping)
+                                and bool(str(svc["x-alk-hybrid-seed"].get("content") or "").strip())
+                                for svc in services.values()
+                            )
+                    except (OSError, ValueError):
+                        compose_wired = False
+                if not staged_seed.is_file() or not compose_wired:
+                    raise RuntimeValidationError(
+                        "scenarios",
+                        "Compose materialized bundle with hybrid world_seed.sql / world_bindings "
+                        "is missing wired seed/hybrid-world-seed.sql + x-alk-hybrid-seed in compose.json",
+                    )
 
 
 async def validate_once(

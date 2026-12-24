@@ -95,6 +95,7 @@ _SERVICE_KEYS = {
     "labels",
     "env_file",
     "x-alk-secret-files",
+    "x-alk-hybrid-seed",
     "logging",
     "extra_hosts",
     "container_name",
@@ -433,6 +434,19 @@ def normalize_compose(document: dict, source: Path, *, capabilities: dict) -> di
         bindings = service.get("x-alk-secret-files", [])
         if not isinstance(bindings, list) or len(bindings) > 32:
             raise ComposeRuntimeError("compose_secret_files_invalid")
+        if "x-alk-hybrid-seed" in service:
+            seed_spec = service["x-alk-hybrid-seed"]
+            if (
+                not isinstance(seed_spec, dict)
+                or set(seed_spec) != {"destination", "content"}
+                or seed_spec.get("destination")
+                != "/docker-entrypoint-initdb.d/zz-alk-hybrid-world-seed.sql"
+                or not isinstance(seed_spec.get("content"), str)
+                or not seed_spec["content"].strip()
+                or "\x00" in seed_spec["content"]
+                or len(seed_spec["content"].encode("utf-8")) > 2 * 1024 * 1024
+            ):
+                raise ComposeRuntimeError("compose_hybrid_seed_invalid")
         destinations = [PurePosixPath(item["target"]) for item in mounts]
         if "tmpfs" in service:
             entries = service["tmpfs"]
@@ -940,6 +954,21 @@ class CertifiedComposeRuntimeProvider:
             name: service.pop("x-alk-secret-files", [])
             for name, service in document["services"].items()
         }
+        hybrid_seed_mounts = {
+            name: (
+                [
+                    {
+                        "destination": seed_spec["destination"],
+                        "content": seed_spec["content"],
+                        "read_only": True,
+                    }
+                ]
+                if isinstance(seed_spec, dict)
+                else []
+            )
+            for name, service in document["services"].items()
+            for seed_spec in (service.pop("x-alk-hybrid-seed", None),)
+        }
         file_aliases = {item["alias"] for items in bindings.values() for item in items}
         for alias in file_aliases:
             value = self.configuration.get(alias)
@@ -1016,6 +1045,8 @@ class CertifiedComposeRuntimeProvider:
         self._redactions = tuple(sorted(redactions, key=len, reverse=True))
         (directory / "configured").touch(mode=0o600)
         for name, items in resource_mounts.items():
+            bindings[name].extend(items)
+        for name, items in hybrid_seed_mounts.items():
             bindings[name].extend(items)
         if any(bindings.values()) or any(directory_mounts.values()):
             self._mount_secret_files(

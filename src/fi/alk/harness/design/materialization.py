@@ -926,6 +926,36 @@ def _extract_occluded_fields(result: Any) -> list[str]:
     return found
 
 
+def _document_variant_to_family() -> dict[str, str]:
+    """Return mapping of known document template variant names to their parent document family."""
+    from ...synth.document.templates import TEMPLATE_VARIANTS_BY_FAMILY, V2_MULTIPAGE_VARIANTS
+
+    mapping: dict[str, str] = {}
+    for fam, buckets in TEMPLATE_VARIANTS_BY_FAMILY.items():
+        for variants in buckets.values():
+            for variant in variants:
+                mapping[variant] = fam
+    for fam, variants in V2_MULTIPAGE_VARIANTS.items():
+        for variant in variants:
+            mapping[variant] = fam
+    return mapping
+
+
+def _normalize_mutation_items(raw: Any) -> Any:
+    """Accept harmless builder aliases like ``{"name": "..."}`` -> ``{"op": "..."}``."""
+    if isinstance(raw, Mapping):
+        item = dict(raw)
+        if not item.get("op"):
+            if isinstance(item.get("operator"), str) and item["operator"].strip():
+                item["op"] = item.pop("operator").strip()
+            elif isinstance(item.get("name"), str) and item["name"].strip():
+                item["op"] = item.pop("name").strip()
+        return item
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return [_normalize_mutation_items(entry) for entry in raw]
+    return raw
+
+
 def _normalize_directive(
     modality: str, raw_directive: Any
 ) -> dict[str, Any]:
@@ -940,10 +970,61 @@ def _normalize_directive(
             f"materialization.type {dtype!r} does not match design modality {modality!r} "
             f"(expected {expected_type!r})"
         )
-    spec = raw_directive.get("spec")
-    if not isinstance(spec, Mapping):
+    spec_raw = raw_directive.get("spec")
+    if not isinstance(spec_raw, Mapping):
         raise ValueError("materialization.spec must be a JSON object")
-    directive = {"type": dtype, "spec": dict(spec)}
+    spec = dict(spec_raw)
+
+    # Normalize harmless builder key aliases BEFORE Pydantic validation:
+    # 1. Mutation dict {"name": "..."} / {"operator": "..."} -> {"op": "..."}
+    for mut_key in ("mutations", "visual_mutations", "perturbations"):
+        if mut_key in spec and spec[mut_key] is not None:
+            spec[mut_key] = _normalize_mutation_items(spec[mut_key])
+
+    # 2. Document-specific aliases:
+    #    - "scan_profile" -> "perturb_profile"
+    #    - "domain" that names a document family or template variant (e.g. "invoice_gst_tally")
+    #      -> canonical "family" (+ "template_variant")
+    if dtype == "document":
+        if "scan_profile" in spec:
+            raw_scan = spec.pop("scan_profile")
+            if (
+                not spec.get("perturb_profile")
+                and isinstance(raw_scan, str)
+                and raw_scan.strip()
+            ):
+                spec["perturb_profile"] = raw_scan.strip()
+        from ...synth.document._pools import DOCUMENT_FAMILIES, resolve_domain_families
+
+        variant_to_family = _document_variant_to_family()
+        if "domain" in spec:
+            raw_domain = spec.pop("domain")
+            if isinstance(raw_domain, str) and raw_domain.strip():
+                dom_clean = raw_domain.strip()
+                dom_key = dom_clean.lower().replace("-", "_").replace(" ", "_")
+                if dom_key in variant_to_family:
+                    spec.setdefault("family", variant_to_family[dom_key])
+                    spec.setdefault("template_variant", dom_clean)
+                elif dom_key in DOCUMENT_FAMILIES:
+                    spec.setdefault("family", dom_key)
+                else:
+                    try:
+                        resolved = resolve_domain_families(dom_clean)
+                    except ValueError:
+                        resolved = ()
+                    if resolved:
+                        spec.setdefault("family", resolved[0])
+                    else:
+                        spec.setdefault("family", dom_clean)
+        raw_family = spec.get("family")
+        if isinstance(raw_family, str) and raw_family.strip():
+            fam_clean = raw_family.strip()
+            fam_key = fam_clean.lower().replace("-", "_").replace(" ", "_")
+            if fam_key in variant_to_family:
+                spec["family"] = variant_to_family[fam_key]
+                spec.setdefault("template_variant", fam_clean)
+
+    directive = {"type": dtype, "spec": spec}
     validate_materialization_spec_inv1(directive)
     if modality == "speech_asr":
         if refusal := validate_tts_backend_in_mapping(directive):
@@ -1668,7 +1749,9 @@ def _refresh_combined_world_seed_sql(workspace: Path) -> None:
     if not scenarios_dir.is_dir():
         return
     chunks: list[str] = []
-    for sc_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
+    for sc_dir in sorted(
+        p for p in scenarios_dir.iterdir() if p.is_dir() and not p.is_symlink()
+    ):
         per_seed = sc_dir / HYBRID_WORLD_SEED_FILE
         if per_seed.is_file() and not per_seed.is_symlink():
             text = per_seed.read_text(encoding="utf-8").strip()
@@ -1679,6 +1762,386 @@ def _refresh_combined_world_seed_sql(workspace: Path) -> None:
         combined_path.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
     elif combined_path.exists():
         combined_path.unlink(missing_ok=True)
+
+
+_TRIVIAL_SEED_STRINGS: frozenset[str] = frozenset(
+    {
+        "open",
+        "closed",
+        "active",
+        "inactive",
+        "pending",
+        "paid",
+        "unpaid",
+        "approved",
+        "rejected",
+        "draft",
+        "ready",
+        "true",
+        "false",
+        "null",
+        "none",
+        "yes",
+        "no",
+        "usd",
+        "inr",
+        "eur",
+        "gbp",
+        "en",
+    }
+)
+
+
+def _is_nontrivial_gt_value(value: Any) -> bool:
+    """Return True if ``value`` is specific enough that seeding it into Postgres leaks a GT answer."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return math.isfinite(fval) and fval not in (0.0, 1.0, -1.0)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned or cleaned.lower() in _TRIVIAL_SEED_STRINGS:
+            return False
+        num = _coerce_numeric(cleaned)
+        if num is not None:
+            return abs(num) > 1.0 or (num != int(num) and num != 0.0)
+        if len(cleaned) >= 4:
+            return True
+        return len(cleaned) >= 3 and any(ch.isdigit() for ch in cleaned)
+    if isinstance(value, (dict, list)):
+        return bool(value)
+    return False
+
+
+def _collect_graded_gt_fields(
+    ground_truth: Mapping[str, Any] | None,
+    *,
+    field_schema: Mapping[str, Any] | None = None,
+    sub_goals: Sequence[Any] | None = None,
+) -> tuple[set[str], dict[str, Any]]:
+    """Return ``(graded_keys, graded_gt_map)`` for INV-2 test-split hybrid seed checks."""
+    gt_fields: Mapping[str, Any] = {}
+    occluded: set[str] = set()
+    if isinstance(ground_truth, Mapping):
+        if isinstance(ground_truth.get("fields"), Mapping):
+            gt_fields = ground_truth["fields"]
+        elif isinstance(ground_truth.get("entities"), Mapping):
+            gt_fields = ground_truth["entities"]
+        occluded = {
+            str(k)
+            for k in (ground_truth.get("occluded_fields") or ())
+            if isinstance(k, str)
+        }
+    graded_gt: dict[str, Any] = {
+        str(k): v
+        for k, v in gt_fields.items()
+        if v is not None and str(k) not in occluded
+    }
+    graded_keys: set[str] = set(graded_gt.keys())
+    if isinstance(field_schema, Mapping):
+        for k in field_schema:
+            ks = str(k).strip()
+            if ks and ks not in occluded:
+                graded_keys.add(ks)
+    if isinstance(sub_goals, Sequence) and not isinstance(sub_goals, (str, bytes)):
+        for sg in sub_goals:
+            raw_name = (
+                sg.strip()
+                if isinstance(sg, str)
+                else (str(sg.get("name") or "").strip() if isinstance(sg, Mapping) else "")
+            )
+            for prefix in ("field:", "slot:"):
+                if raw_name.startswith(prefix):
+                    target_field = raw_name[len(prefix) :].strip()
+                    if target_field and target_field not in occluded:
+                        graded_keys.add(target_field)
+    return graded_keys, graded_gt
+
+
+def validate_test_split_world_bindings(
+    *,
+    split: str,
+    scenario_facts: Mapping[str, Any],
+    world_bindings: Mapping[str, Any] | None,
+    ground_truth: Mapping[str, Any] | None,
+    field_schema: Mapping[str, Any] | None = None,
+    sub_goals: Sequence[Any] | None = None,
+    scenario_key: str = "",
+) -> list[str]:
+    """Refuse ``test``-split table bindings sourced from graded keys unless declared as a differing discrepancy."""
+    if (
+        normalize_split(split, default="train") != "test"
+        or not isinstance(world_bindings, Mapping)
+        or not world_bindings.get("tables")
+    ):
+        return []
+    planned_rows, planned_discs = _plan_hybrid_seed_rows(
+        scenario_facts, world_bindings, scenario_key=scenario_key or None
+    )
+    disc_by_tc = {(d["table"], d["column"]): d for d in planned_discs}
+    graded_keys, graded_gt = _collect_graded_gt_fields(
+        ground_truth, field_schema=field_schema, sub_goals=sub_goals
+    )
+    prefix = f"{scenario_key}: " if scenario_key else ""
+    violations: list[str] = []
+    for row in planned_rows:
+        tbl = row["table"]
+        for col, fkey in row["fact_map"].items():
+            base_key = fkey.split(".", 1)[0]
+            if fkey in graded_keys or base_key in graded_keys:
+                if (tbl, col) not in disc_by_tc:
+                    violations.append(
+                        f"{prefix}INV-2 holdout contamination: test-split world_bindings binds "
+                        f"graded key {fkey!r} into {tbl}.{col} without an explicit injected discrepancy"
+                    )
+                else:
+                    disc = disc_by_tc[(tbl, col)]
+                    gt_val = graded_gt.get(fkey, disc.get("media_value"))
+                    if _values_equivalent(disc["seed_value"], disc["media_value"]) or (
+                        fkey in graded_gt and _values_equivalent(disc["seed_value"], gt_val)
+                    ):
+                        violations.append(
+                            f"{prefix}INV-2 holdout contamination: test-split discrepancy on "
+                            f"{tbl}.{col} (for graded key {fkey!r}) still matches graded ground-truth value"
+                        )
+        for col, col_val in row["columns"].items():
+            if col in row["fact_map"] or (tbl, col) in disc_by_tc:
+                continue
+            if col in graded_gt and _values_equivalent(col_val, graded_gt[col]):
+                violations.append(
+                    f"{prefix}INV-2 holdout contamination: test-split literal/default {tbl}.{col} "
+                    f"leaks graded ground-truth key {col!r}"
+                )
+    return violations
+
+
+def check_hybrid_seed_sql_test_leak(
+    *,
+    seed_sql: str,
+    ground_truth: Mapping[str, Any] | None,
+    split: str,
+    scenario_key: str = "",
+    world_bindings: Mapping[str, Any] | None = None,
+    scenario_facts: Mapping[str, Any] | None = None,
+    field_schema: Mapping[str, Any] | None = None,
+    sub_goals: Sequence[Any] | None = None,
+) -> list[str]:
+    """Fail-closed check ensuring ``test``-split hybrid ``world_seed.sql`` never leaks held-out GT answers."""
+    if normalize_split(split, default="train") != "test" or not (seed_sql and seed_sql.strip()):
+        return []
+    violations: list[str] = []
+    if (
+        isinstance(world_bindings, Mapping)
+        and world_bindings.get("tables")
+        and isinstance(scenario_facts, Mapping)
+    ):
+        try:
+            violations.extend(
+                validate_test_split_world_bindings(
+                    split=split,
+                    scenario_facts=scenario_facts,
+                    world_bindings=world_bindings,
+                    ground_truth=ground_truth,
+                    field_schema=field_schema,
+                    sub_goals=sub_goals,
+                    scenario_key=scenario_key,
+                )
+            )
+        except ValueError as exc:
+            prefix = f"{scenario_key}: " if scenario_key else ""
+            violations.append(f"{prefix}invalid test-split world_bindings: {exc}")
+
+    graded_keys, graded_gt = _collect_graded_gt_fields(
+        ground_truth, field_schema=field_schema, sub_goals=sub_goals
+    )
+    del graded_keys
+    if not graded_gt:
+        return violations
+
+    recorded_discs = (
+        ground_truth.get("injected_discrepancies")
+        if isinstance(ground_truth, Mapping)
+        else None
+    ) or ()
+    disc_by_tc: dict[tuple[str, str], Mapping[str, Any]] = {}
+    if isinstance(recorded_discs, Sequence) and not isinstance(recorded_discs, (str, bytes)):
+        for disc in recorded_discs:
+            if isinstance(disc, Mapping) and disc.get("table") and disc.get("column"):
+                disc_by_tc[(str(disc["table"]), str(disc["column"]))] = disc
+
+    prefix = f"{scenario_key}: " if scenario_key else ""
+    for tbl, cols in _parse_insert_rows(seed_sql):
+        for col, sql_val in cols.items():
+            if (tbl, col) in disc_by_tc:
+                disc = disc_by_tc[(tbl, col)]
+                fk = str(disc.get("fact_key") or col)
+                if fk in graded_gt and _values_equivalent(sql_val, graded_gt[fk]):
+                    violations.append(
+                        f"{prefix}INV-2 holdout contamination: test-split seed {tbl}.{col} "
+                        f"equals graded ground-truth field {fk!r}"
+                    )
+                elif _values_equivalent(sql_val, disc.get("media_value")):
+                    violations.append(
+                        f"{prefix}INV-2 holdout contamination: test-split discrepancy "
+                        f"{tbl}.{col} does not differ from media value"
+                    )
+                continue
+            if col in graded_gt and _values_equivalent(sql_val, graded_gt[col]):
+                violations.append(
+                    f"{prefix}INV-2 holdout contamination: test-split seed {tbl}.{col} "
+                    f"leaks graded ground-truth field {col!r}"
+                )
+                continue
+            for gt_key, gt_val in graded_gt.items():
+                if _is_nontrivial_gt_value(gt_val) and _values_equivalent(sql_val, gt_val):
+                    violations.append(
+                        f"{prefix}INV-2 holdout contamination: test-split seed {tbl}.{col} "
+                        f"leaks held-out ground-truth value for {gt_key!r}"
+                    )
+                    break
+    return violations
+
+
+def _load_scenario_hybrid_context(
+    root: Path,
+    scenario_dir: Path,
+    key: str,
+    doc: Mapping[str, Any],
+    mat_config: Mapping[str, Any],
+) -> tuple[dict[str, Any], Mapping[str, Any] | None, dict[str, Any], Mapping[str, Any] | None]:
+    """Load sealed GT, world_bindings, canonical facts, and field_schema for INV-2 seed verification."""
+    gt_parsed: dict[str, Any] = {}
+    for gt_candidate in (
+        root / PRIVATE_GROUND_TRUTH_DIR / f"{key}.json",
+        scenario_dir / "ground_truth.json",
+    ):
+        if gt_candidate.is_file() and not gt_candidate.is_symlink():
+            try:
+                raw_gt = json.loads(gt_candidate.read_text(encoding="utf-8"))
+                if isinstance(raw_gt, Mapping):
+                    gt_parsed = dict(raw_gt)
+                    break
+            except (OSError, ValueError):
+                pass
+
+    full_spec: Mapping[str, Any] = (
+        doc.get("materialization_spec")
+        if isinstance(doc.get("materialization_spec"), Mapping)
+        else {}
+    )
+    for spec_candidate in (
+        root / PRIVATE_SPECS_DIR / f"{key}.json",
+        scenario_dir / _PRIVATE_SPEC_STAGING_FILE,
+    ):
+        if spec_candidate.is_file() and not spec_candidate.is_symlink():
+            try:
+                raw_spec = json.loads(spec_candidate.read_text(encoding="utf-8"))
+                if isinstance(raw_spec, Mapping):
+                    full_spec = raw_spec
+                    break
+            except (OSError, ValueError):
+                pass
+
+    spec_inner = full_spec.get("spec") if isinstance(full_spec.get("spec"), Mapping) else {}
+    field_schema: Mapping[str, Any] | None = None
+    if isinstance(spec_inner.get("field_schema"), Mapping) and spec_inner["field_schema"]:
+        field_schema = spec_inner["field_schema"]
+    elif isinstance(mat_config.get("field_schema"), Mapping) and mat_config["field_schema"]:
+        field_schema = mat_config["field_schema"]
+
+    world_bindings: Mapping[str, Any] | None = None
+    if isinstance(full_spec.get("world_bindings"), Mapping):
+        world_bindings = full_spec["world_bindings"]
+    elif isinstance(mat_config.get("world_bindings"), Mapping):
+        world_bindings = mat_config["world_bindings"]
+
+    explicit_facts = (
+        full_spec.get("scenario_facts")
+        if isinstance(full_spec.get("scenario_facts"), Mapping)
+        else None
+    )
+    canonical_facts = _extract_scenario_facts_from_gt(gt_parsed, explicit_facts)
+    return gt_parsed, world_bindings, canonical_facts, field_schema
+
+
+def verify_hybrid_world_seed_inv2(
+    root: Path,
+    *,
+    extra_seed_paths: Sequence[Path] = (),
+) -> list[str]:
+    """Verify no ``test``-split graded GT answers leak into per-scenario or combined hybrid seed SQL."""
+    root = Path(root)
+    scenarios_dir = root / SCENARIOS
+    if not scenarios_dir.is_dir() or scenarios_dir.is_symlink():
+        return []
+    mat_config = _load_materialization_config(root)
+    combined_candidates: list[Path] = [
+        root / HYBRID_WORLD_SEED_FILE,
+        root / "seed" / "hybrid-world-seed.sql",
+        root / "seed" / "world.sql",
+        *(Path(p) for p in extra_seed_paths),
+    ]
+    violations: list[str] = []
+    seen_combined_symlinks: set[Path] = set()
+    for candidate in combined_candidates:
+        if candidate.is_symlink() and candidate not in seen_combined_symlinks:
+            seen_combined_symlinks.add(candidate)
+            violations.append(
+                f"INV-2 violation: hybrid seed file {candidate.name!r} must not be a symlink"
+            )
+
+    for scenario_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
+        if scenario_dir.is_symlink() or not is_materialized_scenario_dir(scenario_dir):
+            continue
+        sc_json = scenario_dir / "scenario.json"
+        try:
+            doc = json.loads(sc_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        split = normalize_split(doc.get("split"), default="train")
+        if split != "test":
+            continue
+        key = str(doc.get("scenario_key") or doc.get("key") or scenario_dir.name).strip()
+        gt_parsed, world_bindings, canonical_facts, field_schema = _load_scenario_hybrid_context(
+            root, scenario_dir, key, doc, mat_config
+        )
+        per_seed = scenario_dir / HYBRID_WORLD_SEED_FILE
+        if per_seed.is_symlink():
+            violations.append(
+                f"{key}: INV-2 violation: {HYBRID_WORLD_SEED_FILE} must not be a symlink"
+            )
+        elif per_seed.is_file():
+            violations.extend(
+                check_hybrid_seed_sql_test_leak(
+                    seed_sql=per_seed.read_text(encoding="utf-8"),
+                    ground_truth=gt_parsed,
+                    split="test",
+                    scenario_key=key,
+                    world_bindings=world_bindings,
+                    scenario_facts=canonical_facts,
+                    field_schema=field_schema,
+                    sub_goals=doc.get("sub_goals"),
+                )
+            )
+        for combined in combined_candidates:
+            if combined.is_symlink() or not combined.is_file():
+                continue
+            violations.extend(
+                check_hybrid_seed_sql_test_leak(
+                    seed_sql=combined.read_text(encoding="utf-8"),
+                    ground_truth=gt_parsed,
+                    split="test",
+                    scenario_key=key,
+                    world_bindings=None,
+                    scenario_facts=None,
+                    field_schema=field_schema,
+                    sub_goals=doc.get("sub_goals"),
+                )
+            )
+    return violations
 
 
 def _extract_scenario_facts_from_gt(
@@ -1704,7 +2167,9 @@ def _collect_workspace_calibration_inputs(workspace: Path) -> list[dict[str, Any
     if not scenarios_dir.is_dir():
         return []
     records: list[dict[str, Any]] = []
-    for sc_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
+    for sc_dir in sorted(
+        p for p in scenarios_dir.iterdir() if p.is_dir() and not p.is_symlink()
+    ):
         sc_json = sc_dir / "scenario.json"
         if not sc_json.is_file():
             continue
@@ -1827,6 +2292,29 @@ def _write_single_materialized_scenario(
     )
     if has_hybrid_bindings and world_bindings is not None:
         canonical_facts = _extract_scenario_facts_from_gt(ground_truth, scenario_facts)
+        spec_inner = directive.get("spec") if isinstance(directive.get("spec"), Mapping) else {}
+        ws_cfg = _load_materialization_config(workspace)
+        eff_field_schema = (
+            spec_inner.get("field_schema")
+            if isinstance(spec_inner.get("field_schema"), Mapping) and spec_inner["field_schema"]
+            else (
+                ws_cfg.get("field_schema")
+                if isinstance(ws_cfg.get("field_schema"), Mapping) and ws_cfg["field_schema"]
+                else None
+            )
+        )
+        if split == "test":
+            test_binding_leaks = validate_test_split_world_bindings(
+                split=split,
+                scenario_facts=canonical_facts,
+                world_bindings=world_bindings,
+                ground_truth=ground_truth,
+                field_schema=eff_field_schema,
+                sub_goals=raw_sub_goals,
+                scenario_key=key,
+            )
+            if test_binding_leaks:
+                raise ValueError("; ".join(test_binding_leaks))
         _, injected_discrepancies = _plan_hybrid_seed_rows(
             canonical_facts, world_bindings, scenario_key=key
         )
@@ -1848,6 +2336,19 @@ def _write_single_materialized_scenario(
             ground_truth["expected_calls"] = expected_calls
         if injected_discrepancies:
             ground_truth["injected_discrepancies"] = injected_discrepancies
+        if split == "test" and seed_sql:
+            seed_leaks = check_hybrid_seed_sql_test_leak(
+                seed_sql=seed_sql,
+                ground_truth=ground_truth,
+                split=split,
+                scenario_key=key,
+                world_bindings=world_bindings,
+                scenario_facts=canonical_facts,
+                field_schema=eff_field_schema,
+                sub_goals=raw_sub_goals,
+            )
+            if seed_leaks:
+                raise ValueError("; ".join(seed_leaks))
         consistency = verify_hybrid_fact_consistency(
             canonical_facts,
             seed_sql,
@@ -1899,6 +2400,8 @@ def _write_single_materialized_scenario(
     private_spec_payload: dict[str, Any] = dict(directive)
     if canonical_facts:
         private_spec_payload["scenario_facts"] = canonical_facts
+    if has_hybrid_bindings and world_bindings is not None:
+        private_spec_payload["world_bindings"] = dict(world_bindings)
     if split == "test" or has_hybrid_bindings:
         _atomic_write_json(
             workspace / PRIVATE_SPECS_DIR / f"{key}.json",
@@ -2241,6 +2744,13 @@ def configure_materialization_workspace(
     domain = str(args.get("domain") or "").strip()
     if not domain:
         raise ValueError("domain is required and must be a non-empty string")
+    extra_families_from_domain: list[str] = []
+    if modality == "ocr_document":
+        variant_to_family = _document_variant_to_family()
+        dom_key = domain.lower().replace("-", "_").replace(" ", "_")
+        if dom_key in variant_to_family:
+            extra_families_from_domain = [domain]
+            domain = variant_to_family[dom_key]
     if modality == "speech_asr":
         if refusal := validate_tts_backend_in_mapping(args):
             raise ValueError(refusal)
@@ -2251,6 +2761,8 @@ def configure_materialization_workspace(
         "directive_type": MODALITY_TO_DIRECTIVE_TYPE[modality],
         "domain": domain,
     }
+    if extra_families_from_domain and not args.get("families"):
+        config["families"] = extra_families_from_domain
     for opt_key in (
         "families",
         "languages",
@@ -2776,7 +3288,23 @@ def _scrub_gt_keys_from_scenario_doc(doc: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _has_symlink_component(root: Path, rel: Path) -> bool:
+    """Return True if any path component from ``root`` through ``rel`` is a symlink."""
+    cursor = Path(root)
+    for part in rel.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return True
+    return False
+
+
 def _verify_relative_media_path(suite_root: Path, media_path: str, expected_key: str) -> Path:
+    suite_root = Path(suite_root)
+    if "\\" in media_path or "\x00" in media_path:
+        raise ReleaseError(
+            "design_media_invalid",
+            f"{expected_key}: media_path {media_path!r} contains forbidden characters",
+        )
     rel = Path(media_path)
     if (
         rel.is_absolute()
@@ -2784,16 +3312,35 @@ def _verify_relative_media_path(suite_root: Path, media_path: str, expected_key:
         or len(rel.parts) != 3
         or rel.parts[0] != SCENARIOS
         or rel.parts[1] != expected_key
+        or not plain_name(rel.parts[2])
     ):
         raise ReleaseError(
             "design_media_invalid",
             f"{expected_key}: media_path {media_path!r} must be scenarios/{expected_key}/<file>",
         )
-    target = suite_root / rel
-    if target.is_symlink() or not target.is_file():
+    if _has_symlink_component(suite_root, rel):
         raise ReleaseError(
             "design_media_missing",
-            f"{expected_key}: media file {media_path!r} is missing or a symlink",
+            f"{expected_key}: media file {media_path!r} traverses a symlink",
+        )
+    target = suite_root / rel
+    if not target.is_file():
+        raise ReleaseError(
+            "design_media_missing",
+            f"{expected_key}: media file {media_path!r} is missing",
+        )
+    try:
+        expected_root = (suite_root / SCENARIOS / expected_key).resolve(strict=True)
+        resolved_target = target.resolve(strict=True)
+    except OSError as exc:
+        raise ReleaseError(
+            "design_media_missing",
+            f"{expected_key}: media file {media_path!r} could not be resolved: {exc}",
+        ) from exc
+    if not resolved_target.is_relative_to(expected_root):
+        raise ReleaseError(
+            "design_media_invalid",
+            f"{expected_key}: media file {media_path!r} escapes scenarios/{expected_key}/",
         )
     return target
 
@@ -2819,6 +3366,11 @@ def verify_and_package_materialized_suite(
     """
     suite_root = Path(suite_root)
     scenarios_dir = suite_root / SCENARIOS
+    if scenarios_dir.is_symlink():
+        raise ReleaseError(
+            "design_inv2_violation",
+            "scenarios/ directory must not be a symlink",
+        )
     if not scenarios_dir.is_dir():
         return {"materialized_count": 0, "splits": {}}
 
@@ -2842,6 +3394,11 @@ def verify_and_package_materialized_suite(
     materialized_count = 0
 
     for scenario_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
+        if scenario_dir.is_symlink():
+            raise ReleaseError(
+                "design_inv2_violation",
+                f"{scenario_dir.name}: scenario directory must not be a symlink",
+            )
         if not is_materialized_scenario_dir(scenario_dir):
             continue
         materialized_count += 1
@@ -3002,9 +3559,15 @@ def verify_and_package_materialized_suite(
             _atomic_write_json(sealed_private_spec, dict(full_mat_spec), mode=0o600)
         staged_private_spec.unlink(missing_ok=True)
 
-        # Hybrid multimodal consistency check: verify media facts, world_seed.sql, and GT align.
+        # Hybrid multimodal consistency + INV-2 holdout check: verify media facts, world_seed.sql, and GT align
+        # and that no test-split graded ground-truth answers leak into world_seed.sql.
         per_seed = scenario_dir / HYBRID_WORLD_SEED_FILE
-        if per_seed.is_file() and not per_seed.is_symlink():
+        if per_seed.is_symlink():
+            raise ReleaseError(
+                "design_inv2_violation",
+                f"{key}: {HYBRID_WORLD_SEED_FILE} must not be a symlink",
+            )
+        if per_seed.is_file():
             try:
                 gt_parsed = json.loads(gt_bytes.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as exc:
@@ -3012,15 +3575,58 @@ def verify_and_package_materialized_suite(
                     "design_ground_truth_invalid",
                     f"{key}: unreadable sealed ground truth for hybrid consistency check: {exc}",
                 ) from exc
+            mat_cfg_for_check = _load_materialization_config(suite_root)
+            spec_inner_for_check = (
+                full_mat_spec.get("spec")
+                if isinstance(full_mat_spec.get("spec"), Mapping)
+                else {}
+            )
+            eff_field_schema = (
+                spec_inner_for_check.get("field_schema")
+                if isinstance(spec_inner_for_check.get("field_schema"), Mapping)
+                and spec_inner_for_check["field_schema"]
+                else (
+                    mat_cfg_for_check.get("field_schema")
+                    if isinstance(mat_cfg_for_check.get("field_schema"), Mapping)
+                    and mat_cfg_for_check["field_schema"]
+                    else None
+                )
+            )
+            eff_wb = (
+                full_mat_spec.get("world_bindings")
+                if isinstance(full_mat_spec.get("world_bindings"), Mapping)
+                else (
+                    mat_cfg_for_check.get("world_bindings")
+                    if isinstance(mat_cfg_for_check.get("world_bindings"), Mapping)
+                    else None
+                )
+            )
             facts_for_check = _extract_scenario_facts_from_gt(
                 gt_parsed if isinstance(gt_parsed, Mapping) else {},
                 full_mat_spec.get("scenario_facts")
                 if isinstance(full_mat_spec.get("scenario_facts"), Mapping)
                 else None,
             )
+            per_seed_sql = per_seed.read_text(encoding="utf-8")
+            if split == "test":
+                test_seed_leaks = check_hybrid_seed_sql_test_leak(
+                    seed_sql=per_seed_sql,
+                    ground_truth=gt_parsed if isinstance(gt_parsed, Mapping) else {},
+                    split=split,
+                    scenario_key=key,
+                    world_bindings=eff_wb,
+                    scenario_facts=facts_for_check,
+                    field_schema=eff_field_schema,
+                    sub_goals=doc.get("sub_goals"),
+                )
+                if test_seed_leaks:
+                    raise ReleaseError(
+                        "design_inv2_violation",
+                        "; ".join(test_seed_leaks),
+                    )
             consistency = verify_hybrid_fact_consistency(
                 facts_for_check,
-                per_seed.read_text(encoding="utf-8"),
+                per_seed_sql,
                 gt_parsed if isinstance(gt_parsed, Mapping) else {},
             )
             if not consistency["consistent"]:
@@ -3056,6 +3662,13 @@ def verify_and_package_materialized_suite(
                 "design_inv2_violation",
                 f"unisolated private materialization spec inside scenarios/: {', '.join(stray_private_specs)}",
             )
+        # INV-2 final sweep on combined hybrid world_seed.sql: ensure zero test-split GT leaks.
+        seed_inv2_leaks = verify_hybrid_world_seed_inv2(suite_root)
+        if seed_inv2_leaks:
+            raise ReleaseError(
+                "design_inv2_violation",
+                "; ".join(seed_inv2_leaks[:8]),
+            )
         # Preserve declared train/test splits inside splits.json before seal_suite_release().
         (suite_root / SPLITS).write_bytes(dump_splits(materialized_splits))
         # Ensure deterministic structural calibration.json exists inside the sealed suite digest.
@@ -3081,9 +3694,15 @@ def verify_materialized_scenario_sealed(
 ) -> dict[str, Any]:
     """Deterministic proof verifier called by `seal_suite_release._prove_all` for materialized scenarios."""
     suite_root = Path(suite_root)
-    scenario_dir = suite_root / entry_path
+    rel_entry = Path(entry_path)
+    if rel_entry.is_absolute() or ".." in rel_entry.parts or _has_symlink_component(suite_root, rel_entry):
+        raise ReleaseError(
+            "suite_inv2_violation",
+            f"{entry_key}: scenario path {entry_path!r} is invalid or traverses a symlink",
+        )
+    scenario_dir = suite_root / rel_entry
     scenario_json_path = scenario_dir / "scenario.json"
-    if not scenario_json_path.is_file():
+    if scenario_json_path.is_symlink() or not scenario_json_path.is_file():
         raise ReleaseError("suite_scenario_invalid", f"{entry_key}: scenario.json missing")
     doc = json.loads(scenario_json_path.read_text(encoding="utf-8"))
 
@@ -3138,18 +3757,68 @@ def verify_materialized_scenario_sealed(
                 f"{entry_key}: media digest mismatch ({actual_media_digest} != {doc.get('media_artifact_id')})",
             )
 
-    sealed_gt = suite_root / PRIVATE_GROUND_TRUTH_DIR / f"{entry_key}.json"
-    if not sealed_gt.is_file():
+    sealed_gt_rel = Path(PRIVATE_GROUND_TRUTH_DIR) / f"{entry_key}.json"
+    sealed_gt = suite_root / sealed_gt_rel
+    if _has_symlink_component(suite_root, sealed_gt_rel) or not sealed_gt.is_file():
         raise ReleaseError(
             "suite_scenario_unproved",
             f"{entry_key}: private sealed ground truth missing at {PRIVATE_GROUND_TRUTH_DIR}/{entry_key}.json",
         )
-    actual_gt_digest = sha256_prefixed(sealed_gt.read_bytes())
+    gt_raw_bytes = sealed_gt.read_bytes()
+    actual_gt_digest = sha256_prefixed(gt_raw_bytes)
     if actual_gt_digest != doc.get("ground_truth_digest"):
         raise ReleaseError(
             "suite_scenario_unproved",
             f"{entry_key}: ground_truth_digest mismatch ({actual_gt_digest} != {doc.get('ground_truth_digest')})",
         )
+
+    if split == "test":
+        mat_config = _load_materialization_config(suite_root)
+        gt_parsed, world_bindings, canonical_facts, field_schema = _load_scenario_hybrid_context(
+            suite_root, scenario_dir, entry_key, doc, mat_config
+        )
+        per_seed = scenario_dir / HYBRID_WORLD_SEED_FILE
+        if per_seed.is_symlink():
+            raise ReleaseError(
+                "suite_inv2_violation",
+                f"{entry_key}: {HYBRID_WORLD_SEED_FILE} must not be a symlink",
+            )
+        if per_seed.is_file():
+            per_seed_leaks = check_hybrid_seed_sql_test_leak(
+                seed_sql=per_seed.read_text(encoding="utf-8"),
+                ground_truth=gt_parsed,
+                split="test",
+                scenario_key=entry_key,
+                world_bindings=world_bindings,
+                scenario_facts=canonical_facts,
+                field_schema=field_schema,
+                sub_goals=doc.get("sub_goals"),
+            )
+            if per_seed_leaks:
+                raise ReleaseError("suite_inv2_violation", "; ".join(per_seed_leaks[:8]))
+        for combined_seed in (
+            suite_root / HYBRID_WORLD_SEED_FILE,
+            suite_root / "seed" / "hybrid-world-seed.sql",
+            suite_root / "seed" / "world.sql",
+        ):
+            if combined_seed.is_symlink():
+                raise ReleaseError(
+                    "suite_inv2_violation",
+                    f"{entry_key}: hybrid seed {combined_seed.name!r} must not be a symlink",
+                )
+            if combined_seed.is_file():
+                combined_leaks = check_hybrid_seed_sql_test_leak(
+                    seed_sql=combined_seed.read_text(encoding="utf-8"),
+                    ground_truth=gt_parsed,
+                    split="test",
+                    scenario_key=entry_key,
+                    world_bindings=None,
+                    scenario_facts=None,
+                    field_schema=field_schema,
+                    sub_goals=doc.get("sub_goals"),
+                )
+                if combined_leaks:
+                    raise ReleaseError("suite_inv2_violation", "; ".join(combined_leaks[:8]))
 
     return {
         "holds": True,
@@ -3172,7 +3841,7 @@ def verify_materialized_scenario_sealed(
 
 
 MEDIA_REQUIRED_MODALITIES: frozenset[str] = frozenset(
-    {"ocr_document", "speech_asr", "multimodal_vqa"}
+    m for m in SYNTHETIC_MODALITIES if m != "procedural_sim"
 )
 
 
@@ -3258,6 +3927,9 @@ def materialized_suite_ready(
             f"only {len(written)}/{wanted} scenarios materialized; materialize {wanted - len(written)} more"
         )
 
+    if (root / SCENARIOS).is_symlink():
+        problems.append(f"{SCENARIOS}/ directory must not be a symlink")
+
     needs_media = modality in MEDIA_REQUIRED_MODALITIES
     for scenario in written:
         key = str(scenario.scenario_key or scenario.name).strip()
@@ -3270,10 +3942,10 @@ def materialized_suite_ready(
             if not media_path:
                 problems.append(f"{key}: missing media_path for modality {modality!r}")
             else:
-                rel = Path(media_path)
-                media_file = root / rel
-                if rel.is_absolute() or ".." in rel.parts or media_file.is_symlink() or not media_file.is_file():
-                    problems.append(f"{key}: media file missing at {media_path!r}")
+                try:
+                    _verify_relative_media_path(root, media_path, key)
+                except ReleaseError as exc:
+                    problems.append(exc.detail)
 
     return len(problems) == 0, problems
 
@@ -3327,14 +3999,47 @@ def delete_materialized_scenario_in_workspace(
     if not key or not plain_name(key):
         raise ValueError(f"scenario_key {scenario_key!r} must be a plain directory name")
     root = Path(workspace)
-    scenario_dir = root / SCENARIOS / key
+    scenarios_root = root / SCENARIOS
+    if scenarios_root.is_symlink():
+        raise ValueError(f"{SCENARIOS!r} directory is a symlink; refusing delete")
+    scenario_dir = scenarios_root / key
+    if scenario_dir.is_symlink():
+        raise ValueError(f"scenario directory {key!r} is a symlink; refusing delete")
     existed = scenario_dir.is_dir()
     if existed:
+        resolved_scenarios = scenarios_root.resolve(strict=True)
+        resolved_scenario = scenario_dir.resolve(strict=True)
+        if not resolved_scenario.is_relative_to(resolved_scenarios):
+            raise ValueError(f"scenario directory {key!r} escapes {SCENARIOS!r}; refusing delete")
         shutil.rmtree(scenario_dir)
-    (root / PRIVATE_GROUND_TRUTH_DIR / f"{key}.json").unlink(missing_ok=True)
-    (root / PRIVATE_SPECS_DIR / f"{key}.json").unlink(missing_ok=True)
+
+    private_root = root / "private"
+    if private_root.is_symlink():
+        raise ValueError("private directory is a symlink; refusing delete")
+    for rel_dir in (PRIVATE_GROUND_TRUTH_DIR, PRIVATE_SPECS_DIR, PRIVATE_CHECKS_DIR):
+        if _has_symlink_component(root, Path(rel_dir)):
+            raise ValueError(f"{rel_dir!r} traverses a symlink; refusing delete")
+
+    gt_file = root / PRIVATE_GROUND_TRUTH_DIR / f"{key}.json"
+    if gt_file.is_symlink():
+        raise ValueError(f"private ground truth for {key!r} is a symlink; refusing delete")
+    gt_file.unlink(missing_ok=True)
+
+    spec_file = root / PRIVATE_SPECS_DIR / f"{key}.json"
+    if spec_file.is_symlink():
+        raise ValueError(f"private spec for {key!r} is a symlink; refusing delete")
+    spec_file.unlink(missing_ok=True)
+
     private_checks_dir = root / PRIVATE_CHECKS_DIR / key
+    if private_checks_dir.is_symlink():
+        raise ValueError(f"private checks directory for {key!r} is a symlink; refusing delete")
     if private_checks_dir.is_dir():
+        resolved_checks_root = (root / PRIVATE_CHECKS_DIR).resolve(strict=True)
+        resolved_checks_dir = private_checks_dir.resolve(strict=True)
+        if not resolved_checks_dir.is_relative_to(resolved_checks_root):
+            raise ValueError(
+                f"private checks directory for {key!r} escapes {PRIVATE_CHECKS_DIR!r}; refusing delete"
+            )
         shutil.rmtree(private_checks_dir)
     discard_proofs(root, {key})
     _refresh_combined_world_seed_sql(root)
