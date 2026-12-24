@@ -2505,3 +2505,139 @@ def test_crafted_and_malformed_lockfiles_do_not_stall_or_crash(tmp_path):
         lock_manager="pnpm",
         source=tmp_path,
     ) == ["sqlite3"]
+
+
+def test_filter_harness_diagnostic_redactions_allows_plain_model_ids_and_blocks_bypasses():
+    from fi._diagnostics import filter_diagnostic_redaction_values
+    from fi.alk.harness.process_diagnostics import filter_harness_diagnostic_redactions
+
+    assert filter_harness_diagnostic_redactions(None, target_only=True) is None
+    with pytest.raises(ValueError, match="requires purposes or target_only=True"):
+        filter_diagnostic_redaction_values({"DEFAULT_MODEL": "claude-3-opus-20240229"})
+
+    allowed_models = {
+        "DEFAULT_MODEL": "claude-3-opus-20240229",
+        "OPENAI_MODEL": "gpt-4o-mini-2024-07-18",
+        "ANTHROPIC_MODEL_ID": "anthropic/claude-3-5-sonnet-20241022",
+        "LLM_MODEL": "vertex_ai/gemini-3.7-flash",
+        "MODEL": "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+    }
+    purposes = {k: "target_provider" for k in allowed_models}
+    assert filter_harness_diagnostic_redactions(allowed_models, purposes=purposes) == {}
+
+    # All bypasses & sensitive entries MUST stay redacted.
+    must_keep = {
+        "SIM_MODEL": "claude-3-opus-20240229",  # simulator_provider purpose
+        "MISSING_PURPOSE_MODEL": "gpt-4o-mini",  # absent from purposes
+        "ALK_HARNESS_MODEL": "gemini-3.7-flash",  # platform-reserved prefix
+        "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+        "ENDPOINT": "https://api.example.com",
+        "HOST": "api.example.com",
+        "CUSTOM_ENDPOINT_TAG": "prod-us-east",
+        "ANTHROPIC_API_KEY": "sk-ant-fake1234567890abcdef",
+        "TINY_SECRET": "Q",
+        "AUTH_MODEL": "gpt-4o",
+        "KEY_MODEL": "gpt-4o",
+        "SECRET_MODEL": "gpt-4o",
+        "SPACE_MODEL": "claude-3-opus-20240229 ",  # trailing whitespace
+        "URL_MODEL": "https://api.example.com/v1/models/gpt-4o",
+        "CREDS_MODEL": "user:pass@host:5432",
+        "SK_MODEL": "sk-ant-fake1234567890",
+        "UUID_MODEL": "550e8400-e29b-41d4-a716-446655440000",
+        "LONG_TOKEN_MODEL": "AbCdEfGhIjKlMnOpQrSt",
+        "LONG_HEX_MODEL": "0123456789abcdef0123",
+    }
+    must_keep_purposes = {
+        k: ("simulator_provider" if k == "SIM_MODEL" else "target_provider")
+        for k in must_keep
+        if k != "MISSING_PURPOSE_MODEL"
+    }
+    filtered = filter_harness_diagnostic_redactions(
+        must_keep, purposes=must_keep_purposes
+    )
+    assert filtered == must_keep
+
+
+def test_env_file_default_model_unquoted_quoted_and_commented_stays_readable(tmp_path):
+    clean_env = (
+        "DEFAULT_MODEL=claude-3-opus-20240229\n"
+        'ALT_MODEL="claude-3-5-sonnet-20241022"\n'
+        "SINGLE_MODEL='gpt-4o-mini-2024-07-18'\n"
+        "COMMENTED_MODEL=vertex_ai/gemini-2.0-flash-001 # prod\n"
+        'QUOTED_COMMENT_MODEL="claude-sonnet-4-20250514" # prod\n'
+        "ANTHROPIC_API_KEY=sk-ant-fake1234567890abcdef\n"
+    )
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    source = _source(clean_dir, {".env": clean_env})
+    log = (
+        "Configured DSPy with models: claude-3-opus-20240229 "
+        "claude-3-5-sonnet-20241022 gpt-4o-mini-2024-07-18 "
+        "vertex_ai/gemini-2.0-flash-001 claude-sonnet-4-20250514\n"
+        "Error with key sk-ant-fake1234567890abcdef\n"
+    )
+    text = _evidence(clean_dir, source, log)
+    for model_id in (
+        "claude-3-opus-20240229",
+        "claude-3-5-sonnet-20241022",
+        "gpt-4o-mini-2024-07-18",
+        "vertex_ai/gemini-2.0-flash-001",
+        "claude-sonnet-4-20250514",
+    ):
+        assert model_id in text
+    assert "sk-ant-fake1234567890abcdef" not in text
+    assert "<redacted>" in text
+
+    # AUTH_MODEL in .env MUST still be masked!
+    auth_dir = tmp_path / "auth"
+    auth_dir.mkdir()
+    auth_src = _source(auth_dir, {".env": 'AUTH_MODEL="claude-3-opus-20240229"\n'})
+    auth_text = _evidence(auth_dir, auth_src, "model claude-3-opus-20240229\n")
+    assert "claude-3-opus-20240229" not in auth_text
+
+
+def test_call_runner_fatal_error_preserves_target_default_model_before_target_prefixing(
+    tmp_path,
+):
+    from fi.alk.harness import user_files
+    from fi.alk.harness.call_runner import _extract_call_fatal_agent_error
+    from fi.alk.harness.process_diagnostics import filter_harness_diagnostic_redactions
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+
+    log_path = tmp_path / "agent.log"
+    log_path.write_text("", encoding="utf-8")
+    mark = user_files.mark_file(log_path)
+    log_path.write_text(
+        "ERROR livekit.agents: AgentSession is closing due to unrecoverable error: "
+        'litellm.NotFoundError: [anthropic/claude-3-opus-20240229] model "claude-3-opus-20240229" not found '
+        "(key=sk-ant-secret1234567890, sim=sim-secret-model-token)\n",
+        encoding="utf-8",
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-0",
+        bundle_digest="sha256:test",
+        world_index=0,
+        state=RuntimeState.READY,
+        endpoints={},
+    )
+    runtime._agent_log_path = log_path
+
+    target_secrets = {
+        "DEFAULT_MODEL": "claude-3-opus-20240229",
+        "ANTHROPIC_API_KEY": "sk-ant-secret1234567890",
+    }
+    sim_secrets = {"ALK_HARNESS_MODEL": "sim-secret-model-token"}
+    filtered_target = (
+        filter_harness_diagnostic_redactions(target_secrets, target_only=True) or {}
+    )
+    secret_values = {
+        **{f"target:{k}": v for k, v in filtered_target.items()},
+        **{f"simulator:{k}": v for k, v in sim_secrets.items()},
+    }
+    err = _extract_call_fatal_agent_error(
+        runtime, mark, work_directory=tmp_path, secret_values=secret_values
+    )
+    assert err is not None
+    assert 'model "claude-3-opus-20240229" not found' in err.detail
+    assert "sk-ant-secret1234567890" not in err.detail
+    assert "sim-secret-model-token" not in err.detail

@@ -522,6 +522,22 @@ def uses_langgraph_postgres_checkpointer(
     )
 
 
+def uses_langchain_chat_models(
+    root: Path, reached: Iterable[Path] = ()
+) -> bool:
+    """Whether any non-TYPE_CHECKING Python import references ``langchain.chat_models``
+    or imports ``init_chat_model``."""
+    imported, _ = _python_imports(
+        root, reached=reached, needles=(b"langchain", b"init_chat_model")
+    )
+    return any(
+        _within(name, "langchain.chat_models")
+        or name == "init_chat_model"
+        or name.endswith(".init_chat_model")
+        for name in imported
+    )
+
+
 def langgraph_checkpoint_schemas(
     root: Path, reached: Iterable[Path] = ()
 ) -> tuple[str, ...]:
