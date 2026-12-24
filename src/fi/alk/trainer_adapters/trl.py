@@ -1161,9 +1161,14 @@ def _run_rollout_tools(
             )
         else:
             tool_messages.append({"role": "tool", "name": name, "content": content})
-        if env._ended or env.dropped is not None or env._fatal_error is not None:
+        if _rollout_over(env):
             break
     return tool_messages
+
+
+def _rollout_over(env: FutureAgiEnvironment) -> bool:
+    """Whether this rollout's episode takes no more turns: it ended, was dropped, or holds a fatal error."""
+    return bool(env._ended or env.dropped is not None or env._fatal_error is not None)
 
 
 def _generation_media_args(
@@ -1499,12 +1504,7 @@ def make_rollout_func(
                     active_idxs = [
                         idx
                         for idx in active_idxs
-                        if idx not in stopped
-                        and not (
-                            envs[idx]._ended
-                            or envs[idx].dropped is not None
-                            or envs[idx]._fatal_error is not None
-                        )
+                        if idx not in stopped and not _rollout_over(envs[idx])
                     ]
                     if not active_idxs:
                         break
@@ -1593,11 +1593,7 @@ def make_rollout_func(
                     surviving: list[int] = []
                     for idx in idxs_with_tool:
                         env = envs[idx]
-                        if (
-                            env._ended
-                            or env.dropped is not None
-                            or env._fatal_error is not None
-                        ):
+                        if _rollout_over(env):
                             continue
                         msgs = tool_msgs_by_idx[idx]
                         msg_has_media = any(
@@ -1730,16 +1726,12 @@ def make_rollout_func(
                         last_prefix_ids[idx] = next_prompt_ids[pos]
 
                 else:
-                    # Every tool turn was used: a rollout still going has a last turn nobody read or ran.
+                    # Every tool turn was used: a rollout still going has a last turn nobody read, ran or delivered
+                    # (a closing line in plain text is as unsaid as a tool call is unrun), so it was cut off.
                     capped = {
                         idx
                         for idx in active_idxs
-                        if idx not in stopped
-                        and not (
-                            envs[idx]._ended
-                            or envs[idx].dropped is not None
-                            or envs[idx]._fatal_error is not None
-                        )
+                        if idx not in stopped and not _rollout_over(envs[idx])
                     }
 
             # Phase 3: concurrent finish() + LLM-judge grading across all N rollouts.
@@ -1835,8 +1827,9 @@ def _get_grpo_trainer_class() -> type:
             self._alk_logp_media: list[RowMedia] | None = None
             self._alk_placeholder_ids: frozenset[int] = frozenset()
             # The newest batch a rollout produced, exactly as TRL trained on it: ``prompt_ids``, ``completion_ids``,
-            # ``logprobs``, ``env_mask``, ``rewards`` and ``truncated`` (what cut the row's episode off, or None) row by
-            # row, plus each row's ``tasks`` handle.
+            # ``logprobs``, ``env_mask`` and ``rewards`` row by row, plus each row's ``tasks`` handle. A rollout that
+            # drives the episodes itself (Path A, ``make_rollout_func``) adds ``truncated``: what cut the row's episode
+            # off, or None. A Path B batch has no such key: the hosted run ends its own episodes.
             self.last_rollout: dict[str, Any] | None = None
             # Labels reach whichever side plays the episodes: the environment class (Path A) or a Path B rollout.
             label_target = (

@@ -528,6 +528,8 @@ def test_trl_default_grpo_trainer_runs_all_three_phases_concurrently(
 
     assert result["calculated_rewards"] == [1.0] * 12
     assert result["completion_ids"] == [[10, 11, 20, 21, 22, 12, 99]] * 12
+    # What cut each row off travels with the batch the trainer keeps: here nothing did.
+    assert trainer.last_rollout["truncated"] == [None] * 12
     assert result["env_mask"] == [[1, 1, 0, 0, 0, 1, 1]] * 12
     assert result["logprobs"] == [[-0.1, -0.2, 0.0, 0.0, 0.0, -0.3, -0.4]] * 12
     assert Env.gate.peak == 12
