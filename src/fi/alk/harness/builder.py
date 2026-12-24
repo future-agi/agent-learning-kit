@@ -10,9 +10,7 @@ changes the environment only through the tools that prove each change.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
-from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -54,6 +52,7 @@ from .progress import (
 )
 
 if TYPE_CHECKING:
+    from .composition_edit import Composition
     from .reviewed_build import ReviewedBuild
 
 BUILDER = "builder"
@@ -215,7 +214,7 @@ def suite_server(
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
     require_tool_entrypoints: bool = False,
-    composition: Any = None,
+    composition: Composition | None = None,
 ) -> ToolServer:
     """Whole-suite operations the single-scenario tools would take one call per scenario to do. ``tab_status`` reads
     the Scenarios tab's own states where the platform can be asked: its counts, and the rows of the scenarios
@@ -740,67 +739,6 @@ def scenario_problems(scenario: Scenario, defined: set[str], tools: set[str]) ->
     return problems
 
 
-def _reusable_composition_proofs(
-    out: Path,
-    kept: list,
-    catalogue: Catalogue,
-    composition: Any,
-    *,
-    attached: frozenset[str],
-) -> set[str]:
-    """Scenario keys in a composition whose current sealed proof still covers the working copy."""
-    if composition is None or not getattr(composition, "environments", None):
-        return set()
-    suite = getattr(composition, "suite", None)
-    profile = getattr(suite, "policy_profile", None)
-    if suite is None or profile is None:
-        return set()
-    from .releases import (
-        PROOFS,
-        SCENARIOS,
-        ReleaseError,
-        ScenarioOrigin,
-        SuiteScenario,
-        _parent_proofs,
-        _read_json,
-    )
-
-    counts = Counter(getattr(one, "scenario_key", "") for one in kept)
-    loaded = []
-    for scenario in kept:
-        key = getattr(scenario, "scenario_key", "") or ""
-        name = getattr(scenario, "name", "") or ""
-        if counts[key] != 1 or not key or not name:
-            continue
-        try:
-            entry = SuiteScenario(
-                key=key, path=f"{SCENARIOS}/{name}", origin=ScenarioOrigin.BASE
-            )
-        except ValueError:
-            continue
-        loaded.append((entry, scenario))
-    if not loaded:
-        return set()
-    try:
-        proofs = _read_json(composition.suite_root / PROOFS, "suite_release_invalid")
-        has_runtime = bool((proofs.get("runtime") or {}).get("engine"))
-        # Postgres-backed worlds (attached servers or runtime proofs) must hold on PostgreSQL too.
-        postgres = bool(attached) or has_runtime
-        sqlite, _ = _parent_proofs(
-            out,
-            (composition.suite_root, suite),
-            composition.environments[-1].digest,
-            profile,
-            catalogue,
-            loaded,
-            postgres=postgres,
-            trusted_source=True,
-        )
-    except ReleaseError:
-        return set()
-    return set(sqlite)
-
-
 def suite_health(
     contract: AgentContract | None,
     out: Path,
@@ -809,7 +747,7 @@ def suite_health(
     prove_all: bool = False,
     sealed: bool = True,
     on_progress: Callable[[str], None] | None = None,
-    composition: Any = None,
+    composition: Composition | None = None,
 ) -> list[str]:
     """Everything broken in the suite, one line each, or nothing."""
     from .catalogue import load_catalogue
@@ -859,35 +797,32 @@ def suite_health(
             except (PreflightError, Exception) as failed:  # noqa: BLE001 - reported, not raised
                 problems.append(f"the sealed bundle does not verify: {failed}; save_changes with force reseals it")
     if prove_all:
-        from .prove import _WorldProofCache, prove
+        from .prove import prove
+        from .releases import reusable_proof_keys
 
-        # Reuse the composition's current sealed proofs so only new or changed scenarios run.
-        reused = _reusable_composition_proofs(
-            out, kept, catalogue, composition, attached=attached
+        # Reuse unchanged composition proofs so health checks scale with edits, not the suite.
+        reused = (
+            reusable_proof_keys(
+                out,
+                composition.suite_root,
+                composition.suite,
+                composition.environments[-1].digest,
+                catalogue,
+                kept,
+                attached=attached,
+            )
+            if composition is not None
+            and composition.environments
+            and getattr(composition.suite, "policy_profile", None) is not None
+            else set()
         )
-        to_prove = [
-            scenario for scenario in kept if scenario.scenario_key not in reused
-        ]
+        to_prove = [one for one in kept if one.scenario_key not in reused]
         total = len(to_prove)
-        if to_prove:
-            try:
-                cache = _WorldProofCache.open(out)
-            except (OSError, ValueError):
-                cache = None
-            with cache or contextlib.nullcontext() as world_cache:
-                for index, scenario in enumerate(to_prove, start=1):
-                    report_progress(f"proving {index} of {total}", on_progress=on_progress)
-                    proof = prove(
-                        scenario,
-                        catalogue,
-                        out,
-                        postgres_only=attached,
-                        _world_cache=world_cache,
-                    )
-                    if not proof.holds:
-                        problems.append(
-                            f"{scenario.name}: proof no longer holds. {proof.why()}"[:600]
-                        )
+        for index, scenario in enumerate(to_prove, start=1):
+            report_progress(f"proving {index} of {total}", on_progress=on_progress)
+            proof = prove(scenario, catalogue, out, postgres_only=attached)
+            if not proof.holds:
+                problems.append(f"{scenario.name}: proof no longer holds. {proof.why()}"[:600])
     return problems
 
 
@@ -1118,7 +1053,7 @@ def open_for_adapting(
 
 
 def open_for_composition(
-    composition: Any,
+    composition: Composition,
     *,
     platform: ToolServer | None = None,
     ask: Callable[..., Any] | None = None,
@@ -1176,7 +1111,7 @@ def open_builder(
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
     require_tool_entrypoints: bool = False,
-    composition: Any = None,
+    composition: Composition | None = None,
 ) -> Stage:
     """The one session that owns an environment once it has a world: every tool, every skill.
     ``sealed`` is False while the environment is still being built and has no sealed bundle yet,

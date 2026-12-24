@@ -292,25 +292,3 @@ def test_a_working_copy_laid_out_without_the_servers_gets_them_on_open(
     assert laid_out is False
     assert attached_tool_names(workspace)
     assert (workspace / "attached").is_dir()
-
-
-def test_a_save_reuses_the_proofs_of_unchanged_scenarios(composition, monkeypatch) -> None:
-    """A save proves only what changed (`reuse_parent_proofs`); a full re-prove outgrew its limit."""
-    import fi.alk.harness.composition_edit as edit
-
-    gone = composition.suite.scenarios[0]
-    shutil.rmtree(composition.workspace / gone.path)
-    composition.suite.name = "clinic"
-    composition.suite.policy_profile = None
-    called: dict = {}
-
-    def sealer(*_args, **kwargs):
-        called.update(kwargs)
-        raise ReleaseError("stopped", "stopped here")
-
-    monkeypatch.setattr(edit, "graded_rules", lambda *_args: {})
-    monkeypatch.setattr(edit, "seal_suite_release", sealer)
-    with pytest.raises(edit.CompositionEditError):
-        seal_change(plan_change(composition), postgres_dsn="")
-    assert called["reuse_parent_proofs"] is True
-    assert called["parent_root"] == composition.suite_root

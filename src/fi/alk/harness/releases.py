@@ -28,7 +28,7 @@ import stat
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -1907,22 +1907,24 @@ def _parent_proofs(
     postgres: bool,
     trusted_source: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The parent's proofs, SQLite and PostgreSQL, of the scenarios whose every proof input is
-    the parent's. Suite-wide, the environment release digest (world, tools, policy) and the policy
-    profile must match the ones the parent's proofs record, and the suite evals must be the
-    parent's. Per scenario, its folder (scenario.json and its check files) must be byte for byte
-    the parent's folder for the same key, each sub-goal it names must be defined as in the parent's
-    catalogue, and the parent's proof must hold on every engine this seal proves. PostgreSQL proofs
-    are reused only on the parent's server version (`_prove_on_postgres`), and never by an untrusted
-    seal when the parent's were made from a trusted source. Anything else is proved again."""
+    """Parent SQLite and PostgreSQL proofs for scenarios whose proof inputs are unchanged."""
+    from . import job as job_module
+    from . import prove as prove_module
     from .catalogue import load_catalogue
 
     parent_root, parent_suite = parent
-    proofs = _read_json(parent_root / PROOFS, "suite_release_invalid")
-    runtime = proofs.get("runtime") or {}
+    try:
+        proofs = _read_json(parent_root / PROOFS, "suite_release_invalid")
+    except ReleaseError:
+        return {}, {}
+    if not isinstance(proofs, dict):
+        return {}, {}
+    runtime = proofs.get("runtime") if isinstance(proofs.get("runtime"), dict) else {}
     if (
         proofs.get("environment") != environment_digest
         or proofs.get("policy_profile") != profile.model_dump(mode="json")
+        or proofs.get("prover_version") != prove_module.PROVER_VERSION
+        or proofs.get("actors") != job_module.actors_on(job_module.current_actors_switch())
         or (postgres and runtime.get("engine") != RUNTIME_ENGINE)
         or (postgres and runtime.get("trusted_source") and not trusted_source)
     ):
@@ -1934,7 +1936,6 @@ def _parent_proofs(
         return {}, {}
 
     def definitions(source: Any) -> dict[str, Any]:
-        # Pre-indexed once so checking thousands of scenarios stays O(N) instead of O(N * G).
         out: dict[str, Any] = {}
         for goal in source.sub_goals:
             out.setdefault(goal.name, goal.model_dump(mode="json"))
@@ -1942,22 +1943,22 @@ def _parent_proofs(
 
     before_goals = definitions(before)
     after_goals = definitions(catalogue)
-
+    scenarios_map = proofs.get("scenarios") if isinstance(proofs.get("scenarios"), dict) else {}
+    runtime_map = runtime.get("scenarios") if isinstance(runtime.get("scenarios"), dict) else {}
     paths = {entry.key: entry.path for entry in parent_suite.scenarios}
     sqlite, on_postgres = {}, {}
     for entry, scenario in loaded:
-        record = (proofs.get("scenarios") or {}).get(entry.key)
-        runtime_record = (runtime.get("scenarios") or {}).get(entry.key)
-        for one in (record, runtime_record):
-            if one is not None and not isinstance(one, dict):
-                raise ReleaseError(
-                    "suite_release_invalid", f"{PROOFS}: {entry.key} is not a proof record"
-                )
+        record = scenarios_map.get(entry.key)
+        runtime_record = runtime_map.get(entry.key)
         if (
             entry.key not in paths
-            or not (record or {}).get("holds")
-            or (record or {}).get("assumed")
-            or (postgres and not (runtime_record or {}).get("holds"))
+            or not isinstance(record, dict)
+            or not record.get("holds")
+            or record.get("assumed")
+            or (
+                postgres
+                and (not isinstance(runtime_record, dict) or not runtime_record.get("holds"))
+            )
             or _scenario_files(root, entry.path)
             != _scenario_files(parent_root, paths[entry.key])
             or any(
@@ -1971,6 +1972,51 @@ def _parent_proofs(
             on_postgres[entry.key] = runtime_record
     return sqlite, on_postgres
 
+
+def reusable_proof_keys(
+    root: Path,
+    suite_root: Path,
+    suite: SuiteReleaseV1,
+    environment_digest: str,
+    catalogue: Any,
+    scenarios: Sequence[Any],
+    *,
+    attached: Collection[str] = (),
+) -> set[str]:
+    """Scenario keys in `root` whose sealed proof in `suite_root` still covers the working copy."""
+    counts = Counter(getattr(one, "scenario_key", "") for one in scenarios)
+    loaded = []
+    for scenario in scenarios:
+        key = getattr(scenario, "scenario_key", "") or ""
+        name = getattr(scenario, "name", "") or ""
+        if counts[key] != 1 or not key or not name:
+            continue
+        try:
+            entry = SuiteScenario(key=key, path=f"{SCENARIOS}/{name}", origin=ScenarioOrigin.BASE)
+        except ValueError:
+            continue
+        loaded.append((entry, scenario))
+    if not loaded:
+        return set()
+    try:
+        proofs = _read_json(suite_root / PROOFS, "suite_release_invalid")
+    except ReleaseError:
+        return set()
+    if not isinstance(proofs, dict):
+        return set()
+    postgres = bool(attached) or bool(
+        isinstance(proofs.get("runtime"), dict) and proofs["runtime"].get("engine")
+    )
+    sqlite, _ = _parent_proofs(
+        root,
+        (suite_root, suite),
+        environment_digest,
+        suite.policy_profile,
+        catalogue,
+        loaded,
+        postgres=postgres,
+    )
+    return set(sqlite)
 
 @dataclass
 class Attempt:
@@ -2621,11 +2667,16 @@ def seal_suite_release(
         if postgres_dsn
         else None
     )
+    from . import job as job_module
+    from . import prove as prove_module
+
     (root / PROOFS).write_text(
         json.dumps(
             {
                 "environment": environment.digest,
                 "policy_profile": profile.model_dump(mode="json"),
+                "prover_version": prove_module.PROVER_VERSION,
+                "actors": job_module.actors_on(job_module.current_actors_switch()),
                 "scenarios": proofs,
                 "runtime": runtime,
             },

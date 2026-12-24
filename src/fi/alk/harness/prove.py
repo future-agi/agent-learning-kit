@@ -3164,6 +3164,10 @@ _ORIG_RUN_STEPS = run_steps
 _ORIG_LEAKS = leaks
 
 
+# Bump whenever a proof gate changes so carried proofs re-run.
+PROVER_VERSION = 1
+
+
 def prove(
     scenario: Scenario,
     catalogue: Catalogue,
