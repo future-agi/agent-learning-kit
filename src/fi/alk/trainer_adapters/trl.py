@@ -958,7 +958,7 @@ def _default_system_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
 def _tool_use_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
     # The platform's policy evaluation picks between the same two lines by the same test: an episode that takes
     # its answer in the terminal call and has nobody to speak to.
-    if getattr(env_cls, "_terminal_arg", None) and not getattr(env_cls, "_speech_tool", None):
+    if getattr(env_cls, "_terminal_arg", None) is not None and getattr(env_cls, "_speech_tool", None) is None:
         return sdk.CORPUS_SYSTEM_PROMPT
     raw_to_method = {
         raw: method for method, raw in getattr(env_cls, "_tool_name_map", {}).items()

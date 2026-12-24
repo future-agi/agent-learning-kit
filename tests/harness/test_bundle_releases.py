@@ -9,20 +9,37 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from fi.alk import environments
 from fi.alk.environments import designed, retail
 from fi.alk.harness import prove
-from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable, _Catalogue
+from fi.alk.harness.bundle_releases import (
+    BundleReleases,
+    Served,
+    TaskUnavailable,
+    _brief_with_clock,
+    _Catalogue,
+    _world_clock,
+)
 from fi.alk.harness.episode_customer import StageCustomer
 from fi.alk.harness.episode_driver import EndReason
 from fi.alk.harness.folder import Outcome as SetupOutcome
 from fi.alk.harness.joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from fi.alk.harness.ors_routes import ors_router
-from fi.alk.harness.releases import ReleaseError, load_tools, seal_suite_release
+from fi.alk.harness.releases import (
+    AGENT_BRIEF,
+    AGENT_BRIEF_LIMIT,
+    ReleaseError,
+    load_agent_brief,
+    load_environment_release,
+    load_tools,
+    seal_suite_release,
+)
 from fi.alk.harness.suite_splits import split_suite
 from fi.alk.harness.terminal_verdict import Status, reward_for
 
@@ -1048,11 +1065,6 @@ def test_release_carries_the_environments_agent_brief(built):
     """`sample_agent.md` is sealed into the environment release as its agent brief (a file of the release, so part of
     its digest) and served for an episode closed with the date and time that episode's world holds: retail's brief
     never says it, and no tool returns it."""
-    from types import SimpleNamespace
-
-    from fi.alk import environments
-    from fi.alk.harness.releases import AGENT_BRIEF, load_environment_release
-
     source = (Path(environments.__file__).parent / "retail" / "sample_agent.md").read_text(encoding="utf-8")
     assert (built / "environment" / AGENT_BRIEF).read_text(encoding="utf-8") == source
     assert AGENT_BRIEF in {one.path for one in load_environment_release(built / "environment").files}
@@ -1076,11 +1088,6 @@ def test_release_carries_the_environments_agent_brief(built):
 def test_a_release_without_a_brief_or_a_clock_serves_none(tmp_path):
     """Every release sealed before the brief was, and every environment `Served` holds that is not a sealed bundle
     (a built one has no `agent_brief` at all), serves "" and never fails."""
-    from types import SimpleNamespace
-
-    from fi.alk.harness.bundle_releases import Served, _brief_with_clock, _world_clock
-    from fi.alk.harness.releases import AGENT_BRIEF, AGENT_BRIEF_LIMIT, ReleaseError, load_agent_brief
-
     class _Clockless:
         def query(self, sql, params=()):
             raise RuntimeError("no such table: clock")
@@ -1114,9 +1121,6 @@ def test_a_release_without_a_brief_or_a_clock_serves_none(tmp_path):
 
 def test_sealing_refuses_a_brief_over_its_limit(tmp_path):
     """The seal reads the brief as the load does, so an oversized or unreadable one never becomes a release."""
-    from fi.alk.environments import designed
-    from fi.alk.harness.releases import AGENT_BRIEF_LIMIT, ReleaseError
-
     here = tmp_path / "retail"
     shutil.copytree(Path(retail.__file__).parent, here, ignore=shutil.ignore_patterns("__pycache__", "suite"))
     (here / "sample_agent.md").write_text("x" * (AGENT_BRIEF_LIMIT + 1), encoding="utf-8")
