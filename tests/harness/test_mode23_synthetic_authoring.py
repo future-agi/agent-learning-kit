@@ -2085,3 +2085,105 @@ def test_hosted_chat_runtime_opens_materialized_builder_and_gates_finish_build(
     assert finished_doc["scenarios"] == 2
     assert finished_doc["proofs"]["proved"] == 2
 
+
+def test_open_builder_mode1_design_does_not_mount_duplicate_materialization_server(
+    tmp_path: Path,
+):
+    from fi.alk.harness.backends import DELEGATE_TOOL, tool_server
+    from fi.alk.harness.builder import DESIGNER, open_builder
+    from fi.alk.harness.design.tools import DESIGN_SERVER
+    from fi.alk.harness.scenario_tools import materialization_tool_server
+    from fi.alk.harness.scenarios import WRITER
+
+    _seed_minimal_world(tmp_path, name="ocr_design_env")
+    design_contract = AgentContract(
+        agent="ocr_design_env",
+        one_liner="Designed OCR benchmark",
+        modality="ocr_document",
+        input_modality=None,
+        real_use_cases=["Extract GST invoice fields"],
+    )
+    write_contract(design_contract, tmp_path)
+
+    # Code-agent materialization_tool_server stays gated strictly on contract.input_modality.
+    assert materialization_tool_server(design_contract, tmp_path) is None
+
+    design_srv = tool_server(name=DESIGN_SERVER, tools=[])
+    stage = open_builder(
+        design_contract,
+        out=tmp_path,
+        source_root=None,
+        sealed=False,
+        more_servers={DESIGN_SERVER: design_srv},
+        skill=DESIGNER,
+    )
+    assert MATERIALIZATION_SERVER not in stage.spec.servers
+    assert stage.spec.servers[DESIGN_SERVER] is design_srv
+    assert DELEGATE_TOOL in stage.spec.builtins
+    assert WRITER in stage.spec.workers
+    assert "bind_media_input" not in stage.spec.system_prompt
+
+    # Even if input_modality were set, presence of DESIGN_SERVER keeps Mode 1 out of the code-agent branch.
+    hybrid_design = design_contract.model_copy(update={"input_modality": "ocr_document"})
+    stage2 = open_builder(
+        hybrid_design,
+        out=tmp_path,
+        source_root=None,
+        sealed=False,
+        more_servers={DESIGN_SERVER: design_srv},
+        skill=DESIGNER,
+    )
+    assert MATERIALIZATION_SERVER not in stage2.spec.servers
+    assert stage2.spec.servers[DESIGN_SERVER] is design_srv
+    assert WRITER in stage2.spec.workers
+
+
+def test_voice_agent_with_deepgram_whisper_not_autoclassified_as_speech_asr(
+    tmp_path: Path,
+):
+    from fi.alk.harness.cli import apply_input_modality, resolve_input_modality
+    from fi.alk.harness.contract import saved_contract
+    from fi.alk.synth.detect import detect_synth_modality
+
+    repo = tmp_path / "livekit_voice_repo"
+    repo.mkdir()
+    (repo / "agent.py").write_text(
+        "from livekit.plugins import deepgram\n"
+        "from faster_whisper import WhisperModel\n"
+        "stt = deepgram.STT(model='nova-2')\n"
+        "fallback = WhisperModel('base')\n",
+        encoding="utf-8",
+    )
+    # Confirm raw static detector fires speech_asr on Deepgram/Whisper keywords.
+    assert detect_synth_modality(repo).modality == "speech_asr"
+
+    out = tmp_path / "voice_ws"
+    voice_contract = AgentContract(
+        agent="clinic_voice_agent",
+        one_liner="LiveKit voice receptionist",
+        modality="voice",
+        real_use_cases=["Book clinic appointment"],
+    )
+    write_contract(voice_contract, out)
+
+    # Without explicit override, conversational voice agents MUST NOT auto-classify as speech_asr.
+    assert resolve_input_modality(repo, contract=voice_contract) == (None, None)
+    assert apply_input_modality(out, repo) is None
+    assert saved_contract(out).input_modality is None
+
+    auto_job = SimpleNamespace(metadata={"input_modality": "auto"}, source=None)
+    assert apply_input_modality(out, repo, job=auto_job) is None
+    assert saved_contract(out).input_modality is None
+
+    # Explicit override IS honored.
+    assert apply_input_modality(out, repo, override="speech_asr") == "speech_asr"
+    assert saved_contract(out).input_modality == "speech_asr"
+
+    # Explicit job.metadata["input_modality"] IS also honored.
+    out_meta = tmp_path / "voice_ws_meta"
+    write_contract(voice_contract, out_meta)
+    explicit_job = SimpleNamespace(metadata={"input_modality": "speech_asr"}, source=None)
+    assert apply_input_modality(out_meta, repo, job=explicit_job) == "speech_asr"
+    assert saved_contract(out_meta).input_modality == "speech_asr"
+
+

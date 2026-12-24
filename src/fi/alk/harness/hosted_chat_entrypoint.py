@@ -1405,8 +1405,12 @@ class HostedChatRuntime:
                 stage = self._open_for_building(contract)
             else:
                 if contract is not None and not getattr(contract, "input_modality", None):
-                    await asyncio.to_thread(self._ensure_input_modality)
-                    contract = load_contract(self.workspace)
+                    try:
+                        await asyncio.to_thread(self._ensure_input_modality)
+                    except ValueError as exc:
+                        logger.warning("ignoring invalid metadata.input_modality: %s", exc)
+                    else:
+                        contract = load_contract(self.workspace)
                 try:
                     overview = await self.client.overview()
                 except ConversationTransportError:

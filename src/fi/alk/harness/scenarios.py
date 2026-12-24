@@ -300,6 +300,19 @@ def synthetic_modality_of(contract: AgentContract | None) -> str | None:
     return None
 
 
+def synthetic_input_modality_of(contract: AgentContract | None) -> str | None:
+    """Return the synthetic ``input_modality`` for a code-agent contract, else ``None``.
+
+    Unlike :func:`synthetic_modality_of`, this ignores ``contract.modality`` so Mode 1 design
+    contracts (which set ``modality`` to a synthetic modality with ``input_modality=None`` and
+    mount their own ``DesignTools`` server) never enter code-agent materialization authoring.
+    """
+    if contract is None:
+        return None
+    raw = str(getattr(contract, "input_modality", "") or "").strip()
+    return raw if raw in SYNTHETIC_MODALITIES else None
+
+
 def materialized_authoring_protocol(
     contract: AgentContract,
     destination: Path,
@@ -312,10 +325,10 @@ def materialized_authoring_protocol(
     Used by both ``scenarios.open_materialized_stage`` (CLI/staged authoring) and
     ``builder.open_builder`` (hosted Mode 2/3 ``--await-harness`` builds).
     """
-    modality = synthetic_modality_of(contract)
+    modality = synthetic_input_modality_of(contract)
     if modality is None:
         raise ValueError(
-            f"materialized_authoring_protocol requires a synthetic modality, got "
+            f"materialized_authoring_protocol requires a synthetic input_modality, got "
             f"input_modality={getattr(contract, 'input_modality', None)!r}, "
             f"modality={getattr(contract, 'modality', None)!r}"
         )
@@ -425,7 +438,7 @@ def open_materialized_stage(
     chat/voice ``submit_scenario``, ``save_scenarios``, or the ``WRITER`` sub-agent.
     """
     destination = out or artifact_dir(contract.agent)
-    modality = synthetic_modality_of(contract)
+    modality = synthetic_input_modality_of(contract)
     mat_server = materialization_tool_server(contract, destination)
     if modality is None or mat_server is None:
         raise ValueError(
@@ -476,7 +489,7 @@ def materialized_opening(
     wanted: int = 10,
     existing: int = 0,
 ) -> str:
-    modality = synthetic_modality_of(contract) or str(contract.input_modality or "").strip()
+    modality = synthetic_input_modality_of(contract) or str(contract.input_modality or "").strip()
     min_test = max(2, round(wanted * 0.3)) if wanted >= 5 else (1 if wanted >= 2 else 0)
     if existing:
         return (
@@ -519,7 +532,7 @@ def open_stage(
     reviewed: ReviewedBuild | None = None,
 ) -> tuple[Stage, Path]:
     """A live write-the-scenarios stage, and where it will write."""
-    if synthetic_modality_of(contract) is not None:
+    if synthetic_input_modality_of(contract) is not None:
         return open_materialized_stage(
             contract,
             out=out,
@@ -662,7 +675,7 @@ def opening(
     wanted: int = 10,
     existing: int = 0,
 ) -> str:
-    if synthetic_modality_of(contract) is not None:
+    if synthetic_input_modality_of(contract) is not None:
         return materialized_opening(contract, wanted=wanted, existing=existing)
     if existing:
         return (

@@ -28,7 +28,7 @@ from .backends import (
 from .actors import SEED_RECORDS_CONTEXT_ONLY, knowledge_roles, seed_records_loaded
 from .catalogue import Catalogue
 from .config import SKILLS_ROOT, chosen_model, discovered_skills, load_skill
-from .contract import AgentContract
+from .contract import SYNTHETIC_MODALITIES, AgentContract
 from .scenario import Scenario, voicemail_enabled
 from .scenario_tools import (
     MATERIALIZATION_SERVER,
@@ -1143,8 +1143,16 @@ def open_builder(
     ``skill`` is the session's own method (a design's, in place of the builder's);
     ``postgres_proof`` proves scenarios that call attached servers' tools; ``catalogue`` is shared
     with the caller's servers; the stage's ``kept`` is the suite list."""
+    from .design.tools import DESIGN_SERVER
+
     existing = load_scenarios(out)
-    synth_modality = synthetic_modality_of(contract)
+    input_modality = str(getattr(contract, "input_modality", "") or "").strip()
+    is_design_session = DESIGN_SERVER in (more_servers or {})
+    synth_modality = (
+        input_modality
+        if input_modality in SYNTHETIC_MODALITIES and not is_design_session
+        else None
+    )
     is_synthetic = synth_modality is not None
     if is_synthetic:
         target_wanted = (

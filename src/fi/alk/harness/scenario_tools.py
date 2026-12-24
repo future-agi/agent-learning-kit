@@ -7605,9 +7605,11 @@ def materialized_helper_server(
 
     modality = str(getattr(contract, "input_modality", "") or "").strip()
     if modality not in SYNTHETIC_MODALITIES:
-        alt = str(getattr(contract, "modality", "") or "").strip()
-        if alt in SYNTHETIC_MODALITIES:
-            modality = alt
+        raise ValueError(
+            "materialized_helper_server requires a synthetic contract.input_modality "
+            "(Mode 1 design sessions use DesignTools directly), got "
+            f"{getattr(contract, 'input_modality', None)!r}"
+        )
 
     full_server, _ = scenario_tools(
         contract,
@@ -7751,12 +7753,11 @@ def materialization_tool_server(
     """Expose the existing DesignTools materialization handlers for synthetic code-authoring sessions.
 
     Reuses ``DesignTools.server()`` directly so tool schemas and execution bodies live in one place.
-    Returns ``None`` when neither ``contract.input_modality`` nor ``contract.modality`` is synthetic.
+    Strictly gated on ``contract.input_modality in SYNTHETIC_MODALITIES`` so Mode 1 design sessions
+    (which set ``contract.modality`` with ``input_modality=None`` and own their own ``DesignTools``
+    server with approval/review gates) never receive a duplicate ``_unapproved() -> None`` server.
     """
     modality = str(getattr(contract, "input_modality", "") or "").strip()
-    if modality not in SYNTHETIC_MODALITIES:
-        alt = str(getattr(contract, "modality", "") or "").strip()
-        modality = alt if alt in SYNTHETIC_MODALITIES else ""
     if modality not in SYNTHETIC_MODALITIES:
         return None
 

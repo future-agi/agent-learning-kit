@@ -277,8 +277,14 @@ def resolve_input_modality(
     *,
     job: Any = None,
     override: str | None = None,
+    contract: Any = None,
 ) -> tuple[str | None, Any | None]:
-    """Resolve ``input_modality`` from explicit CLI/job override or static source detection."""
+    """Resolve ``input_modality`` from explicit CLI/job override or static source detection.
+
+    Conversational voice agents (``contract.modality == "voice"``, e.g. LiveKit / Pipecat / Vapi)
+    routinely reference Deepgram or Whisper for realtime STT; never auto-classify them as
+    ``speech_asr`` unless an explicit ``override`` or ``job.metadata["input_modality"]`` is given.
+    """
     from fi.alk.synth.detect import detect_synth_modality
 
     from .contract import SYNTHETIC_MODALITIES
@@ -296,6 +302,12 @@ def resolve_input_modality(
             )
     if explicit is not None:
         return explicit, None
+
+    if (
+        contract is not None
+        and str(getattr(contract, "modality", "") or "").strip().lower() == "voice"
+    ):
+        return None, None
 
     if source_path is None:
         return None, None
@@ -337,7 +349,7 @@ def apply_input_modality(
     if contract is None:
         return None
     resolved, _detection = resolve_input_modality(
-        source_path, job=job, override=override
+        source_path, job=job, override=override, contract=contract
     )
     if resolved is not None and contract.input_modality != resolved:
         contract.input_modality = resolved
