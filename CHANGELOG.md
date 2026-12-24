@@ -4,6 +4,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- A one-shot command's reply no longer includes a tracing SDK's start-up banner
+  (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
+  Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only
+  the banner still fails.
 - Preserve `python -m <module>` start commands during upload scan (`fi.alk.harness.scan_entry`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
   `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`
