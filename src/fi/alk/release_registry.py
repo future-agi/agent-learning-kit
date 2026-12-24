@@ -11,7 +11,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz
 from fi.alk.envkit import files as envkit_files
 from fi.alk.envkit import manifest as envkit_manifest
 from fi.alk.envkit import refs as envkit_refs
@@ -111,6 +110,9 @@ def _build_deterministic_tar_gz(source_dir: Path, archive_path: Path) -> int:
         decision.path: decision.source_path.read_bytes()
         for decision in selected_files
     }
+    # Lazy: bench pulls in the harness, which the offline doctor must not import.
+    from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz
+
     _write_reproducible_tar_gz(archive_path, payload)
     return len(selected_files)
 

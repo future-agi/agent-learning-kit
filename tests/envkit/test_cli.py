@@ -1952,3 +1952,14 @@ def test_env_list_uses_discovery_without_importing_and_lists_folder_registry(
     # Missing registry dir -> exit 2 with actionable error.
     assert cli_main(["env", "list", "--registry", str(tmp_path / "no_reg")]) == 2
     _assert_actionable_error(capsys.readouterr().err)
+
+
+def test_doctor_import_does_not_load_harness() -> None:
+    # The offline quickstart runs `alk doctor`; importing harness starts processes.
+    import subprocess
+
+    code = "import sys, fi.alk.envkit.doctor; print('fi.alk.harness' in sys.modules)"
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == "False"

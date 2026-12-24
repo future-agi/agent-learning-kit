@@ -5415,7 +5415,7 @@ def inspect_path_requirements(
     on_platform: bool = False,
     commands: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    from fi.alk.envkit.cli import inspect_path_requirements as _inspect_path_requirements
+    from fi.alk.envkit.doctor import inspect_path_requirements as _inspect_path_requirements
 
     return _inspect_path_requirements(
         path,
@@ -5425,7 +5425,7 @@ def inspect_path_requirements(
 
 
 def _doctor(args: Sequence[str] = ()) -> int:
-    from fi.alk.envkit.cli import doctor_cli
+    from fi.alk.envkit.doctor import doctor_cli
 
     return doctor_cli(args)
 
