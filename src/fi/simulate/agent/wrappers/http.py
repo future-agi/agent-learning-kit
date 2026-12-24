@@ -2216,14 +2216,19 @@ class HTTPAgentWrapper(AgentWrapper):
                     selected = _select_response_value(
                         payload, self.response_path, text=True
                     )
-                except ValueError:
-                    if not self.refusal_path:
-                        raise
+                except ValueError as exc:
                     refusal = _select_refusal_text(
                         evidence_payload if evidence_payload is not None else payload,
                         self.refusal_path,
                     )
                     if not refusal:
+                        stream_error = _streamed_error_text(payload)
+                        if stream_error:
+                            raise _ResponseFailure(
+                                "application",
+                                self._response_status,
+                                f"agent streamed an error instead of a reply: {stream_error}",
+                            ) from exc
                         raise
                     selected = refusal
             if isinstance(selected, Mapping):
@@ -2453,6 +2458,15 @@ def _streamed_text(pieces: list[str]) -> str:
     ):
         return pieces[-1]
     return "".join(pieces)
+
+
+def _streamed_error_text(payload: Any) -> str:
+    if not isinstance(payload, _StreamedEvents):
+        return ""
+    for event in reversed(payload):
+        if isinstance(event, Mapping) and event.get("error"):
+            return _response_error_text(event)
+    return ""
 
 
 def _decode_json_or_sse(text: str) -> Any:

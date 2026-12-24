@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- An HTTP chat agent that streams an error event and no reply, as a Google ADK server does when its model call
+  fails, now fails with `agent streamed an error instead of a reply: <the agent's error>` at the application
+  stage. Before, the error was dropped and the call failed with `response_path segment not found`. A reply or a
+  refusal in the same stream is still used first.
+
 - Preserve `python -m <module>` start commands during upload scan (`fi.alk.harness.scan_entry`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
   `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`

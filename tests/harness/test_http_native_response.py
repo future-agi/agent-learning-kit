@@ -770,6 +770,60 @@ def test_a_streamed_reply_is_its_text_deltas_joined_or_its_last_whole_text(body,
     )
 
 
+def _adk_wrapper(**changes):
+    return HTTPAgentWrapper(
+        endpoint="http://localhost:8080/run_sse",
+        protocol="json_template",
+        request_template={"input": "{{messages}}"},
+        response_path="content.parts.0.text",
+        **changes,
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            'data: {"error": "PermissionDeniedError: Error code: 403", "error_details": {"error_type": "PermissionDeniedError"}}\n\n',
+            "PermissionDeniedError: Error code: 403",
+        ),
+        (
+            'data: {"content": {"role": "model"}}\n\ndata: {"error": "RuntimeError: model refused"}\n\n',
+            "RuntimeError: model refused",
+        ),
+        ('{"error": {"message": "quota exhausted", "code": 429}}\n{"done": true}\n', "quota exhausted"),
+    ],
+)
+def test_a_stream_that_ends_in_an_error_reports_that_error(body, message):
+    with pytest.raises(RuntimeError) as failure:
+        _adk_wrapper()._agent_response_from_payload(_decode_json_or_sse(body))
+    assert str(failure.value) == f"agent streamed an error instead of a reply: {message}"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'data: {"content": {"parts": [{"functionCall": {"name": "lookup", "args": {}}}]}}\n\n',
+        'data: {"status": "done", "error": null}\n\n',
+        'data: {"status": "done", "error": ""}\n\n',
+        '[{"error": "not a stream"}]',
+    ],
+)
+def test_a_reply_without_a_streamed_error_still_names_the_missing_path(body):
+    with pytest.raises(ValueError, match="response_path segment not found"):
+        _adk_wrapper()._agent_response_from_payload(_decode_json_or_sse(body))
+
+
+def test_a_streamed_error_never_hides_a_reply_or_a_refusal():
+    reply = 'data: {"content": {"parts": [{"text": "All set."}]}}\n\ndata: {"error": "late cleanup failure"}\n\n'
+    assert _adk_wrapper()._agent_response_from_payload(_decode_json_or_sse(reply)).content == "All set."
+    refusal = 'data: {"error": "blocked", "refused": "Cannot share that."}\n\n'
+    assert (
+        _adk_wrapper(refusal_path="refused")._agent_response_from_payload(_decode_json_or_sse(refusal)).content
+        == "Cannot share that."
+    )
+
+
 @pytest.mark.parametrize(
     ("body", "path", "value"),
     [
