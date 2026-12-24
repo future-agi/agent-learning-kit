@@ -2169,8 +2169,22 @@ def test_trl_rollout_func_truncated_post_seq_stops_rollout() -> None:
         out = make_rollout_func(Env)(
             [r["prompt"] for r in trainer._alk_batch_inputs], trainer
         )
-    # Row 0's turn after the tool ran over the budget; row 1 ended itself. The mark follows the row.
-    assert out["truncated"] == ["max_completion_length", None]
+    # Both rows ran out of budget on a turn after a tool result.
+    assert out["truncated"] == ["max_completion_length", "max_completion_length"]
+
+    # A mixed batch: row 0's second turn runs over the budget, row 1 ends itself inside it. The mark follows the row.
+    class _MixedTrainer(_TruncTrainer):
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            self.gen_round += 1
+            if self.gen_round == 1:
+                return [[11], [12]], None, None
+            return [[21, 22, 23], [31]][: len(prompt_ids)], None, None
+
+    mixed = _MixedTrainer()
+    Env_mixed = environment_factory(ENV, tools=tools, transport=Service(reward=1.0), keepalive_seconds=None, **KEYS)
+    with pytest.warns(UserWarning, match="1 of 2 episodes were cut off by max_completion_length=4"):
+        out_mixed = make_rollout_func(Env_mixed)([r["prompt"] for r in mixed._alk_batch_inputs], mixed)
+    assert out_mixed["truncated"] == ["max_completion_length", None]
 
     # The other clip site: the tool result alone no longer fits, so both rows stop before another turn.
     tight = _TruncTrainer()
