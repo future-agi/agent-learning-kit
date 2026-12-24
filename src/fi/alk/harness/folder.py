@@ -36,7 +36,7 @@ from ..providers.secret_shapes import credential_in
 from .catalogue import Catalogue, SubGoal
 from .json_file import write_json_atomic
 from .python_source import KIT_PYTHON
-from .scenario import Scenario
+from .scenario import AUTHORING_ONLY_WORLD_ATTRS, Scenario
 from .world.handler_child import evaluate_authored
 from .world.runtime import GeneratedWorld
 
@@ -82,6 +82,21 @@ class Outcome:
     broken: bool = False
 
 
+class _ReadyWorldProxy:
+    """Hide authoring-only world attributes during in-process ready(world) checks."""
+
+    def __init__(self, world: Any) -> None:
+        self._world = world
+
+    def __getattr__(self, name: str) -> Any:
+        if name in AUTHORING_ONLY_WORLD_ATTRS:
+            raise AttributeError(
+                f"ready(world) cannot access authoring-only attribute {name!r}; "
+                "it does not exist on runtime ReadOnlyWorld"
+            )
+        return getattr(self._world, name)
+
+
 def _run(source: str, name: str, entry: str, *args: Any) -> Outcome:
     """Execute one function out of a scenario's own code.
 
@@ -95,7 +110,8 @@ def _run(source: str, name: str, entry: str, *args: Any) -> Outcome:
     if mode := authored_execution_mode(world):
         result = run_authored(source, world, kind=entry, name=name, mode=mode)
     else:
-        result = evaluate_authored(source, world, kind=entry, name=name)
+        target = _ReadyWorldProxy(world) if entry == "ready" and world is not None else world
+        result = evaluate_authored(source, target, kind=entry, name=name)
     return Outcome(result.ok, result.said, result.broken)
 
 

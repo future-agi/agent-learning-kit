@@ -6860,3 +6860,309 @@ def test_request_runtime_plan_patch_exposes_callable_guidance_on_readiness_and_s
         assert "execution" in prompt and "auto" in prompt, diag_code
         if diag_code == "chat_tool_evidence_unverified":
             assert "Every other runtime/interface field must stay identical" not in prompt
+
+
+def _make_adk_repo(root: Path, *, subfolder: str = "") -> Path:
+    base = root / subfolder if subfolder else root
+    app_dir = base / "support_agent"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "__init__.py").write_text("from . import agent\n", encoding="utf-8")
+    (app_dir / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+    return base
+
+
+def _adk_contract(*, subfolder: str = "") -> AgentContract:
+    return AgentContract(
+        agent="adk-loop-agent",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            workdir=subfolder or ".",
+            source_subfolder=subfolder,
+            command=["adk", "api_server", "--port", "8000", "."],
+            interface=None,
+        ),
+    )
+
+
+def test_adk_framework_server_setup_only_repair_stays_accepted(tmp_path: Path) -> None:
+    """Bug #23 regression guard: interface=None -> interface=None setup-only repairs must pass."""
+    from fi.alk.harness import runtime_repair
+
+    _make_adk_repo(tmp_path)
+    contract = _adk_contract()
+    patch = runtime_repair.RuntimePlanPatch(
+        base_contract_hash=runtime_repair._contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={"required_environment": {"agent": ["OPENAI_API_KEY"]}}
+        ),
+        evidence_paths=("support_agent/agent.py",),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Bind required API key for ADK server.",
+    )
+    updated = runtime_repair.validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        available_secret_aliases={"OPENAI_API_KEY"},
+        allow_ingress_repair=True,
+    )
+    assert updated.runtime is not None
+    assert updated.runtime.interface is None
+    assert updated.runtime.required_environment == {"agent": ["OPENAI_API_KEY"]}
+
+
+@pytest.mark.parametrize("subfolder", ["", "agents/adk_demo"])
+def test_adk_framework_server_selector_repair_accepted_root_and_subfolder(
+    tmp_path: Path, subfolder: str
+) -> None:
+    """Bug #23: readiness patch supplying derived ADK interface with updated response_path/refusal_path/failure_rule passes."""
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.contract import RuntimeHttpFailureRule
+
+    _make_adk_repo(tmp_path, subfolder=subfolder)
+    contract = _adk_contract(subfolder=subfolder)
+    derived = runtime_repair._effective_original_interface(
+        tmp_path, contract, contract.runtime, strict=True
+    )
+    assert derived is not None
+    assert derived.path == "/run_sse"
+    assert derived.response_path == "content.parts.text"
+
+    repaired_iface = derived.model_copy(
+        update={
+            "response_path": "content.parts.text",
+            "refusal_path": "errorMessage",
+            "failure_rule": RuntimeHttpFailureRule(
+                status_path="error",
+                failure_values=["failed"],
+                message_path="errorMessage",
+            ),
+        }
+    )
+    patch = runtime_repair.RuntimePlanPatch(
+        base_contract_hash=runtime_repair._contract_hash(contract),
+        runtime=contract.runtime.model_copy(update={"interface": repaired_iface}),
+        evidence_paths=(
+            f"{subfolder}/support_agent/agent.py" if subfolder else "support_agent/agent.py",
+        ),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Configure response_path, refusal_path, and failure_rule for ADK server.",
+    )
+    updated = runtime_repair.validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert updated.runtime is not None and updated.runtime.interface is not None
+    assert updated.runtime.interface.refusal_path == "errorMessage"
+    assert updated.runtime.interface.failure_rule is not None
+
+
+def test_adk_framework_server_rejects_non_selector_interface_mutations_in_readiness_and_ingress(
+    tmp_path: Path,
+) -> None:
+    """Bug #23 + Opus Audit P2-1: framework-server contracts reject mutations outside {response_path, refusal_path, failure_rule}."""
+    from fi.alk.harness import runtime_repair
+
+    _make_adk_repo(tmp_path)
+    contract = _adk_contract()
+    derived = runtime_repair._effective_original_interface(
+        tmp_path, contract, contract.runtime, strict=True
+    )
+    assert derived is not None
+
+    # 1. Readiness patch mutating path="/run" -> rejected.
+    with pytest.raises(ValueError, match="runtime_repair_framework_server_interface_immutable"):
+        runtime_repair.validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            runtime_repair.RuntimePlanPatch(
+                base_contract_hash=runtime_repair._contract_hash(contract),
+                runtime=contract.runtime.model_copy(
+                    update={"interface": derived.model_copy(update={"path": "/run"})}
+                ),
+                evidence_paths=("support_agent/agent.py",),
+                diagnostic_codes=("chat_ingress_failed",),
+                summary="Try changing path on ADK server.",
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+    # 2. Readiness patch adding headers_template / setup_secrets -> rejected.
+    with pytest.raises(ValueError, match="runtime_repair_framework_server_interface_immutable"):
+        runtime_repair.validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            runtime_repair.RuntimePlanPatch(
+                base_contract_hash=runtime_repair._contract_hash(contract),
+                runtime=contract.runtime.model_copy(
+                    update={
+                        "interface": derived.model_copy(
+                            update={"headers_template": {"X-Custom": "1"}}
+                        )
+                    }
+                ),
+                evidence_paths=("support_agent/agent.py",),
+                diagnostic_codes=("chat_ingress_failed",),
+                summary="Try adding headers_template on ADK server.",
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+    # 3. mode=chat_ingress patch mutating path="/run" -> rejected (would be discarded at build time!).
+    with pytest.raises(ValueError, match="runtime_repair_framework_server_interface_immutable"):
+        runtime_repair.validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            runtime_repair.RuntimePlanPatch(
+                mode=runtime_repair.RuntimeRepairMode.CHAT_INGRESS,
+                base_contract_hash=runtime_repair._contract_hash(contract),
+                runtime=contract.runtime.model_copy(
+                    update={"interface": derived.model_copy(update={"path": "/run"})}
+                ),
+                evidence_paths=("support_agent/agent.py",),
+                diagnostic_codes=("chat_ingress_failed",),
+                summary="Try changing ADK path under chat_ingress.",
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+    # 4. mode=chat_ingress patch updating ONLY response_path -> accepted.
+    updated = runtime_repair.validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        runtime_repair.RuntimePlanPatch(
+            mode=runtime_repair.RuntimeRepairMode.CHAT_INGRESS,
+            base_contract_hash=runtime_repair._contract_hash(contract),
+            runtime=contract.runtime.model_copy(
+                update={
+                    "interface": derived.model_copy(
+                        update={"response_path": "content.parts.0.text"}
+                    )
+                }
+            ),
+            evidence_paths=("support_agent/agent.py",),
+            diagnostic_codes=("chat_ingress_failed",),
+            summary="Update response_path on ADK server.",
+        ),
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert updated.runtime is not None and updated.runtime.interface is not None
+    assert updated.runtime.interface.response_path == "content.parts.0.text"
+
+
+def test_adk_briefing_surfaces_synthesized_interface_and_prompt_includes_gradio_and_langchain_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #23 briefing visibility + Bug #20 P2-4 stop clause + Bug #11 vertex_ai guidance."""
+    import asyncio
+
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    _make_adk_repo(tmp_path)
+    adk_contract = _adk_contract()
+
+    captured: dict[str, str] = {}
+
+    class _SpyStage:
+        def __init__(self, spec, **kwargs):
+            captured["prompt"] = spec.system_prompt
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return None
+
+        async def say(self, briefing, *, on_event=None):
+            captured["briefing"] = briefing
+            return None
+
+    monkeypatch.setattr(runtime_repair, "Stage", _SpyStage)
+    diag = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="test",
+    )
+    asyncio.run(
+        runtime_repair.request_runtime_plan_patch(
+            tmp_path,
+            adk_contract,
+            (diag,),
+            allow_ingress_repair=True,
+        )
+    )
+    assert "SYNTHESIZED FRAMEWORK SERVER INTERFACE" in captured["briefing"]
+    assert '"/run_sse"' in captured["briefing"]
+    assert '"content.parts.text"' in captured["briefing"]
+    # Bug #20 P2-4 + Bug #11 guidance in chat_ingress_failed prompt.
+    assert "GradioUI" in captured["prompt"]
+    assert "otherwise stop without submitting a patch" in captured["prompt"]
+    assert "Unsupported provider='vertex_ai'" in captured["prompt"]
+
+    # Non-framework contract omits synthesized interface section.
+    plain_contract = AgentContract(
+        agent="plain",
+        modality="chat",
+        runtime=Runtime(language="python", command=["python", "app.py"], interface=None),
+    )
+    captured.clear()
+    asyncio.run(
+        runtime_repair.request_runtime_plan_patch(
+            tmp_path,
+            plain_contract,
+            (diag,),
+            allow_ingress_repair=True,
+        )
+    )
+    assert "SYNTHESIZED FRAMEWORK SERVER INTERFACE" not in captured["briefing"]
+
+
+def test_effective_original_interface_handles_subfolder_not_found_and_path_lookups_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opus Audit P2-3: return None in briefing (strict=False), raise ValueError in validation (strict=True)."""
+    from fi.alk.harness import framework_servers, runtime_repair
+    from fi.alk.harness.runtime_selection import PathLookupsSpent
+
+    missing_sub_contract = _adk_contract(subfolder="does/not/exist")
+    assert (
+        runtime_repair._effective_original_interface(
+            tmp_path, missing_sub_contract, missing_sub_contract.runtime, strict=False
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="runtime_repair_subfolder_not_found"):
+        runtime_repair._effective_original_interface(
+            tmp_path, missing_sub_contract, missing_sub_contract.runtime, strict=True
+        )
+
+    _make_adk_repo(tmp_path)
+    valid_contract = _adk_contract()
+
+    def _spend_lookups(*_a, **_k):
+        raise PathLookupsSpent()
+
+    monkeypatch.setattr(framework_servers, "server_runtime", _spend_lookups)
+    assert (
+        runtime_repair._effective_original_interface(
+            tmp_path, valid_contract, valid_contract.runtime, strict=False
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="runtime_repair_path_lookups_spent"):
+        runtime_repair._effective_original_interface(
+            tmp_path, valid_contract, valid_contract.runtime, strict=True
+        )

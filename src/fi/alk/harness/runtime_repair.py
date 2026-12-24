@@ -35,6 +35,7 @@ from .contract import (
     Dependency,
     Runtime,
     RuntimeConfigFile,
+    RuntimeInterface,
     generated_chat_interface_problem,
     unfillable_placeholder_problem,
     write_contract,
@@ -3000,6 +3001,69 @@ def _command_to_callable_tool_evidence_repair_allowed(
     )
 
 
+_FRAMEWORK_SERVER_REPAIR_INTERFACE_FIELDS = frozenset(
+    {"response_path", "refusal_path", "failure_rule"}
+)
+
+
+def _derived_framework_server_interface(
+    root: Path,
+    contract: AgentContract,
+    original: Runtime | None,
+    *,
+    strict: bool = True,
+) -> RuntimeInterface | None:
+    """Return the framework-server interface derived from ``original``, or ``None``.
+
+    When ``strict=True`` (validation), ``SubfolderNotFound`` and ``PathLookupsSpent``
+    raise ``ValueError``. When ``strict=False`` (briefing construction), they return
+    ``None`` so a bad path lookup does not abort building the repair prompt.
+    """
+    if original is None:
+        return None
+    from .framework_servers import server_runtime
+    from .runtime_selection import PathLookupsSpent
+
+    recorded = contract_folder(contract)
+    try:
+        bound = (
+            bind_runtime(original.model_dump(), root, recorded)
+            if (recorded or original.source_subfolder)
+            else original.model_dump()
+        )
+        resolved = server_runtime(root, bound)
+    except SubfolderNotFound as exc:
+        if strict:
+            raise ValueError(
+                f"runtime_repair_subfolder_not_found: {exc.subfolder}"
+            ) from exc
+        return None
+    except PathLookupsSpent as exc:
+        if strict:
+            raise ValueError("runtime_repair_path_lookups_spent") from exc
+        return None
+    if isinstance(resolved, dict) and isinstance(resolved.get("interface"), dict):
+        return RuntimeInterface.model_validate(resolved["interface"])
+    return None
+
+
+def _effective_original_interface(
+    root: Path,
+    contract: AgentContract,
+    original: Runtime | None,
+    *,
+    strict: bool = True,
+) -> RuntimeInterface | None:
+    """Return ``original.interface`` if present, else the derived framework-server interface."""
+    if original is None:
+        return None
+    if original.interface is not None:
+        return original.interface
+    return _derived_framework_server_interface(
+        root, contract, original, strict=strict
+    )
+
+
 def _validate_ingress_repair(
     root,
     contract,
@@ -3049,7 +3113,28 @@ def _validate_ingress_repair(
         raise ValueError("runtime_repair_ingress_runtime_changed")
     if (root / runtime.workdir).resolve() != (root / original.workdir).resolve():
         raise ValueError("runtime_repair_ingress_component_changed")
-    before, after = original.interface, runtime.interface
+    after = runtime.interface
+    framework_interface = (
+        _derived_framework_server_interface(root, contract, original, strict=True)
+        if after is not None and after.kind == "http"
+        else None
+    )
+    before = (
+        framework_interface
+        if (original.interface is None and after is not None and framework_interface is not None)
+        else original.interface
+    )
+    if (
+        framework_interface is not None
+        and after is not None
+        and after.kind == "http"
+        and (
+            before is None
+            or before.model_dump(exclude=_FRAMEWORK_SERVER_REPAIR_INTERFACE_FIELDS)
+            != after.model_dump(exclude=_FRAMEWORK_SERVER_REPAIR_INTERFACE_FIELDS)
+        )
+    ):
+        raise ValueError("runtime_repair_framework_server_interface_immutable")
     if after is not None and after.kind == "callable":
         if (
             before is None
@@ -4052,6 +4137,25 @@ def validate_runtime_plan_patch(
         )
 
         original = contract.runtime
+        framework_interface = (
+            _derived_framework_server_interface(root, contract, original, strict=True)
+            if (
+                contract.modality == "chat"
+                and original is not None
+                and runtime.interface is not None
+                and runtime.interface.kind == "http"
+            )
+            else None
+        )
+        original_interface = (
+            _effective_original_interface(root, contract, original, strict=True)
+            if (
+                original is not None
+                and original.interface is None
+                and runtime.interface is not None
+            )
+            else (original.interface if original is not None else None)
+        )
         ingress_exclude = (
             {"command", "execution", "interface"}
             if original is not None
@@ -4067,12 +4171,13 @@ def validate_runtime_plan_patch(
                 and allowed_diagnostic_codes == {"chat_ingress_failed"}
                 and contract.modality == "chat"
                 and original is not None
-                and original.interface is not None
+                and original_interface is not None
                 and runtime.interface is not None
+                and framework_interface is None
                 and runtime.model_dump(exclude=ingress_exclude)
                 == original.model_dump(exclude=ingress_exclude)
                 and runtime.interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
-                == original.interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+                == original_interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
             )
             else ""
         )
@@ -4087,31 +4192,44 @@ def validate_runtime_plan_patch(
             exclude=mutable
         ) != original.model_dump(exclude=mutable):
             raise ValueError("runtime_repair_readiness_only_setup_allowed" + ingress_hint)
-        if (runtime.interface is None) != (original.interface is None):
+        if (runtime.interface is None) != (original_interface is None):
             raise ValueError("runtime_repair_readiness_interface_changed")
-        if runtime.interface is not None and original.interface is not None:
+        if runtime.interface is not None and original_interface is not None:
+            if (
+                framework_interface is not None
+                and runtime.interface.kind == "http"
+                and runtime.interface.model_dump(
+                    exclude=_FRAMEWORK_SERVER_REPAIR_INTERFACE_FIELDS
+                )
+                != original_interface.model_dump(
+                    exclude=_FRAMEWORK_SERVER_REPAIR_INTERFACE_FIELDS
+                )
+            ):
+                raise ValueError("runtime_repair_framework_server_interface_immutable")
             mutable_interface = {
                 "setup_requests", "setup_secrets", "local_auth", "headers_template",
             }
             if (
                 allowed_diagnostic_codes
                 in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
-                and original.interface.kind == "http"
-                and original.interface.protocol == "json_template"
+                and original_interface.kind == "http"
+                and original_interface.protocol == "json_template"
             ):
                 mutable_interface.update({"response_path", "refusal_path"})
+                if framework_interface is not None:
+                    mutable_interface.add("failure_rule")
             if allowed_diagnostic_codes in (
                 {"chat_ingress_failed"},
                 {"chat_ingress_timeout"},
-            ) and original.interface.kind in {"mcp", "callable"}:
+            ) and original_interface.kind in {"mcp", "callable"}:
                 mutable_interface.update({"entrypoint", "mcp_tool", "mcp_arg_name"})
             if runtime.interface.model_dump(
                 exclude=mutable_interface
-            ) != original.interface.model_dump(exclude=mutable_interface):
+            ) != original_interface.model_dump(exclude=mutable_interface):
                 raise ValueError(
                     "runtime_repair_readiness_interface_changed" + ingress_hint
                 )
-            original_setup = original.interface.setup_requests
+            original_setup = original_interface.setup_requests
             repaired_setup = runtime.interface.setup_requests
             added_setup = repaired_setup[len(original_setup) :]
             setup_count_valid = len(repaired_setup) == len(original_setup) or (
@@ -4142,7 +4260,7 @@ def validate_runtime_plan_patch(
                     raise ValueError("runtime_repair_local_auth_login_evidence_required")
             if repair_setup_auth:
                 for before, after in zip(
-                    original.interface.setup_requests, runtime.interface.setup_requests, strict=True
+                    original_interface.setup_requests, runtime.interface.setup_requests, strict=True
                 ):
                     if any(
                         after.headers_template.get(key) != value
@@ -4153,7 +4271,7 @@ def validate_runtime_plan_patch(
                         if key not in before.headers_template
                     ):
                         raise ValueError("runtime_repair_readiness_header_binding_changed")
-            old_headers = original.interface.headers_template
+            old_headers = original_interface.headers_template
             new_headers = runtime.interface.headers_template
             if any(new_headers.get(key) != value for key, value in old_headers.items()):
                 raise ValueError("runtime_repair_readiness_header_binding_changed")
@@ -4182,11 +4300,11 @@ def validate_runtime_plan_patch(
                 raise ValueError("runtime_repair_readiness_header_binding_changed")
             if allowed_diagnostic_codes == {"credential_missing"} and (
                 (not (repair_setup_auth or add_local_auth)
-                 and runtime.interface.setup_requests != original.interface.setup_requests)
-                or runtime.interface.setup_secrets != original.interface.setup_secrets
+                 and runtime.interface.setup_requests != original_interface.setup_requests)
+                or runtime.interface.setup_secrets != original_interface.setup_secrets
             ):
                 raise ValueError("runtime_repair_credential_only_local_auth_allowed")
-            old_bindings = original.interface.setup_secrets
+            old_bindings = original_interface.setup_secrets
             new_bindings = runtime.interface.setup_secrets
             if any(
                 new_bindings.get(key) != alias for key, alias in old_bindings.items()
@@ -5441,7 +5559,23 @@ Do not introduce argv or request overrides for provider, model options, system i
 or agent/config selection. Translate the same canonical conversation without fabricated prompts.
 Source evidence does not statically prove semantic equivalence: rebuilding and the identical
 private conversation with real completed-tool evidence must still pass. Use runtime_plan for
-setup corrections; its existing restrictions remain unchanged."""
+setup corrections; its existing restrictions remain unchanged.
+If a Compose or non-hooked LangChain agent fails with Unsupported provider='vertex_ai' or
+Unable to infer model provider on init_chat_model(), only a source-declared non-secret config
+file can rewrite the selector (openai/<model> for '/'-split code, openai:<model> for direct
+init_chat_model); if MODEL comes solely from a supplied target secret, stop rather than grepping
+the repo for vertex_ai.
+For Gradio 5 or smolagents.GradioUI apps that wrap an in-process Python agent, prefer
+interface.kind='callable' (execution='auto', command=[]) pointing at the underlying Python agent
+callable, method, or factory rather than driving the Gradio UI over HTTP (GradioUI relies on
+chained gr.State events with skip_api: true that cannot be driven by a single stateless HTTP
+route); if the launcher script calls GradioUI(...).launch() at top level (not guarded by
+if __name__ == "__main__":), import the underlying agent or factory from the module that defines
+it rather than importing the launcher script, otherwise stop without submitting a patch. Only for
+stateless Gradio 5 gr.Interface, gr.ChatInterface, or gr.Blocks HTTP servers with no direct
+Python callable should you target path='/gradio_api/call/<api_name>' (never '/' or removed
+'/gradio_api/run/predict') with request_template={'data': ['{{new_message_content}}']},
+health_path='/gradio_api/info' (or '/'), and response_path='data.0...'."""
     if allowed == {"chat_tool_evidence_unverified"}:
         if offer_command_to_callable:
             system_prompt += """ A private tool-workflow conversation captured no completed tool
@@ -5515,6 +5649,42 @@ The private conversation must capture actual completed tool evidence after recom
             "above it, but every service the stack runs must build this folder or one above it, or be "
             "pulled as an image."
         )
+    synthesized_interface = (
+        _effective_original_interface(
+            source_root.resolve(), contract, contract.runtime, strict=False
+        )
+        if (
+            contract.modality == "chat"
+            and contract.runtime is not None
+            and contract.runtime.interface is None
+        )
+        else None
+    )
+    synthesized_section = (
+        "\n\nSYNTHESIZED FRAMEWORK SERVER INTERFACE\n"
+        "(Only response_path, refusal_path, and failure_rule may be modified on a framework "
+        "server HTTP interface; preserve every other field below unchanged when submitting a patch.)\n"
+        + json.dumps(
+            {
+                key: synthesized_interface.model_dump(mode="json").get(key)
+                for key in (
+                    "kind",
+                    "protocol",
+                    "port",
+                    "path",
+                    "health_path",
+                    "setup_requests",
+                    "request_template",
+                    "response_path",
+                    "refusal_path",
+                )
+            },
+            sort_keys=True,
+            indent=2,
+        )
+        if synthesized_interface is not None
+        else ""
+    )
     briefing = (
         "Repair the generated runtime plan for this repository.\n\nDIAGNOSTICS\n"
         + json.dumps(diagnostics_json, sort_keys=True, indent=2)[:20000]
@@ -5534,6 +5704,7 @@ The private conversation must capture actual completed tool evidence after recom
         + json.dumps(sorted(available_secret_aliases))
         + "\n\nCURRENT CONTRACT\n"
         + contract.model_dump_json(indent=2)[:36000]
+        + synthesized_section
         + ("\n\nREQUIRED JOB INTENT\n" + guidance if guidance else "")
     )
     evidence: list[str] = []

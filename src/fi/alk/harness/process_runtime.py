@@ -849,6 +849,7 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 # The Node counterpart of `simulation_mark_bootstrap.py`, loaded with `--require` so that it runs
 # before CommonJS and ES module code alike, on every Node version the image carries.
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
+_NODE_TOOL_TRACE_HOOK = "tool_trace_node.cjs"
 
 
 def _hook_auth_token_path(world_dir: Path) -> Path:
@@ -4483,12 +4484,17 @@ def spawn_source_process(
         # any env marker alone is enough to justify writing it -- a voice worker or
         # worker-isolation-only job must not silently miss the hook just because it happens
         # not to also want tool tracing.
+        node_tool_trace_due = (
+            process.environment.get("ALK_NODE_TOOL_TRACE") == "1"
+            and "HARNESS_TOOL_TRACE" in process.environment
+        )
         livekit_hook_due = (
-            "HARNESS_TOOL_TRACE" in process.environment
+            ("HARNESS_TOOL_TRACE" in process.environment and not node_tool_trace_due)
             or "FI_WORKER_HEALTH_PORT" in process.environment
             or "LIVEKIT_AGENT_NAME" in process.environment
             or "ALK_OPENAI_AGENTS_CHAT_COMPLETIONS" in process.environment
             or "ALK_LANGGRAPH_POSTGRES_SETUP" in process.environment
+            or "ALK_LANGCHAIN_GATEWAY_MODEL" in process.environment
             or "ALK_WORLD_DOOR_URL" in process.environment
         )
         from fi.alk import _mode
@@ -4547,6 +4553,14 @@ def spawn_source_process(
                 0o444,
                 verify_content=True,
             )
+        if node_tool_trace_due:
+            # The Node in-process tool-call capture preload, named in NODE_OPTIONS below.
+            user_files.place_file(
+                world_dir / _NODE_TOOL_TRACE_HOOK,
+                Path(__file__).with_name(_NODE_TOOL_TRACE_HOOK).read_bytes(),
+                0o444,
+                verify_content=True,
+            )
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
             user_files.place_file(
@@ -4566,6 +4580,13 @@ def spawn_source_process(
             user_files.place_file(
                 world_dir / "langgraph_postgres_bootstrap.py",
                 Path(__file__).with_name("langgraph_postgres_bootstrap.py").read_bytes(),
+                0o444,
+                verify_content=True,
+            )
+        if process.environment.get("ALK_LANGCHAIN_GATEWAY_MODEL") == "1":
+            user_files.place_file(
+                world_dir / "langchain_gateway_bootstrap.py",
+                Path(__file__).with_name("langchain_gateway_bootstrap.py").read_bytes(),
                 0o444,
                 verify_content=True,
             )
@@ -4872,6 +4893,7 @@ def spawn_source_process(
         process.user is ProcessUser.SVC_DOOR
         or process.source_origin == "bundle"
         or livekit_hook_due
+        or node_tool_trace_due
     ):
         env["ALK_CALL_EXECUTION_FILE"] = str(world_dir.parent / SIMULATION_CALL_FILE)
     if process.local_auth:
@@ -4925,6 +4947,16 @@ def spawn_source_process(
             env["NODE_OPTIONS"] = (
                 f"{existing_node_opts} {esm_opt}" if existing_node_opts else esm_opt
             )
+    if node_tool_trace_due:
+        existing_node_options = env.get("NODE_OPTIONS", "").strip()
+        env["NODE_OPTIONS"] = " ".join(
+            part
+            for part in (
+                _node_require_option(world_dir / _NODE_TOOL_TRACE_HOOK),
+                existing_node_options,
+            )
+            if part
+        )
     if mark_hook_due:
         # Node loads the hook before the process's own code, in this process and in every Node
         # process it starts; another runtime ignores the name. The process's own options follow.

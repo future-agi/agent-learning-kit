@@ -54,6 +54,7 @@ import importlib.util
 import inspect
 import json
 import os
+import shlex
 import sys
 import urllib.parse
 
@@ -963,18 +964,96 @@ def _should_propagate_to_child(executables: object, argv: object, pythonpath: st
     return all(_is_hooked_python_executable(cand) for cand in existing)
 
 
-def _extract_pythonpath_from_env_list(env_list: object) -> str:
+_HOOKED_NODE_LAUNCHERS = frozenset(
+    {"node", "nodejs", "npm", "npx", "pnpm", "yarn", "tsx", "ts-node", "bun"}
+)
+
+
+def _is_hooked_node_executable(exe: object) -> bool:
+    if not exe:
+        return False
+    text = os.fsdecode(exe) if isinstance(exe, (bytes, bytearray)) else str(exe)
+    if not text or not os.path.isabs(text):
+        return False
+    if os.path.basename(text).lower() not in _HOOKED_NODE_LAUNCHERS:
+        return False
+    try:
+        if not os.path.isfile(text):
+            return False
+        real = os.path.realpath(text)
+        cwd_real = os.path.realpath(os.getcwd())
+    except OSError:
+        return False
+    if real == cwd_real or real.startswith(cwd_real + os.sep):
+        return False
+    return True
+
+
+def _node_options_has_tool_trace_hook(node_options: str) -> bool:
+    if not node_options:
+        return False
+    try:
+        expected = os.path.realpath(os.path.join(_HOOK_DIR, "tool_trace_node.cjs"))
+    except OSError:
+        return False
+    try:
+        tokens = shlex.split(node_options)
+    except ValueError:
+        tokens = node_options.split()
+    for index, token in enumerate(tokens):
+        candidate = ""
+        if token.startswith("--require="):
+            candidate = token.split("=", 1)[1]
+        elif token in ("--require", "-r") and index + 1 < len(tokens):
+            candidate = tokens[index + 1]
+        if candidate:
+            try:
+                if os.path.realpath(candidate) == expected:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _should_propagate_node_token(executables: object, node_options: str) -> bool:
+    if not _HOOK_AUTH_TOKEN:
+        return False
+    if not _node_options_has_tool_trace_hook(node_options):
+        return False
+    if isinstance(executables, (str, bytes, bytearray)):
+        candidates = [executables]
+    else:
+        candidates = list(executables or [])  # type: ignore[arg-type]
+    if not candidates:
+        return False
+    existing = []
+    for cand in candidates:
+        text = os.fsdecode(cand) if isinstance(cand, (bytes, bytearray)) else str(cand)
+        if text and os.path.exists(text):
+            existing.append(text)
+    if not existing:
+        return False
+    return all(_is_hooked_node_executable(cand) for cand in existing)
+
+
+def _extract_env_var_from_env_list(env_list: object, key: str) -> str:
     if env_list is None:
-        return os.environ.get("PYTHONPATH", "")
+        return os.environ.get(key, "")
+    prefix = f"{key}="
     for entry in env_list:  # type: ignore[attr-defined]
         text = os.fsdecode(entry) if isinstance(entry, (bytes, bytearray)) else str(entry)
-        if text.startswith("PYTHONPATH="):
+        if text.startswith(prefix):
             return text.split("=", 1)[1]
     return ""
 
 
-def _inject_env_list(env_list: object) -> list:
-    pairs = _hook_propagation_pairs()
+def _extract_pythonpath_from_env_list(env_list: object) -> str:
+    return _extract_env_var_from_env_list(env_list, "PYTHONPATH")
+
+
+def _inject_env_list(env_list: object, pairs: list | None = None) -> list:
+    if pairs is None:
+        pairs = _hook_propagation_pairs()
     injected_keys = {k for k, _ in pairs}
     result = []
     if env_list is None:
@@ -992,8 +1071,9 @@ def _inject_env_list(env_list: object) -> list:
     return result
 
 
-def _inject_env_mapping(env: object) -> dict:
-    pairs = _hook_propagation_pairs()
+def _inject_env_mapping(env: object, pairs: list | None = None) -> dict:
+    if pairs is None:
+        pairs = _hook_propagation_pairs()
     if env is None:
         merged = dict(os.environ)
     else:
@@ -1028,6 +1108,13 @@ def _install_child_env_hooks() -> None:
                     pypath = _extract_pythonpath_from_env_list(env_list)
                     if _should_propagate_to_child(executable_list, argv, pypath):
                         args_list[5] = _inject_env_list(env_list)
+                    elif _should_propagate_node_token(
+                        executable_list,
+                        _extract_env_var_from_env_list(env_list, "NODE_OPTIONS"),
+                    ):
+                        args_list[5] = _inject_env_list(
+                            env_list, pairs=[(_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN)]
+                        )
                 return orig_fork_exec(*args_list, **kwargs)
 
             _wrapped_fork_exec.__alk_child_env__ = True  # type: ignore[attr-defined]
@@ -1048,6 +1135,7 @@ def _install_child_env_hooks() -> None:
                     path: object, argv: object, env: object, *rest: object, **kw: object
                 ) -> object:
                     pypath = ""
+                    node_options = ""
                     if env is not None:
                         try:
                             val = env.get("PYTHONPATH", "")  # type: ignore[attr-defined]
@@ -1058,8 +1146,21 @@ def _install_child_env_hooks() -> None:
                             )
                         except Exception:
                             pypath = ""
+                        try:
+                            nval = env.get("NODE_OPTIONS", "")  # type: ignore[attr-defined]
+                            node_options = (
+                                os.fsdecode(nval)
+                                if isinstance(nval, (bytes, bytearray))
+                                else str(nval)
+                            )
+                        except Exception:
+                            node_options = ""
                     if _should_propagate_to_child(path, argv, pypath):
                         env = _inject_env_mapping(env)
+                    elif _should_propagate_node_token(path, node_options):
+                        env = _inject_env_mapping(
+                            env, pairs=[(_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN)]
+                        )
                     return fn(path, argv, env, *rest, **kw)  # type: ignore[operator]
 
                 _wrapped_spawn.__alk_child_env__ = True  # type: ignore[attr-defined]
