@@ -8,6 +8,11 @@ All notable release changes for Agent Learning Kit are tracked here.
   (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
   Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only
   the banner still fails.
+- An HTTP chat agent that streams an error event and no reply, as a Google ADK server does when its model call
+  fails, now fails with `agent streamed an error instead of a reply: <the agent's error>` at the application
+  stage. Before, the error was dropped and the call failed with `response_path segment not found`. A reply or a
+  refusal in the same stream is still used first. ADK's `errorCode` and `errorMessage` (a blocked reply) are read
+  too, and so is an error that a declared `sse` stream ends on, which used to read as an incomplete stream.
 - Preserve `python -m <module>` start commands during upload scan (`fi.alk.harness.scan_entry`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
   `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`
@@ -546,6 +551,15 @@ All notable release changes for Agent Learning Kit are tracked here.
   on a local run, and a grading error on a hosted one. Contracts saved before this change, and those
   from GitHub or spec sources, have no copied instructions, so their task-completion eval now reads
   not measured (TH-8376).
+
+- A Node chat agent built with LangChain or LangGraph JS now records each tool it runs in its own process, as a
+  Python agent's framework spans do, so its environment validation and calls have tool evidence. The hook loads
+  with Node's `--require`, changes nothing in the agent's source, and records nothing for other Node frameworks,
+  nor in a Node process that the agent starts itself through a shell, by name or with a `*Sync` call.
+
+- The tool-trace reader now takes the token of the agent process that is running. After a world reset, or once
+  the conformance gate had restarted the agent, it kept the earlier token and refused every signed line as an
+  unreadable record.
 
 - Under per-user isolation, the harness's own world tables (`_alk_trial_faults`, `_alk_action_keys`, and the
   action log's `method` and `fault` columns) are made on the baseline before the world role's grant. Before,
