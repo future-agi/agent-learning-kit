@@ -90,9 +90,9 @@ def _run(source: str, name: str, entry: str, *args: Any) -> Outcome:
     wrong place.
     """
     world = args[0] if args else None
-    from .world.handler_host import execution_mode, run_authored
+    from .world.handler_host import authored_execution_mode, run_authored
 
-    if mode := execution_mode(world):
+    if mode := authored_execution_mode(world):
         result = run_authored(source, world, kind=entry, name=name, mode=mode)
     else:
         result = evaluate_authored(source, world, kind=entry, name=name)
@@ -140,6 +140,10 @@ def document_for(scenario: Scenario) -> dict:
         body.pop("restored_from", None)
     if body.get("surface_task") is None:
         body.pop("surface_task", None)
+    elif isinstance(body.get("surface_task"), dict) and not body["surface_task"].get(
+        "expects_no_mutation"
+    ):
+        body["surface_task"].pop("expects_no_mutation", None)
     return body
 
 

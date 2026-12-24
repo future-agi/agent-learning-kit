@@ -754,6 +754,7 @@ def test_command_defaults_match_handler_child_and_1m_tmp(monkeypatch, tmp_path):
 
     assert handler_host._command("process") == [
         sys.executable,
+        "-B",
         "-I",
         "-c",
         handler_host._CHILD,
@@ -762,8 +763,9 @@ def test_command_defaults_match_handler_child_and_1m_tmp(monkeypatch, tmp_path):
     mount_script = namespace_command[namespace_command.index("-ec") + 1]
     for hidden_path in ("/work", "/run", "/home", "/tmp"):
         assert f"mount -t tmpfs -o size=1m,mode=0755 none {hidden_path}" in mount_script
-    assert namespace_command[-4:] == [
+    assert namespace_command[-5:] == [
         sys.executable,
+        "-B",
         "-I",
         "-c",
         handler_host._CHILD,
@@ -776,6 +778,7 @@ def test_command_accepts_optional_program_and_tmp_size(monkeypatch, tmp_path):
 
     assert handler_host._command("process", program=custom_program) == [
         sys.executable,
+        "-B",
         "-I",
         "-c",
         custom_program,
@@ -787,7 +790,7 @@ def test_command_accepts_optional_program_and_tmp_size(monkeypatch, tmp_path):
     assert "mount -t tmpfs -o size=64m,mode=0755 none /tmp" in mount_script
     for hidden_path in ("/work", "/run", "/home"):
         assert f"mount -t tmpfs -o size=1m,mode=0755 none {hidden_path}" in mount_script
-    assert namespace_command[-4:] == [sys.executable, "-I", "-c", custom_program]
+    assert namespace_command[-5:] == [sys.executable, "-B", "-I", "-c", custom_program]
     assert handler_host._WORLD_DOOR not in namespace_command
 
 

@@ -243,3 +243,68 @@ def test_adapter_fails_closed_on_invalid_input_spec(monkeypatch, bad_input_spec)
     namespace = {"__name__": "compiled_command_bridge"}
     with pytest.raises(RuntimeError, match="ALK_SUBPROCESS_INPUT"):
         exec(_subprocess_adapter_source(), namespace)
+
+
+_OTEL_BANNER = (
+    "🔭 OpenTelemetry Tracing Details 🔭\n"
+    "|  Phoenix Project: travel-agent\n"
+    "|  Span Processor: BatchSpanProcessor\n"
+    "|  Collector Endpoint: http://localhost:4318/v1/traces\n"
+    "|  Transport: HTTP\n"
+    "\n"
+    "`register` has set this TracerProvider as the global OpenTelemetry default.\n"
+    "To disable this behavior, call `register` with `set_global_tracer_provider=False`.\n"
+)
+
+
+def test_subprocess_adapter_rejects_otel_banner_only_stdout_as_500(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cli_script = tmp_path / "otel_only.py"
+    cli_script.write_text(
+        f"print({ _OTEL_BANNER!r }, end='')\n",
+        encoding="utf-8",
+    )
+    server, thread = _start_adapter(
+        monkeypatch,
+        command=[sys.executable, str(cli_script)],
+        input_spec={"mode": "stdin_text"},
+    )
+    try:
+        status, body = _post_invoke(server, "book a flight")
+        assert status == 500
+        assert "OpenTelemetry" in str(body)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "reply_tail",
+    [
+        "Here are three flight options for Paris.",
+        "| Flight | Price |\n| --- | --- |\n| AF101 | $420 |",
+    ],
+)
+def test_subprocess_adapter_allows_otel_banner_followed_by_real_reply_or_markdown_table(
+    tmp_path: Path, monkeypatch, reply_tail: str
+) -> None:
+    cli_script = tmp_path / "otel_plus_reply.py"
+    cli_script.write_text(
+        f"print({(_OTEL_BANNER + chr(10) + reply_tail)!r})\n",
+        encoding="utf-8",
+    )
+    server, thread = _start_adapter(
+        monkeypatch,
+        command=[sys.executable, str(cli_script)],
+        input_spec={"mode": "stdin_text"},
+    )
+    try:
+        status, body = _post_invoke(server, "book a flight")
+        assert status == 200
+        assert reply_tail in body["content"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

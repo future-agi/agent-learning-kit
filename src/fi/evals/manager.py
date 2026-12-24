@@ -1016,3 +1016,57 @@ class EvalTemplateManager(APIKeyAuth):
             response_handler=_JsonResponseHandler,
         )
         return PlaygroundRunResponse.model_validate(raw)
+
+
+# ---------------------------------------------------------------------------
+# Unified Tier Evaluation Registry (Code + Agent + Hybrid)
+# ---------------------------------------------------------------------------
+from fi.evals.llm.tiers import AGENT_TIER_EVAL_CLASSES, BaseAgentTierEval  # noqa: E402
+from fi.evals.metrics.tiers import TIER_EVAL_CLASSES, BaseTierEval  # noqa: E402
+
+
+def _build_eval_registry() -> Dict[str, type]:
+    """Build the unified slug -> class registry across local Code, Agent, and Hybrid evals."""
+    registry: Dict[str, type] = {}
+    registry.update(TIER_EVAL_CLASSES)
+    registry.update(AGENT_TIER_EVAL_CLASSES)
+    try:
+        from fi.evals.local.voice.hybrid import VOICE_HYBRID_EVALS
+
+        registry.update(VOICE_HYBRID_EVALS)
+    except (ImportError, AttributeError):
+        pass
+    return registry
+
+
+_EVAL_REGISTRY: Dict[str, type] = _build_eval_registry()
+
+
+def get(name: str) -> Optional[type]:
+    """Look up any registered Code, Agent, or Hybrid tier evaluation class by slug name."""
+    return _EVAL_REGISTRY.get(name.strip().lower())
+
+
+def list_registered_evals() -> list[str]:
+    """Return sorted slug names of all registered tier evaluation classes."""
+    return sorted(_EVAL_REGISTRY)
+
+
+def list_agent_tier_evals() -> list[str]:
+    """Return sorted names of all registered Agent LLM tier evaluation classes."""
+    return sorted(AGENT_TIER_EVAL_CLASSES)
+
+
+def get_agent_tier_eval(name: str) -> Optional[type[BaseAgentTierEval]]:
+    """Look up a registered Agent LLM tier evaluation class by slug name."""
+    return AGENT_TIER_EVAL_CLASSES.get(name.strip().lower())
+
+
+def list_code_tier_evals() -> list[str]:
+    """Return sorted names of all registered local Code tier evaluation classes."""
+    return sorted(TIER_EVAL_CLASSES)
+
+
+def get_code_tier_eval(name: str) -> Optional[type[BaseTierEval]]:
+    """Look up a registered local Code tier evaluation class by slug name."""
+    return TIER_EVAL_CLASSES.get(name.strip().lower())

@@ -24,7 +24,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 import yaml
@@ -42,6 +42,8 @@ from .actors import (
 from .bundle import BUNDLE_SCHEMA_VERSION, CapabilityProtocol
 from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
+from .scenario_tools import normalize_ip_or_host
+from .input_requests import env_read_patterns_for, strip_comments_preserving_lines
 from .source_model import LogicalType
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import (
@@ -464,7 +466,9 @@ def _reuse_certified_bundle(
 
     temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
     shutil.rmtree(temporary)
-    shutil.copytree(frozen, temporary)
+    shutil.copytree(
+        frozen, temporary, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+    )
     if output.exists():
         backup = output.with_name(output.name + ".previous")
         if backup.exists():
@@ -4757,8 +4761,7 @@ def _hands_off_to_livekit_cli(root: Path, entry: str) -> bool:
 
 
 _PORT_ENVIRONMENT_READ = re.compile(
-    r"""(?:environ(?:\.get\(\s*|\[\s*)|getenv\(\s*)["']PORT["']"""
-    r"""|(?:process|Bun)\.env\.PORT\b"""
+    r"""(?:environ(?:\.get\(\s*|\[\s*)|getenv\(\s*)["']PORT["']|(?:process|Bun)\.env\.PORT\b"""
 )
 _SOURCE_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx"}
 
@@ -4778,6 +4781,66 @@ def _reads_port_from_environment(root: Path) -> bool:
         except (OSError, RuntimeError):
             continue
         if _PORT_ENVIRONMENT_READ.search(text):
+            return True
+    return False
+
+
+def _port_env_patterns(name: str) -> tuple[re.Pattern[str], ...]:
+    escaped = re.escape(name)
+    bun = re.compile(
+        rf"""\bBun\.env(?:\.{escaped}\b|\[\s*["'`]{escaped}["'`]\s*\])"""
+    )
+    return (*env_read_patterns_for(name), bun)
+
+
+def _read_env_vars(root: Path, names: Sequence[str]) -> set[str]:
+    """Return which variables in ``names`` are read by any non-comment source line under ``root``."""
+    patterns = {name: _port_env_patterns(name) for name in dict.fromkeys(names)}
+    remaining = set(patterns)
+    found: set[str] = set()
+    if not remaining:
+        return found
+    for path in sorted(root.rglob("*")):
+        if path.suffix not in _SOURCE_SUFFIXES:
+            continue
+        relative = path.relative_to(root)
+        if any(part in _IGNORED_ARTIFACT_PARTS for part in relative.parts):
+            continue
+        try:
+            if not path.is_file():
+                continue
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
+            continue
+        text = strip_comments_preserving_lines(path.name, raw_text)
+        matched = {
+            name
+            for name in remaining
+            if any(pat.search(text) for pat in patterns[name])
+        }
+        if matched:
+            found.update(matched)
+            remaining -= matched
+            if not remaining:
+                break
+    return found
+
+
+def _has_remote_service_peer(environment: Mapping[str, str], port_var: str) -> bool:
+    """Whether ``<X>_HOST`` or ``<X>_URL`` for ``<X>_PORT`` names a remote or malformed peer."""
+    prefix = port_var[:-4]
+    host = environment.get(f"{prefix}HOST")
+    if host is not None and host.strip() and not normalize_ip_or_host(host)[1]:
+        return True
+    raw_url = environment.get(f"{prefix}URL")
+    if raw_url is not None and raw_url.strip():
+        stripped = raw_url.strip()
+        candidate = stripped if "://" in stripped else f"//{stripped}"
+        try:
+            hostname = urlsplit(candidate).hostname
+        except ValueError:
+            return True
+        if not hostname or not normalize_ip_or_host(hostname)[1]:
             return True
     return False
 
@@ -4851,6 +4914,244 @@ def _discover_callback_entrypoint(
             ),
         )
     return candidates[0]
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Constant) and test.value is False:
+        return True
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _iter_callable_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
+    """Yield module-scope statements descending into runtime control-flow blocks, never defs/classes."""
+    try_star = getattr(ast, "TryStar", ())
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, ast.If):
+            if not _is_type_checking_guard(stmt.test):
+                yield from _iter_callable_scope_stmts(stmt.body)
+            yield from _iter_callable_scope_stmts(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_callable_scope_stmts(stmt.body)
+        elif isinstance(stmt, ast.Try) or (try_star and isinstance(stmt, try_star)):
+            yield from _iter_callable_scope_stmts(stmt.body)
+            for handler in stmt.handlers:
+                yield from _iter_callable_scope_stmts(handler.body)
+            yield from _iter_callable_scope_stmts(stmt.orelse)
+            yield from _iter_callable_scope_stmts(stmt.finalbody)
+
+
+def _target_names(target: ast.expr) -> Iterator[str]:
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _target_names(elt)
+    elif isinstance(target, ast.Starred):
+        yield from _target_names(target.value)
+
+
+def _callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
+    resolved_root = root.resolve()
+    resolved_folder = run_folder.resolve()
+    if not resolved_folder.is_relative_to(resolved_root) or not resolved_folder.is_dir():
+        return []
+    roots: list[Path] = [resolved_folder]
+    pyproject = resolved_folder / "pyproject.toml"
+    if pyproject.is_file() and pyproject.stat().st_size <= 1_000_000:
+        try:
+            if sys.version_info >= (3, 11):
+                import tomllib
+            else:
+                from ._toml import tomllib
+            if tomllib is not None:
+                project = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                pkg_dir = (
+                    ((project.get("tool") or {}).get("setuptools") or {}).get(
+                        "package-dir"
+                    )
+                    if isinstance(project, dict)
+                    else None
+                )
+                if isinstance(pkg_dir, dict) and isinstance(pkg_dir.get(""), str):
+                    candidate = (resolved_folder / pkg_dir[""]).resolve()
+                    if (
+                        candidate.is_relative_to(resolved_root)
+                        and candidate.is_dir()
+                        and candidate not in roots
+                    ):
+                        roots.append(candidate)
+        except (OSError, ValueError, AttributeError):
+            pass
+    src_dir = (resolved_folder / "src").resolve()
+    if (
+        src_dir.is_relative_to(resolved_root)
+        and src_dir.is_dir()
+        and src_dir not in roots
+    ):
+        roots.append(src_dir)
+    return roots
+
+
+def verify_callable_entrypoint(
+    run_folder: Path,
+    entrypoint: str,
+    *,
+    root: Path,
+) -> tuple[Path | None, str | None]:
+    """Statically verify ``module:attr`` resolves to an in-repo Python module exporting ``attr``."""
+    raw = (entrypoint or "").strip()
+    if ":" not in raw:
+        return (
+            None,
+            f"callable-entrypoint-invalid: interface.entrypoint {raw!r} must use 'module:callable' format.",
+        )
+    module_part, attr_part = raw.split(":", 1)
+    module_parts = module_part.split(".")
+    attr_parts = attr_part.split(".")
+    if (
+        not module_part
+        or not attr_part
+        or not all(part.isidentifier() for part in module_parts)
+        or not all(part.isidentifier() for part in attr_parts)
+    ):
+        return (
+            None,
+            f"callable-entrypoint-invalid: interface.entrypoint {raw!r} must use valid Python identifiers ('module:callable').",
+        )
+    resolved_root = root.resolve()
+    import_roots = _callable_import_roots(run_folder, resolved_root)
+    resolved_path: Path | None = None
+    for base in import_roots:
+        for candidate in (
+            base.joinpath(*module_parts).with_suffix(".py"),
+            base.joinpath(*module_parts, "__init__.py"),
+        ):
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved.is_relative_to(resolved_root) and resolved.is_file():
+                resolved_path = resolved
+                break
+        if resolved_path is not None:
+            break
+    if resolved_path is None:
+        return (
+            None,
+            f"callable-entrypoint-invalid: module {module_part!r} for interface.entrypoint {raw!r} was not found.",
+        )
+    try:
+        if resolved_path.stat().st_size > 1_000_000:
+            return (
+                None,
+                f"callable-entrypoint-invalid: module {module_part!r} exceeds static verification size limit.",
+            )
+        text = resolved_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return (
+            None,
+            f"callable-entrypoint-invalid: module {module_part!r} could not be read.",
+        )
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        from .python_source import TokenBudget, newer_syntax
+
+        if newer_syntax(text, budget=TokenBudget(), line=exc.lineno) is not None:
+            return resolved_path, None
+        return (
+            None,
+            f"callable-entrypoint-invalid: module {module_part!r} has a Python syntax error.",
+        )
+    except ValueError:
+        return (
+            None,
+            f"callable-entrypoint-invalid: module {module_part!r} could not be parsed.",
+        )
+
+    target_name = attr_parts[0]
+    found_non_class = False
+    found_classes: list[ast.ClassDef] = []
+    for stmt in _iter_callable_scope_stmts(tree.body):
+        if isinstance(stmt, ast.ImportFrom) and any(
+            alias.name == "*" for alias in stmt.names
+        ):
+            return resolved_path, None
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name == "__getattr__"
+        ):
+            return resolved_path, None
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name == target_name
+        ):
+            found_non_class = True
+        elif isinstance(stmt, ast.ClassDef) and stmt.name == target_name:
+            found_classes.append(stmt)
+        elif isinstance(stmt, ast.Assign):
+            if any(
+                name == target_name
+                for target in stmt.targets
+                for name in _target_names(target)
+            ):
+                found_non_class = True
+        elif isinstance(stmt, ast.AnnAssign):
+            if any(name == target_name for name in _target_names(stmt.target)):
+                found_non_class = True
+        elif isinstance(stmt, ast.Import):
+            if any(
+                (alias.asname or alias.name.split(".", 1)[0]) == target_name
+                for alias in stmt.names
+            ):
+                found_non_class = True
+        elif isinstance(stmt, ast.ImportFrom):
+            if any(
+                (alias.asname or alias.name) == target_name for alias in stmt.names
+            ):
+                found_non_class = True
+
+    if len(attr_parts) == 1:
+        if found_non_class or found_classes:
+            return resolved_path, None
+        return (
+            None,
+            f"callable-entrypoint-invalid: symbol {attr_part!r} is not defined in module {module_part!r}.",
+        )
+
+    if found_non_class:
+        return resolved_path, None
+    member_name = attr_parts[1]
+    for cls in found_classes:
+        if cls.bases:
+            return resolved_path, None
+        for item in cls.body:
+            if (
+                isinstance(
+                    item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                )
+                and item.name == member_name
+            ):
+                return resolved_path, None
+            if isinstance(item, ast.Assign) and any(
+                name == member_name
+                for target in item.targets
+                for name in _target_names(target)
+            ):
+                return resolved_path, None
+            if isinstance(item, ast.AnnAssign) and any(
+                name == member_name for name in _target_names(item.target)
+            ):
+                return resolved_path, None
+    return (
+        None,
+        f"callable-entrypoint-invalid: symbol {attr_part!r} is not defined in module {module_part!r}.",
+    )
 
 
 def _callback_entrypoint(root: Path, *, input_policy: InputPolicy | None = None) -> str:
@@ -6110,6 +6411,284 @@ def run_bound_script_as_module(
 
 
 DOOR_UNREACHED_SCRIPT = "the agent is started as a script, so the world's door cannot reach the tools it defines"
+DOOR_SCRIPT_LAUNCHER = "in_process_door_bootstrap"
+
+
+def _launcher_wrapped_script_index(parts: Sequence[str]) -> int | None:
+    """Index of the ``.py`` script argument passed to ``-m in_process_door_bootstrap``."""
+    for index in range(len(parts) - 2):
+        if (
+            parts[index] == "-m"
+            and parts[index + 1] == DOOR_SCRIPT_LAUNCHER
+            and parts[index + 2].endswith(".py")
+        ):
+            return index + 2
+    return None
+
+
+_SAFE_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+
+
+def _python_flag_cursor(tokens: Sequence[str], start: int = 1) -> int | None:
+    """Index of the first script or ``-m`` operand after Python interpreter flags."""
+    cursor = start
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        if token in {"-c", "--"}:
+            return None
+        if token == "-m" or (token.startswith("-m") and len(token) > 2):
+            return cursor
+        if token in _PYTHON_VALUE_FLAGS:
+            cursor += 2
+            continue
+        if any(
+            token.startswith(flag) and len(token) > len(flag)
+            for flag in _PYTHON_VALUE_FLAGS
+        ):
+            cursor += 1
+            continue
+        if (
+            token.startswith("-")
+            and len(token) > 1
+            and all(ch in _PYTHON_FLAGS for ch in token[1:])
+        ):
+            cursor += 1
+            continue
+        return cursor
+    return None
+
+
+def _python_bound_script_index(
+    parts: Sequence[str], bound: list[dict[str, str]], folder: str
+) -> int | None:
+    """Index of a bound ``.py`` script started directly by a Python interpreter
+    with no unknown command or environment-clearing wrapper running before it."""
+    if len(parts) < 2:
+        return None
+    cursor = 0
+    if Path(parts[0]).name == "env":
+        cursor = 1
+        while cursor < len(parts) and _SAFE_ENV_ASSIGN_RE.fullmatch(parts[cursor]):
+            if parts[cursor].split("=", 1)[0] == "PYTHONPATH":
+                return None
+            cursor += 1
+    if (
+        cursor + 1 < len(parts)
+        and Path(parts[cursor]).name == "uv"
+        and parts[cursor + 1] == "run"
+    ):
+        cursor += 2
+        while cursor < len(parts) and parts[cursor] in _UV_RUN_FLAGS:
+            cursor += 1
+    if cursor >= len(parts) - 1 or not _INTERPRETER.fullmatch(Path(parts[cursor]).name):
+        return None
+    cursor = _python_flag_cursor(parts, cursor + 1)
+    if cursor is None:
+        return None
+    token = parts[cursor]
+    if token == "-m" or token.startswith("-m"):
+        return None
+    if token.endswith(".py") and _bound_files([token], bound, folder):
+        return cursor
+    return None
+
+
+_DOOR_SHELL_ENV_CLEAR_RE = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:\S*/)?env(?:\s+(?:--[a-z-]+(?:=\S+)?|-[A-Za-z0-9]+|-|[A-Za-z_][A-Za-z0-9_]*=\S+))*"
+)
+_DOOR_SHELL_SCRIPT_RE = re.compile(
+    r"(?P<prefix>(?:\S*/)?python[0-9.]*(?:\s+(?:-[BObPdqsuv]+|-[WX]\s+\S+))*)\s+(?P<script>[^\s'\"#;&|)]+\.py)(?=[\s'\"#;&|)]|$)"
+)
+_SHELL_SAFE_ASSIGN_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+)"
+)
+_SHELL_SAFE_CD_RE = re.compile(
+    r"cd\s+(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+)\s*(?=&&|;|\n)"
+)
+_SHELL_SAFE_EXPORT_RE = re.compile(
+    r"export(?:\s+[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+))+\s*(?=&&|;|\n)"
+)
+_SHELL_SAFE_ECHO_RE = re.compile(
+    r"echo(?:\s+(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+))*\s*(?=&&|;|\n)"
+)
+_SHELL_SAFE_BARE_ASSIGNS_RE = re.compile(
+    rf"{_SHELL_SAFE_ASSIGN_RE.pattern}(?:\s+{_SHELL_SAFE_ASSIGN_RE.pattern})*\s*(?=&&|;|\n)"
+)
+
+
+def _shell_clears_environment(shell_cmd: str) -> bool:
+    """True when a shell command invokes ``env`` with ``-i``, ``--ignore-environment``, or ``-``."""
+    for match in _DOOR_SHELL_ENV_CLEAR_RE.finditer(shell_cmd):
+        tokens = match.group(0).lstrip(";&|(\n ").split()
+        for token in tokens[1:]:
+            if token in {"-i", "--ignore-environment", "-"} or (
+                token.startswith("-") and not token.startswith("--") and "i" in token[1:]
+            ):
+                return True
+    return False
+
+
+def _consume_safe_heredoc_cat(shell_cmd: str, start: int) -> int | None:
+    """Consume a literal ``cat <<EOF\\n...\\nEOF`` statement if present at ``start``."""
+    match = re.match(
+        r"cat\s+<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?[ \t]*\n",
+        shell_cmd[start:],
+    )
+    if not match:
+        return None
+    delim = match.group(1)
+    pos = start + match.end()
+    length = len(shell_cmd)
+    while pos < length:
+        nl = shell_cmd.find("\n", pos)
+        line_end = length if nl == -1 else nl
+        if shell_cmd[pos:line_end].strip() == delim:
+            return line_end + 1 if nl != -1 else length
+        if "$(" in shell_cmd[pos:line_end] or "`" in shell_cmd[pos:line_end]:
+            return None
+        pos = line_end + 1 if nl != -1 else length
+    return None
+
+
+def _shell_command_script_insert_offset(
+    shell_cmd: str, bound: list[dict[str, str]], folder: str
+) -> int | None:
+    """Return the character offset of the bound ``.py`` script inside ``shell_cmd``
+    only when nothing unknown runs before Python (fail closed to unwrapped)."""
+    length = len(shell_cmd)
+    i = 0
+    while i < length:
+        # Skip whitespace and comments between statements.
+        while i < length and shell_cmd[i] in " \t\r\n":
+            i += 1
+        if i >= length:
+            return None
+        if shell_cmd[i] == "#":
+            nl = shell_cmd.find("\n", i)
+            if nl == -1:
+                return None
+            i = nl + 1
+            continue
+
+        # Check for a safe direct python invocation with optional exec/command/env/VAR=VAL prefixes.
+        probe = i
+        while probe < length:
+            lead = shell_cmd[probe:]
+            exec_match = re.match(r"(?:exec|command)\s+", lead)
+            if exec_match:
+                probe += exec_match.end()
+                continue
+            env_match = re.match(r"(?:\S*/)?env(?:\s+|$)", lead)
+            if env_match:
+                after_env = probe + env_match.end()
+                while after_env < length:
+                    assign = _SHELL_SAFE_ASSIGN_RE.match(shell_cmd[after_env:])
+                    if not assign:
+                        break
+                    after_env += assign.end()
+                    while after_env < length and shell_cmd[after_env] in " \t":
+                        after_env += 1
+                # Any flag to env (-i, -u, --unset, -) stays at after_env and fails _DOOR_SHELL_SCRIPT_RE.
+                probe = after_env
+                continue
+            assign_match = _SHELL_SAFE_ASSIGN_RE.match(lead)
+            if assign_match and probe + assign_match.end() < length and shell_cmd[probe + assign_match.end()] in " \t":
+                probe += assign_match.end()
+                while probe < length and shell_cmd[probe] in " \t":
+                    probe += 1
+                continue
+            uv_match = re.match(r"(?:\S*/)?uv\s+run\s+", lead)
+            if uv_match:
+                after_uv = probe + uv_match.end()
+                while after_uv < length:
+                    flag_match = re.match(r"--[a-z-]+(?=\s)", shell_cmd[after_uv:])
+                    if not flag_match or flag_match.group(0) not in _UV_RUN_FLAGS:
+                        break
+                    after_uv += flag_match.end()
+                    while after_uv < length and shell_cmd[after_uv] in " \t":
+                        after_uv += 1
+                probe = after_uv
+                continue
+            break
+
+        py_match = _DOOR_SHELL_SCRIPT_RE.match(shell_cmd[probe:])
+        if py_match:
+            script_tok = py_match.group("script")
+            if _bound_files([script_tok], bound, folder):
+                return probe + py_match.start("script")
+            return None
+
+        # Otherwise allow only strictly known harmless statements before Python.
+        cat_next = _consume_safe_heredoc_cat(shell_cmd, i)
+        if cat_next is not None:
+            i = cat_next
+            continue
+
+        advanced = None
+        for safe_re in (_SHELL_SAFE_CD_RE, _SHELL_SAFE_EXPORT_RE, _SHELL_SAFE_ECHO_RE):
+            m = safe_re.match(shell_cmd[i:])
+            if m:
+                advanced = i + m.end()
+                break
+        if advanced is None:
+            # Bare assignment statement: VAR=VAL; or VAR=VAL &&
+            bare = _SHELL_SAFE_BARE_ASSIGNS_RE.match(shell_cmd[i:])
+            if bare:
+                advanced = i + bare.end()
+        if advanced is None:
+            # Unknown command (`.`, `source`, `eval`, `set`, `./entry.sh`, `env -i`, etc.):
+            # stop wrapping so the agent starts normally as on dev.
+            return None
+
+        i = advanced
+        if shell_cmd[i : i + 2] == "&&":
+            i += 2
+        elif i < length and shell_cmd[i] in ";\n":
+            i += 1
+        else:
+            return None
+    return None
+
+
+def wrap_bound_script_for_door(
+    command: list[str],
+    bound: list[dict[str, str]],
+    environment: dict[str, str] | None = None,
+) -> list[str]:
+    """Wrap a script-started bound agent with ``-m in_process_door_bootstrap``
+    so the world door decorates bound tools while preserving ``__main__``."""
+    _ = environment
+    command = list(command)
+    if not bound:
+        return command
+    parts, folder = _unwrapped_start(command)
+    head = command[: len(command) - len(parts)]
+    if _launcher_wrapped_script_index(parts) is not None:
+        return command
+    script_idx = _python_bound_script_index(parts, bound, folder)
+    if script_idx is not None:
+        return [
+            *head,
+            *parts[:script_idx],
+            "-m",
+            DOOR_SCRIPT_LAUNCHER,
+            *parts[script_idx:],
+        ]
+    if _runs_shell_command(parts):
+        shell_cmd = parts[2]
+        if f"-m {DOOR_SCRIPT_LAUNCHER}" in shell_cmd:
+            return command
+        if "PYTHONPATH" in shell_cmd or _shell_clears_environment(shell_cmd):
+            return command
+        insert_at = _shell_command_script_insert_offset(shell_cmd, bound, folder)
+        if insert_at is not None:
+            rewritten = (
+                shell_cmd[:insert_at]
+                + f"-m {DOOR_SCRIPT_LAUNCHER} "
+                + shell_cmd[insert_at:]
+            )
+            return [*head, *parts[:2], rewritten, *parts[3:]]
+    return command
 
 
 def _unwrapped_start(command: Sequence[str]) -> tuple[list[str], str]:
@@ -6372,6 +6951,9 @@ def _modules_started_as_scripts(
             split = parts[2].split()
         # The shell's own arguments follow its command string: `"$@"` runs them.
         parts = [*parts[:2], *split, *parts[3:]]
+    wrapped = _launcher_wrapped_script_index(parts)
+    if wrapped is not None:
+        parts = [*parts[:wrapped], *parts[wrapped + 1 :]]
     return _bound_files(parts, bound, folder)
 
 
@@ -6784,6 +7366,10 @@ def with_in_process_door(
             run = run_bound_script_as_module(
                 process.run_command, bound, process.environment
             )
+            if run == list(process.run_command):
+                run = wrap_bound_script_for_door(
+                    run, bound, process.environment
+                )
             process = process.model_copy(
                 update={
                     "environment": environment,
@@ -8497,7 +9083,11 @@ def resolve_environment_plan(
             if not is_livekit and contract_modality == "chat" and not runtime_command
             else None
         )
-        is_graph = graph_entrypoint is not None and not discovered_callback
+        is_graph = (
+            graph_entrypoint is not None
+            and not discovered_callback
+            and not (contract_is_callback and contract_interface_entrypoint)
+        )
         is_callback = (
             not is_livekit
             and not is_graph
@@ -8621,7 +9211,7 @@ def resolve_environment_plan(
             if is_livekit
             else dict(declared_runtime_environment)
         )
-        if port is not None and not is_livekit:
+        if port is not None:
             environment["PORT"] = f"{{{{PORT_{control_name}}}}}"
         if job.routes_target_model_through_gateway():
             # Read at start-up by the shared sitecustomize hook.
@@ -8905,6 +9495,34 @@ def resolve_environment_plan(
 
         if features.enabled("observe_launch", job):
             process = _wire_port_placeholder_command(process)
+        reads_port_env = False
+        if port is not None:
+            placeholder = f"{{{{PORT_{control_name}}}}}"
+            # Limit candidates to *PORT variables equal to the contract port that have no remote
+            # or malformed *HOST / *URL peer (e.g. TOOLS_HOST=tools, SVC_URL=svc:8080) and are
+            # read by source; loopback/unspecified peers (via normalize_ip_or_host) stay local.
+            target_port = str(port)
+            port_candidates = [
+                name
+                for name, value in sorted(process.environment.items())
+                if name != "PORT"
+                and name.endswith("_PORT")
+                and value.strip() == target_port
+                and not _has_remote_service_peer(process.environment, name)
+            ]
+            matched_port_vars = (
+                sorted(_read_env_vars(component, port_candidates))
+                if port_candidates
+                else []
+            )
+            reads_port_env = bool(matched_port_vars) or _reads_port_from_environment(
+                component
+            )
+            if matched_port_vars:
+                updated_env = dict(process.environment)
+                for name in matched_port_vars:
+                    updated_env[name] = placeholder
+                process = process.model_copy(update={"environment": updated_env})
         if (
             port is not None
             and not process.fixed_port_consumable
@@ -8915,7 +9533,7 @@ def resolve_environment_plan(
                 or is_mcp_adapter
                 or is_streamlit_adapter
                 or is_asgi_adapter
-                or _reads_port_from_environment(component)
+                or reads_port_env
             )
         ):
             # ``PORT`` already carries this world's port and the listener reads it: our adapter
@@ -9880,9 +10498,17 @@ def _copy_scenarios(
         key = _folder_key(source_folder)
         if key in skip:
             if key in held and held[key].name not in written:
-                shutil.copytree(held[key], target / held[key].name)
+                shutil.copytree(
+                    held[key],
+                    target / held[key].name,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
             continue
-        shutil.copytree(source_folder, target / source_folder.name)
+        shutil.copytree(
+            source_folder,
+            target / source_folder.name,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
     for folder in sorted(path for path in target.iterdir() if path.is_dir()):
         document = folder / "scenario.json"
         if not document.is_file():
@@ -9943,7 +10569,11 @@ def _copy_chat_authoring(
         adopted.append("contract.json")
     handlers = authoring / "handlers"
     if handlers.is_dir():
-        shutil.copytree(handlers, staging / "handlers")
+        shutil.copytree(
+            handlers,
+            staging / "handlers",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
         adopted.append("handlers/")
     prompt = authoring / "simulator_prompt.md"
     if include_simulator and prompt.is_file():
@@ -10130,7 +10760,31 @@ def _with_source_tool_trace(
     return tuple(updated)
 
 
+def _prune_bytecode_artifacts(root: Path) -> None:
+    """Remove non-symlink `__pycache__` directories and generated/handler `.pyc`/`.pyo` files.
+
+    Symlinks (and `__pycache__` directories containing symlinks) are preserved so
+    symlink enforcement in `_files()` and `preflight_bundle()` remains fail-closed.
+    Standalone `.pyc`/`.pyo` files outside `__pycache__`, `generated/`, and `handlers/`
+    are left intact so repositories shipping compiled bytecode modules are not stripped.
+    """
+    for path in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if path.is_symlink() or not path.exists():
+            continue
+        rel_parts = path.relative_to(root).parts
+        if path.is_file() and path.suffix in (".pyc", ".pyo"):
+            if (
+                "__pycache__" in rel_parts
+                or (rel_parts and rel_parts[0] in ("generated", "handlers"))
+            ):
+                path.unlink()
+        elif path.is_dir() and path.name == "__pycache__":
+            if not any(child.is_symlink() for child in path.rglob("*")):
+                shutil.rmtree(path)
+
+
 def _files(root: Path) -> list[BundleFileV2]:
+    _prune_bytecode_artifacts(root)
     records: list[BundleFileV2] = []
     for path in sorted(root.rglob("*")):
         if path.is_dir() or path == root / BUNDLE_V2_MANIFEST:
@@ -10383,6 +11037,10 @@ def _author_bundle_v2_impl(
             contract_modality == "chat"
             and contract_interface_kind == "callable"
             and runtime.get("command")
+            and not str(
+                (interface.get("entrypoint") if isinstance(interface, dict) else "")
+                or ""
+            ).strip()
             and _discover_callback_entrypoint(
                 run_folder,
                 input_policy=active_input_policy()
@@ -10619,7 +11277,12 @@ def _author_bundle_v2_impl(
             if not handlers_src.is_dir():
                 handlers_src = authoring_root / "handlers"
             if handlers_src.is_dir():
-                shutil.copytree(handlers_src, handlers_dest, dirs_exist_ok=True)
+                shutil.copytree(
+                    handlers_src,
+                    handlers_dest,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
             else:
                 handlers_dest.mkdir(parents=True, exist_ok=True)
             tools_src = authoring_root / RELEASE_TOOLS_FILE
@@ -11145,7 +11808,11 @@ def reseal_scenarios(
     world_changed = False
     try:
         shutil.rmtree(staging)
-        shutil.copytree(bundle, staging)
+        shutil.copytree(
+            bundle,
+            staging,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
         (staging / BUNDLE_V2_MANIFEST).unlink()
         shutil.rmtree(staging / "scenarios", ignore_errors=True)
         _copy_scenarios(authoring_root, staging, count=count, skip=skip, sealed=bundle)
@@ -11352,7 +12019,11 @@ def _carry_contract(
     # As a build makes them: the authoring handlers, then one for each source tool entry.
     shutil.rmtree(staging / "handlers", ignore_errors=True)
     if (authoring / "handlers").is_dir():
-        shutil.copytree(authoring / "handlers", staging / "handlers")
+        shutil.copytree(
+            authoring / "handlers",
+            staging / "handlers",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
     _compile_source_tool_handlers(body, staging)
     if isinstance(metadata.get("provider_import"), dict):
         metadata["provider_import"] = {
@@ -11594,7 +12265,11 @@ def _recertify_scenarios(
         frozen = store / _CERTIFIED_BUNDLE_DIRECTORY
         if frozen.is_dir():
             shutil.rmtree(frozen)
-            shutil.copytree(authoring / "environment-bundle", frozen)
+            shutil.copytree(
+                authoring / "environment-bundle",
+                frozen,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            )
 
 
 def _load_job(path: Path) -> HarnessJob:

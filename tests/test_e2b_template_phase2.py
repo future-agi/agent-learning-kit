@@ -302,6 +302,110 @@ def test_dockerfile_hosted_keeps_claude_code_opt_out_and_excludes_or_solvers() -
     assert "highspy" not in lower
 
 
+def test_dockerfile_hosted_bundled_claude_cli_check_is_unconditional_and_never_deleted() -> (
+    None
+):
+    hosted_df = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
+    joined = re.sub(r"\\\n", " ", hosted_df)  # Docker line continuations
+    runs = [
+        (idx, line.strip())
+        for idx, line in enumerate(joined.splitlines())
+        if line.lstrip().startswith("RUN ")
+    ]
+
+    # 1. A RUN step at or after the dependency install verifies claude_agent_sdk/_bundled/claude.
+    install_run = next(
+        ((idx, run) for idx, run in runs if "uv pip install" in run), None
+    )
+    assert install_run is not None, (
+        "Dockerfile.hosted must contain a `uv pip install` RUN step"
+    )
+    install_run_idx, _ = install_run
+
+    def _split_and_steps(run_line: str) -> list[str]:
+        body = re.sub(r"^RUN\s+(?:--\S+\s+)*", "", run_line)
+        return [part.strip() for part in body.split("&&")]
+
+    def _is_bundled_check(step: str) -> bool:
+        return "claude_agent_sdk" in step and "_bundled" in step and "claude" in step
+
+    check_match = next(
+        (
+            (run_idx, run, step_idx, steps, step)
+            for run_idx, run in runs
+            for steps in (_split_and_steps(run),)
+            for step_idx, step in enumerate(steps)
+            if _is_bundled_check(step)
+        ),
+        None,
+    )
+    assert check_match is not None, (
+        "Dockerfile.hosted must verify claude_agent_sdk/_bundled/claude in a RUN step"
+    )
+    check_run_idx, check_run, check_step_idx, check_steps, check_step = check_match
+    assert check_run_idx >= install_run_idx, (
+        "bundled claude CLI check RUN must occur at or after the dependency install RUN"
+    )
+    if check_run_idx == install_run_idx:
+        assert any("uv pip install" in s for s in check_steps[:check_step_idx]), (
+            "bundled claude CLI check must run after `uv pip install` within the same RUN"
+        )
+    assert "os.X_OK" in check_step, (
+        f"bundled claude CLI check must verify executability (os.X_OK): {check_step}"
+    )
+
+    # 2. The check step is unconditional (no if/fi wrapper, no `[ ... ] &&` guard, not gated by the opt-in ARG).
+    assert "ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE" not in check_step, (
+        f"bundled claude CLI check must not be gated by ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE: {check_step}"
+    )
+    prefix = check_run[: check_run.index(check_step)]
+    assert len(re.findall(r"\bif\b", prefix)) == len(re.findall(r"\bfi\b", prefix)), (
+        f"bundled claude CLI check must not be wrapped inside an if/fi block: {check_run}"
+    )
+    if check_step_idx > 0:
+        prev_step = check_steps[check_step_idx - 1]
+        assert not re.match(r"^(?:\[|\[\[|test\b)", prev_step), (
+            f"bundled claude CLI check must not be guarded by a shell test conditional: {prev_step}"
+        )
+
+    # 3. The check step cannot silently pass (plain python -c without -O / PYTHONOPTIMIZE, no `||` or `;` tail).
+    assert re.match(r"^(?:\S*/)?python(?:\d+(?:\.\d+)*)?\s+-c\s+'", check_step), (
+        f"bundled claude CLI check must invoke plain `python -c '...'` without -O or shell wrappers: {check_step}"
+    )
+    assert check_step.rstrip().endswith("'"), (
+        f"bundled claude CLI check must end the shell command with no trailing `||` or `;`: {check_step}"
+    )
+    assert "||" not in check_step, (
+        f"bundled claude CLI check itself must not have a `||` fallback: {check_step}"
+    )
+    assert not re.search(
+        r"^\s*(?:ENV|ARG)\b.*\bPYTHONOPTIMIZE\b", joined, re.MULTILINE
+    ), (
+        "Dockerfile.hosted must not set ENV or ARG PYTHONOPTIMIZE (strips Python assert checks)"
+    )
+    assert "PYTHONOPTIMIZE" not in check_run, (
+        f"bundled claude CLI check RUN must not set PYTHONOPTIMIZE: {check_run}"
+    )
+
+    # 4. No RUN step deletes, uninstalls, moves, or de-executable-chmods claude_agent_sdk/_bundled.
+    removes = re.compile(r"\brm\b|-delete\b|rmtree|unlink|\buninstall\b|\bmv\b|a-x")
+    targets_bundled_sdk = re.compile(
+        r"_bundled|claude[-_]agent[-_]sdk|site-packages\S*claude", re.IGNORECASE
+    )
+    for _idx, run in runs:
+        for step in re.split(r"&&|;", run):
+            if removes.search(step):
+                assert not targets_bundled_sdk.search(step), (
+                    f"Dockerfile.hosted must never remove or disable claude_agent_sdk/_bundled: {step.strip()}"
+                )
+                assert not (
+                    re.search(r"\bfind\s+/(?:\s|-xdev\b)", step)
+                    and "claude" in step.lower()
+                ), (
+                    f"Dockerfile.hosted must not delete `claude` across `/`: {step.strip()}"
+                )
+
+
 # ---------------------------------------------------------------------------
 # CLI --profile {hosted,lean4} & Lean 4 certification checks
 # ---------------------------------------------------------------------------

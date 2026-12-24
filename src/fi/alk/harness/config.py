@@ -82,6 +82,19 @@ def chosen_model(model: str | None = None) -> str:
     return model or os.environ.get("ALK_HARNESS_MODEL") or resolve().default_model
 
 
+_GEMINI3_EXCLUDED_EFFORT_MARKERS = ("-image", "-tts", "-transcribe", "-live", "-lite")
+
+
+def reading_effort_for_model(model: str | None) -> str | None:
+    """Return ``"low"`` for Gemini 3 text models (excluding Flash-Lite), else ``None``."""
+    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
+    if not bare.startswith(("gemini-3-", "gemini-3.")):
+        return None
+    if any(marker in bare for marker in _GEMINI3_EXCLUDED_EFFORT_MARKERS):
+        return None
+    return "low"
+
+
 def thinking_config() -> dict[str, Any]:
     """How much the model may think, from ALK_HARNESS_THINKING.
 

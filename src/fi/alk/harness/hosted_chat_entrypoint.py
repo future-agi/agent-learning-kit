@@ -1041,18 +1041,32 @@ def _framed_answer(answer: str, reply: dict[str, Any], payload: dict[str, Any], 
     )
 
 
+def _first_line_redacted(exc: BaseException) -> str:
+    from .outbound import redact_outbound_text
+
+    lines = (str(exc) or "").splitlines()
+    return _redact(redact_outbound_text(lines[0]))[:240] if lines else ""
+
+
 async def _enter(stage: Stage) -> None:
     """Open the stage; a stored session the provider refuses to resume opens fresh instead."""
     servers = stage.spec.servers
     try:
         await stage.__aenter__()
-    except Exception:
+    except Exception as exc:
         conversation = stage.spec.conversation
         if conversation is None or conversation.resume_session_id is None:
             raise
         # Its transcript never reached this sandbox: the kept references still arrive with
         # every message, so the conversation carries on in a fresh session.
-        traceback.print_exc()
+        stale_id = conversation.resume_session_id
+        detail = _first_line_redacted(exc)
+        logger.warning(
+            "stored provider session %s could not be resumed (%s%s); opening fresh session",
+            stale_id,
+            type(exc).__name__,
+            f": {detail}" if detail else "",
+        )
         await stage.__aexit__()
         stage.spec.servers = servers
         conversation.resume_session_id = None
@@ -1117,13 +1131,29 @@ class BuilderConversation:
         except StageIdleTimeout:
             # A running turn timing out is not a missing stored provider session.
             raise
-        except Exception:
+        except Exception as exc:
             if self._said:
                 raise
             # A stored session that cannot be resumed (its transcript never reached the
             # platform) must not cost the conversation: start a fresh session; the kept
             # references still arrive with every message.
-            traceback.print_exc()
+            stale_id = getattr(
+                getattr(stage.spec, "conversation", None), "resume_session_id", None
+            )
+            detail = _first_line_redacted(exc)
+            if stale_id:
+                logger.warning(
+                    "stored provider session %s could not be resumed before first reply (%s%s); retrying in fresh session",
+                    stale_id,
+                    type(exc).__name__,
+                    f": {detail}" if detail else "",
+                )
+            else:
+                logger.warning(
+                    "opening builder session failed before first reply (%s%s); retrying in fresh session",
+                    type(exc).__name__,
+                    f": {detail}" if detail else "",
+                )
             await self.close()
             said = await (await self._opened(resume=False)).say(message, on_event=on_event)
         self._said = True

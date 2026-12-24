@@ -3262,104 +3262,372 @@ def test_workspace_pack_enforces_archive_size_cap(tmp_path, monkeypatch):
         _pack_to_file(tmp_path)
 
 
+class _StrictHttp11Server:
+    """Minimal RFC 9112 HTTP/1.1 capture server over a real loopback TCP socket."""
+
+    def __init__(self) -> None:
+        import socket
+        import threading
+        import time
+        from collections import deque
+
+        self._socket = socket
+        self._threading = threading
+        self._time = time
+        self.requests: list[dict[str, Any]] = []
+        self.responses: deque[tuple[int, dict[str, str], bytes]] = deque()
+        self._sock: socket.socket | None = None
+        self._port = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def url(self, path: str) -> str:
+        return f"http://127.0.0.1:{self._port}{path}"
+
+    def __enter__(self):
+        self._sock = self._socket.create_server(("127.0.0.1", 0))
+        self._sock.settimeout(0.5)
+        self._port = int(self._sock.getsockname()[1])
+        self._thread = self._threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            assert not self._thread.is_alive()
+
+    def _serve(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(5.0)
+                self._handle(conn)
+
+    @staticmethod
+    def _recv_until(conn: Any, buf: bytearray, marker: bytes) -> bytes | None:
+        while True:
+            idx = buf.find(marker)
+            if idx != -1:
+                out = bytes(buf[:idx])
+                del buf[: idx + len(marker)]
+                return out
+            try:
+                chunk = conn.recv(65536)
+            except TimeoutError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+
+    @staticmethod
+    def _recv_exact(conn: Any, buf: bytearray, count: int) -> tuple[bytes, bool]:
+        while len(buf) < count:
+            try:
+                chunk = conn.recv(65536)
+            except TimeoutError:
+                data = bytes(buf)
+                buf.clear()
+                return data, False
+            if not chunk:
+                data = bytes(buf)
+                buf.clear()
+                return data, False
+            buf.extend(chunk)
+        data = bytes(buf[:count])
+        del buf[:count]
+        return data, True
+
+    def _handle(self, conn: Any) -> None:
+        buf = bytearray()
+        raw_head = self._recv_until(conn, buf, b"\r\n\r\n")
+        if raw_head is None:
+            self.requests.append(
+                {
+                    "request_line": "",
+                    "raw_head": bytes(buf),
+                    "headers": [],
+                    "body": b"",
+                    "violations": ["incomplete request head"],
+                }
+            )
+            self._send(
+                conn,
+                400,
+                {"Content-Type": "application/json"},
+                b'{"error": "bad head"}',
+            )
+            return
+
+        lines = raw_head.decode("latin-1").split("\r\n")
+        request_line = lines[0]
+        headers: list[tuple[str, str]] = []
+        violations: list[str] = []
+        for line in lines[1:]:
+            if ":" not in line:
+                violations.append(f"malformed header: {line!r}")
+                continue
+            name, value = line.split(":", 1)
+            headers.append((name.strip().lower(), value.strip()))
+
+        cl_values = [v for k, v in headers if k == "content-length"]
+        te_values = [v for k, v in headers if k == "transfer-encoding"]
+        if cl_values and te_values:
+            violations.append("both content-length and transfer-encoding")
+        if len(cl_values) > 1:
+            violations.append("duplicate content-length")
+        for cl in cl_values:
+            if not cl.isdigit():
+                violations.append(f"invalid content-length: {cl!r}")
+        for te in te_values:
+            if te.lower() != "chunked":
+                violations.append(f"unsupported transfer-encoding: {te!r}")
+
+        body = b""
+        if not violations:
+            if te_values and all(te.lower() == "chunked" for te in te_values):
+                parts: list[bytes] = []
+                while True:
+                    size_line = self._recv_until(conn, buf, b"\r\n")
+                    if size_line is None:
+                        violations.append("truncated chunk size line")
+                        break
+                    size_token = size_line.split(b";", 1)[0].strip()
+                    if not size_token or any(
+                        c not in b"0123456789abcdefABCDEF" for c in size_token
+                    ):
+                        violations.append(f"invalid chunk size: {size_line!r}")
+                        break
+                    chunk_size = int(size_token, 16)
+                    if chunk_size == 0:
+                        trailer = self._recv_until(conn, buf, b"\r\n")
+                        if trailer != b"":
+                            violations.append(
+                                f"malformed chunk terminator: {trailer!r}"
+                            )
+                        break
+                    data, ok = self._recv_exact(conn, buf, chunk_size + 2)
+                    if not ok or len(data) < chunk_size + 2:
+                        violations.append("short chunked body")
+                        parts.append(data[:chunk_size])
+                        break
+                    if data[-2:] != b"\r\n":
+                        violations.append("missing chunk CRLF")
+                        parts.append(data[:chunk_size])
+                        break
+                    parts.append(data[:chunk_size])
+                body = b"".join(parts)
+            elif len(cl_values) == 1 and cl_values[0].isdigit():
+                expected = int(cl_values[0])
+                data, ok = self._recv_exact(conn, buf, expected)
+                if not ok:
+                    violations.append(
+                        f"short body: expected {expected}, got {len(data)}"
+                    )
+                body = data
+
+        self.requests.append(
+            {
+                "request_line": request_line,
+                "raw_head": raw_head,
+                "headers": headers,
+                "body": body,
+                "violations": violations,
+            }
+        )
+        if violations:
+            status, resp_headers, resp_body = (
+                400,
+                {"Content-Type": "application/json"},
+                b'{"error": "rfc9112 framing violation"}',
+            )
+        elif self.responses:
+            status, resp_headers, resp_body = self.responses.popleft()
+        else:
+            status, resp_headers, resp_body = (
+                200,
+                {"Content-Type": "application/json"},
+                b'{"stored": true}',
+            )
+        self._send(conn, status, resp_headers, resp_body)
+
+    def _send(
+        self, conn: Any, status: int, headers: dict[str, str], body: bytes
+    ) -> None:
+        reason = {200: "OK", 400: "Bad Request", 503: "Service Unavailable"}.get(
+            status, "Status"
+        )
+        head = [
+            f"HTTP/1.1 {status} {reason}",
+            f"Content-Length: {len(body)}",
+            "Connection: close",
+            *(f"{k}: {v}" for k, v in headers.items()),
+            "",
+            "",
+        ]
+        try:
+            conn.sendall("\r\n".join(head).encode("latin-1") + body)
+            conn.shutdown(self._socket.SHUT_WR)
+            deadline = self._time.monotonic() + 0.5
+            while True:
+                remaining = deadline - self._time.monotonic()
+                if remaining <= 0:
+                    break
+                conn.settimeout(remaining)
+                if not conn.recv(65536):
+                    break
+        except OSError:
+            pass
+
+
 @pytest.mark.parametrize(
-    ("spool_limit", "expect_rolled"),
-    [(8 * 1024 * 1024, False), (32, True)],
-    ids=["in-memory", "rolled-to-disk"],
+    "mode",
+    ["in-memory", "rolled-to-disk", "bytes-path"],
 )
-def test_checkpoint_streams_from_spooled_file_on_requests_transport(
-    tmp_path, monkeypatch, spool_limit, expect_rolled
+def test_checkpoint_frames_one_fixed_length_body_on_the_socket(
+    tmp_path, monkeypatch, mode
 ):
-    """RequestsTransport streams the seeked SpooledTemporaryFile through real requests preparation,
-    emitting a fixed Content-Length and NEVER Transfer-Encoding: chunked (RFC 9112 §6.1), avoiding
-    spurious disk rollover for in-memory spools, and rewinding cleanly across retry attempts."""
+    """Real loopback TCP socket RFC 9112 wire-framing gate: every checkpoint PUT
+    (in-memory spool, rolled-to-disk spool, and bytes-path) sends exactly one
+    Content-Length, zero Transfer-Encoding, exact body length + digest, and
+    rewinds cleanly across a 503 -> 200 retry."""
+    import gzip
     import hashlib
     import io
+    import tarfile
+    import tempfile
 
     import requests
-    from requests.adapters import BaseAdapter
 
     from fi.alk.harness import hosted_conversation
     from fi.alk.harness.outbound import RequestsTransport
 
-    monkeypatch.setattr(hosted_conversation, "_CHECKPOINT_SPOOL_BYTES", spool_limit)
-    (tmp_path / "contract.json").write_text('{"ok": true, "pad": "' + ("x" * 256) + '"}', encoding="utf-8")
-    seen: list[dict[str, object]] = []
-
-    class CaptureAdapter(BaseAdapter):
-        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
-            assert hasattr(request.body, "read") and hasattr(request.body, "seek")
-            assert not isinstance(request.body, (bytes, bytearray))
-            assert request.body._stream._rolled is expect_rolled
-            body = request.body.read()
-            seen.append(
-                {
-                    "method": request.method,
-                    "headers": {k.lower(): v for k, v in request.headers.items()},
-                    "body": body,
-                }
-            )
-            resp = requests.Response()
-            resp.url = request.url or ""
-            resp.request = request
-            if len(seen) == 1:
-                resp.status_code = 503
-                resp.raw = io.BytesIO(b'{"error": "retry"}')
-            else:
-                resp.status_code = 200
-                resp.raw = io.BytesIO(b'{"stored": true}')
-            return resp
-
-        def close(self):
-            pass
-
-    session = requests.Session()
-    session.mount("https://", CaptureAdapter())
-    transport = RequestsTransport(session=session)
-    client = ConversationClient(_capabilities(), transport=transport)
-    # Avoid real backoff sleep on the simulated 503 retry.
+    (tmp_path / "contract.json").write_text(
+        '{"ok": true, "pad": "' + ("x" * 256) + '"}', encoding="utf-8"
+    )
+    if mode == "rolled-to-disk":
+        monkeypatch.setattr(hosted_conversation, "_CHECKPOINT_SPOOL_BYTES", 32)
+    elif mode == "bytes-path":
+        monkeypatch.setattr(
+            hosted_conversation,
+            "_workspace_archive",
+            lambda ws: hosted_conversation._default_workspace_archive(ws),
+        )
     monkeypatch.setattr(hosted_conversation, "_INITIAL_BACKOFF_SECONDS", 0.0)
     monkeypatch.setattr(hosted_conversation, "_MAX_BACKOFF_SECONDS", 0.0)
 
-    result = asyncio.run(client.checkpoint(tmp_path))
+    rollover_calls = 0
+    orig_rollover = tempfile.SpooledTemporaryFile.rollover
+
+    def _spy_rollover(self_file):
+        nonlocal rollover_calls
+        rollover_calls += 1
+        return orig_rollover(self_file)
+
+    monkeypatch.setattr(tempfile.SpooledTemporaryFile, "rollover", _spy_rollover)
+
+    seen_payloads: list[object] = []
+    with _StrictHttp11Server() as server:
+        server.responses.append(
+            (
+                503,
+                {"Content-Type": "application/json", "Retry-After": "0"},
+                b'{"error": "retry"}',
+            )
+        )
+        server.responses.append(
+            (200, {"Content-Type": "application/json"}, b'{"stored": true}')
+        )
+        base_caps = _capabilities()
+        workspace_url = server.url(
+            f"/simulate/api/harness/conversations/{base_caps.conversation_id}/workspace/"
+        )
+        caps = base_caps.model_copy(
+            update={
+                "endpoints": base_caps.endpoints.model_copy(
+                    update={"workspace": workspace_url}
+                )
+            }
+        )
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            transport = RequestsTransport(session=session)
+            orig_request = transport.request
+
+            def _recording_request(*args, **kwargs):
+                seen_payloads.append(kwargs.get("data"))
+                return orig_request(*args, **kwargs)
+
+            monkeypatch.setattr(transport, "request", _recording_request)
+            client = ConversationClient(caps, transport=transport)
+            result = asyncio.run(client.checkpoint(tmp_path))
+        finally:
+            session.close()
 
     assert result == {"stored": True}
-    assert len(seen) == 2
-    for attempt in seen:
-        assert attempt["method"] == "PUT"
-        headers = attempt["headers"]
-        body = attempt["body"]
-        assert "transfer-encoding" not in headers
-        assert headers["content-length"] == headers["x-workspace-size"]
-        assert int(headers["content-length"]) == len(body)
-        assert headers["x-workspace-digest"] == "sha256:" + hashlib.sha256(body).hexdigest()
-    assert seen[0]["body"] == seen[1]["body"]
+    assert len(seen_payloads) == 2
+    if mode in ("in-memory", "rolled-to-disk"):
+        for payload in seen_payloads:
+            assert not isinstance(payload, (bytes, bytearray))
+            assert hasattr(payload, "read")
+        if mode == "in-memory":
+            assert rollover_calls == 0
+        else:
+            assert rollover_calls >= 1
+    else:
+        for payload in seen_payloads:
+            assert isinstance(payload, bytes)
+    assert len(server.requests) == 2
+    for req in server.requests:
+        assert req["violations"] == []
+        assert req["request_line"].startswith("PUT ")
+        assert req["request_line"].endswith(" HTTP/1.1")
+        names = [k for k, _ in req["headers"]]
+        hdr_map = dict(req["headers"])
+        assert "transfer-encoding" not in names
+        assert names.count("content-length") == 1
+        assert (
+            int(hdr_map["content-length"])
+            == len(req["body"])
+            == int(hdr_map["x-workspace-size"])
+        )
+        assert (
+            hdr_map["x-workspace-digest"]
+            == "sha256:" + hashlib.sha256(req["body"]).hexdigest()
+        )
+    assert server.requests[0]["body"] == server.requests[1]["body"]
+    if mode == "rolled-to-disk":
+        assert len(server.requests[0]["body"]) > 32
+    elif mode == "in-memory":
+        assert (
+            len(server.requests[0]["body"])
+            < hosted_conversation._CHECKPOINT_SPOOL_BYTES
+        )
+    with tarfile.open(
+        fileobj=gzip.GzipFile(fileobj=io.BytesIO(server.requests[0]["body"]))
+    ) as archive:
+        assert any(m.name.endswith("contract.json") for m in archive.getmembers())
 
 
-def test_requests_transport_strips_content_length_for_streaming_iterable_body():
-    """Defense-in-depth: RequestsTransport never emits both Content-Length and Transfer-Encoding
-    when given a generator or custom non-file-like iterable body."""
-    import io
-
+def test_requests_transport_never_sends_both_framings_on_the_socket():
+    """Real loopback TCP socket gate for RequestsTransport's CL-strip path:
+    streaming non-file-like iterables arrive as chunked-only with no Content-Length."""
     import requests
-    from requests.adapters import BaseAdapter
 
     from fi.alk.harness.outbound import RequestsTransport
-
-    captured: list[dict[str, str]] = []
-
-    class CaptureAdapter(BaseAdapter):
-        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
-            captured.append({k.lower(): v for k, v in request.headers.items()})
-            if request.body is not None:
-                list(request.body)
-            resp = requests.Response()
-            resp.status_code = 200
-            resp.raw = io.BytesIO(b'{"ok": true}')
-            return resp
-
-        def close(self):
-            pass
 
     def chunks():
         yield b"abc"
@@ -3369,21 +3637,33 @@ def test_requests_transport_strips_content_length_for_streaming_iterable_body():
         def __iter__(self):
             return iter((b"abc", b"def"))
 
-    session = requests.Session()
-    session.mount("https://", CaptureAdapter())
-    transport = RequestsTransport(session=session)
-    for body in (chunks(), IterableChunks()):
-        res = transport.request(
-            "PUT",
-            "https://example.test/upload/",
-            headers={"Content-Length": "6", "Content-Type": "application/octet-stream"},
-            data=body,
-        )
-        assert res.status_code == 200
-    assert len(captured) == 2
-    for hdrs in captured:
-        assert hdrs.get("transfer-encoding") == "chunked"
-        assert "content-length" not in hdrs
+    with _StrictHttp11Server() as server:
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            transport = RequestsTransport(session=session)
+            for body in (chunks(), IterableChunks()):
+                res = transport.request(
+                    "PUT",
+                    server.url("/upload/"),
+                    headers={
+                        "Content-Length": "6",
+                        "Content-Type": "application/octet-stream",
+                    },
+                    data=body,
+                )
+                assert res.status_code == 200
+        finally:
+            session.close()
+
+    assert len(server.requests) == 2
+    for req in server.requests:
+        assert req["violations"] == []
+        names = [k for k, _ in req["headers"]]
+        hdr_map = dict(req["headers"])
+        assert hdr_map.get("transfer-encoding") == "chunked"
+        assert "content-length" not in names
+        assert req["body"] == b"abcdef"
 
 
 def test_checkpoint_skips_unchanged_digest_when_requested(tmp_path, monkeypatch):
