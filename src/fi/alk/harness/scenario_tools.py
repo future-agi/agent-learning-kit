@@ -5990,16 +5990,15 @@ def scenario_tools(
             if one["open"] and len(one["owned"]) < sum(one["cells"].values())
         )
 
-    def round_grid() -> dict[str, list[str]]:
-        """The declared grid; a reopened suite with none is dealt on levels asked for since the last round, else by count."""
-        asked = (target.get("deal_on") or {}) if reopened else {}
-        return target.get("axes") or {axis: levels for axis, levels in asked.items() if axis in CANONICAL_AXES}
+    def dealt_by_count() -> bool:
+        """A reopened suite with no grid and no levels asked for: what is added is dealt by count, any cell."""
+        return reopened and not target.get("axes") and not target.get("asked")
 
     def needs_a_round() -> bool:
-        """Whether more than one writer's share is left, with a grid or a reopened suite to deal and no round out."""
+        """Whether more than one writer's share is left, with a grid or a count to deal and no round out."""
         return (
             not target.get("variations")
-            and (bool(target.get("axes")) or reopened)
+            and (bool(target.get("axes")) or dealt_by_count())
             and not target.get("no_rounds")
             and cap() - len(kept) > max(cases_per_writer(), deal_above())
             and not _round_out()
@@ -6741,8 +6740,6 @@ def scenario_tools(
         }
         if asked:
             target["asked"] = asked
-            # The next round is dealt on every level asked for since the last one.
-            target["deal_on"] = _merged_grid(target.get("deal_on"), asked)
             said += ". Asked for, not held to a share: " + "; ".join(
                 f"{axis} {', '.join(levels)}" for axis, levels in asked.items()
             )
@@ -7117,9 +7114,9 @@ def scenario_tools(
         if bool(args.get("end_round")) or dealing:
             for one in deals.values():
                 one["open"] = False
-        grid = round_grid()
+        grid = target.get("axes") or {}
         if dealing:
-            if not grid and not reopened:
+            if not grid and not dealt_by_count():
                 return _err(
                     "Declare the grid with aim_for first: a deal is cells of it."
                 )
@@ -7148,8 +7145,6 @@ def scenario_tools(
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
                 briefs.append(deal_brief(name, share, axes))
-            # The asked levels steered this round only.
-            target.pop("deal_on", None)
             summary = suite_summary(kept, grid, fixed_caller=_fixed_authenticated_caller(contract))
             where = write_round_file(destination, str(target.get("for_writers") or ""), summary, briefs)
             return _ok(
