@@ -9730,8 +9730,8 @@ def test_native_node_plan_installs_and_starts_in_its_workdir(
     assert install == _NPM_INSTALL_ARGV
     assert agent.run_command == ["node", "server.js"]
     assert "must-not-execute" not in repr(agent.build_commands)
-    # ALK binds no JavaScript tools: evidence comes from the completed rows, not a Python tracer.
-    assert "HARNESS_TOOL_TRACE" not in agent.environment
+    assert agent.environment["ALK_NODE_TOOL_TRACE"] == "1"
+    assert "ALK_OBSERVE_FRAMEWORKS" not in agent.environment
 
 
 def test_native_node_is_read_from_its_command_without_python_tracing(
@@ -9755,7 +9755,8 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
     assert plan.packaging == "generated_node"
     assert agent.build_commands[-1] == _NPM_INSTALL_ARGV
     assert len(agent.build_commands) == 2
-    assert "HARNESS_TOOL_TRACE" not in agent.environment
+    assert agent.environment["ALK_NODE_TOOL_TRACE"] == "1"
+    assert "ALK_OBSERVE_FRAMEWORKS" not in agent.environment
     with pytest.raises(BundleAuthorError, match="runtime_node_http_interface_required"):
         resolve_environment_plan(
             tmp_path,
@@ -12938,7 +12939,7 @@ def test_compose_node_control_service_gets_no_python_tracer(tmp_path):
 
     agent = _agent_of(plan)
     assert agent.build_commands[-1] == _NPM_INSTALL_ARGV
-    assert "HARNESS_TOOL_TRACE" not in agent.environment
+    assert agent.environment["ALK_NODE_TOOL_TRACE"] == "1"
     assert "ALK_OBSERVE_FRAMEWORKS" not in agent.environment
 
 
@@ -13168,7 +13169,8 @@ def test_an_inferred_compose_node_control_starts_in_runtime_workdir(tmp_path):
 def _node_tool_wiring(process, plan_processes) -> dict[str, object]:
     return {
         "trace": sorted(
-            key for key in process.environment if key in {"HARNESS_TOOL_TRACE", "ALK_TOOL_TRACE_BINDINGS"}
+            process.environment.keys()
+            & {"HARNESS_TOOL_TRACE", "ALK_TOOL_TRACE_BINDINGS", "ALK_NODE_TOOL_TRACE"}
         ),
         "door": "ALK_WORLD_DOOR_URL" in process.environment
         or any(p.name == "world-door" for p in plan_processes),
@@ -13207,7 +13209,10 @@ def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, l
         source=source, authoring=authoring, job=_job(connector="auto"), output=bundle
     )
     control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
-    assert _node_tool_wiring(control, sealed.processes) == {"trace": [], "door": False}
+    assert _node_tool_wiring(control, sealed.processes) == {
+        "trace": ["ALK_NODE_TOOL_TRACE", "HARNESS_TOOL_TRACE"],
+        "door": False,
+    }
 
     contract["tools"].append({"name": "cancel_order", "args": ["order_id"]})
     contract["tool_entrypoints"].append(
@@ -13220,7 +13225,10 @@ def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, l
     control = next(
         p for p in resealed.processes if p.name == resealed.runtime.control_service
     )
-    assert _node_tool_wiring(control, resealed.processes) == {"trace": [], "door": False}
+    assert _node_tool_wiring(control, resealed.processes) == {
+        "trace": ["ALK_NODE_TOOL_TRACE", "HARNESS_TOOL_TRACE"],
+        "door": False,
+    }
 
 
 @pytest.mark.parametrize(

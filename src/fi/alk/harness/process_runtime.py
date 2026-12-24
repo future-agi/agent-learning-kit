@@ -849,6 +849,7 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 # The Node counterpart of `simulation_mark_bootstrap.py`, loaded with `--require` so that it runs
 # before CommonJS and ES module code alike, on every Node version the image carries.
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
+_NODE_TOOL_HOOK = "tool_trace_node.cjs"
 
 
 def _hook_auth_token_path(world_dir: Path) -> Path:
@@ -874,6 +875,13 @@ def _read_hook_auth_token(world_dir: Path) -> str | None:
     except OSError:
         return None
     return token or None
+
+
+def _refresh_hook_auth_token(metadata: dict[str, Any]) -> None:
+    trace = metadata.get("tool_trace_path")
+    token = _read_hook_auth_token(Path(trace).parent) if trace else None
+    if token:
+        metadata["hook_auth_token"] = token
 
 
 def _process_writable_roots(
@@ -4547,6 +4555,13 @@ def spawn_source_process(
                 0o444,
                 verify_content=True,
             )
+        if process.environment.get("ALK_NODE_TOOL_TRACE") == "1":
+            user_files.place_file(
+                world_dir / _NODE_TOOL_HOOK,
+                Path(__file__).with_name(_NODE_TOOL_HOOK).read_bytes(),
+                0o444,
+                verify_content=True,
+            )
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
             user_files.place_file(
@@ -4925,6 +4940,15 @@ def spawn_source_process(
             env["NODE_OPTIONS"] = (
                 f"{existing_node_opts} {esm_opt}" if existing_node_opts else esm_opt
             )
+    if process.environment.get("ALK_NODE_TOOL_TRACE") == "1":
+        env["NODE_OPTIONS"] = " ".join(
+            part
+            for part in (
+                _node_require_option(world_dir.resolve() / _NODE_TOOL_HOOK),
+                env.get("NODE_OPTIONS", "").strip(),
+            )
+            if part
+        )
     if mark_hook_due:
         # Node loads the hook before the process's own code, in this process and in every Node
         # process it starts; another runtime ignores the name. The process's own options follow.
@@ -12818,6 +12842,7 @@ class ProcessRuntimeProvider:
         for world_index in range(effective):
             runtime = self._runtimes[world_index]
             if runtime.state is RuntimeState.PREPARING:
+                _refresh_hook_auth_token(runtime.metadata)
                 # N2, p6-review-r2 (BLOCKER): polls (`_poll_runtime_health`), never samples once —
                 # nothing waits for the DAG's terminal process (`spawn_world` only waits on
                 # `depends_on` edges), so a single-shot probe here marked a bundle whose readiness-
@@ -13729,10 +13754,7 @@ class ProcessRuntimeProvider:
                         self._context.work_directory, world_index, tracer.name
                     ),
                 )
-        if metadata.get("tool_trace_path"):
-            token = _read_hook_auth_token(Path(metadata["tool_trace_path"]).parent)
-            if token:
-                metadata["hook_auth_token"] = token
+        _refresh_hook_auth_token(metadata)
         return metadata
 
     def _drop_world_shared_databases(self, world_index: int) -> None:
@@ -14061,6 +14083,7 @@ class ProcessRuntimeProvider:
         current._egress_proxy = self._context.egress_proxies.get(world_index)
         current._site_key = self._context.site_keys.get(world_index)
         current._agent_log_path = self._agent_log_path_for(world_index, handles)
+        _refresh_hook_auth_token(current.metadata)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
             return
