@@ -8,6 +8,11 @@ All notable release changes for Agent Learning Kit are tracked here.
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
   `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`
   launches a packaged module, keeping the runnable server entry instead of falling back to another file.
+- Serve an environment's agent brief with the task listing (`fi.alk.harness.ors_routes`,
+  `fi.alk.harness.bundle_releases`): a packaged environment's `sample_agent.md` is sealed into its release as
+  `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,
+  closed with the date and time of that episode's world. Absent when the environment has no brief; the `ors`
+  shape is unchanged. Packaged environments get new digests and need a re-seal.
 - Wire read `*_PORT` env aliases to per-world port placeholders (`fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.scenario_tools`, `fi.alk.harness.input_requests`): non-LiveKit control `*_PORT`
   variables equal to the contract port without a remote or malformed `*_HOST`/`*_URL` peer now resolve
