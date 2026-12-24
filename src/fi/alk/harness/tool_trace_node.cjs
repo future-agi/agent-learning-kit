@@ -458,27 +458,27 @@ if (!globalThis[INSTALLED_KEY]) {
   }
 
   function writeRecord(payload) {
-    if (!TRACE_PATH) return;
+    if (!TRACE_PATH || !HOOK_AUTH_TOKEN) return;
     try {
       let body = { ...payload };
       let canonical = canonicalJson(body);
       if (canonical.length > MAX_RECORD_CHARS - 128) {
-        body = { ...body, output: "[truncated]", truncated: true };
+        body = { ...body, output: "[truncated]", output_omitted: true, truncated: true };
         canonical = canonicalJson(body);
       }
       if (canonical.length > MAX_RECORD_CHARS - 128) {
-        body = { ...body, arguments: { _truncated: true }, truncated: true };
+        body = {
+          ...body,
+          arguments: { _truncated: true },
+          input_omitted: true,
+          truncated: true,
+        };
         canonical = canonicalJson(body);
       }
-      let line;
-      if (HOOK_AUTH_TOKEN) {
-        const sig = createHmac("sha256", HOOK_AUTH_TOKEN)
-          .update(canonical, "utf8")
-          .digest("hex");
-        line = canonicalJson({ ...body, _alk_sig: sig }) + "\n";
-      } else {
-        line = canonical + "\n";
-      }
+      const sig = createHmac("sha256", HOOK_AUTH_TOKEN)
+        .update(canonical, "utf8")
+        .digest("hex");
+      const line = canonicalJson({ ...body, _alk_sig: sig }) + "\n";
       appendFileSync(TRACE_PATH, line, { encoding: "utf8", mode: 0o644 });
     } catch (_) {
       reportFailureOnce();
@@ -581,9 +581,11 @@ if (!globalThis[INSTALLED_KEY]) {
       }
       return true;
     }
+    if (!IS_PKG_MANAGER_LAUNCHER) {
+      return false;
+    }
     const useShell = Boolean(options && options.shell);
     if (useShell) {
-      if (!IS_PKG_MANAGER_LAUNCHER) return false;
       if (typeof options.shell === "string") {
         const resolvedShell = resolveExecutablePath(options.shell, childEnv.PATH);
         return Boolean(resolvedShell && SYSTEM_SHELLS.has(resolvedShell));
@@ -598,10 +600,7 @@ if (!globalThis[INSTALLED_KEY]) {
     if (TOOLCHAIN_NAMES.has(base) || TOOLCHAIN_NAMES.has(resolvedBase)) {
       return true;
     }
-    if (
-      IS_PKG_MANAGER_LAUNCHER &&
-      (SYSTEM_SHELLS.has(file) || SYSTEM_SHELLS.has(resolved))
-    ) {
+    if (SYSTEM_SHELLS.has(file) || SYSTEM_SHELLS.has(resolved)) {
       return true;
     }
     return false;
@@ -671,7 +670,7 @@ if (!globalThis[INSTALLED_KEY]) {
     wrapChildProcessMethod("fork", true);
   }
 
-  if (!TRACE_PATH) {
+  if (!TRACE_PATH || !HOOK_AUTH_TOKEN || IS_PKG_MANAGER_LAUNCHER) {
     return;
   }
 
@@ -687,6 +686,9 @@ if (!globalThis[INSTALLED_KEY]) {
       const msg = err.message
         ? safeToString(err.message, "")
         : safeToString(err, "Tool call failed");
+      if (msg && name === "Error") {
+        return msg.slice(0, MAX_VALUE_CHARS);
+      }
       const text = msg ? (msg.startsWith(name) ? msg : `${name}: ${msg}`) : name;
       return text.slice(0, MAX_VALUE_CHARS);
     } catch (_) {
@@ -725,8 +727,20 @@ if (!globalThis[INSTALLED_KEY]) {
     const finalizeSuccess = (result) => {
       try {
         const endMs = Date.now();
-        const boundOut = boundValue(result);
-        writeRecord({
+        let outputVal = result;
+        let isToolMsgError = false;
+        if (
+          framework === "langchain_js" &&
+          result &&
+          typeof result === "object" &&
+          "tool_call_id" in result &&
+          "content" in result
+        ) {
+          outputVal = result.content;
+          isToolMsgError = result.status === "error";
+        }
+        const boundOut = boundValue(outputVal);
+        const rec = {
           at: Math.round(startMs) / 1000,
           ended_at: Math.round(endMs) / 1000,
           call_execution_id: callExecutionId,
@@ -734,12 +748,15 @@ if (!globalThis[INSTALLED_KEY]) {
           name: safeName,
           arguments: normArgs.value,
           output: boundOut.value,
-          is_error: false,
-          error: "",
+          is_error: isToolMsgError,
+          error: isToolMsgError ? safeToString(outputVal, "Tool call failed").slice(0, MAX_VALUE_CHARS) : "",
           truncated: Boolean(normArgs.truncated || boundOut.truncated),
           source: "alk_node_tool_trace",
           framework,
-        });
+        };
+        if (normArgs.truncated) rec.input_omitted = true;
+        if (boundOut.truncated) rec.output_omitted = true;
+        writeRecord(rec);
       } catch (_) {
         reportFailureOnce();
       }
@@ -748,8 +765,15 @@ if (!globalThis[INSTALLED_KEY]) {
 
     const finalizeError = (err) => {
       try {
+        if (err && typeof err === "object" && err.is_bubble_up) {
+          throw err;
+        }
+      } catch (inner) {
+        if (inner === err) throw err;
+      }
+      try {
         const endMs = Date.now();
-        writeRecord({
+        const rec = {
           at: Math.round(startMs) / 1000,
           ended_at: Math.round(endMs) / 1000,
           call_execution_id: callExecutionId,
@@ -762,7 +786,9 @@ if (!globalThis[INSTALLED_KEY]) {
           truncated: Boolean(normArgs.truncated),
           source: "alk_node_tool_trace",
           framework,
-        });
+        };
+        if (normArgs.truncated) rec.input_omitted = true;
+        writeRecord(rec);
       } catch (_) {
         reportFailureOnce();
       }
@@ -833,7 +859,7 @@ if (!globalThis[INSTALLED_KEY]) {
 
   // --- Framework 1: LangChain.js / LangGraph.js -----------------------------------------
 
-  function extractLangChainCall(instance, firstArg) {
+  function extractLangChainCall(instance, firstArg, secondArg) {
     let toolName = "";
     let rawArgs = firstArg;
     let callId = "";
@@ -851,6 +877,17 @@ if (!globalThis[INSTALLED_KEY]) {
           callId = safeToString(firstArg.id, "");
         }
       }
+      if (
+        !callId &&
+        secondArg &&
+        typeof secondArg === "object" &&
+        secondArg.toolCall &&
+        typeof secondArg.toolCall === "object" &&
+        secondArg.toolCall.id !== undefined &&
+        secondArg.toolCall.id !== null
+      ) {
+        callId = safeToString(secondArg.toolCall.id, "");
+      }
     } catch (_) {
       reportFailureOnce();
     }
@@ -863,7 +900,7 @@ if (!globalThis[INSTALLED_KEY]) {
       const orig = target[method];
       if (typeof orig !== "function" || orig[PATCHED_KEY]) continue;
       const wrapped = function (...args) {
-        const { toolName, rawArgs, callId } = extractLangChainCall(this, args[0]);
+        const { toolName, rawArgs, callId } = extractLangChainCall(this, args[0], args[1]);
         return recordInvocation({
           framework: "langchain_js",
           name: toolName,

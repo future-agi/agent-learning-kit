@@ -578,7 +578,7 @@ def test_process_runtime_stages_node_tool_trace_hook_and_node_options(
     assert hook_file.read_bytes() == _HOOK.read_bytes()
     assert not (world_dir / "sitecustomize.py").exists()
     env = captured["env"]
-    assert f'--require="{hook_file}"' in env.get("NODE_OPTIONS", "")
+    assert f'--require="{hook_file.resolve()}"' in env.get("NODE_OPTIONS", "")
     assert env.get("ALK_CALL_EXECUTION_FILE") == str(world_dir.parent / pr.SIMULATION_CALL_FILE)
     assert env.get("ALK_HOOK_AUTH_TOKEN")
     assert pr._read_hook_auth_token(world_dir) == env["ALK_HOOK_AUTH_TOKEN"]

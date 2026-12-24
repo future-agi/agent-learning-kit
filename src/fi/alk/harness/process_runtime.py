@@ -849,7 +849,8 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 # The Node counterpart of `simulation_mark_bootstrap.py`, loaded with `--require` so that it runs
 # before CommonJS and ES module code alike, on every Node version the image carries.
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
-_NODE_TOOL_TRACE_HOOK = "tool_trace_node.cjs"
+_NODE_TOOL_HOOK = "tool_trace_node.cjs"
+_NODE_TOOL_TRACE_HOOK = _NODE_TOOL_HOOK
 
 
 def _hook_auth_token_path(world_dir: Path) -> Path:
@@ -875,6 +876,24 @@ def _read_hook_auth_token(world_dir: Path) -> str | None:
     except OSError:
         return None
     return token or None
+
+
+def _refresh_hook_auth_token(metadata: dict[str, Any]) -> None:
+    trace = metadata.get("tool_trace_path")
+    if not isinstance(trace, str) or not trace:
+        return
+    token = _read_hook_auth_token(Path(trace).parent)
+    if token:
+        # Mutate metadata dict in place so shallow copies (e.g. clone_world_database)
+        # stay synchronized.
+        metadata["hook_auth_token"] = token
+    elif metadata.get("hook_auth_token"):
+        # Fail closed: NEVER pop hook_auth_token (call_runner accepts unsigned records
+        # when token is None/empty). Keep the prior token and log loudly.
+        logger.warning(
+            "hook auth token missing after reset for %s; keeping prior token (fail-closed)",
+            trace,
+        )
 
 
 def _process_writable_roots(
@@ -5126,12 +5145,11 @@ def spawn_source_process(
                 f"{existing_node_opts} {esm_opt}" if existing_node_opts else esm_opt
             )
     if node_tool_trace_due:
-        existing_node_options = env.get("NODE_OPTIONS", "").strip()
         env["NODE_OPTIONS"] = " ".join(
             part
             for part in (
-                _node_require_option(world_dir / _NODE_TOOL_TRACE_HOOK),
-                existing_node_options,
+                _node_require_option(world_dir.resolve() / _NODE_TOOL_TRACE_HOOK),
+                env.get("NODE_OPTIONS", "").strip(),
             )
             if part
         )
@@ -13032,6 +13050,7 @@ class ProcessRuntimeProvider:
         for world_index in range(effective):
             runtime = self._runtimes[world_index]
             if runtime.state is RuntimeState.PREPARING:
+                _refresh_hook_auth_token(runtime.metadata)
                 # N2, p6-review-r2 (BLOCKER): polls (`_poll_runtime_health`), never samples once —
                 # nothing waits for the DAG's terminal process (`spawn_world` only waits on
                 # `depends_on` edges), so a single-shot probe here marked a bundle whose readiness-
@@ -13943,28 +13962,11 @@ class ProcessRuntimeProvider:
                         self._context.work_directory, world_index, tracer.name
                     ),
                 )
-        if metadata.get("tool_trace_path"):
-            token = _read_hook_auth_token(Path(metadata["tool_trace_path"]).parent)
-            if token:
-                metadata["hook_auth_token"] = token
+        _refresh_hook_auth_token(metadata)
         return metadata
 
     def _refresh_hook_auth_token(self, target: EnvironmentRuntime) -> None:
-        trace_path = target.metadata.get("tool_trace_path")
-        if not isinstance(trace_path, str) or not trace_path:
-            return
-        token = _read_hook_auth_token(Path(trace_path).parent)
-        if token:
-            # Mutate metadata dict in place so shallow copies (e.g. clone_world_database)
-            # stay synchronized.
-            target.metadata["hook_auth_token"] = token
-        elif target.metadata.get("hook_auth_token"):
-            # Fail closed: NEVER pop hook_auth_token (call_runner accepts unsigned records
-            # when token is None/empty). Keep the prior token and log loudly.
-            logger.warning(
-                "hook auth token missing after reset for %s; keeping prior token (fail-closed)",
-                trace_path,
-            )
+        _refresh_hook_auth_token(target.metadata)
 
     def _drop_world_shared_databases(self, world_index: int) -> None:
         """m4, p6-review-r1: reconciling W down (e.g. after a conformance-gate degrade from 3 to
