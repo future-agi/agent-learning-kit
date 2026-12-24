@@ -3042,6 +3042,10 @@ def _derived_framework_server_interface(
         if strict:
             raise ValueError("runtime_repair_path_lookups_spent") from exc
         return None
+    except ValueError:
+        if strict:
+            raise
+        return None
     if isinstance(resolved, dict) and isinstance(resolved.get("interface"), dict):
         return RuntimeInterface.model_validate(resolved["interface"])
     return None
@@ -5665,20 +5669,7 @@ The private conversation must capture actual completed tool evidence after recom
         "(Only response_path, refusal_path, and failure_rule may be modified on a framework "
         "server HTTP interface; preserve every other field below unchanged when submitting a patch.)\n"
         + json.dumps(
-            {
-                key: synthesized_interface.model_dump(mode="json").get(key)
-                for key in (
-                    "kind",
-                    "protocol",
-                    "port",
-                    "path",
-                    "health_path",
-                    "setup_requests",
-                    "request_template",
-                    "response_path",
-                    "refusal_path",
-                )
-            },
+            synthesized_interface.model_dump(mode="json"),
             sort_keys=True,
             indent=2,
         )

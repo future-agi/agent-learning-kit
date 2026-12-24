@@ -344,9 +344,13 @@ async def run_solvability(
                     await task
                 except asyncio.CancelledError:
                     current = asyncio.current_task()
-                    if not task.done() or (
-                        current is not None
-                        and getattr(current, "cancelling", lambda: 0)() > 0
+                    if (
+                        not task.done()
+                        or not task.cancelled()
+                        or (
+                            current is not None
+                            and getattr(current, "cancelling", lambda: 0)() > 0
+                        )
                     ):
                         raise
                     logger.warning(

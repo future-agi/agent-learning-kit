@@ -969,12 +969,10 @@ _ADK_SELECTOR_FIELDS = frozenset({"response_path", "refusal_path", "failure_rule
 
 
 def _comparable_adk_interface(interface_dict: Any, *, expected_path: str) -> Any:
-    """Normalize equivalent ADK selector defaults so existing bundles are not rebuilt."""
+    """Exclude ADK selector fields on matching json_template path so existing bundles are not rebuilt."""
     if not isinstance(interface_dict, dict):
         return interface_dict
     comparable = dict(interface_dict)
-    if comparable.get("response_path") == "content.parts.0.text":
-        comparable["response_path"] = "content.parts.text"
     if (
         comparable.get("protocol") == "json_template"
         and comparable.get("path") == expected_path

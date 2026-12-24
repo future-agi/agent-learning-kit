@@ -33,6 +33,12 @@ if (!globalThis[INSTALLED_KEY]) {
   const path = require("node:path");
   const nodeUrl = require("node:url");
 
+  const createHmac = crypto.createHmac;
+  const appendFileSync = fs.appendFileSync;
+  const readFileSync = fs.readFileSync;
+  const realpathSync = fs.realpathSync;
+  const accessSync = fs.accessSync;
+
   const TRACE_PATH = String(process.env.HARNESS_TOOL_TRACE || "").trim();
   const HOOK_AUTH_TOKEN = String(process.env.ALK_HOOK_AUTH_TOKEN || "").trim();
   // Remove token from process.env immediately before any user code runs.
@@ -93,7 +99,7 @@ if (!globalThis[INSTALLED_KEY]) {
   function safeRealpath(target) {
     if (typeof target !== "string" || !target) return null;
     try {
-      return fs.realpathSync(target);
+      return realpathSync(target);
     } catch (_) {
       return null;
     }
@@ -190,10 +196,27 @@ if (!globalThis[INSTALLED_KEY]) {
 
   // --- Bounded serialization ------------------------------------------------------------
 
+  function safeToString(value, fallback = "") {
+    try {
+      return String(value);
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function defineOwnData(obj, key, value) {
+    Object.defineProperty(obj, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+
   function isLangChainToolMessage(obj) {
     if (!obj || typeof obj !== "object") return false;
-    if (!Object.prototype.hasOwnProperty.call(obj, "content")) return false;
     try {
+      if (!Object.prototype.hasOwnProperty.call(obj, "content")) return false;
       if (typeof obj._getType === "function" && obj._getType() === "tool") return true;
       if (obj.constructor && obj.constructor.name === "ToolMessage") return true;
       if (Array.isArray(obj.lc_id) && obj.lc_id.includes("ToolMessage")) return true;
@@ -204,7 +227,7 @@ if (!globalThis[INSTALLED_KEY]) {
   }
 
   function boundString(text, state, limit = MAX_VALUE_CHARS) {
-    const str = String(text);
+    const str = safeToString(text, "[unserializable]");
     if (str.length <= limit) return str;
     state.truncated = true;
     return str.slice(0, limit);
@@ -229,35 +252,45 @@ if (!globalThis[INSTALLED_KEY]) {
         return boundString(val, state);
       }
       if (t === "function" || t === "symbol") {
-        return boundString(String(val), state);
+        return boundString(safeToString(val, `[${t}]`), state);
       }
       if (t !== "object") {
-        return boundString(String(val), state);
+        return boundString(safeToString(val, "[unserializable]"), state);
       }
 
       if (isLangChainToolMessage(val)) {
-        return walk(val.content, depth);
+        try {
+          return walk(val.content, depth);
+        } catch (_) {
+          state.truncated = true;
+          return "[unreadable]";
+        }
       }
-      if (val instanceof Error) {
-        return {
-          name: boundString(val.name || "Error", state),
-          message: boundString(val.message || "", state),
-        };
-      }
-      if (Buffer.isBuffer(val)) {
-        return boundString(val.toString("utf8"), state);
-      }
-      if (ArrayBuffer.isView(val)) {
-        return boundString(
-          Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString("utf8"),
-          state,
-        );
-      }
-      if (val instanceof Date) {
-        return Number.isNaN(val.getTime()) ? null : val.toISOString();
-      }
-      if (val instanceof RegExp) {
-        return boundString(val.toString(), state);
+      try {
+        if (val instanceof Error) {
+          return {
+            name: boundString(val.name || "Error", state),
+            message: boundString(val.message || "", state),
+          };
+        }
+        if (Buffer.isBuffer(val)) {
+          return boundString(val.toString("utf8"), state);
+        }
+        if (ArrayBuffer.isView(val)) {
+          return boundString(
+            Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString("utf8"),
+            state,
+          );
+        }
+        if (val instanceof Date) {
+          return Number.isNaN(val.getTime()) ? null : val.toISOString();
+        }
+        if (val instanceof RegExp) {
+          return boundString(val.toString(), state);
+        }
+      } catch (_) {
+        state.truncated = true;
+        return "[unreadable]";
       }
 
       if (depth >= MAX_DEPTH || state.nodes >= MAX_NODES) {
@@ -293,7 +326,7 @@ if (!globalThis[INSTALLED_KEY]) {
               state.truncated = true;
               break;
             }
-            out[boundString(k, state, 256)] = walk(v, depth + 1);
+            defineOwnData(out, boundString(k, state, 256), walk(v, depth + 1));
             count += 1;
           }
           return out;
@@ -303,16 +336,36 @@ if (!globalThis[INSTALLED_KEY]) {
           const limit = Math.min(val.length, MAX_LIST_ITEMS);
           if (val.length > MAX_LIST_ITEMS) state.truncated = true;
           for (let i = 0; i < limit; i++) {
-            out.push(walk(val[i], depth + 1));
+            let elem;
+            try {
+              elem = val[i];
+            } catch (_) {
+              state.truncated = true;
+              out.push("[unreadable]");
+              continue;
+            }
+            out.push(walk(elem, depth + 1));
           }
           return out;
         }
-        const keys = Object.keys(val);
+        let keys;
+        try {
+          keys = Object.keys(val);
+        } catch (_) {
+          state.truncated = true;
+          return "[unreadable]";
+        }
         const out = {};
         let count = 0;
         for (let i = 0; i < keys.length; i++) {
           const k = keys[i];
-          const v = val[k];
+          let v;
+          try {
+            v = val[k];
+          } catch (_) {
+            state.truncated = true;
+            continue;
+          }
           if (v === undefined || typeof v === "function" || typeof v === "symbol") {
             continue;
           }
@@ -320,10 +373,13 @@ if (!globalThis[INSTALLED_KEY]) {
             state.truncated = true;
             break;
           }
-          out[boundString(k, state, 256)] = walk(v, depth + 1);
+          defineOwnData(out, boundString(k, state, 256), walk(v, depth + 1));
           count += 1;
         }
         return out;
+      } catch (_) {
+        state.truncated = true;
+        return "[unreadable]";
       } finally {
         seen.delete(val);
       }
@@ -388,7 +444,7 @@ if (!globalThis[INSTALLED_KEY]) {
       const candidate = String(candidates[i] || "").trim();
       if (!candidate) continue;
       try {
-        const raw = fs.readFileSync(candidate, "utf8");
+        const raw = readFileSync(candidate, "utf8");
         const lines = raw.split(/\r?\n/);
         for (let j = 0; j < lines.length; j++) {
           const line = lines[j].trim();
@@ -416,15 +472,14 @@ if (!globalThis[INSTALLED_KEY]) {
       }
       let line;
       if (HOOK_AUTH_TOKEN) {
-        const sig = crypto
-          .createHmac("sha256", HOOK_AUTH_TOKEN)
+        const sig = createHmac("sha256", HOOK_AUTH_TOKEN)
           .update(canonical, "utf8")
           .digest("hex");
         line = canonicalJson({ ...body, _alk_sig: sig }) + "\n";
       } else {
         line = canonical + "\n";
       }
-      fs.appendFileSync(TRACE_PATH, line, { encoding: "utf8", mode: 0o644 });
+      appendFileSync(TRACE_PATH, line, { encoding: "utf8", mode: 0o644 });
     } catch (_) {
       reportFailureOnce();
     }
@@ -498,7 +553,7 @@ if (!globalThis[INSTALLED_KEY]) {
       if (!dir) continue;
       const candidate = path.join(dir, file);
       try {
-        fs.accessSync(candidate, fs.constants.X_OK);
+        accessSync(candidate, fs.constants.X_OK);
       } catch (_) {
         continue;
       }
@@ -515,7 +570,17 @@ if (!globalThis[INSTALLED_KEY]) {
     if (!HOOK_AUTH_TOKEN) return false;
     const nodeOpts = childEnv && childEnv.NODE_OPTIONS;
     if (!nodeOptionsHasSelf(nodeOpts, SELF_FILE)) return false;
-    if (isFork) return true;
+    if (isFork) {
+      if (options && typeof options.execPath === "string" && options.execPath) {
+        const resolvedForkExec = resolveExecutablePath(options.execPath, childEnv && childEnv.PATH);
+        if (!resolvedForkExec) return false;
+        if (resolvedForkExec === SELF_EXEC) return true;
+        const forkBase = path.basename(options.execPath).toLowerCase();
+        const forkResolvedBase = path.basename(resolvedForkExec).toLowerCase();
+        return TOOLCHAIN_NAMES.has(forkBase) || TOOLCHAIN_NAMES.has(forkResolvedBase);
+      }
+      return true;
+    }
     const useShell = Boolean(options && options.shell);
     if (useShell) {
       if (!IS_PKG_MANAGER_LAUNCHER) return false;
@@ -556,6 +621,7 @@ if (!globalThis[INSTALLED_KEY]) {
     const orig = childProcess[methodName];
     if (typeof orig !== "function" || orig[PATCHED_KEY]) return;
     const wrapped = function (...rawArgs) {
+      let callArgs = rawArgs;
       try {
         if (HOOK_AUTH_TOKEN && rawArgs.length >= 1) {
           const file = rawArgs[0];
@@ -585,12 +651,13 @@ if (!globalThis[INSTALLED_KEY]) {
           if (optsIdx !== -1) {
             args[optsIdx] = withChildToken(file, args[optsIdx], isFork);
           }
-          return orig.apply(this, args);
+          callArgs = args;
         }
       } catch (_) {
         reportFailureOnce();
+        callArgs = rawArgs;
       }
-      return orig.apply(this, rawArgs);
+      return orig.apply(this, callArgs);
     };
     wrapped[PATCHED_KEY] = true;
     childProcess[methodName] = wrapped;
@@ -613,90 +680,172 @@ if (!globalThis[INSTALLED_KEY]) {
   const activeCall = new AsyncLocalStorage();
 
   function formatErrorString(err) {
-    if (!err) return "Tool call failed";
-    if (typeof err === "string") return err.slice(0, MAX_VALUE_CHARS);
-    const name = err.name ? String(err.name) : "Error";
-    const msg = err.message ? String(err.message) : String(err);
-    const text = msg.startsWith(name) ? msg : `${name}: ${msg}`;
-    return text.slice(0, MAX_VALUE_CHARS);
+    try {
+      if (!err) return "Tool call failed";
+      if (typeof err === "string") return err.slice(0, MAX_VALUE_CHARS);
+      const name = err.name ? safeToString(err.name, "Error") : "Error";
+      const msg = err.message
+        ? safeToString(err.message, "")
+        : safeToString(err, "Tool call failed");
+      const text = msg ? (msg.startsWith(name) ? msg : `${name}: ${msg}`) : name;
+      return text.slice(0, MAX_VALUE_CHARS);
+    } catch (_) {
+      return "Tool call failed";
+    }
   }
 
   function recordInvocation({ framework, name, rawArgs, callId, run }) {
-    if (activeCall.getStore()) {
-      return run();
+    let safeName = "tool";
+    let safeCallId = "";
+    let callExecutionId = "";
+    let normArgs = { value: {}, truncated: false };
+    let dedupKey = `${framework}:tool`;
+    let parentSet = null;
+    try {
+      safeName = safeToString(name || "tool", "tool") || "tool";
+      safeCallId = callId ? safeToString(callId, "") : "";
+      dedupKey = `${framework}:${safeName}`;
+      parentSet = activeCall.getStore() || null;
+      if (parentSet && parentSet.has(dedupKey)) {
+        return run();
+      }
+      callExecutionId = currentCallExecutionId();
+      normArgs = normalizeArguments(rawArgs);
+    } catch (_) {
+      reportFailureOnce();
     }
     const startMs = Date.now();
-    const callExecutionId = currentCallExecutionId();
-    const normArgs = normalizeArguments(rawArgs);
 
     const finalizeSuccess = (result) => {
-      const endMs = Date.now();
-      const boundOut = boundValue(result);
-      writeRecord({
-        at: Math.round(startMs) / 1000,
-        ended_at: Math.round(endMs) / 1000,
-        call_execution_id: callExecutionId,
-        call_id: callId ? String(callId) : "",
-        name: String(name || "tool"),
-        arguments: normArgs.value,
-        output: boundOut.value,
-        is_error: false,
-        error: "",
-        truncated: Boolean(normArgs.truncated || boundOut.truncated),
-        source: "alk_node_tool_trace",
-        framework,
-      });
+      try {
+        const endMs = Date.now();
+        const boundOut = boundValue(result);
+        writeRecord({
+          at: Math.round(startMs) / 1000,
+          ended_at: Math.round(endMs) / 1000,
+          call_execution_id: callExecutionId,
+          call_id: safeCallId,
+          name: safeName,
+          arguments: normArgs.value,
+          output: boundOut.value,
+          is_error: false,
+          error: "",
+          truncated: Boolean(normArgs.truncated || boundOut.truncated),
+          source: "alk_node_tool_trace",
+          framework,
+        });
+      } catch (_) {
+        reportFailureOnce();
+      }
       return result;
     };
 
     const finalizeError = (err) => {
-      const endMs = Date.now();
-      writeRecord({
-        at: Math.round(startMs) / 1000,
-        ended_at: Math.round(endMs) / 1000,
-        call_execution_id: callExecutionId,
-        call_id: callId ? String(callId) : "",
-        name: String(name || "tool"),
-        arguments: normArgs.value,
-        output: null,
-        is_error: true,
-        error: formatErrorString(err),
-        truncated: Boolean(normArgs.truncated),
-        source: "alk_node_tool_trace",
-        framework,
-      });
+      try {
+        const endMs = Date.now();
+        writeRecord({
+          at: Math.round(startMs) / 1000,
+          ended_at: Math.round(endMs) / 1000,
+          call_execution_id: callExecutionId,
+          call_id: safeCallId,
+          name: safeName,
+          arguments: normArgs.value,
+          output: null,
+          is_error: true,
+          error: formatErrorString(err),
+          truncated: Boolean(normArgs.truncated),
+          source: "alk_node_tool_trace",
+          framework,
+        });
+      } catch (_) {
+        reportFailureOnce();
+      }
       throw err;
     };
 
-    return activeCall.run(true, () => {
+    const nextSet = new Set(parentSet || []);
+    nextSet.add(dedupKey);
+    return activeCall.run(nextSet, () => {
       let out;
       try {
         out = run();
       } catch (err) {
         finalizeError(err);
       }
-      if (out && typeof out.then === "function") {
-        return out.then(finalizeSuccess, finalizeError);
+      let thenFn = null;
+      try {
+        if (out && (typeof out === "object" || typeof out === "function")) {
+          const maybeThen = out.then;
+          if (typeof maybeThen === "function") {
+            thenFn = maybeThen;
+          }
+        }
+      } catch (_) {
+        reportFailureOnce();
+        thenFn = null;
+      }
+      if (thenFn) {
+        return thenFn.call(out, finalizeSuccess, finalizeError);
       }
       return finalizeSuccess(out);
     });
   }
 
+  function setExportProp(mod, overrides, key, value) {
+    let mutated = false;
+    try {
+      mod[key] = value;
+      if (mod[key] === value) {
+        mutated = true;
+      }
+    } catch (_) {
+      mutated = false;
+    }
+    if (!mutated) {
+      overrides[key] = value;
+    }
+  }
+
+  function finalizePatchedModule(mod, overrides) {
+    const keys = Object.keys(overrides);
+    if (keys.length === 0) return mod;
+    const copy = Object.create(Object.getPrototypeOf(mod));
+    const descs = Object.getOwnPropertyDescriptors(mod);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      descs[k] = {
+        value: overrides[k],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      };
+    }
+    Object.defineProperties(copy, descs);
+    return copy;
+  }
+
   // --- Framework 1: LangChain.js / LangGraph.js -----------------------------------------
 
   function extractLangChainCall(instance, firstArg) {
-    let toolName = (instance && typeof instance.name === "string" && instance.name) || "";
+    let toolName = "";
     let rawArgs = firstArg;
     let callId = "";
-    if (
-      firstArg &&
-      typeof firstArg === "object" &&
-      firstArg.type === "tool_call" &&
-      "args" in firstArg
-    ) {
-      if (!toolName && typeof firstArg.name === "string") toolName = firstArg.name;
-      rawArgs = firstArg.args;
-      if (firstArg.id !== undefined && firstArg.id !== null) callId = String(firstArg.id);
+    try {
+      toolName = (instance && typeof instance.name === "string" && instance.name) || "";
+      if (
+        firstArg &&
+        typeof firstArg === "object" &&
+        firstArg.type === "tool_call" &&
+        "args" in firstArg
+      ) {
+        if (!toolName && typeof firstArg.name === "string") toolName = firstArg.name;
+        rawArgs = firstArg.args;
+        if (firstArg.id !== undefined && firstArg.id !== null) {
+          callId = safeToString(firstArg.id, "");
+        }
+      }
+    } catch (_) {
+      reportFailureOnce();
     }
     return { toolName: toolName || "tool", rawArgs, callId };
   }
@@ -723,14 +872,25 @@ if (!globalThis[INSTALLED_KEY]) {
 
   function patchLangChainModule(mod) {
     if (!mod || typeof mod !== "object") return mod;
+    const overrides = {};
     for (const clsName of ["StructuredTool", "Tool", "DynamicStructuredTool", "DynamicTool"]) {
-      const cls = mod[clsName];
+      let cls;
+      try {
+        cls = mod[clsName];
+      } catch (_) {
+        continue;
+      }
       if (typeof cls === "function" && cls.prototype) {
         patchLangChainToolTarget(cls.prototype);
       }
     }
-    if (typeof mod.tool === "function" && !mod.tool[PATCHED_KEY]) {
-      const origTool = mod.tool;
+    let origTool;
+    try {
+      origTool = mod.tool;
+    } catch (_) {
+      origTool = undefined;
+    }
+    if (typeof origTool === "function" && !origTool[PATCHED_KEY]) {
       const wrappedTool = function (...args) {
         const created = origTool.apply(this, args);
         if (created && typeof created === "object") {
@@ -739,13 +899,9 @@ if (!globalThis[INSTALLED_KEY]) {
         return created;
       };
       wrappedTool[PATCHED_KEY] = true;
-      try {
-        mod.tool = wrappedTool;
-      } catch (_) {
-        // frozen ESM namespace handled by ESM wrapper
-      }
+      setExportProp(mod, overrides, "tool", wrappedTool);
     }
-    return mod;
+    return finalizePatchedModule(mod, overrides);
   }
 
   // --- Framework 2: Vercel AI SDK (`ai`) ------------------------------------------------
@@ -761,14 +917,23 @@ if (!globalThis[INSTALLED_KEY]) {
         } else {
           const origExecute = def.execute;
           const wrappedExecute = function (...args) {
-            const opts = args.length > 1 ? args[1] : undefined;
-            const callId =
-              opts && typeof opts === "object" && opts.toolCallId
-                ? String(opts.toolCallId)
-                : "";
+            let callId = "";
+            let toolName = key;
+            try {
+              const opts = args.length > 1 ? args[1] : undefined;
+              callId =
+                opts && typeof opts === "object" && opts.toolCallId
+                  ? safeToString(opts.toolCallId, "")
+                  : "";
+              if (typeof def.name === "string" && def.name) {
+                toolName = def.name;
+              }
+            } catch (_) {
+              reportFailureOnce();
+            }
             return recordInvocation({
               framework: "vercel_ai",
-              name: (typeof def.name === "string" && def.name) || key,
+              name: toolName,
               rawArgs: args[0],
               callId,
               run: () => origExecute.apply(this, args),
@@ -787,11 +952,16 @@ if (!globalThis[INSTALLED_KEY]) {
   function wrapVercelFn(orig) {
     if (typeof orig !== "function" || orig[PATCHED_KEY]) return orig;
     const wrapped = function (options, ...rest) {
-      if (options && typeof options === "object" && options.tools && typeof options.tools === "object") {
-        const nextOptions = { ...options, tools: wrapVercelToolsMap(options.tools) };
-        return orig.call(this, nextOptions, ...rest);
+      let nextOptions = options;
+      try {
+        if (options && typeof options === "object" && options.tools && typeof options.tools === "object") {
+          nextOptions = { ...options, tools: wrapVercelToolsMap(options.tools) };
+        }
+      } catch (_) {
+        reportFailureOnce();
+        nextOptions = options;
       }
-      return orig.call(this, options, ...rest);
+      return orig.call(this, nextOptions, ...rest);
     };
     wrapped[PATCHED_KEY] = true;
     return wrapped;
@@ -814,28 +984,30 @@ if (!globalThis[INSTALLED_KEY]) {
 
   function patchVercelAiModule(mod) {
     if (!mod || typeof mod !== "object") return mod;
-    const out = Object.assign({}, mod);
-    if (typeof out.generateText === "function") {
-      out.generateText = wrapVercelFn(out.generateText);
+    const overrides = {};
+    for (const fnName of ["generateText", "streamText"]) {
+      let fn;
       try {
-        mod.generateText = out.generateText;
-      } catch (_) {}
-    }
-    if (typeof out.streamText === "function") {
-      out.streamText = wrapVercelFn(out.streamText);
-      try {
-        mod.streamText = out.streamText;
-      } catch (_) {}
-    }
-    for (const clsName of ["Experimental_Agent", "ToolLoopAgent"]) {
-      if (typeof out[clsName] === "function") {
-        out[clsName] = wrapVercelAgentClass(out[clsName]);
-        try {
-          mod[clsName] = out[clsName];
-        } catch (_) {}
+        fn = mod[fnName];
+      } catch (_) {
+        continue;
+      }
+      if (typeof fn === "function") {
+        setExportProp(mod, overrides, fnName, wrapVercelFn(fn));
       }
     }
-    return out;
+    for (const clsName of ["Experimental_Agent", "ToolLoopAgent"]) {
+      let cls;
+      try {
+        cls = mod[clsName];
+      } catch (_) {
+        continue;
+      }
+      if (typeof cls === "function") {
+        setExportProp(mod, overrides, clsName, wrapVercelAgentClass(cls));
+      }
+    }
+    return finalizePatchedModule(mod, overrides);
   }
 
   // --- Framework 3: OpenAI Agents JS (`@openai/agents`, `@openai/agents-core`) ----------
@@ -846,15 +1018,22 @@ if (!globalThis[INSTALLED_KEY]) {
     if (typeof origInvoke !== "function" || origInvoke[PATCHED_KEY]) return toolObj;
     const wrappedInvoke = function (...args) {
       // Signature: invoke(runContext, input, details?)
-      const rawInput = args.length >= 2 ? args[1] : args[0];
-      const details = args.length >= 3 ? args[2] : undefined;
-      const callId =
-        details && typeof details === "object" && details.toolCall && details.toolCall.callId
-          ? String(details.toolCall.callId)
-          : "";
+      let rawInput = args.length >= 2 ? args[1] : args[0];
+      let callId = "";
+      let toolName = "tool";
+      try {
+        const details = args.length >= 3 ? args[2] : undefined;
+        callId =
+          details && typeof details === "object" && details.toolCall && details.toolCall.callId
+            ? safeToString(details.toolCall.callId, "")
+            : "";
+        toolName = (this && typeof this.name === "string" && this.name) || toolObj.name || "tool";
+      } catch (_) {
+        reportFailureOnce();
+      }
       return recordInvocation({
         framework: "openai_agents_js",
-        name: (this && typeof this.name === "string" && this.name) || toolObj.name || "tool",
+        name: toolName,
         rawArgs: rawInput,
         callId,
         run: () => origInvoke.apply(this, args),
@@ -867,23 +1046,31 @@ if (!globalThis[INSTALLED_KEY]) {
 
   function patchOpenAiAgentsModule(mod) {
     if (!mod || typeof mod !== "object") return mod;
-    const out = Object.assign({}, mod);
-    if (typeof out.FunctionTool === "function" && out.FunctionTool.prototype) {
-      wrapOpenAiToolObject(out.FunctionTool.prototype);
+    const overrides = {};
+    let fnToolCls;
+    try {
+      fnToolCls = mod.FunctionTool;
+    } catch (_) {
+      fnToolCls = undefined;
     }
-    if (typeof out.tool === "function" && !out.tool[PATCHED_KEY]) {
-      const origTool = out.tool;
+    if (typeof fnToolCls === "function" && fnToolCls.prototype) {
+      wrapOpenAiToolObject(fnToolCls.prototype);
+    }
+    let origTool;
+    try {
+      origTool = mod.tool;
+    } catch (_) {
+      origTool = undefined;
+    }
+    if (typeof origTool === "function" && !origTool[PATCHED_KEY]) {
       const wrappedTool = function (...args) {
         const created = origTool.apply(this, args);
         return wrapOpenAiToolObject(created);
       };
       wrappedTool[PATCHED_KEY] = true;
-      out.tool = wrappedTool;
-      try {
-        mod.tool = wrappedTool;
-      } catch (_) {}
+      setExportProp(mod, overrides, "tool", wrappedTool);
     }
-    return out;
+    return finalizePatchedModule(mod, overrides);
   }
 
   // --- Framework 4: Mastra JS (`@mastra/core/tools`, `@mastra/core`) --------------------
@@ -893,16 +1080,24 @@ if (!globalThis[INSTALLED_KEY]) {
     const origExecute = toolObj.execute;
     if (typeof origExecute !== "function" || origExecute[PATCHED_KEY]) return toolObj;
     const wrappedExecute = function (...args) {
-      const first = args[0];
-      const rawArgs =
-        first && typeof first === "object" && "context" in first && isPlainObject(first.context)
-          ? first.context
-          : first;
-      const toolName =
-        (this && (this.id || this.name)) || toolObj.id || toolObj.name || "tool";
+      let rawArgs = args[0];
+      let toolName = "tool";
+      try {
+        const first = args[0];
+        rawArgs =
+          first && typeof first === "object" && "context" in first && isPlainObject(first.context)
+            ? first.context
+            : first;
+        toolName = safeToString(
+          (this && (this.id || this.name)) || toolObj.id || toolObj.name || "tool",
+          "tool",
+        );
+      } catch (_) {
+        reportFailureOnce();
+      }
       return recordInvocation({
         framework: "mastra_js",
-        name: String(toolName),
+        name: toolName,
         rawArgs,
         callId: "",
         run: () => origExecute.apply(this, args),
@@ -915,23 +1110,31 @@ if (!globalThis[INSTALLED_KEY]) {
 
   function patchMastraModule(mod) {
     if (!mod || typeof mod !== "object") return mod;
-    const out = Object.assign({}, mod);
-    if (typeof out.Tool === "function" && out.Tool.prototype) {
-      wrapMastraToolObject(out.Tool.prototype);
+    const overrides = {};
+    let toolCls;
+    try {
+      toolCls = mod.Tool;
+    } catch (_) {
+      toolCls = undefined;
     }
-    if (typeof out.createTool === "function" && !out.createTool[PATCHED_KEY]) {
-      const origCreate = out.createTool;
+    if (typeof toolCls === "function" && toolCls.prototype) {
+      wrapMastraToolObject(toolCls.prototype);
+    }
+    let origCreate;
+    try {
+      origCreate = mod.createTool;
+    } catch (_) {
+      origCreate = undefined;
+    }
+    if (typeof origCreate === "function" && !origCreate[PATCHED_KEY]) {
       const wrappedCreate = function (...args) {
         const created = origCreate.apply(this, args);
         return wrapMastraToolObject(created);
       };
       wrappedCreate[PATCHED_KEY] = true;
-      out.createTool = wrappedCreate;
-      try {
-        mod.createTool = wrappedCreate;
-      } catch (_) {}
+      setExportProp(mod, overrides, "createTool", wrappedCreate);
     }
-    return out;
+    return finalizePatchedModule(mod, overrides);
   }
 
   // --- Framework 5: MCP Client JS (`@modelcontextprotocol/sdk/client*`) -----------------
@@ -943,14 +1146,20 @@ if (!globalThis[INSTALLED_KEY]) {
       const origCallTool = ClientCls.prototype.callTool;
       if (typeof origCallTool === "function" && !origCallTool[PATCHED_KEY]) {
         const wrappedCallTool = function (params, ...rest) {
-          const toolName =
-            params && typeof params === "object" && typeof params.name === "string"
-              ? params.name
-              : "mcp_tool";
-          const rawArgs =
-            params && typeof params === "object" && "arguments" in params
-              ? params.arguments
-              : {};
+          let toolName = "mcp_tool";
+          let rawArgs = {};
+          try {
+            toolName =
+              params && typeof params === "object" && typeof params.name === "string"
+                ? params.name
+                : "mcp_tool";
+            rawArgs =
+              params && typeof params === "object" && "arguments" in params
+                ? params.arguments
+                : {};
+          } catch (_) {
+            reportFailureOnce();
+          }
           return recordInvocation({
             framework: "mcp_client_js",
             name: toolName,
@@ -1047,15 +1256,7 @@ if (!globalThis[INSTALLED_KEY]) {
 
   if (typeof nodeModule.register === "function") {
     const esmLoaderSource = [
-      "function familyForSpecifier(spec) {",
-      "  if (typeof spec !== 'string' || !spec) return null;",
-      "  if (spec === '@langchain/core/tools' || spec === '@langchain/core' || spec.startsWith('@langchain/core/tools/') || spec === 'langchain/tools' || spec === 'langchain') return 'langchain';",
-      "  if (spec === 'ai') return 'vercel_ai';",
-      "  if (spec === '@openai/agents' || spec === '@openai/agents-core') return 'openai_agents';",
-      "  if (spec === '@mastra/core/tools' || spec === '@mastra/core') return 'mastra';",
-      "  if (spec === '@modelcontextprotocol/sdk/client/index.js' || spec === '@modelcontextprotocol/sdk/client' || spec === '@modelcontextprotocol/sdk/client/index') return 'mcp_client';",
-      "  return null;",
-      "}",
+      familyForSpecifier.toString(),
       "export async function resolve(specifier, context, nextResolve) {",
       "  if (typeof specifier === 'string' && specifier.includes('__alk_tt_raw__=1')) {",
       "    return nextResolve(specifier, context);",
@@ -1118,6 +1319,7 @@ if (!globalThis[INSTALLED_KEY]) {
     }
   }
 
+  const patchedCjsCache = new WeakMap();
   const originalLoad = nodeModule._load;
   if (typeof originalLoad === "function" && !originalLoad[PATCHED_KEY]) {
     const wrappedLoad = function _load(request, parent, isMain) {
@@ -1128,7 +1330,13 @@ if (!globalThis[INSTALLED_KEY]) {
             familyForSpecifier(request) ||
             (path.isAbsolute(request) ? familyForResolvedPath(request) : null);
           if (fam) {
-            patchByFamily(fam, exported);
+            const cached = patchedCjsCache.get(exported);
+            if (cached) return cached;
+            const patched = patchByFamily(fam, exported);
+            if (patched && patched !== exported) {
+              patchedCjsCache.set(exported, patched);
+              return patched;
+            }
           }
         }
       } catch (_) {

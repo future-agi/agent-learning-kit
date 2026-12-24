@@ -1516,14 +1516,14 @@ def test_surface_agent_call_runner_loads_reference_image_slugged_and_caps_size(
 
     # Unreadable file raises OSError when fail_open=False and returns None when fail_open=True.
     ref_path = slug_dir / "ref.png"
-    original_read_bytes = Path.read_bytes
+    original_open = Path.open
 
-    def _fail_read(self: Path) -> bytes:
+    def _fail_open(self: Path, *args: Any, **kwargs: Any) -> Any:
         if self == ref_path.resolve():
             raise PermissionError("denied")
-        return original_read_bytes(self)
+        return original_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", _fail_read)
+    monkeypatch.setattr(Path, "open", _fail_open)
     assert (
         load_surface_reference_png(
             scenarios_dir,

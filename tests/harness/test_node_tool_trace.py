@@ -582,3 +582,191 @@ def test_process_runtime_stages_node_tool_trace_hook_and_node_options(
     assert env.get("ALK_CALL_EXECUTION_FILE") == str(world_dir.parent / pr.SIMULATION_CALL_FILE)
     assert env.get("ALK_HOOK_AUTH_TOKEN")
     assert pr._read_hook_auth_token(world_dir) == env["ALK_HOOK_AUTH_TOKEN"]
+
+
+def test_exec_file_sync_failure_runs_once_and_preserves_error(tmp_path: Path) -> None:
+    """Opus Audit P0-1: failing execFileSync must never re-run the child process a second time."""
+    trace_path = tmp_path / "agent-tool-calls.jsonl"
+    call_file = tmp_path / "simulation_call_execution_id"
+    call_file.write_text("call-exec-p0-1\n", encoding="utf-8")
+    marker_file = tmp_path / "runs.txt"
+    token = secrets.token_hex(32)
+    script = tmp_path / "exec_fail.cjs"
+    script.write_text(
+        "const cp = require('node:child_process');\n"
+        f"const marker = {str(marker_file)!r};\n"
+        "let caught = null;\n"
+        "try {\n"
+        "  cp.execFileSync('/bin/sh', ['-c', `echo x >> \"${marker}\"; exit 7`]);\n"
+        "} catch (err) {\n"
+        "  caught = err;\n"
+        "}\n"
+        "if (!caught || caught.status !== 7) {\n"
+        "  console.error('expected status 7, got:', caught && caught.status);\n"
+        "  process.exit(2);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    proc = _run_node(
+        script,
+        cwd=tmp_path,
+        trace_path=trace_path,
+        hook_token=token,
+        call_file=call_file,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert marker_file.read_text(encoding="utf-8").splitlines() == ["x"]
+
+
+def test_hook_serialization_errors_never_corrupt_user_result_or_error(tmp_path: Path) -> None:
+    """Opus Audit P1-1: throwing getters, revoked Proxies, and Object.create(null) errors must
+    never replace the tool's return value or thrown error (both sync and async)."""
+    _write_mock_node_packages(tmp_path, esm=False)
+    trace_path = tmp_path / "agent-tool-calls.jsonl"
+    call_file = tmp_path / "simulation_call_execution_id"
+    call_file.write_text("call-exec-p1-1\n", encoding="utf-8")
+    token = secrets.token_hex(32)
+    script = tmp_path / "edge_values.cjs"
+    script.write_text(
+        "const { StructuredTool } = require('@langchain/core/tools');\n"
+        "const { createTool } = require('@mastra/core/tools');\n"
+        "(async () => {\n"
+        "  // 1. Sync & async throwing getter result\n"
+        "  const badGetter = { ok: true };\n"
+        "  Object.defineProperty(badGetter, 'boom', {\n"
+        "    enumerable: true,\n"
+        "    get() { throw new Error('getter_exploded'); },\n"
+        "  });\n"
+        "  const syncTool = createTool({ id: 'sync_getter', execute: () => badGetter });\n"
+        "  const syncRes = syncTool.execute({ context: { a: 1 } });\n"
+        "  if (syncRes !== badGetter) throw new Error('sync result mutated');\n"
+        "\n"
+        "  const asyncTool = new StructuredTool('async_getter', async () => badGetter);\n"
+        "  const asyncRes = await asyncTool.invoke({ a: 2 });\n"
+        "  if (asyncRes !== badGetter) throw new Error('async result mutated');\n"
+        "\n"
+        "  // 2. Revoked Proxy result (sync direct + async nested in object)\n"
+        "  const { proxy, revoke } = Proxy.revocable({ secret: 1 }, {});\n"
+        "  revoke();\n"
+        "  const syncProxyTool = createTool({ id: 'revoked_proxy_sync', execute: () => proxy });\n"
+        "  const syncProxyRes = syncProxyTool.execute({ context: { a: 3 } });\n"
+        "  if (syncProxyRes !== proxy) throw new Error('sync revoked proxy result mutated');\n"
+        "  const proxyBox = { draft: proxy };\n"
+        "  const asyncProxyTool = new StructuredTool('revoked_proxy_async', async () => proxyBox);\n"
+        "  const asyncProxyRes = await asyncProxyTool.invoke({ a: 3 });\n"
+        "  if (asyncProxyRes !== proxyBox) throw new Error('async revoked proxy result mutated');\n"
+        "\n"
+        "  // 3. Throwing Object.create(null) (where String(err) throws TypeError)\n"
+        "  const nullProtoErr = Object.create(null);\n"
+        "  const errTool = new StructuredTool('null_proto_err', async () => { throw nullProtoErr; });\n"
+        "  let caught = null;\n"
+        "  try { await errTool.invoke({ a: 4 }); } catch (e) { caught = e; }\n"
+        "  if (caught !== nullProtoErr) throw new Error('null-proto error replaced');\n"
+        "\n"
+        "  // 4. Nested tool call to a DIFFERENT tool is still recorded (P2-7)\n"
+        "  const inner = new StructuredTool('inner_tool', async (x) => ({ got: x }));\n"
+        "  const outer = new StructuredTool('outer_tool', async (x) => inner.invoke({ nested: x }));\n"
+        "  await outer.invoke({ top: 1 });\n"
+        "})().catch((err) => { console.error(err); process.exit(1); });\n",
+        encoding="utf-8",
+    )
+    proc = _run_node(
+        script,
+        cwd=tmp_path,
+        trace_path=trace_path,
+        hook_token=token,
+        call_file=call_file,
+    )
+    assert proc.returncode == 0, proc.stderr
+    runtime = _make_fake_runtime(trace_path, token, call_execution_id="call-exec-p1-1")
+    calls, _ = call_runner._read_file_tool_calls(runtime, strict=True)
+    names = [c.name for c in calls]
+    assert "sync_getter" in names
+    assert "async_getter" in names
+    assert "revoked_proxy_sync" in names
+    assert "revoked_proxy_async" in names
+    assert "null_proto_err" in names
+    assert "outer_tool" in names
+    assert "inner_tool" in names
+    err_calls = [c for c in calls if c.name == "null_proto_err"]
+    assert len(err_calls) == 1 and err_calls[0].ok is False
+
+
+def test_cjs_getter_only_exports_capture_vercel_openai_mastra_and_langchain(
+    tmp_path: Path,
+) -> None:
+    """Opus Audit P1-2: tsup/esbuild/tsc CJS bundles define getter-only exports; Module._load
+    must return and cache the patched copy so calls are captured."""
+    nm = tmp_path / "node_modules"
+    # Vercel AI SDK with getter-only non-writable export (esbuild/tsup __export shape)
+    ai_dir = nm / "ai"
+    ai_dir.mkdir(parents=True)
+    (ai_dir / "package.json").write_text(json.dumps({"name": "ai", "main": "index.js"}))
+    (ai_dir / "index.js").write_text(
+        "'use strict';\n"
+        "Object.defineProperty(exports, '__esModule', { value: true });\n"
+        "async function generateText(opts) {\n"
+        "  const res = await opts.tools.lookup.execute({ id: '42' }, { toolCallId: 'tc_cjs_1' });\n"
+        "  return { text: JSON.stringify(res) };\n"
+        "}\n"
+        "Object.defineProperty(exports, 'generateText', { enumerable: true, get: () => generateText });\n",
+        encoding="utf-8",
+    )
+    # OpenAI Agents JS with getter-only tool export
+    oa_dir = nm / "@openai" / "agents"
+    oa_dir.mkdir(parents=True)
+    (oa_dir / "package.json").write_text(json.dumps({"name": "@openai/agents", "main": "index.js"}))
+    (oa_dir / "index.js").write_text(
+        "'use strict';\n"
+        "function tool(spec) {\n"
+        "  return { name: spec.name, invoke: async (_ctx, inp) => spec.execute(inp) };\n"
+        "}\n"
+        "Object.defineProperty(exports, 'tool', { enumerable: true, get: () => tool });\n",
+        encoding="utf-8",
+    )
+    # Mastra JS with getter-only createTool export
+    ms_dir = nm / "@mastra" / "core"
+    ms_dir.mkdir(parents=True)
+    (ms_dir / "package.json").write_text(json.dumps({"name": "@mastra/core", "main": "index.js"}))
+    (ms_dir / "index.js").write_text(
+        "'use strict';\n"
+        "function createTool(spec) { return { id: spec.id, execute: spec.execute }; }\n"
+        "Object.defineProperty(exports, 'createTool', { enumerable: true, get: () => createTool });\n",
+        encoding="utf-8",
+    )
+
+    trace_path = tmp_path / "agent-tool-calls.jsonl"
+    call_file = tmp_path / "simulation_call_execution_id"
+    call_file.write_text("call-exec-p1-2\n", encoding="utf-8")
+    token = secrets.token_hex(32)
+    script = tmp_path / "getter_cjs.cjs"
+    script.write_text(
+        "const ai = require('ai');\n"
+        "const ai2 = require('ai');\n"
+        "if (ai !== ai2) throw new Error('expected cached patched CJS module identity');\n"
+        "const oa = require('@openai/agents');\n"
+        "const ms = require('@mastra/core');\n"
+        "(async () => {\n"
+        "  await ai.generateText({ tools: { lookup: { execute: async (a) => ({ found: a.id }) } } });\n"
+        "  const t1 = oa.tool({ name: 'oa_getter_tool', execute: async (a) => ({ ok: a }) });\n"
+        "  await t1.invoke({}, { q: 'hi' });\n"
+        "  const t2 = ms.createTool({ id: 'ms_getter_tool', execute: async (ctx) => ({ res: ctx.context }) });\n"
+        "  await t2.execute({ context: { k: 'v' } });\n"
+        "})().catch((err) => { console.error(err); process.exit(1); });\n",
+        encoding="utf-8",
+    )
+    proc = _run_node(
+        script,
+        cwd=tmp_path,
+        trace_path=trace_path,
+        hook_token=token,
+        call_file=call_file,
+    )
+    assert proc.returncode == 0, proc.stderr
+    runtime = _make_fake_runtime(trace_path, token, call_execution_id="call-exec-p1-2")
+    calls, _ = call_runner._read_file_tool_calls(runtime, strict=True)
+    by_name = {c.name: c for c in calls}
+    assert set(by_name) == {"lookup", "oa_getter_tool", "ms_getter_tool"}
+    assert by_name["lookup"].arguments == {"id": "42"}
+    assert by_name["oa_getter_tool"].arguments == {"q": "hi"}
+    assert by_name["ms_getter_tool"].arguments == {"k": "v"}

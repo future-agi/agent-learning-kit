@@ -122,16 +122,18 @@ def load_surface_reference_png(
             return False, None
         try:
             if max_bytes is not None:
-                size = target.stat().st_size
-                if size > max_bytes:
+                with target.open("rb") as fh:
+                    data = fh.read(max_bytes + 1)
+                if len(data) > max_bytes:
                     msg = (
                         f"reference_image {cleaned!r} exceeds max_bytes "
-                        f"({size} > {max_bytes})"
+                        f"(>{max_bytes})"
                     )
                     if fail_open:
                         logger.warning("%s; skipping", msg)
                         return True, None
                     raise OSError(msg)
+                return True, data
             return True, target.read_bytes()
         except OSError:
             if fail_open:

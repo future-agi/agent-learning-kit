@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -7107,6 +7107,37 @@ def test_adk_briefing_surfaces_synthesized_interface_and_prompt_includes_gradio_
     assert "SYNTHESIZED FRAMEWORK SERVER INTERFACE" in captured["briefing"]
     assert '"/run_sse"' in captured["briefing"]
     assert '"content.parts.text"' in captured["briefing"]
+    assert '"include_tools": false' in captured["briefing"]
+
+    # Round-trip regression test (Opus Audit P1-3): parse the exact JSON emitted inside
+    # SYNTHESIZED FRAMEWORK SERVER INTERFACE, change only response_path, validate as a
+    # RuntimeInterface, and verify validate_runtime_plan_patch ACCEPTS it (proving no hidden
+    # field like include_tools=False is omitted and re-triggers the Bug #23 lockout).
+    marker = "SYNTHESIZED FRAMEWORK SERVER INTERFACE"
+    after_marker = captured["briefing"].split(marker, 1)[1]
+    json_start = after_marker.index("{")
+    raw_iface_json, _ = json.JSONDecoder().raw_decode(after_marker, json_start)
+    assert raw_iface_json["include_tools"] is False
+    raw_iface_json["response_path"] = "content.parts.0.text"
+    repaired_iface = RuntimeInterface.model_validate(raw_iface_json)
+    assert repaired_iface.include_tools is False
+    updated = validate_runtime_plan_patch(
+        tmp_path,
+        adk_contract,
+        RuntimePlanPatch(
+            base_contract_hash=_contract_hash(adk_contract),
+            runtime=adk_contract.runtime.model_copy(update={"interface": repaired_iface}),
+            evidence_paths=("support_agent/agent.py",),
+            diagnostic_codes=("chat_ingress_failed",),
+            summary="Update ADK response_path from synthesized interface briefing.",
+        ),
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert updated.runtime is not None and updated.runtime.interface is not None
+    assert updated.runtime.interface.response_path == "content.parts.0.text"
+    assert updated.runtime.interface.include_tools is False
+
     # Bug #20 P2-4 + Bug #11 guidance in chat_ingress_failed prompt.
     assert "GradioUI" in captured["prompt"]
     assert "otherwise stop without submitting a patch" in captured["prompt"]
