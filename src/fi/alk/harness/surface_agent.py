@@ -264,6 +264,7 @@ async def run_surface_episode(
 
             turn_results: list[dict[str, Any]] = []
             budget_hit = False
+            terminated_by_action = False
             for tool_name, tool_args in turn.actions:
                 if steps_taken >= max_steps:
                     status = "step_budget_exhausted"
@@ -303,6 +304,14 @@ async def run_surface_episode(
                             "result": result,
                         }
                     )
+                    action_ok = not (
+                        isinstance(result, Mapping) and result.get("ok") is False
+                    )
+                    if (tool_name == "desktop_terminate" and action_ok) or (
+                        isinstance(result, Mapping)
+                        and result.get("terminated") is True
+                    ):
+                        terminated_by_action = True
                 except (TimeoutError, asyncio.TimeoutError):
                     status = "deadline_exceeded"
                     budget_hit = True
@@ -331,8 +340,14 @@ async def run_surface_episode(
                     )
                 turn_results.append(entry_res)
                 steps_taken += 1
+                if terminated_by_action:
+                    status = "completed"
+                    break
 
             last_results = turn_results
+            if terminated_by_action:
+                status = "completed"
+                break
             if budget_hit:
                 break
             if turn.done:
