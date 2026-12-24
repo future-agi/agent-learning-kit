@@ -5027,7 +5027,7 @@ def scenario_tools(
     kept[:] = unique
     used.update(one.scenario_key for one in kept)
     as_loaded = {one.scenario_key: one.model_dump(mode="json") for one in kept}
-    # A suite that held cases when the session opened: adding to it is dealt even with no grid declared.
+    # A suite that held cases when the session opened: a plain Add (no asked_for) to it is dealt with no grid.
     reopened = bool(kept)
 
     def asked_count() -> int:

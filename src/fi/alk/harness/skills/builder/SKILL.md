@@ -192,7 +192,7 @@ what the gates check. Then:
   When the person asks for a level of an axis (no
   background noise, only one kind of caller), pass it in `aim_for`'s `asked_for` so it is not held to
   its usual share. Such an Add is not dealt in rounds: `submit_scenario` asks for no deal, so brief its writers
-  yourself.
+  yourself. Where `suite_progress` deals nothing, do the same, without declaring a grid.
 - **Delete**: resolve numbers, a range or a description to names with `find_scenarios` (filters find
   "everything with accent X"), then `drop_scenarios`.
 - **Restore one that was removed.** Any request to bring back, restore or undo the removal of a case, or

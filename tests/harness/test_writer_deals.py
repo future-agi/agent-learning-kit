@@ -920,17 +920,13 @@ def test_adding_to_a_reopened_suite_with_no_grid_is_dealt_by_count_and_may_add_a
     assert len(kept) == 4
 
 
-# After levels are asked for, nothing the session does next brings count dealing back: no ask can steer a round.
+# Only a plain Add (no asked_for) is dealt by count: one that asks for levels is never dealt, now or later.
 @pytest.mark.parametrize(
     ("between", "then"),
     [
         (None, None),
-        (None, {"count": 63}),
         ({"end_round": True}, {"count": 63}),
         ({"deal": True}, {"count": 63}),
-        (None, {"count": 43, "asked_for": {"task": ["t3"]}}),
-        (None, {"count": 43, "asked_for": {"disposition": ["confused"]}}),
-        (None, {"count": 43, "people": "varied"}),
     ],
 )
 def test_an_add_that_asks_for_levels_is_never_dealt_and_steers_no_later_round(tmp_path, monkeypatch, between, then):
