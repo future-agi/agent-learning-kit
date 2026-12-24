@@ -988,6 +988,15 @@ class HTTPAgentWrapper(AgentWrapper):
                             self._record_stream_trace(complete, state="complete")
                             self._response_text = ""
                             return status, list(complete.payloads), complete
+                    stream_error = _streamed_error_text(
+                        _StreamedEvents(reducer.payloads[-1:])
+                    )
+                    if stream_error:
+                        self._response_text = reducer.text[:4096]
+                        self._record_incomplete_stream(
+                            decoder, reducer, reason="sse_application"
+                        )
+                        raise _streamed_error_failure(status, stream_error)
                     raise reducer.incomplete(bytes_received=decoder.bytes_received)
         except asyncio.CancelledError:
             self._response_text = reducer.text[:4096]
@@ -2216,14 +2225,17 @@ class HTTPAgentWrapper(AgentWrapper):
                     selected = _select_response_value(
                         payload, self.response_path, text=True
                     )
-                except ValueError:
-                    if not self.refusal_path:
-                        raise
+                except ValueError as exc:
                     refusal = _select_refusal_text(
                         evidence_payload if evidence_payload is not None else payload,
                         self.refusal_path,
                     )
                     if not refusal:
+                        stream_error = _streamed_error_text(payload)
+                        if stream_error:
+                            raise _streamed_error_failure(
+                                self._response_status, stream_error
+                            ) from exc
                         raise
                     selected = refusal
             if isinstance(selected, Mapping):
@@ -2453,6 +2465,32 @@ def _streamed_text(pieces: list[str]) -> str:
     ):
         return pieces[-1]
     return "".join(pieces)
+
+
+def _streamed_error_text(payload: Any) -> str:
+    if not isinstance(payload, _StreamedEvents):
+        return ""
+    for event in reversed(payload):
+        if not isinstance(event, Mapping):
+            continue
+        if event.get("error"):
+            return _response_error_text(event)
+        text = ": ".join(
+            _content_text(event[key])
+            for key in ("errorCode", "errorMessage")
+            if event.get(key)
+        )
+        if text:
+            return text
+    return ""
+
+
+def _streamed_error_failure(status: int, stream_error: str) -> _ResponseFailure:
+    return _ResponseFailure(
+        "application",
+        status,
+        f"agent streamed an error instead of a reply: {stream_error}",
+    )
 
 
 def _decode_json_or_sse(text: str) -> Any:
