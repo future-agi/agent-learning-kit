@@ -187,11 +187,12 @@ what the gates check. Then:
 - **Add**: `aim_for` the new total first, then hand the new ones to `scenario_writer`
   sub-agents, even when it is one scenario: brief them as plan-suite section 7 says (you choose how many writers,
   one writer per `suite_progress` deal, all in one message). Write a new one in this session only
-  where it has no `scenario_writer` to brief; if `submit_scenario` then asks for a deal, call `suite_progress`
-  with `deal: false` first. When a writer returns with cases unwritten, hand those to a new writer at once.
+  where it has no `scenario_writer` to brief, as that section says. When a writer returns with cases unwritten, hand
+  those to a new writer at once.
   When the person asks for a level of an axis (no
   background noise, only one kind of caller), pass it in `aim_for`'s `asked_for` so it is not held to
-  its usual share.
+  its usual share. Such an Add is not dealt in rounds: `submit_scenario` asks for no deal, so brief its writers
+  yourself. Where `suite_progress` deals nothing, do the same, without declaring a grid.
 - **Delete**: resolve numbers, a range or a description to names with `find_scenarios` (filters find
   "everything with accent X"), then `drop_scenarios`.
 - **Restore one that was removed.** Any request to bring back, restore or undo the removal of a case, or
