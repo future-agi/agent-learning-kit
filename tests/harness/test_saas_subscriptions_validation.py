@@ -1230,43 +1230,18 @@ def test_a_slack_post_replays_with_its_key_and_posts_once(built: Path) -> None:
         world.close()
 
 
-def _example_ids(text: str) -> list[str]:
-    """Every id-shaped value (it holds a digit) a description offers after "e.g.", "for example" or "such as", up to
-    the end of that sentence: "e.g. T01 or T02" offers both."""
-    offered = []
-    for clause in re.findall(r"(?:e\.g\.,?|for example,?|such as)\s+([^.;)]*(?:\.[^\s.;)][^.;)]*)*)", text, flags=re.I):
-        offered += [word for word in re.findall(r"[A-Za-z0-9_@-]+(?:\.[A-Za-z0-9_@-]+)*", clause) if re.search(r"\d", word)]
-    return offered
+def test_no_tool_description_names_a_seeded_id():
+    """No tool description names an id the seeded world holds: a model copies it and the desk refuses the call."""
+    seeded = set(re.findall(r"'([^'\s]+)'", (HERE / "world.sql").read_text(encoding="utf-8")))
 
-
-def test_example_ids_reads_every_phrasing():
-    assert _example_ids("Tenant id, e.g. T01") == ["T01"]
-    assert _example_ids("A user (for example U01_ADMIN or U02_MEMBER, never a name).") == ["U01_ADMIN", "U02_MEMBER"]
-    assert _example_ids("Invoice ids such as inv_09_addon, inv_02_curr; never guess.") == ["inv_09_addon", "inv_02_curr"]
-    assert _example_ids("Timestamp, e.g. \"1234567890.123456\".") == ["1234567890.123456"]
-    assert _example_ids("System IDs such as INBOX, UNREAD.") == []
-    assert _example_ids("The id the person gave; never guess one.") == []
-
-
-def test_tool_schemas_never_offer_a_seeded_id_as_an_example():
-    """A model copies an id a schema gives as an example. `actor_id` said "e.g. U01_ADMIN": in round-2 training
-    (24 Dec) 802 calls carried that id and 781 were refused, the person signed in being someone else. No
-    description at any depth of any tool may give, as an example, an id the seeded world holds."""
-    here = Path(environments.__file__).parent / "saas_subscriptions"
-    world = (here / "world.sql").read_text(encoding="utf-8")
-    offered = []
-
-    def walk(tool, node, path):
+    def descriptions(node):
         if isinstance(node, dict):
-            text = node.get("description")
-            if isinstance(text, str):
-                offered.extend((tool, path, example) for example in _example_ids(text) if f"'{example}'" in world)
-            for key, value in node.items():
-                walk(tool, value, f"{path}.{key}" if path else key)
-        elif isinstance(node, list):
-            for value in node:
-                walk(tool, value, path)
+            yield from (value for key, value in node.items() if key == "description" and isinstance(value, str))
+            node = list(node.values())
+        for one in node if isinstance(node, list) else ():
+            yield from descriptions(one)
 
-    for tool in json.loads((here / "tools.json").read_text(encoding="utf-8")):
-        walk(tool["name"], tool, "")
-    assert offered == []
+    tools = json.loads((HERE / "tools.json").read_text(encoding="utf-8"))
+    words = [word.strip(".") for text in descriptions(tools) for word in re.findall(r"[\w@.-]+", text)]
+    # An id holds a digit; plain words ("user", "active") are seeded values too and are fine to say.
+    assert [word for word in words if word in seeded and any(c.isdigit() for c in word)] == []
