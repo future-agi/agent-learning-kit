@@ -3443,6 +3443,7 @@ async def validate_once(
                 suite = scenarios if suite is None else suite
                 failures: list[str] = []
                 diagnostics: list = []
+                carried_failures: list[tuple[str, Any]] = []
 
                 async def lane(own, against):
                     for scenario in own:
@@ -3456,8 +3457,11 @@ async def validate_once(
                                 for name in exc.names
                             ]
                         except RuntimeValidationError as exc:
-                            failures.append(str(exc))
+                            text = str(exc)
+                            failures.append(text)
                             diagnostics.extend(exc.diagnostics)
+                            if exc.failure is not None:
+                                carried_failures.append((text, exc.failure))
                         else:
                             cleared.append(scenario)
 
@@ -3469,8 +3473,52 @@ async def validate_once(
                     )
                 )
                 if failures:
+                    combined_message = "\n".join(sorted(failures))
+                    aggregated_failure = None
+                    if carried_failures:
+                        from .job import FailureDomain
+
+                        ordered = sorted(
+                            carried_failures,
+                            key=lambda item: (
+                                0 if item[1].domain is not FailureDomain.AGENT else 1,
+                                item[0],
+                            ),
+                        )
+                        representative = ordered[0][1]
+                        if len(carried_failures) > 1:
+                            scenario_keys: set[str] = set()
+                            for _, item_failure in carried_failures:
+                                details = getattr(item_failure, "details", None) or {}
+                                key = details.get("scenario_key")
+                                if isinstance(key, str) and key:
+                                    scenario_keys.add(key)
+                                keys = details.get("scenario_keys")
+                                if isinstance(keys, (list, tuple, set)):
+                                    scenario_keys.update(
+                                        k for k in keys if isinstance(k, str) and k
+                                    )
+                            merged_details = {
+                                "scenario_keys": sorted(scenario_keys),
+                                "phase": (
+                                    getattr(representative, "details", None) or {}
+                                ).get("phase"),
+                            }
+                        else:
+                            merged_details = dict(
+                                getattr(representative, "details", None) or {}
+                            )
+                        aggregated_failure = representative.model_copy(
+                            update={
+                                "message": combined_message[:2000],
+                                "details": merged_details,
+                            }
+                        )
                     raise RuntimeValidationError(
-                        phase, "\n".join(sorted(failures)), diagnostics=diagnostics
+                        phase,
+                        combined_message,
+                        diagnostics=diagnostics,
+                        failure=aggregated_failure,
                     )
 
             async def check_setup(scenario, invariants, against=None):
@@ -3573,24 +3621,26 @@ async def validate_once(
                             domain = FailureDomain(result.failure.domain)
                         except ValueError:
                             domain = FailureDomain.HARNESS
-                        try:
-                            diagnostics = (
-                                HarnessDiagnostic.create(
-                                    stage=HarnessStage.BUILDING_ENVIRONMENT,
-                                    component="runtime_validation",
-                                    code=result.failure.code,
-                                    message=detail,
-                                ),
-                            )
-                        except ValueError:
-                            diagnostics = ()
+                        diag_code = (
+                            "generated_setup_invalid"
+                            if name == "setup"
+                            else "ready_condition_invalid"
+                        )
+                        diagnostics = (
+                            HarnessDiagnostic.create(
+                                stage=HarnessStage.VALIDATING_SCENARIOS,
+                                component="runtime_validation",
+                                code=diag_code,
+                                message=detail,
+                            ),
+                        )
                         raise RuntimeValidationError(
                             phase,
                             detail,
                             diagnostics=diagnostics,
                             failure=HarnessFailure(
                                 domain=domain,
-                                stage=HarnessStage.BUILDING_ENVIRONMENT,
+                                stage=HarnessStage.VALIDATING_SCENARIOS,
                                 code=result.failure.code,
                                 message=detail,
                                 retryable=False,
@@ -3645,9 +3695,34 @@ async def validate_once(
                     if name == "ready":
                         verdict = _classify_ready(result.value)
                         if verdict.broken or not verdict.held:
+                            from .diagnostics import HarnessDiagnostic
+                            from .job import FailureDomain, HarnessFailure, HarnessStage
+
+                            detail = (
+                                f"{scenario.scenario_key}: ready precondition did not hold"
+                            )
                             raise RuntimeValidationError(
                                 phase,
-                                f"{scenario.scenario_key}: ready precondition did not hold",
+                                detail,
+                                diagnostics=(
+                                    HarnessDiagnostic.create(
+                                        stage=HarnessStage.VALIDATING_SCENARIOS,
+                                        component="runtime_validation",
+                                        code="ready_condition_invalid",
+                                        message=detail,
+                                    ),
+                                ),
+                                failure=HarnessFailure(
+                                    domain=FailureDomain.SIMULATOR,
+                                    stage=HarnessStage.VALIDATING_SCENARIOS,
+                                    code="ready_not_ready",
+                                    message=detail,
+                                    retryable=False,
+                                    details={
+                                        "scenario_key": scenario.scenario_key,
+                                        "phase": "ready",
+                                    },
+                                ),
                             )
 
             async def restart_for_agent_call(scenario) -> None:

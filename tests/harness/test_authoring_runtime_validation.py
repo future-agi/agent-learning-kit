@@ -6505,3 +6505,104 @@ def test_validate_once_preserves_target_default_model_while_redacting_keys_simul
     assert "anthropic/claude-3-opus-20240229" in retained_text
     assert "sk-ant-secret-key-9876543210" not in retained_text
     assert "gemini-sim-secret-2026" not in retained_text
+def test_check_setups_preserves_bounded_simulator_failure_and_diagnostics_across_scenarios(
+    tmp_path, monkeypatch
+):
+    """Bug #18: multi-scenario ready_broken failures must preserve HarnessFailure(SIMULATOR, ready_broken),
+    bounded message (<=2000), merged scenario_keys, and ready_condition_invalid diagnostics."""
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness import (
+        authoring_runtime_validation as module,
+        bundle_author_v2,
+        hosted_entrypoint,
+        hosted_scheduler,
+        process_preflight,
+        source_data_invariants,
+    )
+    from fi.alk.harness.hosted_scheduler import ReceiptFailure
+    from fi.alk.harness.job import FailureDomain, HarnessStage
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    original = tmp_path / "execution-secrets.json"
+    original.write_text("{}")
+    runtime = SimpleNamespace(endpoints={}, world_index=0)
+    provider = SimpleNamespace(
+        provision=AsyncMock(return_value=[runtime]),
+        reset=AsyncMock(),
+        close=AsyncMock(),
+    )
+    world = SimpleNamespace()
+    world.read_only = lambda: world
+    factory = SimpleNamespace(create=AsyncMock(return_value=world))
+
+    def compile_bundle(*, output, **kwargs):
+        for key in ("case_alpha", "case_beta"):
+            folder = output / "scenarios" / key
+            (folder / "checks").mkdir(parents=True)
+            (folder / "scenario.json").write_text(
+                json.dumps({"scenario_key": key, "sub_goals": ["works"], "instruction": "test"})
+            )
+            (folder / "setup.py").write_text("def setup(world):\n    return None\n")
+            (folder / "ready.py").write_text("def ready(world):\n    return None\n")
+            (folder / "checks" / "works.py").write_text("def check(world, calls):\n    return True\n")
+        (output / "contract.json").write_text('{"modality":"chat","tools":[]}')
+        return SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL
+            )
+        )
+
+    long_detail = "RuntimeError: ready worker raised AttributeError " + ("x" * 1500)
+
+    async def phase(fn, target, *, phase, **kwargs):
+        if phase == "ready":
+            return SimpleNamespace(
+                value=None,
+                failure=ReceiptFailure(
+                    domain="simulator",
+                    stage="running",
+                    code="ready_broken",
+                    message=long_detail,
+                ),
+            )
+        return SimpleNamespace(value=True, failure=None)
+
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "_runtime_provider", lambda *args, **kwargs: provider)
+    monkeypatch.setattr(module, "play_this_attempt", AsyncMock())
+    monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", lambda *args: factory)
+    monkeypatch.setattr(hosted_scheduler, "_run_phase", phase)
+    monkeypatch.setattr(source_data_invariants, "check_invariants", AsyncMock())
+
+    job = SimpleNamespace(
+        job_id="validation-ready-broken",
+        agent=SimpleNamespace(secret_refs={}),
+        scenario_count=2,
+        seed=0,
+        runtime=SimpleNamespace(cpu_units=1, memory_mb=4096),
+        metadata={},
+    )
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            validate_once(
+                job,
+                tmp_path,
+                authoring,
+                secrets_path=original,
+                local_runtime=True,
+                skip_invariants=True,
+            )
+        )
+
+    err = exc_info.value
+    assert err.phase == "scenarios"
+    assert err.failure is not None
+    assert err.failure.code == "ready_broken"
+    assert err.failure.domain is FailureDomain.SIMULATOR
+    assert err.failure.stage is HarnessStage.VALIDATING_SCENARIOS
+    assert len(err.failure.message) <= 2000
+    assert err.failure.details.get("scenario_keys") == ["case_alpha", "case_beta"]
+    assert any(d.code == "ready_condition_invalid" for d in err.diagnostics)
