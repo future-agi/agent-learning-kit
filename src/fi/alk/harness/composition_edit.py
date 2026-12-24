@@ -46,7 +46,7 @@ from .releases import (
     SuiteReleaseV1,
     SuiteScenario,
     _contract,
-    _scenario_files,
+    same_scenario,
     apply_policy_profile,
     environment_directory,
     graded_rules,
@@ -466,32 +466,30 @@ def plan_change(composition: Composition) -> ChangePlan | None:
     kept = load_scenarios(workspace)
     if not kept:
         raise CompositionEditError("suite_empty", "a suite keeps at least one scenario")
-    held = {
-        entry.key: (entry, read_folder(composition.suite_root, Path(entry.path).name))
-        for entry in parent.scenarios
-    }
+    held = {entry.key: entry for entry in parent.scenarios}
     entries: list[SuiteScenario] = []
     sources: dict[str, Path] = {}
     added, changed = [], []
     for scenario in sorted(kept, key=lambda one: one.scenario_key):
         key = scenario.scenario_key
         before = held.get(key)
-        if (
-            before is not None
-            and before[1] == scenario
-            and _scenario_files(workspace, f"{SCENARIOS}/{scenario.name}/checks")
-            == _scenario_files(composition.suite_root, f"{before[0].path}/checks")
+        if before is not None and same_scenario(
+            workspace,
+            f"{SCENARIOS}/{scenario.name}",
+            composition.suite_root,
+            before.path,
+            scenario,
         ):
             # Unchanged: carried over byte for byte, so the sealer can check it is the parent's.
             entries.append(
                 SuiteScenario(
                     key=key,
-                    path=before[0].path,
+                    path=before.path,
                     origin=ScenarioOrigin.BASE,
                     derived_from=key,
                 )
             )
-            sources[before[0].path] = composition.suite_root / before[0].path
+            sources[before.path] = composition.suite_root / before.path
             continue
         path = f"{SCENARIOS}/{scenario.name}"
         if before is not None:

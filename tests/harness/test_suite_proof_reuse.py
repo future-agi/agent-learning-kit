@@ -34,9 +34,10 @@ from fi.alk.harness.releases import (
     load_environment_release,
     load_policy,
     load_suite_release,
+    reusable_proof_keys,
     seal_suite_release,
 )
-from fi.alk.harness.scenario_tools import load_scenarios
+from fi.alk.harness.scenario_tools import load_scenarios, write_scenarios
 
 
 @pytest.fixture(scope="module")
@@ -428,3 +429,50 @@ def test_check_health_reuses_updated_proofs_after_accept_change(
         "Healthy" in asyncio.run(check.handler({"prove": True}))["content"][0]["text"]
     )
     assert proved == []
+
+
+def test_check_health_reuses_inherited_scenarios_after_write_scenarios_rewrites_json(
+    built, tmp_path, proved
+):
+    comp = _composition(built, tmp_path)
+    # submit_scenario calls write_scenarios, which re-serializes every inherited scenario.json.
+    write_scenarios(load_scenarios(comp.workspace), comp.workspace)
+    assert "Healthy" in _run_check_health(comp)
+    assert proved == []
+
+    # Guard: a semantic change in scenario.json (sub_goals) still re-proves that scenario.
+    edited = comp.suite.scenarios[0]
+    path = comp.workspace / edited.path / "scenario.json"
+    data = json.loads(path.read_text())
+    other_goal = next(
+        g["name"]
+        for g in json.loads((comp.workspace / "sub_goals.json").read_text())[
+            "sub_goals"
+        ]
+        if g["name"] not in data["sub_goals"]
+    )
+    data["sub_goals"] = [*data["sub_goals"], other_goal]
+    path.write_text(json.dumps(data))
+    proved.clear()
+    _run_check_health(comp)
+    assert proved == [edited.key]
+
+
+def test_plan_change_and_reusable_proof_keys_agree_on_rewritten_scenario(
+    built, tmp_path
+):
+    comp = _composition(built, tmp_path)
+    write_scenarios(load_scenarios(comp.workspace), comp.workspace)
+    _add_scenario(comp.workspace, comp.suite.scenarios[0].path)
+    plan = plan_change(comp)
+    assert plan is not None
+    base_keys = {e.key for e in plan.entries if e.origin is ScenarioOrigin.BASE}
+    reused = reusable_proof_keys(
+        comp.workspace,
+        comp.suite_root,
+        comp.suite,
+        comp.environments[-1].digest,
+        load_catalogue(comp.workspace),
+        load_scenarios(comp.workspace),
+    )
+    assert reused == base_keys == {e.key for e in comp.suite.scenarios}

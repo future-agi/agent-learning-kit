@@ -1900,6 +1900,34 @@ def _prove_all(
 RUNTIME_ENGINE = "postgres"
 
 
+def same_scenario(
+    root: Path,
+    path: str,
+    parent_root: Path,
+    parent_path: str,
+    scenario: Scenario,
+) -> bool:
+    """True when a scenario folder matches the parent bytes, or differs only in scenario.json formatting."""
+    current = _scenario_files(root, path)
+    parent = _scenario_files(parent_root, parent_path)
+    if current == parent:
+        return True
+    if (
+        "scenario.json" not in current
+        or "scenario.json" not in parent
+        or {k for k in set(current) | set(parent) if current.get(k) != parent.get(k)}
+        != {"scenario.json"}
+    ):
+        return False
+    # write_folder re-serializes scenario.json with newer defaults; match plan_change's read_folder == check.
+    from .folder import read_folder
+
+    return (
+        read_folder(root, Path(path).name) == scenario
+        and read_folder(parent_root, Path(parent_path).name) == scenario
+    )
+
+
 def _parent_proofs(
     root: Path,
     parent: tuple[Path, SuiteReleaseV1],
@@ -1964,8 +1992,7 @@ def _parent_proofs(
                 require_pg
                 and (not isinstance(runtime_record, dict) or not runtime_record.get("holds"))
             )
-            or _scenario_files(root, entry.path)
-            != _scenario_files(parent_root, paths[entry.key])
+            or not same_scenario(root, entry.path, parent_root, paths[entry.key], scenario)
             or any(
                 after_goals.get(name) != before_goals.get(name)
                 for name in scenario.sub_goals
