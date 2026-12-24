@@ -1,10 +1,12 @@
-"""The persistent process transport: one agent process per conversation, one JSON line per turn."""
+"""The persistent process transport: one agent process per conversation, one JSON line per turn.
+
+The process runs behind the sandbox's command bridge (``subprocess_http_adapter.py``), the only
+path that runs it in production.
+"""
 
 from __future__ import annotations
 
-import asyncio
 import json
-import os
 import threading
 import time
 import urllib.error
@@ -21,175 +23,17 @@ from fi.alk.harness.bundle_author_v2 import (
 )
 from fi.alk.harness.chat_transport import create_chat_wrapper, wrapper_type_for
 from fi.alk.harness.contract import CommandInput, RuntimeInterface
-from fi.simulate.agent.wrapper import AgentInput
 from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
-from fi.simulate.agent.wrappers.process import ProcessAgentWrapper
-
-
-def _turn(text: str, index: int = 0) -> AgentInput:
-    message = {"role": "user", "content": text}
-    return AgentInput(
-        thread_id="conversation-1",
-        turn_index=index,
-        messages=[message],
-        new_message=message,
-    )
+from fi.simulate.agent.wrappers.http_stream import (
+    HTTPStreamSpec,
+    SSEFrame,
+    SSEProtocolError,
+    SSEReducer,
+)
 
 
 def _pid_of(content: str) -> int:
     return int(next(line for line in content.splitlines() if line.startswith("pid="))[4:])
-
-
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def test_process_is_started_once_and_keeps_its_memory_across_turns(tmp_path):
-    wrapper = ProcessAgentWrapper(
-        command=write_process_agent(tmp_path), end_marker=END_MARKER, timeout=10
-    )
-
-    async def converse():
-        try:
-            first = await wrapper.call(_turn("Remember FAGI-ABC123 please"))
-            second = await wrapper.call(_turn("What was the code?", 1))
-            return first, second
-        finally:
-            await wrapper.aclose()
-
-    first, second = asyncio.run(converse())
-    assert first.content.splitlines()[0] == "Noted."
-    assert second.content.splitlines()[0] == "FAGI-ABC123"
-    assert _pid_of(first.content) == _pid_of(second.content)
-    trace = second.metadata["external_agent"]
-    assert trace["success"] is True
-    assert trace["transport"] == "process"
-    assert trace["process_starts"] == 1
-    assert first.metadata["external_agent"]["process_started"] is True
-    assert trace["process_started"] is False
-    assert END_MARKER not in second.content
-
-
-def test_each_turn_is_one_json_line_from_the_request_template(tmp_path):
-    wrapper = ProcessAgentWrapper(
-        command=write_process_agent(tmp_path) + ["line"],
-        request_template={"text": "{{new_message_content}}", "turn": "{{turn_index}}"},
-        response_path="content",
-        timeout=10,
-    )
-
-    async def converse():
-        try:
-            return await wrapper.call(_turn("hello\nthere"))
-        finally:
-            await wrapper.aclose()
-
-    response = asyncio.run(converse())
-    # The newline inside the turn stays inside the one JSON line.
-    assert response.content == "echo: hello\nthere"
-
-
-def test_frames_assemble_a_streamed_reply_until_completion(tmp_path):
-    wrapper = ProcessAgentWrapper(
-        command=write_process_agent(tmp_path) + ["frames"],
-        frames=FRAME_SPEC,
-        timeout=10,
-    )
-
-    async def converse():
-        try:
-            return await wrapper.call(_turn("say these words"))
-        finally:
-            await wrapper.aclose()
-
-    response = asyncio.run(converse())
-    assert response.content.strip() == "echo: say these words"
-    assert response.metadata["external_agent"]["reply_frames"] == 5
-
-
-def test_a_reply_that_never_completes_times_out_as_a_connection_problem(tmp_path):
-    wrapper = ProcessAgentWrapper(
-        command=write_process_agent(tmp_path) + ["hang"],
-        end_marker=END_MARKER,
-        timeout=0.5,
-    )
-
-    async def converse():
-        started = time.monotonic()
-        try:
-            response = await wrapper.call(_turn("hello"))
-            return response, time.monotonic() - started, wrapper.process.running
-        finally:
-            await wrapper.aclose()
-
-    response, elapsed, running = asyncio.run(converse())
-    trace = response.metadata["external_agent"]
-    assert elapsed < 5
-    assert trace["success"] is False
-    assert trace["timeout_error"] is True
-    assert trace["failure_stage"] == "process_turn_timeout"
-    # A late reply must never be read as the next turn's, so the process was stopped.
-    assert running is False
-
-
-def test_a_process_that_exits_mid_turn_is_reported_with_its_stderr(tmp_path):
-    wrapper = ProcessAgentWrapper(
-        command=write_process_agent(tmp_path) + ["exit"], end_marker=END_MARKER, timeout=5
-    )
-    response = asyncio.run(wrapper.call(_turn("hello")))
-    trace = response.metadata["external_agent"]
-    assert trace["success"] is False
-    assert trace["network_error"] is True
-    assert "exited 3" in trace["error"]
-    assert "agent crashed" in trace["error"]
-
-
-def test_cancel_kills_the_whole_process_tree_and_records_it(tmp_path):
-    child_pid_file = tmp_path / "child.pid"
-    wrapper = ProcessAgentWrapper(
-        command=write_process_agent(tmp_path) + ["child", str(child_pid_file)],
-        end_marker=END_MARKER,
-        timeout=10,
-    )
-
-    async def converse():
-        await wrapper.call(_turn("hello"))
-        child = int(child_pid_file.read_text())
-        assert _alive(child)
-        await wrapper.cancel()
-        return child
-
-    child = asyncio.run(converse())
-    deadline = time.monotonic() + 5
-    while _alive(child) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not _alive(child)
-    assert wrapper.process.running is False
-    assert wrapper.cancelled is True
-    assert wrapper.events and wrapper.events[0]["event"] == "cancelled"
-
-
-def test_a_cancelled_turn_stops_the_process(tmp_path):
-    wrapper = ProcessAgentWrapper(
-        command=write_process_agent(tmp_path) + ["hang"], end_marker=END_MARKER, timeout=30
-    )
-
-    async def converse():
-        task = asyncio.create_task(wrapper.call(_turn("hello")))
-        await asyncio.sleep(0.5)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    asyncio.run(converse())
-    assert wrapper.cancelled is True
-    assert wrapper.process.running is False
 
 
 def test_persistent_mode_is_a_mode_of_the_command_kind():
@@ -320,3 +164,229 @@ def test_bridge_reads_frames_until_completion(tmp_path, monkeypatch):
             session.close()
         server.shutdown()
         server.server_close()
+
+
+def _stop(server, namespace):
+    for session in list(namespace["_SESSIONS"].values()):
+        session.close()
+    server.shutdown()
+    server.server_close()
+
+
+def _turn_trace(body):
+    return body["metadata"]["persistent_process"]
+
+
+def test_banner_and_multi_line_replies_never_shift_to_the_next_turn(tmp_path, monkeypatch):
+    # No end marker and no frames: a start-up banner and a two-line reply, over three turns.
+    server, namespace = _start_bridge(monkeypatch, write_process_agent(tmp_path) + ["banner"])
+    try:
+        replies = []
+        for text in ("one", "two", "three"):
+            status, body = _post(server, "/invoke", _invoke("a", text))
+            assert status == 200
+            replies.append(body)
+        assert [body["content"] for body in replies] == [
+            f"reply to {text!r}\nsecond line of reply to {text!r}"
+            for text in ("one", "two", "three")
+        ]
+        first = _turn_trace(replies[0])
+        assert first["process_started"] is True
+        assert first["stale_lines_dropped"] == 1  # the banner
+        assert first["reply_lines"] == 2
+        assert [_turn_trace(body)["process_started"] for body in replies[1:]] == [False, False]
+        assert [_turn_trace(body)["stale_lines_dropped"] for body in replies[1:]] == [0, 0]
+        assert replies[0]["events"][0]["name"] == "persistent_process_turn"
+    finally:
+        _stop(server, namespace)
+
+
+def test_lines_left_over_from_a_turn_are_dropped_and_counted(tmp_path, monkeypatch):
+    server, namespace = _start_bridge(
+        monkeypatch,
+        write_process_agent(tmp_path) + ["badframe"],
+        ALK_SUBPROCESS_FRAMES=json.dumps(FRAME_SPEC),
+    )
+    try:
+        status, body = _post(server, "/invoke", _invoke("a", "bad"))
+        assert status == 500
+        assert "text value must be a string" in body["error"]
+        time.sleep(0.3)  # the rest of the failed reply arrives
+        status, body = _post(server, "/invoke", _invoke("a", "hello"))
+        assert status == 200
+        assert body["content"] == "echo: hello"
+        assert _turn_trace(body)["stale_lines_dropped"] == 2
+        assert _turn_trace(body)["process_started"] is False
+    finally:
+        _stop(server, namespace)
+
+
+def test_an_over_long_line_fails_one_turn_and_never_becomes_two_replies(tmp_path, monkeypatch):
+    server, namespace = _start_bridge(monkeypatch, write_process_agent(tmp_path) + ["overlong"])
+    try:
+        status, body = _post(server, "/invoke", _invoke("a", "a long one"))
+        assert status == 500
+        assert f"exceeds {namespace['MAX_LINE_BYTES']} bytes" in body["error"]
+        time.sleep(0.3)
+        status, body = _post(server, "/invoke", _invoke("a", "short"))
+        assert status == 200
+        assert body["content"] == "echo: short"
+        assert _turn_trace(body)["stale_lines_dropped"] == 1  # the first turn's own reply
+    finally:
+        _stop(server, namespace)
+
+
+def test_the_line_buffer_holds_the_process_back_when_full(tmp_path, monkeypatch):
+    _server, namespace = _start_bridge(monkeypatch, write_process_agent(tmp_path))
+    _server.server_close()
+    namespace["MAX_QUEUED_LINES"] = 2
+    lines = namespace["_Lines"]()
+    lines.put("one", 3)
+    lines.put("two", 3)
+    third = threading.Thread(target=lines.put, args=("three", 5), daemon=True)
+    third.start()
+    third.join(timeout=0.3)
+    assert third.is_alive()  # waiting for room, not growing
+    assert lines.get(timeout=1) == "one"
+    third.join(timeout=2)
+    assert not third.is_alive()
+    assert lines.drain() == 2
+    lines.close()
+    assert lines.get(timeout=1) is namespace["_EOF"]
+
+
+def test_a_turn_after_a_timeout_starts_a_fresh_process_and_says_so(tmp_path, monkeypatch):
+    server, namespace = _start_bridge(
+        monkeypatch,
+        write_process_agent(tmp_path) + ["slow"],
+        ALK_SUBPROCESS_END_MARKER=END_MARKER,
+    )
+    try:
+        status, body = _post(server, "/invoke", _invoke("a", "too slow"), timeout_header="1")
+        assert status == 500
+        assert "TimeoutError" in body["error"]
+        assert namespace["_SESSIONS"] == {}
+        status, body = _post(server, "/invoke", _invoke("a", "hello"))
+        assert status == 200
+        assert body["content"].splitlines()[0] == "echo: hello"
+        assert _turn_trace(body)["process_started"] is True
+        assert _turn_trace(body)["restarted_after"] == "timeout"
+        status, body = _post(server, "/invoke", _invoke("a", "again"))
+        assert "restarted_after" not in _turn_trace(body)
+    finally:
+        _stop(server, namespace)
+
+
+def test_eviction_skips_a_session_mid_turn_and_stops_outside_the_lock(tmp_path, monkeypatch):
+    server, namespace = _start_bridge(
+        monkeypatch,
+        write_process_agent(tmp_path),
+        ALK_SUBPROCESS_END_MARKER=END_MARKER,
+        ALK_SUBPROCESS_MAX_SESSIONS="1",
+    )
+    closed_while_locked = []
+    session_type = namespace["_Session"]
+    original_close = session_type.close
+
+    def close(self):
+        closed_while_locked.append(namespace["_SESSIONS_LOCK"].locked())
+        original_close(self)
+
+    monkeypatch.setattr(session_type, "close", close)
+    try:
+        busy = namespace["_session"]("a")  # mid-turn
+        other = namespace["_session"]("b")
+        assert set(namespace["_SESSIONS"]) == {"a", "b"}  # "a" was not evicted
+        namespace["_release"](busy)
+        namespace["_release"](other)
+        namespace["_release"](namespace["_session"]("c"))
+        assert set(namespace["_SESSIONS"]) == {"c"}
+        assert closed_while_locked == [False, False]
+    finally:
+        _stop(server, namespace)
+
+
+FRAME_CASES = [
+    # Deltas of two messages, grouped by message id.
+    (
+        {
+            "completion": {"path": "data.type", "values": ["done"]},
+            "text": [
+                {
+                    "mode": "delta",
+                    "path": "data.text",
+                    "message_id_path": "data.id",
+                    "when": {"path": "data.type", "values": ["delta"]},
+                }
+            ],
+        },
+        [
+            {"type": "delta", "id": "m1", "text": "Hello"},
+            {"type": "delta", "id": "m1", "text": " there."},
+            {"type": "delta", "id": "m2", "text": "Second message."},
+            {"type": "done"},
+        ],
+    ),
+    # A frame that matches two text rules.
+    (
+        {
+            "completion": {"path": "data.type", "values": ["done"]},
+            "text": [
+                {"mode": "delta", "path": "data.text"},
+                {"mode": "final", "path": "data.text"},
+            ],
+        },
+        [{"type": "delta", "text": "x"}],
+    ),
+    # Text that is not a string.
+    (FRAME_SPEC, [{"type": "delta", "text": 7}]),
+    # A declared failure.
+    (FRAME_SPEC, [{"type": "delta", "text": "a"}, {"type": "error", "message": "boom"}]),
+    # Cumulative text, replaced on each frame.
+    (
+        {
+            "completion": {"path": "data.done", "values": [True]},
+            "text": [{"mode": "cumulative", "path": "data.so_far"}],
+        },
+        [{"so_far": "He"}, {"so_far": "Hello"}, {"done": True, "so_far": None}],
+    ),
+]
+
+
+@pytest.mark.parametrize(("spec", "frames"), FRAME_CASES)
+def test_bridge_frames_read_like_the_shared_sse_reducer(tmp_path, monkeypatch, spec, frames):
+    _server, namespace = _start_bridge(monkeypatch, write_process_agent(tmp_path))
+    _server.server_close()
+
+    def shared():
+        reducer = SSEReducer(HTTPStreamSpec.model_validate(spec))
+        try:
+            for frame in frames:
+                done = reducer.accept(
+                    SSEFrame(event="message", data=frame, event_id=None), bytes_received=0
+                )
+                if done is not None:
+                    return ("done", done.text)
+        except SSEProtocolError as exc:
+            return ("error", str(exc).removeprefix("SSE ").lower())
+        return ("open", reducer.text)
+
+    def bridge():
+        reducer = namespace["_FrameReducer"](spec)
+        try:
+            for frame in frames:
+                done = reducer.accept(frame)
+                if done is not None:
+                    return ("done", done)
+        except namespace["FrameError"] as exc:
+            return ("error", str(exc).removeprefix("frame ").lower())
+        return ("open", reducer.text)
+
+    expected = shared()
+    actual = bridge()
+    assert actual[0] == expected[0]
+    if expected[0] == "error":
+        # Same failure; only the noun naming the transport's unit ("SSE event") differs.
+        assert expected[1].endswith(actual[1])
+    else:
+        assert actual == expected

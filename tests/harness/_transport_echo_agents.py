@@ -1,7 +1,7 @@
 """Tiny local echo agents, one per transport, for the transport and readiness tests.
 
-Each agent keeps its own conversation memory the way a real agent does: the process agent in its
-process, the WebSocket agent per socket, the SSE agent per conversation id. Asked to remember a
+Each agent keeps its own conversation memory the way a real agent does: the process agent (run
+behind the command bridge) in its process, the WebSocket agent per socket, the SSE agent per conversation id. Asked to remember a
 reference code it says "Noted."; asked what the code was, it answers from that memory only.
 """
 
@@ -20,13 +20,11 @@ END_MARKER = "<<END>>"
 _CODE = re.compile(r"FAGI-[0-9A-F]+")
 
 PROCESS_AGENT = r'''
-import json, os, re, subprocess, sys, time
+import json, os, re, sys, time
 mode = sys.argv[1] if len(sys.argv) > 1 else "marker"
 memory = []
-if mode == "child":
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    with open(sys.argv[2], "w") as handle:
-        handle.write(str(child.pid))
+if mode == "banner":
+    print("agent ready", flush=True)
 while True:
     line = sys.stdin.readline()
     if not line:
@@ -41,8 +39,22 @@ while True:
         reply = memory[-1] if memory else "I do not know."
     else:
         reply = "echo: " + text
-    if mode == "hang":
+    if mode == "hang" or (mode == "slow" and "slow" in text):
         time.sleep(60)
+    elif mode == "banner":
+        print("reply to %r" % text)
+        print("second line of reply to %r" % text)
+    elif mode == "overlong":
+        if "long" in text:
+            print("x" * (2 * 1024 * 1024))
+        print(json.dumps({"content": reply, "pid": os.getpid()}))
+    elif mode == "badframe":
+        if "bad" in text:
+            print(json.dumps({"type": "delta", "text": 7}))
+            print(json.dumps({"type": "delta", "text": "left over"}))
+        else:
+            print(json.dumps({"type": "delta", "text": reply}))
+        print(json.dumps({"type": "done"}))
     elif mode == "exit":
         sys.stderr.write("agent crashed\n")
         sys.exit(3)

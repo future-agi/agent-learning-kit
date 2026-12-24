@@ -121,11 +121,18 @@ def create_chat_wrapper(
     return wrapper_type(**options)
 
 
+_TRANSPORT_ALIASES = {"": "http", "https": "http", "ws": "websocket", "wss": "websocket"}
+
+
+def normalized_chat_transport(value) -> str:
+    """A ``transport`` value with its aliases resolved (``wss`` is websocket); never raises."""
+    name = str(value or "").strip().lower().replace("-", "_")
+    return _TRANSPORT_ALIASES.get(name, name)
+
+
 def chat_transport_of(config: Mapping) -> str:
     """The transport a connected endpoint's config names; plain HTTP when it names none."""
-    value = str(config.get("transport") or "").strip().lower().replace("-", "_")
-    aliases = {"": "http", "https": "http", "ws": "websocket", "wss": "websocket"}
-    value = aliases.get(value, value)
+    value = normalized_chat_transport(config.get("transport"))
     if value not in CHAT_TRANSPORTS:
         raise ValueError(f"chat_transport_unsupported: {value}")
     return value
@@ -170,12 +177,12 @@ def create_endpoint_wrapper(
     model = str(config.get("model") or "").strip() or None
     if transport == "websocket":
         template = config.get("request_template")
-        bearer = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         return WebSocketAgentWrapper(
             endpoint=url,
             protocol="json_template" if template is not None else "fi.alk",
             model=model,
-            headers={**dict(headers or {}), **bearer},
+            api_key=api_key,
+            headers=dict(headers or {}),
             timeout=timeout,
             include_tools=include_tools,
             system_prompt=system_prompt,

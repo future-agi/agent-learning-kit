@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 
 from _transport_echo_agents import (
     END_MARKER,
@@ -14,11 +13,12 @@ from _transport_echo_agents import (
     write_process_agent,
 )
 
+from test_process_transport import _start_bridge
+
 from fi.alk.harness.chat_continuity import check_session_continuity
-from fi.alk.harness.chat_readiness import probe_chat_ingress
-from fi.alk.harness.chat_transport import create_endpoint_wrapper
+from fi.alk.harness.chat_transport import create_chat_wrapper, create_endpoint_wrapper
 from fi.alk.harness.contract import RuntimeInterface
-from fi.simulate.agent.wrappers.process import ProcessAgentWrapper
+from fi.simulate.agent.wrapper import AgentResponse
 
 SSE_SPEC = {
     "completion": {"path": "data.type", "values": ["done"]},
@@ -43,46 +43,43 @@ async def _noop():
     return None
 
 
-def test_process_agent_keeps_the_conversation(tmp_path):
-    result = _check(
-        ProcessAgentWrapper(
-            command=write_process_agent(tmp_path), end_marker=END_MARKER, timeout=10
-        )
+def test_persistent_command_behind_the_bridge_keeps_the_conversation(tmp_path, monkeypatch):
+    server, namespace = _start_bridge(
+        monkeypatch,
+        write_process_agent(tmp_path),
+        ALK_SUBPROCESS_END_MARKER=END_MARKER,
     )
+    interface = RuntimeInterface(kind="command", mode="persistent", end_marker=END_MARKER)
+    try:
+        result = _check(
+            create_chat_wrapper(
+                interface, f"http://127.0.0.1:{server.server_address[1]}", timeout=10
+            )
+        )
+    finally:
+        for session in list(namespace["_SESSIONS"].values()):
+            session.close()
+        server.shutdown()
+        server.server_close()
     assert result["passed"] is True
     assert result["method"] == "recalled_fact"
-    assert result["transport"] == "process"
-    assert result["capabilities"] == {
-        "start": "ok",
-        "one_turn": "ok",
-        "multi_turn": "ok",
-        "streaming": "not_supported",
-        "cancel": "ok",
-    }
+    assert result["capabilities"]["one_turn"] == "ok"
+    assert result["capabilities"]["multi_turn"] == "ok"
 
 
-def test_process_agent_with_frames_reports_streaming(tmp_path):
-    result = _check(
-        ProcessAgentWrapper(
-            command=write_process_agent(tmp_path) + ["frames"], frames=FRAME_SPEC, timeout=10
+class _EchoesOurThreadId:
+    """An agent with no memory that echoes back the thread id it was sent."""
+
+    async def call(self, payload):
+        return AgentResponse(
+            content="I do not know.", metadata={"thread_id": payload.thread_id}
         )
-    )
-    assert result["passed"] is True
-    assert result["capabilities"]["streaming"] == "ok"
 
 
-def test_process_agent_that_never_replies_started_but_failed_its_turn(tmp_path):
-    result = _check(
-        ProcessAgentWrapper(
-            command=write_process_agent(tmp_path) + ["hang"], end_marker=END_MARKER, timeout=0.5
-        )
-    )
+def test_echoing_the_thread_id_we_sent_is_not_a_kept_session():
+    result = asyncio.run(check_session_continuity(_EchoesOurThreadId(), check_cancel=False))
     assert result["passed"] is False
-    assert len(result["turns"]) == 1
-    assert result["turns"][0]["timeout"] is True
-    assert result["capabilities"]["start"] == "ok"
-    assert result["capabilities"]["one_turn"] == "failed"
-    assert result["capabilities"]["multi_turn"] == "not_checked"
+    assert result["method"] is None
 
 
 def test_custom_websocket_agent_keeps_the_conversation():
@@ -169,48 +166,3 @@ def test_unreachable_agent_fails_to_start():
     )
     assert result["passed"] is False
     assert result["capabilities"]["start"] == "failed"
-
-
-def test_readiness_probe_records_continuity_and_capabilities(tmp_path):
-    with http_agent() as url:
-        base = url.removesuffix("/v1/chat/completions")
-        asyncio.run(
-            probe_chat_ingress(
-                interface=RuntimeInterface(
-                    kind="http", protocol="openai_chat", path="/v1/chat/completions", port=8080
-                ),
-                endpoint=base,
-                authoring=tmp_path,
-                candidate_hash="candidate",
-                bundle_digest="bundle",
-                secret_values={},
-                redaction_values={},
-                timeout=5,
-                check_continuity=True,
-            )
-        )
-    (receipt_path,) = (tmp_path / "generic-harness/chat-readiness").glob("*.json")
-    receipt = json.loads(receipt_path.read_text())
-    assert receipt["status"] == "passed"
-    assert receipt["continuity"]["passed"] is True
-    assert receipt["continuity"]["capabilities"]["multi_turn"] == "ok"
-
-
-def test_readiness_probe_does_not_run_continuity_unless_asked(tmp_path):
-    with http_agent() as url:
-        asyncio.run(
-            probe_chat_ingress(
-                interface=RuntimeInterface(
-                    kind="http", protocol="openai_chat", path="/v1/chat/completions", port=8080
-                ),
-                endpoint=url.removesuffix("/v1/chat/completions"),
-                authoring=tmp_path,
-                candidate_hash="candidate",
-                bundle_digest="bundle",
-                secret_values={},
-                redaction_values={},
-                timeout=5,
-            )
-        )
-    (receipt_path,) = (tmp_path / "generic-harness/chat-readiness").glob("*.json")
-    assert "continuity" not in json.loads(receipt_path.read_text())

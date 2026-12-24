@@ -728,31 +728,169 @@ def test_http_chat_call_runner_checks_the_url_against_the_transport(
         _run_endpoint(_endpoint_runner(tmp_path, config))
 
 
-@pytest.mark.parametrize(
-    ("trace", "cause"),
-    [
-        ({"status_code": 0, "timeout_error": True, "error": "no reply"}, "chat_target_timeout"),
-        ({"status_code": 0, "network_error": True, "error": "refused"}, "chat_target_refused"),
-    ],
-)
-def test_http_chat_call_runner_reports_a_timeout_as_a_connection_problem(
-    tmp_path: Path, monkeypatch, trace: dict[str, Any], cause: str
-) -> None:
+def _classify(tmp_path: Path, monkeypatch, config: dict[str, Any], trace: dict[str, Any]):
     import fi.alk.harness.http_chat_call_runner as runner_mod
 
-    async def _stalled(*_args, **_kwargs):
+    async def _failed(*_args, **_kwargs):
         raise runner_mod.HTTPCallFailure(trace)
 
     monkeypatch.setattr(runner_mod, "tool_world", lambda *_args: _FakeWorld())
-    monkeypatch.setattr(runner_mod, "_drive_conversation", _stalled)
-    runner = _endpoint_runner(
-        tmp_path,
-        {"url": "ws://agent.example.com/chat", "transport": "websocket", "request_template": {"t": "x"}},
-    )
+    monkeypatch.setattr(runner_mod, "_drive_conversation", _failed)
     with pytest.raises(CallAborted) as caught:
-        _run_endpoint(runner)
-    assert caught.value.code == "call_failed"
-    assert caught.value.cause is not None and caught.value.cause.value == cause
+        _run_endpoint(_endpoint_runner(tmp_path, config))
+    return caught.value
+
+
+_HTTP = {"url": "https://agent.example.com/chat"}
+_SSE = {
+    "url": "https://agent.example.com/stream",
+    "transport": "sse",
+    "request_template": {"text": "{{new_message_content}}"},
+    "sse": {
+        "completion": {"path": "data.type", "values": ["done"]},
+        "text": [{"mode": "delta", "path": "data.text"}],
+    },
+}
+_WS = {
+    "url": "wss://agent.example.com/chat",
+    "transport": "websocket",
+    "request_template": {"t": "{{new_message_content}}"},
+}
+
+
+@pytest.mark.parametrize(
+    ("config", "trace"),
+    [
+        # An HTTP turn the client timed out, as the HTTP wrapper reports it.
+        (_HTTP, {"status_code": 0, "timeout_error": True, "network_error": True}),
+        # An SSE stream that answered 200 and never sent its completion frame.
+        (
+            _SSE,
+            {
+                "status_code": 200,
+                "timeout_error": True,
+                "network_error": False,
+                "stream_reason": "sse_deadline",
+            },
+        ),
+        # A WebSocket reply that never completed.
+        (_WS, {"status_code": 0, "timeout_error": True, "network_error": False}),
+        # A wss:// endpoint whose TLS certificate failed: the socket did open.
+        (_WS, {"status_code": 0, "timeout_error": False, "network_error": False}),
+        # A socket that broke mid-conversation.
+        (_WS, {"status_code": 0, "network_error": True, "connect_failed": False}),
+    ],
+)
+def test_agent_timeouts_and_endpoint_errors_stay_the_agents_as_on_dev(
+    tmp_path: Path, monkeypatch, config: dict[str, Any], trace: dict[str, Any]
+) -> None:
+    from fi.alk.harness.hosted_scheduler import _domain_for, _is_retryable
+    from fi.alk.harness.job import FailureDomain
+
+    failure = _classify(tmp_path, monkeypatch, config, {**trace, "error": "no reply"})
+    # The code dev gives an HTTP or SSE timeout: the agent's, never retried as ours.
+    assert failure.code == "target_agent_failed"
+    assert failure.cause is None
+    assert _domain_for(failure.code) is FailureDomain.AGENT
+    assert _domain_for("target_timeout") is FailureDomain.AGENT
+    assert not _is_retryable(failure.code)
+
+
+@pytest.mark.parametrize("config", [_HTTP, _SSE, _WS])
+def test_a_connection_that_never_opened_is_a_connection_problem(
+    tmp_path: Path, monkeypatch, config: dict[str, Any]
+) -> None:
+    failure = _classify(
+        tmp_path,
+        monkeypatch,
+        config,
+        {"status_code": 0, "network_error": True, "connect_failed": True, "error": "refused"},
+    )
+    assert failure.code == "call_failed"
+    assert failure.cause is not None and failure.cause.value == "chat_target_refused"
+
+
+def test_real_transport_traces_flag_only_a_connection_that_never_opened() -> None:
+    import socket
+    import threading
+    import time as _time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fi.alk.harness.http_chat_call_runner import connection_problem
+    from fi.simulate.agent.wrapper import AgentInput
+    from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
+    from fi.simulate.agent.wrappers.websocket import WebSocketAgentWrapper
+
+    message = {"role": "user", "content": "hi"}
+    turn = AgentInput(thread_id="t", messages=[message], new_message=message)
+
+    def trace_of(wrapper):
+        response = asyncio.run(wrapper.call(turn))
+        return response.metadata["external_agent"]
+
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    port = closed.getsockname()[1]
+    closed.close()
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_POST(self):
+            _time.sleep(2)
+
+        def log_message(self, *_args):
+            pass
+
+    slow = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=slow.serve_forever, daemon=True).start()
+    # A plain TCP server answering a wss:// client: its TLS handshake fails.
+    plain = socket.create_server(("127.0.0.1", 0))
+
+    def answer():
+        connection, _ = plain.accept()
+        connection.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        connection.close()
+
+    threading.Thread(target=answer, daemon=True).start()
+    try:
+        refused_http = trace_of(
+            HTTPAgentWrapper(endpoint=f"http://127.0.0.1:{port}/chat", timeout=2)
+        )
+        timed_out_http = trace_of(
+            HTTPAgentWrapper(
+                endpoint=f"http://127.0.0.1:{slow.server_port}/chat", timeout=0.5
+            )
+        )
+        refused_ws = trace_of(
+            WebSocketAgentWrapper(
+                endpoint=f"ws://127.0.0.1:{port}/chat",
+                protocol="json_template",
+                request_template={"t": "{{new_message_content}}"},
+                timeout=2,
+            )
+        )
+        tls_ws = trace_of(
+            WebSocketAgentWrapper(
+                endpoint=f"wss://127.0.0.1:{plain.getsockname()[1]}/chat",
+                protocol="json_template",
+                request_template={"t": "{{new_message_content}}"},
+                timeout=2,
+            )
+        )
+    finally:
+        slow.shutdown()
+        slow.server_close()
+        plain.close()
+    assert refused_http["connect_failed"] is True
+    assert connection_problem(refused_http).value == "chat_target_refused"
+    assert refused_ws["connect_failed"] is True
+    assert connection_problem(refused_ws).value == "chat_target_refused"
+    assert timed_out_http["timeout_error"] is True
+    assert timed_out_http["connect_failed"] is False
+    assert connection_problem(timed_out_http) is None
+    assert tls_ws["success"] is False
+    assert tls_ws["connect_failed"] is False
+    assert tls_ws["network_error"] is False
+    assert connection_problem(tls_ws) is None
 
 
 def test_http_chat_call_runner_reports_an_agent_error_as_the_agents(

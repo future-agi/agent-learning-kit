@@ -9,8 +9,10 @@ variables, and its stdout is returned as the assistant response.
 With ``ALK_SUBPROCESS_MODE=persistent`` the command is started once per conversation (the
 request's ``thread_id``) instead of once per turn. Each turn is written to its stdin as one JSON
 line, and stdout is read line by line until ``ALK_SUBPROCESS_END_MARKER``, until the completion
-rule in ``ALK_SUBPROCESS_FRAMES``, or, with neither, for one line. A turn that does not complete in
-time stops that conversation's process tree so a late reply never reaches the next turn.
+rule in ``ALK_SUBPROCESS_FRAMES``, or, with neither, until stdout goes quiet. Output left over from
+an earlier turn (or a start-up banner) is dropped before each turn and counted in the turn's trace.
+A turn that does not complete in time stops that conversation's process tree so a late reply never
+reaches the next turn; the conversation's next process records that it is a restart.
 
 Repositories can opt into the richer callback or HTTP contracts without using this adapter.
 """
@@ -157,10 +159,17 @@ def _persistent_spec() -> dict[str, Any] | None:
         max_sessions = int(os.environ.get("ALK_SUBPROCESS_MAX_SESSIONS", "16"))
     except ValueError:
         max_sessions = 16
+    try:
+        quiet_seconds = float(os.environ.get("ALK_SUBPROCESS_QUIET_SECONDS", "0.3"))
+    except ValueError:
+        quiet_seconds = 0.3
+    if not math.isfinite(quiet_seconds) or quiet_seconds <= 0:
+        quiet_seconds = 0.3
     return {
         "end_marker": end_marker.strip() or None,
         "frames": frames,
         "max_sessions": max(1, max_sessions),
+        "quiet_seconds": min(quiet_seconds, 5.0),
     }
 
 
@@ -403,10 +412,26 @@ def _invoke(
 
 
 # --- persistent mode: one process per conversation -------------------------------------------
+#
+# The limits and frame rules below mirror ``fi.simulate.agent.wrappers.http_stream`` (this file runs
+# on its own inside the sandbox, so it cannot import it); ``test_process_transport`` holds the two
+# to the same results.
+
+MAX_LINE_BYTES = 1024 * 1024  # one stdout line, like one SSE event
+MAX_REPLY_BYTES = 16 * 1024 * 1024  # one turn's reply, like one SSE response
+MAX_REPLY_FRAMES = 32_768  # frames in one turn's reply, like SSE events
+MAX_QUEUED_BYTES = 16 * 1024 * 1024  # stdout held between reads; the process waits beyond it
+MAX_QUEUED_LINES = 32_768
 
 _MISSING = object()
 _EOF = object()
+_OVERLONG = object()
 _REPLY_KEYS = ("content", "message", "text", "reply", "output", "response")
+_ENDED_LIMIT = 256
+
+
+class FrameError(RuntimeError):
+    """A stdout frame broke the declared frame rules (same cases as ``SSEProtocolError``)."""
 
 
 def _select(value: Any, path: str) -> Any:
@@ -434,6 +459,64 @@ def _matches(envelope: dict[str, Any], rule: Any) -> bool:
     )
 
 
+class _FrameReducer:
+    """Assemble one turn's reply from JSON frames, with ``SSEReducer``'s rules.
+
+    A failure frame raises; a frame that matches more than one text rule, or whose text is not a
+    string, raises; ``message_id_path`` starts a new line when a delta's message changes.
+    """
+
+    def __init__(self, spec: dict[str, Any]) -> None:
+        self.spec = spec
+        self.text = ""
+        self.frames = 0
+        self._message_ids: dict[int, Any] = {}
+
+    def accept(self, value: Any) -> str | None:
+        """Take one decoded frame; the reply text once the completion rule matches, else None."""
+        self.frames += 1
+        if self.frames > MAX_REPLY_FRAMES:
+            raise FrameError(f"reply exceeds {MAX_REPLY_FRAMES} frames")
+        envelope = {"event": "message", "data": value, "id": None}
+        if _matches(envelope, self.spec.get("failure")):
+            message = _select(envelope, "data.message")
+            raise FrameError(
+                message if isinstance(message, str) and message else "agent declared failure"
+            )
+        matched: list[tuple[int, dict[str, Any], str]] = []
+        for index, rule in enumerate(self.spec.get("text") or []):
+            if not isinstance(rule, dict):
+                continue
+            if rule.get("when") is not None and not _matches(envelope, rule["when"]):
+                continue
+            piece = _select(envelope, str(rule.get("path") or ""))
+            if piece is _MISSING or piece is None:
+                continue
+            if not isinstance(piece, str):
+                raise FrameError("frame text value must be a string")
+            matched.append((index, rule, piece))
+        if len(matched) > 1:
+            raise FrameError("frame matched multiple text rules")
+        if matched:
+            index, rule, piece = matched[0]
+            if rule.get("message_id_path"):
+                message_id = _select(envelope, str(rule["message_id_path"]))
+                prior = self._message_ids.get(index, _MISSING)
+                if (
+                    prior is not _MISSING
+                    and message_id is not _MISSING
+                    and message_id != prior
+                    and self.text
+                ):
+                    self.text += "\n"
+                if message_id is not _MISSING:
+                    self._message_ids[index] = message_id
+            self.text = self.text + piece if rule.get("mode") == "delta" else piece
+        if _matches(envelope, self.spec.get("completion")):
+            return self.text
+        return None
+
+
 def _line_value(line: str) -> Any:
     stripped = line.strip()
     if stripped.startswith(("{", "[")):
@@ -453,12 +536,73 @@ def _line_text(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value)
 
 
-class _Session:
+class _Lines:
+    """The process's stdout lines, bounded in count and bytes; a full buffer makes the reader wait."""
+
     def __init__(self) -> None:
+        self._items: collections.deque[tuple[Any, int]] = collections.deque()
+        self._bytes = 0
+        self._closed = False
+        self._ready = threading.Condition()
+
+    def put(self, item: Any, size: int = 0) -> None:
+        with self._ready:
+            while not self._closed and self._items and (
+                self._bytes + size > MAX_QUEUED_BYTES or len(self._items) >= MAX_QUEUED_LINES
+            ):
+                self._ready.wait()
+            if self._closed:
+                return
+            self._items.append((item, size))
+            self._bytes += size
+            self._ready.notify_all()
+
+    def close(self) -> None:
+        """Release a reader waiting for room; lines after this are dropped."""
+        with self._ready:
+            self._closed = True
+            self._items.clear()
+            self._bytes = 0
+            self._ready.notify_all()
+
+    def get(self, timeout: float) -> Any:
+        with self._ready:
+            if not self._ready.wait_for(
+                lambda: bool(self._items) or self._closed, timeout=max(0.0, timeout)
+            ):
+                raise queue.Empty
+            if not self._items:
+                return _EOF
+            item, size = self._items.popleft()
+            self._bytes -= size
+            self._ready.notify_all()
+            return item
+
+    def drain(self) -> int:
+        """Drop every line waiting now, without blocking; how many were dropped.
+
+        The end of output is kept, so a process that exited is still reported.
+        """
+        with self._ready:
+            ended = any(item is _EOF for item, _ in self._items)
+            dropped = sum(1 for item, _ in self._items if item is not _EOF)
+            self._items.clear()
+            self._bytes = 0
+            if ended:
+                self._items.append((_EOF, 0))
+            self._ready.notify_all()
+            return dropped
+
+
+class _Session:
+    def __init__(self, restarted_after: str | None = None) -> None:
         self.lock = threading.Lock()
-        self.lines: queue.Queue = queue.Queue()
+        self.lines = _Lines()
         self.stderr: collections.deque[str] = collections.deque(maxlen=50)
         self.used = time.monotonic()
+        self.busy = 0
+        self.turns = 0
+        self.restarted_after = restarted_after
         environment = {**os.environ, "PYTHONUNBUFFERED": "1"}
         bin_dir = os.path.dirname(sys.executable)
         if bin_dir:
@@ -479,16 +623,28 @@ class _Session:
         threading.Thread(target=self._pump_stderr, daemon=True).start()
 
     def _pump_stdout(self) -> None:
+        stream = self.process.stdout
         try:
-            for raw in iter(self.process.stdout.readline, b""):
-                self.lines.put(_ANSI.sub("", raw.decode("utf-8", errors="replace")).rstrip("\r\n"))
+            while True:
+                raw = stream.readline(MAX_LINE_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_LINE_BYTES and not raw.endswith(b"\n"):
+                    # Skip the rest of the line: one over-long line is one failed reply, never
+                    # two replies.
+                    while raw and not raw.endswith(b"\n"):
+                        raw = stream.readline(MAX_LINE_BYTES)
+                    self.lines.put(_OVERLONG)
+                    continue
+                text = _ANSI.sub("", raw.decode("utf-8", errors="replace")).rstrip("\r\n")
+                self.lines.put(text, len(raw))
         except (OSError, ValueError):
             pass
         self.lines.put(_EOF)
 
     def _pump_stderr(self) -> None:
         try:
-            for raw in iter(self.process.stderr.readline, b""):
+            for raw in iter(lambda: self.process.stderr.readline(MAX_LINE_BYTES), b""):
                 self.stderr.append(raw.decode("utf-8", errors="replace").rstrip())
         except (OSError, ValueError):
             pass
@@ -508,8 +664,35 @@ class _Session:
             f"persistent command {status} {when}" + (f": {detail}" if detail else "")
         )
 
-    def exchange(self, encoded: str, timeout: float) -> str:
+    def _settle(self, quiet: float) -> int:
+        """Drop what a new process prints before its first turn (a banner); how many lines."""
+        dropped = 0
+        deadline = time.monotonic() + max(quiet * 8, 2.0)
+        while time.monotonic() < deadline:
+            try:
+                line = self.lines.get(timeout=quiet)
+            except queue.Empty:
+                break
+            if line is _EOF:
+                self.lines.put(_EOF)
+                break
+            dropped += 1
+        return dropped
+
+    def exchange(self, encoded: str, timeout: float) -> tuple[str, dict[str, Any]]:
+        """Write one turn and read its reply; the reply and this turn's trace."""
         self.used = time.monotonic()
+        quiet = PERSISTENT["quiet_seconds"]
+        first = self.turns == 0
+        self.turns += 1
+        trace: dict[str, Any] = {
+            "process_started": first,
+            "process_pid": self.process.pid,
+            "stale_lines_dropped": (self._settle(quiet) if first else 0)
+            + self.lines.drain(),
+        }
+        if first and self.restarted_after:
+            trace["restarted_after"] = self.restarted_after
         try:
             self.process.stdin.write(encoded.encode("utf-8") + b"\n")
             self.process.stdin.flush()
@@ -518,50 +701,52 @@ class _Session:
         deadline = time.monotonic() + timeout
         frames = PERSISTENT["frames"]
         end_marker = PERSISTENT["end_marker"]
+        reducer = _FrameReducer(frames) if frames is not None else None
         texts: list[str] = []
-        streamed = ""
+        received = 0
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                self.close()
                 raise TimeoutError(
                     f"persistent command did not finish its reply within {timeout:.0f}s"
                 )
+            # Without an end marker or frames, the reply is every line written until stdout
+            # goes quiet, so a reply of several lines is one reply.
+            settling = reducer is None and end_marker is None and bool(texts)
             try:
-                line = self.lines.get(timeout=remaining)
+                line = self.lines.get(timeout=min(remaining, quiet) if settling else remaining)
             except queue.Empty:
+                if settling:
+                    trace["reply_lines"] = len(texts)
+                    return "\n".join(texts), trace
                 continue
             if line is _EOF:
+                self.lines.put(_EOF)
                 raise self._exited("before its reply completed")
+            if line is _OVERLONG:
+                raise FrameError(f"stdout line exceeds {MAX_LINE_BYTES} bytes")
+            received += len(line)
+            if received > MAX_REPLY_BYTES:
+                raise FrameError(f"reply exceeds {MAX_REPLY_BYTES} bytes")
             if end_marker is not None and line.strip() == end_marker:
-                return streamed if frames is not None else "\n".join(texts)
+                if reducer is not None:
+                    trace["reply_frames"] = reducer.frames
+                    return reducer.text, trace
+                trace["reply_lines"] = len(texts)
+                return "\n".join(texts), trace
             if not line.strip():
                 continue
             value = _line_value(line)
-            if frames is None:
+            if reducer is None:
                 texts.append(_line_text(value))
-                if end_marker is None:
-                    return texts[0]
                 continue
-            envelope = {"event": "message", "data": value, "id": None}
-            if _matches(envelope, frames.get("failure")):
-                message = _select(envelope, "data.message")
-                raise RuntimeError(
-                    message if isinstance(message, str) and message else "agent declared failure"
-                )
-            for rule in frames.get("text") or []:
-                if not isinstance(rule, dict) or (
-                    rule.get("when") is not None and not _matches(envelope, rule["when"])
-                ):
-                    continue
-                piece = _select(envelope, str(rule.get("path") or ""))
-                if isinstance(piece, str):
-                    streamed = streamed + piece if rule.get("mode") == "delta" else piece
-                    break
-            if _matches(envelope, frames.get("completion")):
-                return streamed
+            done = reducer.accept(value)
+            if done is not None:
+                trace["reply_frames"] = reducer.frames
+                return done, trace
 
     def close(self) -> None:
+        self.lines.close()
         if self.process.poll() is None:
             _kill_process_group(self.process.pid, signal.SIGTERM)
             try:
@@ -576,29 +761,62 @@ class _Session:
 
 
 _SESSIONS: dict[str, _Session] = {}
+# Why a conversation's last process ended early, so its next process says it is a restart.
+_ENDED: collections.OrderedDict[str, str] = collections.OrderedDict()
 _SESSIONS_LOCK = threading.Lock()
 
 
+def _ended(thread_id: str, reason: str) -> None:
+    with _SESSIONS_LOCK:
+        _ENDED[thread_id] = reason
+        _ENDED.move_to_end(thread_id)
+        while len(_ENDED) > _ENDED_LIMIT:
+            _ENDED.popitem(last=False)
+
+
 def _session(thread_id: str) -> _Session:
+    """The conversation's live session, marked busy; the caller must ``_release`` it."""
+    evicted: list[_Session] = []
+    try:
+        with _SESSIONS_LOCK:
+            current = _SESSIONS.get(thread_id)
+            if current is not None and current.alive:
+                current.busy += 1
+                return current
+            restarted_after = _ENDED.pop(thread_id, None)
+            if current is not None:
+                _SESSIONS.pop(thread_id, None)
+                evicted.append(current)
+                restarted_after = restarted_after or "process_exited"
+            # Evict the least recently used idle conversations; one mid-turn is never picked.
+            idle = sorted(
+                (key for key, value in _SESSIONS.items() if value.busy == 0),
+                key=lambda key: _SESSIONS[key].used,
+            )
+            while len(_SESSIONS) >= PERSISTENT["max_sessions"] and idle:
+                evicted.append(_SESSIONS.pop(idle.pop(0)))
+            created = _Session(restarted_after)
+            created.busy = 1
+            _SESSIONS[thread_id] = created
+            return created
+    finally:
+        # Stopping a process can take seconds: never while holding the sessions lock.
+        for session in evicted:
+            session.close()
+
+
+def _release(session: _Session) -> None:
+    with _SESSIONS_LOCK:
+        session.busy -= 1
+
+
+def close_session(thread_id: str, session: _Session | None = None) -> bool:
+    """Stop the conversation's process (only ``session``'s, when given)."""
     with _SESSIONS_LOCK:
         current = _SESSIONS.get(thread_id)
-        if current is not None and current.alive:
-            return current
-        if current is not None:
-            _SESSIONS.pop(thread_id, None)
-        while len(_SESSIONS) >= PERSISTENT["max_sessions"]:
-            oldest = min(_SESSIONS, key=lambda key: _SESSIONS[key].used)
-            _SESSIONS.pop(oldest).close()
-        created = _Session()
-        _SESSIONS[thread_id] = created
-        return created
-
-
-def close_session(thread_id: str) -> bool:
-    with _SESSIONS_LOCK:
-        current = _SESSIONS.pop(thread_id, None)
-    if current is None:
-        return False
+        if current is None or (session is not None and current is not session):
+            return False
+        _SESSIONS.pop(thread_id)
     current.close()
     return True
 
@@ -612,13 +830,30 @@ def _invoke_persistent(payload: dict[str, Any], *, timeout: float | None) -> dic
     )
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     session = _session(thread_id)
-    with session.lock:
-        try:
-            return {"content": session.exchange(encoded, effective_timeout)}
-        except Exception:
-            if not session.alive:
-                close_session(thread_id)
-            raise
+    try:
+        with session.lock:
+            try:
+                content, trace = session.exchange(encoded, effective_timeout)
+            except TimeoutError:
+                # A late reply must never reach the next turn: stop this process, and the
+                # conversation's next turn starts a fresh one that says so.
+                _ended(thread_id, "timeout")
+                close_session(thread_id, session)
+                raise
+            except Exception:
+                if not session.alive:
+                    _ended(thread_id, "process_exited")
+                    close_session(thread_id, session)
+                raise
+    finally:
+        _release(session)
+    return {
+        "content": content,
+        "metadata": {"persistent_process": trace},
+        "events": [
+            {"type": "external_agent", "name": "persistent_process_turn", "payload": trace}
+        ],
+    }
 
 
 class Handler(BaseHTTPRequestHandler):

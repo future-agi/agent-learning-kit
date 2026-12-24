@@ -76,19 +76,22 @@ def provider_of(connector: str) -> ProviderType | None:
 def http_chat_profile(config: Mapping[str, Any]) -> dict[str, Any]:
     """Build a sanitized, secret-free profile from a connected chat endpoint.
 
-    A plain HTTP endpoint's profile is unchanged, so its digest is too. Any other transport is
-    named in the profile; a WebSocket endpoint takes a ws:// or wss:// URL.
+    A plain HTTP endpoint's profile is unchanged, so its digest is too. A WebSocket or SSE
+    endpoint is named in the profile (``transport`` aliases such as ``wss`` are resolved as the
+    runner resolves them); a WebSocket endpoint takes a ws:// or wss:// URL. Any other
+    ``transport`` value is read as plain HTTP, as it always was.
     """
+    from ..chat_transport import normalized_chat_transport
+
     url = str(config.get("url") or config.get("source_target_id") or "").strip()
-    transport = str(config.get("transport") or "http").strip().lower() or "http"
+    transport = normalized_chat_transport(config.get("transport"))
+    if transport not in {"websocket", "sse"}:
+        transport = "http"
     if transport == "websocket":
         if not url.startswith(("ws://", "wss://")):
             raise ValueError("websocket chat agent requires a ws:// or wss:// url")
-    elif transport in {"http", "sse"}:
-        if not url.startswith(("http://", "https://")):
-            raise ValueError("http chat agent requires an http:// or https:// url")
-    else:
-        raise ValueError(f"chat agent transport {transport!r} is not a connected endpoint")
+    elif not url.startswith(("http://", "https://")):
+        raise ValueError("http chat agent requires an http:// or https:// url")
     profile: dict[str, Any] = {
         "provider": HTTP_CHAT_PROVIDER,
         "source_target_id": url,

@@ -932,16 +932,19 @@ class RuntimeInterface(BaseModel):
         "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the chat response on stdout. "
         "Use command with mode='persistent' for a long-running process that reads one JSON "
         "line per turn on stdin and writes its reply on stdout (ended by end_marker, by "
-        "frames, or as one line). Use mcp for an MCP stdio server command invoked via "
-        "JSON-RPC tools/call. Startup commands, ACP, and WebSocket are not supported "
-        "generated chat ingress.",
+        "frames, or by stdout going quiet). Use mcp for an MCP stdio server command invoked "
+        "via JSON-RPC tools/call. Use websocket for an existing WebSocket chat endpoint: "
+        "protocol fi.alk, or json_template with request_template and frames or "
+        "response_path for the agent's own messages. Startup commands and ACP are not "
+        "supported generated chat ingress.",
     )
     protocol: str = Field(
         default="fi.alk",
         description="HTTP supports fi.alk, openai_chat, or json_template. Callable, "
         "command, and mcp bridges require fi.alk. Use command_input to declare stdin_json, "
-        "stdin_text, argv, or temp_file delivery for command bridges. Use json_template only "
-        "for a source-owned HTTP JSON API, not ACP or WebSocket.",
+        "stdin_text, argv, or temp_file delivery for command bridges. Use json_template for a "
+        "source-owned HTTP JSON API, or for a WebSocket that speaks its own JSON messages; "
+        "never for ACP.",
     )
     entrypoint: str = Field(
         default="",
@@ -1041,7 +1044,8 @@ class RuntimeInterface(BaseModel):
         default="",
         max_length=128,
         description="For mode='persistent' only: a stdout line exactly equal to this marker "
-        "ends the reply. Without it (and without frames) the first stdout line is the reply.",
+        "ends the reply. Without it (and without frames) the reply is every line written "
+        "until stdout goes quiet.",
     )
     frames: HTTPStreamSpec | None = Field(
         default=None,

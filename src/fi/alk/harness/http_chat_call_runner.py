@@ -80,12 +80,19 @@ def _extract_headers(config: Mapping[str, Any]) -> dict[str, str]:
 
 
 def connection_problem(trace: Mapping[str, Any]) -> FailureCause | None:
-    """The closed cause of a turn that failed to connect or timed out, from the transport's flags."""
+    """``CHAT_TARGET_REFUSED`` when the connection to the agent never opened, else None.
+
+    Only a refused connection or a host that did not resolve, with nothing exchanged, is ours to
+    retry. A turn that timed out (an SSE stream past its deadline included), a TLS or certificate
+    failure, or a socket that broke mid-conversation is the agent's, as it always was.
+    """
     if not trace or trace.get("failure_stage") == "tool_events":
         return None
-    if trace.get("timeout_error") is True:
-        return FailureCause.CHAT_TARGET_TIMEOUT
-    if trace.get("network_error") is True and not trace.get("status_code"):
+    if (
+        trace.get("connect_failed") is True
+        and trace.get("timeout_error") is not True
+        and not trace.get("status_code")
+    ):
         return FailureCause.CHAT_TARGET_REFUSED
     return None
 
@@ -286,8 +293,8 @@ class HttpChatCallRunner:
             trace = exc.trace if isinstance(exc, HTTPCallFailure) else {}
             status = trace.get("status_code") if trace else None
             detail = sanitize_diagnostic(str(exc), secrets)
-            # A reply that never completed, or a connection that never opened, is a
-            # connection problem, not the agent failing the scenario.
+            # A connection that never opened is a connection problem, not the agent failing
+            # the scenario.
             cause = connection_problem(trace)
             wrapped = CallAborted(
                 f"http_chat_target_failed: {type(exc).__name__}: {detail}",

@@ -32,18 +32,19 @@ def _trace(response: Any) -> dict[str, Any]:
     return dict(((getattr(response, "metadata", None) or {}).get("external_agent")) or {})
 
 
-def _session_id(response: Any) -> str | None:
-    """The conversation or session id the agent echoed on a turn, if any."""
-    trace = _trace(response)
-    if trace.get("session_id"):
-        return str(trace["session_id"])
+def _session_id(response: Any, sent: str) -> str | None:
+    """The conversation or session id the agent echoed on a turn, if any.
+
+    An id equal to the one we sent (``sent``) proves nothing: an agent with no memory can echo
+    it back on every turn.
+    """
+    candidates = [_trace(response).get("session_id")]
     for source in (getattr(response, "metadata", None), getattr(response, "state", None)):
-        if not isinstance(source, Mapping):
-            continue
-        for key in SESSION_KEYS:
-            value = source.get(key)
-            if isinstance(value, (str, int)) and str(value):
-                return str(value)
+        if isinstance(source, Mapping):
+            candidates.extend(source.get(key) for key in SESSION_KEYS)
+    for value in candidates:
+        if isinstance(value, (str, int)) and str(value) and str(value) != sent:
+            return str(value)
     return None
 
 
@@ -55,9 +56,9 @@ def transport_of(wrapper: Any) -> str:
 
 
 def _streams(wrapper: Any) -> bool:
-    return getattr(wrapper, "sse", None) is not None or (
-        getattr(wrapper, "frames", None) is not None
-        or getattr(getattr(wrapper, "process", None), "frames", None) is not None
+    return (
+        getattr(wrapper, "sse", None) is not None
+        or getattr(wrapper, "frames", None) is not None
     )
 
 
@@ -73,7 +74,7 @@ def _turn(response: Any | None, error: str | None, started: float) -> dict[str, 
         # The agent was never reached, or never finished: a connection problem.
         "connection_error": response is None
         or bool(trace.get("network_error") or trace.get("timeout_error")),
-        "agent_started": bool(trace.get("process_started") or trace.get("socket_opened")),
+        "agent_started": bool(trace.get("socket_opened")),
     }
 
 
@@ -94,9 +95,6 @@ async def _check_cancel(wrapper: Any) -> str:
         await cancel()
     except Exception:  # noqa: BLE001 - reported, never raised
         return FAILED
-    process = getattr(wrapper, "process", None)
-    if process is not None:
-        return FAILED if getattr(process, "running", False) else OK
     if hasattr(wrapper, "_socket"):
         return FAILED if getattr(wrapper, "_socket", None) is not None else OK
     return OK if getattr(wrapper, "cancelled", False) else FAILED
@@ -149,7 +147,8 @@ async def check_session_continuity(
         if code.lower() in str(response_2.content or "").lower():
             method = "recalled_fact"
         else:
-            first_id, second_id = _session_id(response_1), _session_id(response_2)
+            first_id = _session_id(response_1, thread)
+            second_id = _session_id(response_2, thread)
             if first_id and first_id == second_id:
                 method = "session_id"
     passed = method is not None

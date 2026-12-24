@@ -21,7 +21,6 @@ from fi.simulate.agent.wrappers.http import (
     _STRING_TYPE_ERROR_MARKERS,
 )
 
-from .chat_continuity import check_session_continuity
 from .chat_transport import create_chat_wrapper, filter_request_variables
 from .diagnostics import (
     PROVIDER_CREDENTIALS_MISSING,
@@ -304,27 +303,6 @@ def _usable_tool_call(call):
     return isinstance(name, str) and bool(name.strip()) and isinstance(arguments, dict)
 
 
-async def _continuity_receipt(make_wrapper, redaction_values) -> dict:
-    """The two-turn continuity result for a receipt, with errors redacted; never raises."""
-    wrapper = None
-    try:
-        wrapper = make_wrapper()
-        result = await check_session_continuity(wrapper)
-    except Exception as exc:  # noqa: BLE001 - informative only
-        result = {"passed": False, "method": None, "error": type(exc).__name__}
-    finally:
-        close = getattr(wrapper, "aclose", None)
-        if close is not None:
-            try:
-                await close()
-            except Exception:  # noqa: BLE001
-                pass
-    for turn in result.get("turns", []):
-        if isinstance(turn.get("error"), str):
-            turn["error"] = sanitize_diagnostic(turn["error"], redaction_values)[:1000]
-    return result
-
-
 async def probe_chat_ingress(
     *,
     interface,
@@ -344,14 +322,7 @@ async def probe_chat_ingress(
     job=None,
     runtime=None,
     headers=None,
-    check_continuity=False,
 ):
-    """Send one turn and require a usable reply.
-
-    With ``check_continuity`` a passed probe also runs the two-turn session-continuity check on
-    a fresh conversation and records it, with the transport's capability report, in the receipt
-    (``receipt["continuity"]``). That check informs; it never fails readiness.
-    """
     from .authoring_runtime_validation import RuntimeValidationError
 
     redaction_values = {**(redaction_values or {}), **(local_auth_values or {})}
@@ -484,20 +455,6 @@ async def probe_chat_ingress(
                 unconfirmed_proxy_blocked_hosts=detection.unconfirmed_proxy_hosts,
             )
         receipt["status"] = "passed"
-        if check_continuity:
-            receipt["continuity"] = await _continuity_receipt(
-                lambda: create_chat_wrapper(
-                    interface,
-                    endpoint,
-                    timeout=timeout,
-                    total_timeout=timeout,
-                    secret_values=secret_values,
-                    local_auth_values=local_auth_values,
-                    headers=headers,
-                    allow_variable_defaults=True,
-                ),
-                redaction_values,
-            )
     except RuntimeValidationError:
         raise
     except Exception as exc:

@@ -41,6 +41,10 @@ from fi.simulate.agent.wrappers.http_stream import (
 )
 
 
+class WebSocketConnectFailed(ConnectionError):
+    """The agent's socket never opened: the connection was refused or the host did not resolve."""
+
+
 class WebSocketAgentWrapper(AgentWrapper):
     """WebSocket target adapter.
 
@@ -244,7 +248,10 @@ class WebSocketAgentWrapper(AgentWrapper):
         if parsed.query:
             path = f"{path}?{parsed.query}"
         key = base64.b64encode(os.urandom(16)).decode("ascii")
-        sock = socket.create_connection((host, port), timeout=self.timeout)
+        try:
+            sock = socket.create_connection((host, port), timeout=self.timeout)
+        except (ConnectionRefusedError, socket.gaierror) as exc:
+            raise WebSocketConnectFailed(f"WebSocket agent unreachable: {exc}") from exc
         try:
             if parsed.scheme == "wss":
                 context = ssl.create_default_context()
@@ -365,7 +372,7 @@ class WebSocketAgentWrapper(AgentWrapper):
         started = time.time()
         headers = self._request_headers()
         error: Optional[str] = None
-        timeout_error = network_error = False
+        timeout_error = network_error = connect_failed = False
         result: dict[str, Any] = {"text": "", "frames": 0, "opened": False}
         try:
             text = self._custom_payload(input)
@@ -376,7 +383,10 @@ class WebSocketAgentWrapper(AgentWrapper):
         except Exception as exc:  # noqa: BLE001 - every failure becomes this turn's trace
             error = str(exc) or type(exc).__name__
             timeout_error = isinstance(exc, (TimeoutError, socket.timeout))
-            network_error = timeout_error or isinstance(exc, (ConnectionError, OSError))
+            # Only a connection that never opened is a connect failure. A TLS or certificate
+            # error, or a socket that broke mid-conversation, is the agent's endpoint answering.
+            connect_failed = isinstance(exc, WebSocketConnectFailed)
+            network_error = connect_failed or isinstance(exc, ConnectionError)
         parsed = urlparse(self.endpoint)
         trace = {
             **self.metadata,
@@ -398,6 +408,7 @@ class WebSocketAgentWrapper(AgentWrapper):
             "failure_stage": None if error is None else "websocket",
             "timeout_error": timeout_error,
             "network_error": network_error,
+            "connect_failed": connect_failed,
             "request_header_names": sorted(headers),
             "auth": {
                 "mode": "bearer" if self._resolved_api_key() else "none",

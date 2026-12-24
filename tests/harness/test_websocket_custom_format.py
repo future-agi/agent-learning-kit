@@ -161,7 +161,9 @@ def test_connected_endpoint_picks_its_wrapper_by_transport():
     }
     wrapper = create_endpoint_wrapper(config, timeout=5, api_key="key")
     assert isinstance(wrapper, WebSocketAgentWrapper)
-    assert wrapper.headers["Authorization"] == "Bearer key"
+    assert wrapper.api_key == "key"
+    assert "Authorization" not in wrapper.headers
+    assert wrapper._request_headers()["Authorization"] == "Bearer key"
     assert endpoint_url_error({**config, "url": "https://agent.example.com"}) == (
         "websocket_url_invalid"
     )
@@ -183,8 +185,39 @@ def test_profile_names_a_non_http_transport_and_keeps_http_unchanged():
     assert websocket["url"] == "wss://agent.example.com/chat"
     with pytest.raises(ValueError, match="ws:// or wss://"):
         http_chat_profile({"url": "https://agent.example.com", "transport": "websocket"})
-    with pytest.raises(ValueError, match="not a connected endpoint"):
-        http_chat_profile({"url": "https://agent.example.com", "transport": "process"})
+    # The runner's aliases resolve the same way here.
+    assert http_chat_profile({"url": "wss://agent.example.com/chat", "transport": "wss"}) == (
+        websocket
+    )
+    assert http_chat_profile({"url": "https://agent.example.com/chat", "transport": "https"}) == (
+        http
+    )
+    # A transport value the profile never read before is still read as plain HTTP.
+    for ignored in ("process", "carrier-pigeon"):
+        assert http_chat_profile(
+            {"url": "https://agent.example.com/chat", "transport": ignored}
+        ) == http
+
+
+def test_bearer_from_the_connection_is_recorded_as_bearer_auth():
+    with websocket_agent() as (url, _state):
+        wrapper = create_endpoint_wrapper(
+            {"url": url, "transport": "websocket", "request_template": TEMPLATE, "frames": FRAME_SPEC},
+            timeout=5,
+            api_key="key",
+        )
+
+        async def converse():
+            try:
+                return await wrapper.call(_turn("hello"))
+            finally:
+                await wrapper.aclose()
+
+        response = asyncio.run(converse())
+    trace = response.metadata["external_agent"]
+    assert trace["success"] is True
+    assert trace["auth"]["mode"] == "bearer"
+    assert "authorization" in [name.lower() for name in trace["request_header_names"]]
 
 
 def test_frames_are_validated_like_sse_rules():
