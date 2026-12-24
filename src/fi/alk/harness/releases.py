@@ -81,6 +81,8 @@ ENVIRONMENT_MANIFEST = "release.json"
 SUITE_MANIFEST = "suite.json"
 TOOLS = "tools.json"
 POLICY = "policy.json"
+# The brief the environment gives the agent that works in it: its role, the world's clock, what it may and may not do.
+AGENT_BRIEF = "agent_brief.md"
 SERVERS = "servers.json"
 SITE = "site"
 SITE_MANIFEST = "site.json"

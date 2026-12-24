@@ -1037,6 +1037,21 @@ def _call_terminal(client: TestClient, sid: str, *, task_id: str | None = None) 
     return _result(resp.text)
 
 
+def test_task_tools_serves_the_agent_brief_in_provider_shapes_only() -> None:
+    class _Briefed(_Releases):
+        def agent_brief(self, environment: str) -> str:
+            return "You are the returns desk. It is Monday 26 October 2026."
+
+    for releases, expected in ((_Briefed(), "You are the returns desk. It is Monday 26 October 2026."), (_Releases(), None)):
+        client = _client(releases)
+        sid = _open(client)
+        shaped = client.get("/retail-returns/task_tools?format=openai", headers={"X-Session-ID": sid}).json()
+        assert shaped.get("agent_brief") == expected
+        # The plain ORS shape is the standard's own and never carries it.
+        plain = client.get("/retail-returns/task_tools", headers={"X-Session-ID": sid}).json()
+        assert "agent_brief" not in plain
+
+
 def test_u39_create_unknown_weighted_reward_refused_before_open() -> None:
     releases = _ArmableReleases()
     client = _client(releases)

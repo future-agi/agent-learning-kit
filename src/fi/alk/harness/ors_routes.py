@@ -518,15 +518,21 @@ def ors_router(
         format: str | None = Query(default=None),  # noqa: A002
     ) -> dict[str, Any]:
         """This environment has one set of tools, so these are the same as `/tools`, plus `speech_tool`: the tool this
-        episode speaks to its person through, or null when it has no conversation."""
+        episode speaks to its person through, or null when it has no conversation. A provider-shaped listing also
+        carries `agent_brief` when the environment has one: the agent's role, the world's clock and what it may do,
+        which no tool returns. The `ors` shape stays the standard's own."""
         environment = _environment(environment)
         seen = _episode(x_session_id).observe()
-        return _shaped(
+        listing = _shaped(
             seen.tools,
             format,
             speech_tool=seen.speech_tool,
             terminal=seen.terminal or _terminal_for(environment),
         )
+        brief = getattr(releases, "agent_brief", None)
+        if "format" in listing and callable(brief) and (text := brief(environment)):
+            listing["agent_brief"] = text
+        return listing
 
     # --- acting ------------------------------------------------------------------------
 

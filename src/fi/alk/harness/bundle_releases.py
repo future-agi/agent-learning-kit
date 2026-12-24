@@ -54,6 +54,7 @@ from .judge import INCONCLUSIVE, UNMEASURED, judge_sub_goal
 from .ors_adapter import Split, SplitType, is_train_split
 from .prove import executes, has_actors, prepared
 from .releases import (
+    AGENT_BRIEF,
     WORLD,
     ReleaseError,
     ToolDefinition,
@@ -129,6 +130,8 @@ class _Release:
     splits: Mapping[str, str]
     # The sealed releases by name and digest: the digests pin the world, the checks and the sub-goals.
     identity: Mapping[str, Any]
+    # The environment's brief for its agent ("" when the release carries none): served with the tool listing.
+    agent_brief: str = ""
 
 
 class _Catalogue:
@@ -502,6 +505,10 @@ class Served:
         names = sorted(set(self._release(environment).splits.values()))
         return [Split(name, _SPLIT_TYPES.get(name, SplitType.VALIDATION)) for name in names]
 
+    def agent_brief(self, environment: str) -> str:
+        """The brief this environment gives its agent, or "" when its release carries none."""
+        return self._release(environment).agent_brief
+
     def tools(self, environment: str) -> list[PublicTool]:
         return list(self._release(environment).tools.published())
 
@@ -630,6 +637,11 @@ class BundleReleases(Served):
                 "environment": {"name": environment.name, "digest": environment.digest},
                 "suite": {"name": suite.name, "digest": suite.digest},
             },
+            agent_brief=(
+                (environment_root / AGENT_BRIEF).read_text(encoding="utf-8").strip()
+                if (environment_root / AGENT_BRIEF).is_file()
+                else ""
+            ),
         )
 
     def close(self) -> None:

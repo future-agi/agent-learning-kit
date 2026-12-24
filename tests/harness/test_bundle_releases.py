@@ -1042,3 +1042,17 @@ def test_weighted_reward_exception_preserves_official_decision_opted_in_and_plai
         assert decision_plain.weighted is None
     finally:
         ep_plain.close()
+
+
+def test_release_carries_the_environments_agent_brief(built):
+    """`sample_agent.md` is sealed into the environment release as its agent brief and served by name."""
+    from fi.alk import environments
+    from fi.alk.harness.releases import AGENT_BRIEF
+
+    source = (Path(environments.__file__).parent / "retail" / "sample_agent.md").read_text(encoding="utf-8")
+    assert (built / "environment" / AGENT_BRIEF).read_text(encoding="utf-8") == source
+    made = BundleReleases([(built / "environment", built / "suite")], judge=_Judge(), customer=_scripted())
+    try:
+        assert made.agent_brief(ENV) == source.strip()
+    finally:
+        made.close()

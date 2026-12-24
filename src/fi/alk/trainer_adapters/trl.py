@@ -346,6 +346,8 @@ class FutureAgiEnvironment:
     _tool_name_map: Mapping[str, str] = {}
     _listed_tool_schemas: Mapping[str, Mapping[str, Any]] = {}
     _speech_tool: str | None = None
+    # The environment's brief for its agent, as the probe episode's tool listing served it; None when it has none.
+    _agent_brief: str | None = None
     _terminal_tool: str | None = None
     _terminal_arg: str | None = None
 
@@ -788,6 +790,7 @@ def environment_factory(
         )
     """
     openai_by_name: dict[str, Mapping[str, Any]] = {}
+    agent_brief: str | None = None
     if training_run is not None:
         training_run = sdk._validate_label_str("training_run", training_run)
     if round is not None:
@@ -810,6 +813,7 @@ def environment_factory(
             terminal = probe.terminal_tool
             terminal_arg = getattr(probe, "terminal_arg", None)
             openai_listing = probe._listing(format="openai")
+            agent_brief = str(openai_listing.get("agent_brief") or "") or None
             for entry in openai_listing.get("tools") or []:
                 if isinstance(entry, Mapping):
                     ename = str(_function_part(entry).get("name") or "")
@@ -866,6 +870,7 @@ def environment_factory(
     namespace["_tool_name_map"] = tool_name_map
     namespace["_listed_tool_schemas"] = listed_tool_schemas
     namespace["_speech_tool"] = speech_tool
+    namespace["_agent_brief"] = agent_brief
     namespace["_terminal_tool"] = terminal
     namespace["_terminal_arg"] = terminal_arg
     return type(
@@ -922,6 +927,14 @@ def _is_futureagi_environment(obj: Any) -> bool:
 
 
 def _default_system_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
+    """The environment's own brief for its agent when the listing served one (its role, the world's clock, what it
+    may do), then how to speak and end; the generic line alone only when the environment has no brief."""
+    brief = str(getattr(env_cls, "_agent_brief", None) or "").strip()
+    how = _tool_use_prompt(env_cls)
+    return f"{brief}\n\n{how}" if brief else how
+
+
+def _tool_use_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
     if getattr(env_cls, "_terminal_arg", None):
         return sdk.CORPUS_SYSTEM_PROMPT
     raw_to_method = {

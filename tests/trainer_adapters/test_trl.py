@@ -1788,6 +1788,35 @@ def test_trl_run_nograd_parity_check_rejects_too_few_graded_even_when_rate_match
     assert report["parity_ok"] is False
 
 
+def test_trl_default_system_prompt_leads_with_the_environments_agent_brief() -> None:
+    """The listing's `agent_brief` (the agent's role, the world's clock, its policy) opens the default system prompt;
+    an environment that serves none keeps the generic line. A model given only the generic line cannot know the
+    world's date: in round-2 training (24 Dec) 22 of 46 clinic episodes that passed a date used the wrong year."""
+    from fi.alk.trainer_adapters.trl import _default_system_prompt, _with_default_system_prompt
+
+    brief = "You are the clinic front desk. It is Monday 26 October 2026. Verify the patient first."
+
+    class _BriefSvc(Service):
+        def request(self, method, url, *, headers, json_body=None):
+            status, body = super().request(method, url, headers=headers, json_body=json_body)
+            if "/task_tools" in url and "?format=openai" in url and isinstance(body, dict):
+                body["agent_brief"] = brief
+            return status, body
+
+    served = environment_factory(ENV, transport=_BriefSvc(), keepalive_seconds=None, **KEYS)
+    prompt = _default_system_prompt(served)
+    assert prompt.startswith(brief + "\n\n")
+    assert "Use the tools to act." in prompt
+    rows = _with_default_system_prompt([{"role": "user", "content": ""}], served)
+    assert rows[0] == {"role": "system", "content": prompt}
+    # A system prompt the caller wrote is never replaced.
+    own = [{"role": "system", "content": "mine"}, {"role": "user", "content": ""}]
+    assert _with_default_system_prompt(own, served) == own
+
+    plain = environment_factory(ENV, transport=Service(), keepalive_seconds=None, **KEYS)
+    assert _default_system_prompt(plain).startswith("You are an agent helping a customer.")
+
+
 def test_trl_default_system_prompt_uses_sanitized_tool_names() -> None:
     """N1 regression: default system prompt names tools as the model sees them (sanitized)."""
     from fi.alk.trainer_adapters.trl import _default_system_prompt
