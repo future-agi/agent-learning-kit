@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import os
 import sys
@@ -371,6 +372,25 @@ class Stage:
             self._record_interrupted_usage()
             await self._session.stop()
             self._session = None
+
+    async def reset_stateless_session(self, *, call_budget: int | None = None) -> None:
+        """Replace the provider session for a stateless stage, preserving usage and remaining budget."""
+        if self._spec.conversation is not None:
+            raise RuntimeError(
+                "cannot reset a stage with an active ConversationSession"
+            )
+        if self._session is not None:
+            self._record_interrupted_usage()
+            await self._session.stop()
+            self._session = None
+        assert self._backend is not None
+        spec = (
+            dataclasses.replace(self._spec, call_budget=call_budget)
+            if call_budget is not None
+            else self._spec
+        )
+        self._session = self._backend.create(spec)
+        await self._session.start()
 
     async def stream(self, message: str) -> AsyncIterator[Event]:
         """Send a new message and yield events as they arrive."""

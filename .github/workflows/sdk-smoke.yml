@@ -755,6 +755,7 @@ jobs:
               tests/harness/test_langgraph_reference.py \
               tests/harness/test_reading_entry.py \
               tests/harness/test_agent_reading.py \
+              tests/harness/test_reading_effort.py \
               tests/harness/test_newer_python_syntax.py \
               tests/harness/test_crewai_reference.py \
               tests/harness/test_langchain_reference.py \

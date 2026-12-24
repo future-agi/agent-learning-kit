@@ -477,6 +477,7 @@ class SurfaceTask(BaseModel):
     observation: Literal["full", "screenshot"] = "full"
     reference_image: str | None = None
     document: dict[str, Any] | None = None
+    expects_no_mutation: bool = False
 
     @field_validator("reference_image", mode="after")
     @classmethod
@@ -581,6 +582,35 @@ class SurfaceTask(BaseModel):
     @classmethod
     def _dedupe_verifiers(cls, value: list[str]) -> list[str]:
         return list(dict.fromkeys(value))
+
+
+def no_mutation_cap_violation(scenarios: Sequence[Any]) -> str | None:
+    """Single source of truth for the CUA ``expects_no_mutation`` suite cap.
+
+    Returns a violation message when the cap is exceeded (or zero mutating action scenarios
+    remain), else ``None``.
+    """
+    cua = [s for s in scenarios if getattr(s, "surface_task", None) is not None]
+    if not cua:
+        return None
+    no_mut = [
+        s for s in cua if bool(getattr(s.surface_task, "expects_no_mutation", False))
+    ]
+    if not no_mut:
+        return None
+    action = [
+        s
+        for s in cua
+        if not bool(getattr(s.surface_task, "expects_no_mutation", False))
+    ]
+    cap = max(1, len(cua) // 3)
+    if len(action) < 1 or len(no_mut) > cap or len(no_mut) * 2 >= len(cua):
+        return (
+            f"expects_no_mutation cap exceeded: {len(no_mut)}/{len(cua)} "
+            f"no-mutation scenario(s) (action={len(action)}, max_no_mutation={cap}, "
+            "must be <50% and have at least 1 mutating action scenario)"
+        )
+    return None
 
 
 BUILTIN_CURRICULUM_ACTOR_SPECS: dict[str, dict[str, Any]] = {
@@ -1556,7 +1586,10 @@ def validate_scenario(
                 "which this scenario does not supply in variables"
             )
 
-    if not scenario.solution and not allow_empty_solution:
+    expects_no_mutation = bool(
+        scenario.surface_task is not None and scenario.surface_task.expects_no_mutation
+    )
+    if not scenario.solution and not allow_empty_solution and not expects_no_mutation:
         problems.append(
             "no solution: without the actions a correct agent would take, there is no way to "
             "show this scenario can be passed at all"
