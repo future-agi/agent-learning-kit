@@ -865,10 +865,23 @@ def test_trl_default_max_tool_calling_iterations_is_40_and_warns_on_length_clip(
     )
     trainer_clip = _LoopTrainer(target_turns=10)
     trainer_clip.max_completion_length = 4
-    with pytest.warns(UserWarning, match="max_completion_length"):
+    with pytest.warns(UserWarning, match="max_completion_length") as caught:
         make_rollout_func(Env_clip)(
             [_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer_clip
         )
+    # The warning counts the cut-off episodes and says the budget is the whole episode's, and the batch is marked,
+    # so a report can tell "cut off by the budget" from "tried the task and failed".
+    said = str(caught[0].message)
+    assert "1 of 1 episodes were cut off by max_completion_length=4" in said
+    assert "budget for the whole episode" in said
+    assert trainer_clip._alk_truncated == [True]
+
+    # An episode that ends inside its budget is not marked.
+    svc_ok = _LongLoopService()
+    Env_ok = environment_factory(ENV, transport=svc_ok, keepalive_seconds=None, **KEYS)
+    trainer_ok = _LoopTrainer(target_turns=2)
+    make_rollout_func(Env_ok)([_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer_ok)
+    assert trainer_ok._alk_truncated == [False]
 
 
 def test_trl_weight_sync_callback_proves_update_and_catches_stale_vllm(

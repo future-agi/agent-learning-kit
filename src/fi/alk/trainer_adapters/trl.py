@@ -348,6 +348,8 @@ class FutureAgiEnvironment:
     _speech_tool: str | None = None
     _terminal_tool: str | None = None
     _terminal_arg: str | None = None
+    # True when the rollout's episode budget (`max_completion_length`) cut this episode off before it ended itself.
+    truncated: bool = False
 
     def __init__(self) -> None:
         self._stack: ExitStack | None = None
@@ -1386,7 +1388,8 @@ def make_rollout_func(
             max_iters = getattr(trainer, "max_tool_calling_iterations", None)
         if max_iters is None:
             max_iters = DEFAULT_MAX_TOOL_CALLING_ITERATIONS
-        clipped_by_max_completion = False
+        # Rollouts the episode budget cut off: they are still graded, on the world as it stood when they were cut.
+        clipped: set[int] = set()
         pad_id = resolve_pad_id(tokenizer)
 
         try:
@@ -1642,7 +1645,7 @@ def make_rollout_func(
                             and total_len > max_completion_length
                         ):
                             # Drop the entire suffix (and its media) so placeholder runs are never split.
-                            clipped_by_max_completion = True
+                            clipped.add(idx)
                             stopped.add(idx)
                             continue
                         suffix_by_idx[idx] = suffix
@@ -1708,7 +1711,7 @@ def make_rollout_func(
                                 - len(suffix)
                             )
                             if budget < len(post_seq):
-                                clipped_by_max_completion = True
+                                clipped.add(idx)
                                 stopped.add(idx)
                                 post_seq = post_seq[: max(0, budget)]
                                 if post_lp is not None:
@@ -1729,12 +1732,19 @@ def make_rollout_func(
             # Calling get_reward() on the caller thread avoids nested executor deadlock: the first
             # get_reward() triggers coordinator.finish_all_and_wait(), submitting all active
             # episodes to the coordinator's ThreadPoolExecutor at once.
+            for idx in clipped:
+                envs[idx].truncated = True
             rewards = [env.get_reward() for env in envs]
-            if clipped_by_max_completion and max_completion_length is not None:
-                longest = max((len(c) for c in completion_ids), default=0)
+            # Which rows of this batch the budget cut off, for whoever reports on the round: a cut-off episode's
+            # reward says where the world stood when it was cut, not that the model tried the task and failed it.
+            trainer._alk_truncated = [idx in clipped for idx in range(len(envs))]
+            if clipped and max_completion_length is not None:
                 warnings.warn(
-                    f"episode completion reached max_completion_length={max_completion_length} "
-                    f"(longest={longest}); increase max_completion_length so episodes are not truncated",
+                    f"{len(clipped)} of {len(envs)} episodes were cut off by "
+                    f"max_completion_length={max_completion_length}. That is a budget for the whole episode "
+                    "(every model turn plus every tool result and reply between them), not for one turn. "
+                    "A cut-off episode is graded on the world as it stood, so most read as failed; "
+                    "increase max_completion_length so episodes are not truncated",
                     stacklevel=2,
                 )
 
