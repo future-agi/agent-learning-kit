@@ -426,7 +426,7 @@ Find, in roughly this order:
    `/gradio_api/run/predict`; target `path: "/gradio_api/call/<api_name>"` with
    `request_template: {"data": ["{{new_message_content}}"]}`, `health_path: "/gradio_api/info"`
    (or `"/"`), and `response_path: "data.0..."` — ALK's HTTP wrapper automatically follows the
-   2-step `event_id` SSE stream.
+   2-step event-ID SSE stream.
 
    **Noninteractive CLI agents (`kind: "command"`).** When a repository ships a noninteractive
    one-shot CLI (and no HTTP server, exported agent callback, or `langgraph.json`), declare
