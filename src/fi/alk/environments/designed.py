@@ -24,7 +24,6 @@ from typing import Any
 
 from fi.alk.harness.releases import (
     AGENT_BRIEF,
-    load_agent_brief,
     ATTACHED,
     POLICY,
     POLICY_TABLE,
@@ -35,6 +34,7 @@ from fi.alk.harness.releases import (
     WORLD,
     WORLD_IMPLEMENTATION,
     ReleaseError,
+    load_agent_brief,
     seal_environment_release,
     seal_suite_release,
     world_tool_specs,

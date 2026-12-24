@@ -1792,7 +1792,7 @@ def test_trl_run_nograd_parity_check_rejects_too_few_graded_even_when_rate_match
 def test_trl_default_system_prompt_leads_with_the_environments_agent_brief() -> None:
     """The listing's `agent_brief` (the agent's role, the world's clock, its policy) opens the default system prompt;
     an environment that serves none keeps the generic line. A model given only the generic line cannot know the
-    world's date: in one training run 22 of 46 clinic episodes that passed a date used the wrong year."""
+    world's date."""
     from fi.alk.trainer_adapters.trl import _default_system_prompt, _with_default_system_prompt
 
     brief = "You are the clinic front desk. It is Monday 26 October 2026. Verify the patient first."
@@ -2518,3 +2518,17 @@ def test_the_generic_prompt_lines_are_the_ones_the_platform_evaluation_uses() ->
     assert sdk.CORPUS_SYSTEM_PROMPT == (
         "Follow the instructions in the prompt carefully and provide your final answer directly."
     )
+
+    # Which of the two: the corpus line only for an episode that takes its answer in the terminal call and has
+    # nobody to speak to, as the platform decides it.
+    def how(terminal_arg: str | None, speech: str | None) -> str:
+        env = type("E", (), {"_terminal_arg": terminal_arg, "_speech_tool": speech, "_terminal_tool": "finish"})
+        return alk_trl._tool_use_prompt(env)
+
+    customer = alk_trl.DEFAULT_EVAL_SYSTEM_PROMPT.format(
+        speech_line="Speak to the customer only by calling say. ", terminal="finish"
+    )
+    assert how("answer", None) == sdk.CORPUS_SYSTEM_PROMPT
+    assert how("answer", "say") == customer
+    assert how(None, "say") == customer
+    assert how(None, None) == alk_trl.DEFAULT_EVAL_SYSTEM_PROMPT.format(speech_line="", terminal="finish")

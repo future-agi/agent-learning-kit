@@ -1082,6 +1082,9 @@ def test_task_tools_serves_the_agent_brief_in_provider_shapes_only() -> None:
         resp = client.get("/retail-returns/task_tools?format=openai", headers={"X-Session-ID": sid})
         assert resp.status_code == 200, resp.text
         assert resp.json().get("agent_brief") == expected
+        for shape in ("anthropic", "mcp", "OpenAI"):
+            other = client.get(f"/retail-returns/task_tools?format={shape}", headers={"X-Session-ID": sid})
+            assert other.json().get("agent_brief") == expected, shape
         # The plain ORS shape is the standard's own and never carries it.
         plain = client.get("/retail-returns/task_tools", headers={"X-Session-ID": sid}).json()
         assert "agent_brief" not in plain

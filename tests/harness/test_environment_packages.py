@@ -93,18 +93,42 @@ def test_renamed_scenarios_seal(tmp_path: Path) -> None:
     assert {f"v16-s{case:02d}" for case in range(1, 6)} <= {key[:7] for key in keys}
 
 
-_CLOCK_WRITE = re.compile(r"""["']clock["']|\b(?:update|into|from)\s+clock\b""", re.IGNORECASE)
-
-
 def test_no_scenario_setup_moves_the_world_clock() -> None:
     """The trainer adapter reads an environment's agent brief, with the world's date, once per environment
     (`trl.environment_factory`), while the sandbox serves it per episode. The two agree only while every task of
-    an environment starts on the same clock, so a scenario setup that writes the `clock` table fails here."""
-    assert _CLOCK_WRITE.search('world.put("clock", {"now": "2027-01-01T00:00:00Z"})')
-    assert _CLOCK_WRITE.search("world.store.apply(\"UPDATE clock SET now = '2027-01-01T00:00:00Z'\")")
-    assert not _CLOCK_WRITE.search("# on 1 November the clocks go back; 'clock_in' rows")
-    root = Path(environments.__file__).parent
-    setups = sorted(root.glob("*/suite/scenarios/*/setup.py"))
-    assert len(setups) > 1000
-    moved = [str(one.relative_to(root)) for one in setups if _CLOCK_WRITE.search(one.read_text(encoding="utf-8"))]
+    an environment starts on the same clock, so each packaged scenario's setup is played on a fresh world and
+    the `clock` table is compared with the base world's."""
+    from fi.alk.harness.folder import _run
+    from fi.alk.harness.world.runtime import GeneratedWorld
+
+    def fresh(sql: str) -> GeneratedWorld:
+        world = GeneratedWorld(":memory:", kind="sqlite")
+        world.store.apply(sql)
+        return world
+
+    def clock_after(sql: str, setup: str, name: str) -> list[dict]:
+        world = fresh(sql)
+        try:
+            done = _run(setup, name, "setup", world)
+            assert done.ok, f"{name}: {done.said}"
+            return world.store.query("SELECT * FROM clock ORDER BY 1")
+        finally:
+            world.close()
+
+    played, clocked, moved = 0, 0, []
+    for here in sorted(one for one in ROOT.iterdir() if (one / "world.sql").is_file()):
+        sql = (here / "world.sql").read_text(encoding="utf-8")
+        if not re.search(r"(?i)create\s+table\s+(if\s+not\s+exists\s+)?clock\b", sql):
+            continue  # a world that keeps no clock has no date to serve
+        clocked += 1
+        base = clock_after(sql, "def setup(world):\n    pass\n", f"{here.name}/base")
+        if here.name == "retail":
+            # The check sees a setup that does move the clock, also one that only adds a second row to it.
+            later = 'def setup(world):\n    world.put("clock", {"now": "2027-01-02T03:04:05Z"})\n'
+            assert clock_after(sql, later, "retail/moved") != base
+        for setup in sorted(here.glob("suite/scenarios/*/setup.py")):
+            played += 1
+            if clock_after(sql, setup.read_text(encoding="utf-8"), str(setup.relative_to(ROOT))) != base:
+                moved.append(str(setup.relative_to(ROOT)))
+    assert played > 2000 and clocked >= 20
     assert moved == []

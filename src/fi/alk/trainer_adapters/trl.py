@@ -787,10 +787,11 @@ def environment_factory(
     ("" for none), or the model is told only how to use the tools.
 
     The brief is read once, from the probe episode, and opens the prompt of every episode of this class. That is
-    the same text each episode's own listing serves as long as every task of the environment starts on the same
-    clock, which holds for every packaged environment (no scenario setup writes the ``clock`` table;
-    ``test_no_scenario_setup_moves_the_world_clock`` keeps it so). An environment whose tasks start on different
-    dates needs a ``system`` message per row instead.
+    the text each episode's own listing serves only while every task of the environment starts on the same clock.
+    ``test_no_scenario_setup_moves_the_world_clock`` holds that for the environments packaged with this kit, and
+    for nothing else: it plays every packaged scenario's setup on a fresh world and compares the ``clock`` table
+    with the base world's. Nothing checks it at run time, so in an environment built elsewhere whose tasks start on
+    different dates every row is told the probe task's date; give such rows their own ``system`` message.
 
     Weighted reward::
 
@@ -955,7 +956,9 @@ def _default_system_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
 
 
 def _tool_use_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
-    if getattr(env_cls, "_terminal_arg", None):
+    # The platform's policy evaluation picks between the same two lines by the same test: an episode that takes
+    # its answer in the terminal call and has nobody to speak to.
+    if getattr(env_cls, "_terminal_arg", None) and not getattr(env_cls, "_speech_tool", None):
         return sdk.CORPUS_SYSTEM_PROMPT
     raw_to_method = {
         raw: method for method, raw in getattr(env_cls, "_tool_name_map", {}).items()
