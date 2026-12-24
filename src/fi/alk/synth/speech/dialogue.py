@@ -32,7 +32,6 @@ from .critic import (
 from .indic_numbers import (
     generate_valid_gstin,
     generate_valid_ifsc,
-    generate_valid_pan,
     number_to_hindi_words,
     number_to_indian_english_words,
     romanize_devanagari,
@@ -138,7 +137,7 @@ def generate_dialogue_script(
     use_hindi = language.lower().startswith(("hi", "hinglish"))
 
     gstin = generate_valid_gstin(rng)
-    pan = generate_valid_pan(rng)
+    pan = gstin[2:12]
     ifsc = generate_valid_ifsc(rng)
     wrong_otp = f"{rng.randint(1000, 9999)}"
     final_otp = f"{(int(wrong_otp) + rng.randint(13, 87)) % 9000 + 1000}"
@@ -493,8 +492,9 @@ def synthesize_dialogue(
         all_speech_f64 += stem.astype(np.float64)
     all_speech_stem = all_speech_f64.astype(np.float32)
 
-    # Step 4: Build additive noise stem (time-varying soundscape + optional conflicting crosstalk)
-    raw_noise = np.zeros(total_samples, dtype=np.float64)
+    # Step 4: Build additive noise stem: calibrate soundscape FIRST, then add crosstalk at its own SNR
+    # without rescaling the combined stem afterwards (so crosstalk SNR stays exact).
+    soundscape_noise = np.zeros(total_samples, dtype=np.float64)
     if expected_snr_db is not None:
         _, sc_noise = _perturb.apply_soundscape_layer(
             clean_target_stem,
@@ -504,8 +504,17 @@ def synthesize_dialogue(
             background_clips=background_clips,
             seed=int(seed) + 919,
         )
-        raw_noise += sc_noise.astype(np.float64)
+        if float(np.max(np.abs(sc_noise))) > 1e-12:
+            sc_noise = calibrate_noise_to_voiced_snr(
+                clean_target_stem,
+                sc_noise.astype(np.float32),
+                sr,
+                target_snr_db=float(expected_snr_db),
+            )
+        soundscape_noise = sc_noise.astype(np.float64)
 
+    crosstalk_stem = np.zeros(total_samples, dtype=np.float64)
+    ct_target_snr: float | None = None
     if crosstalk_text and crosstalk_text.strip():
         ct_voice, ct_lang = select_script_gated_voice(
             tts_backend,
@@ -536,18 +545,9 @@ def synthesize_dialogue(
                 sr,
                 target_snr_db=ct_target_snr,
             )
-            raw_noise += ct_scaled.astype(np.float64)
+            crosstalk_stem = ct_scaled.astype(np.float64)
 
-    # Calibrate total additive noise stem over voiced frames of clean_target_stem for exact SNR
-    if expected_snr_db is not None and float(np.max(np.abs(raw_noise))) > 1e-12:
-        noise_stem = calibrate_noise_to_voiced_snr(
-            clean_target_stem,
-            raw_noise.astype(np.float32),
-            sr,
-            target_snr_db=float(expected_snr_db),
-        )
-    else:
-        noise_stem = raw_noise.astype(np.float32)
+    noise_stem = (soundscape_noise + crosstalk_stem).astype(np.float32)
 
     # Step 5: Mix AFTER per-channel processing & apply uniform LUFS gain across mixed & stems
     mixed_f64 = all_speech_f64 + noise_stem.astype(np.float64)
@@ -563,12 +563,24 @@ def synthesize_dialogue(
     clean_target_stem = (clean_target_stem.astype(np.float64) * uniform_gain).astype(np.float32)
     all_speech_stem = (all_speech_f64 * uniform_gain).astype(np.float32)
     noise_stem = (noise_stem.astype(np.float64) * uniform_gain).astype(np.float32)
+    soundscape_scaled = (soundscape_noise * uniform_gain).astype(np.float32)
+    crosstalk_scaled = (crosstalk_stem * uniform_gain).astype(np.float32)
     scaled_speaker_stems = {
         spk: (stem.astype(np.float64) * uniform_gain).astype(np.float32)
         for spk, stem in processed_by_speaker.items()
     }
 
     measured_snr = measure_voiced_snr_db(clean_target_stem, noise_stem, sr)
+    measured_soundscape_snr = (
+        measure_voiced_snr_db(clean_target_stem, soundscape_scaled, sr)
+        if float(np.max(np.abs(soundscape_scaled))) > 1e-12
+        else None
+    )
+    measured_crosstalk_snr = (
+        measure_voiced_snr_db(clean_target_stem, crosstalk_scaled, sr)
+        if float(np.max(np.abs(crosstalk_scaled))) > 1e-12
+        else None
+    )
     final_lufs = measure_integrated_lufs(mixed_pcm, sr)
     overlap_ratio = compute_overlap_ratio(list(scaled_speaker_stems.values()), sr)
     wav_bytes = encode_pcm16_wav(mixed_pcm, sr)
@@ -599,6 +611,13 @@ def synthesize_dialogue(
         "soundscape": soundscape,
         "expected_snr_db": expected_snr_db,
         "measured_voiced_snr_db": round(measured_snr, 3),
+        "soundscape_snr_db": (
+            round(measured_soundscape_snr, 3) if measured_soundscape_snr is not None else None
+        ),
+        "expected_crosstalk_snr_db": ct_target_snr,
+        "crosstalk_snr_db": (
+            round(measured_crosstalk_snr, 3) if measured_crosstalk_snr is not None else None
+        ),
         "integrated_lufs": round(final_lufs, 3),
         "overlap_ratio": round(overlap_ratio, 4),
         "num_turns": len(turns),

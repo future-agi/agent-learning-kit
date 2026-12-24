@@ -648,3 +648,232 @@ def test_subprocess_adapter_normalizes_single_dict_media_metadata(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# 4. P1-6, P2-3, P2-12 regressions: path_param, modes, containment, remap
+# ---------------------------------------------------------------------------
+
+
+def test_callback_adapter_honors_path_param_via_env_metadata_and_contract(
+    callback_adapter_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _multimodal_image_payload()
+
+    def predict(image_path: str) -> str:
+        return image_path
+
+    def extract_input(input: str) -> str:  # noqa: A002
+        return input
+
+    def kw_agent(**kwargs: Any) -> dict[str, Any]:
+        return kwargs
+
+    # 1) ALK_MEDIA_PATH_PARAM env var binds custom parameter name.
+    monkeypatch.setenv("ALK_MEDIA_PATH_PARAM", "image_path")
+    assert (
+        callback_adapter_module._call_with_introspection(predict, payload)
+        == "/work/inputs/inv1/media.png"
+    )
+    monkeypatch.delenv("ALK_MEDIA_PATH_PARAM")
+
+    # 2) metadata["media_input"] overrides path_param & mode (even when param collides with _PROMPT_PARAMS).
+    meta_payload = {
+        **payload,
+        "metadata": {
+            **payload["metadata"],
+            "media_input": {
+                "entry": "mod:extract_input",
+                "mode": "file_path",
+                "path_param": "input",
+            },
+        },
+    }
+    assert (
+        callback_adapter_module._call_with_introspection(extract_input, meta_payload)
+        == "/work/inputs/inv1/media.png"
+    )
+    kw_res = callback_adapter_module._call_with_introspection(kw_agent, meta_payload)
+    assert kw_res["input"] == "/work/inputs/inv1/media.png"
+    assert kw_res["media_path"] == "/work/inputs/inv1/media.png"
+
+    # 3) ALK_CONTRACT_PATH loads media_input persisted by bind_media_input.
+    contract_path = tmp_path / "contract.json"
+    contract_path.write_text(
+        json.dumps(
+            {
+                "agent": "ocr_cb",
+                "media_input": {
+                    "entry": "mod:predict",
+                    "mode": "file_path",
+                    "path_param": "image_path",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ALK_CONTRACT_PATH", str(contract_path))
+    assert (
+        callback_adapter_module._call_with_introspection(predict, payload)
+        == "/work/inputs/inv1/media.png"
+    )
+
+
+def test_callback_adapter_honors_all_media_input_modes(
+    callback_adapter_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _multimodal_image_payload()
+
+    def msg_agent(messages: list[dict[str, Any]], image_path: str = "unset") -> dict[str, Any]:
+        return {"messages": messages, "image_path": image_path}
+
+    def prompt_agent(prompt: str) -> str:
+        return prompt
+
+    def positional_agent(doc_file: str) -> str:
+        return doc_file
+
+    # Mode: content_parts -> keeps multimodal content blocks, omits file path & attached-file lines.
+    monkeypatch.setenv("ALK_MEDIA_INPUT_MODE", "content_parts")
+    monkeypatch.setenv("ALK_MEDIA_PATH_PARAM", "image_path")
+    cp_res = callback_adapter_module._call_with_introspection(msg_agent, payload)
+    assert isinstance(cp_res["messages"][0]["content"], list)
+    assert cp_res["messages"][0]["content"][1]["type"] == "image_url"
+    assert cp_res["image_path"] == "unset"
+    assert (
+        callback_adapter_module._call_with_introspection(prompt_agent, payload)
+        == "Extract the invoice total."
+    )
+
+    # Mode: file_path -> strips base64 content parts, binds path_param and single unmatched positional.
+    monkeypatch.setenv("ALK_MEDIA_INPUT_MODE", "file_path")
+    fp_res = callback_adapter_module._call_with_introspection(msg_agent, payload)
+    assert isinstance(fp_res["messages"][0]["content"], str)
+    assert "Attached file: /work/inputs/inv1/media.png" in fp_res["messages"][0]["content"]
+    assert fp_res["image_path"] == "/work/inputs/inv1/media.png"
+    assert (
+        callback_adapter_module._call_with_introspection(positional_agent, payload)
+        == "/work/inputs/inv1/media.png"
+    )
+
+    # Mode: cli_arg -> same file-path-oriented delivery without base64 blocks.
+    monkeypatch.setenv("ALK_MEDIA_INPUT_MODE", "cli_arg")
+    cli_res = callback_adapter_module._call_with_introspection(msg_agent, payload)
+    assert isinstance(cli_res["messages"][0]["content"], str)
+    assert cli_res["image_path"] == "/work/inputs/inv1/media.png"
+
+    # Mode: both -> delivers both multimodal content blocks AND path_param.
+    monkeypatch.setenv("ALK_MEDIA_INPUT_MODE", "both")
+    both_res = callback_adapter_module._call_with_introspection(msg_agent, payload)
+    assert isinstance(both_res["messages"][0]["content"], list)
+    assert both_res["messages"][0]["content"][1]["type"] == "image_url"
+    assert both_res["image_path"] == "/work/inputs/inv1/media.png"
+
+
+def test_callback_adapter_rejects_unsafe_media_paths(
+    callback_adapter_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def path_cb(media_path: str) -> str:
+        return media_path
+
+    # 1) Path traversal (..) rejected.
+    traversal_payload = {
+        "thread_id": "t-bad-1",
+        "messages": [{"role": "user", "content": "read"}],
+        "metadata": {
+            "media": [{"path": "/work/inputs/inv1/../../private/ground_truth/inv1.json"}]
+        },
+    }
+    with pytest.raises(ValueError, match="unsafe media_path"):
+        callback_adapter_module._call_with_introspection(path_cb, traversal_payload)
+
+    # 2) Paths under private/ rejected.
+    private_payload = {
+        "thread_id": "t-bad-2",
+        "messages": [{"role": "user", "content": "read"}],
+        "metadata": {"media": [{"path": "/work/private/ground_truth/inv1.json"}]},
+    }
+    with pytest.raises(ValueError, match="unsafe media_path"):
+        callback_adapter_module._call_with_introspection(path_cb, private_payload)
+
+    # 3) Symlinks and out-of-root paths rejected when ALK_MEDIA_ALLOWED_ROOT is set.
+    inputs_root = tmp_path / "inputs"
+    sc_dir = inputs_root / "inv1"
+    sc_dir.mkdir(parents=True)
+    ok_media = sc_dir / "media.png"
+    ok_media.write_bytes(b"\x89PNG\r\n\x1a\n")
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\n")
+    link = sc_dir / "link.png"
+    link.symlink_to(outside)
+
+    monkeypatch.setenv("ALK_MEDIA_ALLOWED_ROOT", str(inputs_root))
+    ok_payload = {
+        "thread_id": "t-ok",
+        "messages": [{"role": "user", "content": "read"}],
+        "metadata": {"media": [{"path": str(ok_media), "mime": "image/png"}]},
+    }
+    assert callback_adapter_module._call_with_introspection(path_cb, ok_payload) == str(ok_media)
+
+    outside_payload = {
+        "thread_id": "t-out",
+        "messages": [{"role": "user", "content": "read"}],
+        "metadata": {"media": [{"path": str(outside), "mime": "image/png"}]},
+    }
+    with pytest.raises(ValueError, match="outside allowed input root"):
+        callback_adapter_module._call_with_introspection(path_cb, outside_payload)
+
+    link_payload = {
+        "thread_id": "t-link",
+        "messages": [{"role": "user", "content": "read"}],
+        "metadata": {"media": [{"path": str(link), "mime": "image/png"}]},
+    }
+    with pytest.raises(ValueError, match="symlink rejected"):
+        callback_adapter_module._call_with_introspection(path_cb, link_payload)
+
+
+def test_callback_adapter_single_pass_simultaneous_answer_mapping(
+    callback_adapter_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Chained mapping {a -> b, b -> c} must NOT double-remap or delete b.
+    chained = json.loads(
+        callback_adapter_module.apply_answer_mapping(
+            json.dumps({"a": 1, "b": 2, "keep": 3}),
+            {"a": "b", "b": "c"},
+        )
+    )
+    assert chained == {"b": 1, "c": 2, "keep": 3}
+
+    # Cyclic swap {a -> b, b -> a} must preserve both values.
+    swapped = json.loads(
+        callback_adapter_module.apply_answer_mapping(
+            json.dumps({"a": "first", "b": "second"}),
+            {"a": "b", "b": "a"},
+        )
+    )
+    assert swapped == {"a": "second", "b": "first"}
+
+    # _invoke applies metadata["media_input"]["answer_mapping"] cleanly on callback output.
+    monkeypatch.setattr(
+        callback_adapter_module,
+        "CALLBACK",
+        lambda prompt: json.dumps({"amount": 100, "total": 118}),
+    )
+    body = callback_adapter_module._invoke(
+        {
+            "thread_id": "t-remap",
+            "messages": [{"role": "user", "content": "extract"}],
+            "metadata": {
+                "media_input": {
+                    "answer_mapping": {"amount": "total", "total": "grand_total"}
+                }
+            },
+        }
+    )
+    assert json.loads(body["content"]) == {"total": 100, "grand_total": 118}

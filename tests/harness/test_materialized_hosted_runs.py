@@ -1276,7 +1276,9 @@ def test_procedural_sim_airops_interactive_tool_loop(tmp_path: Path) -> None:
     )
     assert len(receipts) == 1
     assert receipts[0].status in ("passed", "failed")
-    assert len(receipts[0].evaluations) == 2
+    assert len(receipts[0].evaluations) >= 2
+    assert any(ev.name == "airops_recovery.v1_score" and ev.kind == "metric" for ev in receipts[0].evaluations)
+    assert any(ev.name == "airops_recovery.v1" and ev.kind == "checkpoint" for ev in receipts[0].evaluations)
 
 
 def test_materialized_bundle_provisions_with_zero_postgres(tmp_path: Path) -> None:
@@ -2430,14 +2432,16 @@ def test_p2_2_per_field_mixed_pass_fail_damage_and_inv2_scan(tmp_path: Path) -> 
     assert sg1["overall_invoice_accuracy"].held is False
     assert sg1["overall_invoice_accuracy"].evidence == ("overall",)
 
-    # 2. No declared sub-goals -> emit every structured check PLUS overall default sub-goal.
+    # 2. No declared sub-goals -> sub_goals holds ONLY overall default goal; per-check results
+    #    are emitted as checkpoint Evaluations (P1-2).
     r2 = by_key["02_mixed_undeclared"]
     assert r2.status == "failed"
     sg2 = {sg.name: sg for sg in r2.sub_goals}
-    assert set(sg2) == {"field:gstin", "field:grand_total", "document_fields_v1"}
-    assert sg2["field:gstin"].held is True
-    assert sg2["field:grand_total"].held is False
+    assert set(sg2) == {"document_fields_v1"}
     assert sg2["document_fields_v1"].held is False
+    ev2 = {ev.name: ev for ev in r2.evaluations}
+    assert ev2["field:gstin"].passed is True
+    assert ev2["field:grand_total"].passed is False
 
     # 3. Damage clean -> no_hallucinated_occluded holds.
     r3 = by_key["03_damage_clean"]
@@ -2447,15 +2451,17 @@ def test_p2_2_per_field_mixed_pass_fail_damage_and_inv2_scan(tmp_path: Path) -> 
     assert sg3["no_hallucinated_occluded"].held is True
     assert sg3["no_hallucinated_occluded"].evidence == ("transcript",)
 
-    # 4. Damage hallucinated -> vendor_name holds, tax_id and no_hallucinated_occluded fail!
+    # 4. Damage hallucinated (undeclared) -> overall sub-goal fails, per-check telemetry in evaluations!
     r4 = by_key["04_damage_hallucinated"]
     assert r4.status == "failed"
     sg4 = {sg.name: sg for sg in r4.sub_goals}
-    assert sg4["field:vendor_name"].held is True
-    assert sg4["field:tax_id"].held is False
-    assert sg4["no_hallucinated_occluded"].held is False
-    assert "tax_id" in (sg4["no_hallucinated_occluded"].reason or "")
+    assert set(sg4) == {"document_fields_with_damage_v1"}
     assert sg4["document_fields_with_damage_v1"].held is False
+    ev4 = {ev.name: ev for ev in r4.evaluations}
+    assert ev4["field:vendor_name"].passed is True
+    assert ev4["field:tax_id"].passed is False
+    assert ev4["no_hallucinated_occluded"].passed is False
+    assert "tax_id" in (ev4["no_hallucinated_occluded"].reason or "")
 
     # 5. Strict INV-2 scan across EVERY receipt reason, evaluation reason, and sub-goal reason.
     forbidden_secrets = (secret_gstin, secret_total, "52340", secret_vendor, "Zenith Secret")

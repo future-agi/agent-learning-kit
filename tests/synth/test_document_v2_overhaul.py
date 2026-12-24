@@ -179,6 +179,7 @@ def test_expanded_pools_scale_and_validity() -> None:
     for comp in pools.INDIAN_COMPANIES:
         assert gst.validate_gstin(comp["gstin"]), f"invalid company GSTIN: {comp}"
         assert gst.validate_pan(comp["pan"]), f"invalid company PAN: {comp}"
+        assert comp["gstin"][2:12] == comp["pan"], f"GSTIN/PAN mismatch: {comp}"
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +422,7 @@ def test_200_seeds_target_anchored_damage_iou_positive_and_zero_clipped_non_occl
         ("diagonal_stamp", "grand_total", {"text": "CANCELLED"}),
         ("coffee_stain", "subtotal", {"opacity": 0.35, "radius": 0.11}),
         ("black_redaction", "vendor_gstin", {}),
+        ("partial_occlusion", "invoice_number", {"coverage": 0.15}),
         ("handwritten_overwrite", "grand_total", {"corrected_text": "₹4,95,000.00"}),
     )
     profiles_cycle = ("clean", "office_scan", "phone_desk_photo", "fax")
@@ -449,7 +451,10 @@ def test_200_seeds_target_anchored_damage_iou_positive_and_zero_clipped_non_occl
         )
 
         # 2. Destructive ops targeting a field MUST mark that field occluded!
-        if op_name in ("torn_corner", "black_redaction"):
+        if op_name in ("torn_corner", "black_redaction", "partial_occlusion"):
+            assert rec["expect_occluded"] is True, (
+                f"seed={seed} op={op_name}: expected expect_occluded=True"
+            )
             assert target_field in deg.occluded_fields, (
                 f"seed={seed} op={op_name}: {target_field!r} missing from occluded_fields={deg.occluded_fields}"
             )
@@ -538,3 +543,131 @@ def test_factory_end_to_end_gst_tally_with_photo_physics_passes_critic() -> None
     assert len(res.ground_truth["annotations"]) == 1
     assert "[ANNOTATION] PAID" in res.ground_truth["page_text"]
     assert res.ground_truth["damage_records"][0]["iou_with_target"] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 9. Round-1 Audit Regression Tests (P1-9, P2-20, P2-23, P2-25)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_9_opaque_occlusion_height_slice_and_untargeted_destructive_ops() -> None:
+    """P1-9: Opaque patches covering >=60% of field height (or >=15% area) MUST mark field occluded."""
+    doc = _make_seeded_doc(random.Random(7))
+
+    # 1. Targeted partial_occlusion at 10% and 15% erases prefix/suffix across full field height
+    # and MUST mark invoice_number occluded with expect_occluded=True.
+    for cov in (0.10, 0.15):
+        deg = degrade.degrade_document(
+            doc,
+            profile="clean",
+            extra_operators=[
+                {"op": "partial_occlusion", "target_field": "invoice_number", "coverage": cov}
+            ],
+            seed=11,
+        )
+        assert "invoice_number" in deg.occluded_fields
+        assert "invoice_number" in deg.dropped_keys
+        assert all(el.key != "invoice_number" for el in deg.surviving_elements)
+        assert deg.damage_records[0]["expect_occluded"] is True
+
+    # 2. Untargeted black_redaction and torn_corner across 50 seeds: NO surviving field may be
+    # sliced vertically (>=60% height) or overlapped >=15% by any opaque destroyed patch!
+    boxes = [list(el.bbox) for el in doc.gt_elements]
+    keys = [el.key for el in doc.gt_elements]
+    with Image.open(io.BytesIO(doc.png_bytes)) as im:
+        raster = np.asarray(im.convert("RGB"), dtype=np.uint8)
+
+    for seed in range(50):
+        for op_name in ("black_redaction", "torn_corner"):
+            res = ip.apply_document_scan_perturbations(
+                raster,
+                operators=[{"op": op_name}],
+                boxes=boxes,
+                protected_rects=boxes,
+                field_keys=keys,
+                seed=seed,
+            )
+            unreadable = set(res.unreadable_rect_indices)
+            for idx, box in enumerate(res.boxes):
+                if idx in unreadable:
+                    continue
+                area_ov = ip._box_union_overlap_fraction(box, res.destroyed_bboxes)
+                h_ov = ip._box_union_height_coverage_fraction(box, res.destroyed_bboxes)
+                assert area_ov < 0.15, (
+                    f"seed={seed} op={op_name} key={keys[idx]}: surviving area_ov={area_ov:.3f}"
+                )
+                assert not (area_ov > 0.0 and h_ov >= 0.60), (
+                    f"seed={seed} op={op_name} key={keys[idx]}: surviving vertical slice "
+                    f"area_ov={area_ov:.3f}, h_ov={h_ov:.3f}"
+                )
+
+
+def test_p2_20_gst_five_percent_rate_label_and_pools_split() -> None:
+    """P2-20: 5% intra-state GST slab formats as 2.5+2.5%, never 2+2%."""
+    assert gst.format_gst_rate_label(5, is_inter_state=False) == "2.5+2.5%"
+    assert gst.format_gst_rate_label(5, is_inter_state=True) == "5%"
+    assert gst.format_gst_rate_label(18, is_inter_state=False) == "9+9%"
+
+    # Generate an intra-state GST invoice with enough lines to include 5%-slab items.
+    data = pools.sample_gst_invoice_data(
+        random.Random(101),
+        n_lines=len(gst.HSN_SAC_CATALOG),
+        inter_state=False,
+    )
+    five_pct_lines = [ln for ln in data["lines"] if ln["gst_rate"] == 5]
+    assert five_pct_lines
+    for ln in five_pct_lines:
+        assert ln["cgst_rate"] == pytest.approx(2.5)
+        assert ln["sgst_rate"] == pytest.approx(2.5)
+        assert ln["gst_rate_label"] == "2.5+2.5%"
+
+
+def test_p2_23_wide_box_page_curl_16pt_edge_sampling_accuracy() -> None:
+    """P2-23: Wide boxes spanning most of page width stay within <2.5 px under strong curl."""
+    h, w = 480, 520
+    wide_box = [24.0, 140.0, 496.0, 178.0]
+    canvas = np.zeros((h, w, 3), dtype=np.uint8)
+    canvas[int(wide_box[1]) : int(wide_box[3]), int(wide_box[0]) : int(wide_box[2]), :] = 255
+
+    for seed in (3, 17, 42, 91):
+        warped, mesh = photo.apply_page_curl_and_folds(
+            canvas,
+            amp_x=0.015,
+            amp_y=0.025,
+            fold_valley=False,
+            fill=(0, 0, 0),
+            seed=seed,
+        )
+        predicted = photo.transform_boxes_mesh([wide_box], mesh, image_size=(w, h))[0]
+        ys, xs = np.where(warped[:, :, 0] > 128)
+        assert ys.size > 100 and xs.size > 100
+        actual = [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)]
+        max_err = max(abs(a - p) for a, p in zip(actual, predicted, strict=True))
+        assert max_err < 2.5, f"seed={seed}: actual={actual} predicted={predicted} err={max_err:.2f}"
+
+
+def test_p2_25_segno_svg_preserves_viewbox_and_sets_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2-25: segno SVG output uses omitsize=True so viewBox is preserved alongside width/height."""
+    import sys
+    import types
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeQR:
+        def save(self, out: io.BytesIO, **kwargs: Any) -> None:
+            calls.append(dict(kwargs))
+            assert kwargs.get("omitsize") is True
+            out.write(
+                b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 33 33" class="segno">'
+                b'<path d="M0 0h1v1H0z"/></svg>'
+            )
+
+    fake_segno = types.ModuleType("segno")
+    fake_segno.make = lambda payload, error="m": _FakeQR()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "segno", fake_segno)
+
+    svg = gst.render_qr_svg("SellerGstin:27AABCK4821M1Z5", size_px=112, border=2)
+    assert len(calls) == 1
+    assert 'viewBox="0 0 33 33"' in svg
+    assert 'width="112"' in svg
+    assert 'height="112"' in svg

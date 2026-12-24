@@ -391,6 +391,19 @@ def format_indian_currency(
     return f"{sign}{symbol}{grouped}{dot}{frac_part}"
 
 
+def format_gst_rate_label(
+    gst_rate_pct: int | float | Decimal,
+    *,
+    is_inter_state: bool,
+) -> str:
+    """Format a GST slab rate label cleanly (e.g. ``'2.5+2.5%'`` for 5% intra-state, ``'5%'`` inter-state)."""
+    rate = float(gst_rate_pct)
+    if is_inter_state:
+        return f"{rate:g}%"
+    half = rate / 2.0
+    return f"{half:g}+{half:g}%"
+
+
 def compute_gst_split(
     taxable_amount: Decimal,
     gst_rate_pct: int | Decimal,
@@ -491,11 +504,26 @@ def render_qr_svg(payload: str, *, size_px: int = 112, border: int = 2) -> str:
 
         qr = segno.make(str(payload), error="m")
         buf = io.BytesIO()
-        qr.save(buf, kind="svg", xmldecl=False, svgns=True, scale=3, border=border, dark="#111827", light="#ffffff")
+        qr.save(
+            buf,
+            kind="svg",
+            xmldecl=False,
+            svgns=True,
+            omitsize=True,
+            border=border,
+            dark="#111827",
+            light="#ffffff",
+        )
         svg = buf.getvalue().decode("utf-8")
-        # Normalize explicit width/height attributes for predictable print sizing.
-        svg = re.sub(r'width="[^"]+"', f'width="{size_px}"', svg, count=1)
-        svg = re.sub(r'height="[^"]+"', f'height="{size_px}"', svg, count=1)
+        # Normalize explicit width/height attributes while preserving segno's viewBox so SVG scales cleanly.
+        if re.search(r'<svg\b[^>]*\bwidth="', svg):
+            svg = re.sub(r'width="[^"]+"', f'width="{size_px}"', svg, count=1)
+        else:
+            svg = re.sub(r"<svg\b", f'<svg width="{size_px}"', svg, count=1)
+        if re.search(r'<svg\b[^>]*\bheight="', svg):
+            svg = re.sub(r'height="[^"]+"', f'height="{size_px}"', svg, count=1)
+        else:
+            svg = re.sub(r"<svg\b", f'<svg height="{size_px}"', svg, count=1)
         return svg
     except Exception:
         matrix = _fallback_qr_matrix(payload, size=29)
@@ -559,6 +587,7 @@ __all__ = [
     "amount_to_indian_words",
     "compute_gst_split",
     "compute_gstin_checksum",
+    "format_gst_rate_label",
     "format_indian_currency",
     "generate_eway_bill",
     "generate_gstin",

@@ -1181,8 +1181,13 @@ def test_hosted_scheduler_e2e_media_input_oracle_verdict_and_answer_mapping(
     assert "media_input" not in runtime.metadata
 
     sg_by_name = {sg.name: sg for sg in pass_receipt.sub_goals}
-    assert sg_by_name["field:invoice_total"].held is True
-    assert sg_by_name["field:gstin"].held is True
+    assert set(sg_by_name) == {"document_fields_v1"}
+    assert sg_by_name["document_fields_v1"].held is True
+    ev_by_name = {ev.name: ev for ev in pass_receipt.evaluations}
+    assert ev_by_name["field:invoice_total"].kind == "checkpoint"
+    assert ev_by_name["field:invoice_total"].passed is True
+    assert ev_by_name["field:gstin"].kind == "checkpoint"
+    assert ev_by_name["field:gstin"].passed is True
     assert any(ev.name == "document_fields.v1_score" and ev.kind == "metric" and ev.score == 1.0 for ev in pass_receipt.evaluations)
     assert any(ev.name == "document_fields.v1" and ev.kind == "checkpoint" and ev.passed is True for ev in pass_receipt.evaluations)
 
@@ -1190,8 +1195,11 @@ def test_hosted_scheduler_e2e_media_input_oracle_verdict_and_answer_mapping(
     fail_receipt = asyncio.run(_run_once())
     assert fail_receipt.status == "failed"
     sg_fail = {sg.name: sg for sg in fail_receipt.sub_goals}
-    assert sg_fail["field:invoice_total"].held is True
-    assert sg_fail["field:gstin"].held is False
+    assert set(sg_fail) == {"document_fields_v1"}
+    assert sg_fail["document_fields_v1"].held is False
+    ev_fail = {ev.name: ev for ev in fail_receipt.evaluations}
+    assert ev_fail["field:invoice_total"].passed is True
+    assert ev_fail["field:gstin"].passed is False
 
     # INV-2: Neither secret ground-truth value may appear anywhere in reasons!
     all_reasons = [
@@ -1257,3 +1265,413 @@ def test_stage_scenario_media_sets_readonly_permissions(tmp_path: Path) -> None:
     # Re-staging over an existing read-only file succeeds cleanly
     staged_again = stage_scenario_media(bundle_dir, work_dir, "inv_01")
     assert staged_again == staged
+
+
+# -------------------------------------------------------------------------------------------------
+# 8. Round-1 Audit Regression Tests (P1-2, P2-2, P2-3, P2-5, P2-12)
+# -------------------------------------------------------------------------------------------------
+
+
+def test_p1_2_hosted_scheduler_passes_threshold_and_optional_multitask_grades(
+    tmp_path: Path,
+) -> None:
+    """P1-2: HostedScheduler must pass when grade.passed is True (3/4 threshold or failed optional task)."""
+    bundle_dir = tmp_path / "bundle_p1_2"
+    work_dir = tmp_path / "work_p1_2"
+    work_dir.mkdir()
+    _write_json(bundle_dir / "materialization_config.json", {"modality": "ocr_document"})
+    _write_json(
+        bundle_dir / "contract.json",
+        AgentContract(agent="toy", modality="chat", tools=[]).model_dump(mode="json"),
+    )
+
+    # Scenario 1: document_fields.v1 with pass_threshold=0.75 (3 of 4 fields match -> grade.passed=True)
+    sc1_dir = bundle_dir / "scenarios" / "thresh_01"
+    sc1_dir.mkdir(parents=True)
+    (sc1_dir / "media.png").write_bytes(_TINY_PNG)
+    _write_json(
+        sc1_dir / "scenario.json",
+        {
+            "scenario_key": "thresh_01",
+            "prompt": "Extract 4 fields.",
+            "media_kind": "image",
+            "media_path": "scenarios/thresh_01/media.png",
+            "media_mime": "image/png",
+            "verifier_id": "document_fields.v1",
+            "metadata": {"verifier_config": {"pass_threshold": 0.75}},
+        },
+    )
+    _write_json(
+        bundle_dir / "private" / "ground_truth" / "thresh_01.json",
+        {
+            "verifier_id": "document_fields.v1",
+            "fields": {"a": "1", "b": "2", "c": "3", "d": "4"},
+            "verifier_config": {"pass_threshold": 0.75},
+        },
+    )
+
+    # Scenario 2: multi-task with required task passing and optional task failing -> grade.passed=True
+    sc2_dir = bundle_dir / "scenarios" / "opt_01"
+    sc2_dir.mkdir(parents=True)
+    (sc2_dir / "media.png").write_bytes(_TINY_PNG)
+    _write_json(
+        sc2_dir / "scenario.json",
+        {
+            "scenario_key": "opt_01",
+            "prompt": "Answer required and optional tasks.",
+            "media_kind": "image",
+            "media_path": "scenarios/opt_01/media.png",
+            "media_mime": "image/png",
+            "verifier_id": "document_fields.v1",
+        },
+    )
+    _write_json(
+        bundle_dir / "private" / "ground_truth" / "opt_01.json",
+        {
+            "verifier_id": "document_fields.v1",
+            "tasks": [
+                {
+                    "task_id": "req",
+                    "verifier_id": "exact_match.v1",
+                    "reference": "YES",
+                    "required": True,
+                },
+                {
+                    "task_id": "opt",
+                    "verifier_id": "exact_match.v1",
+                    "reference": "BONUS",
+                    "required": False,
+                },
+            ],
+        },
+    )
+
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-p1-2",
+        world_index=0,
+        bundle_digest="sha256:" + "3" * 64,
+        state=RuntimeState.READY,
+        endpoints={},
+        metadata={"observation_mode": "native"},
+    )
+    answers = {
+        "thresh_01": json.dumps({"a": "1", "b": "2", "c": "3", "d": "WRONG"}),
+        "opt_01": json.dumps({"req": "YES", "opt": "WRONG"}),
+    }
+
+    class _Runner:
+        async def run(self, scenario: Any, _rt: EnvironmentRuntime, **_kw: Any) -> CallOutcome:
+            return CallOutcome(
+                calls=(),
+                turns=1,
+                started_at="2026-12-23T00:00:00.000Z",
+                ended_at="2026-12-23T00:00:01.000Z",
+                duration_ms=100,
+                evidence_collected=True,
+                messages=(
+                    {"role": "user", "content": "Go."},
+                    {"role": "assistant", "content": answers[scenario.scenario_key]},
+                ),
+            )
+
+    async def _run() -> list[ResultReceipt]:
+        pool = WorldPool(
+            provisioner=_SingleWorldProvisioner(runtime),
+            bundle=SimpleNamespace(metadata={"materialized_suite": True}),  # type: ignore[arg-type]
+            source=tmp_path,
+            bundle_dir=bundle_dir,
+            work_directory=work_dir,
+            instances=1,
+            outbound=_StubOutbound(),  # type: ignore[arg-type]
+        )
+        await pool.start()
+        outbound = _StubOutbound()
+        scheduler = HostedScheduler(
+            pool=pool,
+            world_factory=ObservationWorldFactory(bundle_dir),
+            call_runner=_Runner(),  # type: ignore[arg-type]
+            outbound=outbound,  # type: ignore[arg-type]
+            job_seed=7,
+            bundle_dir=bundle_dir,
+        )
+        try:
+            res = await scheduler.run(
+                [
+                    _StubScenario(scenario_key="thresh_01", scenario_id="sc-1", sub_goals=()),
+                    _StubScenario(scenario_key="opt_01", scenario_id="sc-2", sub_goals=()),
+                ]
+            )
+            assert res.aborted is None
+        finally:
+            await pool.close()
+        return outbound.receipts
+
+    by_key = {r.scenario_key: r for r in asyncio.run(_run())}
+    assert by_key["thresh_01"].status == "passed"
+    assert [sg.name for sg in by_key["thresh_01"].sub_goals] == ["document_fields_v1"]
+    ev1 = {ev.name: ev for ev in by_key["thresh_01"].evaluations}
+    assert ev1["field:a"].passed is True
+    assert ev1["field:d"].passed is False
+
+    assert by_key["opt_01"].status == "passed"
+    assert [sg.name for sg in by_key["opt_01"].sub_goals] == ["document_fields_v1"]
+    ev2 = {ev.name: ev for ev in by_key["opt_01"].evaluations}
+    assert ev2["task:0:exact_match.v1"].passed is True
+    assert ev2["task:1:exact_match.v1"].passed is False
+
+
+def test_p2_2_canary_includes_scenarios_and_runtime_gate_triggers_on_private_checks_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-2: Canary probes scenarios/ alongside private/, and runtime gate triggers on private/checks alone."""
+    bundle = tmp_path / "bundle_p2_2"
+    check_file = bundle / "private" / "checks" / "s1" / "c1.py"
+    sc_file = bundle / "scenarios" / "s1" / "scenario.json"
+    check_file.parent.mkdir(parents=True)
+    sc_file.parent.mkdir(parents=True)
+    check_file.write_text("def check(w, c): return True\n", encoding="utf-8")
+    sc_file.write_text('{"scenario_key": "s1"}\n', encoding="utf-8")
+
+    assert pr.bundle_has_private_material(bundle) is True
+
+    agent_pw = _fake_passwd(uid=2100, gid=2100)
+
+    def _denied_probe(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        targets = argv[3:]
+        payload = [{"path": t, "status": "permission_denied", "errno": 13} for t in targets]
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    probed = verify_inv2_private_canary(bundle, agent_user=agent_pw, probe_runner=_denied_probe)
+    assert check_file in probed
+    assert sc_file in probed
+
+    # If scenarios/ is readable while private/checks is denied, canary MUST fail closed!
+    def _scenarios_readable_probe(
+        argv: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        targets = argv[3:]
+        payload = [
+            {
+                "path": t,
+                "status": "readable" if "scenarios" in t else "permission_denied",
+                "errno": None if "scenarios" in t else 13,
+            }
+            for t in targets
+        ]
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    with pytest.raises(Inv2CanaryError) as exc_info:
+        verify_inv2_private_canary(
+            bundle, agent_user=agent_pw, probe_runner=_scenarios_readable_probe
+        )
+    assert exc_info.value.code == "inv2_canary_readable"
+
+    # Runtime isolation gate in hosted_entrypoint.run_job MUST fail closed when ONLY
+    # private/checks/ exists (no private/ground_truth, no materialized_suite metadata)!
+    source_dir = tmp_path / "src_p2_2"
+    source_dir.mkdir()
+    work_dir = tmp_path / "work_p2_2"
+    work_dir.mkdir()
+    output_dir = tmp_path / "out_p2_2"
+    output_dir.mkdir()
+    secrets_path = tmp_path / "secrets_p2_2.json"
+    _write_json(secrets_path, {})
+    job_payload = {
+        "schema_version": "futureagi.harness-job.v1",
+        "job_id": "job-p2-2-checks-only",
+        "run_id": "run-p2-2-checks-only",
+        "execution": "hosted",
+        "seed": 1,
+        "scenario_count": 1,
+        "source": {"kind": "provider"},
+        "agent": {"connector": "mcp_client", "config": {}, "secret_refs": {}},
+        "runtime": {
+            "parallelism": 1,
+            "cpu_units": 2,
+            "memory_mb": 4096,
+            "isolation": "dedicated_vm",
+        },
+        "metadata": {"code_agent": {"runtime": {"language": "python"}}},
+    }
+    job_path = tmp_path / "job_p2_2.json"
+    _write_json(job_path, job_payload)
+
+    agent_proc = SourceProcess(
+        name="agent",
+        working_directory=".",
+        source_origin="repository",
+        run_command=["python3", "-m", "http.server", "{{PORT_agent}}"],
+        started_check=StartedCheck(port=True, timeout_seconds=30),
+        user=ProcessUser.SVC_AGENT,
+    )
+    manifest_checks_only = EnvironmentBundleV2(
+        schema_version=BUNDLE_V2_SCHEMA_VERSION,
+        digest="sha256:" + "0" * 64,
+        name="checks_only_bundle",
+        runtime=BundleRuntimeV2(
+            kind=RuntimeKindV2.PROCESS,
+            evidence_seam=EvidenceSeam.TOOL_TRACE,
+            control_service="agent",
+        ),
+        processes=[agent_proc],
+        seed=None,
+        capabilities={
+            "target_http": CapabilityV2(
+                protocol=CapabilityProtocol.HTTP,
+                service="agent",
+                container_port=8000,
+                configuration_name="TARGET_HTTP_URL",
+            )
+        },
+        readiness=[ReadinessProbeV2(capability="target_http", path="/health", timeout_seconds=30)],
+        files=[],
+        provenance=BundleProvenanceV2(
+            source_kind="directory",
+            source_digest="0" * 64,
+            generator="test",
+            generator_version="1",
+        ),
+        metadata={},
+    )
+    manifest_checks_only = manifest_checks_only.model_copy(
+        update={"digest": seal_bundle_v2(manifest_checks_only)}
+    )
+    posted: list[dict[str, Any]] = []
+
+    class _FakeTransport:
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            data: bytes | None = None,
+            json_body: Any = None,
+            timeout: float = 10.0,
+        ) -> ob.TransportResponse:
+            del method, headers, timeout
+            if "/events/" in url and isinstance(data, (bytes, bytearray)):
+                parsed = json.loads(bytes(data).decode("utf-8"))
+                events = parsed.get("events") or []
+                for ev in events:
+                    if isinstance(ev, dict):
+                        posted.append({"url": url, "body": ev})
+                watermark = max(
+                    (e["sequence"] for e in events if isinstance(e, dict) and "sequence" in e),
+                    default=0,
+                )
+                return ob.TransportResponse(
+                    status_code=200,
+                    headers={},
+                    body={"acked_through_sequence": watermark, "rejected": []},
+                )
+            if isinstance(json_body, dict):
+                posted.append({"url": url, "body": json_body})
+            return ob.TransportResponse(status_code=200, headers={}, body={})
+
+    class _BundleSource:
+        def load(self, *_args: Any, **_kwargs: Any) -> tuple[Any, Path]:
+            return manifest_checks_only, bundle
+
+    caps = ob.HostedCapabilities(
+        schema_version=ob.CAPABILITIES_SCHEMA_VERSION,
+        job_id="job-p2-2-checks-only",
+        attempt_id="attempt-p2-2",
+        attempt_number=1,
+        fence="fence-p2-2",
+        token="tok-secret",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        endpoints=ob.HostedEndpoints(
+            events="https://platform.invalid/events/",
+            results="https://platform.invalid/results/",
+            artifacts="https://platform.invalid/artifacts/",
+            scenarios="https://platform.invalid/scenarios/",
+        ),
+    )
+    deps = he.HostedEntrypointDeps(
+        load_capabilities=lambda: caps,
+        secrets_path=secrets_path,
+        cancel_path=work_dir / "cancel",
+        build_transport=lambda: _FakeTransport(),  # type: ignore[arg-type]
+        bundle_source=_BundleSource(),  # type: ignore[arg-type]
+    )
+    exit_code = asyncio.run(he.run_job(job_path, source_dir, output_dir, deps=deps))
+    assert exit_code == he.EXIT_OK
+    failures = [
+        ev["body"]["payload"]["failure"]
+        for ev in posted
+        if ev["body"].get("type") == "terminal"
+        and ev["body"].get("payload", {}).get("stage") == "failed"
+    ]
+    assert len(failures) == 1
+    assert failures[0]["code"] == "process_isolation_unavailable"
+
+
+def test_p2_5_open_seed_files_never_world_readable_for_private_bundles(tmp_path: Path) -> None:
+    """P2-5: Hybrid/private bundle seed/world.sql is scoped 0640 to svc-data or 0600, NEVER 0644."""
+    bundle = tmp_path / "private_seed_bundle"
+    (bundle / "private" / "ground_truth").mkdir(parents=True)
+    (bundle / "private" / "ground_truth" / "s1.json").write_text("{}\n", encoding="utf-8")
+    seed_file = bundle / "seed" / "world.sql"
+    seed_file.parent.mkdir(parents=True)
+    seed_file.write_text("INSERT INTO t VALUES (1);\n", encoding="utf-8")
+    seed_file.chmod(0o600)
+
+    manifest = SimpleNamespace(
+        seed=SimpleNamespace(
+            stores=[SimpleNamespace(migrations=["seed/world.sql"], seed_files=[])]
+        ),
+        metadata={"materialized_suite": True, "hybrid_world_seed": True},
+    )
+
+    # Case 1: svc-data resolved + chown succeeds -> 0640 (group-readable by svc-data, world=0)
+    chowned: list[tuple[Path, int]] = []
+    data_pw = _fake_passwd(uid=2200, gid=2200, name="svc-data")
+    pr._open_seed_files_for_declared_users(
+        manifest,  # type: ignore[arg-type]
+        bundle,
+        user_resolver=lambda name: data_pw if name == "svc-data" else None,
+        chown=lambda p, _u, g: chowned.append((p, g)),
+    )
+    assert _mode(seed_file) == 0o640
+    assert (_mode(seed_file) & 0o007) == 0
+    assert (seed_file, 2200) in chowned
+
+    # Case 2: svc-data unavailable -> stays owner-only 0600 (never world-readable!)
+    seed_file.chmod(0o644)
+    pr._open_seed_files_for_declared_users(
+        manifest,  # type: ignore[arg-type]
+        bundle,
+        user_resolver=lambda _name: None,
+    )
+    assert _mode(seed_file) == 0o600
+    assert (_mode(seed_file) & 0o007) == 0
+
+
+def test_p2_3_and_p2_12_media_path_confinement_and_chained_answer_mapping(tmp_path: Path) -> None:
+    """P2-3: media_path cannot read private/; P2-12: chained answer_mapping preserves all fields."""
+    bundle_dir, work_dir = _setup_scheduler_bundle(
+        tmp_path,
+        answer_mapping={},
+        gt_fields={"invoice_total": "10.00"},
+    )
+    with pytest.raises(ValueError, match="unsafe media_path"):
+        stage_scenario_media(
+            bundle_dir,
+            work_dir,
+            "inv_01",
+            scenario_doc={
+                "scenario_key": "inv_01",
+                "media_kind": "image",
+                "media_path": "private/ground_truth/inv_01.json",
+                "media_mime": "image/png",
+            },
+        )
+
+    # P2-12: chained remap {amount -> total, total -> grand_total} must not lose `total`!
+    chained = apply_answer_mapping(
+        json.dumps({"amount": 100, "total": 118}),
+        {"amount": "total", "total": "grand_total"},
+    )
+    parsed = json.loads(chained)
+    assert parsed == {"total": 100, "grand_total": 118}

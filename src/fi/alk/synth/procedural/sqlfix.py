@@ -128,42 +128,49 @@ def _build_join_fanout_task(
         ");\n"
     )
 
-    seed_lines: list[str] = []
-    for cid in range(1, n_customers + 1):
-        seg = _SEGMENTS[(cid - 1) % len(_SEGMENTS)]
-        reg = _REGIONS[(cid - 1) % len(_REGIONS)]
-        seed_lines.append(
-            f"INSERT INTO customers VALUES ({cid}, {_sql_quote(f'Customer {cid}')}, "
-            f"{_sql_quote(seg)}, {_sql_quote(reg)});"
-        )
-
-    item_id = 1
-    base_dt = datetime(2026, 2, 1)
-    for oid in range(1, n_orders + 1):
-        cid = rng.randint(1, n_customers)
-        odate = (base_dt + timedelta(days=rng.randint(0, 27))).strftime("%Y-%m-%d")
-        status = "completed" if rng.random() < 0.80 else "cancelled"
-        n_items = rng.randint(2, 4) if (oid % 2 == 0) else 1
-        item_rows: list[tuple[str, int, float]] = []
-        subtotal = 0.0
-        for _ in range(n_items):
-            cat = rng.choice(_CATEGORIES)
-            qty = rng.randint(1, 5)
-            price = round(rng.uniform(15.0, 120.0), 2)
-            subtotal += qty * price
-            item_rows.append((cat, qty, price))
-        shipping = round(rng.uniform(5.0, 35.0), 2)
-        total_amt = round(subtotal + shipping, 2)
-        seed_lines.append(
-            f"INSERT INTO orders VALUES ({oid}, {cid}, {_sql_quote(odate)}, "
-            f"{total_amt:.2f}, {shipping:.2f}, {_sql_quote(status)});"
-        )
-        for cat, qty, price in item_rows:
+    def _populate_seed(seed_rng: random.Random, *, extra_orders: int = 0) -> str:
+        eff_orders = n_orders + extra_orders
+        seed_lines: list[str] = []
+        for cid in range(1, n_customers + 1):
+            seg = _SEGMENTS[(cid - 1) % len(_SEGMENTS)]
+            reg = _REGIONS[(cid - 1) % len(_REGIONS)]
             seed_lines.append(
-                f"INSERT INTO order_items VALUES ({item_id}, {oid}, {_sql_quote(cat)}, "
-                f"{qty}, {price:.2f});"
+                f"INSERT INTO customers VALUES ({cid}, {_sql_quote(f'Customer {cid}')}, "
+                f"{_sql_quote(seg)}, {_sql_quote(reg)});"
             )
-            item_id += 1
+
+        item_id = 1
+        base_dt = datetime(2026, 2, 1)
+        for oid in range(1, eff_orders + 1):
+            cid = seed_rng.randint(1, n_customers)
+            odate = (base_dt + timedelta(days=seed_rng.randint(0, 27))).strftime("%Y-%m-%d")
+            status = "completed" if seed_rng.random() < 0.80 else "cancelled"
+            n_items = seed_rng.randint(2, 4) if (oid % 2 == 0) else 1
+            item_rows: list[tuple[str, int, float]] = []
+            subtotal = 0.0
+            for _ in range(n_items):
+                cat = seed_rng.choice(_CATEGORIES)
+                qty = seed_rng.randint(1, 5)
+                price = round(seed_rng.uniform(15.0, 120.0), 2)
+                subtotal += qty * price
+                item_rows.append((cat, qty, price))
+            shipping = round(seed_rng.uniform(5.0, 35.0), 2)
+            total_amt = round(subtotal + shipping, 2)
+            seed_lines.append(
+                f"INSERT INTO orders VALUES ({oid}, {cid}, {_sql_quote(odate)}, "
+                f"{total_amt:.2f}, {shipping:.2f}, {_sql_quote(status)});"
+            )
+            for cat, qty, price in item_rows:
+                seed_lines.append(
+                    f"INSERT INTO order_items VALUES ({item_id}, {oid}, {_sql_quote(cat)}, "
+                    f"{qty}, {price:.2f});"
+                )
+                item_id += 1
+        return "\n".join(seed_lines) + "\n"
+
+    visible_seed_sql = _populate_seed(rng, extra_orders=0)
+    hidden_rng = random.Random(rng.getrandbits(64) ^ 0x5A17C0DE)
+    hidden_seed_sql = _populate_seed(hidden_rng, extra_orders=4)
 
     buggy_sql = (
         f"SELECT\n"
@@ -206,7 +213,8 @@ def _build_join_fanout_task(
     return {
         "bug_class": "join_fanout",
         "ddl_sql": ddl_sql,
-        "seed_sql": "\n".join(seed_lines) + "\n",
+        "seed_sql": visible_seed_sql,
+        "hidden_seed_sql": hidden_seed_sql,
         "buggy_sql": buggy_sql,
         "oracle_sql": oracle_sql,
         "business_spec": spec,
@@ -243,40 +251,47 @@ def _build_null_semantics_task(
         ");\n"
     )
 
-    seed_lines: list[str] = []
-    for cid in range(1, n_customers + 1):
-        seg = _SEGMENTS[(cid - 1) % len(_SEGMENTS)]
+    def _populate_seed(seed_rng: random.Random, *, extra_orders: int = 0) -> str:
+        eff_orders = n_orders + extra_orders
+        seed_lines: list[str] = []
+        for cid in range(1, n_customers + 1):
+            seg = _SEGMENTS[(cid - 1) % len(_SEGMENTS)]
+            seed_lines.append(
+                f"INSERT INTO customers VALUES ({cid}, {_sql_quote(f'Account {cid}')}, {_sql_quote(seg)});"
+            )
+
+        excluded_cid = n_customers
         seed_lines.append(
-            f"INSERT INTO customers VALUES ({cid}, {_sql_quote(f'Account {cid}')}, {_sql_quote(seg)});"
+            f"INSERT INTO excluded_accounts VALUES (1, {excluded_cid}, 'fraud_hold');"
+        )
+        seed_lines.append(
+            "INSERT INTO excluded_accounts VALUES (2, NULL, 'pending_audit_unassigned');"
         )
 
-    excluded_cid = n_customers
-    seed_lines.append(
-        f"INSERT INTO excluded_accounts VALUES (1, {excluded_cid}, 'fraud_hold');"
-    )
-    seed_lines.append(
-        "INSERT INTO excluded_accounts VALUES (2, NULL, 'pending_audit_unassigned');"
-    )
+        for oid in range(1, eff_orders + 1):
+            cid = seed_rng.randint(1, n_customers)
+            r = seed_rng.random()
+            if r < 0.45:
+                promo = None
+                disc = None
+            elif r < 0.65:
+                promo = "INTERNAL"
+                disc = 100.0
+            else:
+                promo = seed_rng.choice(_PROMO_CODES)
+                disc = float(seed_rng.choice((5, 10, 15, 20)))
+            amt = round(seed_rng.uniform(40.0, 450.0), 2)
+            status = "completed" if seed_rng.random() < 0.85 else "refunded"
+            disc_sql = "NULL" if disc is None else f"{disc:.1f}"
+            seed_lines.append(
+                f"INSERT INTO orders VALUES ({oid}, {cid}, {_sql_quote(promo)}, "
+                f"{amt:.2f}, {disc_sql}, {_sql_quote(status)});"
+            )
+        return "\n".join(seed_lines) + "\n"
 
-    for oid in range(1, n_orders + 1):
-        cid = rng.randint(1, n_customers)
-        r = rng.random()
-        if r < 0.45:
-            promo = None
-            disc = None
-        elif r < 0.65:
-            promo = "INTERNAL"
-            disc = 100.0
-        else:
-            promo = rng.choice(_PROMO_CODES)
-            disc = float(rng.choice((5, 10, 15, 20)))
-        amt = round(rng.uniform(40.0, 450.0), 2)
-        status = "completed" if rng.random() < 0.85 else "refunded"
-        disc_sql = "NULL" if disc is None else f"{disc:.1f}"
-        seed_lines.append(
-            f"INSERT INTO orders VALUES ({oid}, {cid}, {_sql_quote(promo)}, "
-            f"{amt:.2f}, {disc_sql}, {_sql_quote(status)});"
-        )
+    visible_seed_sql = _populate_seed(rng, extra_orders=0)
+    hidden_rng = random.Random(rng.getrandbits(64) ^ 0x5A17C0DE)
+    hidden_seed_sql = _populate_seed(hidden_rng, extra_orders=4)
 
     if use_not_in_variant:
         buggy_sql = (
@@ -352,7 +367,8 @@ def _build_null_semantics_task(
     return {
         "bug_class": "null_semantics",
         "ddl_sql": ddl_sql,
-        "seed_sql": "\n".join(seed_lines) + "\n",
+        "seed_sql": visible_seed_sql,
+        "hidden_seed_sql": hidden_seed_sql,
         "buggy_sql": buggy_sql,
         "oracle_sql": oracle_sql,
         "business_spec": spec,
@@ -386,16 +402,6 @@ def _build_date_window_task(
     )
 
     n_accounts = max(8, n_rows // 3)
-    seed_lines: list[str] = []
-    for aid in range(1, n_accounts + 1):
-        reg = _REGIONS[(aid - 1) % len(_REGIONS)]
-        plan = rng.choice(("starter", "growth", "scale"))
-        seed_lines.append(
-            f"INSERT INTO accounts VALUES ({aid}, {_sql_quote(reg)}, {_sql_quote(plan)});"
-        )
-
-    pid = 1
-    # Guarantee boundary timestamps on start midnight, end-of-month intraday, and next-month midnight!
     boundary_timestamps = [
         f"{start_str} 00:00:00",
         f"{end_day_str} 09:15:00",
@@ -404,31 +410,49 @@ def _build_date_window_task(
         f"{next_month_str} 00:00:00",
         f"{next_month_str} 01:10:00",
     ]
-    for ts in boundary_timestamps:
-        aid = ((pid - 1) % n_accounts) + 1
-        amt = round(rng.uniform(100.0, 950.0), 2)
-        seed_lines.append(
-            f"INSERT INTO payments VALUES ({pid}, {aid}, {_sql_quote(ts)}, {amt:.2f}, 'settled');"
-        )
-        pid += 1
 
-    base_start = datetime(2026, month, 1)
-    for _ in range(max(8, n_rows - len(boundary_timestamps))):
-        aid = rng.randint(1, n_accounts)
-        day_off = rng.randint(-3, 33)
-        dt = base_start + timedelta(
-            days=day_off,
-            hours=rng.randint(0, 23),
-            minutes=rng.randint(0, 59),
-            seconds=rng.randint(0, 59),
-        )
-        amt = round(rng.uniform(50.0, 800.0), 2)
-        status = "settled" if rng.random() < 0.85 else "failed"
-        seed_lines.append(
-            f"INSERT INTO payments VALUES ({pid}, {aid}, "
-            f"{_sql_quote(dt.strftime('%Y-%m-%d %H:%M:%S'))}, {amt:.2f}, {_sql_quote(status)});"
-        )
-        pid += 1
+    def _populate_seed(seed_rng: random.Random, *, extra_rows: int = 0) -> str:
+        eff_rows = n_rows + extra_rows
+        seed_lines: list[str] = []
+        for aid in range(1, n_accounts + 1):
+            reg = _REGIONS[(aid - 1) % len(_REGIONS)]
+            plan = seed_rng.choice(("starter", "growth", "scale"))
+            seed_lines.append(
+                f"INSERT INTO accounts VALUES ({aid}, {_sql_quote(reg)}, {_sql_quote(plan)});"
+            )
+
+        pid = 1
+        # Guarantee boundary timestamps on start midnight, end-of-month intraday, and next-month midnight!
+        for ts in boundary_timestamps:
+            aid = ((pid - 1) % n_accounts) + 1
+            amt = round(seed_rng.uniform(100.0, 950.0), 2)
+            seed_lines.append(
+                f"INSERT INTO payments VALUES ({pid}, {aid}, {_sql_quote(ts)}, {amt:.2f}, 'settled');"
+            )
+            pid += 1
+
+        base_start = datetime(2026, month, 1)
+        for _ in range(max(8, eff_rows - len(boundary_timestamps))):
+            aid = seed_rng.randint(1, n_accounts)
+            day_off = seed_rng.randint(-3, 33)
+            dt = base_start + timedelta(
+                days=day_off,
+                hours=seed_rng.randint(0, 23),
+                minutes=seed_rng.randint(0, 59),
+                seconds=seed_rng.randint(0, 59),
+            )
+            amt = round(seed_rng.uniform(50.0, 800.0), 2)
+            status = "settled" if seed_rng.random() < 0.85 else "failed"
+            seed_lines.append(
+                f"INSERT INTO payments VALUES ({pid}, {aid}, "
+                f"{_sql_quote(dt.strftime('%Y-%m-%d %H:%M:%S'))}, {amt:.2f}, {_sql_quote(status)});"
+            )
+            pid += 1
+        return "\n".join(seed_lines) + "\n"
+
+    visible_seed_sql = _populate_seed(rng, extra_rows=0)
+    hidden_rng = random.Random(rng.getrandbits(64) ^ 0x5A17C0DE)
+    hidden_seed_sql = _populate_seed(hidden_rng, extra_rows=4)
 
     use_upper_inclusive_bug = tier == "hard" and rng.random() < 0.4
     if use_upper_inclusive_bug:
@@ -470,7 +494,8 @@ def _build_date_window_task(
     return {
         "bug_class": "date_window_off_by_one",
         "ddl_sql": ddl_sql,
-        "seed_sql": "\n".join(seed_lines) + "\n",
+        "seed_sql": visible_seed_sql,
+        "hidden_seed_sql": hidden_seed_sql,
         "buggy_sql": buggy_sql,
         "oracle_sql": oracle_sql,
         "business_spec": spec,
@@ -501,39 +526,46 @@ def _build_timezone_shift_task(
         ");\n"
     )
 
-    seed_lines: list[str] = [
-        "INSERT INTO merchants VALUES (1, 'Northstar Retail', 'Bengaluru');",
-        "INSERT INTO merchants VALUES (2, 'Harbor Market', 'Mumbai');",
-        "INSERT INTO merchants VALUES (3, 'Summit Goods', 'San Francisco');",
-        "INSERT INTO merchants VALUES (4, 'Cedar Commerce', 'Tokyo');",
-    ]
-
     base_day = datetime(2026, rng.randint(2, 9), rng.randint(5, 18))
-    tx_id = 1
-    for _ in range(n_rows):
-        mid = rng.randint(1, 4)
-        day_off = rng.randint(0, 4)
-        # Ensure ~45% of timestamps fall across the local midnight boundary!
-        if rng.random() < 0.45:
-            if is_positive_offset:
-                hr = rng.randint(19, 23)
+
+    def _populate_seed(seed_rng: random.Random, *, extra_rows: int = 0) -> str:
+        eff_rows = n_rows + extra_rows
+        seed_lines: list[str] = [
+            "INSERT INTO merchants VALUES (1, 'Northstar Retail', 'Bengaluru');",
+            "INSERT INTO merchants VALUES (2, 'Harbor Market', 'Mumbai');",
+            "INSERT INTO merchants VALUES (3, 'Summit Goods', 'San Francisco');",
+            "INSERT INTO merchants VALUES (4, 'Cedar Commerce', 'Tokyo');",
+        ]
+        tx_id = 1
+        for _ in range(eff_rows):
+            mid = seed_rng.randint(1, 4)
+            day_off = seed_rng.randint(0, 4)
+            # Ensure ~45% of timestamps fall across the local midnight boundary!
+            if seed_rng.random() < 0.45:
+                if is_positive_offset:
+                    hr = seed_rng.randint(19, 23)
+                else:
+                    hr = seed_rng.randint(0, 4)
             else:
-                hr = rng.randint(0, 4)
-        else:
-            hr = rng.randint(9, 16)
-        dt = base_day + timedelta(
-            days=day_off,
-            hours=hr,
-            minutes=rng.randint(0, 59),
-            seconds=rng.randint(0, 59),
-        )
-        amt = round(rng.uniform(25.0, 500.0), 2)
-        status = "captured" if rng.random() < 0.85 else "voided"
-        seed_lines.append(
-            f"INSERT INTO transactions VALUES ({tx_id}, {mid}, "
-            f"{_sql_quote(dt.strftime('%Y-%m-%d %H:%M:%S'))}, {amt:.2f}, {_sql_quote(status)});"
-        )
-        tx_id += 1
+                hr = seed_rng.randint(9, 16)
+            dt = base_day + timedelta(
+                days=day_off,
+                hours=hr,
+                minutes=seed_rng.randint(0, 59),
+                seconds=seed_rng.randint(0, 59),
+            )
+            amt = round(seed_rng.uniform(25.0, 500.0), 2)
+            status = "captured" if seed_rng.random() < 0.85 else "voided"
+            seed_lines.append(
+                f"INSERT INTO transactions VALUES ({tx_id}, {mid}, "
+                f"{_sql_quote(dt.strftime('%Y-%m-%d %H:%M:%S'))}, {amt:.2f}, {_sql_quote(status)});"
+            )
+            tx_id += 1
+        return "\n".join(seed_lines) + "\n"
+
+    visible_seed_sql = _populate_seed(rng, extra_rows=0)
+    hidden_rng = random.Random(rng.getrandbits(64) ^ 0x5A17C0DE)
+    hidden_seed_sql = _populate_seed(hidden_rng, extra_rows=4)
 
     buggy_sql = (
         "SELECT\n"
@@ -564,7 +596,8 @@ def _build_timezone_shift_task(
     return {
         "bug_class": "timezone_shift",
         "ddl_sql": ddl_sql,
-        "seed_sql": "\n".join(seed_lines) + "\n",
+        "seed_sql": visible_seed_sql,
+        "hidden_seed_sql": hidden_seed_sql,
         "buggy_sql": buggy_sql,
         "oracle_sql": oracle_sql,
         "business_spec": spec,
@@ -612,16 +645,23 @@ def build_sqlfix_task(
         oracle_cols, oracle_rows = execute_readonly_sqlite(
             raw["ddl_sql"], raw["seed_sql"], raw["oracle_sql"]
         )
-        if not oracle_rows:
+        hidden_cols, hidden_rows = execute_readonly_sqlite(
+            raw["ddl_sql"], raw["hidden_seed_sql"], raw["oracle_sql"]
+        )
+        if not oracle_rows or not hidden_rows or hidden_cols != oracle_cols or hidden_rows == oracle_rows:
             continue
         ref_payload: dict[str, Any] = {
             "ddl_sql": raw["ddl_sql"],
             "seed_sql": raw["seed_sql"],
+            "hidden_seed_sql": raw["hidden_seed_sql"],
             "oracle_sql": raw["oracle_sql"],
             "expected_columns": oracle_cols,
             "expected_rows": oracle_rows,
+            "hidden_expected_columns": hidden_cols,
+            "hidden_expected_rows": hidden_rows,
             "order_sensitive": eff_order,
             "float_tol": DEFAULT_SQL_FLOAT_TOL,
+            "accept_json_rows": False,
         }
         # Self-verify: oracle passes (score==1.0) and buggy query fails (score<1.0)!
         oracle_dec = sqlfix_result_verifier(
@@ -669,10 +709,14 @@ def build_sqlfix_task(
                 "business_spec": raw["business_spec"],
                 "ddl_sql": raw["ddl_sql"],
                 "seed_sql": raw["seed_sql"],
+                "hidden_seed_sql": raw["hidden_seed_sql"],
                 "buggy_sql": raw["buggy_sql"],
                 "oracle_sql": raw["oracle_sql"],
                 "expected_columns": oracle_cols,
                 "expected_rows": oracle_rows,
+                "hidden_expected_columns": hidden_cols,
+                "hidden_expected_rows": hidden_rows,
+                "accept_json_rows": False,
                 "order_sensitive": eff_order,
                 "buggy_baseline_score": float(buggy_dec.score or 0.0),
                 "oracle_row_count": len(oracle_rows),
@@ -910,7 +954,14 @@ class SqlFixRunner:
                     error=True,
                 )
             return EpisodeStepResult(
-                output=json.dumps({"columns": cols, "rows": rows[:50], "row_count": len(rows)}),
+                output=json.dumps(
+                    {"columns": cols, "rows": rows[:50], "row_count": len(rows)},
+                    default=lambda obj: (
+                        bytes(obj).hex()
+                        if isinstance(obj, (bytes, bytearray, memoryview))
+                        else str(obj)
+                    ),
+                ),
                 finished=self._terminated,
                 error=False,
             )
@@ -1036,7 +1087,16 @@ class SqlFixRunner:
         sc_index: dict[str, str] = {}
         vf_index: dict[str, str] = {}
         forbidden_env_keys = frozenset(
-            {"oracle_sql", "expected_columns", "expected_rows", "rows", "columns"}
+            {
+                "oracle_sql",
+                "expected_columns",
+                "expected_rows",
+                "hidden_seed_sql",
+                "hidden_expected_columns",
+                "hidden_expected_rows",
+                "rows",
+                "columns",
+            }
         )
         for tid in task_ids:
             slug = safe_task_slug(tid)
@@ -1263,11 +1323,15 @@ def generate_sqlfix_tasks(
             "task_id": tid,
             "ddl_sql": built["ddl_sql"],
             "seed_sql": built["seed_sql"],
+            "hidden_seed_sql": built["hidden_seed_sql"],
             "oracle_sql": built["oracle_sql"],
             "expected_columns": built["expected_columns"],
             "expected_rows": built["expected_rows"],
+            "hidden_expected_columns": built["hidden_expected_columns"],
+            "hidden_expected_rows": built["hidden_expected_rows"],
             "order_sensitive": built["order_sensitive"],
             "float_tol": DEFAULT_SQL_FLOAT_TOL,
+            "accept_json_rows": False,
             "verifier_id": "sqlfix_result.v1",
         }
         per_tier_metrics[tier].append(

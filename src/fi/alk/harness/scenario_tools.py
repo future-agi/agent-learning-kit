@@ -7592,6 +7592,11 @@ def bind_media_input_binding(
         path_param_clean: str | None = None
     elif isinstance(path_param, str):
         path_param_clean = path_param.strip() or None
+        if path_param_clean is not None and not path_param_clean.isidentifier():
+            return (
+                False,
+                f"`path_param` must be a valid Python parameter identifier or null, got {path_param!r}.",
+            )
     else:
         return False, "`path_param` must be a string or null."
 

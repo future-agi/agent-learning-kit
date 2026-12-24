@@ -205,6 +205,18 @@ def _forget_unfinished(output: Path, workspace: Path) -> None:
         shutil.rmtree(output, ignore_errors=True)
 
 
+_PARSEABLE_SAMPLE_SUFFIXES = (".png", ".jpg", ".jpeg", ".wav")
+_ALL_MEDIA_SAMPLE_SUFFIXES = (
+    *IMAGE_SUFFIXES,
+    *AUDIO_SUFFIXES,
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".wave",
+)
+
+
 def _parse_sample_documents(
     documents_dir: Path, workspace: Path
 ) -> list[DocumentRecord]:
@@ -213,24 +225,29 @@ def _parse_sample_documents(
     without touching raw sample bytes in the control process."""
     if not documents_dir.is_dir():
         return []
-    sample_suffixes = (*IMAGE_SUFFIXES, *AUDIO_SUFFIXES)
     all_files = [
         path
         for path in sorted(documents_dir.iterdir())
         if path.is_file() and not path.is_symlink()
     ]
-    sample_files = [
-        path for path in all_files if path.suffix.lower() in sample_suffixes
+    media_files = [
+        path for path in all_files if path.suffix.lower() in _ALL_MEDIA_SAMPLE_SUFFIXES
     ]
-    if not sample_files:
+    if not media_files:
         return []
     out_dir = parsed_root(workspace)
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Pointer lives beside the workspace (outside checkpoints/releases) so tools find
-    # the read-only sample directory without embedding paths inside workspace files (INV-1).
+    # Pointer lives beside the workspace (outside checkpoints/releases) so tools and
+    # INV-1 read confinement find the read-only sample directory without embedding paths
+    # inside workspace files.
     (out_dir / ".documents-dir").write_text(
         str(documents_dir.resolve()), encoding="utf-8"
     )
+    sample_files = [
+        path for path in media_files if path.suffix.lower() in _PARSEABLE_SAMPLE_SUFFIXES
+    ]
+    if not sample_files:
+        return []
     if len(sample_files) == len(all_files):
         return parse_documents(documents_dir, out_dir)
     with tempfile.TemporaryDirectory(prefix="alk-sample-parse-") as staging:

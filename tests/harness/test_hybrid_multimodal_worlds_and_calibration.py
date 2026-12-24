@@ -1002,9 +1002,11 @@ class _SingleRuntimeProvisioner:
         self._runtime = runtime
 
     async def provision(self, *_args: Any, **_kwargs: Any) -> list[EnvironmentRuntime]:
+        self._runtime.state = RuntimeState.READY
         return [self._runtime]
 
-    async def reset(self, _runtime: EnvironmentRuntime, **_kwargs: Any) -> None:
+    async def reset(self, runtime: EnvironmentRuntime, **_kwargs: Any) -> None:
+        runtime.state = RuntimeState.READY
         return None
 
     async def healthy(self, _runtime: EnvironmentRuntime, **_kwargs: Any) -> bool:
@@ -1406,3 +1408,254 @@ def test_hybrid_multimodal_skill_template_exists_with_ap_and_banking_examples() 
         "private/checks/",
     ):
         assert required_token in text, f"missing {required_token!r} in hybrid_multimodal.md"
+
+
+# -------------------------------------------------------------------------------------------------
+# 9. Round-1 Audit Regression Tests (P1-1, P2-1, P2-5)
+# -------------------------------------------------------------------------------------------------
+
+
+def test_p1_1_private_checks_compile_deferred_with_guarded_builtins_and_helpers(
+    tmp_path: Path,
+) -> None:
+    """P1-1: Relocated private/checks/*.py never raw-exec in controller; run deferred with CHECK_HELPERS."""
+    from fi.alk.harness.scenario_source import ScenarioDocumentInvalid
+
+    bundle = tmp_path / "bundle_p1_1"
+    checks_dir = bundle / "private" / "checks" / "sc_1"
+    checks_dir.mkdir(parents=True)
+
+    # 1. Side-effect / import escape attempt must NOT execute during resolve_private_check,
+    #    and guarded_builtins blocks harness namespace imports (`fi.alk.*`) when invoked!
+    sentinel = tmp_path / "escaped.txt"
+    evil_file = checks_dir / "evil.py"
+    evil_file.write_text(
+        "import fi.alk.harness.hosted_entrypoint\n"
+        f"open({str(sentinel)!r}, 'w').write('leaked')\n"
+        "def check(world, calls):\n"
+        "    return True\n",
+        encoding="utf-8",
+    )
+    evil_fn = resolve_private_check(bundle, "sc_1", "evil")
+    assert callable(evil_fn)
+    assert hasattr(evil_fn, "_alk_source")
+    assert getattr(evil_fn, "_alk_entry") == "check"
+    assert not sentinel.exists(), "module body executed eagerly inside controller!"
+    with pytest.raises(ImportError):
+        evil_fn(None, ())
+    assert not sentinel.exists()
+
+    # 2. CHECK_HELPERS (`same_id`) are available in deferred check execution!
+    helper_file = checks_dir / "uses_helper.py"
+    helper_file.write_text(
+        "def check(world, calls):\n"
+        "    return None if same_id('INV-001', 'inv001') else 'mismatch'\n",
+        encoding="utf-8",
+    )
+    helper_fn = resolve_private_check(bundle, "sc_1", "uses_helper")
+    assert callable(helper_fn)
+    assert hasattr(helper_fn, "_alk_source")
+    assert helper_fn(None, ()) is None
+
+    # 3. Multi-goal CHECKS[...] and check_<slug> forms compile deferred too!
+    multi_file = bundle / "private" / "checks" / "sc_multi.py"
+    multi_file.write_text(
+        "def _g1(world, calls):\n"
+        "    return None\n"
+        "def check_state_ok(world, calls):\n"
+        "    return None if same_id('A-1', 'a1') else 'bad'\n"
+        "CHECKS = {'goal:one': _g1}\n",
+        encoding="utf-8",
+    )
+    fn_map = resolve_private_check(bundle, "sc_multi", "goal:one")
+    assert callable(fn_map) and hasattr(fn_map, "_alk_source")
+    assert fn_map(None, ()) is None
+    fn_slug = resolve_private_check(bundle, "sc_multi", "state:ok")
+    assert callable(fn_slug) and hasattr(fn_slug, "_alk_source")
+    assert fn_slug(None, ()) is None
+
+    # 4. Syntax error raises ScenarioDocumentInvalid (not raw SyntaxError escaping scheduler).
+    bad_syntax = checks_dir / "broken.py"
+    bad_syntax.write_text("def check(world, calls:\n    return True\n", encoding="utf-8")
+    with pytest.raises(ScenarioDocumentInvalid):
+        resolve_private_check(bundle, "sc_1", "broken")
+
+
+def test_p2_1_relocate_private_checks_uses_scenario_key_and_preserves_guard(
+    tmp_path: Path,
+) -> None:
+    """P2-1: relocate_private_checks relocates under scenario_key (not folder name) and marks private_check."""
+    auth = tmp_path / "auth_p2_1"
+    # Deliberately make folder name ("01_invoice_case") differ from scenario_key ("ap_01")!
+    sc_dir = auth / "scenarios" / "01_invoice_case"
+    (sc_dir / "checks").mkdir(parents=True)
+    _write_json(
+        sc_dir / "scenario.json",
+        {"scenario_key": "ap_01", "sub_goals": ["state:discrepancy_flagged"]},
+    )
+    (sc_dir / "setup.py").write_text("def setup(w): pass\n", encoding="utf-8")
+    (sc_dir / "ready.py").write_text("def ready(w): pass\n", encoding="utf-8")
+    (sc_dir / "checks" / "state:discrepancy_flagged.py").write_text(
+        "def check(world, calls):\n    return None\n", encoding="utf-8"
+    )
+    _write_json(auth / "materialization_config.json", {"modality": "ocr_document"})
+    _write_json(
+        auth / "sub_goals.json",
+        {
+            "sub_goals": [
+                {
+                    "name": "state:discrepancy_flagged",
+                    "check": "def check(world, calls): assert 41300",
+                }
+            ]
+        },
+    )
+
+    staging = tmp_path / "staging_p2_1"
+    staging.mkdir()
+    ba2._copy_scenarios(auth, staging, count=1)
+    ba2._copy_sub_goal_catalogue(auth, staging)
+
+    # Relocated under scenario_key "ap_01", NOT folder name "01_invoice_case"!
+    assert (staging / "private" / "checks" / "ap_01" / "state:discrepancy_flagged.py").is_file()
+    assert not (staging / "private" / "checks" / "01_invoice_case").exists()
+    resolved = resolve_private_check(staging, "ap_01", "state:discrepancy_flagged")
+    assert callable(resolved)
+
+    # sub_goals.json strips secret check source AND records private_check=True + verifier="code"
+    cat = json.loads((staging / "sub_goals.json").read_text(encoding="utf-8"))
+    entry = cat["sub_goals"][0]
+    assert "41300" not in json.dumps(cat)
+    assert entry["private_check"] is True
+    assert entry["verifier"] == "code"
+
+
+def test_p2_5_compose_hybrid_locks_seed_world_sql_0600(tmp_path: Path) -> None:
+    """P2-5: compose_bundle locks hybrid seed/world.sql to owner-only 0600 (seed/ 0700)."""
+    releases_root, env_rel, suite_rel, source_dir, _facts = _build_ap_hybrid_release(tmp_path)
+    b_path, m_path, j_path = _write_compose_inputs_for_mode(
+        tmp_path / "code_inputs_p2_5", env_rel=env_rel, suite_rel=suite_rel, mode="code_agent"
+    )
+    bundle_dir = tmp_path / "hybrid_code_bundle_p2_5"
+    compose_bundle(
+        releases_root,
+        binding_path=b_path,
+        manifest_path=m_path,
+        job_path=j_path,
+        output=bundle_dir,
+        source=source_dir,
+    )
+    assert _mode(bundle_dir / "seed") == 0o700
+    assert _mode(bundle_dir / "seed" / "world.sql") == 0o600
+
+
+def test_p1_1_and_p2_1_hosted_scheduler_faults_check_broken_on_invalid_or_missing_private_check(
+    tmp_path: Path,
+) -> None:
+    """HostedScheduler turns invalid or missing deterministic private checks into `check_broken` faults."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.hosted_scheduler import CallOutcome, HostedScheduler, WorldPool
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+    from fi.alk.harness.world.observation import ObservationWorldFactory
+
+    bundle = tmp_path / "sched_priv_check_bundle"
+    work = tmp_path / "sched_priv_check_work"
+    work.mkdir()
+    (bundle / "private" / "checks" / "sc_bad").mkdir(parents=True)
+    _write_json(
+        bundle / "contract.json",
+        {"agent": "toy", "modality": "chat", "tools": []},
+    )
+    (bundle / "private" / "checks" / "sc_bad" / "state:broken.py").write_text(
+        "def check(world, calls:\n    return None\n", encoding="utf-8"
+    )
+    _write_json(
+        bundle / "sub_goals.json",
+        {
+            "sub_goals": [
+                {"name": "state:broken", "check": "", "private_check": True, "verifier": "code"},
+                {"name": "state:missing", "check": "", "private_check": True, "verifier": "code"},
+            ]
+        },
+    )
+
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-priv-chk",
+        world_index=0,
+        bundle_digest="sha256:" + "5" * 64,
+        state=RuntimeState.READY,
+        endpoints={},
+        metadata={"observation_mode": "native"},
+    )
+
+    class _CallRunner:
+        async def run(self, *_a: Any, **_kw: Any) -> CallOutcome:
+            return CallOutcome(
+                calls=(),
+                turns=1,
+                started_at="2026-12-23T00:00:00.000Z",
+                ended_at="2026-12-23T00:00:01.000Z",
+                duration_ms=50,
+                evidence_collected=True,
+                messages=({"role": "assistant", "content": "done"},),
+            )
+
+    def _mk_scenario(key: str, goal_name: str) -> Any:
+        goal = SimpleNamespace(
+            name=goal_name,
+            check=lambda _w, _c: None,
+            judged="judged placeholder",
+            verifier="code",
+        )
+        return SimpleNamespace(
+            scenario_key=key,
+            scenario_id=f"id-{key}",
+            sub_goals=(goal,),
+            setup=lambda _w: None,
+            ready=lambda _w: None,
+            needs_tool_action=False,
+        )
+
+    async def _run() -> list[Any]:
+        out = _StubOutbound()
+        pool = WorldPool(
+            provisioner=_SingleRuntimeProvisioner(runtime),
+            bundle=SimpleNamespace(metadata={}),  # type: ignore[arg-type]
+            source=tmp_path,
+            bundle_dir=bundle,
+            work_directory=work,
+            instances=1,
+            outbound=out,  # type: ignore[arg-type]
+        )
+        await pool.start()
+        sched = HostedScheduler(
+            pool=pool,
+            world_factory=ObservationWorldFactory(bundle),
+            call_runner=_CallRunner(),  # type: ignore[arg-type]
+            outbound=out,  # type: ignore[arg-type]
+            job_seed=1,
+            bundle_dir=bundle,
+        )
+        try:
+            res = await sched.run(
+                [
+                    _mk_scenario("sc_bad", "state:broken"),
+                    _mk_scenario("sc_miss", "state:missing"),
+                ]
+            )
+            assert res.aborted is None
+        finally:
+            await pool.close()
+        return out.receipts
+
+    by_key = {r.scenario_key: r for r in asyncio.run(_run())}
+    # P1-1: SyntaxError in private/checks/ -> check_broken fault (does not escape _execute)
+    assert by_key["sc_bad"].status == "errored"
+    assert by_key["sc_bad"].failure is not None
+    assert by_key["sc_bad"].failure.code == "check_broken"
+    # P2-1: Missing relocated check marked private_check=True -> check_broken (never LLM-judged)
+    assert by_key["sc_miss"].status == "errored"
+    assert by_key["sc_miss"].failure is not None
+    assert by_key["sc_miss"].failure.code == "check_broken"

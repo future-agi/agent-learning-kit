@@ -5116,18 +5116,60 @@ def _open_for_declared_users(work_directory: Path, worlds: int) -> None:
 
 
 def _open_seed_files_for_declared_users(
-    manifest: EnvironmentBundleV2, bundle_dir: Path
+    manifest: EnvironmentBundleV2,
+    bundle_dir: Path,
+    *,
+    user_resolver: Callable[[str], "pwd.struct_passwd | None"] = default_user_resolver,
+    chown: user_files.Chown = user_files.chown_no_follow,
 ) -> None:
     """Under per-user isolation a store's own user applies its migrations and seed files
     (`psql -f` runs as it), so each declared file reads for it and the directories above the file
     let it pass through, though not list them. The rest of the bundle, held-back cases among it,
-    stays the harness's own. A missing file is left for the seed step to report."""
+    stays the harness's own. A missing file is left for the seed step to report.
+
+    P2-5: When the bundle carries private material or a hybrid ground-truth world seed, seed files
+    are NEVER made world-readable (`| 0o044`). Instead they are scoped to the store's own group
+    (`0640` + `0710` traversal) when ``svc-data`` can be chowned, or kept owner-only (`0600`)."""
     if manifest.seed is None:
         return
+    manifest_meta = getattr(manifest, "metadata", None)
+    is_private_bundle = bundle_has_private_material(
+        bundle_dir, manifest_metadata=manifest_meta
+    ) or bool((manifest_meta or {}).get("hybrid_world_seed"))
+
+    store_pw: pwd.struct_passwd | None = None
+    if is_private_bundle:
+        try:
+            store_pw = user_resolver(ProcessUser.SVC_DATA.value)
+        except Exception:  # noqa: BLE001 - fall back to owner-only 0600
+            store_pw = None
+
     for store in manifest.seed.stores:
         for relative_path in (*store.migrations, *store.seed_files):
             path = bundle_dir / relative_path
             if path.is_symlink() or not path.is_file():
+                continue
+            if is_private_bundle:
+                chowned_group = False
+                if store_pw is not None:
+                    try:
+                        uid = os.geteuid()
+                        for directory in (
+                            bundle_dir / parent for parent in Path(relative_path).parents
+                        ):
+                            chown(directory, uid, store_pw.pw_gid)
+                            directory.chmod((directory.stat().st_mode & ~0o007) | 0o010)
+                        chown(path, uid, store_pw.pw_gid)
+                        path.chmod(0o640)
+                        chowned_group = True
+                    except OSError:
+                        chowned_group = False
+                if not chowned_group:
+                    for directory in (
+                        bundle_dir / parent for parent in Path(relative_path).parents
+                    ):
+                        directory.chmod(directory.stat().st_mode & ~0o007)
+                    path.chmod(0o600)
                 continue
             for directory in (
                 bundle_dir / parent for parent in Path(relative_path).parents
@@ -5136,11 +5178,32 @@ def _open_seed_files_for_declared_users(
             path.chmod(path.stat().st_mode | 0o044)
 
 
-_INV2_CANARY_SUBDIRS: tuple[tuple[str, ...], ...] = (
+_INV2_PRIVATE_SUBDIRS: tuple[tuple[str, ...], ...] = (
     ("private", "ground_truth"),
     ("private", "specs"),
     ("private", "checks"),
 )
+
+_INV2_CANARY_SUBDIRS: tuple[tuple[str, ...], ...] = (
+    *_INV2_PRIVATE_SUBDIRS,
+    ("scenarios",),
+)
+
+
+def bundle_has_private_material(
+    bundle_dir: Path,
+    *,
+    manifest_metadata: Mapping[str, Any] | None = None,
+) -> bool:
+    """Shared INV-2 predicate: True when ``bundle_dir`` holds controller-private material."""
+    if bool((manifest_metadata or {}).get("materialized_suite")):
+        return True
+    root = Path(bundle_dir)
+    for parts in _INV2_PRIVATE_SUBDIRS:
+        subdir = root.joinpath(*parts)
+        if not subdir.is_symlink() and subdir.is_dir():
+            return True
+    return False
 
 _INV2_CANARY_PROBE_SCRIPT = (
     "import json, sys\n"
@@ -12614,7 +12677,13 @@ class ProcessRuntimeProvider:
             _require_template_world_databases(bundle)
             _open_for_declared_users(work_directory, instances)
             _open_seed_files_for_declared_users(bundle, bundle_dir)
-            if bundle.processes and _inv2_private_canary_targets(bundle_dir):
+            if (
+                bundle.processes
+                and bundle_has_private_material(
+                    bundle_dir, manifest_metadata=bundle.metadata
+                )
+                and _inv2_private_canary_targets(bundle_dir)
+            ):
                 verify_inv2_private_canary(
                     bundle_dir,
                     user_resolver=self._user_resolver,
@@ -12643,7 +12712,13 @@ class ProcessRuntimeProvider:
                 if isolation_mode() is IsolationMode.PER_USER:
                     # The teardown removed the directories opened above.
                     _open_for_declared_users(work_directory, instances)
-                    if bundle.processes and _inv2_private_canary_targets(bundle_dir):
+                    if (
+                        bundle.processes
+                        and bundle_has_private_material(
+                            bundle_dir, manifest_metadata=bundle.metadata
+                        )
+                        and _inv2_private_canary_targets(bundle_dir)
+                    ):
                         verify_inv2_private_canary(
                             bundle_dir,
                             user_resolver=self._user_resolver,
@@ -14836,6 +14911,7 @@ __all__ = [
     "spawn_source_process",
     "spawn_world",
     "Inv2CanaryError",
+    "bundle_has_private_material",
     "verify_inv2_private_canary",
     "wait_for_dependency",
     "world_scratch_dir",

@@ -13,7 +13,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .charts import PALETTES, ChartSpec, detect_colliding_value_labels
+from .charts import (
+    PALETTES,
+    ChartSpec,
+    detect_colliding_value_labels,
+    dual_axis_bar_labels_shown,
+)
 
 QAType = Literal[
     "value_readoff",
@@ -177,6 +182,53 @@ def _colliding_points(chart: ChartSpec) -> frozenset[tuple[int, int]]:
     return detected
 
 
+def _dual_axis_secondary_indices(chart: ChartSpec) -> set[int]:
+    if chart.chart_type != "dual_axis" or not chart.series:
+        return set()
+    sec = [i for i in chart.secondary_series_indices if 0 <= i < len(chart.series)]
+    if not sec and len(chart.series) >= 2:
+        sec = [len(chart.series) - 1]
+    return set(sec)
+
+
+def _series_axis_info(chart: ChartSpec, s_idx: int) -> tuple[bool, str, str, float]:
+    """Return ``(is_secondary, y_label, unit, span)`` for ``s_idx`` on ``chart``."""
+    sec_set = _dual_axis_secondary_indices(chart)
+    if s_idx in sec_set:
+        ser = chart.series[s_idx]
+        eff_label = chart.secondary_y_label or chart.y_label
+        eff_unit = chart.secondary_unit
+        vals = list(ser.values)
+        span = max(1.0, max(vals) - min(vals)) if vals else 10.0
+        return True, eff_label, eff_unit, span
+    if chart.chart_type == "dual_axis":
+        prim_vals = [
+            v
+            for idx, s in enumerate(chart.series)
+            if idx not in sec_set
+            for v in s.values
+        ]
+        span = max(1.0, max(prim_vals) - min(prim_vals)) if prim_vals else _value_span(chart)
+        return False, chart.y_label, chart.unit, span
+    return False, chart.y_label, chart.unit, _value_span(chart)
+
+
+def _is_point_labelled(
+    chart: ChartSpec,
+    s_idx: int,
+    c_idx: int,
+    colliding: frozenset[tuple[int, int]],
+) -> bool:
+    """Return True iff ``(s_idx, c_idx)`` actually renders a non-colliding data label."""
+    if not chart.data_labels_shown:
+        return False
+    if chart.chart_type == "dual_axis":
+        sec_set = _dual_axis_secondary_indices(chart)
+        if s_idx not in sec_set and not dual_axis_bar_labels_shown(chart):
+            return False
+    return (s_idx, c_idx) not in colliding
+
+
 def _has_clear_extremum_margin(
     values: Sequence[float],
     *,
@@ -232,17 +284,13 @@ def make_value_readoff_qa(chart: ChartSpec, rng: random.Random) -> ChartQA | Non
     else:
         s_idx = rng.randrange(len(chart.series))
         c_idx = rng.randrange(len(chart.categories))
-        point_labelled = chart.data_labels_shown and ((s_idx, c_idx) not in colliding)
+        point_labelled = _is_point_labelled(chart, s_idx, c_idx, colliding)
 
     ser = chart.series[s_idx]
     cat = chart.categories[c_idx]
     val = ser.values[c_idx]
 
-    is_secondary = chart.chart_type == "dual_axis" and (s_idx in chart.secondary_series_indices)
-    eff_y_label = (chart.secondary_y_label or chart.y_label) if is_secondary else chart.y_label
-    eff_unit = chart.secondary_unit if is_secondary else chart.unit
-    axis_vals = list(ser.values) if is_secondary else [v for s in chart.series for v in s.values]
-    span = max(1.0, max(axis_vals) - min(axis_vals)) if axis_vals else _value_span(chart)
+    is_secondary, eff_y_label, eff_unit, span = _series_axis_info(chart, s_idx)
 
     if point_labelled:
         rel_tol = 0.01
@@ -253,7 +301,22 @@ def make_value_readoff_qa(chart: ChartSpec, rng: random.Random) -> ChartQA | Non
 
     unit_text = _unit_phrase(eff_unit)
     axis_clause = " (read from the right Y-axis)" if is_secondary else ""
-    if len(chart.series) == 1:
+    if chart.chart_type == "waterfall":
+        is_total = (
+            len(chart.waterfall_roles) == len(chart.categories)
+            and chart.waterfall_roles[c_idx] == "total"
+        )
+        if is_total:
+            question = (
+                f"From the waterfall chart '{chart.title}', what is the total {eff_y_label}{unit_text} "
+                f"for '{cat}'? Return only the numeric value."
+            )
+        else:
+            question = (
+                f"From the waterfall chart '{chart.title}', what is the signed change (delta) in "
+                f"{eff_y_label}{unit_text} for step '{cat}'? Return only the numeric value."
+            )
+    elif len(chart.series) == 1:
         question = (
             f"From the chart '{chart.title}', what is the {eff_y_label}{unit_text} "
             f"for {cat}? Return only the numeric value."
@@ -271,7 +334,7 @@ def make_value_readoff_qa(chart: ChartSpec, rng: random.Random) -> ChartQA | Non
         "data_labels_shown": point_labelled,
         "axis": "right" if is_secondary else "left",
     }
-    if chart.data_labels_shown and not point_labelled:
+    if (s_idx, c_idx) in colliding:
         meta["label_collided"] = True
     if eff_unit:
         meta["unit"] = eff_unit
@@ -295,6 +358,8 @@ def make_extremum_qa(
 ) -> ChartQA | None:
     """Ask which category/series has the highest or lowest value (supporting controlled ties)."""
     if not chart.series or len(chart.categories) < 4:
+        return None
+    if chart.chart_type == "waterfall":
         return None
 
     is_max = mode == "argmax"
@@ -427,16 +492,13 @@ def make_extremum_qa(
         best_idx, second_idx = ordered_idxs[0], ordered_idxs[1]
         if chart.chart_type in ("scatter", "scatter_regression") and (s_idx, best_idx) in colliding:
             continue
-        labels_readable = (
-            chart.data_labels_shown
-            and ((s_idx, best_idx) not in colliding)
-            and ((s_idx, second_idx) not in colliding)
-        )
+        labels_readable = _is_point_labelled(
+            chart, s_idx, best_idx, colliding
+        ) and _is_point_labelled(chart, s_idx, second_idx, colliding)
 
         target_val = ser.values[best_idx]
         tied_idxs = [i for i, v in enumerate(ser.values) if abs(v - target_val) < 1e-9]
-        is_sec = chart.chart_type == "dual_axis" and (s_idx in chart.secondary_series_indices)
-        eff_y_label = (chart.secondary_y_label or chart.y_label) if is_sec else chart.y_label
+        _is_sec, eff_y_label, _eff_unit, series_span = _series_axis_info(chart, s_idx)
         if len(chart.series) == 1:
             q = (
                 f"In '{chart.title}', which {chart.x_label.lower()} has the {superlative} "
@@ -461,7 +523,7 @@ def make_extremum_qa(
             is_max=is_max,
             chart_type=chart.chart_type,
             labels_readable=labels_readable,
-            value_span=span,
+            value_span=series_span,
         ):
             continue
         winner = chart.categories[best_idx]
@@ -483,6 +545,8 @@ def make_arithmetic_qa(
     """Compute exact difference, sum, or ratio strictly from the underlying data table."""
     if not chart.series or len(chart.categories) < 2:
         return None
+    if chart.chart_type == "waterfall":
+        return None
     if chart.chart_type == "pie" and not chart.data_labels_shown and op in ("difference", "sum"):
         return None
     if chart.chart_type == "scatter" and not chart.data_labels_shown:
@@ -491,15 +555,16 @@ def make_arithmetic_qa(
     colliding = _colliding_points(chart)
     s_idx = rng.randrange(len(chart.series))
     ser = chart.series[s_idx]
-    span = _value_span(chart)
-    unit_text = _unit_phrase(chart.unit)
-    ser_clause = f" for series '{ser.name}'" if len(chart.series) > 1 else ""
 
     if op == "sum":
         if chart.chart_type in ("stacked_bar", "grouped_bar", "data_table") and len(chart.series) > 1:
             c_idx = rng.randrange(len(chart.categories))
             cat = chart.categories[c_idx]
             total = sum(s.values[c_idx] for s in chart.series)
+            span = _value_span(chart)
+            eff_unit = chart.unit
+            unit_text = _unit_phrase(eff_unit)
+            is_secondary = False
             question = (
                 f"In '{chart.title}', what is the sum of {chart.y_label}{unit_text} "
                 f"across all series for {cat}? Return only the numeric value."
@@ -521,15 +586,18 @@ def make_arithmetic_qa(
                     return None
                 s_idx = rng.choice(clean_series)
                 ser = chart.series[s_idx]
-                ser_clause = f" for series '{ser.name}'" if len(chart.series) > 1 else ""
+            is_secondary, eff_y_label, eff_unit, span = _series_axis_info(chart, s_idx)
+            unit_text = _unit_phrase(eff_unit)
+            axis_clause = " (read from the right Y-axis)" if is_secondary else ""
+            ser_clause = f" for series '{ser.name}'" if len(chart.series) > 1 else ""
             total = sum(ser.values)
             question = (
-                f"In '{chart.title}', what is the total sum of {chart.y_label}{unit_text}"
-                f"{ser_clause} across all categories? Return only the numeric value."
+                f"In '{chart.title}', what is the total sum of {eff_y_label}{unit_text}"
+                f"{axis_clause}{ser_clause} across all categories? Return only the numeric value."
             )
             n_terms = len(ser.values)
-            all_labelled = chart.data_labels_shown and all(
-                (s_idx, ci) not in colliding for ci in range(len(ser.values))
+            all_labelled = all(
+                _is_point_labelled(chart, s_idx, ci, colliding) for ci in range(len(ser.values))
             )
         rel_tol = 0.01 if all_labelled else 0.05
         abs_tol = 1e-4 if all_labelled else max(1.5, round(0.02 * span * n_terms, 4))
@@ -539,8 +607,10 @@ def make_arithmetic_qa(
             "rel_tol": rel_tol,
             "data_labels_shown": all_labelled,
         }
-        if chart.unit:
-            meta["unit"] = chart.unit
+        if chart.chart_type == "dual_axis":
+            meta["axis"] = "right" if is_secondary else "left"
+        if eff_unit:
+            meta["unit"] = eff_unit
         return ChartQA(
             qa_type="sum",
             prompt=question,
@@ -574,19 +644,20 @@ def make_arithmetic_qa(
         return None
     s_idx, hi_i, lo_j = chosen_pair
     ser = chart.series[s_idx]
+    is_secondary, eff_y_label, eff_unit, span = _series_axis_info(chart, s_idx)
+    unit_text = _unit_phrase(eff_unit)
+    axis_clause = " (read from the right Y-axis)" if is_secondary else ""
     ser_clause = f" for series '{ser.name}'" if len(chart.series) > 1 else ""
     hi_cat, hi_val = chart.categories[hi_i], ser.values[hi_i]
     lo_cat, lo_val = chart.categories[lo_j], ser.values[lo_j]
-    pair_labelled = (
-        chart.data_labels_shown
-        and ((s_idx, hi_i) not in colliding)
-        and ((s_idx, lo_j) not in colliding)
+    pair_labelled = _is_point_labelled(chart, s_idx, hi_i, colliding) and _is_point_labelled(
+        chart, s_idx, lo_j, colliding
     )
 
     if op == "difference":
         diff = hi_val - lo_val
         question = (
-            f"In '{chart.title}', how much higher is {chart.y_label}{unit_text}{ser_clause} "
+            f"In '{chart.title}', how much higher is {eff_y_label}{unit_text}{axis_clause}{ser_clause} "
             f"for {hi_cat} than for {lo_cat}? Return only the numeric value."
         )
         rel_tol = 0.01 if pair_labelled else 0.06
@@ -597,8 +668,10 @@ def make_arithmetic_qa(
             "rel_tol": rel_tol,
             "data_labels_shown": pair_labelled,
         }
-        if chart.unit:
-            meta["unit"] = chart.unit
+        if chart.chart_type == "dual_axis":
+            meta["axis"] = "right" if is_secondary else "left"
+        if eff_unit:
+            meta["unit"] = eff_unit
         return ChartQA(
             qa_type="difference",
             prompt=question,
@@ -611,23 +684,26 @@ def make_arithmetic_qa(
     # op == "ratio"
     ratio = round(hi_val / lo_val, 4)
     question = (
-        f"In '{chart.title}', what is the ratio of {chart.y_label}{ser_clause} for {hi_cat} "
+        f"In '{chart.title}', what is the ratio of {eff_y_label}{axis_clause}{ser_clause} for {hi_cat} "
         f"divided by {lo_cat}? Return only the decimal number."
     )
     rel_tol = 0.02 if pair_labelled else 0.08
     abs_tol = 0.01 if pair_labelled else 0.05
+    ratio_meta: dict[str, Any] = {
+        "qa_type": "ratio",
+        "abs_tol": abs_tol,
+        "rel_tol": rel_tol,
+        "data_labels_shown": pair_labelled,
+    }
+    if chart.chart_type == "dual_axis":
+        ratio_meta["axis"] = "right" if is_secondary else "left"
     return ChartQA(
         qa_type="ratio",
         prompt=question,
         reference=_clean_number(ratio),
         kind="number",
         verifier_id="numeric_answer.v1",
-        metadata={
-            "qa_type": "ratio",
-            "abs_tol": abs_tol,
-            "rel_tol": rel_tol,
-            "data_labels_shown": pair_labelled,
-        },
+        metadata=ratio_meta,
     )
 
 
@@ -702,6 +778,8 @@ def make_count_qa(chart: ChartSpec, rng: random.Random) -> ChartQA | None:
     """Count categories/points strictly exceeding threshold T with zero values within epsilon."""
     if not chart.series:
         return None
+    if chart.chart_type == "waterfall":
+        return None
     if chart.chart_type == "pie" and not chart.data_labels_shown:
         return None
 
@@ -712,9 +790,10 @@ def make_count_qa(chart: ChartSpec, rng: random.Random) -> ChartQA | None:
         return None
 
     colliding = _colliding_points(chart)
-    series_labelled = chart.data_labels_shown and all(
-        (s_idx, ci) not in colliding for ci in range(len(ser.values))
+    series_labelled = all(
+        _is_point_labelled(chart, s_idx, ci, colliding) for ci in range(len(ser.values))
     )
+    is_secondary, eff_y_label, eff_unit, _axis_span = _series_axis_info(chart, s_idx)
     span = max(1.0, vals[-1] - vals[0])
     eps = max(1.0, 0.02 * span) if series_labelled else max(2.0, 0.05 * span)
 
@@ -738,26 +817,32 @@ def make_count_qa(chart: ChartSpec, rng: random.Random) -> ChartQA | None:
 
     threshold = rng.choice(valid_thresholds)
     count = sum(1 for v in ser.values if v > threshold)
-    unit_suffix = f" {chart.unit}" if chart.unit else ""
+    unit_suffix = f" {eff_unit}" if eff_unit else ""
     item_noun = "points" if chart.chart_type == "scatter" else "categories"
+    axis_clause = " (read from the right Y-axis)" if is_secondary else ""
     ser_clause = f" in series '{ser.name}'" if len(chart.series) > 1 else ""
     question = (
-        f"In '{chart.title}', how many {item_noun}{ser_clause} have a {chart.y_label} "
+        f"In '{chart.title}', how many {item_noun}{ser_clause}{axis_clause} have a {eff_y_label} "
         f"strictly greater than {_format_num(threshold)}{unit_suffix}? Return only an integer."
     )
+    count_meta: dict[str, Any] = {
+        "qa_type": "count",
+        "threshold": threshold,
+        "epsilon": round(eps, 4),
+        "abs_tol": 0.0,
+        "rel_tol": 0.0,
+    }
+    if chart.chart_type == "dual_axis":
+        count_meta["axis"] = "right" if is_secondary else "left"
+    if eff_unit:
+        count_meta["unit"] = eff_unit
     return ChartQA(
         qa_type="count",
         prompt=question,
         reference=int(count),
         kind="number",
         verifier_id="numeric_answer.v1",
-        metadata={
-            "qa_type": "count",
-            "threshold": threshold,
-            "epsilon": round(eps, 4),
-            "abs_tol": 0.0,
-            "rel_tol": 0.0,
-        },
+        metadata=count_meta,
     )
 
 
@@ -825,8 +910,10 @@ def make_dual_axis_readoff_qa(chart: ChartSpec, rng: random.Random) -> ChartQA |
     sec_unit = chart.secondary_unit
     unit_text = _unit_phrase(sec_unit)
     span = max(1.0, max(ser.values) - min(ser.values))
-    rel_tol = 0.01 if chart.data_labels_shown else 0.05
-    abs_tol = 1e-6 if chart.data_labels_shown else max(0.5, round(0.02 * span, 4))
+    colliding = _colliding_points(chart)
+    point_labelled = _is_point_labelled(chart, s_idx, c_idx, colliding)
+    rel_tol = 0.01 if point_labelled else 0.05
+    abs_tol = 1e-6 if point_labelled else max(0.5, round(0.02 * span, 4))
     q = (
         f"In the dual-axis chart '{chart.title}', reading from the right-hand Y-axis, "
         f"what is the {sec_label}{unit_text} for '{ser.name}' in {cat}? "
@@ -839,8 +926,10 @@ def make_dual_axis_readoff_qa(chart: ChartSpec, rng: random.Random) -> ChartQA |
         "category": cat,
         "abs_tol": abs_tol,
         "rel_tol": rel_tol,
-        "data_labels_shown": chart.data_labels_shown,
+        "data_labels_shown": point_labelled,
     }
+    if (s_idx, c_idx) in colliding:
+        meta["label_collided"] = True
     if sec_unit:
         meta["unit"] = sec_unit
     return ChartQA(
@@ -860,10 +949,12 @@ def make_dual_axis_peak_bar_qa(chart: ChartSpec, rng: random.Random) -> ChartQA 
         return None
     sec_idxs = [i for i in chart.secondary_series_indices if 0 <= i < len(chart.series)]
     sec_idx = sec_idxs[0] if sec_idxs else len(chart.series) - 1
-    prim_idxs = [i for i in range(len(chart.series)) if i != sec_idx]
+    sec_set = set(sec_idxs) if sec_idxs else {sec_idx}
+    prim_idxs = [i for i in range(len(chart.series)) if i not in sec_set]
     if not prim_idxs:
         return None
-    bar_ser = chart.series[prim_idxs[0]]
+    bar_idx = prim_idxs[0]
+    bar_ser = chart.series[bar_idx]
     line_ser = chart.series[sec_idx]
     if len(line_ser.values) < 2:
         return None
@@ -874,8 +965,10 @@ def make_dual_axis_peak_bar_qa(chart: ChartSpec, rng: random.Random) -> ChartQA 
     bar_val = bar_ser.values[peak_idx]
     unit_text = _unit_phrase(chart.unit)
     bar_span = max(1.0, max(bar_ser.values) - min(bar_ser.values))
-    rel_tol = 0.01 if chart.data_labels_shown else 0.05
-    abs_tol = 1e-6 if chart.data_labels_shown else max(1.0, round(0.02 * bar_span, 4))
+    colliding = _colliding_points(chart)
+    bar_labelled = _is_point_labelled(chart, bar_idx, peak_idx, colliding)
+    rel_tol = 0.01 if bar_labelled else 0.05
+    abs_tol = 1e-6 if bar_labelled else max(1.0, round(0.02 * bar_span, 4))
     q = (
         f"In '{chart.title}', identify the {chart.x_label.lower()} in which the right-axis line "
         f"'{line_ser.name}' reaches its peak, and return the left-axis '{bar_ser.name}' bar value"
@@ -886,8 +979,10 @@ def make_dual_axis_peak_bar_qa(chart: ChartSpec, rng: random.Random) -> ChartQA 
         "peak_category": chart.categories[peak_idx],
         "abs_tol": abs_tol,
         "rel_tol": rel_tol,
-        "data_labels_shown": chart.data_labels_shown,
+        "data_labels_shown": bar_labelled,
     }
+    if dual_axis_bar_labels_shown(chart) and (bar_idx, peak_idx) in colliding:
+        meta["label_collided"] = True
     if chart.unit:
         meta["unit"] = chart.unit
     return ChartQA(
@@ -1097,16 +1192,33 @@ def generate_chart_qa(
         mcq_pool: list[QAType] = ["argmax", "argmin", "trend", "legend_mapping"]
         if chart.chart_type == "dual_axis":
             numeric_pool = ["dual_axis_readoff", "dual_axis_peak_bar", *numeric_pool]
+            tail = numeric_pool[2:]
+            rng.shuffle(tail)
+            numeric_pool[2:] = tail
         elif chart.chart_type == "waterfall":
-            numeric_pool = ["waterfall_bridge", *numeric_pool]
+            numeric_pool = ["waterfall_bridge", "value_readoff"]
+            mcq_pool = []
         elif chart.chart_type == "heatmap":
             numeric_pool = ["heatmap_cell", *numeric_pool]
+            tail = numeric_pool[1:]
+            rng.shuffle(tail)
+            numeric_pool[1:] = tail
         elif chart.chart_type == "scatter_regression":
             mcq_pool = ["outlier_identification", *mcq_pool]
+            rng.shuffle(numeric_pool)
         elif chart.chart_type == "annotated_timeseries":
             numeric_pool = ["event_value", *numeric_pool]
-        rng.shuffle(numeric_pool[2:] if chart.chart_type == "dual_axis" else numeric_pool)
-        rng.shuffle(mcq_pool)
+            tail = numeric_pool[1:]
+            rng.shuffle(tail)
+            numeric_pool[1:] = tail
+        else:
+            rng.shuffle(numeric_pool)
+        if chart.chart_type == "scatter_regression":
+            mcq_tail = mcq_pool[1:]
+            rng.shuffle(mcq_tail)
+            mcq_pool[1:] = mcq_tail
+        else:
+            rng.shuffle(mcq_pool)
         # Interleave numeric and MCQ candidates deterministically.
         ordered = []
         start_with_mcq = bool(rng.randint(0, 1))

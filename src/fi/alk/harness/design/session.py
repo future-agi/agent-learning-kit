@@ -35,11 +35,12 @@ from ..session import Stage
 from ..world.snapshot import restore, saved
 from ..world.tools import WORLD_SERVER, world_tools
 from .contract import design_contract
+from .documents import parsed_root
 from .materialization import ensure_materialization_world
 from .proof import ViewProof
 from .reviewed_sources import bind_scenario, load_evidence, source_server
 from .tools import DESIGN_SERVER, Approve, DesignTools
-from .workspace import load_design
+from .workspace import AUDIO_SUFFIXES, IMAGE_SUFFIXES, Design, load_design
 
 # The world server's tools a design never has: they bind a source, run its environment, or
 # change the contract and policy behind the design tools' backs.
@@ -65,6 +66,52 @@ _FILES = (
 )
 
 
+_MEDIA_SUFFIXES = frozenset(
+    {*IMAGE_SUFFIXES, *AUDIO_SUFFIXES, ".webp", ".bmp", ".tif", ".tiff", ".wave"}
+)
+_UNCONFINED_PERSONAL_DATA_MODES = frozenset({"none", "keep"})
+
+
+def _has_media_documents(workspace: Path, design: Design) -> bool:
+    """Return True if media samples exist in ``design.documents`` or staged documents directories."""
+    if any(doc.is_media for doc in design.documents):
+        return True
+    candidate_dirs: list[Path] = []
+    pointer = parsed_root(workspace) / ".documents-dir"
+    if pointer.is_file():
+        try:
+            raw = pointer.read_text(encoding="utf-8").strip()
+            if raw:
+                candidate_dirs.append(Path(raw))
+        except OSError:
+            pass
+    default_docs = workspace.parent / "documents"
+    if default_docs not in candidate_dirs:
+        candidate_dirs.append(default_docs)
+    for folder in candidate_dirs:
+        if not folder.is_dir():
+            continue
+        try:
+            for entry in folder.iterdir():
+                if (
+                    entry.is_file()
+                    and not entry.is_symlink()
+                    and entry.suffix.lower() in _MEDIA_SUFFIXES
+                ):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _confines_media_reads(workspace: Path, design: Design) -> bool:
+    """INV-1: Confine builder file tools to ``workspace`` when media is present and mode is not ``none``/``keep``."""
+    return (
+        _has_media_documents(workspace, design)
+        and design.personal_data_mode not in _UNCONFINED_PERSONAL_DATA_MODES
+    )
+
+
 def open_for_designing(
     workspace: Path,
     *,
@@ -84,6 +131,7 @@ def open_for_designing(
     design = load_design(workspace)
     evidence = load_evidence(workspace, design)
     contract = design_contract(workspace, design)
+    confine_read_root = _confines_media_reads(workspace, design)
     source_tools = {"reviewed_sources": source_server(evidence)} if evidence else {}
     options: dict[str, Any] = {
         "approve": approve,
@@ -121,8 +169,33 @@ def open_for_designing(
             skill=DESIGNER,
             postgres_proof=view_proof.scenario,
         )
-        if evidence:
+        if evidence and confine_read_root:
+            stage.configure(
+                replace(
+                    stage.spec,
+                    builtins=(ASK_TOOL,),
+                    workers={},
+                    read_root=str(workspace),
+                )
+            )
+        elif evidence:
             stage.configure(replace(stage.spec, builtins=(ASK_TOOL,), workers={}))
+        elif confine_read_root:
+            confined_workers = {
+                name: (
+                    replace(worker, read_root=str(workspace))
+                    if worker.read_root is None
+                    else worker
+                )
+                for name, worker in stage.spec.workers.items()
+            }
+            stage.configure(
+                replace(
+                    stage.spec,
+                    read_root=str(workspace),
+                    workers=confined_workers,
+                )
+            )
         return _validation_stage(stage, tools), tools
     world_server, world = world_tools(
         contract, workspace, implementation=WORLD_IMPLEMENTATION
@@ -153,6 +226,7 @@ def open_for_designing(
         max_turns=BUILDER_TURNS,
         model=chosen_model(),
         ask=ask,
+        read_root=str(workspace) if confine_read_root else None,
     )
     return _validation_stage(Stage(spec, name=BUILDER), tools), tools
 

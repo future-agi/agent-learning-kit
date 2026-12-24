@@ -756,3 +756,352 @@ def test_mutation_catalog_matches_actual_supported_parameters() -> None:
     ocr_catalog = mat_mod.MUTATION_CATALOGS["ocr_document"]
     assert "0.0..0.95" in ocr_catalog["visual_mutations"]["torn_corner"]
     assert "0.0..1.0" in ocr_catalog["visual_mutations"]["partial_occlusion"]
+
+
+# --- 4. P1-7, P1-8, P2-12, P2-14, P2-15 regressions -----------------------------------------------
+
+
+def test_verify_hybrid_fact_consistency_handles_multiline_and_unicode_line_separators() -> None:
+    facts = {
+        "vendor_name": "Acme 'India' (West); -- HQ\nLine 2\r\nFloor 3\u2028Wing B",
+        "address": "123 Main St\nSuite 400\nBengaluru",
+        "gstin": "29ABCDE1234F1Z5",
+        "grand_total": 12500.0,
+    }
+    world_bindings = {
+        "tables": [
+            {
+                "table": "vendors",
+                "columns": {
+                    "gstin": "gstin",
+                    "vendor_name": "vendor_name",
+                    "address": "address",
+                },
+                "defaults": {"active": True},
+            }
+        ]
+    }
+    sql = mat_mod.generate_hybrid_world_seed_sql(
+        facts, world_bindings, scenario_key="multiline_01"
+    )
+    gt = {"fields": dict(facts)}
+
+    report = mat_mod.verify_hybrid_fact_consistency(
+        facts, sql, gt, world_bindings=world_bindings
+    )
+    assert report["consistent"] is True, report
+    assert report["mismatches"] == []
+
+    report_no_wb = mat_mod.verify_hybrid_fact_consistency(facts, sql, gt)
+    assert report_no_wb["consistent"] is True, report_no_wb
+
+    tampered = sql.replace("Suite 400", "Suite 999")
+    bad = mat_mod.verify_hybrid_fact_consistency(
+        facts, tampered, gt, world_bindings=world_bindings
+    )
+    assert bad["consistent"] is False
+    assert bad["mismatches"]
+
+
+def test_hybrid_world_seed_sql_on_conflict_duplicate_key_safety() -> None:
+    import sqlite3
+
+    world_bindings = {
+        "tables": [
+            {
+                "table": "vendors",
+                "columns": {"gstin": "gstin", "vendor_name": "vendor_name"},
+            },
+            {
+                "table": "invoices",
+                "columns": {"invoice_no": "invoice_no", "vendor_gstin": "gstin"},
+                "on_conflict": {"columns": ["invoice_no"], "action": "DO NOTHING"},
+            },
+        ]
+    }
+    sql1 = mat_mod.generate_hybrid_world_seed_sql(
+        {"gstin": "29ABCDE1234F1Z5", "vendor_name": "Acme Corp", "invoice_no": "INV-1"},
+        world_bindings,
+        scenario_key="sc_1",
+    )
+    sql2 = mat_mod.generate_hybrid_world_seed_sql(
+        {"gstin": "29ABCDE1234F1Z5", "vendor_name": "Acme Corp", "invoice_no": "INV-2"},
+        world_bindings,
+        scenario_key="sc_2",
+    )
+    assert "ON CONFLICT DO NOTHING;" in sql1
+    assert 'ON CONFLICT ("invoice_no") DO NOTHING;' in sql1
+
+    # Executing both scenarios' SQL into one shared DB with PRIMARY KEY on gstin succeeds cleanly.
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE vendors (gstin TEXT PRIMARY KEY, vendor_name TEXT)")
+        conn.execute("CREATE TABLE invoices (invoice_no TEXT PRIMARY KEY, vendor_gstin TEXT)")
+        conn.executescript(sql1 + "\n" + sql2)
+        assert conn.execute("SELECT COUNT(*) FROM vendors").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM invoices").fetchone()[0] == 2
+    finally:
+        conn.close()
+
+    # Consistency check accepts ON CONFLICT ("col") DO NOTHING.
+    report = mat_mod.verify_hybrid_fact_consistency(
+        {"gstin": "29ABCDE1234F1Z5", "vendor_name": "Acme Corp", "invoice_no": "INV-1"},
+        sql1,
+        {"fields": {"gstin": "29ABCDE1234F1Z5", "invoice_no": "INV-1"}},
+        world_bindings=world_bindings,
+    )
+    assert report["consistent"] is True, report
+
+    # Explicit on_conflict: False omits ON CONFLICT clause.
+    strict_sql = mat_mod.generate_hybrid_world_seed_sql(
+        {"gstin": "29ABCDE1234F1Z5"},
+        {
+            "tables": [
+                {
+                    "table": "vendors",
+                    "columns": {"gstin": "gstin"},
+                    "on_conflict": False,
+                }
+            ]
+        },
+    )
+    assert "ON CONFLICT" not in strict_sql
+
+    # Unsafe on_conflict clause is rejected eagerly by validate_world_bindings.
+    with pytest.raises(ValueError, match="unsupported on_conflict"):
+        mat_mod.validate_world_bindings(
+            {
+                "tables": [
+                    {
+                        "table": "vendors",
+                        "columns": {"gstin": "gstin"},
+                        "on_conflict": "DO NOTHING; DROP TABLE vendors",
+                    }
+                ]
+            }
+        )
+
+
+def test_materialization_remap_answer_fields_collision_safe() -> None:
+    chained = mat_mod.remap_answer_fields(
+        {"amount": 100, "total": 118, "currency": "INR"},
+        {"amount": "total", "total": "grand_total"},
+    )
+    assert chained == {"total": 100, "grand_total": 118, "currency": "INR"}
+
+    swapped = json.loads(
+        mat_mod.apply_answer_mapping(
+            json.dumps({"a": 1, "b": 2}),
+            {"a": "b", "b": "a"},
+        )
+    )
+    assert swapped == {"a": 2, "b": 1}
+
+
+def test_open_for_designing_confines_read_root_for_media_inv1(tmp_path: Path) -> None:
+    from fi.alk.harness.backends.files import file_tools
+    from fi.alk.harness.design.session import open_for_designing
+
+    docs_dir = tmp_path / "documents"
+    png_bytes = _write_png(docs_dir / "secret_invoice.png", width=320, height=200)
+    doc_record = DocumentRecord(
+        id="doc-secret-1",
+        name="secret_invoice.png",
+        file="secret_invoice.png",
+        sha256=hashlib.sha256(png_bytes).hexdigest(),
+        size=len(png_bytes),
+    )
+
+    async def _approve(_q: str, _opts: list[dict[str, str]]) -> str:
+        return "approve"
+
+    # 1) synthetic_replace AND unset (None) MUST confine read_root to workspace in BOTH world and suite stages.
+    for mode in ("synthetic_replace", None):
+        for stage_name in ("world", "suite"):
+            ws = tmp_path / f"ws_{mode or 'unset'}_{stage_name}"
+            design = open_design(
+                ws,
+                name="inv1_media_env",
+                requirements="Extract invoice totals.",
+                modality="ocr_document",
+                documents=[doc_record],
+                personal_data_mode=mode,  # type: ignore[arg-type]
+            )
+            save_design(
+                ws,
+                design.model_copy(
+                    update={
+                        "stage": stage_name,
+                        "proposal": Proposal(
+                            one_liner="OCR env",
+                            summary="Invoice OCR",
+                            modality="ocr_document",
+                            use_cases=["Invoices"],
+                        ),
+                    }
+                ),
+            )
+            stage, dtools = open_for_designing(
+                ws,
+                approve=_approve,
+                postgres_dsn=lambda: "postgresql://unused@localhost/unused",
+                output=ws / "out",
+                view_proof=SimpleNamespace(scenario=lambda *_a, **_kw: "", definitions=lambda: []),
+            )
+            try:
+                assert stage.spec.read_root == str(ws)
+                for worker in stage.spec.workers.values():
+                    assert worker.read_root == str(ws)
+                # Verify Read tool actually refuses reading /work/documents/secret_invoice.png!
+                tools_by_name = {
+                    spec.name: spec
+                    for spec in file_tools(str(ws), read_root=stage.spec.read_root)
+                }
+                read_res = asyncio.run(
+                    tools_by_name["Read"].handler({"file_path": str(docs_dir / "secret_invoice.png")})
+                )
+                assert read_res.get("is_error") is True
+            finally:
+                dtools.world.close()
+
+    # 2) Even when design.documents is empty, staged media in sibling documents/ still confines read_root!
+    ws_sibling = tmp_path / "ws_sibling_docs"
+    open_design(
+        ws_sibling,
+        name="sibling_media_env",
+        requirements="Extract invoice totals.",
+        modality="ocr_document",
+        documents=[],
+        personal_data_mode="synthetic_replace",
+    )
+    stage_sib, dtools_sib = open_for_designing(
+        ws_sibling,
+        approve=_approve,
+        postgres_dsn=lambda: "postgresql://unused@localhost/unused",
+        output=ws_sibling / "out",
+        view_proof=SimpleNamespace(scenario=lambda *_a, **_kw: "", definitions=lambda: []),
+    )
+    try:
+        assert stage_sib.spec.read_root == str(ws_sibling)
+    finally:
+        dtools_sib.world.close()
+
+    # 3) personal_data_mode="none" does not force read_root confinement.
+    ws_none = tmp_path / "ws_mode_none"
+    open_design(
+        ws_none,
+        name="none_media_env",
+        requirements="Extract invoice totals.",
+        modality="ocr_document",
+        documents=[doc_record],
+        personal_data_mode="none",
+    )
+    stage_none, dtools_none = open_for_designing(
+        ws_none,
+        approve=_approve,
+        postgres_dsn=lambda: "postgresql://unused@localhost/unused",
+        output=ws_none / "out",
+        view_proof=SimpleNamespace(scenario=lambda *_a, **_kw: "", definitions=lambda: []),
+    )
+    try:
+        assert stage_none.spec.read_root is None
+    finally:
+        dtools_none.world.close()
+
+
+def test_inspect_sample_never_opens_pil_in_control_process_and_handles_m4a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docs_dir = tmp_path / "documents"
+    png_bytes = _write_png(docs_dir / "sandbox_only.png", width=640, height=480, noise_sigma=12.0)
+    m4a_path = docs_dir / "voice_note.m4a"
+    m4a_path.write_bytes(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00fake-m4a")
+
+    png_record = DocumentRecord(
+        id="doc-png-sbx",
+        name="sandbox_only.png",
+        file="sandbox_only.png",
+        sha256=hashlib.sha256(png_bytes).hexdigest(),
+        size=len(png_bytes),
+    )
+    m4a_record = DocumentRecord(
+        id="doc-m4a-1",
+        name="voice_note.m4a",
+        file="voice_note.m4a",
+        sha256=hashlib.sha256(m4a_path.read_bytes()).hexdigest(),
+        size=m4a_path.stat().st_size,
+    )
+
+    # 1) Block PIL.Image.open in the control process: inspect_sample MUST decode in sandboxed child!
+    def _forbid_pil(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("PIL.Image.open must NOT run in the control process")
+
+    monkeypatch.setattr(Image, "open", _forbid_pil)
+
+    ws = tmp_path / "ws_sbx_inspect"
+    tools, world = _make_tools(
+        ws,
+        modality="ocr_document",
+        documents=[png_record],
+        documents_dir=docs_dir,
+        personal_data_mode="synthetic_replace",
+    )
+    try:
+        res = asyncio.run(tools.inspect_sample({"name": "sandbox_only.png"}))
+        assert not res.get("is_error"), res
+        payload = _parse_tool(res)
+        assert payload["width"] == 640
+        assert payload["height"] == 480
+        assert payload["recommended_scan_profile"] in (
+            "phone_photo",
+            "office_scan",
+            "fax",
+            "clean",
+            "thermal_faded",
+        )
+    finally:
+        world.close()
+
+    # 2) .m4a sample MUST NEVER be sent as unsupported format="m4a" to input_audio.
+    seen_audio_formats: list[str] = []
+
+    def _capture_asr(messages: list[dict[str, Any]], _model: str) -> dict[str, Any]:
+        for msg in messages:
+            if isinstance(msg.get("content"), list):
+                for part in msg["content"]:
+                    if isinstance(part, dict) and part.get("type") == "input_audio":
+                        seen_audio_formats.append(str(part["input_audio"].get("format")))
+        return {"language": "en", "redacted_transcript": "ok"}
+
+    ws_m4a = tmp_path / "ws_m4a_inspect"
+    tools_m4a, world_m4a = _make_tools(
+        ws_m4a,
+        name="m4a_speech_env",
+        modality="speech_asr",
+        documents=[m4a_record],
+        documents_dir=docs_dir,
+        personal_data_mode="none",
+        vision_evaluator=_capture_asr,
+    )
+    try:
+        res_m4a = asyncio.run(
+            tools_m4a.inspect_sample({"name": "voice_note.m4a", "include_transcript": True})
+        )
+        assert not res_m4a.get("is_error"), res_m4a
+        p_m4a = _parse_tool(res_m4a)
+        assert "m4a" not in seen_audio_formats
+        assert p_m4a["media_type"] == "audio"
+        assert p_m4a["inspection_mode"] == "local_metadata_fallback"
+        assert "m4a" in (p_m4a.get("fallback_reason") or "").lower()
+    finally:
+        world_m4a.close()
+
+    # 3) hosted._parse_sample_documents records .documents-dir for .m4a without failing parse.
+    ws_hosted = tmp_path / "ws_hosted_m4a"
+    ws_hosted.mkdir()
+    m4a_only_dir = tmp_path / "m4a_only_docs"
+    m4a_only_dir.mkdir()
+    (m4a_only_dir / "note.m4a").write_bytes(b"\x00\x00\x00\x18ftypM4A ")
+    parsed = hosted_mod._parse_sample_documents(m4a_only_dir, ws_hosted)
+    assert parsed == []
+    assert (parsed_root(ws_hosted) / ".documents-dir").is_file()

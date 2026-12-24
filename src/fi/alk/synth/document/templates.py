@@ -1828,7 +1828,9 @@ def _build_gst_invoice_multipage_html(
                 "</tr>"
             )
         for ln in ch.rows:
-            rate_lbl = f"{ln['gst_rate']}%" if is_inter else f"{ln['gst_rate'] // 2}+{ln['gst_rate'] // 2}%"
+            rate_lbl = ln.get("gst_rate_label") or (
+                f"{ln['gst_rate']:g}%" if is_inter else f"{ln['gst_rate'] / 2:g}+{ln['gst_rate'] / 2:g}%"
+            )
             rows_html.append(
                 "<tr>"
                 f'<td class="num">{ln["index"] + 1}</td>'

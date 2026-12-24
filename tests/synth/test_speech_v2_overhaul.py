@@ -468,6 +468,9 @@ def test_generate_dialogue_script_4_to_10_turns_and_post_repair_gt() -> None:
         assert len(dlg.turns) == n_turns
         assert any(t.gap_ms < 0 for t in dlg.turns)
         assert is_valid_gstin(dlg.entities["gstin"])
+        if n_turns >= 8:
+            assert dlg.entities["pan"] == dlg.entities["gstin"][2:12]
+            assert is_valid_pan(dlg.entities["pan"])
         assert is_valid_ifsc(dlg.entities["ifsc"])
         assert dlg.entities["otp"].isdigit()
         assert dlg.crosstalk_text and dlg.crosstalk_snr_db is not None
@@ -776,3 +779,45 @@ def test_spoken_entities_verifier_indic_spelled_repairs_and_inv2() -> None:
     )
     for secret in (ref_gstin, ref_ifsc, ref_pan, "152500", "r.sharma@gmail.com", "4871"):
         assert secret not in dumped, f"INV-2 violation: reference value {secret!r} leaked in verifier output!"
+
+
+# ---------------------------------------------------------------------------
+# 11. Round-1 Audit Regression Tests (P2-21, P2-24)
+# ---------------------------------------------------------------------------
+
+
+def test_p2_24_dialogue_crosstalk_snr_not_attenuated_by_post_add_rescaling() -> None:
+    """P2-24: Soundscape is calibrated first; crosstalk is added at its own exact SNR without rescaling."""
+    backend = _DialogueStubTtsBackend(sample_rate=16_000, turn_min_dur_s=2.4)
+    dlg = generate_dialogue_script(
+        domain="banking_ivr",
+        split="train",
+        seed=42,
+        language="en-IN",
+        n_turns=8,
+        include_barge_in=True,
+        include_repair=True,
+        include_crosstalk=True,
+    )
+    assert dlg.entities["pan"] == dlg.entities["gstin"][2:12]
+
+    res = synthesize_dialogue(
+        dlg.turns,
+        backend,
+        target_speaker=dlg.target_speaker,
+        target_sr=16_000,
+        expected_snr_db=14.0,
+        soundscape="cafe_babble",
+        crosstalk_text=dlg.crosstalk_text,
+        crosstalk_snr_db=6.0,
+        seed=42,
+        entities=dlg.entities,
+    )
+    assert res.metadata["has_crosstalk"] is True
+    assert res.metadata["expected_crosstalk_snr_db"] == pytest.approx(6.0)
+    # Crosstalk SNR stays within ±0.5 dB of requested 6.0 dB (never shifted ~4.8 dB by rescaling!)
+    assert abs(float(res.metadata["crosstalk_snr_db"]) - 6.0) <= 0.5
+    # Soundscape SNR stays within ±0.5 dB of requested 14.0 dB!
+    assert abs(float(res.metadata["soundscape_snr_db"]) - 14.0) <= 0.5
+    # Combined noise SNR is strictly louder than either component alone (~5.36 dB for 14 dB + 6 dB).
+    assert 4.3 <= res.measured_voiced_snr_db <= 6.2

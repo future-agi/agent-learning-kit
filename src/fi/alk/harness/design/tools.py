@@ -15,14 +15,16 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import traceback
 import uuid
-import wave
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import CancelledError
 from pathlib import Path
@@ -62,7 +64,7 @@ from ..world.runtime import GeneratedWorld
 from ..world.snapshot import DATABASE, HANDLERS, WORLD_MODULE, read_manifest, save, saved
 from ..world.tools import DRAFT
 from .contract import write_contract
-from .documents import parsed_root
+from .documents import _CHILD_ENV, _limits, parsed_root
 from .edits import Answer, DesignEditError, apply_edits, describe_changes
 from .handlers import ALLOWED_IMPORTS, behaviour_problems, source_problems
 from .materialization import (
@@ -96,6 +98,122 @@ logger = logging.getLogger(__name__)
 _INSPECT_IMAGE_SUFFIXES = frozenset({*IMAGE_SUFFIXES, ".webp", ".bmp", ".tif", ".tiff"})
 _INSPECT_AUDIO_SUFFIXES = frozenset({*AUDIO_SUFFIXES, ".wave"})
 _INSPECT_MODEL_ALLOWED_MODES = frozenset({"none", "keep"})
+_SUPPORTED_INPUT_AUDIO_FORMATS = frozenset({"wav", "mp3"})
+_SANDBOX_SAMPLE_TIMEOUT_S = 30
+
+_SANDBOXED_SAMPLE_ANALYZER = """
+import base64, json, sys, wave
+from pathlib import Path
+
+kind = sys.argv[1]
+path = Path(sys.argv[2])
+out = {}
+if kind == "image":
+    from fi.alk.synth.infer import analyze_image_sample
+    stats = analyze_image_sample(path)
+    out = {
+        "width": stats.width,
+        "height": stats.height,
+        "color_mode": stats.color_mode,
+        "estimated_noise_sigma": stats.estimated_noise_sigma,
+        "brightness": stats.brightness,
+        "contrast": stats.contrast,
+        "recommended_profile": stats.recommended_profile,
+    }
+elif kind == "pdf":
+    from pypdf import PdfReader
+    out = {"page_count": len(PdfReader(path).pages)}
+elif kind == "pdf_raster":
+    import fitz
+    with fitz.open(path) as doc:
+        if len(doc) > 0:
+            raw = doc[0].get_pixmap(dpi=150).tobytes("png")
+            out = {"png_b64": base64.b64encode(raw).decode("ascii")}
+elif kind == "audio_wav":
+    from fi.alk.synth.infer import analyze_audio_sample
+    stats = analyze_audio_sample(path)
+    channels = None
+    try:
+        with wave.open(str(path), "rb") as wf:
+            channels = int(wf.getnchannels())
+    except (wave.Error, EOFError, OSError):
+        channels = 1
+    out = {
+        "sample_rate": stats.sample_rate,
+        "duration_s": stats.duration_s,
+        "rms_dbfs": stats.rms_dbfs,
+        "estimated_snr_db": stats.estimated_snr_db,
+        "recommended_profile": stats.recommended_profile,
+        "channels": channels,
+    }
+print(json.dumps(out))
+""".strip()
+
+
+def _sandboxed_child_env() -> dict[str, str]:
+    env = {name: os.environ[name] for name in _CHILD_ENV if name in os.environ}
+    if "PYTHONPATH" not in env:
+        src_root = str(Path(__file__).resolve().parents[4])
+        if Path(src_root).is_dir():
+            env["PYTHONPATH"] = src_root
+    return env
+
+
+def _analyze_sample_in_sandboxed_child(sample_path: Path, *, kind: str) -> dict[str, Any]:
+    """Decode untrusted media bytes inside a resource-limited child with no credentials."""
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _SANDBOXED_SAMPLE_ANALYZER, kind, str(sample_path)],
+            env=_sandboxed_child_env(),
+            preexec_fn=_limits,
+            capture_output=True,
+            text=True,
+            timeout=_SANDBOX_SAMPLE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if done.returncode != 0 or not done.stdout.strip():
+        return {}
+    try:
+        parsed = json.loads(done.stdout.strip().splitlines()[-1])
+    except ValueError:
+        return {}
+    return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+
+def _transcode_audio_to_wav_in_sandbox(sample_path: Path) -> bytes | None:
+    """Best-effort sandboxed ffmpeg transcode (e.g. .m4a -> PCM WAV) for input_audio."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+    try:
+        done = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-v",
+                "error",
+                "-i",
+                str(sample_path),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "wav",
+                "pipe:1",
+            ],
+            env=_sandboxed_child_env(),
+            preexec_fn=_limits,
+            capture_output=True,
+            timeout=_SANDBOX_SAMPLE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode == 0 and len(done.stdout) >= 12 and done.stdout[:4] == b"RIFF":
+        return done.stdout
+    return None
 
 _PII_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PII_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
@@ -1611,34 +1729,42 @@ class DesignTools:
         effective_mode: str | None,
         model_allowed: bool,
     ) -> dict[str, Any]:
-        from ...synth.infer import analyze_image_sample
-
         width = parsed_meta.get("width")
         height = parsed_meta.get("height")
         fmt = parsed_meta.get("format") or ("PDF" if is_pdf else Path(display_name).suffix.lstrip(".").upper())
-        color_mode = parsed_meta.get("mode")
-        recommended_scan_profile = "office_scan"
-        noise_sigma: float | None = None
-        brightness: float | None = None
-        contrast: float | None = None
-        page_count: int | None = None
+        color_mode = parsed_meta.get("mode") or parsed_meta.get("color_mode")
+        recommended_scan_profile = str(
+            parsed_meta.get("recommended_scan_profile")
+            or parsed_meta.get("recommended_profile")
+            or "office_scan"
+        )
+        noise_sigma: float | None = parsed_meta.get("estimated_noise_sigma")
+        brightness: float | None = parsed_meta.get("brightness")
+        contrast: float | None = parsed_meta.get("contrast")
+        page_count: int | None = parsed_meta.get("page_count")
 
-        if not is_pdf and sample_path is not None and sample_path.is_file():
-            stats = analyze_image_sample(sample_path)
-            width = stats.width
-            height = stats.height
-            color_mode = stats.color_mode
-            noise_sigma = stats.estimated_noise_sigma
-            brightness = stats.brightness
-            contrast = stats.contrast
-            recommended_scan_profile = stats.recommended_profile
-        elif is_pdf and sample_path is not None and sample_path.is_file():
-            try:
-                from pypdf import PdfReader
-
-                page_count = len(PdfReader(sample_path).pages)
-            except Exception:  # noqa: BLE001
-                page_count = None
+        needs_image_stats = not is_pdf and (
+            width is None
+            or height is None
+            or noise_sigma is None
+            or "recommended_scan_profile" not in parsed_meta
+        )
+        if needs_image_stats and sample_path is not None and sample_path.is_file():
+            child_stats = _analyze_sample_in_sandboxed_child(sample_path, kind="image")
+            if child_stats:
+                width = child_stats.get("width", width)
+                height = child_stats.get("height", height)
+                color_mode = child_stats.get("color_mode", color_mode)
+                noise_sigma = child_stats.get("estimated_noise_sigma", noise_sigma)
+                brightness = child_stats.get("brightness", brightness)
+                contrast = child_stats.get("contrast", contrast)
+                recommended_scan_profile = str(
+                    child_stats.get("recommended_profile") or recommended_scan_profile
+                )
+        elif is_pdf and page_count is None and sample_path is not None and sample_path.is_file():
+            child_pdf = _analyze_sample_in_sandboxed_child(sample_path, kind="pdf")
+            if isinstance(child_pdf.get("page_count"), int):
+                page_count = child_pdf["page_count"]
 
         local_visual_cues: dict[str, Any] = {
             "stamps": False,
@@ -1707,15 +1833,16 @@ class DesignTools:
                 else "image/png"
             )
         elif is_pdf and sample_path is not None and sample_path.is_file():
-            # Best-effort page-1 rasterization when pymupdf (fitz) is installed; never send raw PDF text PII.
-            try:
-                import fitz  # type: ignore[import-not-found]
-
-                with fitz.open(sample_path) as doc:
-                    if len(doc) > 0:
-                        image_bytes = doc[0].get_pixmap(dpi=150).tobytes("png")
-            except Exception:  # noqa: BLE001
-                image_bytes = None
+            # Best-effort sandboxed page-1 rasterization; never decode untrusted PDFs in control process.
+            child_raster = _analyze_sample_in_sandboxed_child(
+                sample_path, kind="pdf_raster"
+            )
+            raw_b64 = child_raster.get("png_b64")
+            if isinstance(raw_b64, str) and raw_b64:
+                try:
+                    image_bytes = base64.b64decode(raw_b64)
+                except ValueError:
+                    image_bytes = None
 
         if image_bytes is None:
             base.update(
@@ -1813,32 +1940,31 @@ class DesignTools:
         model_allowed: bool,
         include_transcript: bool,
     ) -> dict[str, Any]:
-        from ...synth.infer import analyze_audio_sample
-
         sample_rate = parsed_meta.get("sample_rate")
         channels = parsed_meta.get("channels")
         duration_seconds = parsed_meta.get("duration_seconds")
-        rms_dbfs: float | None = None
-        estimated_snr_db: float | None = None
-        noise_class = "unknown"
+        rms_dbfs: float | None = parsed_meta.get("rms_dbfs")
+        estimated_snr_db: float | None = parsed_meta.get("estimated_snr_db")
+        noise_class = str(parsed_meta.get("noise_class") or "unknown")
 
         if (
             sample_path is not None
             and sample_path.is_file()
             and sample_path.suffix.lower() in (".wav", ".wave")
         ):
-            stats = analyze_audio_sample(sample_path)
-            sample_rate = stats.sample_rate
-            duration_seconds = stats.duration_s
-            rms_dbfs = stats.rms_dbfs
-            estimated_snr_db = stats.estimated_snr_db
-            noise_class = stats.recommended_profile
-            if channels is None:
-                try:
-                    with wave.open(str(sample_path), "rb") as wf:
-                        channels = int(wf.getnchannels())
-                except (wave.Error, EOFError, OSError):
-                    channels = 1
+            child_audio = _analyze_sample_in_sandboxed_child(
+                sample_path, kind="audio_wav"
+            )
+            if child_audio:
+                sample_rate = child_audio.get("sample_rate", sample_rate)
+                duration_seconds = child_audio.get("duration_s", duration_seconds)
+                rms_dbfs = child_audio.get("rms_dbfs", rms_dbfs)
+                estimated_snr_db = child_audio.get("estimated_snr_db", estimated_snr_db)
+                noise_class = str(
+                    child_audio.get("recommended_profile") or noise_class
+                )
+                if channels is None:
+                    channels = child_audio.get("channels", 1)
 
         base: dict[str, Any] = {
             "sample_name": display_name,
@@ -1894,6 +2020,30 @@ class DesignTools:
             )
             return base
 
+        raw_fmt = sample_path.suffix.lstrip(".").lower() or "wav"
+        audio_fmt = "wav" if raw_fmt == "wave" else raw_fmt
+        audio_bytes: bytes | None = None
+        if audio_fmt in _SUPPORTED_INPUT_AUDIO_FORMATS:
+            audio_bytes = sample_path.read_bytes()
+        else:
+            transcoded = _transcode_audio_to_wav_in_sandbox(sample_path)
+            if transcoded is not None:
+                audio_bytes = transcoded
+                audio_fmt = "wav"
+            else:
+                base.update(
+                    {
+                        "inspection_mode": "local_metadata_fallback",
+                        "model_inspection_gated": False,
+                        "model_used": None,
+                        "fallback_reason": (
+                            f"audio format {raw_fmt!r} is not supported by input_audio "
+                            "(supported: wav, mp3) and could not be transcoded"
+                        ),
+                    }
+                )
+                return base
+
         chosen_model = resolve_vision_model()
         logger.info(
             "inspect_sample: invoking audio model=%s for sample=%s (personal_data_mode=%s)",
@@ -1901,8 +2051,7 @@ class DesignTools:
             display_name,
             effective_mode,
         )
-        audio_b64 = base64.b64encode(sample_path.read_bytes()).decode("ascii")
-        audio_fmt = sample_path.suffix.lstrip(".").lower() or "wav"
+        audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
         messages = [
             {"role": "system", "content": _AUDIO_TRANSCRIPT_SYSTEM_PROMPT},
             {

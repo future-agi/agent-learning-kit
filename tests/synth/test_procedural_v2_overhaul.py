@@ -548,10 +548,14 @@ def test_sqlfix_all_four_bug_classes_oracle_vs_buggy_and_inv2(bug_class: str) ->
     ref = {
         "ddl_sql": task["ddl_sql"],
         "seed_sql": task["seed_sql"],
+        "hidden_seed_sql": task["hidden_seed_sql"],
         "oracle_sql": task["oracle_sql"],
         "expected_columns": task["expected_columns"],
         "expected_rows": task["expected_rows"],
+        "hidden_expected_columns": task["hidden_expected_columns"],
+        "hidden_expected_rows": task["hidden_expected_rows"],
         "order_sensitive": task["order_sensitive"],
+        "accept_json_rows": False,
     }
 
     # 1. Oracle SQL passes with score == 1.0
@@ -588,7 +592,7 @@ def test_sqlfix_all_four_bug_classes_oracle_vs_buggy_and_inv2(bug_class: str) ->
     assert "expected_rows" not in prov_blob
     assert "expected_columns" not in prov_blob
 
-    # 3. JSON rows submission also works cleanly
+    # 3. P1-4: JSON rows submission MUST FAIL by default (accept_json_rows defaults to False)!
     json_answer = json.dumps(
         {"columns": task["expected_columns"], "rows": task["expected_rows"]}
     )
@@ -603,8 +607,44 @@ def test_sqlfix_all_four_bug_classes_oracle_vs_buggy_and_inv2(bug_class: str) ->
             reference=ref,
         )
     )
-    assert dec_json.status is Status.PASSED
-    assert dec_json.score == pytest.approx(1.0)
+    assert dec_json.status is Status.FAILED
+    assert dec_json.score == pytest.approx(0.0)
+
+    # 4. P1-4: Hardcoded literal SELECT matching visible seed MUST FAIL on hidden second seed (score=0.0)!
+    def _sql_lit(val: Any) -> str:
+        if val is None:
+            return "NULL"
+        if isinstance(val, str):
+            return "'" + val.replace("'", "''") + "'"
+        return repr(val)
+
+    select_parts: list[str] = []
+    for r_idx, row in enumerate(task["expected_rows"]):
+        if r_idx == 0:
+            cols_sql = ", ".join(
+                f"{_sql_lit(v)} AS {col}"
+                for col, v in zip(task["expected_columns"], row, strict=True)
+            )
+            select_parts.append(f"SELECT {cols_sql}")
+        else:
+            vals_sql = ", ".join(_sql_lit(v) for v in row)
+            select_parts.append(f"SELECT {vals_sql}")
+    hardcoded_sql = "\nUNION ALL\n".join(select_parts) + ";"
+    dec_hardcoded = sqlfix_result_verifier(
+        PredictionRecord(
+            task=task["task_id"],
+            family="sqlfix",
+            language="en",
+            script="Latn",
+            answer=f"```sql\n{hardcoded_sql}\n```",
+            kind="text",
+            reference=ref,
+        )
+    )
+    assert dec_hardcoded.status is Status.FAILED
+    assert dec_hardcoded.score == pytest.approx(0.0)
+    assert (dec_hardcoded.provenance or {}).get("details", {}).get("status_code") == "hidden_seed_mismatch"
+    assert task["hidden_seed_sql"] not in json.dumps(dec_hardcoded.provenance or {})
 
 
 def test_sqlfix_sandbox_blocks_malicious_sql_and_handles_multiset_float_tol() -> None:
@@ -694,6 +734,8 @@ def test_sqlfix_factory_seal_inv2_isolation_and_materialize_task(tmp_path: Path)
             blob = fp.read().decode("utf-8", errors="replace")
             assert "oracle_sql" not in blob
             assert "expected_rows" not in blob
+            assert "hidden_seed_sql" not in blob
+            assert "hidden_expected_rows" not in blob
             for task_rec in res1.batch.tasks:
                 assert task_rec["oracle_sql"] not in blob
 
@@ -737,3 +779,195 @@ def test_sqlfix_factory_seal_inv2_isolation_and_materialize_task(tmp_path: Path)
     # Also verify generate_sqlfix_tasks directly
     direct = generate_sqlfix_tasks(4, seed=10, difficulty="hard", seal_secret=_TEST_SEAL_SECRET)
     assert len(direct.tasks) == 4
+
+
+# ---------------------------------------------------------------------------
+# 6. Round-1 Audit Regression Tests (P2-13, P2-19, P2-22)
+# ---------------------------------------------------------------------------
+
+
+def test_p2_13_calibrate_suite_handles_card_dict_gt_and_empty_suite() -> None:
+    """P2-13: calibrate_suite handles card dicts (rank/suit) without TypeError and returns 'empty' on []."""
+    from fi.alk.synth.calibrate import calibrate_suite
+
+    dict_card_deal = [
+        {
+            "domain": "card_arithmetic",
+            "ground_truth": {
+                "cards": [
+                    {"rank": 3, "suit": "S"},
+                    {"rank": 3, "suit": "H"},
+                    {"rank": 8, "suit": "D"},
+                    {"rank": 8, "suit": "C"},
+                ],
+                "target": 24,
+            },
+        }
+    ]
+    rep = calibrate_suite(
+        dict_card_deal,
+        modality="procedural_sim",
+        probe_fn=lambda _s: 0.02,
+    )
+    assert rep.metrics["solution_count"] == pytest.approx(1.0)
+    assert rep.metrics["requires_fraction"] == pytest.approx(1.0)
+    assert rep.estimated_tier == "hard"
+    assert rep.status == "deescalate"
+
+    unsolvable_dict = [
+        {
+            "domain": "card_arithmetic",
+            "ground_truth": {
+                "cards": [
+                    {"rank": 1, "suit": "S"},
+                    {"rank": 1, "suit": "H"},
+                    {"rank": 1, "suit": "D"},
+                    {"rank": 1, "suit": "C"},
+                ],
+                "target": 24,
+            },
+        }
+    ]
+    rep_imp = calibrate_suite(
+        unsolvable_dict,
+        modality="procedural_sim",
+        probe_fn=lambda _s: 0.0,
+    )
+    assert rep_imp.status == "impossible"
+
+    rep_empty = calibrate_suite(
+        [],
+        modality="procedural_sim",
+        probe_fn=lambda _s: 0.0,
+    )
+    assert rep_empty.status == "empty"
+    assert rep_empty.rounds == 0
+    assert rep_empty.scenario_count == 0
+
+
+def test_p2_19_cards_solver_timeout_preserves_requires_fraction_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-19: CardSolverTimeoutError in requires_fraction records None (unknown), never False."""
+    from fi.alk.bench.runners._cards.solver import CardSolverTimeoutError
+    from fi.alk.synth.procedural import cards as cards_mod
+
+    def _timeout(*_args: Any, **_kwargs: Any) -> bool:
+        raise CardSolverTimeoutError("simulated timeout")
+
+    monkeypatch.setattr(cards_mod, "requires_fraction", _timeout)
+    batch = generate_card_tasks(2, seed=19, difficulty="easy", seal_secret=_TEST_SEAL_SECRET)
+    assert len(batch.tasks) == 2
+    for tid, meta in batch.proofs["task_metadata"].items():
+        assert meta["requires_fraction"] is None, f"{tid}: expected None on timeout, got {meta!r}"
+    assert batch.difficulty_curve["easy"]["fraction_required_rate"] is None
+
+    runner = batch.build_runner()
+    try:
+        for spec in runner.list_tasks(split=None):
+            assert spec.metadata["requires_fraction"] is None
+    finally:
+        runner.close()
+
+
+def test_p2_22_airops_5min_grid_records_step_and_drops_proven_optimal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-22: 5-min grid AirOps solve records grid_step_min=5 and sets proven_optimal=False."""
+    from fi.alk.bench.sealers.airops_solver import AirOpsMipSolution
+    from fi.alk.synth.procedural import airops as airops_mod
+
+    seen_steps: list[int] = []
+
+    def _fake_solve(
+        task: dict[str, Any],
+        *,
+        time_limit: float = 30.0,
+        step: int = 1,
+    ) -> tuple[AirOpsMipSolution, AirOpsMipSolution]:
+        _ = time_limit
+        seen_steps.append(int(step))
+        deps = {f["id"]: int(f["scheduled_dep_min"]) for f in task["flights"]}
+        sol = AirOpsMipSolution(
+            status="Optimal",
+            objective=120,
+            bound=120.0,
+            gap_pct=0.0,
+            wall_s=0.01,
+            deps=deps,
+            cols=10,
+            rows=10,
+            highspy_version="stub",
+        )
+        return sol, sol
+
+    monkeypatch.setattr(airops_mod, "_solve_airops_task", _fake_solve)
+
+    hard_batch = airops_mod.generate_airops_tasks(
+        1, seed=7, difficulty="hard", seal_secret=_TEST_SEAL_SECRET
+    )
+    assert seen_steps == [5]
+    assert hard_batch.proofs["solver_statuses"] == {"GridOptimal(step=5)": 1}
+    hard_runner = hard_batch.build_runner()
+    try:
+        tid = hard_batch.task_ids[0]
+        assert hard_runner._verifier_tasks[tid]["proven_optimal"] is False
+    finally:
+        hard_runner.close()
+
+    seen_steps.clear()
+    easy_batch = airops_mod.generate_airops_tasks(
+        1, seed=7, difficulty="easy", seal_secret=_TEST_SEAL_SECRET
+    )
+    assert seen_steps == [1]
+    assert easy_batch.proofs["solver_statuses"] == {"Optimal": 1}
+    easy_runner = easy_batch.build_runner()
+    try:
+        tid = easy_batch.task_ids[0]
+        assert easy_runner._verifier_tasks[tid]["proven_optimal"] is True
+    finally:
+        easy_runner.close()
+
+
+def test_p2_9_sqlfix_blob_json_safety_and_sqlite_length_limit() -> None:
+    """P2-9: SELECT x'00' never crashes json.dumps or comparison; randomblob hits SQLITE_LIMIT_LENGTH."""
+    batch = generate_sqlfix_tasks(1, seed=9, difficulty="easy", seal_secret=_TEST_SEAL_SECRET)
+    runner = batch.build_runner()
+    try:
+        tid = batch.task_ids[0]
+        ep = runner.open_episode(tid)
+        blob_step = ep.call_tool("run_query", {"sql": "SELECT x'00ff' AS raw_blob"})
+        assert blob_step.error is False
+        parsed = json.loads(blob_step.output)
+        assert parsed["rows"] == [["00ff"]]
+        ep.close()
+    finally:
+        runner.close()
+
+    # BLOB comparison matches identical bytes and rejects mismatched bytes/strings safely
+    ok_blob, score_blob, _ = compare_result_sets(["b"], [[b"\x00\xff"]], ["b"], [[b"\x00\xff"]])
+    assert ok_blob is True and score_blob == 1.0
+    bad_blob, _, _ = compare_result_sets(["b"], [[b"\x00\xff"]], ["b"], [["b'\\x00\\xff'"]])
+    assert bad_blob is False
+
+    # SQLITE_LIMIT_LENGTH blocks giant randomblob allocations quickly
+    task = batch.tasks[0]
+    dec_big = sqlfix_result_verifier(
+        PredictionRecord(
+            task=task["task_id"],
+            family="sqlfix",
+            language="en",
+            script="Latn",
+            answer="SELECT randomblob(5000000) AS big;",
+            kind="text",
+            reference={
+                "ddl_sql": task["ddl_sql"],
+                "seed_sql": task["seed_sql"],
+                "expected_columns": task["expected_columns"],
+                "expected_rows": task["expected_rows"],
+            },
+        )
+    )
+    assert dec_big.status is Status.FAILED
+    assert dec_big.score == pytest.approx(0.0)
+    assert (dec_big.provenance or {}).get("details", {}).get("status_code") == "sql_limit_exceeded"

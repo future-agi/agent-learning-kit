@@ -2228,6 +2228,65 @@ def _box_union_overlap_fraction(
     return float(np.clip(covered / total_area, 0.0, 1.0)) if total_area > 0.0 else 0.0
 
 
+def _box_union_height_coverage_fraction(
+    rect: Sequence[float],
+    destroyed_rects: Sequence[Sequence[float]],
+) -> float:
+    """Compute the fraction of ``rect``'s vertical span covered by intersecting destroyed rects.
+
+    Catches opaque vertical slices (e.g. partial occlusion, black redaction, or torn corner)
+    that erase prefix/suffix characters across a text field's height even when area overlap
+    is below the area threshold.
+    """
+    rx0 = min(float(rect[0]), float(rect[2]))
+    ry0 = min(float(rect[1]), float(rect[3]))
+    rx1 = max(float(rect[0]), float(rect[2]))
+    ry1 = max(float(rect[1]), float(rect[3]))
+    rh = ry1 - ry0
+    if rx1 <= rx0 or rh <= 0.0 or not destroyed_rects:
+        return 0.0
+
+    y_intervals: list[tuple[float, float]] = []
+    for d in destroyed_rects:
+        dx0 = max(rx0, min(float(d[0]), float(d[2])))
+        dy0 = max(ry0, min(float(d[1]), float(d[3])))
+        dx1 = min(rx1, max(float(d[0]), float(d[2])))
+        dy1 = min(ry1, max(float(d[1]), float(d[3])))
+        if dx1 > dx0 and dy1 > dy0:
+            y_intervals.append((dy0, dy1))
+    if not y_intervals:
+        return 0.0
+
+    y_intervals.sort()
+    merged_len = 0.0
+    cur_lo, cur_hi = y_intervals[0]
+    for lo, hi in y_intervals[1:]:
+        if lo <= cur_hi:
+            cur_hi = max(cur_hi, hi)
+        else:
+            merged_len += cur_hi - cur_lo
+            cur_lo, cur_hi = lo, hi
+    merged_len += cur_hi - cur_lo
+    return float(np.clip(merged_len / rh, 0.0, 1.0))
+
+
+def _is_opaque_destructively_occluded(
+    rect: Sequence[float],
+    destroyed_rects: Sequence[Sequence[float]],
+    *,
+    area_threshold: float,
+    height_threshold: float = 0.60,
+) -> tuple[bool, float]:
+    """Return ``(is_unreadable, overlap_fraction)`` for opaque destructive patches on ``rect``."""
+    frac = _box_union_overlap_fraction(rect, destroyed_rects)
+    if frac <= 0.0:
+        return False, 0.0
+    if frac >= area_threshold:
+        return True, frac
+    h_cov = _box_union_height_coverage_fraction(rect, destroyed_rects)
+    return h_cov >= height_threshold, frac
+
+
 def _rects_intersect(rect_a: Sequence[float], rect_b: Sequence[float]) -> bool:
     """Return True if two ``[x0, y0, x1, y1]`` rects have positive-area overlap."""
 
@@ -2454,7 +2513,7 @@ def apply_document_scan_perturbations(
     protected_rects: Sequence[Sequence[float]] | None = None,
     field_keys: Sequence[str] | None = None,
     field_values: Sequence[str] | None = None,
-    destructive_occlusion_threshold: float = 0.45,
+    destructive_occlusion_threshold: float = 0.15,
     seed: int = 0,
     params: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> DocumentPerturbResult:
@@ -2676,10 +2735,14 @@ def apply_document_scan_perturbations(
             cur_protected = _current_protected()
             if cur_protected is not None and destroyed:
                 for p_idx, prect in enumerate(cur_protected):
-                    frac = _box_union_overlap_fraction(prect, destroyed)
+                    is_unreadable, frac = _is_opaque_destructively_occluded(
+                        prect,
+                        destroyed,
+                        area_threshold=destructive_occlusion_threshold,
+                    )
                     if frac > 0.0:
                         occlusion_fracs[p_idx] = max(occlusion_fracs.get(p_idx, 0.0), round(frac, 4))
-                    if frac > destructive_occlusion_threshold:
+                    if is_unreadable:
                         unreadable_set.add(p_idx)
             dmg_bbox = _union_bbox(destroyed)
             dmg_rec = _record_damage(
@@ -2687,7 +2750,7 @@ def apply_document_scan_perturbations(
                 target_field=resolved_field,
                 target_bbox=resolved_bbox,
                 damage_bbox=dmg_bbox,
-                expect_occluded=resolved_field is not None and resolved_idx is not None,
+                expect_occluded=resolved_field is not None and resolved_idx is not None and bool(destroyed),
             )
             applied.append(
                 {
@@ -2712,10 +2775,14 @@ def apply_document_scan_perturbations(
             cur_protected = _current_protected()
             if cur_protected is not None and destroyed:
                 for p_idx, prect in enumerate(cur_protected):
-                    frac = _box_union_overlap_fraction(prect, destroyed)
+                    is_unreadable, frac = _is_opaque_destructively_occluded(
+                        prect,
+                        destroyed,
+                        area_threshold=destructive_occlusion_threshold,
+                    )
                     if frac > 0.0:
                         occlusion_fracs[p_idx] = max(occlusion_fracs.get(p_idx, 0.0), round(frac, 4))
-                    if frac > destructive_occlusion_threshold:
+                    if is_unreadable:
                         unreadable_set.add(p_idx)
             dmg_bbox = _union_bbox(destroyed)
             dmg_rec = _record_damage(
@@ -2723,7 +2790,7 @@ def apply_document_scan_perturbations(
                 target_field=resolved_field,
                 target_bbox=resolved_bbox,
                 damage_bbox=dmg_bbox,
-                expect_occluded=resolved_field is not None and resolved_idx is not None,
+                expect_occluded=resolved_field is not None and resolved_idx is not None and bool(destroyed),
             )
             applied.append(
                 {
@@ -2742,13 +2809,19 @@ def apply_document_scan_perturbations(
                 out, target_bbox=resolved_bbox, seed=op_seed, **call_kw
             )
             all_destroyed.extend(destroyed)
+            if resolved_idx is not None and destroyed:
+                unreadable_set.add(resolved_idx)
             cur_protected = _current_protected()
             if cur_protected is not None and destroyed:
                 for p_idx, prect in enumerate(cur_protected):
-                    frac = _box_union_overlap_fraction(prect, destroyed)
+                    is_unreadable, frac = _is_opaque_destructively_occluded(
+                        prect,
+                        destroyed,
+                        area_threshold=destructive_occlusion_threshold,
+                    )
                     if frac > 0.0:
                         occlusion_fracs[p_idx] = max(occlusion_fracs.get(p_idx, 0.0), round(frac, 4))
-                    if frac > destructive_occlusion_threshold:
+                    if is_unreadable:
                         unreadable_set.add(p_idx)
             dmg_bbox = _union_bbox(destroyed)
             dmg_rec = _record_damage(
@@ -2756,7 +2829,7 @@ def apply_document_scan_perturbations(
                 target_field=resolved_field,
                 target_bbox=resolved_bbox,
                 damage_bbox=dmg_bbox,
-                expect_occluded=False,
+                expect_occluded=resolved_field is not None and resolved_idx is not None and bool(destroyed),
             )
             applied.append(
                 {
@@ -2933,10 +3006,14 @@ def apply_document_scan_perturbations(
             protected_rects, h_total, image_size=(w, h)
         )
         for p_idx, prect in enumerate(final_protected):
-            frac = _box_union_overlap_fraction(prect, all_destroyed)
+            is_unreadable, frac = _is_opaque_destructively_occluded(
+                prect,
+                all_destroyed,
+                area_threshold=destructive_occlusion_threshold,
+            )
             if frac > 0.0:
                 occlusion_fracs[p_idx] = max(occlusion_fracs.get(p_idx, 0.0), round(frac, 4))
-            if frac > destructive_occlusion_threshold:
+            if is_unreadable:
                 unreadable_set.add(p_idx)
 
     out_boxes = (

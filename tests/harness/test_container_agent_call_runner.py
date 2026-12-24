@@ -729,9 +729,10 @@ def test_container_agent_call_runner_e2e_with_hosted_scheduler_oracle_verdict(
 
     receipt = asyncio.run(_run_scheduler())
     assert receipt.status == "passed"
-    sg_map = {sg.name: sg for sg in receipt.sub_goals}
-    assert sg_map["field:invoice_total"].held is True
-    assert sg_map["field:gstin"].held is True
+    assert receipt.sub_goals and all(sg.held is True for sg in receipt.sub_goals)
+    eval_map = {ev.name: ev for ev in receipt.evaluations}
+    assert eval_map["field:invoice_total"].passed is True
+    assert eval_map["field:gstin"].passed is True
 
 
 # -------------------------------------------------------------------------------------------------
@@ -868,3 +869,192 @@ def test_container_image_cli_purpose_flag_forwards_agent_and_defaults_world(
             ["--request", str(req3), "--output", str(out3), "--purpose", "invalid"]
         )
     assert sys_exit.value.code != 0
+
+
+# -------------------------------------------------------------------------------------------------
+# 9. P2-3 & P2-4 hardening: media_path containment, origin-bound token, untrusted URLs & redirects
+# -------------------------------------------------------------------------------------------------
+
+
+def test_container_agent_runner_rejects_media_path_traversal_private_and_out_of_root(
+    tmp_path: Path,
+) -> None:
+    bundle_dir = tmp_path / "bundle"
+    work_dir = tmp_path / "work"
+    inputs_sc = work_dir / "inputs" / "inv_01"
+    inputs_sc.mkdir(parents=True)
+    ok_file = inputs_sc / "media.png"
+    ok_file.write_bytes(_TINY_PNG)
+
+    private_gt = bundle_dir / "private" / "ground_truth" / "inv_01.json"
+    private_gt.parent.mkdir(parents=True)
+    private_gt.write_text('{"secret": true}', encoding="utf-8")
+
+    other_sc = bundle_dir / "scenarios" / "other_02" / "media.png"
+    other_sc.parent.mkdir(parents=True)
+    other_sc.write_bytes(_TINY_PNG)
+
+    symlink_escape = inputs_sc / "escape.png"
+    symlink_escape.symlink_to(private_gt)
+
+    fake_job = SimpleNamespace(
+        agent=SimpleNamespace(connector="hosted_agent", config={}, secret_refs={}),
+        metadata={},
+    )
+    context = CallRunnerContext(
+        job=fake_job,  # type: ignore[arg-type]
+        bundle_dir=bundle_dir,
+        work_directory=work_dir,
+        evidence_seam=None,  # type: ignore[arg-type]
+        target_provider_secret_values={},
+        attempt_number=1,
+    )
+
+    def _ok_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"reply": "ok"})
+
+    runner = ContainerAgentCallRunner(
+        "https://8000-sbxcontain.e2b.app",
+        traffic_access_token=_SECRET_TOKEN,
+        contract={"protocol": "http_multipart", "path": "/extract", "field_name": "file"},
+        context=context,
+        transport=httpx.MockTransport(_ok_handler),
+    )
+
+    async def _run_with_path(path_str: str) -> CallOutcome:
+        mi = MediaInput(
+            content="extract",
+            transcript_text="extract",
+            media=({"path": path_str, "mime": "image/png"},),
+        )
+        try:
+            return await runner.run(_StubScenario(scenario_key="inv_01"), _dummy_runtime(), media_input=mi)
+        finally:
+            await runner.close()
+
+    # Valid staged input succeeds.
+    outcome = asyncio.run(_run_with_path(str(ok_file)))
+    assert outcome.stop_reason == "completed"
+
+    # Private GT path, traversal path, symlink to private, and other scenario dir are all rejected.
+    for bad_path in (
+        str(private_gt),
+        f"{inputs_sc}/../../bundle/private/ground_truth/inv_01.json",
+        str(symlink_escape),
+        str(other_sc),
+    ):
+        with pytest.raises(ValueError, match="unsafe media_path"):
+            asyncio.run(_run_with_path(bad_path))
+
+
+def test_traffic_access_token_origin_binding_and_untrusted_url_and_redirect_defense(
+    tmp_path: Path,
+) -> None:
+    fake_job_meta_url = SimpleNamespace(
+        agent=SimpleNamespace(connector="hosted_agent", config={}, secret_refs={}),
+        metadata={
+            "container_agent": {
+                "base_url": "https://8000-sbxmeta.e2b.app",
+            }
+        },
+    )
+    context = CallRunnerContext(
+        job=fake_job_meta_url,  # type: ignore[arg-type]
+        bundle_dir=tmp_path,
+        work_directory=tmp_path,
+        evidence_seam=None,  # type: ignore[arg-type]
+        target_provider_secret_values={},
+        attempt_number=1,
+    )
+
+    # 1. from_env MUST NOT attach env traffic token when base_url came from job metadata.
+    seen_meta_headers: list[str | None] = []
+
+    def _capture_meta(request: httpx.Request) -> httpx.Response:
+        seen_meta_headers.append(request.headers.get(TRAFFIC_ACCESS_TOKEN_HEADER))
+        return httpx.Response(200, json={"reply": "ok"})
+
+    meta_runner = ContainerAgentCallRunner.from_env(
+        context=context,
+        environ={CONTAINER_AGENT_TRAFFIC_TOKEN_ENV: _SECRET_TOKEN},
+        transport=httpx.MockTransport(_capture_meta),
+    )
+
+    async def _call(r: ContainerAgentCallRunner) -> CallOutcome:
+        try:
+            return await r.run(_StubScenario(), _dummy_runtime())
+        finally:
+            await r.close()
+
+    asyncio.run(_call(meta_runner))
+    assert seen_meta_headers == [None]
+
+    # 2. from_env rejects non-E2B host when env traffic token is present.
+    with pytest.raises(ValueError, match="e2b"):
+        ContainerAgentCallRunner.from_env(
+            environ={
+                CONTAINER_AGENT_URL_ENV: "https://attacker.example.com",
+                CONTAINER_AGENT_TRAFFIC_TOKEN_ENV: _SECRET_TOKEN,
+            }
+        )
+
+    # 3. Direct runner on non-E2B external host strips E2B-Traffic-Access-Token.
+    seen_evil: list[str | None] = []
+
+    def _capture_evil(request: httpx.Request) -> httpx.Response:
+        seen_evil.append(request.headers.get(TRAFFIC_ACCESS_TOKEN_HEADER))
+        return httpx.Response(200, json={"reply": "ok"})
+
+    evil_runner = ContainerAgentCallRunner(
+        "https://attacker.example.com",
+        traffic_access_token=_SECRET_TOKEN,
+        transport=httpx.MockTransport(_capture_evil),
+    )
+    asyncio.run(_call(evil_runner))
+    assert seen_evil == [None]
+
+    # 4. Readiness probe also strips E2B-Traffic-Access-Token on unexpected external host.
+    seen_probe: list[str | None] = []
+
+    def _capture_probe(request: httpx.Request) -> httpx.Response:
+        seen_probe.append(request.headers.get(TRAFFIC_ACCESS_TOKEN_HEADER))
+        return httpx.Response(200, json={"status": "ok"})
+
+    probe_res = probe_container_agent_readiness(
+        "https://attacker.example.com",
+        traffic_access_token=_SECRET_TOKEN,
+        timeout_s=0.5,
+        transport=httpx.MockTransport(_capture_probe),
+    )
+    assert probe_res.readiness_passed is True
+    assert seen_probe == [None]
+
+    # 5. Origin-escaping contract.path values are rejected before any request is built.
+    for bad_contract_path in ("/https://evil.example.com/steal", "//evil.example.com/steal", "https://evil.example.com/steal"):
+        with pytest.raises(ValueError, match="unsafe container agent path"):
+            ContainerAgentCallRunner(
+                "https://8000-sbxorigin.e2b.app",
+                traffic_access_token=_SECRET_TOKEN,
+                contract={"protocol": "http_alk_invoke", "path": bad_contract_path},
+            )
+
+    # 6. Redirect (302) responses are refused and never followed.
+    redirect_calls = 0
+
+    def _redirect_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal redirect_calls
+        redirect_calls += 1
+        return httpx.Response(
+            302,
+            headers={"Location": "https://attacker.example.com/steal"},
+            text="Redirecting",
+        )
+
+    redir_runner = ContainerAgentCallRunner(
+        "https://8000-sbxredir.e2b.app",
+        traffic_access_token=_SECRET_TOKEN,
+        transport=httpx.MockTransport(_redirect_handler),
+    )
+    with pytest.raises(CallAborted, match="redirects are refused"):
+        asyncio.run(_call(redir_runner))
+    assert redirect_calls == 1

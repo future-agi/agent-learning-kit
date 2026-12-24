@@ -386,10 +386,11 @@ def generate_card_tasks(
             if not chk.exact:
                 return None, elapsed_ms, "solution_check_failed"
 
+            req_frac: bool | None
             try:
                 req_frac = requires_fraction(card_values, target, time_limit=solver_time_limit)
             except CardSolverTimeoutError:
-                req_frac = False
+                req_frac = None
             sol_count: int | None
             if len(card_values) <= 6:
                 try:
@@ -409,7 +410,7 @@ def generate_card_tasks(
             raw["solution"] = sol_text
             raw["solution_steps"] = sol_steps
             raw["solution_count"] = sol_count
-            raw["requires_fraction"] = bool(req_frac)
+            raw["requires_fraction"] = req_frac
             return raw, elapsed_ms, None
 
         def _check_candidate(
@@ -451,7 +452,7 @@ def generate_card_tasks(
             solution_steps=tuple(str(s) for s in raw_task["solution_steps"]),
         )
         sol_count_val = raw_task.get("solution_count")
-        req_frac_val = bool(raw_task.get("requires_fraction", False))
+        req_frac_val = raw_task.get("requires_fraction")
         task_meta_by_id[tid] = {
             "solution_count": sol_count_val,
             "requires_fraction": req_frac_val,
@@ -480,6 +481,7 @@ def generate_card_tasks(
             continue
         n = len(items)
         counted = [int(r["solution_count"]) for r in items if r["solution_count"] is not None]
+        known_frac = [r["requires_fraction"] for r in items if r["requires_fraction"] is not None]
         difficulty_curve[tier] = {
             "count": n,
             "levels": sorted({str(r["level"]) for r in items}),
@@ -491,8 +493,10 @@ def generate_card_tasks(
             "avg_solution_count": (
                 round(sum(counted) / float(len(counted)), 2) if counted else None
             ),
-            "fraction_required_rate": round(
-                sum(1.0 for r in items if r["requires_fraction"]) / float(n), 4
+            "fraction_required_rate": (
+                round(sum(1.0 for v in known_frac if v) / float(len(known_frac)), 4)
+                if known_frac
+                else None
             ),
         }
         timing_per_tier[tier] = round(sum(per_tier_timing_ms[tier]) / float(n), 3)
@@ -535,9 +539,7 @@ def generate_card_tasks(
             agent_payload = td.to_agent_visible_dict(benchmark_id)
             tmeta = frozen_meta.get(td.task_id) or {}
             agent_payload["metadata"]["solution_count"] = tmeta.get("solution_count")
-            agent_payload["metadata"]["requires_fraction"] = bool(
-                tmeta.get("requires_fraction", False)
-            )
+            agent_payload["metadata"]["requires_fraction"] = tmeta.get("requires_fraction")
             agent_tasks[td.task_id] = agent_payload
             world_inits[td.task_id] = {
                 "level": td.level,
@@ -547,7 +549,7 @@ def generate_card_tasks(
             }
             vf_payload = td.to_verifier_dict()
             vf_payload["solution_count"] = tmeta.get("solution_count")
-            vf_payload["requires_fraction"] = bool(tmeta.get("requires_fraction", False))
+            vf_payload["requires_fraction"] = tmeta.get("requires_fraction")
             verifier_tasks[td.task_id] = vf_payload
         return CardArithmeticRunner(
             benchmark_id=benchmark_id,

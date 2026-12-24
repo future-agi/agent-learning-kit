@@ -3305,12 +3305,12 @@ async def run_job(
             )
         close_actor_files(bundle_dir)
 
+        from .process_runtime import bundle_has_private_material
         from .releases import HOSTED_AGENT as _HOSTED_AGENT_CONNECTOR
 
-        private_gt_dir = bundle_dir / "private" / "ground_truth"
-        has_private_ground_truth = (
-            not private_gt_dir.is_symlink() and private_gt_dir.is_dir()
-        ) or bool((manifest.metadata or {}).get("materialized_suite"))
+        has_private_ground_truth = bundle_has_private_material(
+            bundle_dir, manifest_metadata=manifest.metadata
+        )
         job_connector = str(getattr(job.agent, "connector", "") or "").strip().lower()
         remote_container_agent = (
             bool(os.environ.get("ALK_CONTAINER_AGENT_URL", "").strip())

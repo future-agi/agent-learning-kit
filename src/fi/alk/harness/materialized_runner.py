@@ -246,11 +246,26 @@ def stage_scenario_media(
     if media_kind not in ("image", "audio") or not media_path:
         return []
     rel = Path(media_path)
-    if rel.is_absolute() or ".." in rel.parts:
+    if (
+        rel.is_absolute()
+        or ".." in rel.parts
+        or len(rel.parts) < 2
+        or rel.parts[0] != "scenarios"
+    ):
         raise ValueError(f"unsafe media_path: {media_path!r}")
     src_path = root / rel
     if src_path.is_symlink() or not src_path.is_file():
         raise FileNotFoundError(f"scenario media file missing: {media_path!r}")
+    scenarios_root = (root / "scenarios").resolve()
+    try:
+        resolved_src = src_path.resolve(strict=True)
+        resolved_src.relative_to(scenarios_root)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"unsafe media_path outside scenarios/: {media_path!r}") from exc
+    if (root / "scenarios" / source_key).is_dir() and rel.parts[1] != source_key:
+        raise ValueError(
+            f"unsafe media_path {media_path!r} does not belong to scenario {source_key!r}"
+        )
     raw_bytes = src_path.read_bytes()
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
     if media_kind == "image":
@@ -407,7 +422,8 @@ def apply_answer_mapping(
     parsed = _extract_json_object_for_mapping(answer)
     if parsed is None:
         return answer
-    remapped = dict(parsed)
+    mapped_sources: set[str] = set()
+    mapped_values: dict[str, Any] = {}
     for src_key, dst_key in answer_mapping.items():
         src = str(src_key or "").strip()
         dst = str(dst_key or "").strip()
@@ -415,9 +431,11 @@ def apply_answer_mapping(
             continue
         found, value = _lookup_dot_path(parsed, src)
         if found:
-            remapped[dst] = value
-            if src != dst and src in remapped:
-                del remapped[src]
+            mapped_values[dst] = value
+            if src != dst:
+                mapped_sources.add(src)
+    remapped = {k: v for k, v in parsed.items() if k not in mapped_sources}
+    remapped.update(mapped_values)
     return json.dumps(remapped, ensure_ascii=False)
 
 
@@ -485,12 +503,15 @@ def build_materialized_verdict_parts(
     evidence: tuple[str, ...] = (
         ("transcript", "tool_calls") if has_calls else ("transcript",)
     )
+    default_name = _default_sub_goal_name(grade.verifier_id)
     goals_list = list(declared_goals or ())
+    matched_check_names: set[str] = set()
     if goals_list:
         assembled: list[SubGoalResult] = []
         for goal in goals_list:
             matched_check = _match_check_for_goal(goal.name, grade.checks)
             if matched_check is not None:
+                matched_check_names.add(matched_check.name)
                 assembled.append(
                     SubGoalResult(
                         name=goal.name,
@@ -512,30 +533,21 @@ def build_materialized_verdict_parts(
                 )
         sub_goals = tuple(assembled)
     else:
-        default_name = _default_sub_goal_name(grade.verifier_id)
-        assembled = [
-            SubGoalResult(
-                name=chk.name,
-                held=chk.held,
-                reason=chk.reason,
-                judged=False,
-                evidence=evidence,
-            )
-            for chk in grade.checks
-            if chk.name != default_name
-        ]
-        assembled.append(
+        # P1-2: Keep ONLY the overall verifier sub-goal in `sub_goals` when no per-check
+        # sub-goals were explicitly declared, so `decide_terminal` matches `grade.passed` 100%
+        # (including pass_threshold < 1.0 and optional multi-task items). Per-check results are
+        # preserved below as checkpoint `Evaluation`s.
+        sub_goals = (
             SubGoalResult(
                 name=default_name,
                 held=grade.passed,
                 reason=grade.reason,
                 judged=False,
                 evidence=evidence,
-            )
+            ),
         )
-        sub_goals = tuple(assembled)
 
-    evaluations = (
+    evaluations_list: list[Evaluation] = [
         Evaluation(
             name=f"{grade.verifier_id}_score",
             kind="metric",
@@ -548,8 +560,19 @@ def build_materialized_verdict_parts(
             passed=bool(grade.passed),
             reason=grade.reason,
         ),
-    )
-    return sub_goals, evaluations
+    ]
+    for chk in grade.checks:
+        if chk.name in matched_check_names or chk.name in (default_name, grade.verifier_id):
+            continue
+        evaluations_list.append(
+            Evaluation(
+                name=chk.name,
+                kind="checkpoint",
+                passed=bool(chk.held),
+                reason=chk.reason,
+            )
+        )
+    return sub_goals, tuple(evaluations_list)
 
 
 @dataclass(frozen=True)
@@ -630,11 +653,26 @@ def _build_multimodal_user_content(
 
     if media_kind in ("image", "audio") and media_path:
         rel = Path(media_path)
-        if rel.is_absolute() or ".." in rel.parts:
+        if (
+            rel.is_absolute()
+            or ".." in rel.parts
+            or len(rel.parts) < 2
+            or rel.parts[0] != "scenarios"
+        ):
             raise ValueError(f"unsafe media_path: {media_path!r}")
         full_path = bundle_dir / rel
         if full_path.is_symlink() or not full_path.is_file():
             raise FileNotFoundError(f"scenario media file missing: {media_path!r}")
+        scenarios_root = (bundle_dir / "scenarios").resolve()
+        try:
+            full_path.resolve(strict=True).relative_to(scenarios_root)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"unsafe media_path outside scenarios/: {media_path!r}") from exc
+        sc_key = str(scenario_doc.get("scenario_key") or scenario_doc.get("key") or "").strip()
+        if sc_key and (bundle_dir / "scenarios" / sc_key).is_dir() and rel.parts[1] != sc_key:
+            raise ValueError(
+                f"unsafe media_path {media_path!r} does not belong to scenario {sc_key!r}"
+            )
         raw_bytes = full_path.read_bytes()
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         if media_kind == "image":
@@ -1345,6 +1383,7 @@ def _grade_multitask_vqa(
     weighted_sum = 0.0
     total_weight = 0.0
     all_required_passed = True
+    has_required_task = False
 
     for idx, task in enumerate(tasks):
         if not isinstance(task, Mapping):
@@ -1392,6 +1431,8 @@ def _grade_multitask_vqa(
                 failure_detail=f"task {idx} weight must be a positive finite number",
             )
         required = bool(task.get("required", True))
+        if required:
+            has_required_task = True
 
         sub_gt: dict[str, Any] = {
             k: v for k, v in task.items() if k != "tasks"
@@ -1400,12 +1441,18 @@ def _grade_multitask_vqa(
             if inherited_key not in sub_gt and inherited_key in ground_truth:
                 sub_gt[inherited_key] = ground_truth[inherited_key]
         if parent_cfg:
-            merged_sub_cfg = dict(parent_cfg)
+            # P1-3: Never leak parent `pass_threshold` into individual sub-tasks.
+            merged_sub_cfg = {
+                k: v for k, v in parent_cfg.items() if k != "pass_threshold"
+            }
             if isinstance(task.get("verifier_config"), Mapping):
                 merged_sub_cfg.update(
                     {k: v for k, v in task["verifier_config"].items() if v is not None}
                 )
-            sub_gt["verifier_config"] = merged_sub_cfg
+            if merged_sub_cfg:
+                sub_gt["verifier_config"] = merged_sub_cfg
+            else:
+                sub_gt.pop("verifier_config", None)
         if (
             sub_verifier_id in ("document_fields.v1", "document_fields_with_damage.v1")
             and "fields" not in sub_gt
@@ -1414,6 +1461,26 @@ def _grade_multitask_vqa(
             sub_gt["fields"] = dict(task["reference"])
 
         sub_scenario_doc = dict(scenario_doc)
+        sub_scenario_doc.pop("pass_threshold", None)
+        if isinstance(sub_scenario_doc.get("verifier_config"), Mapping):
+            sub_scenario_doc["verifier_config"] = {
+                k: v
+                for k, v in sub_scenario_doc["verifier_config"].items()
+                if k != "pass_threshold"
+            }
+        if isinstance(sub_scenario_doc.get("metadata"), Mapping):
+            cleaned_meta = {
+                k: v
+                for k, v in sub_scenario_doc["metadata"].items()
+                if k != "pass_threshold"
+            }
+            if isinstance(cleaned_meta.get("verifier_config"), Mapping):
+                cleaned_meta["verifier_config"] = {
+                    k: v
+                    for k, v in cleaned_meta["verifier_config"].items()
+                    if k != "pass_threshold"
+                }
+            sub_scenario_doc["metadata"] = cleaned_meta
         sub_scenario_doc["verifier_id"] = sub_verifier_id
         sub_scenario_doc["scenario_key"] = f"{task_key}__task_{idx}"
 
@@ -1458,10 +1525,13 @@ def _grade_multitask_vqa(
         if total_weight > 0.0
         else 0.0
     )
-    passed = bool(
-        all_required_passed
-        and (parent_threshold is None or mean_score >= parent_threshold)
-    )
+    if parent_threshold is not None:
+        passed = bool(all_required_passed and mean_score >= parent_threshold)
+    elif not has_required_task:
+        # P2-8: An all-optional multi-task with no explicit threshold must not pass at score 0.
+        passed = bool(mean_score >= 1.0 - 1e-12)
+    else:
+        passed = bool(all_required_passed)
     tasks_passed = sum(1 for c in checks if c.held)
     reason = f"{verifier_id}: {tasks_passed}/{len(checks)} tasks passed (score={mean_score:.3f})"
     return MaterializedGrade(
@@ -2314,7 +2384,14 @@ def _grade_single_materialized_response(
                 "expected_rows": ground_truth.get("expected_rows", ground_truth.get("rows")),
                 "order_sensitive": ground_truth.get("order_sensitive", False),
                 "float_tol": ground_truth.get("float_tol", 1e-4),
+                "accept_json_rows": ground_truth.get("accept_json_rows", False),
             }
+            if ground_truth.get("hidden_seed_sql") is not None:
+                ref_sql["hidden_seed_sql"] = ground_truth.get("hidden_seed_sql")
+            if ground_truth.get("hidden_expected_columns") is not None:
+                ref_sql["hidden_expected_columns"] = ground_truth.get("hidden_expected_columns")
+            if ground_truth.get("hidden_expected_rows") is not None:
+                ref_sql["hidden_expected_rows"] = ground_truth.get("hidden_expected_rows")
         record = PredictionRecord(
             task=task_key,
             family="sqlfix",

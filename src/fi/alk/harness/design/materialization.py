@@ -1054,6 +1054,56 @@ def _apply_discrepancy(
     raise ValueError(f"unsupported discrepancy mode {mode!r} (expected scale, offset/delta, or replace/set)")
 
 
+def _normalize_on_conflict(
+    table_spec: Mapping[str, Any],
+) -> tuple[str, tuple[str, ...]]:
+    """Normalize and validate table-level ``on_conflict`` configuration.
+
+    Defaults to ``("DO NOTHING", ())`` so multiple scenarios sharing reference rows (e.g. a
+    vendor GSTIN primary key) can seed into one combined ``world.sql`` without duplicate-key
+    failures. Pass ``on_conflict: False`` or ``"ERROR"`` to emit a plain ``INSERT`` without
+    ``ON CONFLICT``.
+    """
+    raw_oc = table_spec.get("on_conflict")
+    raw_cols = table_spec.get("on_conflict_columns") or table_spec.get("conflict_target")
+    target_cols: list[str] = []
+
+    if isinstance(raw_oc, Mapping):
+        raw_action = raw_oc.get("action", "DO NOTHING")
+        if raw_cols is None:
+            raw_cols = raw_oc.get("columns") or raw_oc.get("target")
+        raw_oc = raw_action
+
+    if raw_cols is not None:
+        if isinstance(raw_cols, str):
+            raw_cols = [raw_cols]
+        if not isinstance(raw_cols, Sequence) or isinstance(raw_cols, (bytes, bytearray)):
+            raise ValueError("on_conflict columns must be a list of SQL column identifiers")
+        for col in raw_cols:
+            cleaned_col = str(col or "").strip()
+            _validate_sql_identifier(cleaned_col, label="column")
+            target_cols.append(cleaned_col)
+
+    if raw_oc is None or raw_oc is True:
+        return "DO NOTHING", tuple(target_cols)
+    if raw_oc is False:
+        return "", ()
+    if isinstance(raw_oc, str):
+        cleaned = raw_oc.strip()
+        if not cleaned:
+            return "DO NOTHING", tuple(target_cols)
+        if re.fullmatch(r"(?:ERROR|FAIL|NONE)", cleaned, flags=re.IGNORECASE):
+            return "", ()
+        if re.fullmatch(r"DO\s+NOTHING", cleaned, flags=re.IGNORECASE):
+            return "DO NOTHING", tuple(target_cols)
+        raise ValueError(
+            f"unsupported on_conflict clause {raw_oc!r}; only 'DO NOTHING' (or false/'ERROR') is allowed"
+        )
+    raise ValueError(
+        f"unsupported on_conflict value {raw_oc!r}; expected 'DO NOTHING', object, or boolean"
+    )
+
+
 def validate_world_bindings(world_bindings: Mapping[str, Any]) -> None:
     """Validate structure and SQL identifiers of ``world_bindings``."""
     if not isinstance(world_bindings, Mapping):
@@ -1084,6 +1134,7 @@ def validate_world_bindings(world_bindings: Mapping[str, Any]) -> None:
             sc_col = spec.get("scenario_key_column")
             if sc_col is not None:
                 _validate_sql_identifier(str(sc_col), label="column")
+            _normalize_on_conflict(spec)
 
 
 def _plan_hybrid_seed_rows(
@@ -1168,13 +1219,14 @@ def _plan_hybrid_seed_rows(
                 }
             )
 
-        on_conflict = str(table_spec.get("on_conflict") or "").strip()
+        on_conflict, on_conflict_columns = _normalize_on_conflict(table_spec)
         planned_rows.append(
             {
                 "table": table_name,
                 "columns": row_values,
                 "fact_map": fact_map,
                 "on_conflict": on_conflict,
+                "on_conflict_columns": on_conflict_columns,
             }
         )
     return planned_rows, injected_discrepancies
@@ -1203,12 +1255,19 @@ def generate_hybrid_world_seed_sql(
         escaped_vals = ", ".join(_sql_escape_literal(row["columns"][c]) for c in cols)
         stmt = f"INSERT INTO {quoted_table} ({quoted_cols}) VALUES ({escaped_vals})"
         on_conflict = row["on_conflict"]
+        on_conflict_cols: tuple[str, ...] = row.get("on_conflict_columns", ())
         if on_conflict:
             if not re.fullmatch(r"DO\s+NOTHING", on_conflict, flags=re.IGNORECASE):
                 raise ValueError(
                     f"unsupported on_conflict clause {on_conflict!r}; only 'DO NOTHING' is allowed"
                 )
-            stmt += " ON CONFLICT DO NOTHING"
+            if on_conflict_cols:
+                quoted_target = ", ".join(
+                    _validate_sql_identifier(c, label="column") for c in on_conflict_cols
+                )
+                stmt += f" ON CONFLICT ({quoted_target}) DO NOTHING"
+            else:
+                stmt += " ON CONFLICT DO NOTHING"
         lines.append(stmt + ";")
     return "\n".join(lines) + "\n"
 
@@ -1269,27 +1328,187 @@ def _split_sql_values(raw_values: str) -> list[Any]:
     return parsed
 
 
-_INSERT_STMT_RE = re.compile(
-    r'^\s*INSERT\s+INTO\s+"([^"]+)"\s*\(([^)]+)\)\s*VALUES\s*\((.+?)\)\s*(?:ON\s+CONFLICT\s+DO\s+NOTHING)?\s*;\s*$',
-    re.IGNORECASE,
+_INSERT_PREFIX_RE = re.compile(
+    r'^\s*INSERT\s+INTO\s+"([^"]+)"\s*\(([^)]+)\)\s*VALUES\s*\(',
+    re.IGNORECASE | re.DOTALL,
 )
+_INSERT_TRAILER_RE = re.compile(
+    r"^\s*(?:ON\s+CONFLICT\s*(?:\([^)]+\)\s*)?DO\s+NOTHING)?\s*;?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _split_sql_statements(seed_sql: str) -> list[str]:
+    """Split SQL into statements using quote- and comment-aware scanning (safe with multi-line strings)."""
+    statements: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    in_comment = False
+    i = 0
+    n = len(seed_sql)
+    while i < n:
+        ch = seed_sql[i]
+        if in_comment:
+            if ch in ("\n", "\r"):
+                in_comment = False
+                buf.append("\n")
+                if ch == "\r" and i + 1 < n and seed_sql[i + 1] == "\n":
+                    i += 2
+                    continue
+            i += 1
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and seed_sql[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == '"':
+                if i + 1 < n and seed_sql[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and seed_sql[i + 1] == "-":
+            in_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == ";":
+            buf.append(ch)
+            stmt = "".join(buf).strip()
+            if stmt and stmt != ";":
+                statements.append(stmt)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _extract_values_and_trailer(stmt: str, start: int) -> tuple[str, str] | None:
+    """Find the closing ``)`` of ``VALUES (...)`` while respecting single-quoted literals."""
+    depth = 1
+    in_single = False
+    i = start
+    n = len(stmt)
+    while i < n:
+        ch = stmt[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and stmt[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return stmt[start:i], stmt[i + 1 :]
+        i += 1
+    return None
 
 
 def _parse_insert_rows(seed_sql: str) -> list[tuple[str, dict[str, Any]]]:
     rows: list[tuple[str, dict[str, Any]]] = []
-    for raw_line in seed_sql.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("--"):
+    for stmt in _split_sql_statements(seed_sql):
+        prefix_match = _INSERT_PREFIX_RE.match(stmt)
+        if not prefix_match:
             continue
-        match = _INSERT_STMT_RE.match(line)
-        if not match:
+        extracted = _extract_values_and_trailer(stmt, prefix_match.end())
+        if extracted is None:
             continue
-        table = match.group(1)
-        cols = [c.strip().strip('"') for c in match.group(2).split(",")]
-        vals = _split_sql_values(match.group(3))
+        raw_values, trailer = extracted
+        if not _INSERT_TRAILER_RE.match(trailer):
+            continue
+        table = prefix_match.group(1)
+        cols = [c.strip().strip('"') for c in prefix_match.group(2).split(",")]
+        vals = _split_sql_values(raw_values)
         if len(cols) == len(vals):
             rows.append((table, dict(zip(cols, vals, strict=True))))
     return rows
+
+
+def remap_answer_fields(
+    parsed: Mapping[str, Any], answer_mapping: Mapping[str, str] | None
+) -> dict[str, Any]:
+    """Single-pass simultaneous key remap immune to chained/cyclic mapping collisions."""
+    if not answer_mapping:
+        return dict(parsed)
+    mapped_sources: set[str] = set()
+    mapped_entries: dict[str, Any] = {}
+    for raw_src, raw_dst in answer_mapping.items():
+        src = str(raw_src or "").strip()
+        dst = str(raw_dst or "").strip()
+        if not src or not dst:
+            continue
+        found, value = _lookup_fact_value(parsed, src)
+        if found:
+            mapped_sources.add(src)
+            mapped_entries[dst] = value
+    remapped = {k: v for k, v in parsed.items() if k not in mapped_sources}
+    remapped.update(mapped_entries)
+    return remapped
+
+
+def apply_answer_mapping(
+    answer: str, answer_mapping: Mapping[str, str] | None
+) -> str:
+    """Remap customer JSON answer keys onto target field names in one simultaneous pass."""
+    if not answer_mapping or not isinstance(answer, str) or not answer.strip():
+        return answer
+    text = answer.strip()
+    parsed: dict[str, Any] | None = None
+    try:
+        candidate = json.loads(text)
+        if isinstance(candidate, dict):
+            parsed = candidate
+    except ValueError:
+        pass
+    if parsed is None:
+        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
+        if fenced:
+            try:
+                candidate = json.loads(fenced.group(1))
+                if isinstance(candidate, dict):
+                    parsed = candidate
+            except ValueError:
+                pass
+    if parsed is None:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                candidate = json.loads(text[start : end + 1])
+                if isinstance(candidate, dict):
+                    parsed = candidate
+            except ValueError:
+                pass
+    if parsed is None:
+        return answer
+    return json.dumps(remap_answer_fields(parsed, answer_mapping), ensure_ascii=False)
 
 
 def _values_equivalent(left: Any, right: Any) -> bool:

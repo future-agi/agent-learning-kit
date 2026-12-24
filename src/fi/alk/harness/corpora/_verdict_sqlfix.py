@@ -26,6 +26,7 @@ from .verdict import PredictionRecord
 
 DEFAULT_SQL_TIMEOUT_SECONDS: float = 2.0
 DEFAULT_SQL_MAX_ROWS: int = 10_000
+DEFAULT_SQL_MAX_LENGTH: int = 1_000_000
 DEFAULT_SQL_FLOAT_TOL: float = 1e-4
 
 _ALLOWED_AUTHORIZER_ACTIONS: frozenset[int] = frozenset(
@@ -122,6 +123,7 @@ def execute_readonly_sqlite(
     *,
     timeout_seconds: float = DEFAULT_SQL_TIMEOUT_SECONDS,
     max_rows: int = DEFAULT_SQL_MAX_ROWS,
+    max_length: int = DEFAULT_SQL_MAX_LENGTH,
 ) -> tuple[list[str], list[list[Any]]]:
     """Execute ``query_sql`` on a fresh, seeded, strictly read-only in-memory SQLite DB."""
     raw_query = str(query_sql or "").strip()
@@ -148,6 +150,10 @@ def execute_readonly_sqlite(
             conn.executescript(seed_sql)
 
         conn.set_authorizer(_readonly_authorizer)
+        limit_len = getattr(sqlite3, "SQLITE_LIMIT_LENGTH", None)
+        setlimit_fn = getattr(conn, "setlimit", None)
+        if callable(setlimit_fn) and isinstance(limit_len, int) and int(max_length) > 0:
+            setlimit_fn(limit_len, int(max_length))
         deadline = time.monotonic() + max(0.05, float(timeout_seconds))
         timed_out = {"flag": False}
 
@@ -163,6 +169,10 @@ def execute_readonly_sqlite(
             cur.execute(raw_query)
             cols = [str(desc[0]) for desc in (cur.description or ())]
             fetched = cur.fetchmany(int(max_rows) + 1)
+        except sqlite3.DataError as exc:
+            raise SqlSandboxError(
+                "sql_limit_exceeded", "SQL query exceeded maximum value length"
+            ) from exc
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
             if timed_out["flag"] or "interrupted" in msg:
@@ -171,12 +181,20 @@ def execute_readonly_sqlite(
                 raise SqlSandboxError(
                     "sql_blocked_readonly", "SQL operation blocked by read-only authorizer"
                 ) from exc
+            if "too big" in msg:
+                raise SqlSandboxError(
+                    "sql_limit_exceeded", "SQL query exceeded maximum value length"
+                ) from exc
             raise SqlSandboxError("sql_syntax_error", "SQL execution error") from exc
         except sqlite3.DatabaseError as exc:
             msg = str(exc).lower()
             if "not authorized" in msg:
                 raise SqlSandboxError(
                     "sql_blocked_readonly", "SQL operation blocked by read-only authorizer"
+                ) from exc
+            if "too big" in msg:
+                raise SqlSandboxError(
+                    "sql_limit_exceeded", "SQL query exceeded maximum value length"
                 ) from exc
             raise SqlSandboxError("sql_syntax_error", "SQL database error") from exc
 
@@ -216,7 +234,7 @@ def _parse_json_rows_payload(text: str) -> tuple[list[str], list[list[Any]]] | N
 
 
 def extract_sql_or_rows(
-    raw_answer: str, *, accept_json_rows: bool = True
+    raw_answer: str, *, accept_json_rows: bool = False
 ) -> tuple[str, Any]:
     """Extract either ``("sql", sql_str)`` or ``("json_rows", (cols, rows))`` from ``raw_answer``."""
     text = str(raw_answer or "").strip()
@@ -266,6 +284,10 @@ def _cells_equal(a: Any, b: Any, float_tol: float) -> bool:
         return True
     if a is None or b is None:
         return False
+    if isinstance(a, (bytes, bytearray, memoryview)) or isinstance(b, (bytes, bytearray, memoryview)):
+        if isinstance(a, (bytes, bytearray, memoryview)) and isinstance(b, (bytes, bytearray, memoryview)):
+            return bytes(a) == bytes(b)
+        return False
     if _is_number(a) and _is_number(b):
         fa, fb = float(a), float(b)
         if not (math.isfinite(fa) and math.isfinite(fb)):
@@ -285,6 +307,8 @@ def _rows_equal(ra: Sequence[Any], rb: Sequence[Any], float_tol: float) -> bool:
 def _quantized_cell_key(val: Any, float_tol: float) -> tuple[str, Any]:
     if val is None:
         return ("null", None)
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return ("bytes", bytes(val).hex())
     if _is_number(val):
         f = float(val)
         if not math.isfinite(f):
@@ -425,11 +449,22 @@ def sqlfix_result_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
     accept_json_rows = bool(
         kwargs.get(
             "accept_json_rows",
-            ref.get("accept_json_rows", meta.get("accept_json_rows", True)),
+            ref.get("accept_json_rows", meta.get("accept_json_rows", False)),
         )
     )
     timeout_seconds = float(
         kwargs.get("timeout_seconds", DEFAULT_SQL_TIMEOUT_SECONDS)
+    )
+    hidden_seed_sql = ref.get("hidden_seed_sql")
+    hidden_expected_rows = ref.get("hidden_expected_rows")
+    hidden_expected_cols = ref.get("hidden_expected_columns", expected_cols)
+    has_hidden_seed = (
+        isinstance(hidden_seed_sql, str)
+        and bool(hidden_seed_sql.strip())
+        and isinstance(hidden_expected_rows, Sequence)
+        and not isinstance(hidden_expected_rows, (str, bytes))
+        and isinstance(hidden_expected_cols, Sequence)
+        and not isinstance(hidden_expected_cols, (str, bytes))
     )
 
     mode, extracted = extract_sql_or_rows(
@@ -485,19 +520,64 @@ def sqlfix_result_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
         order_sensitive=order_sensitive,
         float_tol=float_tol,
     )
+    hidden_checked = False
+    if mode == "sql" and has_hidden_seed:
+        hidden_checked = True
+        try:
+            h_cols, h_rows = execute_readonly_sqlite(
+                ddl_sql,
+                str(hidden_seed_sql),
+                str(extracted),
+                timeout_seconds=timeout_seconds,
+            )
+        except SqlSandboxError as exc:
+            return scored_decision(
+                passed=False,
+                score=0.0,
+                verifier="sqlfix_result.v1",
+                provenance={
+                    "details": {
+                        "status_code": exc.code,
+                        "submission_mode": "sql",
+                        "actual_row_count": len(actual_rows),
+                        "actual_column_count": len(actual_cols),
+                        "order_sensitive": order_sensitive,
+                        "hidden_seed_checked": True,
+                    }
+                },
+            )
+        h_matched, h_score, _h_code = compare_result_sets(
+            h_cols,
+            h_rows,
+            hidden_expected_cols,
+            hidden_expected_rows,
+            order_sensitive=order_sensitive,
+            float_tol=float_tol,
+        )
+        if not h_matched:
+            if matched:
+                # Hardcoded/overfitted query matched visible seed but failed hidden seed -> 0.0.
+                matched = False
+                score = 0.0
+                status_code = "hidden_seed_mismatch"
+            else:
+                matched = False
+                score = round(min(score, h_score), 6)
+
+    details_out: dict[str, Any] = {
+        "status_code": status_code,
+        "submission_mode": mode,
+        "actual_row_count": len(actual_rows),
+        "actual_column_count": len(actual_cols),
+        "order_sensitive": order_sensitive,
+    }
+    if hidden_checked:
+        details_out["hidden_seed_checked"] = True
     return scored_decision(
         passed=matched,
         score=score,
         verifier="sqlfix_result.v1",
-        provenance={
-            "details": {
-                "status_code": status_code,
-                "submission_mode": mode,
-                "actual_row_count": len(actual_rows),
-                "actual_column_count": len(actual_cols),
-                "order_sensitive": order_sensitive,
-            }
-        },
+        provenance={"details": details_out},
     )
 
 
@@ -505,6 +585,7 @@ sqlfix_result_verifier.verifier_id = "sqlfix_result.v1"  # type: ignore[attr-def
 
 __all__ = [
     "DEFAULT_SQL_FLOAT_TOL",
+    "DEFAULT_SQL_MAX_LENGTH",
     "DEFAULT_SQL_MAX_ROWS",
     "DEFAULT_SQL_TIMEOUT_SECONDS",
     "SqlSandboxError",

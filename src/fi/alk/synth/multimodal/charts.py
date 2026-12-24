@@ -1356,6 +1356,7 @@ def detect_colliding_value_labels(
         "stacked_bar",
         "scatter_regression",
         "annotated_timeseries",
+        "dual_axis",
     ):
         return frozenset()
 
@@ -1363,6 +1364,93 @@ def detect_colliding_value_labels(
         chart, width=width, height=height
     )
     colliding: set[tuple[int, int]] = set()
+
+    if chart.chart_type == "dual_axis":
+        prim_idxs, sec_idxs = _dual_axis_split_indices(chart)
+        prim_vals = [v for i in prim_idxs for v in chart.series[i].values]
+        sec_vals = [v for i in sec_idxs for v in chart.series[i].values]
+
+        l_ticks = _nice_ticks(0.0, (max(prim_vals) * 1.18) if prim_vals else 10.0, count=5)
+        l_min, l_max = l_ticks[0], l_ticks[-1]
+        l_span = max(1e-9, l_max - l_min)
+
+        r_raw_min = min(sec_vals) if sec_vals else 0.0
+        r_raw_max = max(sec_vals) if sec_vals else 100.0
+        r_pad = max(2.0, (r_raw_max - r_raw_min) * 0.18)
+        r_ticks = _nice_ticks(max(0.0, r_raw_min - r_pad), r_raw_max + r_pad, count=5)
+        r_min, r_max = r_ticks[0], r_ticks[-1]
+        r_span = max(1e-9, r_max - r_min)
+
+        n_cats = len(chart.categories)
+        slot = plot_w / max(1, n_cats)
+        n_bar_ser = max(1, len(prim_idxs))
+        group_w = min(slot * 0.64, 72.0 * n_bar_ser)
+        gap = 3.0 if n_bar_ser > 1 else 0.0
+        bar_w = max(8.0, (group_w - gap * (n_bar_ser - 1)) / n_bar_ser)
+        show_bar_labels = dual_axis_bar_labels_shown(chart)
+
+        label_boxes: list[tuple[int, int, tuple[float, float, float, float]]] = []
+        marker_boxes: list[tuple[int, int, tuple[float, float, float, float]]] = []
+        line_polylines: list[tuple[int, list[tuple[float, float]]]] = []
+
+        if show_bar_labels:
+            for c_idx in range(n_cats):
+                cx = plot_x + (c_idx + 0.5) * slot
+                g_left = cx - group_w / 2.0
+                for b_pos, s_idx in enumerate(prim_idxs):
+                    val = chart.series[s_idx].values[c_idx]
+                    bx = g_left + b_pos * (bar_w + gap)
+                    bh = max(1.0, ((val - l_min) / l_span) * plot_h)
+                    by = plot_y + plot_h - bh
+                    ly = min(plot_y + plot_h - 4.0, by + 14.0)
+                    lbox = _estimate_val_label_box(bx + bar_w / 2.0, ly, _format_num(val))
+                    if bh < 16.0:
+                        colliding.add((s_idx, c_idx))
+                    label_boxes.append((s_idx, c_idx, lbox))
+
+        for s_idx in sec_idxs:
+            ser = chart.series[s_idx]
+            pts_xy: list[tuple[float, float]] = []
+            for c_idx, val in enumerate(ser.values):
+                px = plot_x + (c_idx + 0.5) * slot
+                py = plot_y + plot_h - ((val - r_min) / r_span) * plot_h
+                pts_xy.append((px, py))
+                marker_boxes.append((s_idx, c_idx, (px - 5.5, py - 5.5, px + 5.5, py + 5.5)))
+                ly = max(plot_y + 14.0, py - 10.0)
+                label_boxes.append((s_idx, c_idx, _estimate_val_label_box(px, ly, _format_num(val))))
+            line_polylines.append((s_idx, pts_xy))
+
+        for i, (s_i, c_i, box_i) in enumerate(label_boxes):
+            if (
+                box_i[0] < plot_x + 1.0
+                or box_i[2] > plot_x + plot_w - 1.0
+                or box_i[1] < plot_y + 1.0
+                or box_i[3] > plot_y + plot_h - 1.0
+            ):
+                colliding.add((s_i, c_i))
+            for j in range(i + 1, len(label_boxes)):
+                s_j, c_j, box_j = label_boxes[j]
+                if _boxes_overlap(box_i, box_j, pad=1.5):
+                    colliding.add((s_i, c_i))
+                    colliding.add((s_j, c_j))
+            for ms, mc, mbox in marker_boxes:
+                pad_m = 0.0 if (ms == s_i and mc == c_i) else 1.0
+                if _boxes_overlap(box_i, mbox, pad=pad_m):
+                    colliding.add((s_i, c_i))
+                    break
+            if (s_i, c_i) not in colliding:
+                for line_s, pts_xy in line_polylines:
+                    if line_s == s_i:
+                        continue
+                    for seg_idx in range(len(pts_xy) - 1):
+                        ax, ay = pts_xy[seg_idx]
+                        bx, by = pts_xy[seg_idx + 1]
+                        if _segment_intersects_box(ax, ay, bx, by, box_i):
+                            colliding.add((s_i, c_i))
+                            break
+                    if (s_i, c_i) in colliding:
+                        break
+        return frozenset(colliding)
 
     if chart.chart_type == "stacked_bar":
         n_cats = len(chart.categories)
@@ -2233,6 +2321,14 @@ def _dual_axis_split_indices(chart: ChartSpec) -> tuple[list[int], list[int]]:
     return (prim, sec)
 
 
+def dual_axis_bar_labels_shown(chart: ChartSpec) -> bool:
+    """Return True iff primary bar series on a dual-axis chart actually render value labels."""
+    if not chart.data_labels_shown:
+        return False
+    prim_idxs, _sec_idxs = _dual_axis_split_indices(chart)
+    return len(prim_idxs) <= 2
+
+
 def _render_dual_axis_body(
     chart: ChartSpec,
     palette: ChartPalette,
@@ -2328,7 +2424,7 @@ def _render_dual_axis_body(
                 f'rx="2" fill="{color}" fill-opacity="0.82" data-mark-id="bar_s{s_idx}_c{c_idx}" '
                 f'data-axis="left" />'
             )
-            if chart.data_labels_shown and n_bar_ser <= 2:
+            if dual_axis_bar_labels_shown(chart):
                 parts.append(
                     f'<text x="{bx + bar_w / 2.0:.1f}" y="{min(plot_y + plot_h - 4, by + 14):.1f}" '
                     f'text-anchor="middle" class="val-label-inv">{_esc(_format_num(val))}</text>'
@@ -3155,6 +3251,7 @@ __all__ = [
     "chart_to_html",
     "compute_chart_mark_geometry",
     "detect_colliding_value_labels",
+    "dual_axis_bar_labels_shown",
     "generate_chart_spec",
     "get_palette",
     "render_chart_png",

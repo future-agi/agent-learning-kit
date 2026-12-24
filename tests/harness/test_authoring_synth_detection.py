@@ -356,6 +356,12 @@ def test_bind_media_input_tool_validates_and_persists(tmp_path: Path):
     bad_entry = asyncio.run(handler({"entry": "   "}))
     assert bad_entry.get("is_error") is True
 
+    # Invalid path_param (not a Python identifier) is rejected.
+    bad_param = asyncio.run(
+        handler({"entry": "cli.py", "mode": "file_path", "path_param": "../bad param"})
+    )
+    assert bad_param.get("is_error") is True
+
 
 # ---------------------------------------------------------------------------
 # 4. Materialization tool server exposure in code-authoring sessions

@@ -302,20 +302,17 @@ def transform_boxes_mesh(
         return out
 
     transformed: list[list[float]] = []
+    n_edge = 16
     for box in boxes:
         x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
-        xm = 0.5 * (x0 + x1)
-        ym = 0.5 * (y0 + y1)
-        pts = (
-            mesh.forward_point(x0, y0),
-            mesh.forward_point(xm, y0),
-            mesh.forward_point(x1, y0),
-            mesh.forward_point(x1, ym),
-            mesh.forward_point(x1, y1),
-            mesh.forward_point(xm, y1),
-            mesh.forward_point(x0, y1),
-            mesh.forward_point(x0, ym),
-        )
+        xs_edge = np.linspace(x0, x1, n_edge)
+        ys_edge = np.linspace(y0, y1, n_edge)
+        pts = [
+            *(mesh.forward_point(float(x), y0) for x in xs_edge),
+            *(mesh.forward_point(float(x), y1) for x in xs_edge),
+            *(mesh.forward_point(x0, float(y)) for y in ys_edge[1:-1]),
+            *(mesh.forward_point(x1, float(y)) for y in ys_edge[1:-1]),
+        ]
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         nx0, nx1 = min(xs), max(xs)

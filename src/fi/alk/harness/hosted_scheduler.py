@@ -30,6 +30,7 @@ Decoupling, deliberate:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import contextvars
@@ -121,25 +122,121 @@ def _safe_check_segment(value: str) -> bool:
 def _compile_check_module(
     path: Path, *, goal_name: str | None = None
 ) -> Callable[..., object]:
-    """Compile a controller-only Python check file and return its ``check`` callable."""
-    source = path.read_text(encoding="utf-8")
+    """Compile a controller-only Python check file safely via deferred worker compilation."""
+    from .scenario_source import ScenarioDocumentInvalid, _compile_entry
+
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ScenarioDocumentInvalid(f"{path}: cannot read check file: {exc}") from exc
     if not source.strip():
-        raise ValueError(f"empty check file: {path}")
-    namespace: dict[str, Any] = {"__name__": f"_alk_private_check_{path.stem}"}
-    code = compile(source, str(path), "exec")
-    exec(code, namespace)  # noqa: S102
+        raise ScenarioDocumentInvalid(f"{path} defines no check()")
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except (SyntaxError, ValueError) as exc:
+        raise ScenarioDocumentInvalid(f"{path} would not compile: {exc}") from exc
+
+    effective_source = source
     if goal_name:
-        checks_map = namespace.get("CHECKS")
-        if isinstance(checks_map, Mapping) and callable(checks_map.get(goal_name)):
-            return checks_map[goal_name]
         slug = _CHECK_SLUG_RE.sub("_", goal_name).strip("_")
-        named_fn = namespace.get(f"check_{slug}") if slug else None
-        if callable(named_fn):
-            return named_fn
-    entry = namespace.get("check")
-    if not callable(entry):
-        raise ValueError(f"{path}: check module does not define callable check(world, calls)")
-    return entry
+        named_fn_name = f"check_{slug}" if slug else ""
+        has_checks_map = False
+        named_fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+        check_fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name == "check":
+                    check_fn_node = node
+                elif named_fn_name and node.name == named_fn_name:
+                    named_fn_node = node
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "CHECKS":
+                        has_checks_map = True
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name) and node.target.id == "CHECKS":
+                    has_checks_map = True
+
+        if has_checks_map:
+            fallback_bind = (
+                "_alk_fallback_check = check\n"
+                if check_fn_node is not None
+                else "_alk_fallback_check = None\n"
+            )
+            named_bind = (
+                f"_alk_named_check = {named_fn_name}\n"
+                if named_fn_node is not None
+                else "_alk_named_check = None\n"
+            )
+            err_msg = f"{path}: check module defines no callable check for {goal_name!r}"
+            shim = (
+                f"\n{fallback_bind}{named_bind}"
+                "def check(*_alk_args, **_alk_kwargs):\n"
+                f"    _alk_fn = CHECKS.get({goal_name!r}) if isinstance(CHECKS, dict) else None\n"
+                "    if callable(_alk_fn):\n"
+                "        return _alk_fn(*_alk_args, **_alk_kwargs)\n"
+                "    if callable(_alk_named_check):\n"
+                "        return _alk_named_check(*_alk_args, **_alk_kwargs)\n"
+                "    if callable(_alk_fallback_check):\n"
+                "        return _alk_fallback_check(*_alk_args, **_alk_kwargs)\n"
+                f"    raise ValueError({err_msg!r})\n"
+            )
+            effective_source = source.rstrip() + "\n" + shim
+        elif named_fn_node is not None:
+            n_args = len(named_fn_node.args.args)
+            is_async = isinstance(named_fn_node, ast.AsyncFunctionDef)
+            kw = "async def" if is_async else "def"
+            await_kw = "await " if is_async else ""
+            if n_args >= 3:
+                shim = (
+                    f"\n{kw} check(world, calls, reference):\n"
+                    f"    return {await_kw}{named_fn_name}(world, calls, reference)\n"
+                )
+            else:
+                shim = (
+                    f"\n{kw} check(world, calls):\n"
+                    f"    return {await_kw}{named_fn_name}(world, calls)\n"
+                )
+            effective_source = source.rstrip() + "\n" + shim
+
+    return _compile_entry(
+        effective_source,
+        label=str(path),
+        entry="check",
+        allow_empty=False,
+        defer_execution=True,
+    )
+
+
+def _private_check_catalogue_names(bundle_dir: str | Path | None) -> set[str]:
+    """Return sub-goal names whose deterministic check was relocated to ``private/checks/``."""
+    if bundle_dir is None:
+        return set()
+    path = Path(bundle_dir) / "sub_goals.json"
+    if path.is_symlink() or not path.is_file():
+        return set()
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(body, Mapping):
+        return set()
+    entries = body.get("sub_goals")
+    if not isinstance(entries, list):
+        return set()
+    required: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        if (
+            bool(entry.get("private_check"))
+            or str(entry.get("check") or "").strip() == "<private>"
+        ):
+            required.add(name)
+    return required
 
 
 def resolve_private_check(
@@ -4869,12 +4966,43 @@ class HostedScheduler:
 
         private_checks_by_name: dict[str, Callable[..., object]] = {}
         if self._bundle_dir is not None:
+            from .scenario_source import ScenarioDocumentInvalid
+
+            required_private_checks = _private_check_catalogue_names(self._bundle_dir)
             for goal in scenario.sub_goals:
-                resolved_fn = resolve_private_check(
-                    self._bundle_dir, source_key, goal.name
-                )
+                try:
+                    resolved_fn = resolve_private_check(
+                        self._bundle_dir, source_key, goal.name
+                    )
+                except ScenarioDocumentInvalid as exc:
+                    return self._fault(
+                        scenario,
+                        world_index,
+                        attempt,
+                        _failure("check_broken", str(exc)),
+                        sub_goals=_unjudged(scenario.sub_goals),
+                        call=self._call_summary(call_outcome),
+                        reason=note,
+                    )
                 if resolved_fn is not None:
                     private_checks_by_name[goal.name] = resolved_fn
+                elif goal.name in required_private_checks and (
+                    bool(getattr(goal, "judged", ""))
+                    or not hasattr(getattr(goal, "check", None), "_alk_source")
+                ):
+                    return self._fault(
+                        scenario,
+                        world_index,
+                        attempt,
+                        _failure(
+                            "check_broken",
+                            f"{source_key}: deterministic private check {goal.name!r} "
+                            "is missing from private/checks/",
+                        ),
+                        sub_goals=_unjudged(scenario.sub_goals),
+                        call=self._call_summary(call_outcome),
+                        reason=note,
+                    )
 
         if has_private_oracle:
             gt_predicate_names = _declared_hybrid_gt_predicate_names(

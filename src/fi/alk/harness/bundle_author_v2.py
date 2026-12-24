@@ -9510,7 +9510,10 @@ def relocate_private_checks(staging: Path) -> int:
         checks_dir = folder / "checks"
         if not checks_dir.is_dir() or checks_dir.is_symlink():
             continue
-        dest_dir = private_checks_root / folder.name
+        key = _folder_key(folder)
+        if not key or key in (".", "..") or "/" in key or "\\" in key:
+            key = folder.name
+        dest_dir = private_checks_root / key
         for check_file in sorted(checks_dir.glob("*.py")):
             if check_file.is_symlink() or not check_file.is_file():
                 continue
@@ -9545,6 +9548,9 @@ def _strip_private_check_sources_from_catalogue(catalogue_path: Path) -> None:
     for entry in entries:
         if isinstance(entry, dict) and str(entry.get("check") or "").strip():
             entry["check"] = ""
+            entry["private_check"] = True
+            if not str(entry.get("verifier") or "").strip():
+                entry["verifier"] = "code"
             changed = True
     if changed:
         catalogue_path.write_text(

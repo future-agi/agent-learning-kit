@@ -183,9 +183,11 @@ _ASR_SCALE_WORDS: dict[str, int] = {
 _ASR_NUMBER_WORDS: frozenset[str] = frozenset(
     (*_ASR_UNIT_WORDS.keys(), *_ASR_TENS_WORDS.keys(), *_ASR_SCALE_WORDS.keys())
 )
-_ASR_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{2,3}(?:\D|$))")
-_ASR_TIME_OCLOCK_RE = re.compile(r"\b(\d{1,2}):00\b(?=\s*(?:a\.?\s*m\.?|p\.?\s*m\.?)\b)", re.IGNORECASE)
-_ASR_TIME_ZERO_MIN_RE = re.compile(r"\b(\d{1,2}):0(\d)\b")
+_ASR_THOUSANDS_COMMA_RE = re.compile(
+    r"(?<=\d),(?=\d{3}(?:\D|$)|\d{2}(?:,\d{2})*,\d{3}(?:\D|$))"
+)
+_ASR_TIME_OCLOCK_RE = re.compile(r"\b(\d{1,2}):00\b", re.IGNORECASE)
+_ASR_TIME_ZERO_MIN_RE = re.compile(r"\b(\d{1,2}):0([1-9])\b")
 _ASR_TIME_COLON_RE = re.compile(r"\b(\d{1,2}):([1-5]\d)\b")
 _ASR_AM_DOT_RE = re.compile(r"\ba\.m\.(?=\W|$)", re.IGNORECASE)
 _ASR_PM_DOT_RE = re.compile(r"\bp\.m\.(?=\W|$)", re.IGNORECASE)
@@ -392,9 +394,17 @@ def _transliterate_devanagari_word(word: str) -> str:
     return "".join(out)
 
 
+def _has_devanagari(text: str) -> bool:
+    return any("\u0900" <= ch <= "\u097f" for ch in text)
+
+
+def _has_latin(text: str) -> bool:
+    return any(("a" <= ch <= "z") or ("A" <= ch <= "Z") for ch in text)
+
+
 def _transliterate_devanagari(text: str) -> str:
     """Transliterate any Devanagari spans in ``text`` to Romanized Latin (zero external deps)."""
-    if not any("\u0900" <= ch <= "\u097f" for ch in text):
+    if not _has_devanagari(text):
         return text
     return _DEVA_WORD_RE.sub(lambda m: _transliterate_devanagari_word(m.group(0)), text)
 
@@ -520,20 +530,28 @@ def _replace_spoken_number_words(tokens: Sequence[str]) -> list[str]:
     return out
 
 
-def normalize_asr_text(text: str, family: str = "transcription") -> str:
+def normalize_asr_text(
+    text: str,
+    family: str = "transcription",
+    *,
+    transliterate_devanagari: bool = False,
+) -> str:
     """Normalize an ASR transcript before scoring (ported from FineEnvs ``06-multilingual/asr``).
 
-    * ``transcription``: Unicode NFKC, Devanagari->Latin transliteration for mixed-script
-      Hinglish equivalence, currency/thousands-comma/time/number-word canonicalization
-      (e.g. ``"9:30 AM"`` == ``"nine thirty a m"``, ``"₹1,500"`` == ``"1500"``), punctuation
-      removal, casefold, and whitespace collapse.
+    * ``transcription``: Unicode NFKC, optional Devanagari->Latin transliteration (enabled ONLY
+      when comparing across Devanagari and Latin scripts so same-script Hindi contrasts such as
+      ``"दीन"`` vs ``"दिन"`` are never collapsed), currency/thousands-comma/time/number-word
+      canonicalization (e.g. ``"9:30 AM"`` == ``"nine thirty a m"``, ``"₹1,500"`` == ``"1500"``),
+      punctuation removal (preserving decimal dots and negative signs before digits), casefold,
+      and whitespace collapse.
     * ``verbatim_transcription``: Unicode NFKC and collapse whitespace ONLY (preserving
       capitalization, punctuation, and numerals).
     """
     out = unicodedata.normalize("NFKC", text)
     if family == "transcription":
-        out = _transliterate_devanagari(out)
-        # Strip thousands-separator commas inside numbers (including Indian 1,25,000 grouping).
+        if transliterate_devanagari:
+            out = _transliterate_devanagari(out)
+        # Strip grouped thousands-separator commas (Western 1,500 & Indian 1,25,000) ONLY.
         while True:
             updated = _ASR_THOUSANDS_COMMA_RE.sub("", out)
             if updated == out:
@@ -546,12 +564,19 @@ def normalize_asr_text(text: str, family: str = "transcription") -> str:
         out = _ASR_TIME_ZERO_MIN_RE.sub(r"\1 0 \2", out)
         out = _ASR_TIME_COLON_RE.sub(r"\1 \2", out)
         # Replace currency symbols (Sc) and Unicode punctuation (P*) with spaces,
-        # preserving decimal dots flanked by digits (e.g. "3.14").
+        # preserving decimal dots flanked by digits (e.g. "3.14") and negative signs before digits.
         chars: list[str] = []
         n_out = len(out)
         for idx, ch in enumerate(out):
             cat = unicodedata.category(ch)
             if ch == "." and 0 < idx < n_out - 1 and out[idx - 1].isdigit() and out[idx + 1].isdigit():
+                chars.append(ch)
+            elif (
+                ch == "-"
+                and idx + 1 < n_out
+                and out[idx + 1].isdigit()
+                and (idx == 0 or not out[idx - 1].isalnum())
+            ):
                 chars.append(ch)
             elif cat.startswith("P") or cat == "Sc":
                 chars.append(" ")
@@ -956,14 +981,14 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
             return list(norm_text)
         return norm_text.split()
 
-    normalized_refs: list[tuple[str, list[str]]] = []
+    normalized_refs: list[tuple[str, str, list[str]]] = []
     for cand_ref in raw_refs:
         ref_norm = normalize_asr_text(cand_ref, family)
         if not ref_norm:
             continue
         ref_tokens = _tokenize(ref_norm)
         if ref_tokens:
-            normalized_refs.append((ref_norm, ref_tokens))
+            normalized_refs.append((cand_ref, ref_norm, ref_tokens))
 
     if not normalized_refs:
         return Decision(
@@ -979,15 +1004,49 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
             gate=True,
         )
 
-    pred_norm = normalize_asr_text(raw_pred, family)
-    pred_tokens = _tokenize(pred_norm)
+    pred_has_deva = _has_devanagari(raw_pred)
+    pred_has_latin = _has_latin(raw_pred)
+    pred_norm_native = normalize_asr_text(raw_pred, family)
+    pred_tokens_native = _tokenize(pred_norm_native)
+    pred_norm_translit: str | None = None
+    pred_tokens_translit: list[str] | None = None
 
     best_err = float("inf")
     best_exact = False
     best_reward = -1.0
-    for ref_norm, ref_tokens in normalized_refs:
-        err = _levenshtein(pred_tokens, ref_tokens) / len(ref_tokens)
-        exact = pred_norm == ref_norm
+    for cand_ref, ref_norm_native, ref_tokens_native in normalized_refs:
+        ref_has_deva = _has_devanagari(cand_ref)
+        ref_has_latin = _has_latin(cand_ref)
+        cross_script = (
+            family == "transcription"
+            and (
+                (pred_has_deva and not ref_has_deva and ref_has_latin)
+                or (ref_has_deva and not pred_has_deva and pred_has_latin)
+            )
+        )
+        if cross_script:
+            if pred_norm_translit is None or pred_tokens_translit is None:
+                pred_norm_translit = normalize_asr_text(
+                    raw_pred, family, transliterate_devanagari=True
+                )
+                pred_tokens_translit = _tokenize(pred_norm_translit)
+            eff_pred_norm = pred_norm_translit
+            eff_pred_tokens = pred_tokens_translit
+            eff_ref_norm = normalize_asr_text(
+                cand_ref, family, transliterate_devanagari=True
+            )
+            eff_ref_tokens = _tokenize(eff_ref_norm)
+            if not eff_ref_tokens:
+                eff_ref_norm = ref_norm_native
+                eff_ref_tokens = ref_tokens_native
+        else:
+            eff_pred_norm = pred_norm_native
+            eff_pred_tokens = pred_tokens_native
+            eff_ref_norm = ref_norm_native
+            eff_ref_tokens = ref_tokens_native
+
+        err = _levenshtein(eff_pred_tokens, eff_ref_tokens) / len(eff_ref_tokens)
+        exact = eff_pred_norm == eff_ref_norm
         reward = ERROR_WEIGHT * max(0.0, 1.0 - err) + EXACT_WEIGHT * float(exact)
         if (
             err < best_err
@@ -1754,6 +1813,9 @@ def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decisio
 
     # Validate reference values upfront so malformed references always return ERRORED.
     ref_items = [(str(k), v) for k, v in raw_ref.items()]
+    ref_key_set = {k for k, _ in ref_items}
+    if critical_fields and any(k not in ref_key_set for k in critical_fields):
+        return _verifier_error()
     resolved_types: dict[str, str] = {}
     for key, ref_val in ref_items:
         ftype = field_types.get(key) or _infer_field_type(ref_val)
@@ -1942,6 +2004,9 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
 
     occluded_meta = set(str(k) for k in (_cfg_get(kwargs, meta, "occluded_fields") or ()))
     ref_items = [(str(k), v) for k, v in raw_ref.items()]
+    ref_key_set = {k for k, _ in ref_items}
+    if critical_fields and any(k not in ref_key_set for k in critical_fields):
+        return _verifier_error()
     resolved_types: dict[str, str] = {}
     occluded_keys: set[str] = set()
     for key, ref_val in ref_items:
@@ -2497,10 +2562,19 @@ def grade_multi_task(
     parsed_answers = _parse_multi_task_answers(answers)
     shared_meta = dict(base_metadata) if isinstance(base_metadata, Mapping) else {}
     shared_meta.pop("tasks", None)
+    # P1-3: Never leak parent `pass_threshold` into individual sub-tasks.
+    shared_meta.pop("pass_threshold", None)
+    if isinstance(shared_meta.get("verifier_config"), Mapping):
+        shared_meta["verifier_config"] = {
+            k: v
+            for k, v in shared_meta["verifier_config"].items()
+            if k != "pass_threshold"
+        }
 
     task_summaries: list[dict[str, Any]] = []
     scores: list[float] = []
     all_required_passed = True
+    has_required_task = False
 
     for idx, task in enumerate(tasks):
         if not isinstance(task, Mapping):
@@ -2515,6 +2589,8 @@ def grade_multi_task(
 
         t_ref = task["expected"] if "expected" in task else task.get("reference")
         t_required = bool(task.get("required", True))
+        if t_required:
+            has_required_task = True
         t_id = str(task.get("task_id") or task.get("task_kind") or task.get("qa_type") or f"task_{idx}")
 
         t_meta: dict[str, Any] = dict(shared_meta)
@@ -2580,11 +2656,13 @@ def grade_multi_task(
         )
 
     mean_score = sum(scores) / len(scores)
-    passed = (
-        bool(all_required_passed and mean_score >= eff_threshold)
-        if eff_threshold is not None
-        else all_required_passed
-    )
+    if eff_threshold is not None:
+        passed = bool(all_required_passed and mean_score >= eff_threshold)
+    elif not has_required_task:
+        # P2-8: An all-optional multi-task with no explicit threshold must not pass at score 0.
+        passed = bool(mean_score >= 1.0 - 1e-12)
+    else:
+        passed = all_required_passed
     return scored_decision(
         passed=passed,
         score=mean_score,

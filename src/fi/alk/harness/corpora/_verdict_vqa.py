@@ -555,9 +555,12 @@ def table_qa_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
             return _verifier_error()
 
     # Validate reference cells upfront so malformed references return ERRORED.
+    # P2-10: Use index-based labels so reference row/column values NEVER leak in details.
     resolved_ref: list[tuple[tuple[str, str], str, Any, str]] = []
     seen_keys: set[tuple[str, str]] = set()
-    for nr, nc, orig_r, orig_c, ref_val, cell_type in ref_cells:
+    row_indices: dict[str, int] = {}
+    col_indices: dict[str, int] = {}
+    for nr, nc, _orig_r, _orig_c, ref_val, cell_type in ref_cells:
         if (nr, nc) in seen_keys:
             continue
         seen_keys.add((nr, nc))
@@ -575,7 +578,9 @@ def table_qa_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
         )
         if not ref_ok:
             return _verifier_error()
-        resolved_ref.append(((nr, nc), f"{orig_r}::{orig_c}", ref_val, ftype))
+        r_idx = row_indices.setdefault(nr, len(row_indices))
+        c_idx = col_indices.setdefault(nc, len(col_indices))
+        resolved_ref.append(((nr, nc), f"row_{r_idx}::col_{c_idx}", ref_val, ftype))
 
     total_cells = len(resolved_ref)
     pred_raw, parse_err = _parse_json_any(str(record.answer or ""))

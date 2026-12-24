@@ -758,3 +758,207 @@ def test_table_qa_verifier_cells_rows_tolerances_and_inv2_safety() -> None:
     blob = json.dumps({"provenance": d_part_fail.provenance, "failure_detail": d_part_fail.failure_detail})
     for secret in ("48250", "48,250", "31900", "31,900", "2026-09-30"):
         assert secret not in blob, f"INV-2 leak of GT cell value {secret} in {blob}"
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-1 Audit Regression Tests (P1-10, P1-11, P2-16, P2-17, P2-18)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_10_dual_axis_arithmetic_and_count_use_secondary_label_unit_and_span() -> None:
+    """P1-10: Right-axis series in dual_axis difference/sum/ratio/count must use right axis label/unit/span."""
+    from fi.alk.synth.multimodal.charts import ChartSeries, ChartSpec
+    from fi.alk.synth.multimodal.qa import make_arithmetic_qa, make_count_qa
+
+    chart = ChartSpec(
+        chart_type="dual_axis",
+        title="Users vs Margin Rate",
+        x_label="Quarter",
+        y_label="Users",
+        unit="K",
+        categories=("Q1", "Q2", "Q3", "Q4", "Q5"),
+        series=(
+            ChartSeries(name="Users (Bars)", values=(2000.0, 4500.0, 6200.0, 8100.0, 9500.0)),
+            ChartSeries(name="Margin Rate (Line)", values=(10.0, 15.0, 22.0, 29.0, 36.0)),
+        ),
+        data_labels_shown=False,
+        palette_id="corporate_blue",
+        layout_variant="clean_grid",
+        topic="finance",
+        secondary_y_label="Margin Rate",
+        secondary_unit="%",
+        secondary_series_indices=(1,),
+    )
+
+    seen_ops: set[str] = set()
+    for seed in range(60):
+        for op in ("difference", "sum", "ratio"):
+            qa = make_arithmetic_qa(chart, random.Random(seed), op=op)  # type: ignore[arg-type]
+            if qa is not None and qa.metadata.get("axis") == "right":
+                seen_ops.add(op)
+                assert "Margin Rate" in qa.prompt
+                assert "Users" not in qa.prompt.split("',", 1)[1]
+                if op in ("difference", "sum"):
+                    assert "(in %)" in qa.prompt
+                    assert qa.metadata["unit"] == "%"
+                    # Secondary span is 26, NOT primary span 7500!
+                    assert qa.metadata["abs_tol"] < 15.0
+        c_qa = make_count_qa(chart, random.Random(seed))
+        if c_qa is not None and c_qa.metadata.get("axis") == "right":
+            seen_ops.add("count")
+            assert "Margin Rate" in c_qa.prompt
+            assert "%" in c_qa.prompt
+            assert c_qa.metadata["unit"] == "%"
+            assert " K" not in c_qa.prompt
+    assert seen_ops == {"difference", "sum", "ratio", "count"}
+
+
+def test_p1_11_dual_axis_three_bar_series_omits_labels_and_qa_grades_unlabelled() -> None:
+    """P1-11: >=3 primary bar series on dual_axis render 0 bar labels; QA must grade as unlabelled."""
+    from fi.alk.synth.multimodal.charts import (
+        ChartSeries,
+        ChartSpec,
+        dual_axis_bar_labels_shown,
+    )
+    from fi.alk.synth.multimodal.qa import make_value_readoff_qa
+
+    chart = ChartSpec(
+        chart_type="dual_axis",
+        title="Multi-Bar Dual Axis",
+        x_label="Quarter",
+        y_label="Revenue",
+        unit="$M",
+        categories=("Q1", "Q2", "Q3", "Q4"),
+        series=(
+            ChartSeries(name="North", values=(100.0, 140.0, 180.0, 220.0)),
+            ChartSeries(name="South", values=(90.0, 120.0, 150.0, 190.0)),
+            ChartSeries(name="West", values=(80.0, 110.0, 140.0, 170.0)),
+            ChartSeries(name="Margin", values=(12.0, 18.0, 25.0, 15.0)),
+        ),
+        data_labels_shown=True,
+        palette_id="corporate_blue",
+        layout_variant="clean_grid",
+        topic="finance",
+        secondary_y_label="Margin",
+        secondary_unit="%",
+        secondary_series_indices=(3,),
+    )
+    assert dual_axis_bar_labels_shown(chart) is False
+    svg = render_chart_svg(chart)
+    assert 'class="val-label-inv"' not in svg
+
+    peak_qa = make_dual_axis_peak_bar_qa(chart, random.Random(0))
+    assert peak_qa is not None
+    assert peak_qa.metadata["data_labels_shown"] is False
+    assert peak_qa.metadata["rel_tol"] == pytest.approx(0.05)
+
+    checked_bar = False
+    for seed in range(40):
+        ro = make_value_readoff_qa(chart, random.Random(seed))
+        if ro is not None and ro.metadata.get("axis") == "left":
+            checked_bar = True
+            assert ro.metadata["data_labels_shown"] is False
+            assert ro.metadata["rel_tol"] == pytest.approx(0.05)
+    assert checked_bar is True
+
+
+def test_p2_16_dual_axis_detects_line_marker_vs_bar_label_collision() -> None:
+    """P2-16: detect_colliding_value_labels must catch line/bar overlaps on dual_axis charts."""
+    from fi.alk.synth.multimodal.charts import (
+        ChartSeries,
+        ChartSpec,
+        detect_colliding_value_labels,
+    )
+
+    # Construct a dual_axis chart where the secondary line marker sits right near the top of the bar
+    # where the inverted bar value label is drawn.
+    chart = ChartSpec(
+        chart_type="dual_axis",
+        title="Collision Check",
+        x_label="Month",
+        y_label="Volume",
+        unit="K",
+        categories=("Jan", "Feb", "Mar", "Apr"),
+        series=(
+            ChartSeries(name="Volume", values=(80.0, 80.0, 80.0, 80.0)),
+            ChartSeries(name="Rate", values=(74.0, 74.0, 74.0, 74.0)),
+        ),
+        data_labels_shown=True,
+        palette_id="corporate_blue",
+        layout_variant="clean_grid",
+        topic="ops",
+        secondary_y_label="Rate",
+        secondary_unit="%",
+        secondary_series_indices=(1,),
+    )
+    # Also scan natural seeds to verify dual_axis collision detection actively fires.
+    spec = SynthSpec(
+        modality="multimodal_vqa",
+        domain="charts",
+        count=1,
+        seed=1,
+        extra={"data_labels_shown": True},
+    )
+    natural_hits = 0
+    for s in range(40):
+        c = generate_chart_spec(spec, seed=s, split="train", chart_type="dual_axis")
+        if detect_colliding_value_labels(c):
+            natural_hits += 1
+    assert natural_hits >= 5, f"expected dual_axis collision detection to catch overlaps; got {natural_hits}/40"
+
+    # When a dual_axis line point is flagged colliding, make_dual_axis_readoff_qa widens rel_tol to 0.05!
+    colliding_chart = None
+    for s in range(60):
+        c = generate_chart_spec(spec, seed=s, split="train", chart_type="dual_axis")
+        col = detect_colliding_value_labels(c)
+        sec_idx = c.secondary_series_indices[0]
+        if any(si == sec_idx for si, _ci in col):
+            colliding_chart = (c, col, sec_idx)
+            break
+    assert colliding_chart is not None
+    c_hit, col_set, sec_idx = colliding_chart
+    widened = False
+    for rseed in range(30):
+        ro = make_dual_axis_readoff_qa(c_hit, random.Random(rseed))
+        assert ro is not None
+        ci = c_hit.categories.index(ro.metadata["category"])
+        if (sec_idx, ci) in col_set:
+            widened = True
+            assert ro.metadata["rel_tol"] == pytest.approx(0.05)
+            assert ro.metadata["data_labels_shown"] is False
+            assert ro.metadata.get("label_collided") is True
+            break
+    assert widened is True
+    assert isinstance(detect_colliding_value_labels(chart), frozenset)
+
+
+def test_p2_17_and_p2_18_waterfall_qa_restricted_and_dual_axis_pool_shuffles() -> None:
+    """P2-17: Waterfall restricts QA to bridge + delta readoff; P2-18: dual_axis tail pool shuffles."""
+    from fi.alk.synth.multimodal.qa import make_arithmetic_qa, make_count_qa
+
+    spec = SynthSpec(
+        modality="multimodal_vqa",
+        domain="charts",
+        count=1,
+        seed=77,
+        extra={"data_labels_shown": True},
+    )
+    wf = generate_chart_spec(spec, seed=77, split="train", chart_type="waterfall")
+    assert make_extremum_qa(wf, random.Random(1), mode="argmax") is None
+    assert make_extremum_qa(wf, random.Random(1), mode="argmin") is None
+    assert make_count_qa(wf, random.Random(1)) is None
+    assert make_arithmetic_qa(wf, random.Random(1), op="difference") is None
+    for s in range(15):
+        qas = generate_chart_qa(wf, seed=s, max_questions=5)
+        assert qas
+        assert {q.qa_type for q in qas}.issubset({"waterfall_bridge", "value_readoff"})
+
+    # P2-18: Across seeds, the 3rd/4th numeric QA types on dual_axis must actually vary!
+    da = generate_chart_spec(spec, seed=19, split="train", chart_type="dual_axis")
+    tail_types: set[str] = set()
+    for s in range(30):
+        qas = generate_chart_qa(da, seed=s, max_questions=4)
+        for q in qas:
+            if q.qa_type not in ("dual_axis_readoff", "dual_axis_peak_bar"):
+                tail_types.add(q.qa_type)
+    assert len(tail_types) >= 3, f"expected shuffled dual_axis tail QA types, got {tail_types}"

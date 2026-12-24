@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -67,6 +67,11 @@ _SENSITIVE_HEADER_KEYS = frozenset(
     }
 )
 _E2B_PORT_HOST_RE = re.compile(r"^(\d{1,5})-[a-z0-9][a-z0-9-]*\.e2b\.", re.IGNORECASE)
+_E2B_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.e2b\.[a-z0-9-]+$",
+    re.IGNORECASE,
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DATA_URI_RE = re.compile(
     r"^data:([^;,]+)(?:;[^,]*)?;base64,(.+)$", re.IGNORECASE | re.DOTALL
 )
@@ -77,11 +82,88 @@ _RESPONSE_EXCERPT_LIMIT = 400
 def _normalize_base_url(raw: str) -> str:
     url = str(raw or "").strip().rstrip("/")
     parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(
             f"container agent base_url must be an http(s) URL, got {raw!r}"
         )
+    if parsed.username or parsed.password:
+        raise ValueError("container agent base_url must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("container agent base_url must not include query or fragment")
     return url
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        raise ValueError(f"invalid http(s) URL origin: {url!r}")
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _is_e2b_origin(url: str) -> bool:
+    scheme, host, _port = _url_origin(url)
+    return scheme == "https" and bool(_E2B_HOST_RE.fullmatch(host))
+
+
+def _is_allowed_traffic_token_origin(
+    url: str, *, allow_loopback: bool = True
+) -> bool:
+    scheme, host, _port = _url_origin(url)
+    if scheme == "https" and _E2B_HOST_RE.fullmatch(host):
+        return True
+    return allow_loopback and host in _LOOPBACK_HOSTS
+
+
+def _has_private_segment(parts: tuple[str, ...]) -> bool:
+    start = (
+        3
+        if len(parts) >= 3
+        and parts[0] == "/"
+        and parts[1] == "private"
+        and parts[2] in ("var", "tmp")
+        else 0
+    )
+    return any(part == "private" for part in parts[start:])
+
+
+def _validate_media_path(
+    raw_path: str | Path,
+    *,
+    allowed_roots: Sequence[Path] | None = None,
+) -> Path:
+    """Enforce media_path containment: reject traversal, symlinks, private/, and out-of-root paths."""
+    text = str(raw_path).strip()
+    if not text or "\x00" in text:
+        raise ValueError(f"unsafe media_path rejected: {raw_path!r}")
+    raw_segments = [seg for seg in re.split(r"[/\\]+", text) if seg]
+    if ".." in raw_segments:
+        raise ValueError(f"unsafe media_path traversal rejected: {raw_path!r}")
+    path = Path(text)
+    if ".." in path.parts or _has_private_segment(path.parts):
+        raise ValueError(f"unsafe media_path rejected: {raw_path!r}")
+    if path.is_symlink():
+        raise ValueError(f"unsafe media_path symlink rejected: {raw_path!r}")
+    resolved = path.resolve()
+    if _has_private_segment(resolved.parts):
+        raise ValueError(f"unsafe media_path under private/ rejected: {raw_path!r}")
+    env_roots_raw = (
+        os.environ.get("ALK_MEDIA_ALLOWED_ROOT")
+        or os.environ.get("ALK_INPUTS_ROOT")
+        or ""
+    )
+    effective_roots: list[Path] = [Path(r).resolve() for r in (allowed_roots or ())]
+    for chunk in env_roots_raw.split(os.pathsep):
+        cleaned = chunk.strip()
+        if cleaned:
+            effective_roots.append(Path(cleaned).resolve())
+    if effective_roots and not any(
+        resolved.is_relative_to(root) for root in effective_roots
+    ):
+        raise ValueError(f"unsafe media_path outside allowed input roots: {raw_path!r}")
+    return resolved
 
 
 def _normalize_path(raw: str | None) -> str | None:
@@ -90,9 +172,28 @@ def _normalize_path(raw: str | None) -> str | None:
     cleaned = str(raw).strip()
     if not cleaned:
         return None
+    if (
+        "://" in cleaned
+        or cleaned.startswith("//")
+        or "\\" in cleaned
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+    ):
+        raise ValueError(f"unsafe container agent path {raw!r}")
     if not cleaned.startswith("/"):
         cleaned = "/" + cleaned
+    if cleaned.startswith("//"):
+        raise ValueError(f"unsafe container agent path {raw!r}")
     return cleaned
+
+
+def _safe_join_origin(base_url: str, path: str, expected_origin: tuple[str, str, int]) -> str:
+    norm_path = _normalize_path(path) or "/"
+    url = f"{base_url}{norm_path}"
+    if _url_origin(url) != expected_origin:
+        raise ValueError(
+            f"container agent request URL {url!r} escaped expected origin {expected_origin!r}"
+        )
+    return url
 
 
 def _infer_bound_port(base_url: str, contract_port: int | None = None) -> int | None:
@@ -356,12 +457,14 @@ def _extract_text_from_content(content: Any) -> str:
 
 def _resolve_media_from_entries(
     media_entries: Sequence[Mapping[str, Any]],
+    *,
+    allowed_roots: Sequence[Path] | None = None,
 ) -> _ResolvedMedia | None:
     for entry in media_entries:
         raw_path = entry.get("path")
         mime = str(entry.get("mime") or entry.get("mime_type") or "").strip()
         if isinstance(raw_path, (str, Path)) and str(raw_path).strip():
-            p = Path(raw_path)
+            p = _validate_media_path(raw_path, allowed_roots=allowed_roots)
             if p.is_file():
                 data = p.read_bytes()
                 resolved_mime = (
@@ -508,7 +611,37 @@ def _normalize_media_input(
     if not prompt:
         prompt = _scenario_fallback_prompt(scenario)
 
-    primary_media = _resolve_media_from_entries(media_entries)
+    allowed_roots: list[Path] = []
+    if context is not None:
+        if context.work_directory is not None:
+            allowed_roots.append(Path(context.work_directory) / "inputs")
+        if context.bundle_dir is not None:
+            source_key = (
+                getattr(scenario, "source_scenario_key", None)
+                or getattr(scenario, "scenario_key", None)
+            )
+            if (
+                isinstance(source_key, str)
+                and source_key.strip()
+                and "/" not in source_key
+                and "\\" not in source_key
+                and ".." not in source_key
+            ):
+                allowed_roots.append(
+                    Path(context.bundle_dir) / "scenarios" / source_key.strip()
+                )
+            else:
+                allowed_roots.append(Path(context.bundle_dir) / "scenarios")
+
+    effective_allowed_roots = tuple(allowed_roots) if allowed_roots else None
+    for entry in media_entries:
+        raw_path = entry.get("path")
+        if isinstance(raw_path, (str, Path)) and str(raw_path).strip():
+            _validate_media_path(raw_path, allowed_roots=effective_allowed_roots)
+
+    primary_media = _resolve_media_from_entries(
+        media_entries, allowed_roots=effective_allowed_roots
+    )
     if primary_media is None:
         primary_media = _resolve_media_from_content_parts(content)
 
@@ -670,11 +803,26 @@ class ContainerAgentCallRunner:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = _normalize_base_url(base_url)
-        self._traffic_access_token = (
+        self._expected_origin = _url_origin(self._base_url)
+        raw_token = (
             str(traffic_access_token).strip()
             if traffic_access_token is not None and str(traffic_access_token).strip()
             else None
         )
+        if raw_token is not None and _is_allowed_traffic_token_origin(
+            self._base_url, allow_loopback=True
+        ):
+            self._traffic_access_token: str | None = raw_token
+            self._token_origin: tuple[str, str, int] | None = self._expected_origin
+        else:
+            if raw_token is not None:
+                logger.warning(
+                    "stripping %s for unexpected container agent host %s",
+                    TRAFFIC_ACCESS_TOKEN_HEADER,
+                    self._expected_origin[1],
+                )
+            self._traffic_access_token = None
+            self._token_origin = None
         self._contract = ContainerAgentContract.from_raw(contract)
         self._adapter = adapter
         self._context = context
@@ -682,7 +830,7 @@ class ContainerAgentCallRunner:
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         self._secrets = _collect_secrets(
-            self._traffic_access_token, self._contract.headers_dict
+            raw_token, self._contract.headers_dict
         )
 
     def __repr__(self) -> str:
@@ -719,16 +867,32 @@ class ContainerAgentCallRunner:
             ):
                 meta_container = raw_meta["container_agent"]
 
-        base_url = (
-            str(env.get(CONTAINER_AGENT_URL_ENV) or "").strip()
-            or str(meta_container.get("base_url") or meta_container.get("url") or "").strip()
-        )
+        env_base_url = str(env.get(CONTAINER_AGENT_URL_ENV) or "").strip()
+        meta_base_url = str(
+            meta_container.get("base_url") or meta_container.get("url") or ""
+        ).strip()
+        base_url = env_base_url or meta_base_url
         if not base_url:
             raise ValueError(
                 f"{CONTAINER_AGENT_URL_ENV} is required for ContainerAgentCallRunner"
             )
 
-        traffic_token = str(env.get(CONTAINER_AGENT_TRAFFIC_TOKEN_ENV) or "").strip() or None
+        raw_traffic_token = (
+            str(env.get(CONTAINER_AGENT_TRAFFIC_TOKEN_ENV) or "").strip() or None
+        )
+        if raw_traffic_token is not None:
+            if not env_base_url:
+                # Never attach env traffic token to a URL sourced from job metadata.
+                traffic_token: str | None = None
+            elif not _is_e2b_origin(_normalize_base_url(env_base_url)):
+                raise ValueError(
+                    f"{CONTAINER_AGENT_TRAFFIC_TOKEN_ENV} requires an https://*.e2b.* "
+                    f"{CONTAINER_AGENT_URL_ENV}"
+                )
+            else:
+                traffic_token = raw_traffic_token
+        else:
+            traffic_token = None
 
         raw_contract: Any = env.get(CONTAINER_AGENT_CONTRACT_ENV)
         if not raw_contract:
@@ -754,11 +918,26 @@ class ContainerAgentCallRunner:
             transport=transport,
         )
 
+    def _token_for_url(self, url: str) -> str | None:
+        if self._traffic_access_token is None or self._token_origin is None:
+            return None
+        if _url_origin(url) != self._token_origin:
+            return None
+        return self._traffic_access_token
+
+    async def _enforce_request_origin(self, request: httpx.Request) -> None:
+        req_origin = _url_origin(str(request.url))
+        if self._token_origin is None or req_origin != self._token_origin:
+            for key in list(request.headers.keys()):
+                if key.lower() == TRAFFIC_ACCESS_TOKEN_HEADER.lower():
+                    del request.headers[key]
+
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
             kwargs: dict[str, Any] = {
                 "timeout": httpx.Timeout(self._timeout_seconds),
                 "follow_redirects": False,
+                "event_hooks": {"request": [self._enforce_request_origin]},
             }
             if self._transport is not None:
                 kwargs["transport"] = self._transport
@@ -771,7 +950,9 @@ class ContainerAgentCallRunner:
         self._client = None
 
     def _endpoint_url(self) -> str:
-        return urljoin(self._base_url + "/", self._contract.effective_path.lstrip("/"))
+        return _safe_join_origin(
+            self._base_url, self._contract.effective_path, self._expected_origin
+        )
 
     def _build_request(
         self,
@@ -787,10 +968,11 @@ class ContainerAgentCallRunner:
         method = self._contract.method
         protocol = self._contract.protocol
         request_kwargs: dict[str, Any] = {}
+        bound_token = self._token_for_url(url)
 
         if protocol == "http_alk_invoke":
             headers = _build_request_headers(
-                self._contract, self._traffic_access_token
+                self._contract, bound_token
             )
             metadata: dict[str, Any] = {"scenario_key": scenario_key}
             if media_entries:
@@ -803,7 +985,7 @@ class ContainerAgentCallRunner:
         elif protocol == "http_multipart":
             headers = _build_request_headers(
                 self._contract,
-                self._traffic_access_token,
+                bound_token,
                 strip_content_type=True,
             )
             field_name = self._contract.effective_field_name
@@ -821,7 +1003,7 @@ class ContainerAgentCallRunner:
                 request_kwargs["data"] = {"prompt": ""}
         else:  # http_json
             headers = _build_request_headers(
-                self._contract, self._traffic_access_token
+                self._contract, bound_token
             )
             field_name = self._contract.effective_field_name
             body: dict[str, Any] = {}
@@ -909,6 +1091,28 @@ class ContainerAgentCallRunner:
 
         ended = datetime.now(timezone.utc)
         elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+
+        if 300 <= response.status_code < 400:
+            partial = CallOutcome(
+                calls=(),
+                turns=0,
+                started_at=format_rfc3339_millis(started),
+                ended_at=format_rfc3339_millis(ended),
+                duration_ms=elapsed_ms,
+                stop_reason=f"http_{response.status_code}",
+                evidence_collected=True,
+                target_metrics={
+                    "provider": "container_agent",
+                    "protocol": self._contract.protocol,
+                    "http_status": response.status_code,
+                    "latency_ms": elapsed_ms,
+                },
+            )
+            detail = _redact_text(
+                f"container agent returned redirect HTTP {response.status_code} from {url}; redirects are refused",
+                self._secrets,
+            )
+            raise CallAborted(detail, partial=partial, code="target_agent_failed")
 
         if response.status_code >= 400:
             excerpt = _redact_text(
@@ -1024,18 +1228,26 @@ def probe_container_agent_readiness(
     ``E2B-Traffic-Access-Token`` is sent only as a request header and redacted from results.
     """
     normalized_url = _normalize_base_url(base_url)
+    expected_origin = _url_origin(normalized_url)
     parsed_contract = ContainerAgentContract.from_raw(contract) if contract is not None else None
-    token = (
+    raw_token = (
         str(traffic_access_token).strip()
         if traffic_access_token is not None and str(traffic_access_token).strip()
         else None
     )
+    token = (
+        raw_token
+        if raw_token is not None
+        and _is_allowed_traffic_token_origin(normalized_url, allow_loopback=True)
+        else None
+    )
+    token_origin = expected_origin if token is not None else None
     bound_port = _infer_bound_port(
         normalized_url,
         parsed_contract.port if parsed_contract is not None else None,
     )
     custom_headers = parsed_contract.headers_dict if parsed_contract is not None else {}
-    secrets = _collect_secrets(token, custom_headers)
+    secrets = _collect_secrets(raw_token, custom_headers)
 
     headers: dict[str, str] = {
         k: v
@@ -1054,7 +1266,16 @@ def probe_container_agent_readiness(
     last_url: str | None = None
     last_detail = "readiness probe did not receive a healthy response"
 
-    client_kwargs: dict[str, Any] = {"follow_redirects": False}
+    def _enforce_probe_origin(request: httpx.Request) -> None:
+        if token_origin is None or _url_origin(str(request.url)) != token_origin:
+            for key in list(request.headers.keys()):
+                if key.lower() == TRAFFIC_ACCESS_TOKEN_HEADER.lower():
+                    del request.headers[key]
+
+    client_kwargs: dict[str, Any] = {
+        "follow_redirects": False,
+        "event_hooks": {"request": [_enforce_probe_origin]},
+    }
     if transport is not None:
         client_kwargs["transport"] = transport
 
@@ -1066,7 +1287,7 @@ def probe_container_agent_readiness(
 
             # 1. Probe standard health endpoints first.
             for path in _READINESS_HEALTH_PATHS:
-                probe_url = urljoin(normalized_url + "/", path.lstrip("/"))
+                probe_url = _safe_join_origin(normalized_url, path, expected_origin)
                 last_url = probe_url
                 try:
                     resp = client.get(probe_url, headers=headers, timeout=per_req_timeout)
@@ -1115,7 +1336,7 @@ def probe_container_agent_readiness(
                     fallback_paths.append(("/", False))
 
                 for path, allow_method_mismatch in fallback_paths:
-                    probe_url = urljoin(normalized_url + "/", path.lstrip("/"))
+                    probe_url = _safe_join_origin(normalized_url, path, expected_origin)
                     last_url = probe_url
                     try:
                         resp = client.get(

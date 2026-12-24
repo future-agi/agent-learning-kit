@@ -186,7 +186,14 @@ def _detect_procedural_domain(scenario: Mapping[str, Any]) -> str:
                 return "cards"
             if norm in ("wordle", "portsim", "airops"):
                 return norm
-    if "card" in verifier or "cards" in gt or "cards" in scenario:
+    if (
+        "card" in verifier
+        or "cards" in gt
+        or "cards" in scenario
+        or "card_values" in gt
+        or "card_values" in scenario
+        or "card_values" in meta
+    ):
         return "cards"
     if "wordle" in verifier or "target_word" in gt or "target_word" in scenario:
         return "wordle"
@@ -197,6 +204,30 @@ def _detect_procedural_domain(scenario: Mapping[str, Any]) -> str:
     if "naive_cost" in gt or "optimal_cost" in gt or "greedy_gap" in meta:
         return "portsim"
     return "unknown"
+
+
+def _extract_card_ranks(
+    cards_raw: Any,
+    *,
+    card_values_raw: Any = None,
+) -> list[int] | None:
+    """Extract integer card ranks from either ``[int, ...]`` or ``[{"rank": int, ...}, ...]``."""
+    for raw in (card_values_raw, cards_raw):
+        if not (isinstance(raw, Sequence) and not isinstance(raw, (str, bytes))):
+            continue
+        if not raw:
+            continue
+        ranks: list[int] = []
+        ok = True
+        for item in raw:
+            rank_val = _as_int(item.get("rank")) if isinstance(item, Mapping) else _as_int(item)
+            if rank_val is None:
+                ok = False
+                break
+            ranks.append(rank_val)
+        if ok and ranks:
+            return ranks
+    return None
 
 
 def _compute_procedural_metrics(
@@ -225,6 +256,13 @@ def _compute_procedural_metrics(
                 or meta.get("cards")
                 or spec.get("cards")
             )
+            card_values_raw = (
+                sc.get("card_values")
+                or gt.get("card_values")
+                or meta.get("card_values")
+                or spec.get("card_values")
+            )
+            cards_int = _extract_card_ranks(cards_raw, card_values_raw=card_values_raw)
             target_raw = (
                 sc.get("target")
                 if sc.get("target") is not None
@@ -238,31 +276,46 @@ def _compute_procedural_metrics(
                     )
                 )
             )
-            if isinstance(cards_raw, Sequence) and not isinstance(cards_raw, (str, bytes)):
+            if cards_int is not None:
+                card_counts.append(float(len(cards_int)))
+            elif isinstance(cards_raw, Sequence) and not isinstance(cards_raw, (str, bytes)):
                 card_counts.append(float(len(cards_raw)))
             elif isinstance(spec.get("parameters"), Mapping):
                 n_c = _as_int(spec["parameters"].get("n_cards"))
                 if n_c is not None:
                     card_counts.append(float(n_c))
 
-            sol_count = (
-                _as_int(sc.get("solution_count"))
-                if sc.get("solution_count") is not None
-                else _as_int(meta.get("solution_count"))
+            sol_count = next(
+                (
+                    v
+                    for v in (
+                        _as_int(sc.get("solution_count")),
+                        _as_int(meta.get("solution_count")),
+                        _as_int(gt.get("solution_count")),
+                        _as_int(spec.get("solution_count")),
+                    )
+                    if v is not None
+                ),
+                None,
             )
-            if sol_count is None:
-                sol_count = _as_int(gt.get("solution_count"))
 
-            req_frac = sc.get("requires_fraction")
-            if req_frac is None:
-                req_frac = meta.get("requires_fraction")
-            if req_frac is None:
-                req_frac = gt.get("requires_fraction")
+            req_frac = next(
+                (
+                    v
+                    for v in (
+                        sc.get("requires_fraction"),
+                        meta.get("requires_fraction"),
+                        gt.get("requires_fraction"),
+                        spec.get("requires_fraction"),
+                    )
+                    if v is not None
+                ),
+                None,
+            )
 
             if (
                 (sol_count is None or req_frac is None)
-                and isinstance(cards_raw, Sequence)
-                and not isinstance(cards_raw, (str, bytes))
+                and cards_int is not None
                 and target_raw is not None
                 and _as_int(target_raw) is not None
             ):
@@ -271,7 +324,6 @@ def _compute_procedural_metrics(
                     requires_fraction as solver_requires_fraction,
                 )
 
-                cards_int = [int(c) for c in cards_raw]
                 target_int = int(target_raw)
                 if sol_count is None:
                     try:
@@ -286,7 +338,7 @@ def _compute_procedural_metrics(
                             cards_int, target_int, time_limit=1.0
                         )
                     except Exception:  # noqa: BLE001
-                        req_frac = False
+                        req_frac = None
 
             if sol_count is not None:
                 card_solution_counts.append(float(sol_count))
@@ -738,18 +790,38 @@ def _default_oracle_solvable(
         if modality == "procedural_sim":
             domain = _detect_procedural_domain(sc)
             if domain == "cards":
-                cards_raw = sc.get("cards") or gt.get("cards")
-                target_raw = (
-                    sc.get("target") if sc.get("target") is not None else gt.get("target")
+                meta = _meta_of(sc)
+                spec = _spec_of(sc)
+                cards_raw = (
+                    sc.get("cards")
+                    or gt.get("cards")
+                    or meta.get("cards")
+                    or spec.get("cards")
                 )
-                if (
-                    isinstance(cards_raw, Sequence)
-                    and not isinstance(cards_raw, (str, bytes))
-                    and _as_int(target_raw) is not None
-                ):
+                card_values_raw = (
+                    sc.get("card_values")
+                    or gt.get("card_values")
+                    or meta.get("card_values")
+                    or spec.get("card_values")
+                )
+                target_raw = next(
+                    (
+                        v
+                        for v in (
+                            sc.get("target"),
+                            gt.get("target"),
+                            meta.get("target"),
+                            spec.get("target"),
+                        )
+                        if v is not None
+                    ),
+                    None,
+                )
+                cards_int = _extract_card_ranks(cards_raw, card_values_raw=card_values_raw)
+                if cards_int is not None and _as_int(target_raw) is not None:
                     from ..bench.runners._cards.solver import solve
 
-                    if solve([int(c) for c in cards_raw], int(target_raw), time_limit=1.0) is None:
+                    if solve(cards_int, int(target_raw), time_limit=1.0) is None:
                         return False
             elif domain in ("portsim", "airops"):
                 if gt.get("proven_optimal") is False:
@@ -790,6 +862,20 @@ def calibrate_suite(
     metrics, estimated_tier, structural_saturated = compute_structural_metrics(
         current, modality=modality
     )
+
+    if not current:
+        return CalibrationReport(
+            modality=str(modality).strip().lower(),
+            scenario_count=0,
+            metrics=metrics,
+            estimated_tier=estimated_tier,
+            saturated=False,
+            probe_pass_rate=None,
+            rounds=0,
+            escalated=False,
+            status="empty",
+            target_band=(low, high),
+        )
 
     if probe_fn is None:
         return CalibrationReport(

@@ -18,11 +18,13 @@ import inspect
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -50,6 +52,212 @@ _METADATA_PARAMS = ("metadata",)
 _MEDIA_PATH_PARAMS = ("media_path",)
 _MEDIA_PARAMS = ("media",)
 _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
+_MEDIA_INPUT_MODES = frozenset(("content_parts", "file_path", "both", "cli_arg"))
+
+
+def _has_private_segment(parts: tuple[str, ...]) -> bool:
+    """Return True if ``parts`` contains a ``private`` directory outside macOS ``/private/{var,tmp}``."""
+    start = 3 if len(parts) >= 3 and parts[0] == "/" and parts[1] == "private" and parts[2] in ("var", "tmp") else 0
+    return any(part == "private" for part in parts[start:])
+
+
+def _allowed_media_roots() -> tuple[Path, ...]:
+    raw = os.environ.get("ALK_MEDIA_ALLOWED_ROOT") or os.environ.get("ALK_INPUTS_ROOT") or ""
+    roots: list[Path] = []
+    for chunk in raw.split(os.pathsep):
+        cleaned = chunk.strip()
+        if cleaned:
+            roots.append(Path(cleaned).resolve())
+    return tuple(roots)
+
+
+def _validate_media_path(raw_path: str) -> str:
+    """Enforce media_path containment (reject traversal, symlinks, private/, and out-of-root paths)."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return ""
+    if "\x00" in cleaned:
+        raise ValueError(f"unsafe media_path containing NUL byte: {raw_path!r}")
+    raw_segments = [seg for seg in re.split(r"[/\\]+", cleaned) if seg]
+    if ".." in raw_segments:
+        raise ValueError(f"unsafe media_path traversal rejected: {raw_path!r}")
+    p = Path(cleaned)
+    if ".." in p.parts or _has_private_segment(p.parts):
+        raise ValueError(f"unsafe media_path rejected: {raw_path!r}")
+    if p.is_symlink():
+        raise ValueError(f"unsafe media_path symlink rejected: {raw_path!r}")
+    resolved = p.resolve()
+    if _has_private_segment(resolved.parts):
+        raise ValueError(f"unsafe media_path under private/ rejected: {raw_path!r}")
+    allowed_roots = _allowed_media_roots()
+    if allowed_roots and not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(f"unsafe media_path outside allowed input root: {raw_path!r}")
+    return cleaned
+
+
+def _clean_answer_mapping(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    cleaned: dict[str, str] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+            cleaned[k.strip()] = v.strip()
+    return cleaned
+
+
+def _resolve_media_input_config(
+    payload: dict[str, Any],
+) -> tuple[str, str | None, dict[str, str]]:
+    """Resolve ``(mode, path_param, answer_mapping)`` from contract/env/payload metadata."""
+    mode = "both"
+    path_param: str | None = None
+    answer_mapping: dict[str, str] = {}
+
+    def _apply_binding(binding: Any) -> None:
+        nonlocal mode, path_param
+        if not isinstance(binding, Mapping):
+            return
+        raw_mode = binding.get("mode")
+        if isinstance(raw_mode, str) and raw_mode.strip() in _MEDIA_INPUT_MODES:
+            mode = raw_mode.strip()
+        if "path_param" in binding:
+            raw_param = binding.get("path_param")
+            if raw_param is None:
+                path_param = None
+            elif isinstance(raw_param, str) and raw_param.strip():
+                path_param = raw_param.strip()
+        if "answer_mapping" in binding:
+            parsed_map = _clean_answer_mapping(binding.get("answer_mapping"))
+            if parsed_map:
+                answer_mapping.update(parsed_map)
+
+    contract_path_env = (os.environ.get("ALK_CONTRACT_PATH") or "").strip()
+    if not contract_path_env:
+        bundle_dir_env = (os.environ.get("ALK_BUNDLE_DIR") or "").strip()
+        if bundle_dir_env:
+            candidate = Path(bundle_dir_env) / "contract.json"
+            if candidate.is_file():
+                contract_path_env = str(candidate)
+    if contract_path_env:
+        try:
+            contract_doc = json.loads(Path(contract_path_env).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            contract_doc = None
+        if isinstance(contract_doc, Mapping):
+            _apply_binding(contract_doc.get("media_input"))
+
+    env_json = (os.environ.get("ALK_MEDIA_INPUT_JSON") or "").strip()
+    if env_json:
+        try:
+            _apply_binding(json.loads(env_json))
+        except ValueError:
+            pass
+
+    env_mode = (os.environ.get("ALK_MEDIA_INPUT_MODE") or "").strip()
+    if env_mode in _MEDIA_INPUT_MODES:
+        mode = env_mode
+    env_path_param = (os.environ.get("ALK_MEDIA_PATH_PARAM") or "").strip()
+    if env_path_param:
+        path_param = env_path_param
+    env_answer_map = (os.environ.get("ALK_ANSWER_MAPPING_JSON") or "").strip()
+    if env_answer_map:
+        try:
+            answer_mapping.update(_clean_answer_mapping(json.loads(env_answer_map)))
+        except ValueError:
+            pass
+
+    raw_meta = payload.get("metadata")
+    if isinstance(raw_meta, Mapping):
+        _apply_binding(raw_meta.get("media_input"))
+        meta_mode = raw_meta.get("media_input_mode")
+        if isinstance(meta_mode, str) and meta_mode.strip() in _MEDIA_INPUT_MODES:
+            mode = meta_mode.strip()
+        meta_param = raw_meta.get("media_path_param")
+        if isinstance(meta_param, str) and meta_param.strip():
+            path_param = meta_param.strip()
+        meta_answer_map = _clean_answer_mapping(raw_meta.get("answer_mapping"))
+        if meta_answer_map:
+            answer_mapping.update(meta_answer_map)
+
+    return mode, path_param, answer_mapping
+
+
+def _lookup_dot_path(data: Mapping[str, Any], key: str) -> tuple[bool, Any]:
+    if key in data:
+        return True, data[key]
+    if "." not in key:
+        return False, None
+    cursor: Any = data
+    for part in key.split("."):
+        if isinstance(cursor, Mapping) and part in cursor:
+            cursor = cursor[part]
+        else:
+            return False, None
+    return True, cursor
+
+
+def remap_answer_fields(
+    parsed: Mapping[str, Any], answer_mapping: Mapping[str, str] | None
+) -> dict[str, Any]:
+    """Simultaneous single-pass key remap immune to chained or cyclic mapping collisions."""
+    if not answer_mapping:
+        return dict(parsed)
+    mapped_sources: set[str] = set()
+    mapped_entries: dict[str, Any] = {}
+    for raw_src, raw_dst in answer_mapping.items():
+        src = str(raw_src or "").strip()
+        dst = str(raw_dst or "").strip()
+        if not src or not dst:
+            continue
+        found, value = _lookup_dot_path(parsed, src)
+        if found:
+            mapped_sources.add(src)
+            mapped_entries[dst] = value
+    remapped = {k: v for k, v in parsed.items() if k not in mapped_sources}
+    remapped.update(mapped_entries)
+    return remapped
+
+
+def _extract_json_object_for_mapping(answer: str) -> dict[str, Any] | None:
+    text = answer.strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        try:
+            parsed = json.loads(fenced.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    return None
+
+
+def apply_answer_mapping(
+    answer: str, answer_mapping: Mapping[str, str] | None
+) -> str:
+    """Remap JSON object keys in ``answer`` in a single collision-safe pass."""
+    if not answer_mapping or not isinstance(answer, str) or not answer.strip():
+        return answer
+    parsed = _extract_json_object_for_mapping(answer)
+    if parsed is None:
+        return answer
+    return json.dumps(remap_answer_fields(parsed, answer_mapping), ensure_ascii=False)
 
 
 def _instantiate_class(cls: type, target: str) -> Any:
@@ -512,7 +720,16 @@ def _extract_media_entries(
     metadata = _normalize_metadata(payload)
     raw_media = metadata.get("media")
     if isinstance(raw_media, list) and raw_media:
-        return [dict(item) for item in raw_media if isinstance(item, dict)]
+        validated: list[dict[str, Any]] = []
+        for item in raw_media:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            raw_path = entry.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                entry["path"] = _validate_media_path(raw_path)
+            validated.append(entry)
+        return validated
     sources: list[Any] = []
     new_message = payload.get("new_message")
     if isinstance(new_message, dict) and isinstance(new_message.get("content"), list):
@@ -534,7 +751,7 @@ def _extract_media_entries(
             path = part.get("path")
             if not isinstance(path, str) or not path.strip():
                 continue
-            norm_path = path.strip()
+            norm_path = _validate_media_path(path)
             if norm_path in seen:
                 continue
             seen.add(norm_path)
@@ -553,7 +770,10 @@ def _first_media_path(media: list[dict[str, Any]]) -> str:
 
 
 def _extract_content_blocks(
-    value: Any, *, media: list[dict[str, Any]] | None = None
+    value: Any,
+    *,
+    media: list[dict[str, Any]] | None = None,
+    include_media_lines: bool = True,
 ) -> str:
     """The caller's own words from a message's content. Only the input is read this way;
     a reply's text is read by ``_text_of``."""
@@ -575,29 +795,29 @@ def _extract_content_blocks(
                     if item["content"]:
                         pieces.append(item["content"])
                 part_path = item.get("path")
-                if isinstance(part_path, str) and part_path.strip():
-                    norm_path = part_path.strip()
+                if include_media_lines and isinstance(part_path, str) and part_path.strip():
+                    norm_path = _validate_media_path(part_path)
                     if norm_path not in seen_paths:
                         seen_paths.add(norm_path)
-                        line = _format_attached_media_line(item)
+                        line = _format_attached_media_line({**item, "path": norm_path})
                         if line:
                             pieces.append(line)
     elif value is not None:
         rendered = str(value)
         if rendered:
             pieces.append(rendered)
-    if media:
+    if include_media_lines and media:
         for entry in media:
             if not isinstance(entry, dict):
                 continue
             raw_path = entry.get("path")
             if not isinstance(raw_path, str) or not raw_path.strip():
                 continue
-            norm_path = raw_path.strip()
+            norm_path = _validate_media_path(raw_path)
             if norm_path in seen_paths:
                 continue
             seen_paths.add(norm_path)
-            line = _format_attached_media_line(entry)
+            line = _format_attached_media_line({**entry, "path": norm_path})
             if line:
                 pieces.append(line)
     return "\n".join(piece for piece in pieces if piece)
@@ -912,8 +1132,27 @@ def _json_body(value: Any, depth: int = 0) -> dict[str, Any]:
     return body
 
 
+def _strip_media_content_parts(
+    messages: list[dict[str, Any]],
+    media: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Strip base64/multimodal blocks from messages for file_path / cli_arg delivery modes."""
+    stripped: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        content = msg.get("content")
+        if isinstance(content, list):
+            attach = media if idx == len(messages) - 1 else None
+            text = _extract_content_blocks(content, media=attach, include_media_lines=True)
+            stripped.append({**msg, "content": text})
+        else:
+            stripped.append(dict(msg))
+    return stripped
+
+
 def _utterance_and_messages(
     payload: dict[str, Any],
+    *,
+    mode: str = "both",
 ) -> tuple[str, list[dict[str, Any]], str]:
     raw_messages = payload.get("messages")
     messages = (
@@ -922,10 +1161,14 @@ def _utterance_and_messages(
         else []
     )
     media = _extract_media_entries(payload, messages)
+    include_media_lines = mode in ("file_path", "both", "cli_arg")
+    allow_content_parts = mode in ("content_parts", "both")
     new_message = payload.get("new_message")
     raw_content: Any = None
     if isinstance(new_message, dict) and new_message.get("content") is not None:
-        if _extract_content_blocks(new_message.get("content")):
+        if _extract_content_blocks(
+            new_message.get("content"), include_media_lines=include_media_lines
+        ):
             raw_content = new_message.get("content")
     if raw_content is None:
         for item in reversed(messages):
@@ -933,10 +1176,16 @@ def _utterance_and_messages(
                 str(item.get("role") or "").lower() == "user"
                 and item.get("content") is not None
             ):
-                if _extract_content_blocks(item.get("content")):
+                if _extract_content_blocks(
+                    item.get("content"), include_media_lines=include_media_lines
+                ):
                     raw_content = item.get("content")
                     break
-    utterance = _extract_content_blocks(raw_content, media=media)
+    utterance = _extract_content_blocks(
+        raw_content,
+        media=media if include_media_lines else None,
+        include_media_lines=include_media_lines,
+    )
     if (
         not messages
         and isinstance(new_message, dict)
@@ -950,6 +1199,8 @@ def _utterance_and_messages(
         ]
     elif not messages and utterance:
         messages = [{"role": "user", "content": utterance}]
+    if not allow_content_parts and messages:
+        messages = _strip_media_content_parts(messages, media)
     thread_id = str(payload.get("thread_id") or "")
     return utterance, messages, thread_id
 
@@ -991,10 +1242,24 @@ def _wants_agent_input(callback: Any, params: list[inspect.Parameter]) -> bool:
 
 
 def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
-    utterance, messages, thread_id = _utterance_and_messages(payload)
+    mode, path_param, _answer_mapping = _resolve_media_input_config(payload)
+    allow_file_path = mode in ("file_path", "both", "cli_arg")
+    utterance, messages, thread_id = _utterance_and_messages(payload, mode=mode)
     metadata = _normalize_metadata(payload)
-    media = _extract_media_entries(payload, messages)
-    media_path = _first_media_path(media)
+    raw_messages = payload.get("messages")
+    raw_message_list = (
+        [item for item in raw_messages if isinstance(item, dict)]
+        if isinstance(raw_messages, list)
+        else []
+    )
+    media = _extract_media_entries(payload, raw_message_list)
+    media_path = _first_media_path(media) if allow_file_path else ""
+    effective_media = media if allow_file_path else []
+    media_path_params: tuple[str, ...] = (
+        tuple(dict.fromkeys((path_param, *_MEDIA_PATH_PARAMS)))
+        if path_param
+        else _MEDIA_PATH_PARAMS
+    )
     has_metadata_in_payload = isinstance(payload.get("metadata"), dict)
     try:
         sig = inspect.signature(callback)
@@ -1016,41 +1281,53 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
 
     bound_kwargs: dict[str, Any] = {}
     matched = False
+    # Honor an explicit configured path_param before _PROMPT_PARAMS so e.g. path_param="input"
+    # receives the file path rather than the text prompt.
+    if allow_file_path and path_param and path_param in param_map:
+        bound_kwargs[path_param] = media_path
     for name in _PROMPT_PARAMS:
-        if name in param_map:
+        if name in param_map and name not in bound_kwargs:
             bound_kwargs[name] = utterance
             matched = True
             break
     for name in _MESSAGES_PARAMS:
-        if name in param_map:
+        if name in param_map and name not in bound_kwargs:
             bound_kwargs[name] = messages
             matched = True
             break
     for name in _THREAD_PARAMS:
-        if name in param_map:
+        if name in param_map and name not in bound_kwargs:
             bound_kwargs[name] = thread_id
             break
     for name in _METADATA_PARAMS:
-        if name in param_map:
+        if name in param_map and name not in bound_kwargs:
             bound_kwargs[name] = metadata
             break
-    for name in _MEDIA_PATH_PARAMS:
-        if name in param_map:
-            bound_kwargs[name] = media_path
-            break
+    for name in media_path_params:
+        if name in param_map and name not in bound_kwargs:
+            if allow_file_path:
+                bound_kwargs[name] = media_path
+                break
+            if param_map[name].default is inspect.Parameter.empty:
+                bound_kwargs[name] = ""
+                break
     for name in _MEDIA_PARAMS:
-        if name in param_map:
-            bound_kwargs[name] = media
-            break
+        if name in param_map and name not in bound_kwargs:
+            if allow_file_path:
+                bound_kwargs[name] = effective_media
+                break
+            if param_map[name].default is inspect.Parameter.empty:
+                bound_kwargs[name] = []
+                break
     if not matched:
         for name in _PAYLOAD_PARAMS:
-            if name in param_map:
+            if name in param_map and name not in bound_kwargs:
                 bound_kwargs[name] = payload
                 matched = True
                 break
     if not matched and any(
         name in bound_kwargs
-        for name in (*_MEDIA_PATH_PARAMS, *_MEDIA_PARAMS, *_METADATA_PARAMS)
+        for name in (*media_path_params, *_MEDIA_PARAMS, *_METADATA_PARAMS)
     ):
         required_unmatched = [
             p
@@ -1090,22 +1367,23 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
         p for p in positional if p.default is inspect.Parameter.empty
     ]
     if not required_positional and has_var_kw:
-        extra_kw: dict[str, Any] = {}
+        all_kw: dict[str, Any] = {
+            "prompt": utterance,
+            "message": utterance,
+            "query": utterance,
+            "task": utterance,
+            "input": utterance,
+            "messages": messages,
+            "thread_id": thread_id,
+        }
         if has_metadata_in_payload:
-            extra_kw["metadata"] = metadata
-        if media:
-            extra_kw["media"] = media
-            extra_kw["media_path"] = media_path
-        return callback(
-            prompt=utterance,
-            message=utterance,
-            query=utterance,
-            task=utterance,
-            input=utterance,
-            messages=messages,
-            thread_id=thread_id,
-            **extra_kw,
-        )
+            all_kw["metadata"] = metadata
+        if allow_file_path and media:
+            all_kw["media"] = effective_media
+            all_kw["media_path"] = media_path
+            if path_param:
+                all_kw[path_param] = media_path
+        return callback(**all_kw)
     if positional or has_var_pos:
         extra_kw = {
             p.name: bound_kwargs[p.name]
@@ -1119,7 +1397,16 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
         }
         if has_var_kw and "metadata" not in extra_kw and has_metadata_in_payload:
             extra_kw["metadata"] = metadata
-        return callback(utterance, **extra_kw)
+        first_arg = utterance
+        if (
+            mode in ("file_path", "cli_arg")
+            and media_path
+            and len(positional) == 1
+            and positional[0].name not in _PROMPT_PARAMS
+            and not extra_kw
+        ):
+            first_arg = media_path
+        return callback(first_arg, **extra_kw)
     return callback()
 
 
@@ -1219,11 +1506,15 @@ def _run_on_loop(coro: Any) -> Any:
 
 
 def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
+    _, _, answer_mapping = _resolve_media_input_config(payload)
     try:
         result = _call_with_introspection(CALLBACK, payload)
     except RuntimeError as exc:
         if "no running event loop" in str(exc).lower():
-            return _json_body(_run_on_loop(_guarded(_invoke_in_loop(payload))))
+            body = _json_body(_run_on_loop(_guarded(_invoke_in_loop(payload))))
+            if answer_mapping and isinstance(body.get("content"), str) and body["content"].strip():
+                body["content"] = apply_answer_mapping(body["content"], answer_mapping)
+            return body
         raise
     if inspect.isasyncgen(result):
         result = _run_on_loop(_guarded(_drain_async_gen(result)))
@@ -1234,7 +1525,10 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
         for item in result:
             last = item
         result = last
-    return _json_body(result)
+    body = _json_body(result)
+    if answer_mapping and isinstance(body.get("content"), str) and body["content"].strip():
+        body["content"] = apply_answer_mapping(body["content"], answer_mapping)
+    return body
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -81,8 +81,23 @@ def _infer_spoken_entity_type(key: str, ref_value: Any) -> str:
     return _infer_field_type(ref_value)
 
 
-def _canonicalize_digit_code(value: Any) -> str:
-    """Canonicalize spoken/spaced digit codes (OTPs, phone numbers, account IDs)."""
+def _is_digits_only_code(value: Any) -> bool:
+    from ...synth.speech.indic_numbers import canonicalize_spelled_id  # noqa: PLC0415
+
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    raw = str(value).strip()
+    if not raw:
+        return False
+    expanded = canonicalize_spelled_id(raw)
+    alnum = re.sub(r"[^A-Za-z0-9]+", "", expanded)
+    return bool(alnum) and alnum.isdigit()
+
+
+def _canonicalize_digit_code(value: Any, *, digits_only: bool = True) -> str:
+    """Canonicalize spoken/spaced digit or alphanumeric codes (OTPs, phone numbers, account IDs)."""
     from ...synth.speech.indic_numbers import canonicalize_spelled_id  # noqa: PLC0415
 
     if value is None or isinstance(value, bool):
@@ -93,8 +108,11 @@ def _canonicalize_digit_code(value: Any) -> str:
     if not raw:
         return ""
     expanded = canonicalize_spelled_id(raw)
-    digits = re.sub(r"\D+", "", expanded)
-    return digits if digits else expanded
+    if digits_only:
+        digits = re.sub(r"\D+", "", expanded)
+        return digits if digits else expanded
+    alnum = re.sub(r"[^A-Za-z0-9]+", "", expanded).upper()
+    return alnum if alnum else expanded.upper()
 
 
 def _compare_spoken_entity(
@@ -191,12 +209,18 @@ def _compare_spoken_entity(
         )
 
     if entity_type in ("otp", "code", "phone"):
-        ref_canon = _canonicalize_digit_code(ref_value)
+        ref_digits_only = _is_digits_only_code(ref_value)
+        ref_canon = _canonicalize_digit_code(ref_value, digits_only=ref_digits_only)
         if not ref_canon:
             return False, False
         if pred_value is None or isinstance(pred_value, (bool, list, dict)):
             return False, True
-        pred_canon = _canonicalize_digit_code(pred_value)
+        pred_canon = _canonicalize_digit_code(pred_value, digits_only=ref_digits_only)
+        if entity_type == "phone" and ref_digits_only:
+            if len(ref_canon) == 10 and len(pred_canon) == 12 and pred_canon.startswith("91"):
+                pred_canon = pred_canon[2:]
+            elif len(pred_canon) == 10 and len(ref_canon) == 12 and ref_canon.startswith("91"):
+                ref_canon = ref_canon[2:]
         return (pred_canon == ref_canon), True
 
     if entity_type in ("int", "date", "bool"):
@@ -336,6 +360,9 @@ def spoken_entities_verifier(
 
     # Validate reference upfront (never exposes ref values on error)
     ref_items = [(str(k), v) for k, v in raw_ref.items()]
+    ref_key_set = {k for k, _ in ref_items}
+    if critical_fields and any(k not in ref_key_set for k in critical_fields):
+        return _verifier_error()
     resolved_types: dict[str, str] = {}
     for key, ref_val in ref_items:
         etype = field_types.get(key) or _infer_spoken_entity_type(key, ref_val)

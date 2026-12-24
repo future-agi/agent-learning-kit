@@ -641,3 +641,245 @@ def test_wave0_grade_multi_task_and_multimodal_composite_verifier() -> None:
     assert dec_partial.score == pytest.approx(1.0 / 3.0)
     # Zero reference leakage in provenance
     assert "Enterprise" not in json.dumps(dec_partial.provenance)
+
+
+# ---------------------------------------------------------------------------
+# Round-1 Audit Regression Tests (P1-3, P1-5, P2-6, P2-7, P2-8, P2-10, P2-11)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_3_and_p2_8_multitask_threshold_isolation_and_all_optional() -> None:
+    """P1-3: parent pass_threshold must NOT weaken required sub-tasks.
+    P2-8: all-optional multi-task with score 0 must NOT pass."""
+    import json
+
+    from fi.alk.harness.corpora.verdict import grade_multi_task
+    from fi.alk.harness.materialized_runner import grade_materialized_response
+    from fi.alk.harness.terminal_verdict import Status
+
+    # P1-3 via grade_multi_task: parent pass_threshold=0.5, required document_fields has 1/2 wrong -> MUST FAIL!
+    tasks = [
+        {
+            "task_id": "t_fields",
+            "verifier_id": "document_fields.v1",
+            "expected": {"a": "1", "b": "2"},
+            "required": True,
+        },
+        {
+            "task_id": "t_opt",
+            "verifier_id": "exact_match.v1",
+            "expected": "ok",
+            "required": False,
+        },
+    ]
+    dec = grade_multi_task(
+        tasks,
+        {"t_fields": {"a": "1", "b": "WRONG"}, "t_opt": "ok"},
+        pass_threshold=0.5,
+        base_metadata={"pass_threshold": 0.5, "verifier_config": {"pass_threshold": 0.5}},
+    )
+    assert dec.status is Status.FAILED
+    assert dec.provenance["details"]["tasks"][0]["passed"] is False
+
+    # P1-3 via materialized_runner.grade_materialized_response
+    mat_grade = grade_materialized_response(
+        {
+            "scenario_key": "mt_p1_3",
+            "verifier_id": "document_fields.v1",
+            "metadata": {"pass_threshold": 0.5, "verifier_config": {"pass_threshold": 0.5}},
+        },
+        {
+            "verifier_id": "document_fields.v1",
+            "verifier_config": {"pass_threshold": 0.5},
+            "tasks": [
+                {
+                    "task_id": "req_fields",
+                    "verifier_id": "document_fields.v1",
+                    "fields": {"a": "1", "b": "2"},
+                    "required": True,
+                },
+                {
+                    "task_id": "opt_exact",
+                    "verifier_id": "exact_match.v1",
+                    "reference": "ok",
+                    "required": False,
+                },
+            ],
+        },
+        answer=json.dumps({"req_fields": {"a": "1", "b": "WRONG"}, "opt_exact": "ok"}),
+    )
+    assert mat_grade.graded is True
+    assert mat_grade.passed is False
+
+    # P2-8: all-optional multi-task with score 0 MUST FAIL in both paths
+    all_opt_tasks = [
+        {
+            "task_id": "opt_1",
+            "verifier_id": "exact_match.v1",
+            "expected": "YES",
+            "required": False,
+        }
+    ]
+    dec_opt = grade_multi_task(all_opt_tasks, {"opt_1": "NO"})
+    assert dec_opt.status is Status.FAILED
+    mat_opt = grade_materialized_response(
+        {"scenario_key": "mt_opt", "verifier_id": "exact_match.v1"},
+        {
+            "verifier_id": "exact_match.v1",
+            "tasks": [
+                {
+                    "task_id": "opt_1",
+                    "verifier_id": "exact_match.v1",
+                    "reference": "YES",
+                    "required": False,
+                }
+            ],
+        },
+        answer=json.dumps({"opt_1": "NO"}),
+    )
+    assert mat_opt.passed is False
+
+
+def test_p1_5_and_p2_6_hindi_devanagari_same_script_and_asr_normalization() -> None:
+    """P1-5: Same-script Devanagari contrasts must never collapse; cross-script Hinglish still works.
+    P2-6: Thousands commas, negative signs, and o'clock times normalize cleanly."""
+    from fi.alk.harness.corpora.verdict import asr_verifier, normalize_asr_text
+    from fi.alk.harness.terminal_verdict import Status
+
+    # P1-5: Same-script Hindi vowel-length & retroflex/dental contrasts MUST NOT match!
+    for wrong, ref in (("दीन", "दिन"), ("टाल", "ताल"), ("डाल", "दाल"), ("बाण", "बान")):
+        assert normalize_asr_text(wrong) != normalize_asr_text(ref)
+        dec = asr_verifier(
+            PredictionRecord(
+                task="p1_5.deva",
+                family="transcription",
+                language="hi",
+                script="Deva",
+                answer=wrong,
+                kind="text",
+                reference=ref,
+            )
+        )
+        assert dec.status is Status.FAILED
+        assert (dec.score or 0.0) < 1.0
+
+    # Same-script exact Devanagari match STILL passes with 1.0!
+    dec_same_ok = asr_verifier(
+        PredictionRecord(
+            task="p1_5.deva.ok",
+            family="transcription",
+            language="hi",
+            script="Deva",
+            answer="दिन",
+            kind="text",
+            reference="दिन",
+        )
+    )
+    assert dec_same_ok.status is Status.PASSED
+    assert dec_same_ok.score == pytest.approx(1.0)
+
+    # Cross-script Devanagari <-> Romanized Hinglish STILL passes with 1.0!
+    dec_cross = asr_verifier(
+        PredictionRecord(
+            task="p1_5.cross",
+            family="transcription",
+            language="hi_in",
+            script="Deva",
+            answer="Mera order abhi tak deliver nahi hua",
+            kind="text",
+            reference="मेरा order अभी तक deliver नहीं हुआ",
+        )
+    )
+    assert dec_cross.status is Status.PASSED
+    assert dec_cross.score == pytest.approx(1.0)
+
+    # P2-6: non-thousands commas, negative signs, and bare o'clock times
+    assert normalize_asr_text("10,20") == "10 20"
+    assert normalize_asr_text("10,20") != "1020"
+    assert normalize_asr_text("₹1,25,000") == "125000"
+    assert normalize_asr_text("-5") == "-5"
+    assert normalize_asr_text("-5") != normalize_asr_text("5")
+    assert normalize_asr_text("9:00") == normalize_asr_text("nine")
+
+
+def test_p2_7_p2_10_p2_11_table_qa_non_leak_critical_typos_and_spoken_codes() -> None:
+    """P2-10: table_qa labels cells by index (no row-label leak).
+    P2-11: misspelled critical_fields errors loudly.
+    P2-7: alphanumeric codes reject digit-only matches; +91 phone prefix accepted."""
+    import json
+
+    from fi.alk.harness.corpora._verdict_speech import spoken_entities_verifier
+    from fi.alk.harness.corpora._verdict_vqa import table_qa_verifier
+    from fi.alk.harness.corpora.verdict import (
+        document_fields_verifier,
+        document_fields_with_damage_verifier,
+    )
+    from fi.alk.harness.terminal_verdict import Status
+
+    # P2-10: table_qa must NOT expose sensitive row labels in details even on invalid JSON
+    dec_table = table_qa_verifier(
+        PredictionRecord(
+            task="p2_10.table",
+            family="table_qa",
+            language="en",
+            script="Latn",
+            answer="not json at all",
+            kind="table",
+            reference=[
+                {"Patient": "SECRET_PATIENT_ALPHA", "Dosage": "25mg"},
+                {"Patient": "SECRET_PATIENT_BETA", "Dosage": "50mg"},
+            ],
+        )
+    )
+    assert dec_table.status is Status.FAILED
+    blob = json.dumps(dec_table.provenance or {})
+    assert "SECRET_PATIENT_ALPHA" not in blob
+    assert "SECRET_PATIENT_BETA" not in blob
+    assert "row_0::col_0" in blob
+
+    # P2-11: misspelled critical_fields returns ERRORED across all 3 structured verifiers
+    for verifier_fn in (
+        document_fields_verifier,
+        document_fields_with_damage_verifier,
+        spoken_entities_verifier,
+    ):
+        dec_typo = verifier_fn(
+            PredictionRecord(
+                task="p2_11.typo",
+                family="document_fields",
+                language="en",
+                script="Latn",
+                answer=json.dumps({"total": "100"}),
+                kind="fields",
+                reference={"total": "100"},
+                metadata={"critical_fields": ["totla_typo"]},
+            )
+        )
+        assert dec_typo.status is Status.ERRORED
+
+    # P2-7: alphanumeric code must NOT match digits-only answer; +91 phone prefix matches 10-digit ref
+    dec_code_bad = spoken_entities_verifier(
+        PredictionRecord(
+            task="p2_7.code",
+            family="spoken_entities",
+            language="en-IN",
+            script="Latn",
+            answer=json.dumps({"account_code": "7 9"}),
+            kind="fields",
+            reference={"account_code": "AB7C9"},
+        )
+    )
+    assert dec_code_bad.status is Status.FAILED
+
+    dec_phone_ok = spoken_entities_verifier(
+        PredictionRecord(
+            task="p2_7.phone",
+            family="spoken_entities",
+            language="en-IN",
+            script="Latn",
+            answer=json.dumps({"phone": "+91 98765 43210"}),
+            kind="fields",
+            reference={"phone": "9876543210"},
+        )
+    )
+    assert dec_phone_ok.status is Status.PASSED

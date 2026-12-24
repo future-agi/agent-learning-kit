@@ -796,11 +796,14 @@ def generate_airops_tasks(
                     f"non_optimal:anchor={anchor_sol.status},floor={floor_sol.status}",
                 )
             greedy_obj = greedy_airops_objective(task)
+            is_exact_grid = eff_step == 1
             ref = {
                 "anchor_cost": anchor_sol.objective,
                 "floor_cost": floor_sol.objective,
                 "lower_bound": anchor_sol.bound,
-                "proven_optimal": anchor_sol.proven,
+                "proven_optimal": bool(anchor_sol.proven and is_exact_grid),
+                "grid_optimal": bool(anchor_sol.proven),
+                "grid_step_min": eff_step,
                 "optimal_deps": dict(anchor_sol.deps),
                 "floor_deps": dict(floor_sol.deps),
                 "naive_cost": greedy_obj,
@@ -817,7 +820,7 @@ def generate_airops_tasks(
             task_cand, ref, _elapsed_ms, err = cand
             if ref is None:
                 return QualityGateResult.reject(err or "highs_failed")
-            if not bool(ref.get("proven_optimal")):
+            if not bool(ref.get("grid_optimal")):
                 return QualityGateResult.reject("not_proven_optimal")
             w_digest = airops_world_digest(task_cand)
             if w_digest in seen_world_digests:
@@ -846,13 +849,20 @@ def generate_airops_tasks(
         tasks_out.append(task)
         runner_pairs.append(airops_pack_entry_to_task_pair(task, reference=ref))
         tier_by_task_id[tid] = tier
-        solver_statuses["Optimal"] = solver_statuses.get("Optimal", 0) + 1
+        status_key = (
+            "Optimal"
+            if ref["proven_optimal"]
+            else f"GridOptimal(step={ref['grid_step_min']})"
+        )
+        solver_statuses[status_key] = solver_statuses.get(status_key, 0) + 1
         per_tier_timing_ms[tier].append(elapsed_ms)
         per_tier_metrics[tier].append(
             {
                 "task_id": tid,
                 "flights": len(task["flights"]),
                 "tails": len(task["tails"]),
+                "grid_step_min": int(ref["grid_step_min"]),
+                "proven_optimal": bool(ref["proven_optimal"]),
                 "optimal_objective": opt_obj,
                 "floor_objective": float(ref["floor_cost"]),
                 "greedy_objective": greedy_obj,

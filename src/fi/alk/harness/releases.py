@@ -4932,7 +4932,13 @@ def compose_bundle(
                 code_agent.get("media_input"), Mapping
             ):
                 overlay_metadata["media_input"] = dict(code_agent["media_input"])
-        (seed / "world.sql").write_text(base_seed_sql, encoding="utf-8")
+        world_sql_path = seed / "world.sql"
+        world_sql_path.write_text(base_seed_sql, encoding="utf-8")
+        if mat_config is not None:
+            # P2-5: Hybrid/materialized seed SQL carries ground-truth facts — keep owner-only
+            # (0700/0600) in the bundle so it is never world-readable by svc-agent.
+            os.chmod(seed, 0o700)
+            os.chmod(world_sql_path, 0o600)
         bundle = EnvironmentBundleV2(
             schema_version=BUNDLE_V2_SCHEMA_VERSION,
             digest=_UNSEALED,
