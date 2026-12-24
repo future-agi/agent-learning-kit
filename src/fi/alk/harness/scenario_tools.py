@@ -5982,10 +5982,10 @@ def scenario_tools(
         )
 
     def round_grid() -> dict[str, list[str]]:
-        """The grid a round is dealt on: the declared one, else the levels the person asked for, else none, which
-        deals the count alone and leaves every cell to the writers."""
-        asked = {axis: levels for axis, levels in (target.get("asked") or {}).items() if axis in CANONICAL_AXES}
-        return target.get("axes") or asked
+        """The grid a round is dealt on: the declared one. A reopened suite with none is dealt on the levels the
+        person asked for, else on no grid: the count alone, every cell left to the writers."""
+        asked = (target.get("asked") or {}) if reopened else {}
+        return target.get("axes") or {axis: levels for axis, levels in asked.items() if axis in CANONICAL_AXES}
 
     def needs_a_round() -> bool:
         """Whether what is left to write is more than one writer's share, with a grid to deal or a reopened suite,
@@ -6665,6 +6665,19 @@ def scenario_tools(
                 "variations is not taken: this session has a fixed target and cannot switch to "
                 "targeted variations mode."
             )
+        why = " ".join(str(args.get("cannot_widen") or "").split())
+        if why:
+            # Decided before anything changes: the reason stands only where the declared grid is short of the count.
+            plan = {axis: list(levels) for axis, levels in (target.get("axes") or {}).items()}
+            for axis, levels in (args.get("axes") or {}).items():
+                if isinstance(levels, list):
+                    plan[str(axis).strip()] = list(dict.fromkeys([*plan.get(str(axis).strip(), []), *map(str, levels)]))
+            holds = suite_capacity(plan)
+            if want_variations or not holds or (count if can_grow else wanted) <= holds:
+                return _err(
+                    f"cannot_widen is not taken: no declared grid holds fewer cases than {count}. Nothing "
+                    "changed; call aim_for again without it."
+                )
         target["count"] = count
         said = f"aiming for {count}. {len(kept)} written so far"
         people = str(args.get("people") or "").strip().lower()
@@ -6907,7 +6920,6 @@ def scenario_tools(
                 "bounds apply"
             )
         supports = suite_capacity(target.get("axes"))
-        why = " ".join(str(args.get("cannot_widen") or "").split())
         thin = not variations and bool(supports) and asked_count() > supports
         holds = (
             f"the plan's {_cells_in(target.get('axes'))} cells hold about {cases_per_cell()} distinct cases each, "

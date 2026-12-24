@@ -945,6 +945,21 @@ def test_a_first_suite_with_no_grid_is_never_dealt(tmp_path, monkeypatch):
     assert len(kept) == 2 and not _dealt(_text(asyncio.run(handlers["suite_progress"]({}))))
 
 
+def test_cannot_widen_with_no_grid_short_of_the_count_is_refused_and_changes_nothing(tmp_path, monkeypatch):
+    handlers, kept = _reopened(tmp_path, monkeypatch, ["t1", "t2", "t1"])
+    assert not asyncio.run(handlers["aim_for"]({"count": 303})).get("is_error")
+
+    cut = {"count": 50, "cannot_widen": "fifty is enough", "variations": True, "asked_for": {"task": ["t1"]}}
+    assert asyncio.run(handlers["aim_for"](cut)).get("is_error")
+    assert asyncio.run(handlers["aim_for"]({**cut, "count": 5, "variations": False, "axes": _grid()})).get("is_error")
+
+    # Variations stayed off, so a case still needs a deal; the count, grid and asked levels are as they were.
+    assert asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))).get("is_error")
+    assert len(kept) == 3
+    deals = _dealt(_text(asyncio.run(handlers["suite_progress"]({}))))
+    assert len(deals) == -(-300 // cases_per_writer()) and all(cells == ["any cell"] for cells in deals.values())
+
+
 def test_a_suite_within_one_writer_s_share_needs_no_deal(tmp_path, monkeypatch):
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "16")
     handlers, kept = _server(tmp_path, monkeypatch, 12, _grid(), can_grow=True)
