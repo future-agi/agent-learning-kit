@@ -1392,8 +1392,7 @@ def make_rollout_func(
             max_iters = getattr(trainer, "max_tool_calling_iterations", None)
         if max_iters is None:
             max_iters = DEFAULT_MAX_TOOL_CALLING_ITERATIONS
-        # Rollouts cut off before they ended themselves, by the episode's token budget or by the tool-turn cap: they
-        # are still graded, on the world as it stood when they were cut.
+        # Rollouts cut off by the token budget or the tool-turn cap; still graded on the world as it stood.
         clipped: set[int] = set()
         capped: set[int] = set()
         pad_id = resolve_pad_id(tokenizer)
@@ -1726,8 +1725,7 @@ def make_rollout_func(
                         last_prefix_ids[idx] = next_prompt_ids[pos]
 
                 else:
-                    # Every tool turn was used: a rollout still going has a last turn nobody read, ran or delivered
-                    # (a closing line in plain text is as unsaid as a tool call is unrun), so it was cut off.
+                    # Every tool turn was used: a rollout still going has an undelivered last turn.
                     capped = {
                         idx
                         for idx in active_idxs
@@ -1739,9 +1737,7 @@ def make_rollout_func(
             # get_reward() triggers coordinator.finish_all_and_wait(), submitting all active
             # episodes to the coordinator's ThreadPoolExecutor at once.
             rewards = [env.get_reward() for env in envs]
-            # What cut each row of this batch off, or None: returned with the batch (and so kept on `last_rollout`),
-            # since a cut-off episode's reward says where the world stood when it was cut, not that the model tried
-            # the task and failed it.
+            # What cut each row off, or None, so a cut-off episode is not read as a failed attempt.
             truncated = [
                 "max_completion_length"
                 if idx in clipped
@@ -1826,10 +1822,7 @@ def _get_grpo_trainer_class() -> type:
             self._alk_batch_inputs: list[dict[str, Any]] | None = None
             self._alk_logp_media: list[RowMedia] | None = None
             self._alk_placeholder_ids: frozenset[int] = frozenset()
-            # The newest batch a rollout produced, exactly as TRL trained on it: ``prompt_ids``, ``completion_ids``,
-            # ``logprobs``, ``env_mask`` and ``rewards`` row by row, plus each row's ``tasks`` handle. A rollout that
-            # drives the episodes itself (Path A, ``make_rollout_func``) adds ``truncated``: what cut the row's episode
-            # off, or None. A Path B batch has no such key: the hosted run ends its own episodes.
+            # The newest rollout batch as TRL trained on it; Path A (``make_rollout_func``) adds ``truncated`` per row.
             self.last_rollout: dict[str, Any] | None = None
             # Labels reach whichever side plays the episodes: the environment class (Path A) or a Path B rollout.
             label_target = (

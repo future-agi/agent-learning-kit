@@ -4,6 +4,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Mark rollouts cut off by the episode budget (`fi.alk.trainer_adapters.trl`): a rollout batch from
+  `make_rollout_func` carries `truncated`, one entry per row (`"max_completion_length"`,
+  `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward
+  functions; one warning per batch for each kind of cut-off. Grading is unchanged.
 - Preserve `python -m <module>` start commands during upload scan (`fi.alk.harness.scan_entry`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
   `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`

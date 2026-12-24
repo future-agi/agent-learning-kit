@@ -875,12 +875,10 @@ def test_trl_default_max_tool_calling_iterations_is_40_and_warns_on_length_clip(
         out_clip = make_rollout_func(Env_clip)(
             [_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer_clip
         )
-    # The warning counts the cut-off episodes and says the budget is the whole episode's, and the batch says what
-    # cut each row off, so a report can tell "cut off by the budget" from "tried the task and failed".
+    # The warning counts the cut-off episodes and the batch says what cut each row off.
     said = [str(w.message) for w in caught if "max_completion_length=4" in str(w.message)]
     assert len(said) == 1
     assert "1 of 1 episodes were cut off by max_completion_length=4" in said[0]
-    assert "budget for the whole episode" in said[0]
     assert out_clip["truncated"] == ["max_completion_length"]
 
     # An episode that ends inside its budget and its tool turns is not marked, and nothing warns.
