@@ -1668,6 +1668,20 @@ def test_p2_3_and_p2_12_media_path_confinement_and_chained_answer_mapping(tmp_pa
             },
         )
 
+    # P2-3: scenario without its own scenarios/<key> dir still cannot read another scenario's media!
+    with pytest.raises(ValueError, match="does not belong to scenario"):
+        stage_scenario_media(
+            bundle_dir,
+            work_dir,
+            "key_without_folder",
+            scenario_doc={
+                "scenario_key": "key_without_folder",
+                "media_kind": "image",
+                "media_path": "scenarios/inv_01/media.png",
+                "media_mime": "image/png",
+            },
+        )
+
     # P2-12: chained remap {amount -> total, total -> grand_total} must not lose `total`!
     chained = apply_answer_mapping(
         json.dumps({"amount": 100, "total": 118}),
@@ -1675,3 +1689,79 @@ def test_p2_3_and_p2_12_media_path_confinement_and_chained_answer_mapping(tmp_pa
     )
     parsed = json.loads(chained)
     assert parsed == {"total": 100, "grand_total": 118}
+
+
+def test_r2_p2_1_compile_check_module_preserves_reference_signature_for_checks_map_and_dual_def(
+    tmp_path: Path,
+) -> None:
+    """R2-P2-1: _compile_check_module preserves 3-arg (world, calls, reference) dispatch for
+    both CHECKS-map modules and dual-def (check + check_<slug>) modules."""
+    from fi.alk.harness.checks import run_check, takes_reference
+    from fi.alk.harness.hosted_scheduler import _compile_check_module
+    from fi.alk.harness.world.runtime import Call
+
+    class _StubWorld:
+        def state(self) -> dict[str, Any]:
+            return {"orders": [{"id": 7}]}
+
+    world = _StubWorld()
+    calls = (Call(name="book", arguments={"id": 7}, result={"ok": True}, ok=True),)
+    reference = [{"tool": "book", "arguments": {"id": 7}}]
+
+    # 1. CHECKS map with both 3-arg (reference-taking) and 2-arg checks + fallback def check
+    checks_map_file = tmp_path / "checks_map.py"
+    checks_map_file.write_text(
+        "def check(world, calls):\n"
+        "    return 'fallback should not run'\n"
+        "\n"
+        "def _ref_check(world, calls, reference):\n"
+        "    if not reference or reference[0]['arguments']['id'] != 7:\n"
+        "        return 'missing reference'\n"
+        "    return None\n"
+        "\n"
+        "def _two_arg_check(world, calls):\n"
+        "    return None if len(calls) == 1 else 'wrong calls'\n"
+        "\n"
+        "CHECKS = {\n"
+        "    'ref_goal': _ref_check,\n"
+        "    'two_arg_goal': _two_arg_check,\n"
+        "    'fallback_alias': check,\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    fn_ref = _compile_check_module(checks_map_file, goal_name="ref_goal")
+    assert takes_reference(fn_ref) is True
+    out_ref = run_check(fn_ref._alk_source, world, calls, name="ref_goal", reference=reference)
+    assert out_ref.broken is False
+    assert out_ref.held is True
+
+    fn_two = _compile_check_module(checks_map_file, goal_name="two_arg_goal")
+    out_two = run_check(fn_two._alk_source, world, calls, name="two_arg_goal", reference=reference)
+    assert out_two.broken is False
+    assert out_two.held is True
+
+    # Ensure CHECKS['fallback_alias'] pointing at original `check` still works after AST rename!
+    fn_fb = _compile_check_module(checks_map_file, goal_name="fallback_alias")
+    out_fb = run_check(fn_fb._alk_source, world, calls, name="fallback_alias", reference=reference)
+    assert out_fb.broken is False
+    assert out_fb.held is False
+    assert "fallback should not run" in out_fb.said
+
+    # 2. Dual-def file with 2-arg `def check(world, calls)` first and 3-arg `def check_ref_goal`
+    dual_def_file = tmp_path / "dual_def.py"
+    dual_def_file.write_text(
+        "def check(world, calls):\n"
+        "    return 'wrong default'\n"
+        "\n"
+        "def check_ref_goal(world, calls, reference):\n"
+        "    if not reference or reference[0]['tool'] != 'book':\n"
+        "        return 'missing reference'\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+    fn_dual = _compile_check_module(dual_def_file, goal_name="ref_goal")
+    assert takes_reference(fn_dual) is True
+    out_dual = run_check(fn_dual._alk_source, world, calls, name="ref_goal", reference=reference)
+    assert out_dual.broken is False
+    assert out_dual.held is True

@@ -572,16 +572,22 @@ def _validate_procedural_materialization_gate(
         if not isinstance(ground_truth.get("verifier_payload"), Mapping) or not ground_truth.get("verifier_payload"):
             reasons.append("missing_verifier_payload")
     elif norm_domain == "sqlfix":
-        for req_key in ("ddl_sql", "seed_sql", "buggy_sql", "oracle_sql"):
+        for req_key in ("ddl_sql", "seed_sql", "hidden_seed_sql", "buggy_sql", "oracle_sql"):
             val = ground_truth.get(req_key)
             if not isinstance(val, str) or not val.strip():
                 reasons.append(f"missing_{req_key}")
         exp_cols = ground_truth.get("expected_columns")
         exp_rows = ground_truth.get("expected_rows")
+        hidden_cols = ground_truth.get("hidden_expected_columns")
+        hidden_rows = ground_truth.get("hidden_expected_rows")
         if not isinstance(exp_cols, Sequence) or isinstance(exp_cols, (str, bytes)) or not exp_cols:
             reasons.append("invalid_expected_columns")
         if not isinstance(exp_rows, Sequence) or isinstance(exp_rows, (str, bytes)) or not exp_rows:
             reasons.append("invalid_expected_rows")
+        if not isinstance(hidden_cols, Sequence) or isinstance(hidden_cols, (str, bytes)) or not hidden_cols:
+            reasons.append("invalid_hidden_expected_columns")
+        if not isinstance(hidden_rows, Sequence) or isinstance(hidden_rows, (str, bytes)) or not hidden_rows:
+            reasons.append("invalid_hidden_expected_rows")
 
     passed = len(reasons) == 0
     return {
@@ -601,6 +607,7 @@ def materialize_task(
     *,
     seed: int,
     split: str = "train",
+    seal_secret: bytes | str | None = None,
 ) -> MaterializationResult:
     """Materialize a single certified procedural task (portsim, airops, wordle, cards, or sqlfix).
 
@@ -945,12 +952,22 @@ def materialize_task(
 
         bug_class_param = params.get("bug_class")
         order_sensitive_param = params.get("order_sensitive")
-        accept_json_rows = bool(params.get("accept_json_rows", True))
+        accept_json_rows = bool(params.get("accept_json_rows", False))
+        # P1-4: Mix fresh CSPRNG (or caller-provided) seal secret into task_seed and omit
+        # raw `seed` from public metadata so an agent cannot reconstruct the hidden seed DB.
+        eff_secret = resolve_seal_secret(seal_secret)
+        sqlfix_task_seed = derive_seed(
+            int(seed),
+            "sqlfix",
+            tier,
+            task_id,
+            seal_secret=eff_secret,
+        )
         built = build_sqlfix_task(
             task_id,
             split=eff_split,
             tier=tier,
-            task_seed=int(seed),
+            task_seed=sqlfix_task_seed,
             bug_class=str(bug_class_param) if bug_class_param is not None else None,
             order_sensitive=(
                 bool(order_sensitive_param)
@@ -966,10 +983,13 @@ def materialize_task(
             "bug_class": built["bug_class"],
             "ddl_sql": built["ddl_sql"],
             "seed_sql": built["seed_sql"],
+            "hidden_seed_sql": built["hidden_seed_sql"],
             "buggy_sql": built["buggy_sql"],
             "oracle_sql": built["oracle_sql"],
             "expected_columns": built["expected_columns"],
             "expected_rows": built["expected_rows"],
+            "hidden_expected_columns": built["hidden_expected_columns"],
+            "hidden_expected_rows": built["hidden_expected_rows"],
             "order_sensitive": built["order_sensitive"],
             "accept_json_rows": accept_json_rows,
             "buggy_baseline_score": built["buggy_baseline_score"],
@@ -979,7 +999,11 @@ def materialize_task(
         gate_results = [
             {
                 "gate": "sqlfix_oracle_verified",
-                "passed": bool(built["expected_rows"] and built["buggy_baseline_score"] < 1.0),
+                "passed": bool(
+                    built["expected_rows"]
+                    and built["hidden_expected_rows"]
+                    and built["buggy_baseline_score"] < 1.0
+                ),
                 "reason": None,
                 "metrics": {
                     "bug_class": built["bug_class"],
@@ -996,7 +1020,6 @@ def materialize_task(
             "difficulty_tier": tier,
             "bug_class": built["bug_class"],
             "order_sensitive": built["order_sensitive"],
-            "seed": int(seed),
         }
 
     else:  # cards / card_arithmetic

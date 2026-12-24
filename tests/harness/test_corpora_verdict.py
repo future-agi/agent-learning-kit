@@ -883,3 +883,144 @@ def test_p2_7_p2_10_p2_11_table_qa_non_leak_critical_typos_and_spoken_codes() ->
         )
     )
     assert dec_phone_ok.status is Status.PASSED
+
+
+def test_p1_5_and_r2_p2_4_hindi_asr_devanagari_minimal_pair_and_mixed_hinglish() -> None:
+    """P1-5: Devanagari-only prediction against multi-ref {reference, romanized_form} skips
+    Latin-only romanized_form so दीन vs दिन FAILS (0.0).
+    R2-P2-4: Mixed-script Hinglish matches both Devanagari-only and Romanized references."""
+    from fi.alk.harness.corpora.verdict import asr_verifier
+    from fi.alk.harness.terminal_verdict import Status
+
+    # P1-5: Devanagari minimal pair must FAIL even when romanized_form="din" is present!
+    dec_minimal_fail = asr_verifier(
+        PredictionRecord(
+            task="p1_5.minimal_pair",
+            family="transcription",
+            language="hi",
+            script="Deva",
+            answer="दीन",
+            kind="text",
+            reference={"reference": "दिन", "romanized_form": "din"},
+        )
+    )
+    assert dec_minimal_fail.status is Status.FAILED
+    assert dec_minimal_fail.score == pytest.approx(0.0)
+
+    # Exact Devanagari still PASSES (1.0)
+    dec_minimal_pass = asr_verifier(
+        PredictionRecord(
+            task="p1_5.minimal_pair_ok",
+            family="transcription",
+            language="hi",
+            script="Deva",
+            answer="दिन",
+            kind="text",
+            reference={"reference": "दिन", "romanized_form": "din"},
+        )
+    )
+    assert dec_minimal_pass.status is Status.PASSED
+    assert dec_minimal_pass.score == pytest.approx(1.0)
+
+    # R2-P2-4: Mixed-script Hinglish vs Devanagari-only reference -> PASS (1.0)
+    dec_mixed_deva = asr_verifier(
+        PredictionRecord(
+            task="r2_p2_4.mixed_vs_deva",
+            family="transcription",
+            language="hi",
+            script="Deva",
+            answer="mera नाम ram है",
+            kind="text",
+            reference="मेरा नाम राम है",
+        )
+    )
+    assert dec_mixed_deva.status is Status.PASSED
+    assert dec_mixed_deva.score == pytest.approx(1.0)
+
+    # R2-P2-4: Mixed-script Hinglish vs Romanized reference -> PASS (1.0)
+    dec_mixed_roman = asr_verifier(
+        PredictionRecord(
+            task="r2_p2_4.mixed_vs_roman",
+            family="transcription",
+            language="hi",
+            script="Deva",
+            answer="मेरा order अभी तक deliver नहीं हुआ",
+            kind="text",
+            reference={
+                "reference": "मेरा ऑर्डर अभी तक डिलीवर नहीं हुआ",
+                "romanized_form": "mera order abhi tak deliver nahi hua",
+            },
+        )
+    )
+    assert dec_mixed_roman.status is Status.PASSED
+    assert dec_mixed_roman.score == pytest.approx(1.0)
+
+    # R2-P2-4: Devanagari-only prediction vs mixed-script reference -> PASS (1.0)
+    dec_deva_vs_mixed = asr_verifier(
+        PredictionRecord(
+            task="r2_p2_4.deva_vs_mixed",
+            family="transcription",
+            language="hi",
+            script="Deva",
+            answer="मेरा नाम राम है",
+            kind="text",
+            reference="mera नाम ram है",
+        )
+    )
+    assert dec_deva_vs_mixed.status is Status.PASSED
+    assert dec_deva_vs_mixed.score == pytest.approx(1.0)
+
+
+def test_r2_p2_3_grade_multi_task_strips_parent_critical_and_occluded_fields() -> None:
+    """R2-P2-3: Parent critical_fields/occluded_fields must not leak into sub-tasks and cause ERRORED."""
+    from fi.alk.harness.corpora.verdict import grade_multi_task
+    from fi.alk.harness.terminal_verdict import Status
+
+    dec = grade_multi_task(
+        tasks=[
+            {
+                "task_id": "t0",
+                "verifier_id": "document_fields.v1",
+                "expected": {"a": "10", "b": "20"},
+            },
+            {
+                "task_id": "t1",
+                "verifier_id": "document_fields.v1",
+                "expected": {"c": "30", "d": "40"},
+                "critical_fields": ["c"],
+            },
+        ],
+        answers={"t0": {"a": "10", "b": "20"}, "t1": {"c": "30", "d": "40"}},
+        base_metadata={
+            "critical_fields": ["parent_only_field"],
+            "occluded_fields": ["parent_occluded"],
+            "verifier_config": {
+                "pass_threshold": 0.5,
+                "critical_fields": ["parent_only_field"],
+                "occluded_fields": ["parent_occluded"],
+            },
+        },
+    )
+    assert dec.status is Status.PASSED
+    assert dec.score == pytest.approx(1.0)
+
+    # Sub-task's OWN critical_fields ("c") is still strictly enforced!
+    dec_sub_fail = grade_multi_task(
+        tasks=[
+            {
+                "task_id": "t0",
+                "verifier_id": "document_fields.v1",
+                "expected": {"a": "10", "b": "20"},
+            },
+            {
+                "task_id": "t1",
+                "verifier_id": "document_fields.v1",
+                "expected": {"c": "30", "d": "40"},
+                "pass_threshold": 0.5,
+                "critical_fields": ["c"],
+            },
+        ],
+        answers={"t0": {"a": "10", "b": "20"}, "t1": {"c": "WRONG", "d": "40"}},
+        base_metadata={"critical_fields": ["parent_only_field"]},
+    )
+    assert dec_sub_fail.status is Status.FAILED

@@ -2792,4 +2792,126 @@ def test_g19_hosted_container_image_design_passes_chat_modality(
     assert recorded["modality"] == "chat"
 
 
+def test_p1_2_declared_partial_sub_goals_never_false_pass_when_grade_fails() -> None:
+    """P1-2: Partial declared sub-goals where matched goals hold but overall grade.passed=False
+    MUST still include the overall verifier gate so hosted decide_terminal returns FAILED."""
+    from fi.alk.harness.materialized_runner import (
+        build_materialized_verdict_parts,
+        grade_materialized_response,
+    )
+    from fi.alk.harness.terminal_verdict import Status, decide
+
+    scenario_doc = {
+        "scenario_key": "p1_2_partial_declared",
+        "verifier_id": "document_fields.v1",
+        "modality": "ocr_document",
+    }
+    gt = {
+        "verifier_id": "document_fields.v1",
+        "fields": {"a": "100", "b": "200"},
+    }
+    grade = grade_materialized_response(
+        scenario_doc,
+        gt,
+        answer=json.dumps({"a": "100", "b": "WRONG"}),
+    )
+    assert grade.graded is True
+    assert grade.passed is False
+
+    # Only field:a is declared (which held!), while undeclared field:b failed.
+    sub_goals, _ = build_materialized_verdict_parts(
+        grade,
+        declared_goals=[SimpleNamespace(name="field:a")],
+    )
+    by_name = {sg.name: sg for sg in sub_goals}
+    assert by_name["field:a"].held is True
+    assert "document_fields_v1" in by_name
+    assert by_name["document_fields_v1"].held is False
+
+    decision = decide(sub_goals)
+    assert decision.status is Status.FAILED
+
+    # If the overall default name is already declared, do not duplicate it.
+    sub_goals_explicit, _ = build_materialized_verdict_parts(
+        grade,
+        declared_goals=[
+            SimpleNamespace(name="field:a"),
+            SimpleNamespace(name="document_fields_v1"),
+        ],
+    )
+    assert [sg.name for sg in sub_goals_explicit].count("document_fields_v1") == 1
+    assert decide(sub_goals_explicit).status is Status.FAILED
+
+
+def test_r2_p2_3_multitask_strips_parent_critical_and_occluded_fields() -> None:
+    """R2-P2-3: Parent critical_fields/occluded_fields must not leak into _grade_multitask_vqa sub-tasks."""
+    from fi.alk.harness.materialized_runner import grade_materialized_response
+
+    scenario_doc = {
+        "scenario_key": "r2_p2_3_composite",
+        "verifier_id": "multimodal_composite.v1",
+        "modality": "vqa",
+        "verifier_config": {
+            "pass_threshold": 0.5,
+            "critical_fields": ["parent_only_key"],
+            "occluded_fields": ["parent_occluded_key"],
+        },
+        "metadata": {
+            "critical_fields": ["parent_only_key"],
+            "occluded_fields": ["parent_occluded_key"],
+        },
+    }
+    gt = {
+        "verifier_id": "multimodal_composite.v1",
+        "critical_fields": ["parent_only_key"],
+        "occluded_fields": ["parent_occluded_key"],
+        "verifier_config": {
+            "pass_threshold": 0.5,
+            "critical_fields": ["parent_only_key"],
+            "occluded_fields": ["parent_occluded_key"],
+        },
+        "tasks": [
+            {
+                "task_id": "part_a",
+                "verifier_id": "document_fields.v1",
+                "fields": {"alpha": "10", "beta": "20"},
+            },
+            {
+                "task_id": "part_b",
+                "verifier_id": "document_fields.v1",
+                "fields": {"gamma": "30", "delta": "40"},
+                "verifier_config": {"pass_threshold": 0.5, "critical_fields": ["gamma"]},
+            },
+        ],
+    }
+
+    g_pass = grade_materialized_response(
+        scenario_doc,
+        gt,
+        answer=json.dumps(
+            {
+                "part_a": {"alpha": "10", "beta": "20"},
+                "part_b": {"gamma": "30", "delta": "40"},
+            }
+        ),
+    )
+    assert g_pass.graded is True
+    assert g_pass.passed is True
+    assert g_pass.score == pytest.approx(1.0)
+
+    # Sub-task's own critical_fields ("gamma") is still enforced.
+    g_fail = grade_materialized_response(
+        scenario_doc,
+        gt,
+        answer=json.dumps(
+            {
+                "part_a": {"alpha": "10", "beta": "20"},
+                "part_b": {"gamma": "WRONG", "delta": "40"},
+            }
+        ),
+    )
+    assert g_fail.graded is True
+    assert g_fail.passed is False
+
+
 

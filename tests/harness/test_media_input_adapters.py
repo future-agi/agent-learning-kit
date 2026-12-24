@@ -859,7 +859,8 @@ def test_callback_adapter_single_pass_simultaneous_answer_mapping(
     )
     assert swapped == {"a": "second", "b": "first"}
 
-    # _invoke applies metadata["media_input"]["answer_mapping"] cleanly on callback output.
+    # P1-6: _invoke MUST NOT apply answer_mapping inside the adapter so the controller
+    # applies chained/cyclic answer_mapping exactly once (avoiding double-remapping).
     monkeypatch.setattr(
         callback_adapter_module,
         "CALLBACK",
@@ -876,4 +877,190 @@ def test_callback_adapter_single_pass_simultaneous_answer_mapping(
             },
         }
     )
-    assert json.loads(body["content"]) == {"total": 100, "grand_total": 118}
+    assert json.loads(body["content"]) == {"amount": 100, "total": 118}
+
+
+def test_p2_3_callback_adapter_blocks_private_and_traversal_without_allowed_root(
+    callback_adapter_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-3: Containment blocks .., /private/, bundle/private/, and mixed-case Private/
+    even when neither ALK_MEDIA_ALLOWED_ROOT nor ALK_INPUTS_ROOT is set."""
+    monkeypatch.delenv("ALK_MEDIA_ALLOWED_ROOT", raising=False)
+    monkeypatch.delenv("ALK_INPUTS_ROOT", raising=False)
+
+    def path_cb(media_path: str) -> str:
+        return media_path
+
+    for unsafe_path in (
+        "/work/inputs/inv1/../../etc/passwd",
+        "../private/ground_truth/inv1.json",
+        "/private/ground_truth/inv1.json",
+        "/work/bundle/private/ground_truth/inv1.json",
+        "private/ground_truth/inv1.json",
+        "/work/Private/ground_truth/inv1.json",
+    ):
+        payload = {
+            "thread_id": "t-unsafe",
+            "messages": [{"role": "user", "content": "read"}],
+            "metadata": {"media": [{"path": unsafe_path, "mime": "image/png"}]},
+        }
+        with pytest.raises(ValueError, match="unsafe media_path"):
+            callback_adapter_module._call_with_introspection(path_cb, payload)
+
+
+def test_p1_6_bundle_author_emits_media_input_env_and_hosted_chat_target_passes_file_path(
+    tmp_path: Path,
+) -> None:
+    """P1-6: Production-shaped test proving bundle_author_v2 emits ALK_MEDIA_INPUT_JSON
+    into callback process env, predict(image_path) receives the file path (not prompt text),
+    HostedChatTarget forwards contract.media_input, and answer_mapping is applied ONCE
+    controller-side."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_author_v2 import resolve_environment_plan
+    from fi.alk.harness.bundle_v2 import SourceProcess
+    from fi.alk.harness.chat_call_runner import HostedChatTarget
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.materialized_runner import apply_answer_mapping
+
+    repo = tmp_path / "ocr_repo"
+    repo.mkdir()
+    (repo / "agent.py").write_text(
+        "import json\n"
+        "def predict(image_path: str) -> str:\n"
+        "    return json.dumps({'seen_arg': image_path, 'amount': 100, 'total': 118})\n",
+        encoding="utf-8",
+    )
+
+    binding = {
+        "entry": "agent:predict",
+        "mode": "file_path",
+        "path_param": "image_path",
+        "answer_mapping": {"amount": "total", "total": "grand_total"},
+    }
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-p1-6",
+            "run_id": "run-p1-6",
+            "execution": "hosted",
+            "runtime": {"isolation": "dedicated_vm"},
+            "source": {
+                "kind": "github",
+                "repository": "example/ocr_repo",
+                "visibility": "public",
+                "commit_sha": "a" * 40,
+            },
+            "agent": {"connector": "auto"},
+        }
+    )
+    plan = resolve_environment_plan(
+        repo,
+        job,
+        contract_modality="chat",
+        contract_interface_kind="callable",
+        contract_runtime={
+            "language": "python",
+            "interface": {"kind": "callable", "entrypoint": "agent:predict"},
+        },
+        contract_media_input=binding,
+    )
+    control_proc = next(
+        p for p in plan.processes if isinstance(p, SourceProcess) and p.name == plan.control_service
+    )
+    assert control_proc.environment["ALK_CALLBACK_ENTRYPOINT"] == "agent:predict"
+    assert "ALK_MEDIA_INPUT_JSON" in control_proc.environment
+    assert json.loads(control_proc.environment["ALK_MEDIA_INPUT_JSON"]) == binding
+
+    # Launch real callback_http_adapter subprocess using ONLY the planned env (no monkeypatch.setenv!)
+    script = tmp_path / "adapter.py"
+    script.write_text(_callback_adapter_source(), encoding="utf-8")
+    port = _free_port()
+    proc_env = {
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("ALK_MEDIA_") and k != "ALK_CONTRACT_PATH"
+        },
+        "PORT": str(port),
+        "ALK_CALLBACK_ENTRYPOINT": control_proc.environment["ALK_CALLBACK_ENTRYPOINT"],
+        "ALK_MEDIA_INPUT_JSON": control_proc.environment["ALK_MEDIA_INPUT_JSON"],
+        "PYTHONPATH": os.pathsep.join([str(repo), os.environ.get("PYTHONPATH", "")]),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, str(script)],
+        env=proc_env,
+        stderr=subprocess.PIPE,
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                urllib.request.urlopen(f"{base}/health", timeout=1)
+                break
+            except OSError:
+                if proc.poll() is not None:
+                    pytest.fail(proc.stderr.read().decode())
+                time.sleep(0.1)
+
+        # Send a production-shaped multimodal payload (metadata has ONLY `media`, no `media_input`).
+        payload = _multimodal_image_payload()
+        req = urllib.request.Request(
+            f"{base}/invoke",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            assert resp.status == 200
+            body = json.loads(resp.read().decode("utf-8"))
+
+        # Adapter passed the file path (not prompt text) and left answer_mapping un-applied!
+        raw_out = json.loads(body["content"])
+        assert raw_out == {
+            "seen_arg": "/work/inputs/inv1/media.png",
+            "amount": 100,
+            "total": 118,
+        }
+
+        # Controller applies answer_mapping ONCE -> exact single-pass chained remap!
+        mapped = json.loads(apply_answer_mapping(body["content"], binding["answer_mapping"]))
+        assert mapped == {
+            "seen_arg": "/work/inputs/inv1/media.png",
+            "total": 100,
+            "grand_total": 118,
+        }
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+    # Also verify HostedChatTarget forwards contract.media_input in turn metadata.
+    captured_inputs: list[Any] = []
+
+    class _FakeWrapper:
+        async def call(self, agent_input: Any) -> Any:
+            captured_inputs.append(agent_input)
+            return SimpleNamespace(content="ok", tool_calls=[], metadata={})
+
+    contract = AgentContract(agent="ocr_cb", modality="chat", media_input=binding)
+    target = HostedChatTarget(
+        wrapper=_FakeWrapper(),
+        contract=contract,
+        world=SimpleNamespace(calls=[]),  # type: ignore[arg-type]
+        scenario_key="inv1",
+        scenario_id="sc-inv1",
+        first_turn_media={
+            "content": [
+                {"type": "text", "text": "Extract invoice"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+            "media": [{"path": "/work/inputs/inv1/media.png", "mime": "image/png"}],
+        },
+    )
+    asyncio.run(target.say("Extract invoice"))
+    assert len(captured_inputs) == 1
+    assert captured_inputs[0].metadata["media_input"] == binding
+    assert captured_inputs[0].metadata["media"][0]["path"] == "/work/inputs/inv1/media.png"

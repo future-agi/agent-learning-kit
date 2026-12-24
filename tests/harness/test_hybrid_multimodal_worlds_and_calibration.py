@@ -1179,6 +1179,7 @@ def test_ap_hybrid_e2e_hosted_vs_code_agent_identical_subgoals_and_mixed_verdict
         "field:gstin",
         "field:grand_total",
         "field:po_number",
+        "document_fields_v1",
         "state:discrepancy_flagged",
         "state:invoice_posted_once",
         "calls:check_gstin_before_post",

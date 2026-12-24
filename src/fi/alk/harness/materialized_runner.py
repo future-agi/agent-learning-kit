@@ -262,7 +262,7 @@ def stage_scenario_media(
         resolved_src.relative_to(scenarios_root)
     except (OSError, ValueError) as exc:
         raise ValueError(f"unsafe media_path outside scenarios/: {media_path!r}") from exc
-    if (root / "scenarios" / source_key).is_dir() and rel.parts[1] != source_key:
+    if len(rel.parts) < 3 or rel.parts[1] != source_key:
         raise ValueError(
             f"unsafe media_path {media_path!r} does not belong to scenario {source_key!r}"
         )
@@ -508,7 +508,9 @@ def build_materialized_verdict_parts(
     matched_check_names: set[str] = set()
     if goals_list:
         assembled: list[SubGoalResult] = []
+        declared_names: set[str] = set()
         for goal in goals_list:
+            declared_names.add(goal.name)
             matched_check = _match_check_for_goal(goal.name, grade.checks)
             if matched_check is not None:
                 matched_check_names.add(matched_check.name)
@@ -531,6 +533,18 @@ def build_materialized_verdict_parts(
                         evidence=("overall",),
                     )
                 )
+        # P1-2: Always include the overall verifier sub-goal unless already declared, so
+        # partial declared goals where `grade.passed=False` can never produce a hosted PASS.
+        if default_name not in declared_names:
+            assembled.append(
+                SubGoalResult(
+                    name=default_name,
+                    held=grade.passed,
+                    reason=grade.reason,
+                    judged=False,
+                    evidence=evidence,
+                )
+            )
         sub_goals = tuple(assembled)
     else:
         # P1-2: Keep ONLY the overall verifier sub-goal in `sub_goals` when no per-check
@@ -669,7 +683,7 @@ def _build_multimodal_user_content(
         except (OSError, ValueError) as exc:
             raise ValueError(f"unsafe media_path outside scenarios/: {media_path!r}") from exc
         sc_key = str(scenario_doc.get("scenario_key") or scenario_doc.get("key") or "").strip()
-        if sc_key and (bundle_dir / "scenarios" / sc_key).is_dir() and rel.parts[1] != sc_key:
+        if sc_key and (len(rel.parts) < 3 or rel.parts[1] != sc_key):
             raise ValueError(
                 f"unsafe media_path {media_path!r} does not belong to scenario {sc_key!r}"
             )
@@ -1437,13 +1451,19 @@ def _grade_multitask_vqa(
         sub_gt: dict[str, Any] = {
             k: v for k, v in task.items() if k != "tasks"
         }
-        for inherited_key in ("field_types", "occluded_fields"):
+        for inherited_key in ("field_types",):
             if inherited_key not in sub_gt and inherited_key in ground_truth:
                 sub_gt[inherited_key] = ground_truth[inherited_key]
+        _non_inherited_subtask_keys = frozenset(
+            {"pass_threshold", "critical_fields", "occluded_fields"}
+        )
         if parent_cfg:
-            # P1-3: Never leak parent `pass_threshold` into individual sub-tasks.
+            # P1-3 / R2-P2-3: Never leak parent `pass_threshold`, `critical_fields`,
+            # or `occluded_fields` into individual sub-tasks.
             merged_sub_cfg = {
-                k: v for k, v in parent_cfg.items() if k != "pass_threshold"
+                k: v
+                for k, v in parent_cfg.items()
+                if k not in _non_inherited_subtask_keys
             }
             if isinstance(task.get("verifier_config"), Mapping):
                 merged_sub_cfg.update(
@@ -1461,24 +1481,25 @@ def _grade_multitask_vqa(
             sub_gt["fields"] = dict(task["reference"])
 
         sub_scenario_doc = dict(scenario_doc)
-        sub_scenario_doc.pop("pass_threshold", None)
+        for _strip_key in _non_inherited_subtask_keys:
+            sub_scenario_doc.pop(_strip_key, None)
         if isinstance(sub_scenario_doc.get("verifier_config"), Mapping):
             sub_scenario_doc["verifier_config"] = {
                 k: v
                 for k, v in sub_scenario_doc["verifier_config"].items()
-                if k != "pass_threshold"
+                if k not in _non_inherited_subtask_keys
             }
         if isinstance(sub_scenario_doc.get("metadata"), Mapping):
             cleaned_meta = {
                 k: v
                 for k, v in sub_scenario_doc["metadata"].items()
-                if k != "pass_threshold"
+                if k not in _non_inherited_subtask_keys
             }
             if isinstance(cleaned_meta.get("verifier_config"), Mapping):
                 cleaned_meta["verifier_config"] = {
                     k: v
                     for k, v in cleaned_meta["verifier_config"].items()
-                    if k != "pass_threshold"
+                    if k not in _non_inherited_subtask_keys
                 }
             sub_scenario_doc["metadata"] = cleaned_meta
         sub_scenario_doc["verifier_id"] = sub_verifier_id

@@ -7342,6 +7342,7 @@ def resolve_environment_plan(
     contract_interface_kind: str | None = None,
     contract_runtime: dict[str, Any] | None = None,
     contract_model: Any = None,
+    contract_media_input: Mapping[str, Any] | None = None,
     runtime_dependencies: list[dict[str, Any]] | None = None,
     tool_entrypoints: list[dict[str, Any]] | None = None,
     dependencies: list[dict[str, Any]] | None = None,
@@ -8288,6 +8289,21 @@ def resolve_environment_plan(
                     "ALK_CALLBACK_ENTRYPOINT": callback_entrypoint,
                 }
             )
+            media_input_binding = (
+                dict(contract_media_input)
+                if isinstance(contract_media_input, Mapping) and contract_media_input
+                else (
+                    dict(contract_runtime["media_input"])
+                    if isinstance(contract_runtime, Mapping)
+                    and isinstance(contract_runtime.get("media_input"), Mapping)
+                    and contract_runtime["media_input"]
+                    else None
+                )
+            )
+            if media_input_binding:
+                environment["ALK_MEDIA_INPUT_JSON"] = json.dumps(
+                    media_input_binding, sort_keys=True, ensure_ascii=False
+                )
         if js_runtime and not (
             is_http_runtime
             or is_command_adapter
@@ -10158,6 +10174,9 @@ def _author_bundle_v2_impl(
         contract_interface_kind=contract_interface_kind,
         contract_runtime=(runtime if isinstance(runtime, dict) else None),
         contract_model=contract_body.get("model"),
+        contract_media_input=contract_body.get("media_input")
+        if isinstance(contract_body.get("media_input"), Mapping)
+        else None,
         runtime_dependencies=contract_body.get("runtime_dependencies"),
         tool_entrypoints=contract_body.get("tool_entrypoints"),
         dependencies=contract_body.get("dependencies"),

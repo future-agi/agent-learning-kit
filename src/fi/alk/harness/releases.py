@@ -3390,6 +3390,9 @@ def _code_agent_process(
                     (runtime.get("interface") or {}).get("kind") or ""
                 ),
                 contract_runtime=contract_runtime,
+                contract_media_input=code_agent.get("media_input")
+                if isinstance(code_agent.get("media_input"), Mapping)
+                else None,
                 runtime_dependencies=code_agent.get("runtime_dependencies"),
                 tool_entrypoints=entrypoints,
                 dependencies=code_agent.get("dependencies"),

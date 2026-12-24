@@ -157,47 +157,73 @@ def _compile_check_module(
                 if isinstance(node.target, ast.Name) and node.target.id == "CHECKS":
                     has_checks_map = True
 
-        if has_checks_map:
-            fallback_bind = (
-                "_alk_fallback_check = check\n"
-                if check_fn_node is not None
-                else "_alk_fallback_check = None\n"
-            )
-            named_bind = (
-                f"_alk_named_check = {named_fn_name}\n"
-                if named_fn_node is not None
-                else "_alk_named_check = None\n"
-            )
-            err_msg = f"{path}: check module defines no callable check for {goal_name!r}"
-            shim = (
-                f"\n{fallback_bind}{named_bind}"
-                "def check(*_alk_args, **_alk_kwargs):\n"
-                f"    _alk_fn = CHECKS.get({goal_name!r}) if isinstance(CHECKS, dict) else None\n"
-                "    if callable(_alk_fn):\n"
-                "        return _alk_fn(*_alk_args, **_alk_kwargs)\n"
-                "    if callable(_alk_named_check):\n"
-                "        return _alk_named_check(*_alk_args, **_alk_kwargs)\n"
-                "    if callable(_alk_fallback_check):\n"
-                "        return _alk_fallback_check(*_alk_args, **_alk_kwargs)\n"
-                f"    raise ValueError({err_msg!r})\n"
-            )
-            effective_source = source.rstrip() + "\n" + shim
-        elif named_fn_node is not None:
-            n_args = len(named_fn_node.args.args)
-            is_async = isinstance(named_fn_node, ast.AsyncFunctionDef)
-            kw = "async def" if is_async else "def"
-            await_kw = "await " if is_async else ""
-            if n_args >= 3:
-                shim = (
-                    f"\n{kw} check(world, calls, reference):\n"
-                    f"    return {await_kw}{named_fn_name}(world, calls, reference)\n"
+        if has_checks_map or named_fn_node is not None:
+            # R2-P2-1: Rename any pre-existing top-level `def check` in the AST so
+            # `_source_takes_reference` inspects ONLY the shim's signature, while still
+            # keeping `check` bound as a variable for modules doing `CHECKS = {"g": check}`.
+            if check_fn_node is not None:
+                check_idx = tree.body.index(check_fn_node)
+                check_fn_node.name = "_alk_fallback_check"
+                alias_stmt = ast.Assign(
+                    targets=[ast.Name(id="check", ctx=ast.Store())],
+                    value=ast.Name(id="_alk_fallback_check", ctx=ast.Load()),
                 )
+                ast.fix_missing_locations(alias_stmt)
+                tree.body.insert(check_idx + 1, alias_stmt)
+                base_source = ast.unparse(tree)
             else:
-                shim = (
-                    f"\n{kw} check(world, calls):\n"
-                    f"    return {await_kw}{named_fn_name}(world, calls)\n"
+                base_source = source
+
+            if has_checks_map:
+                fallback_bind = (
+                    ""
+                    if check_fn_node is not None
+                    else "_alk_fallback_check = None\n"
                 )
-            effective_source = source.rstrip() + "\n" + shim
+                named_bind = (
+                    f"_alk_named_check = {named_fn_name}\n"
+                    if named_fn_node is not None
+                    else "_alk_named_check = None\n"
+                )
+                err_msg = f"{path}: check module defines no callable check for {goal_name!r}"
+                shim = (
+                    f"\n{fallback_bind}{named_bind}"
+                    "def check(world, calls, reference=()):\n"
+                    "    import inspect as _alk_inspect\n"
+                    f"    _alk_fn = CHECKS.get({goal_name!r}) if isinstance(CHECKS, dict) else None\n"
+                    "    if not callable(_alk_fn):\n"
+                    "        _alk_fn = _alk_named_check if callable(_alk_named_check) else _alk_fallback_check\n"
+                    "    if not callable(_alk_fn):\n"
+                    f"        raise ValueError({err_msg!r})\n"
+                    "    try:\n"
+                    "        _alk_params = list(_alk_inspect.signature(_alk_fn).parameters.values())\n"
+                    "        _alk_wants_ref = len(_alk_params) >= 3 or any(\n"
+                    "            _p.kind == _alk_inspect.Parameter.VAR_POSITIONAL for _p in _alk_params\n"
+                    "        )\n"
+                    "    except (TypeError, ValueError):\n"
+                    "        _alk_wants_ref = False\n"
+                    "    if _alk_wants_ref:\n"
+                    "        return _alk_fn(world, calls, reference)\n"
+                    "    return _alk_fn(world, calls)\n"
+                )
+                effective_source = base_source.rstrip() + "\n" + shim
+            elif named_fn_node is not None:
+                n_args = len(named_fn_node.args.args)
+                wants_ref = n_args >= 3 or named_fn_node.args.vararg is not None
+                is_async = isinstance(named_fn_node, ast.AsyncFunctionDef)
+                kw = "async def" if is_async else "def"
+                await_kw = "await " if is_async else ""
+                if wants_ref:
+                    shim = (
+                        f"\n{kw} check(world, calls, reference=()):\n"
+                        f"    return {await_kw}{named_fn_name}(world, calls, reference)\n"
+                    )
+                else:
+                    shim = (
+                        f"\n{kw} check(world, calls):\n"
+                        f"    return {await_kw}{named_fn_name}(world, calls)\n"
+                    )
+                effective_source = base_source.rstrip() + "\n" + shim
 
     return _compile_entry(
         effective_source,

@@ -971,3 +971,74 @@ def test_p2_9_sqlfix_blob_json_safety_and_sqlite_length_limit() -> None:
     assert dec_big.status is Status.FAILED
     assert dec_big.score == pytest.approx(0.0)
     assert (dec_big.provenance or {}).get("details", {}).get("status_code") == "sql_limit_exceeded"
+
+
+def test_p1_4_sqlfix_materialize_task_factory_path_enforces_hidden_seed_and_rejects_json_rows() -> None:
+    """P1-4: materialize_task(sqlfix) defaults accept_json_rows=False, embeds hidden_seed_sql,
+    omits raw seed from public metadata, and rejects JSON rows and hardcoded literal SELECTs."""
+    from fi.alk.harness.materialized_runner import grade_materialized_response
+
+    mat = materialize_task(
+        {
+            "domain": "sqlfix",
+            "difficulty_tier": "medium",
+            "parameters": {"bug_class": "join_fanout"},
+        },
+        seed=99,
+        split="test",
+    )
+    gt = mat.ground_truth
+    assert gt["accept_json_rows"] is False
+    assert isinstance(gt.get("hidden_seed_sql"), str) and gt["hidden_seed_sql"].strip()
+    assert gt["hidden_expected_columns"] == gt["expected_columns"]
+    assert gt["hidden_expected_rows"] != gt["expected_rows"]
+    assert "seed" not in mat.metadata
+
+    # Without an explicit seal_secret, factory materialization mixes fresh CSPRNG entropy so
+    # an agent cannot reconstruct the hidden seed from the public base seed.
+    unsealed = build_sqlfix_task("probe", split="test", tier="medium", task_seed=99, bug_class="join_fanout")
+    assert gt["hidden_seed_sql"] != unsealed["hidden_seed_sql"]
+
+    scenario_doc = {
+        "scenario_key": mat.metadata["task_id"],
+        "verifier_id": mat.verifier_id,
+        "modality": "procedural_sim",
+        "domain": "sqlfix",
+    }
+
+    # 1. Submitting JSON rows MUST FAIL (0.0)
+    json_answer = json.dumps({"columns": gt["expected_columns"], "rows": gt["expected_rows"]})
+    g_json = grade_materialized_response(scenario_doc, gt, answer=json_answer)
+    assert g_json.graded is True
+    assert g_json.passed is False
+    assert g_json.score == pytest.approx(0.0)
+
+    # 2. Submitting a hardcoded literal SELECT matching only the public seed MUST FAIL (0.0)
+    cols = gt["expected_columns"]
+    union_parts: list[str] = []
+    for row in gt["expected_rows"]:
+        lits = []
+        for col, val in zip(cols, row, strict=True):
+            if val is None:
+                lit = "NULL"
+            elif isinstance(val, (int, float)):
+                lit = repr(val)
+            else:
+                lit = "'" + str(val).replace("'", "''") + "'"
+            lits.append(f"{lit} AS {col}")
+        union_parts.append("SELECT " + ", ".join(lits))
+    hardcoded_sql = " UNION ALL ".join(union_parts)
+    g_lit = grade_materialized_response(
+        scenario_doc, gt, answer=f"```sql\n{hardcoded_sql}\n```"
+    )
+    assert g_lit.graded is True
+    assert g_lit.passed is False
+    assert g_lit.score == pytest.approx(0.0)
+
+    # 3. Submitting the real SQL fix PASSES (1.0)
+    g_oracle = grade_materialized_response(
+        scenario_doc, gt, answer=f"```sql\n{gt['oracle_sql']}\n```"
+    )
+    assert g_oracle.graded is True
+    assert g_oracle.passed is True
+    assert g_oracle.score == pytest.approx(1.0)

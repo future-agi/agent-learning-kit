@@ -57,8 +57,16 @@ _MEDIA_INPUT_MODES = frozenset(("content_parts", "file_path", "both", "cli_arg")
 
 def _has_private_segment(parts: tuple[str, ...]) -> bool:
     """Return True if ``parts`` contains a ``private`` directory outside macOS ``/private/{var,tmp}``."""
-    start = 3 if len(parts) >= 3 and parts[0] == "/" and parts[1] == "private" and parts[2] in ("var", "tmp") else 0
-    return any(part == "private" for part in parts[start:])
+    start = (
+        3
+        if sys.platform == "darwin"
+        and len(parts) >= 3
+        and parts[0] == "/"
+        and parts[1].lower() == "private"
+        and parts[2].lower() in ("var", "tmp")
+        else 0
+    )
+    return any(part.lower() == "private" for part in parts[start:])
 
 
 def _allowed_media_roots() -> tuple[Path, ...]:
@@ -1506,15 +1514,13 @@ def _run_on_loop(coro: Any) -> Any:
 
 
 def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
-    _, _, answer_mapping = _resolve_media_input_config(payload)
+    # P1-6: Answer mapping is applied exclusively on the controller side (hosted_scheduler)
+    # so chained/cyclic answer_mapping definitions are never double-applied here.
     try:
         result = _call_with_introspection(CALLBACK, payload)
     except RuntimeError as exc:
         if "no running event loop" in str(exc).lower():
-            body = _json_body(_run_on_loop(_guarded(_invoke_in_loop(payload))))
-            if answer_mapping and isinstance(body.get("content"), str) and body["content"].strip():
-                body["content"] = apply_answer_mapping(body["content"], answer_mapping)
-            return body
+            return _json_body(_run_on_loop(_guarded(_invoke_in_loop(payload))))
         raise
     if inspect.isasyncgen(result):
         result = _run_on_loop(_guarded(_drain_async_gen(result)))
@@ -1525,10 +1531,7 @@ def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
         for item in result:
             last = item
         result = last
-    body = _json_body(result)
-    if answer_mapping and isinstance(body.get("content"), str) and body["content"].strip():
-        body["content"] = apply_answer_mapping(body["content"], answer_mapping)
-    return body
+    return _json_body(result)
 
 
 class Handler(BaseHTTPRequestHandler):

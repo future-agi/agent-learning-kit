@@ -1006,6 +1006,24 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
 
     pred_has_deva = _has_devanagari(raw_pred)
     pred_has_latin = _has_latin(raw_pred)
+    pred_is_deva_only = pred_has_deva and not pred_has_latin
+    pred_is_latin_only = pred_has_latin and not pred_has_deva
+    pred_is_mixed = pred_has_deva and pred_has_latin
+    any_ref_has_deva = any(_has_devanagari(cand_ref) for cand_ref, _, _ in normalized_refs)
+    # P1-5: When the prediction is Devanagari-only and at least one Devanagari reference
+    # exists, skip Latin-only references (e.g. `romanized_form`) so lossy cross-script
+    # transliteration cannot bypass Devanagari vowel/minimal-pair distinctions (दीन vs दिन).
+    if pred_is_deva_only and any_ref_has_deva:
+        candidate_refs = [
+            entry
+            for entry in normalized_refs
+            if not (not _has_devanagari(entry[0]) and _has_latin(entry[0]))
+        ]
+        if not candidate_refs:
+            candidate_refs = normalized_refs
+    else:
+        candidate_refs = normalized_refs
+
     pred_norm_native = normalize_asr_text(raw_pred, family)
     pred_tokens_native = _tokenize(pred_norm_native)
     pred_norm_translit: str | None = None
@@ -1014,15 +1032,20 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
     best_err = float("inf")
     best_exact = False
     best_reward = -1.0
-    for cand_ref, ref_norm_native, ref_tokens_native in normalized_refs:
+    for cand_ref, ref_norm_native, ref_tokens_native in candidate_refs:
         ref_has_deva = _has_devanagari(cand_ref)
         ref_has_latin = _has_latin(cand_ref)
-        cross_script = (
-            family == "transcription"
-            and (
-                (pred_has_deva and not ref_has_deva and ref_has_latin)
-                or (ref_has_deva and not pred_has_deva and pred_has_latin)
-            )
+        ref_is_deva_only = ref_has_deva and not ref_has_latin
+        ref_is_latin_only = ref_has_latin and not ref_has_deva
+        ref_is_mixed = ref_has_deva and ref_has_latin
+        # R2-P2-4: Treat mixed-script Hinglish vs Devanagari-only (as well as Devanagari
+        # vs Latin-only) as cross-script so code-switched Hinglish matches cleanly while
+        # same-script Devanagari-only comparisons remain lossless.
+        cross_script = family == "transcription" and (
+            (pred_has_deva and ref_is_latin_only)
+            or (ref_has_deva and pred_is_latin_only)
+            or (pred_is_mixed and ref_is_deva_only)
+            or (ref_is_mixed and pred_is_deva_only)
         )
         if cross_script:
             if pred_norm_translit is None or pred_tokens_translit is None:
@@ -1067,7 +1090,7 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
                 "error_rate": float(best_err),
                 "error_unit": unit,
                 "max_error_rate": float(max_err),
-                "references_evaluated": len(normalized_refs),
+                "references_evaluated": len(candidate_refs),
             }
         },
     )
@@ -2562,13 +2585,18 @@ def grade_multi_task(
     parsed_answers = _parse_multi_task_answers(answers)
     shared_meta = dict(base_metadata) if isinstance(base_metadata, Mapping) else {}
     shared_meta.pop("tasks", None)
-    # P1-3: Never leak parent `pass_threshold` into individual sub-tasks.
-    shared_meta.pop("pass_threshold", None)
+    # P1-3 / R2-P2-3: Never leak parent `pass_threshold`, `critical_fields`, or
+    # `occluded_fields` into individual sub-tasks.
+    _non_inherited_subtask_keys = frozenset(
+        {"pass_threshold", "critical_fields", "occluded_fields"}
+    )
+    for _strip_key in _non_inherited_subtask_keys:
+        shared_meta.pop(_strip_key, None)
     if isinstance(shared_meta.get("verifier_config"), Mapping):
         shared_meta["verifier_config"] = {
             k: v
             for k, v in shared_meta["verifier_config"].items()
-            if k != "pass_threshold"
+            if k not in _non_inherited_subtask_keys
         }
 
     task_summaries: list[dict[str, Any]] = []

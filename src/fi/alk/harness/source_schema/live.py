@@ -1808,6 +1808,9 @@ def _resolve_control_process(
         contract_interface_kind=contract_interface_kind,
         contract_runtime=(runtime if runtime else None),
         contract_model=contract_body.get("model"),
+        contract_media_input=contract_body.get("media_input")
+        if isinstance(contract_body.get("media_input"), Mapping)
+        else None,
         runtime_dependencies=contract_body.get("runtime_dependencies"),
         tool_entrypoints=contract_body.get("tool_entrypoints"),
         dependencies=contract_body.get("dependencies"),

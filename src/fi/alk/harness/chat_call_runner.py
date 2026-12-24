@@ -1189,6 +1189,16 @@ class HostedChatTarget:
             media_items = self._first_turn_media.get("media")
             if isinstance(media_items, list) and media_items:
                 turn_metadata["media"] = [dict(item) for item in media_items if isinstance(item, Mapping)]
+            binding_override = self._first_turn_media.get("media_input")
+            if isinstance(binding_override, Mapping) and binding_override:
+                turn_metadata["media_input"] = dict(binding_override)
+        contract_media_input = getattr(self._contract, "media_input", None)
+        if (
+            "media_input" not in turn_metadata
+            and isinstance(contract_media_input, Mapping)
+            and contract_media_input
+        ):
+            turn_metadata["media_input"] = dict(contract_media_input)
         self._messages.append({"role": "user", "content": user_content})
         for continuation in range(8):
             response = await self._wrapper.call(
