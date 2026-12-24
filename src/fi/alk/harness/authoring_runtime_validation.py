@@ -2803,6 +2803,96 @@ async def _probe_remote_cua_endpoint(
     )
 
 
+def _verify_materialized_bundle_gates(authoring: Path, bundle: Path) -> None:
+    """Certify materialized proof gates and INV-2 isolation on a sealed synthetic-modality bundle."""
+    from .bundle_author_v2 import _is_oracle_graded_authoring
+    from .contract import SYNTHETIC_MODALITIES, AgentContract, validate_contract
+    from .design.materialization import (
+        MATERIALIZATION_CONFIG,
+        has_materialized_scenarios,
+        is_materialized_scenario_dir,
+        verify_materialized_scenario_sealed,
+    )
+    from .releases import ReleaseError
+
+    contract_path = bundle / "contract.json"
+    if not contract_path.is_file():
+        contract_path = authoring / "contract.json"
+    contract: AgentContract | None = None
+    if contract_path.is_file():
+        try:
+            contract = AgentContract.model_validate_json(
+                contract_path.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            contract = None
+
+    is_synthetic_contract = bool(
+        contract is not None
+        and getattr(contract, "input_modality", None) in SYNTHETIC_MODALITIES
+    )
+    is_materialized = (
+        is_synthetic_contract
+        or _is_oracle_graded_authoring(authoring)
+        or _is_oracle_graded_authoring(bundle)
+        or has_materialized_scenarios(bundle)
+    )
+    if not is_materialized:
+        return
+
+    if contract is not None and getattr(contract, "media_input", None) is not None:
+        media_problems = [
+            p for p in validate_contract(contract) if p.startswith("media_input:")
+        ]
+        if media_problems:
+            raise RuntimeValidationError(
+                "scenarios",
+                "Invalid media_input binding on contract.json: "
+                + "; ".join(media_problems),
+            )
+
+    cfg_path = bundle / MATERIALIZATION_CONFIG
+    if cfg_path.is_symlink() or not cfg_path.is_file():
+        raise RuntimeValidationError(
+            "scenarios",
+            f"Materialized synthetic-modality bundle is missing {MATERIALIZATION_CONFIG}",
+        )
+
+    scenarios_dir = bundle / "scenarios"
+    if not scenarios_dir.is_dir():
+        raise RuntimeValidationError(
+            "scenarios",
+            "Materialized bundle has no scenarios/ directory",
+        )
+    stray_gt = [
+        p.relative_to(bundle).as_posix() for p in scenarios_dir.rglob("ground_truth.json")
+    ]
+    if stray_gt:
+        raise RuntimeValidationError(
+            "scenarios",
+            f"INV-2 violation: unisolated ground_truth.json under scenarios/: {', '.join(stray_gt)}",
+        )
+
+    failures: list[str] = []
+    for scenario_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
+        if not is_materialized_scenario_dir(scenario_dir):
+            failures.append(
+                f"{scenario_dir.name}: not a materialized scenario (missing materialization_spec / ground_truth_digest)"
+            )
+            continue
+        try:
+            verify_materialized_scenario_sealed(
+                bundle, scenario_dir.name, f"scenarios/{scenario_dir.name}"
+            )
+        except ReleaseError as exc:
+            failures.append(exc.detail)
+    if failures:
+        raise RuntimeValidationError(
+            "scenarios",
+            "Materialized suite verification failed: " + "; ".join(failures[:8]),
+        )
+
+
 async def validate_once(
     job,
     source: Path,
@@ -3026,6 +3116,8 @@ async def validate_once(
                 allow_compose=(local_runtime and compose_enabled())
                 or broker_socket is not None,
             )
+            if not readiness_only:
+                _verify_materialized_bundle_gates(authoring, bundle)
             from .bundle_v2 import RuntimeKindV2
 
             if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
@@ -3663,6 +3755,9 @@ async def validate_once(
                             timeout=probe_timeout,
                             job=job,
                             runtime=runtime,
+                            bundle=bundle,
+                            work_directory=work,
+                            contract=contract,
                             **({"headers": probe_headers} if probe_headers else {}),
                         )
                         # A test message can call tools too; then ask for the rest.
@@ -3873,7 +3968,11 @@ async def validate_once(
 
                     live_proof.write_unplayed(
                         authoring,
-                        {proof_key(one): why for one in load_scenarios(authoring)},
+                        {
+                            proof_key(one): why
+                            for one in load_scenarios(authoring)
+                            if not getattr(one, "materialization_spec", None)
+                        },
                     )
             if generic:
                 await provider.reset(runtime, work_directory=work)

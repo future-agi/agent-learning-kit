@@ -322,6 +322,9 @@ async def probe_chat_ingress(
     job=None,
     runtime=None,
     headers=None,
+    bundle: Path | None = None,
+    work_directory: Path | None = None,
+    contract=None,
 ):
     from .authoring_runtime_validation import RuntimeValidationError
 
@@ -329,10 +332,52 @@ async def probe_chat_ingress(
     attempt = uuid4().hex
     key = scenario_key or (document or {}).get("scenario_key") or attempt
     persona = (document or {}).get("persona") or {}
-    opening = opening_message or (persona.get("initial_message") if isinstance(persona, dict) else None)
+    opening = opening_message or (
+        persona.get("initial_message") if isinstance(persona, dict) else None
+    )
+    if (
+        not (isinstance(opening, str) and opening.strip())
+        and isinstance(document, Mapping)
+        and document.get("materialization_spec")
+    ):
+        opening = document.get("instruction") or document.get("brief")
+    user_text = opening if isinstance(opening, str) and opening.strip() else "Hello"
+    user_content: object = user_text
+    turn_metadata: dict[str, object] = {}
+    if bundle is not None and isinstance(document, Mapping):
+        from .materialized_runner import (
+            is_materialized_bundle,
+            prepare_scenario_media_input,
+        )
+
+        if is_materialized_bundle(bundle):
+            source_key = str(
+                document.get("scenario_key") or document.get("key") or key
+            ).strip()
+            prepared_media = await asyncio.to_thread(
+                prepare_scenario_media_input,
+                bundle,
+                Path(work_directory or authoring),
+                source_key,
+                world_index=getattr(runtime, "world_index", None),
+            )
+            if prepared_media is not None:
+                raw_content = prepared_media.content
+                if isinstance(raw_content, list):
+                    non_text = [
+                        dict(part)
+                        for part in raw_content
+                        if isinstance(part, Mapping) and part.get("type") != "text"
+                    ]
+                    user_content = [{"type": "text", "text": user_text}, *non_text]
+                if prepared_media.media:
+                    turn_metadata["media"] = [dict(item) for item in prepared_media.media]
+    contract_media_input = getattr(contract, "media_input", None)
+    if isinstance(contract_media_input, Mapping) and contract_media_input:
+        turn_metadata["media_input"] = dict(contract_media_input)
     message = {
         "role": "user",
-        "content": opening if isinstance(opening, str) and opening.strip() else "Hello",
+        "content": user_content,
     }
     receipt = {
         "attempt": attempt,
@@ -369,6 +414,7 @@ async def probe_chat_ingress(
                 variables=filter_request_variables(
                     interface, doc_variables if isinstance(doc_variables, dict) else {}
                 ),
+                metadata=dict(turn_metadata),
             )
         )
         trace = (response.metadata or {}).get("external_agent", {})

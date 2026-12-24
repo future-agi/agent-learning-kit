@@ -7561,6 +7561,87 @@ MATERIALIZATION_TOOL_NAMES: tuple[str, ...] = (
     "materialize_batch",
     "preview_materialization",
 )
+MATERIALIZED_SCENARIO_HELPER_TOOLS: tuple[str, ...] = (
+    "inspect_world",
+    "bind_media_input",
+    "add_sub_goal",
+    "amend_contract",
+    "try_calls",
+    "try_check",
+)
+
+
+def materialized_helper_server(
+    contract: AgentContract,
+    world_root: Path,
+    destination: Path,
+    *,
+    wanted: int = 10,
+    reviewed: ReviewedBuild | None = None,
+) -> Any:
+    """Helper tool server for dedicated synthetic-modality scenario authoring.
+
+    Exposes ONLY world/contract/sub-goal/media-binding helpers plus materialized drop/finalize
+    tools — deliberately withholding chat/voice ``submit_scenario`` and ``save_scenarios``.
+    """
+    from .design.materialization import (
+        delete_materialized_scenario_in_workspace,
+        finalize_materialized_workspace,
+    )
+    from .releases import ReleaseError
+
+    full_server, _ = scenario_tools(
+        contract,
+        world_root,
+        destination,
+        wanted=wanted,
+        can_save=False,
+        reviewed=reviewed,
+    )
+    allowed = set(MATERIALIZED_SCENARIO_HELPER_TOOLS)
+    tools_list = [spec for spec in full_server.tools if spec.name in allowed]
+
+    @tool(
+        "drop_materialized_scenario",
+        "Delete an existing materialized scenario by its snake_case `scenario_key`, removing its "
+        "scenarios/<key>/ folder and private ground-truth/spec/check files, and refresh scenarios.json.",
+        schema({"scenario_key": str}, ["scenario_key"]),
+    )
+    async def drop_materialized_scenario(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            payload = await asyncio.to_thread(
+                delete_materialized_scenario_in_workspace,
+                Path(destination),
+                str(args.get("scenario_key") or ""),
+            )
+        except ValueError as exc:
+            return _err(str(exc))
+        return _ok(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+
+    @tool(
+        "finalize_materialized_suite",
+        "Seal private ground truth into private/ground_truth/<key>.json, remove any stray "
+        "ground_truth.json from scenarios/, verify INV-1/INV-2 + media/ground-truth SHA-256 "
+        "digests, and refresh scenarios.json + proofs.json.",
+        schema({}, []),
+    )
+    async def finalize_materialized_suite(_args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            payload = await asyncio.to_thread(
+                finalize_materialized_workspace,
+                Path(destination),
+                modality=contract.input_modality,
+            )
+        except (ReleaseError, ValueError) as exc:
+            return _err(str(exc))
+        return _ok(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+
+    tools_list.extend([drop_materialized_scenario, finalize_materialized_suite])
+    return tool_server(
+        name=SCENARIO_SERVER,
+        version="0.1.0",
+        tools=tools_list,
+    )
 
 
 def bind_media_input_binding(

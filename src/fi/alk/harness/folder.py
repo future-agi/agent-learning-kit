@@ -169,6 +169,10 @@ KEPT_SCENARIO_FIELDS = (
     "fixture",
     "surface_task",
     "materialization_spec",
+    "media_artifact_id",
+    "media_path",
+    "ground_truth_digest",
+    "verifier_id",
 )
 KEPT_PERSONA_FIELDS = ("metadata", "scripted_caller")
 
@@ -448,10 +452,20 @@ def read_folder(destination: Path, name: str) -> Scenario | None:
     if not body.exists():
         return None
     payload = json.loads(body.read_text(encoding="utf-8"))
+    if not payload.get("scenario_key") and payload.get("key"):
+        payload["scenario_key"] = str(payload["key"])
     for field, filename in (("setup_code", "setup.py"), ("ready_code", "ready.py")):
         path = root / filename
         payload[field] = path.read_text(encoding="utf-8") if path.exists() else ""
     return Scenario.model_validate(payload)
+
+
+def _scenario_folder_name(destination: Path, scenario: Scenario) -> str:
+    """Actual directory name under ``scenarios/``: ``scenario_key`` when present on disk, else ``name``."""
+    key = str(getattr(scenario, "scenario_key", "") or "").strip()
+    if key and plain_name(key) and (destination / SCENARIOS / key).is_dir():
+        return key
+    return scenario.name
 
 
 def write_index(scenarios: list[Scenario], destination: Path) -> Path:
@@ -470,7 +484,7 @@ def write_index(scenarios: list[Scenario], destination: Path) -> Path:
             {
                 **saved_document(one),
                 "steps": len(one.solution),
-                "folder": f"{SCENARIOS}/{one.name}",
+                "folder": f"{SCENARIOS}/{_scenario_folder_name(destination, one)}",
             }
             for one in scenarios
         ],

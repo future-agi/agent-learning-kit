@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -2799,7 +2800,7 @@ def _verify_relative_media_path(suite_root: Path, media_path: str, expected_key:
 
 def verify_and_package_materialized_suite(
     suite_root: Path,
-    environment_root: Path,
+    environment_root: Path | None = None,
     *,
     modality: str | None = None,
 ) -> dict[str, Any]:
@@ -2813,26 +2814,27 @@ def verify_and_package_materialized_suite(
     5. `ground_truth.json` SHA-256 matches `ground_truth_digest`, moved to
        `suite_root/private/ground_truth/<key>.json` and deleted from `scenarios/<key>/`.
     6. INV-2: Zero raw GT keys remain in `scenario.json`; zero `ground_truth.json` files exist
-       in `environment_root` or under `suite_root/scenarios/`.
+       in `environment_root` (when supplied) or under `suite_root/scenarios/`.
     7. Writes `splits.json` preserving each scenario's declared `"train"` / `"test"` split.
     """
     suite_root = Path(suite_root)
-    environment_root = Path(environment_root)
     scenarios_dir = suite_root / SCENARIOS
     if not scenarios_dir.is_dir():
         return {"materialized_count": 0, "splits": {}}
 
     # INV-2 check on environment release: never leak ground_truth.json, private specs, or private/ into env!
-    for env_file in environment_root.rglob("*"):
-        if (
-            env_file.name in ("ground_truth.json", _PRIVATE_SPEC_STAGING_FILE)
-            or "private" in env_file.relative_to(environment_root).parts
-        ):
-            raise ReleaseError(
-                "design_inv2_violation",
-                f"agent-visible environment release contains forbidden ground-truth path: "
-                f"{env_file.relative_to(environment_root).as_posix()}",
-            )
+    if environment_root is not None:
+        env_root = Path(environment_root)
+        for env_file in env_root.rglob("*"):
+            if (
+                env_file.name in ("ground_truth.json", _PRIVATE_SPEC_STAGING_FILE)
+                or "private" in env_file.relative_to(env_root).parts
+            ):
+                raise ReleaseError(
+                    "design_inv2_violation",
+                    f"agent-visible environment release contains forbidden ground-truth path: "
+                    f"{env_file.relative_to(env_root).as_posix()}",
+                )
 
     private_gt_root = suite_root / PRIVATE_GROUND_TRUTH_DIR
     private_specs_root = suite_root / PRIVATE_SPECS_DIR
@@ -3166,4 +3168,181 @@ def verify_materialized_scenario_sealed(
         "verifier_id": str(doc.get("verifier_id") or ""),
         "media_artifact_id": str(doc.get("media_artifact_id") or ""),
         "ground_truth_digest": actual_gt_digest,
+    }
+
+
+MEDIA_REQUIRED_MODALITIES: frozenset[str] = frozenset(
+    {"ocr_document", "speech_asr", "multimodal_vqa"}
+)
+
+
+def materialized_proof_entry(verified: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert a ``verify_materialized_scenario_sealed`` result into a format-2 ``ProofEntry``."""
+    from ..proofs import utc_stamp
+
+    holds = bool(verified.get("holds"))
+    return {
+        "format": 2,
+        "holds": holds,
+        "proved": holds,
+        "kept_as_written": False,
+        "ready": True,
+        "solvable": holds,
+        "not_vacuous": holds,
+        "why": "",
+        "proved_at": utc_stamp(),
+        "assumed": [],
+        "solution_steps": 0,
+        "deferred": False,
+        "judged_only": False,
+        "outcome": "change",
+        "controls": [],
+        "leaks": [],
+        "sources": [],
+        "policy_checks": [],
+        "evidence": {},
+        "excused": [],
+        "missing_tools": [],
+        "blocked_reason": None if holds else "broken_check",
+        "refused": not holds,
+        "gates": dict(verified.get("gates") or {}),
+        "verifier_id": str(verified.get("verifier_id") or ""),
+        "media_artifact_id": str(verified.get("media_artifact_id") or ""),
+        "ground_truth_digest": str(verified.get("ground_truth_digest") or ""),
+    }
+
+
+def _lock_private_dir(root: Path) -> None:
+    if not root.exists():
+        return
+    if root.is_dir() and not root.is_symlink():
+        os.chmod(root, 0o700)
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            base = Path(dirpath)
+            os.chmod(base, 0o700)
+            for dname in dirnames:
+                dpath = base / dname
+                if not dpath.is_symlink():
+                    os.chmod(dpath, 0o700)
+            for fname in filenames:
+                fpath = base / fname
+                if not fpath.is_symlink():
+                    os.chmod(fpath, 0o600)
+
+
+def materialized_suite_ready(
+    destination: Path,
+    *,
+    modality: str,
+    wanted: int,
+) -> tuple[bool, list[str]]:
+    """Return ``(ready, problems)`` for a materialized synthetic-modality code-authoring workspace."""
+    root = Path(destination)
+    problems: list[str] = []
+    config_path = root / MATERIALIZATION_CONFIG
+    if not config_path.is_file() or config_path.is_symlink():
+        problems.append(
+            f"{MATERIALIZATION_CONFIG} is missing: call configure_materialization first"
+        )
+    else:
+        try:
+            cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            if not isinstance(cfg, dict):
+                problems.append(f"{MATERIALIZATION_CONFIG} must be a JSON object")
+        except (OSError, ValueError) as exc:
+            problems.append(f"{MATERIALIZATION_CONFIG} is unreadable: {exc}")
+
+    written = read_all(root)
+    if len(written) < wanted:
+        problems.append(
+            f"only {len(written)}/{wanted} scenarios materialized; materialize {wanted - len(written)} more"
+        )
+
+    needs_media = modality in MEDIA_REQUIRED_MODALITIES
+    for scenario in written:
+        key = str(scenario.scenario_key or scenario.name).strip()
+        if not isinstance(scenario.materialization_spec, dict) or not scenario.materialization_spec:
+            problems.append(f"{key}: missing materialization_spec (must be created via materialize_batch / materialize_scenario)")
+        if scenario.split not in ("train", "test"):
+            problems.append(f"{key}: missing valid split ('train' or 'test')")
+        if needs_media:
+            media_path = str(scenario.media_path or "").strip()
+            if not media_path:
+                problems.append(f"{key}: missing media_path for modality {modality!r}")
+            else:
+                rel = Path(media_path)
+                media_file = root / rel
+                if rel.is_absolute() or ".." in rel.parts or media_file.is_symlink() or not media_file.is_file():
+                    problems.append(f"{key}: media file missing at {media_path!r}")
+
+    return len(problems) == 0, problems
+
+
+def finalize_materialized_workspace(
+    workspace: Path,
+    *,
+    modality: str | None = None,
+) -> dict[str, Any]:
+    """Seal private ground truth, verify INV-1/INV-2 + digests, and refresh ``scenarios.json`` + ``proofs.json``.
+
+    Safe to call repeatedly (idempotent) at the end of a materialized scenario-authoring stage.
+    """
+    from ..proofs import PROOFS
+
+    root = Path(workspace)
+    summary = verify_and_package_materialized_suite(root, None, modality=modality)
+    _lock_private_dir(root / "private")
+
+    scenarios_dir = root / SCENARIOS
+    proofs: dict[str, Any] = {}
+    if scenarios_dir.is_dir():
+        for scenario_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
+            if not is_materialized_scenario_dir(scenario_dir):
+                continue
+            key = scenario_dir.name
+            verified = verify_materialized_scenario_sealed(
+                root, key, f"{SCENARIOS}/{key}"
+            )
+            proofs[key] = materialized_proof_entry(verified)
+
+    _atomic_write_json(root / PROOFS, proofs)
+    write_index(read_all(root), root)
+    return {
+        "ok": True,
+        "materialized_count": summary["materialized_count"],
+        "splits": summary["splits"],
+        "proofs_count": len(proofs),
+        "keys": sorted(proofs),
+    }
+
+
+def delete_materialized_scenario_in_workspace(
+    workspace: Path,
+    scenario_key: str,
+) -> dict[str, Any]:
+    """Remove a materialized scenario folder and its private ground truth/spec/check artifacts."""
+    from ..proofs import discard_proofs
+
+    key = str(scenario_key or "").strip()
+    if not key or not plain_name(key):
+        raise ValueError(f"scenario_key {scenario_key!r} must be a plain directory name")
+    root = Path(workspace)
+    scenario_dir = root / SCENARIOS / key
+    existed = scenario_dir.is_dir()
+    if existed:
+        shutil.rmtree(scenario_dir)
+    (root / PRIVATE_GROUND_TRUTH_DIR / f"{key}.json").unlink(missing_ok=True)
+    (root / PRIVATE_SPECS_DIR / f"{key}.json").unlink(missing_ok=True)
+    private_checks_dir = root / PRIVATE_CHECKS_DIR / key
+    if private_checks_dir.is_dir():
+        shutil.rmtree(private_checks_dir)
+    discard_proofs(root, {key})
+    _refresh_combined_world_seed_sql(root)
+    remaining = read_all(root)
+    write_index(remaining, root)
+    return {
+        "ok": True,
+        "removed": key,
+        "existed": existed,
+        "remaining_count": len(remaining),
     }

@@ -9646,9 +9646,79 @@ def _copy_scenarios(
         shutil.copytree(src_private_checks, dest_private_checks, dirs_exist_ok=True)
         _restrict_private_tree(staging / "private")
     if _is_oracle_graded_authoring(authoring):
+        private_gt_dest = staging / "private" / "ground_truth"
+        private_specs_dest = staging / "private" / "specs"
+        for folder in sorted(path for path in target.iterdir() if path.is_dir()):
+            key = _folder_key(folder)
+            if not key or key in (".", "..") or "/" in key or "\\" in key:
+                key = folder.name
+            gt_src: Path | None = None
+            if (
+                key in skip
+                and sealed is not None
+                and (sealed / "private" / "ground_truth" / f"{key}.json").is_file()
+                and not (sealed / "private" / "ground_truth" / f"{key}.json").is_symlink()
+            ):
+                gt_src = sealed / "private" / "ground_truth" / f"{key}.json"
+            elif (
+                (authoring / "private" / "ground_truth" / f"{key}.json").is_file()
+                and not (authoring / "private" / "ground_truth" / f"{key}.json").is_symlink()
+            ):
+                gt_src = authoring / "private" / "ground_truth" / f"{key}.json"
+            elif (
+                (folder / "ground_truth.json").is_file()
+                and not (folder / "ground_truth.json").is_symlink()
+            ):
+                gt_src = folder / "ground_truth.json"
+            if gt_src is not None:
+                private_gt_dest.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(gt_src, private_gt_dest / f"{key}.json")
+
+            spec_src: Path | None = None
+            if (
+                key in skip
+                and sealed is not None
+                and (sealed / "private" / "specs" / f"{key}.json").is_file()
+                and not (sealed / "private" / "specs" / f"{key}.json").is_symlink()
+            ):
+                spec_src = sealed / "private" / "specs" / f"{key}.json"
+            elif (
+                (authoring / "private" / "specs" / f"{key}.json").is_file()
+                and not (authoring / "private" / "specs" / f"{key}.json").is_symlink()
+            ):
+                spec_src = authoring / "private" / "specs" / f"{key}.json"
+            elif (
+                (folder / "materialization_spec.private.json").is_file()
+                and not (folder / "materialization_spec.private.json").is_symlink()
+            ):
+                spec_src = folder / "materialization_spec.private.json"
+            if spec_src is not None:
+                private_specs_dest.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(spec_src, private_specs_dest / f"{key}.json")
+
         for stray_gt in target.rglob("ground_truth.json"):
             stray_gt.unlink(missing_ok=True)
+        for stray_spec in target.rglob("materialization_spec.private.json"):
+            stray_spec.unlink(missing_ok=True)
+        if any(target.rglob("ground_truth.json")):
+            raise BundleAuthorError(
+                "bundle_inv2_violation: ground_truth.json remains under scenarios/"
+            )
+
+        for meta_doc in (
+            "materialization_config.json",
+            "proofs.json",
+            "splits.json",
+            "calibration.json",
+        ):
+            src_doc = authoring / meta_doc
+            if src_doc.is_file() and not src_doc.is_symlink():
+                shutil.copyfile(src_doc, staging / meta_doc)
+
         relocate_private_checks(staging)
+        if (staging / "private").exists():
+            _restrict_private_tree(staging / "private")
+        _restrict_private_tree(target)
 
 
 def _copy_sub_goal_catalogue(authoring: Path, staging: Path) -> list[str]:
@@ -10292,9 +10362,50 @@ def _author_bundle_v2_impl(
             credential_manifest.model_dump_json(indent=2) + "\n", encoding="utf-8"
         )
         adopted_catalogue = []
+        adopted_materialized: list[str] = []
+        materialized_metadata: dict[str, Any] = {}
         if include_scenarios:
             _copy_scenarios(authoring_root, temporary, count=job.scenario_count)
             adopted_catalogue = _copy_sub_goal_catalogue(authoring_root, temporary)
+            if _is_oracle_graded_authoring(authoring_root):
+                for mat_name in (
+                    "materialization_config.json",
+                    "proofs.json",
+                    "splits.json",
+                    "calibration.json",
+                ):
+                    if (temporary / mat_name).is_file():
+                        adopted_materialized.append(mat_name)
+                for priv_dir in ("private/ground_truth", "private/checks"):
+                    if (temporary / priv_dir).is_dir():
+                        adopted_materialized.append(priv_dir + "/")
+                mat_cfg_path = temporary / "materialization_config.json"
+                mat_cfg: dict[str, Any] = {}
+                if mat_cfg_path.is_file():
+                    try:
+                        parsed_cfg = json.loads(mat_cfg_path.read_text(encoding="utf-8"))
+                        if isinstance(parsed_cfg, dict):
+                            mat_cfg = parsed_cfg
+                    except (OSError, ValueError):
+                        mat_cfg = {}
+                materialized_metadata = {
+                    "materialized_suite": True,
+                    **(
+                        {"materialization_modality": str(mat_cfg.get("modality") or "")}
+                        if mat_cfg.get("modality")
+                        else {}
+                    ),
+                    **(
+                        {"materialization_domain": str(mat_cfg.get("domain") or "")}
+                        if mat_cfg.get("domain")
+                        else {}
+                    ),
+                    **(
+                        {"private_checks": True}
+                        if (temporary / "private" / "checks").is_dir()
+                        else {}
+                    ),
+                }
             if (authoring_root / ACTORS_FILE).is_file():
                 shutil.copy2(authoring_root / ACTORS_FILE, temporary / ACTORS_FILE)
                 adopted_catalogue.append(ACTORS_FILE)
@@ -10508,6 +10619,15 @@ def _author_bundle_v2_impl(
             else ""
         )
         generic_pipeline = job.metadata.get("generic_harness_v1") is True
+        hybrid_seed_path = authoring_root / "world_seed.sql"
+        hybrid_seed_sql = ""
+        if (
+            include_scenarios
+            and _is_oracle_graded_authoring(authoring_root)
+            and hybrid_seed_path.is_file()
+            and not hybrid_seed_path.is_symlink()
+        ):
+            hybrid_seed_sql = hybrid_seed_path.read_text(encoding="utf-8").strip()
         if generic_pipeline:
             migrations, seed_files, adopted_seed = _generic_postgres_seed_artifacts(
                 authoring_root,
@@ -10526,6 +10646,12 @@ def _author_bundle_v2_impl(
                 ),
                 job=job,
             )
+            if hybrid_seed_sql:
+                (seed_dir / "hybrid-world-seed.sql").write_text(
+                    hybrid_seed_sql + "\n", encoding="utf-8"
+                )
+                seed_files = [*seed_files, "seed/hybrid-world-seed.sql"]
+                adopted_seed = [*adopted_seed, "world_seed.sql"]
         else:
             seed_path = seed_dir / "world.sql"
             schema, adopted_seed = _adopted_seed_sql(
@@ -10534,6 +10660,9 @@ def _author_bundle_v2_impl(
                 contract=contract_body,
                 job=job,
             )
+            if hybrid_seed_sql:
+                schema = (schema.rstrip() + "\n\n" + hybrid_seed_sql + "\n").lstrip()
+                adopted_seed = [*adopted_seed, "world_seed.sql"]
             seed_path.write_text(prefix + schema + suffix, encoding="utf-8")
             migrations = ["seed/world.sql"]
             seed_files = []
@@ -10655,6 +10784,7 @@ def _author_bundle_v2_impl(
                 generator_version="2",
                 adopted_files=(["scenarios/"] if include_scenarios else [])
                 + adopted_catalogue
+                + adopted_materialized
                 + adopted_seed
                 + adopted_chat_files
                 + [
@@ -10683,6 +10813,7 @@ def _author_bundle_v2_impl(
                     if site_rt is not None and site_rt.workspaces
                     else {}
                 ),
+                **materialized_metadata,
                 "environment_plan_version": "2",
                 # A build's seal, told apart from a chat's reseal, which stamps the tree it sealed from instead.
                 "sealed_from": BUILD_SEAL,
@@ -10888,9 +11019,15 @@ def reseal_scenarios(
         shutil.copytree(bundle, staging)
         (staging / BUNDLE_V2_MANIFEST).unlink()
         shutil.rmtree(staging / "scenarios", ignore_errors=True)
+        if _is_oracle_graded_authoring(authoring_root) or (staging / "private").exists():
+            shutil.rmtree(staging / "private", ignore_errors=True)
         _copy_scenarios(authoring_root, staging, count=count, skip=skip, sealed=bundle)
         if (authoring_root / CATALOGUE).is_file():
             shutil.copy2(authoring_root / CATALOGUE, staging / CATALOGUE)
+            if _is_oracle_graded_authoring(authoring_root) or (
+                staging / "private" / "checks"
+            ).is_dir():
+                _strip_private_check_sources_from_catalogue(staging / CATALOGUE)
         if reviewed_source_pin is not None:
             (staging / PIN_FILE).write_text(
                 json.dumps(

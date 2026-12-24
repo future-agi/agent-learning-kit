@@ -5883,12 +5883,14 @@ class HostedScheduler:
         # Controller-only post-call OracleVerdict for materialized / private-ground-truth scenarios:
         # applies optional `answer_mapping` strictly to assistant output, runs
         # `grade_materialized_response`, and merges per-check sub-goals alongside any world checks.
+        materialized_corpus_episode: dict[str, Any] | None = None
         if self._bundle_dir is not None:
             from .materialized_runner import (
                 _load_private_ground_truth,
                 _load_scenario_doc,
                 _message_text,
                 apply_answer_mapping,
+                build_materialized_corpus_episode,
                 build_materialized_verdict_parts,
                 grade_materialized_response,
                 has_private_ground_truth,
@@ -5979,6 +5981,9 @@ class HostedScheduler:
                     sub_goal_results.append(hg)
                     existing_goal_names.add(hg.name)
                 surface_evaluations.extend(oracle_evaluations)
+                materialized_corpus_episode = build_materialized_corpus_episode(
+                    scenario_doc, oracle_grade
+                )
                 if oracle_grade.reason:
                     note = "; ".join(
                         one for one in (note, oracle_grade.reason) if one
@@ -6037,6 +6042,15 @@ class HostedScheduler:
             note = "; ".join(
                 one for one in (note, duplicate_reason(call_outcome.duplicates)) if one
             )
+        receipt_benchmark_artifacts = (
+            dict(call_outcome.benchmark_artifacts)
+            if isinstance(call_outcome.benchmark_artifacts, Mapping)
+            else None
+        )
+        if materialized_corpus_episode is not None:
+            if receipt_benchmark_artifacts is None:
+                receipt_benchmark_artifacts = {}
+            receipt_benchmark_artifacts["corpus_episode"] = materialized_corpus_episode
         return ResultReceipt(
             scenario_key=scenario.scenario_key,
             scenario_id=scenario.scenario_id,
@@ -6048,7 +6062,7 @@ class HostedScheduler:
             call=self._call_summary(call_outcome),
             failure=None,
             reason=note,
-            benchmark_artifacts=call_outcome.benchmark_artifacts,
+            benchmark_artifacts=receipt_benchmark_artifacts,
             benchmark_verdict=call_outcome.benchmark_verdict,
             cua_guards=cua_guards,
         )

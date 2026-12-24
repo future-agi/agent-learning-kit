@@ -489,6 +489,39 @@ def load_bundle_answer_mapping(
     return mapping
 
 
+def build_materialized_corpus_episode(
+    scenario_doc: Mapping[str, Any],
+    grade: MaterializedGrade,
+) -> dict[str, Any]:
+    """Build INV-2-safe ``corpus_episode`` media & verdict metadata for receipts.
+
+    Never copies raw ground truth values; always sets ``reference_redacted: True``.
+    """
+    split = str(scenario_doc.get("split") or "train").strip().lower()
+    if split not in ("train", "test"):
+        split = "train"
+    episode: dict[str, Any] = {
+        "split": split,
+        "media_kind": str(scenario_doc.get("media_kind") or ""),
+        "media_artifact_id": str(scenario_doc.get("media_artifact_id") or ""),
+        "media_mime": str(scenario_doc.get("media_mime") or ""),
+        "media_path": str(scenario_doc.get("media_path") or ""),
+        "verifier_id": grade.verifier_id,
+        "score": float(grade.score),
+        "passed": bool(grade.passed),
+        "reference_redacted": True,
+    }
+    details = grade.details if isinstance(grade.details, Mapping) else {}
+    for num_key in ("error_rate", "cer", "wer"):
+        val = details.get(num_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            episode[num_key] = float(val)
+    err_unit = details.get("error_unit")
+    if isinstance(err_unit, str) and err_unit.strip():
+        episode["error_unit"] = err_unit.strip()
+    return episode
+
+
 def build_materialized_verdict_parts(
     grade: MaterializedGrade,
     *,
@@ -3268,6 +3301,8 @@ class MaterializedSuiteRunner:
             has_calls=bool(calls),
         )
 
+        corpus_episode = build_materialized_corpus_episode(scenario_doc, grade)
+
         return ResultReceipt(
             scenario_key=scenario.scenario_key,
             scenario_id=scenario.scenario_id,
@@ -3279,6 +3314,7 @@ class MaterializedSuiteRunner:
             call=call_summary,
             failure=None,
             reason=grade.reason,
+            benchmark_artifacts={"corpus_episode": corpus_episode},
         )
 
     def _errored_receipt(
@@ -3340,6 +3376,7 @@ __all__ = [
     "MaterializedSuiteRunner",
     "MediaInput",
     "apply_answer_mapping",
+    "build_materialized_corpus_episode",
     "build_materialized_verdict_parts",
     "grade_materialized_response",
     "has_private_ground_truth",

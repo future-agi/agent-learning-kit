@@ -112,6 +112,14 @@ def prove_suite(
     started = time.monotonic()
     allowed = budget_seconds(suite_budget_seconds() if budget is None else budget, deadline_at, time.time())
     written = started
+    from .design.materialization import (
+        is_materialized_scenario_dir,
+        materialized_proof_entry,
+        verify_materialized_scenario_sealed,
+    )
+    from .folder import SCENARIOS
+    from .releases import ReleaseError
+
     shared = shared_goals(scenarios) if judge_case_goals else None
     proofs: dict[str, ProofEntry] = {}
     for scenario in scenarios:
@@ -120,6 +128,25 @@ def prove_suite(
             continue
         if time.monotonic() - started >= allowed:
             proofs[key] = _incomplete()
+            continue
+        scenario_dir = authoring / SCENARIOS / key
+        if is_materialized_scenario_dir(scenario_dir):
+            try:
+                verified = verify_materialized_scenario_sealed(
+                    authoring, key, f"{SCENARIOS}/{key}"
+                )
+            except ReleaseError as exc:
+                proofs[key] = unprovable_entry(
+                    exc.detail, blocked_reason=BlockedReason.BROKEN_CHECK
+                )
+            except Exception as exc:  # noqa: BLE001 - a case that cannot be proved is recorded, never fatal
+                first = (redact_outbound_text(str(exc)).splitlines() or [""])[0][:200]
+                proofs[key] = unprovable_entry(f"{type(exc).__name__}: {first}".rstrip(": "))
+            else:
+                proofs[key] = materialized_proof_entry(verified)
+            if time.monotonic() - written >= WRITE_EVERY_SECONDS:
+                _write(output, proofs)
+                written = time.monotonic()
             continue
         try:
             goals = distinctive_goals(scenario, scenarios, shared) if judge_case_goals else ()

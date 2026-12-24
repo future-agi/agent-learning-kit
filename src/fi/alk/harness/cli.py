@@ -542,7 +542,7 @@ async def _converse(
     *,
     interactive: bool,
     until=None,
-    nudge: str = "",
+    nudge: str | Any = "",
 ) -> None:
     """Say the opening, then keep the stage open for corrections.
 
@@ -558,7 +558,9 @@ async def _converse(
     async with stage:
         await stage.say(opening_message, on_event=_render_observable)
         if not interactive and until is not None and nudge and not until():
-            await stage.say(nudge, on_event=_render_observable)
+            nudge_text = nudge() if callable(nudge) else str(nudge)
+            if nudge_text:
+                await stage.say(nudge_text, on_event=_render_observable)
         await _drain_authoring_commands(stage)
         while interactive:
             try:
@@ -864,6 +866,14 @@ async def _environment(args: argparse.Namespace) -> int:
 
 
 async def _scenarios(args: argparse.Namespace) -> int:
+    from .contract import SYNTHETIC_MODALITIES
+    from .design.materialization import (
+        finalize_materialized_workspace,
+        has_materialized_scenarios,
+        materialized_suite_ready,
+    )
+    from .scenario_tools import MATERIALIZATION_SERVER
+
     destination = Path(args.out) if args.out else artifact_dir(args.name)
     contract = load(destination)
     if contract is None:
@@ -878,6 +888,7 @@ async def _scenarios(args: argparse.Namespace) -> int:
     existing = len(load_written(destination))
     wanted = args.count or existing or 10
     reviewed = getattr(args, "reviewed", None)
+    is_synthetic = contract.input_modality in SYNTHETIC_MODALITIES
 
     print(
         f"agent: {contract.agent}  "
@@ -893,17 +904,43 @@ async def _scenarios(args: argparse.Namespace) -> int:
         ask=permission_gate(_ask_operator) if args.interactive else None,
         reviewed=reviewed,
     )
-    attach_materialization_server(stage, contract, destination)
+    if MATERIALIZATION_SERVER not in stage.spec.servers:
+        attach_materialization_server(stage, contract, destination)
 
     def complete() -> bool:
         written = load_written(destination)
+        if is_synthetic:
+            ok, _problems = materialized_suite_ready(
+                destination,
+                modality=str(contract.input_modality),
+                wanted=wanted,
+            )
+            if not ok:
+                return False
+        elif not written:
+            return False
         if reviewed is None:
-            return bool(written)
+            return True
         try:
             reviewed.check_complete(written, destination)
         except ReleaseError:
             return False
         return True
+
+    def synthetic_nudge() -> str:
+        _ok, problems = materialized_suite_ready(
+            destination,
+            modality=str(contract.input_modality),
+            wanted=wanted,
+        )
+        detail = "; ".join(problems[:8]) if problems else "suite incomplete"
+        return (
+            f"The materialized `{contract.input_modality}` suite is not complete yet ({detail}). "
+            "Ensure `bind_media_input` and `configure_materialization` have been called, then call "
+            "`materialize_batch` / `materialize_scenario` until all "
+            f"{wanted} scenarios have valid `materialization_spec`, `split` ('train'/'test'), and "
+            "rendered media artifacts, and finish with `finalize_materialized_suite`."
+        )
 
     await _converse(
         stage,
@@ -911,8 +948,12 @@ async def _scenarios(args: argparse.Namespace) -> int:
         interactive=args.interactive,
         until=complete,
         nudge=(
-            "Nothing was saved: you finished without calling save_scenarios. Submit anything "
-            "still unsubmitted, then call save_scenarios."
+            synthetic_nudge
+            if is_synthetic
+            else (
+                "Nothing was saved: you finished without calling save_scenarios. Submit anything "
+                "still unsubmitted, then call save_scenarios."
+            )
         ),
     )
 
@@ -922,6 +963,29 @@ async def _scenarios(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    if is_synthetic:
+        if has_materialized_scenarios(destination):
+            try:
+                finalize_materialized_workspace(
+                    destination, modality=str(contract.input_modality)
+                )
+            except (ReleaseError, ValueError) as exc:
+                print(
+                    f"\nMaterialized suite finalization failed: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+        ok_min, problems = materialized_suite_ready(
+            destination,
+            modality=str(contract.input_modality),
+            wanted=1,
+        )
+        if not ok_min:
+            print(
+                "\nMaterialized scenarios incomplete: " + "; ".join(problems[:8]),
+                file=sys.stderr,
+            )
+            return 1
     written = load_written(destination)
     if not written:
         print("\nNo scenarios were saved.", file=sys.stderr)
@@ -2006,21 +2070,76 @@ async def _auto_stages(
             # example 2/3); Bundle V2 must remain strict, so repair the producer
             # output here while the authoring context is still available.
             if label == "scenarios" and authoring_only and not status:
-                repair_attempt = 0
-                wanted = int(stage_args.count)
-                written_count = len(load_written(destination))
-                # One round per writer's worth of missing scenarios, capped.
+                from .contract import SYNTHETIC_MODALITIES
+                from .design.materialization import materialized_suite_ready
                 from .scenarios import writers_for
 
+                repair_attempt = 0
+                wanted = int(stage_args.count)
+                saved_contract = load(destination)
+                is_synthetic_scenarios = bool(
+                    saved_contract is not None
+                    and saved_contract.input_modality in SYNTHETIC_MODALITIES
+                )
+                written_count = len(load_written(destination))
+                mat_ready, mat_problems = (
+                    materialized_suite_ready(
+                        destination,
+                        modality=str(saved_contract.input_modality),
+                        wanted=wanted,
+                    )
+                    if is_synthetic_scenarios and saved_contract is not None
+                    else (True, [])
+                )
+                # One round per writer's worth of missing scenarios, capped.
                 rounds = min(max(2, writers_for(max(wanted - written_count, 1))), 6)
-                while written_count != wanted and repair_attempt < rounds:
+                while (
+                    written_count != wanted or (is_synthetic_scenarios and not mat_ready)
+                ) and repair_attempt < rounds:
                     repair_attempt += 1
                     missing = wanted - written_count
-                    # Count alone is the wrong instruction: asked only for a number, the
-                    # stage pads with happy paths that satisfy cardinality and measure nothing.
-                    stage_args.guidance = [
-                        *stage_guidance,
-                        (
+                    if is_synthetic_scenarios and saved_contract is not None:
+                        issues_note = (
+                            " Unresolved materialization checks: "
+                            + "; ".join(mat_problems[:6])
+                            + "."
+                            if mat_problems
+                            else ""
+                        )
+                        if missing > 0:
+                            repair_msg = (
+                                f"The hosted `{saved_contract.input_modality}` run requires "
+                                f"exactly {wanted} sealed materialized scenarios, but only "
+                                f"{written_count} are currently saved.{issues_note} "
+                                "Ensure `bind_media_input` and `configure_materialization` are "
+                                f"recorded, then call `materialize_batch` (or `materialize_scenario`) "
+                                f"to add {missing} distinct materialized scenario(s) with human "
+                                "Title Case `name`, unique snake_case `scenario_key`, concise "
+                                "`brief`, explicit `sub_goals`, valid `split` ('train'/'test'), "
+                                "and `world_bindings`/`scenario_facts` if hybrid. Preserve all "
+                                "existing valid scenarios and call `finalize_materialized_suite`."
+                            )
+                        elif missing < 0:
+                            repair_msg = (
+                                f"The hosted `{saved_contract.input_modality}` run requires "
+                                f"exactly {wanted} scenarios, but {written_count} are currently "
+                                f"saved.{issues_note} Call `drop_materialized_scenario` to remove "
+                                f"exactly {-missing} excess scenario(s) (dropping duplicates while "
+                                "preserving both train and test splits), then call "
+                                "`finalize_materialized_suite`."
+                            )
+                        else:
+                            repair_msg = (
+                                f"The hosted `{saved_contract.input_modality}` suite has "
+                                f"{written_count}/{wanted} scenarios, but materialization "
+                                f"requirements failed.{issues_note} Re-materialize any invalid "
+                                "scenario(s) via `configure_materialization` + `materialize_batch` "
+                                "/ `materialize_scenario` and call `finalize_materialized_suite`."
+                            )
+                    else:
+                        # Count alone is the wrong instruction: asked only for a number, the
+                        # stage pads with happy paths that satisfy cardinality and measure nothing.
+                        repair_msg = (
                             f"The hosted run requires exactly {wanted} scenarios, but "
                             f"only {written_count} are currently saved. "
                             + (
@@ -2042,8 +2161,8 @@ async def _auto_stages(
                                 "ones that duplicate a branch another scenario already "
                                 "exercises, not the ones that are hardest to pass."
                             )
-                        ),
-                    ]
+                        )
+                    stage_args.guidance = [*stage_guidance, repair_msg]
                     emit(
                         "harness.stage.repairing",
                         label,
@@ -2055,19 +2174,35 @@ async def _auto_stages(
                     if status:
                         break
                     written_count = len(load_written(destination))
-                if not status and written_count != wanted:
+                    mat_ready, mat_problems = (
+                        materialized_suite_ready(
+                            destination,
+                            modality=str(saved_contract.input_modality),
+                            wanted=wanted,
+                        )
+                        if is_synthetic_scenarios and saved_contract is not None
+                        else (True, [])
+                    )
+                if not status and (
+                    written_count != wanted or (is_synthetic_scenarios and not mat_ready)
+                ):
                     emit(
                         "harness.stage.failed",
                         label,
                         status=1,
-                        code="scenario_count_mismatch",
+                        code=(
+                            "scenario_count_mismatch"
+                            if written_count != wanted
+                            else "materialized_suite_incomplete"
+                        ),
                         expected_scenarios=wanted,
                         written_scenarios=written_count,
                     )
                     print(
                         "\nautomatic run stopped: scenario generation saved "
                         f"{written_count}/{wanted} requested scenarios after "
-                        f"{repair_attempt} repair attempts",
+                        f"{repair_attempt} repair attempts"
+                        + (f" ({'; '.join(mat_problems[:4])})" if mat_problems else ""),
                         file=sys.stderr,
                     )
                     status = 1
@@ -2077,18 +2212,31 @@ async def _auto_stages(
                 and not status
                 and applying[label]
             ):
+                from .contract import SYNTHETIC_MODALITIES
+
+                adj_contract = load(destination)
+                adj_is_synthetic = bool(
+                    adj_contract is not None
+                    and adj_contract.input_modality in SYNTHETIC_MODALITIES
+                )
                 missing = _missing_scenario_adjustments(
                     load_written(destination), applying[label]
                 )
                 repair_attempt = 0
                 while missing and repair_attempt < 2:
                     repair_attempt += 1
+                    save_instruction = (
+                        "re-materialize affected scenarios with `materialize_batch` / "
+                        "`materialize_scenario` and call `finalize_materialized_suite`."
+                        if adj_is_synthetic
+                        else "call save_scenarios again."
+                    )
                     stage_args.guidance = [
                         *stage_guidance,
                         *[
                             scenario_adjustment_guidance[adjustment_id]
                             + "\nNo saved scenario currently carries this marker. Correct the "
-                            "suite, preserve unaffected scenarios, and call save_scenarios again."
+                            f"suite, preserve unaffected scenarios, and {save_instruction}"
                             for adjustment_id in missing
                         ],
                     ]

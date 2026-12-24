@@ -2004,9 +2004,17 @@ class HostedChatCallRunner:
                     and str(bench_obs.get("mode") or "") == "multi_turn"
                 )
             )
+            from .materialized_runner import is_materialized_bundle
+
             is_materialized_single_turn = (
-                first_turn_media is not None
-                and not self._contract.tools
+                (
+                    first_turn_media is not None
+                    or is_materialized_bundle(self._context.bundle_dir)
+                )
+                and (
+                    conversation_scenario.persona is None
+                    or not self._contract.tools
+                )
                 and not chat_actors
                 and not is_direct_benchmark
             )

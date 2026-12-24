@@ -159,6 +159,7 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
         _copy_chat_authoring,
         _compile_source_tool_handlers,
         _files,
+        _is_oracle_graded_authoring,
         door_outcome,
         source_fingerprint,
     )
@@ -297,6 +298,30 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
             # scenario relies on.
             write_worker_limits(temporary)
         (temporary / "compose.json").write_text(json.dumps(document, indent=2))
+        materialized_metadata: dict[str, object] = {}
+        if include_scenarios and _is_oracle_graded_authoring(authoring):
+            mat_cfg_path = temporary / "materialization_config.json"
+            mat_cfg: dict[str, object] = {}
+            if mat_cfg_path.is_file():
+                try:
+                    parsed_cfg = json.loads(mat_cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed_cfg, dict):
+                        mat_cfg = parsed_cfg
+                except (OSError, ValueError):
+                    mat_cfg = {}
+            materialized_metadata = {
+                "materialized_suite": True,
+                **(
+                    {"materialization_modality": str(mat_cfg.get("modality") or "")}
+                    if mat_cfg.get("modality")
+                    else {}
+                ),
+                **(
+                    {"materialization_domain": str(mat_cfg.get("domain") or "")}
+                    if mat_cfg.get("domain")
+                    else {}
+                ),
+            }
         manifest = EnvironmentBundleV2(
             schema_version=BUNDLE_V2_SCHEMA_VERSION,
             digest="sha256:" + "0" * 64,
@@ -337,6 +362,7 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
                 "observation_mode": "native",
                 "generic_harness": "v1",
                 "context_excludes": list(runtime.get("context_excludes") or ()),
+                **materialized_metadata,
             },
         )
         from .compose_source import source_inputs
