@@ -46,9 +46,7 @@ function canonical(record) {
 }
 
 function signedLine(record) {
-  const body = canonical(record);
-  if (!token) return body;
-  const signature = crypto.createHmac("sha256", token).update(body).digest("hex");
+  const signature = crypto.createHmac("sha256", token).update(canonical(record)).digest("hex");
   return canonical({ ...record, _alk_sig: signature });
 }
 
@@ -149,10 +147,10 @@ function passTokenToNodeChildren() {
   };
 }
 
-if (tracePath && !PACKAGE_RUNNER.test(path.basename(process.argv[1] || ""))) {
+if (tracePath && token && !PACKAGE_RUNNER.test(path.basename(process.argv[1] || ""))) {
   delete process.env[TOKEN];
   try {
-    if (token) passTokenToNodeChildren();
+    passTokenToNodeChildren();
     watchModules();
   } catch (_) {
     process.stderr.write("tool trace hook: failed\n");

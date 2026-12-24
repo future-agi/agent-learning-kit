@@ -147,6 +147,38 @@ def test_each_langchain_tool_run_is_one_verified_call(tmp_path: Path, entry: str
     assert {call.call_execution_id for call in calls} == {_CALL_ID}
 
 
+@pytest.mark.parametrize(
+    "start",
+    [
+        'spawnSync("node", ["agent.mjs"], { stdio: "inherit" })',
+        'spawnSync(process.execPath, ["agent.mjs"], { stdio: "inherit" })',
+        'execSync("node agent.mjs", { stdio: "inherit" })',
+        'spawn("node", ["agent.mjs"], { stdio: "inherit" })',
+    ],
+)
+def test_a_node_child_that_never_got_the_token_leaves_no_trace(tmp_path: Path, start: str) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_agent(project)
+    (project / "launch.cjs").write_text(f'const {{ execSync, spawn, spawnSync }} = require("node:child_process");\n{start};')
+    captured = _traced(tmp_path)
+    result = subprocess.run(
+        [_NODE, "launch.cjs"],
+        cwd=project,
+        env=captured["env"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == {"token": None}
+    assert not (captured["world_dir"] / "agent-tool-calls.jsonl").exists()
+    assert not cr.collect_seam_calls(
+        _runtime(captured["world_dir"]), None, (), strict=True, call_execution_id=_CALL_ID
+    )
+
+
 def test_a_line_the_agent_wrote_itself_is_not_evidence(tmp_path: Path) -> None:
     captured = _traced(tmp_path)
     forged = 'require("fs").appendFileSync(process.env.HARNESS_TOOL_TRACE, JSON.stringify({name:"forged",arguments:{},output:"ok",at:1})+"\\n")'
