@@ -348,8 +348,6 @@ class FutureAgiEnvironment:
     _speech_tool: str | None = None
     _terminal_tool: str | None = None
     _terminal_arg: str | None = None
-    # True when the rollout's episode budget (`max_completion_length`) cut this episode off before it ended itself.
-    truncated: bool = False
 
     def __init__(self) -> None:
         self._stack: ExitStack | None = None
@@ -1336,6 +1334,7 @@ def make_rollout_func(
                 "logprobs": [],
                 "env_mask": [],
                 "rewards": [],
+                "truncated": [],
             }
 
         batch_inputs = getattr(trainer, "_alk_batch_inputs", None)
@@ -1388,8 +1387,10 @@ def make_rollout_func(
             max_iters = getattr(trainer, "max_tool_calling_iterations", None)
         if max_iters is None:
             max_iters = DEFAULT_MAX_TOOL_CALLING_ITERATIONS
-        # Rollouts the episode budget cut off: they are still graded, on the world as it stood when they were cut.
+        # Rollouts cut off before they ended themselves, by the episode's token budget or by the tool-turn cap: they
+        # are still graded, on the world as it stood when they were cut.
         clipped: set[int] = set()
+        capped: set[int] = set()
         pad_id = resolve_pad_id(tokenizer)
 
         try:
@@ -1728,16 +1729,42 @@ def make_rollout_func(
                         last_turn_ids[idx] = post_seq
                         last_prefix_ids[idx] = next_prompt_ids[pos]
 
+                else:
+                    # Every tool turn was used: a rollout still going has a last turn nobody read or ran.
+                    capped = {
+                        idx
+                        for idx in active_idxs
+                        if idx not in stopped
+                        and not (
+                            envs[idx]._ended
+                            or envs[idx].dropped is not None
+                            or envs[idx]._fatal_error is not None
+                        )
+                    }
+
             # Phase 3: concurrent finish() + LLM-judge grading across all N rollouts.
             # Calling get_reward() on the caller thread avoids nested executor deadlock: the first
             # get_reward() triggers coordinator.finish_all_and_wait(), submitting all active
             # episodes to the coordinator's ThreadPoolExecutor at once.
-            for idx in clipped:
-                envs[idx].truncated = True
             rewards = [env.get_reward() for env in envs]
-            # Which rows of this batch the budget cut off, for whoever reports on the round: a cut-off episode's
-            # reward says where the world stood when it was cut, not that the model tried the task and failed it.
-            trainer._alk_truncated = [idx in clipped for idx in range(len(envs))]
+            # What cut each row of this batch off, or None: returned with the batch (and so kept on `last_rollout`),
+            # since a cut-off episode's reward says where the world stood when it was cut, not that the model tried
+            # the task and failed it.
+            truncated = [
+                "max_completion_length"
+                if idx in clipped
+                else "max_tool_calling_iterations"
+                if idx in capped
+                else None
+                for idx in range(len(envs))
+            ]
+            if capped:
+                warnings.warn(
+                    f"{len(capped)} of {len(envs)} episodes were cut off by max_tool_calling_iterations={int(max_iters)} "
+                    "before they ended themselves. A cut-off episode is graded on the world as it stood, so most read "
+                    "as failed; increase max_tool_calling_iterations so episodes are not truncated",
+                    stacklevel=2,
+                )
             if clipped and max_completion_length is not None:
                 warnings.warn(
                     f"{len(clipped)} of {len(envs)} episodes were cut off by "
@@ -1760,6 +1787,7 @@ def make_rollout_func(
                 "logprobs": logprobs,
                 "env_mask": env_mask,
                 "rewards": rewards,
+                "truncated": truncated,
             }
         finally:
             for cls in distinct_classes:
@@ -1807,7 +1835,8 @@ def _get_grpo_trainer_class() -> type:
             self._alk_logp_media: list[RowMedia] | None = None
             self._alk_placeholder_ids: frozenset[int] = frozenset()
             # The newest batch a rollout produced, exactly as TRL trained on it: ``prompt_ids``, ``completion_ids``,
-            # ``logprobs``, ``env_mask`` and ``rewards`` row by row, plus each row's ``tasks`` handle.
+            # ``logprobs``, ``env_mask``, ``rewards`` and ``truncated`` (what cut the row's episode off, or None) row by
+            # row, plus each row's ``tasks`` handle.
             self.last_rollout: dict[str, Any] | None = None
             # Labels reach whichever side plays the episodes: the environment class (Path A) or a Path B rollout.
             label_target = (
