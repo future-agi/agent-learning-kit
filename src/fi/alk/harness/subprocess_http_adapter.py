@@ -134,43 +134,17 @@ INPUT_SPEC = _input_spec(COMMAND)
 
 _TRACING_BANNER = re.compile(
     r"^(?:\U0001F52D )?OpenTelemetry Tracing Details(?: \U0001F52D)?[ \t]*"
-    r"(?:\n\|(?:  .*|[ \t]*$))+\n?",
+    r"(?:\n\|(?:  .*|[ \t]*$))+"
+    r"(?:\n+`register` has set this TracerProvider.*\nTo disable this behavior.*)?\n?",
     re.MULTILINE,
 )
-_BANNER_SEP_CHARS = frozenset("-=+_|─━═ ")
-
-
-def _is_telemetry_banner_only(text: str) -> bool:
-    """Return True when ``text`` contains only an OpenTelemetry tracing startup banner."""
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    if not lines or "OpenTelemetry Tracing Details" not in lines[0]:
-        return False
-    banner_closed = False
-    for ln in lines[1:]:
-        stripped = ln.strip()
-        if banner_closed:
-            return False
-        if (
-            "set_global_tracer_provider" in stripped
-            or stripped.startswith("To disable this behavior")
-        ):
-            banner_closed = True
-            continue
-        if (
-            stripped.startswith("|")
-            or set(stripped) <= _BANNER_SEP_CHARS
-            or stripped.startswith("`register` has set this TracerProvider")
-        ):
-            continue
-        return False
-    return True
 
 
 def _response_text(stdout: str, stderr: str) -> str:
     cleaned = _ANSI.sub("", stdout).strip()
     if cleaned:
         reply = _TRACING_BANNER.sub("", cleaned).strip()
-        if not reply or _is_telemetry_banner_only(cleaned):
+        if not reply:
             raise RuntimeError(
                 "submitted command produced only an OpenTelemetry tracing startup banner and no chat response"
             )
