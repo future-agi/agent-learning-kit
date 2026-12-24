@@ -784,7 +784,7 @@ def environment_factory(
 
     The probe's tool listing also carries the environment's ``agent_brief`` (the agent's role, the world's clock,
     its policy), which opens the default system prompt. With ``tools=`` nothing reads it: pass ``agent_brief=`` too
-    ("" for none), or the model is told only how to use the tools.
+    ("" for none), or the model is told only how to use the tools (logged at warning level).
 
     The brief is read once, from the probe episode, and opens the prompt of every episode of this class. That is
     the text each episode's own listing serves only while every task of the environment starts on the same clock.
@@ -849,12 +849,11 @@ def environment_factory(
         terminal_arg = None
         speech_tool = _speech_tool_from_specs(tools)
         if agent_brief is None:
-            # No probe episode opened, so nothing read the environment's own brief for its agent.
-            warnings.warn(
+            # Logged, not warned: callers that pass tools= count their warnings or turn them into errors.
+            logger.warning(
                 "environment_factory(tools=...) opens no probe episode, so the environment's agent brief (its role, "
                 "the world's clock, its policy) was not read: pass agent_brief= (the tool listing's `agent_brief`) or "
-                "put your own system prompt in every prompt, or the model is told only how to use the tools",
-                stacklevel=2,
+                "put your own system prompt in every prompt, or the model is told only how to use the tools"
             )
     gate = SessionGate.for_process(max_concurrent_sessions)
     namespace: dict[str, Any] = {

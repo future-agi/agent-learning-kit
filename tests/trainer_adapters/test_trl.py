@@ -1789,7 +1789,7 @@ def test_trl_run_nograd_parity_check_rejects_too_few_graded_even_when_rate_match
     assert report["parity_ok"] is False
 
 
-def test_trl_default_system_prompt_leads_with_the_environments_agent_brief() -> None:
+def test_trl_default_system_prompt_leads_with_the_environments_agent_brief(caplog: pytest.LogCaptureFixture) -> None:
     """The listing's `agent_brief` (the agent's role, the world's clock, its policy) opens the default system prompt;
     an environment that serves none keeps the generic line. A model given only the generic line cannot know the
     world's date."""
@@ -1819,8 +1819,10 @@ def test_trl_default_system_prompt_leads_with_the_environments_agent_brief() -> 
 
     # `tools=` opens no probe episode, so nothing reads the brief: it says so, and takes the brief by name instead.
     tools = [{"name": "say", "description": "Speak.", "input_schema": {}}]
-    with pytest.warns(UserWarning, match="agent brief"):
+    with warnings.catch_warnings(), caplog.at_level("WARNING", logger="fi.alk.trainer_adapters.trl"):
+        warnings.simplefilter("error")  # said in the log: a caller that counts its warnings sees no new one
         blind = environment_factory(ENV, tools=tools, transport=Service(), keepalive_seconds=None, **KEYS)
+    assert sum("agent brief" in record.getMessage() for record in caplog.records) == 1
     assert _default_system_prompt(blind).startswith("You are an agent helping a customer.")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
