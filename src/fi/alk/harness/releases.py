@@ -1919,7 +1919,7 @@ def same_scenario(
         != {"scenario.json"}
     ):
         return False
-    # write_folder re-serializes scenario.json with newer defaults; match plan_change's read_folder == check.
+    # Only scenario.json differs: the same scenario if both files read back as equal (write_folder adds newer defaults).
     from .folder import read_folder
 
     return (
