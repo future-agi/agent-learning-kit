@@ -5991,7 +5991,7 @@ def scenario_tools(
         )
 
     def round_grid() -> dict[str, list[str]]:
-        """The declared grid; a reopened suite with none is dealt on the levels last asked for, else by count alone."""
+        """The declared grid; a reopened suite with none is dealt on levels asked for since the last round, else by count."""
         asked = (target.get("deal_on") or {}) if reopened else {}
         return target.get("axes") or {axis: levels for axis, levels in asked.items() if axis in CANONICAL_AXES}
 
@@ -6739,10 +6739,10 @@ def scenario_tools(
             for axis, levels in (args.get("asked_for") or {}).items()
             if isinstance(levels, list)
         }
-        # A round is dealt on the levels this call asked for; the share bound keeps every level asked so far.
-        target["deal_on"] = asked
         if asked:
             target["asked"] = asked
+            # The next round is dealt on every level asked for since the last one.
+            target["deal_on"] = _merged_grid(target.get("deal_on"), asked)
             said += ". Asked for, not held to a share: " + "; ".join(
                 f"{axis} {', '.join(levels)}" for axis, levels in asked.items()
             )
@@ -7148,6 +7148,8 @@ def scenario_tools(
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
                 briefs.append(deal_brief(name, share, axes))
+            # The asked levels steered this round only.
+            target.pop("deal_on", None)
             summary = suite_summary(kept, grid, fixed_caller=_fixed_authenticated_caller(contract))
             where = write_round_file(destination, str(target.get("for_writers") or ""), summary, briefs)
             return _ok(

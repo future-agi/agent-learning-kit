@@ -663,6 +663,15 @@ def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_
     assert _deals_in(written) == left and len(left[first]) == len(deals[first]) - 3
 
 
+# How _deals_in reads a case dealt by count alone, with no cell named.
+ANY_CELL = ("", "")
+
+
+def _ask(task: str) -> dict[str, list[str]]:
+    """What a person asking for one task passes as asked_for."""
+    return {"task": [task], "disposition": ["hurried"]}
+
+
 def _deals_in(said: str) -> dict[str, list[tuple[str, str]]]:
     """Each deal's cells, one entry per case, read from the deal lines the planner is handed."""
     deals: dict[str, list[tuple[str, str]]] = {}
@@ -673,8 +682,11 @@ def _deals_in(said: str) -> dict[str, list[tuple[str, str]]]:
             deals[current] = []
         elif current and line.startswith("  - "):
             placed, times = line[4:].rsplit(" x", 1)
-            levels = dict(part.split("=") for part in placed.split(", ") if "=" in part)
-            deals[current] += [(levels.get("task", ""), levels.get("disposition", ""))] * int(times)
+            if placed == "any cell":
+                deals[current] += [ANY_CELL] * int(times)
+                continue
+            levels = dict(part.split("=") for part in placed.split(", "))
+            deals[current] += [(levels["task"], levels["disposition"])] * int(times)
     return deals
 
 
@@ -884,10 +896,6 @@ def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(t
     assert "kept" in said
 
 
-# How _deals_in reads a case dealt by count alone, with no cell named.
-ANY_CELL = ("", "")
-
-
 def _reopened(tmp_path, monkeypatch, saved_tasks: list[str]):
     """A session on a suite that already holds one case per task given, with no grid declared."""
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
@@ -919,13 +927,13 @@ def test_adding_to_a_reopened_suite_with_no_grid_is_dealt_by_count_and_may_add_a
 
 def test_adding_to_a_reopened_suite_deals_only_the_levels_asked_for(tmp_path, monkeypatch):
     handlers, kept = _reopened(tmp_path, monkeypatch, TASKS)
-    assert not asyncio.run(handlers["aim_for"]({"count": 45, "asked_for": {"task": ["t1"]}})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 45, "asked_for": _ask("t1")})).get("is_error")
 
     deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
 
-    assert len(deals) == 3 and sum(deals.values(), []) == [("t1", "")] * 40
+    assert len(deals) == 3 and sum(deals.values(), []) == [("t1", "hurried")] * 40
     assert asyncio.run(handlers["submit_scenario"](_case("other", ("t2", "hurried"), "d1"))).get("is_error")
-    assert not asyncio.run(handlers["submit_scenario"](_case("asked", ("t1", "confused"), "d1"))).get("is_error")
+    assert not asyncio.run(handlers["submit_scenario"](_case("asked", ("t1", "hurried"), "d1"))).get("is_error")
 
 
 def test_a_first_suite_with_no_grid_is_never_dealt(tmp_path, monkeypatch):
@@ -942,7 +950,7 @@ def test_cannot_widen_with_no_grid_short_of_the_count_is_refused_and_changes_not
     handlers, kept = _reopened(tmp_path, monkeypatch, ["t1", "t2", "t1"])
     assert not asyncio.run(handlers["aim_for"]({"count": 303})).get("is_error")
 
-    cut = {"count": 50, "cannot_widen": "fifty is enough", "variations": True, "asked_for": {"task": ["t1"]}}
+    cut = {"count": 50, "cannot_widen": "fifty is enough", "variations": True, "asked_for": _ask("t1")}
     assert asyncio.run(handlers["aim_for"](cut)).get("is_error")
     assert asyncio.run(handlers["aim_for"]({**cut, "count": 5, "variations": False, "axes": _grid()})).get("is_error")
 
@@ -955,15 +963,35 @@ def test_cannot_widen_with_no_grid_short_of_the_count_is_refused_and_changes_not
 
 def test_levels_asked_for_once_do_not_steer_a_later_plain_add(tmp_path, monkeypatch):
     handlers, kept = _reopened(tmp_path, monkeypatch, ["t1", "t2", "t3"])
-    assert not asyncio.run(handlers["aim_for"]({"count": 23, "asked_for": {"task": ["t1"]}})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 23, "asked_for": _ask("t1")})).get("is_error")
     asked = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
-    assert sum(asked.values(), []) == [("t1", "")] * 20
+    assert sum(asked.values(), []) == [("t1", "hurried")] * 20
     asyncio.run(handlers["suite_progress"]({"end_round": True}))
 
     assert not asyncio.run(handlers["aim_for"]({"count": 63})).get("is_error")
 
     later = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
     assert sum(later.values(), []) == [ANY_CELL] * 60
+
+
+def test_levels_asked_for_in_two_calls_before_a_round_are_both_dealt(tmp_path, monkeypatch):
+    handlers, kept = _reopened(tmp_path, monkeypatch, ["t1", "t2", "t3"])
+    assert not asyncio.run(handlers["aim_for"]({"count": 23, "asked_for": _ask("t1")})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 43, "asked_for": _ask("t3")})).get("is_error")
+
+    dealt = Counter(sum(_deals_in(_text(asyncio.run(handlers["suite_progress"]({})))).values(), []))
+
+    assert dealt == {("t1", "hurried"): 20, ("t3", "hurried"): 20}
+
+
+def test_levels_asked_for_survive_an_aim_for_that_names_none_until_the_round_is_dealt(tmp_path, monkeypatch):
+    handlers, kept = _reopened(tmp_path, monkeypatch, ["t1", "t2", "t3"])
+    assert not asyncio.run(handlers["aim_for"]({"count": 43, "asked_for": _ask("t1")})).get("is_error")
+    assert not asyncio.run(handlers["aim_for"]({"count": 43, "people": "varied"})).get("is_error")
+
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+
+    assert sum(deals.values(), []) == [("t1", "hurried")] * 40
 
 
 def test_a_suite_within_one_writer_s_share_needs_no_deal(tmp_path, monkeypatch):
