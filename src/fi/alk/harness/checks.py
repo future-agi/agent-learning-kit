@@ -88,9 +88,9 @@ def _evaluate(
     calls: Sequence[Any] = (),
     reference: Sequence[Any] = (),
 ) -> Any:
-    from .world.handler_host import execution_mode, run_authored
+    from .world.handler_host import authored_execution_mode, run_authored
 
-    if mode := execution_mode(world):
+    if mode := authored_execution_mode(world):
         return run_authored(
             source, world, kind=kind, name=name, calls=calls, reference=reference, mode=mode
         )
