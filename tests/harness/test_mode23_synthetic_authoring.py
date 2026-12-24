@@ -1552,3 +1552,286 @@ def test_zero_retry_directive_aliases_and_tool_schema_and_brief_guidance(tmp_pat
 
     assert "NEVER prefix it with 'Held-out evaluation...'" in stage.spec.system_prompt
     assert "NEVER prefix with 'Held-out evaluation...'" in opening(contract, wanted=4, existing=0)
+
+
+def test_p0_2_round2_all_six_inv2_bypass_vectors_rejected_across_all_gates(tmp_path: Path):
+    """Round-2 Opus audit P0-2: all 6 reproduced bypass vectors fail across all 3 INV-2 gates."""
+    # Direct normalization checks on _coerce_numeric and _values_equivalent
+    assert mat._coerce_numeric("Rs. 10,500.00") == pytest.approx(10500.0)
+    assert mat._coerce_numeric("₹1,84,250.00") == pytest.approx(184250.0)
+    assert mat._coerce_numeric("$10,500") == pytest.approx(10500.0)
+    assert mat._coerce_numeric("10500.00") == pytest.approx(10500.0)
+    assert mat._coerce_numeric("PO-4471") is None
+    assert mat._coerce_numeric("INV-2026-0042") is None
+    assert mat._values_equivalent("₹1,84,250.00", 184250)
+    assert mat._values_equivalent("$10,500", 10500)
+    assert mat._values_equivalent("Rs. 10,500.00", "10500.00")
+    assert mat._values_equivalent("ACME TRADERS", "Acme Traders")
+    assert mat._values_equivalent('{"grand_total": "Rs. 10,500.00"}', {"grand_total": 10500})
+    assert not mat._values_equivalent(True, 1)
+
+    base_gt_fields = {
+        "grand_total": 10500.0,
+        "subtotal": 8898.31,
+        "inr_total": 184250.0,
+        "vendor_name": "Acme Traders",
+        "vendor_gstin": "27AABCU9603R1ZM",
+    }
+    base_field_schema = {k: "string" for k in base_gt_fields}
+    base_sub_goals = [f"field:{k}" for k in base_gt_fields]
+
+    bypass_cases: list[tuple[str, dict[str, object], dict[str, object]]] = [
+        (
+            "1_literal_replace_leaks_grand_total",
+            {"po_number": "PO-101"},
+            {
+                "tables": [
+                    {
+                        "table": "purchase_orders",
+                        "columns": {
+                            "po_number": "po_number",
+                            "expected_total": {"literal": 9000.0},
+                        },
+                        "discrepancy": {
+                            "column": "expected_total",
+                            "mode": "replace",
+                            "value": 10500,
+                        },
+                    }
+                ]
+            },
+        ),
+        (
+            "2_nongraded_fact_offset_lands_on_gt",
+            {"po_number": "PO-102", "base_amount": 10000.0},
+            {
+                "tables": [
+                    {
+                        "table": "purchase_orders",
+                        "columns": {
+                            "po_number": "po_number",
+                            "expected_total": "base_amount",
+                        },
+                        "discrepancy": {
+                            "column": "expected_total",
+                            "mode": "offset",
+                            "delta": 500.0,
+                        },
+                    }
+                ]
+            },
+        ),
+        (
+            "3a_jsonb_dict_embeds_gt",
+            {"po_number": "PO-103", "payload": {"grand_total": 10500, "note": "ok"}},
+            {
+                "tables": [
+                    {
+                        "table": "purchase_orders",
+                        "columns": {
+                            "po_number": "po_number",
+                            "meta": "payload",
+                        },
+                    }
+                ]
+            },
+        ),
+        (
+            "3b_json_string_embeds_gt",
+            {"po_number": "PO-103B", "payload_str": '{"nested": [{"total": "₹1,84,250.00"}]}'},
+            {
+                "tables": [
+                    {
+                        "table": "purchase_orders",
+                        "columns": {
+                            "po_number": "po_number",
+                            "meta_text": "payload_str",
+                        },
+                    }
+                ]
+            },
+        ),
+        (
+            "3c_list_embeds_gt",
+            {"po_number": "PO-103C", "tags_list": ["benign", "$10,500"]},
+            {
+                "tables": [
+                    {
+                        "table": "purchase_orders",
+                        "columns": {
+                            "po_number": "po_number",
+                            "tags": "tags_list",
+                        },
+                    }
+                ]
+            },
+        ),
+        (
+            "4_case_variant_vendor_name",
+            {"po_number": "PO-104", "display_vendor": "ACME TRADERS"},
+            {
+                "tables": [
+                    {
+                        "table": "purchase_orders",
+                        "columns": {
+                            "po_number": "po_number",
+                            "supplier": "display_vendor",
+                        },
+                    }
+                ]
+            },
+        ),
+        (
+            "5_formatted_currency_variant",
+            {"po_number": "PO-105", "formatted_total": "Rs. 10,500.00"},
+            {
+                "tables": [
+                    {
+                        "table": "purchase_orders",
+                        "columns": {
+                            "po_number": "po_number",
+                            "amount_label": "formatted_total",
+                        },
+                    }
+                ]
+            },
+        ),
+        (
+            "6_discrepancy_cross_field_leak",
+            {"po_number": "PO-106", **base_gt_fields},
+            {
+                "tables": [
+                    {
+                        "table": "purchase_orders",
+                        "columns": {
+                            "po_number": "po_number",
+                            "expected_total": "grand_total",
+                        },
+                        "discrepancy": {
+                            "column": "expected_total",
+                            "mode": "replace",
+                            "value": 8898.31,
+                        },
+                    }
+                ]
+            },
+        ),
+    ]
+
+    for case_name, facts, wb in bypass_cases:
+        _planned_rows, planned_discs = mat._plan_hybrid_seed_rows(
+            facts, wb, scenario_key=case_name
+        )
+        gt = {
+            "fields": dict(base_gt_fields),
+            "injected_discrepancies": planned_discs,
+        }
+        seed_sql = mat.generate_hybrid_world_seed_sql(facts, wb, scenario_key=case_name)
+
+        # Gate 1: validate_test_split_world_bindings
+        binding_violations = mat.validate_test_split_world_bindings(
+            split="test",
+            scenario_facts=facts,
+            world_bindings=wb,
+            ground_truth=gt,
+            field_schema=base_field_schema,
+            sub_goals=base_sub_goals,
+            scenario_key=case_name,
+        )
+        assert binding_violations, f"{case_name}: validate_test_split_world_bindings missed leak"
+
+        # Gate 2: check_hybrid_seed_sql_test_leak (SQL-only, without world_bindings)
+        sql_violations = mat.check_hybrid_seed_sql_test_leak(
+            seed_sql=seed_sql,
+            ground_truth=gt,
+            split="test",
+            scenario_key=case_name,
+            world_bindings=None,
+            scenario_facts=None,
+            field_schema=base_field_schema,
+            sub_goals=base_sub_goals,
+        )
+        assert sql_violations, f"{case_name}: check_hybrid_seed_sql_test_leak missed leak"
+
+        # Gate 3: verify_hybrid_world_seed_inv2 on a materialized scenario workspace
+        ws = tmp_path / f"ws_{case_name}"
+        sc_dir = ws / "scenarios" / case_name
+        sc_dir.mkdir(parents=True)
+        (ws / "private" / "ground_truth").mkdir(parents=True)
+        (ws / "private" / "specs").mkdir(parents=True)
+        (ws / "private" / "ground_truth" / f"{case_name}.json").write_text(
+            json.dumps(gt), encoding="utf-8"
+        )
+        (ws / "private" / "specs" / f"{case_name}.json").write_text(
+            json.dumps(
+                {
+                    "type": "document",
+                    "spec": {"field_schema": base_field_schema},
+                    "world_bindings": wb,
+                    "scenario_facts": facts,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (sc_dir / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "key": case_name,
+                    "scenario_key": case_name,
+                    "split": "test",
+                    "sub_goals": base_sub_goals,
+                    "materialization_spec": {"type": "document", "spec": {}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (sc_dir / "world_seed.sql").write_text(seed_sql, encoding="utf-8")
+        inv2_violations = mat.verify_hybrid_world_seed_inv2(ws)
+        assert inv2_violations, f"{case_name}: verify_hybrid_world_seed_inv2 missed leak"
+
+    # Control: clean differing discrepancy with non-graded join key passes all 3 gates.
+    clean_facts = {"po_number": "PO-999", **base_gt_fields}
+    clean_wb = {
+        "tables": [
+            {
+                "table": "purchase_orders",
+                "columns": {
+                    "po_number": "po_number",
+                    "expected_total": "grand_total",
+                },
+                "discrepancy": {
+                    "column": "expected_total",
+                    "mode": "scale",
+                    "factor": 0.85,
+                },
+            }
+        ]
+    }
+    _, clean_discs = mat._plan_hybrid_seed_rows(clean_facts, clean_wb, scenario_key="clean_case")
+    clean_gt = {"fields": dict(base_gt_fields), "injected_discrepancies": clean_discs}
+    clean_sql = mat.generate_hybrid_world_seed_sql(clean_facts, clean_wb, scenario_key="clean_case")
+    assert (
+        mat.validate_test_split_world_bindings(
+            split="test",
+            scenario_facts=clean_facts,
+            world_bindings=clean_wb,
+            ground_truth=clean_gt,
+            field_schema=base_field_schema,
+            sub_goals=base_sub_goals,
+            scenario_key="clean_case",
+        )
+        == []
+    )
+    assert (
+        mat.check_hybrid_seed_sql_test_leak(
+            seed_sql=clean_sql,
+            ground_truth=clean_gt,
+            split="test",
+            scenario_key="clean_case",
+            world_bindings=clean_wb,
+            scenario_facts=clean_facts,
+            field_schema=base_field_schema,
+            sub_goals=base_sub_goals,
+        )
+        == []
+    )

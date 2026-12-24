@@ -487,6 +487,8 @@ def normalize_compose(document: dict, source: Path, *, capabilities: dict) -> di
                     raise ComposeRuntimeError("compose_tmpfs_mount_overlap")
                 destinations.append(target)
             service["tmpfs"] = entries
+        if "x-alk-hybrid-seed" in service:
+            destinations.append(PurePosixPath(service["x-alk-hybrid-seed"]["destination"]))
         environment_names = set(environment)
         for raw in bindings:
             binding = RuntimeSecretFile.model_validate(raw)
@@ -1046,11 +1048,18 @@ class CertifiedComposeRuntimeProvider:
         (directory / "configured").touch(mode=0o600)
         for name, items in resource_mounts.items():
             bindings[name].extend(items)
-        for name, items in hybrid_seed_mounts.items():
-            bindings[name].extend(items)
-        if any(bindings.values()) or any(directory_mounts.values()):
+        if (
+            any(bindings.values())
+            or any(hybrid_seed_mounts.values())
+            or any(directory_mounts.values())
+        ):
             self._mount_secret_files(
-                directory, runtime.runtime_id, document, bindings, directory_mounts
+                directory,
+                runtime.runtime_id,
+                document,
+                bindings,
+                directory_mounts,
+                hybrid_seed_mounts=hybrid_seed_mounts,
             )
         self._command(
             directory,
@@ -1098,13 +1107,23 @@ class CertifiedComposeRuntimeProvider:
         runtime.state = RuntimeState.READY
 
     def _mount_secret_files(
-        self, directory, project, document, bindings, directory_mounts=None
+        self,
+        directory,
+        project,
+        document,
+        bindings,
+        directory_mounts=None,
+        hybrid_seed_mounts=None,
     ):
         directory_mounts = directory_mounts or {}
+        hybrid_seed_mounts = hybrid_seed_mounts or {}
         directory_owners = {}
         # Probe images before mounting credentials; the application entrypoint never runs.
-        for name, items in bindings.items():
-            if not items and not directory_mounts.get(name):
+        for name in document["services"]:
+            items = bindings.get(name, [])
+            seed_items = hybrid_seed_mounts.get(name, [])
+            dir_items = directory_mounts.get(name, [])
+            if not items and not seed_items and not dir_items:
                 continue
             if document["services"][name].get("build"):
                 self._command(directory, project, "build", name, timeout=1800)
@@ -1129,7 +1148,8 @@ class CertifiedComposeRuntimeProvider:
                     probe,
                     "alk-file-probe",
                     *[item["destination"] for item in items],
-                    *[item["target"] for item in directory_mounts.get(name, [])],
+                    *[item["destination"] for item in seed_items],
+                    *[item["target"] for item in dir_items],
                     private_output=True,
                 )
                 .strip()
@@ -1140,48 +1160,88 @@ class CertifiedComposeRuntimeProvider:
             uid, gid = map(int, identity)
             if max(uid, gid) >= 2**32 - 1:
                 raise ComposeRuntimeError("compose_secret_file_owner_invalid")
-            for mount in directory_mounts.get(name, []):
+            for mount in dir_items:
                 path = Path(mount["source"])
                 if path in directory_owners and directory_owners[path] != (uid, gid):
                     raise ComposeRuntimeError("compose_directory_owner_conflict")
                 directory_owners[path] = (uid, gid)
                 _own_directory(path, uid, gid)
-            private = directory / "secret-files" / name
-            private.mkdir(mode=0o700, parents=True, exist_ok=True)
-            for index, item in enumerate(items):
-                path = private / str(index)
-                path.unlink(missing_ok=True)
-                fd = os.open(
-                    path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-                )
-                try:
-                    with os.fdopen(fd, "wb") as output:
-                        output.write(
-                            (
-                                item["content"]
-                                if "content" in item
-                                else self.configuration[item["alias"]]
-                            ).encode()
-                        )
-                    os.chown(path, uid, gid)
-                except BaseException:
+
+            service = document["services"][name]
+
+            def _stage_mounts(
+                mount_items,
+                *,
+                subdir: str,
+                dir_mode: int,
+                file_mode: int,
+                force_read_only: bool,
+            ) -> None:
+                if not mount_items:
+                    return
+                staging_root = directory / subdir
+                staging_root.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+                os.chmod(staging_root, dir_mode)
+                staging_dir = staging_root / name
+                staging_dir.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+                os.chmod(staging_dir, dir_mode)
+                for index, item in enumerate(mount_items):
+                    path = staging_dir / str(index)
                     path.unlink(missing_ok=True)
-                    raise
-                service = document["services"][name]
-                service["volumes"].append(
-                    {
-                        "type": "bind",
-                        "source": str(path),
-                        "target": item["destination"],
-                        "read_only": (
-                            item.get("read_only", True) if "content" in item else True
-                        ),
-                    }
-                )
-                if item.get("environment_variable"):
-                    service["environment"][item["environment_variable"]] = item[
-                        "destination"
-                    ]
+                    fd = os.open(
+                        path,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        file_mode,
+                    )
+                    try:
+                        with os.fdopen(fd, "wb") as output:
+                            os.fchmod(output.fileno(), file_mode)
+                            output.write(
+                                (
+                                    item["content"]
+                                    if "content" in item
+                                    else self.configuration[item["alias"]]
+                                ).encode()
+                            )
+                        os.chown(path, uid, gid)
+                    except BaseException:
+                        path.unlink(missing_ok=True)
+                        raise
+                    service["volumes"].append(
+                        {
+                            "type": "bind",
+                            "source": str(path),
+                            "target": item["destination"],
+                            "read_only": (
+                                True
+                                if force_read_only
+                                else (
+                                    item.get("read_only", True)
+                                    if "content" in item
+                                    else True
+                                )
+                            ),
+                        }
+                    )
+                    if item.get("environment_variable"):
+                        service["environment"][item["environment_variable"]] = item[
+                            "destination"
+                        ]
+
+            _stage_mounts(
+                items,
+                subdir="secret-files",
+                dir_mode=0o700,
+                file_mode=0o600,
+                force_read_only=False,
+            )
+            _stage_mounts(
+                seed_items,
+                subdir="hybrid-seed",
+                dir_mode=0o755,
+                file_mode=0o644,
+                force_read_only=True,
+            )
         (directory / "compose.json").write_text(json.dumps(document))
 
     def _probe(self, runtime, bundle, probe):

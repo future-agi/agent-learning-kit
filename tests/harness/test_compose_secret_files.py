@@ -241,3 +241,126 @@ def test_compiler_rejects_secret_binding_without_target_reference(tmp_path, purp
             output=tmp_path / "output",
             contract=contract,
         )
+
+
+def test_hybrid_seed_mounts_0644_in_0755_dir_while_secrets_stay_0600_in_0700_dir(
+    tmp_path, monkeypatch
+):
+    """P1-1: x-alk-hybrid-seed mounts 0644 under 0755 dir so gosu postgres can read initdb SQL; secrets stay 0600/0700."""
+    import asyncio
+    import os
+    from types import SimpleNamespace
+    from fi.alk.harness.bundle_v2 import BundleProvenanceV2, RuntimeKindV2
+    from fi.alk.harness.certified_compose_runtime import CertifiedComposeRuntimeProvider
+    from fi.alk.harness.provision import source_fingerprint
+
+    source, bundle_dir, work = (
+        tmp_path / name for name in ("source", "bundle", "work")
+    )
+    for path in (source, bundle_dir, work):
+        path.mkdir()
+
+    seed_sql = 'INSERT INTO "purchase_orders" ("po_number") VALUES (\'PO-441\') ON CONFLICT DO NOTHING;\n'
+    seed_target = "/docker-entrypoint-initdb.d/zz-alk-hybrid-world-seed.sql"
+    compose_doc = {
+        "services": {
+            "app": {
+                "image": "example/app",
+                "x-alk-secret-files": [
+                    {
+                        "alias": "ADC",
+                        "destination": "/run/credentials/adc.json",
+                        "environment_variable": "GOOGLE_APPLICATION_CREDENTIALS",
+                    }
+                ],
+            },
+            "db": {
+                "image": "postgres:16",
+                "environment": {"POSTGRES_DB": "erp"},
+                "x-alk-hybrid-seed": {
+                    "destination": seed_target,
+                    "content": seed_sql,
+                },
+            },
+        }
+    }
+    (bundle_dir / "compose.json").write_text(json.dumps(compose_doc))
+    bundle = SimpleNamespace(
+        provenance=BundleProvenanceV2(
+            source_kind="local", source_digest=source_fingerprint(source)
+        ),
+        runtime=SimpleNamespace(kind=RuntimeKindV2.COMPOSE, document="compose.json"),
+        seed=None,
+        digest="sha256:" + "e" * 64,
+        capabilities={},
+        readiness=[],
+    )
+    owner = CertifiedComposeRuntimeProvider(
+        socket_path=tmp_path / "socket", configuration={"ADC": "top-secret-cred"}
+    )
+    monkeypatch.setattr(owner, "_check_socket", lambda: None)
+
+    chown_calls: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr(
+        os, "chown", lambda p, uid, gid: chown_calls.append((Path(p), uid, gid))
+    )
+
+    observed_secret_paths: list[Path] = []
+    observed_seed_paths: list[Path] = []
+
+    def command(directory, project, *args, **kwargs):
+        current = json.loads((directory / "compose.json").read_text())
+        if args[0] == "config":
+            return json.dumps(current)
+        if args[0] == "run":
+            # Simulate official postgres:16 image default root (0:0) vs non-root app (1000:1000).
+            svc_name = args[args.index("/bin/sh") + 1]
+            if svc_name == "db":
+                assert seed_target in args
+                return "0\n0\n"
+            return "1000\n1000\n"
+        if args[0] == "up":
+            app_mount = current["services"]["app"]["volumes"][0]
+            assert app_mount["target"] == "/run/credentials/adc.json"
+            assert app_mount["read_only"] is True
+            secret_path = Path(app_mount["source"])
+            assert secret_path.stat().st_mode & 0o777 == 0o600
+            assert secret_path.parent.stat().st_mode & 0o777 == 0o700
+            assert secret_path.parent.parent.name == "secret-files"
+            assert secret_path.parent.parent.stat().st_mode & 0o777 == 0o700
+            assert secret_path.read_text() == "top-secret-cred"
+            observed_secret_paths.append(secret_path)
+
+            db_mount = current["services"]["db"]["volumes"][0]
+            assert db_mount["target"] == seed_target
+            assert db_mount["read_only"] is True
+            seed_path = Path(db_mount["source"])
+            assert seed_path.stat().st_mode & 0o777 == 0o644
+            assert seed_path.parent.stat().st_mode & 0o777 == 0o755
+            assert seed_path.parent.parent.name == "hybrid-seed"
+            assert seed_path.parent.parent.stat().st_mode & 0o777 == 0o755
+            assert seed_path.read_text() == seed_sql
+            observed_seed_paths.append(seed_path)
+        return ""
+
+    monkeypatch.setattr(owner, "_command", command)
+
+    # Even under a restrictive 0o077 umask, hybrid-seed stays 0644/0755 and secrets stay 0600/0700.
+    old_umask = os.umask(0o077)
+    try:
+        async def run():
+            worlds = await owner.provision(
+                bundle, source=source, bundle_dir=bundle_dir, work_directory=work
+            )
+            await owner.reset(worlds[0], work_directory=work)
+            await owner.close(work_directory=work)
+
+        asyncio.run(run())
+    finally:
+        os.umask(old_umask)
+
+    assert len(observed_secret_paths) == 2
+    assert len(observed_seed_paths) == 2
+    assert any(uid == 0 and gid == 0 and p == observed_seed_paths[0] for p, uid, gid in chown_calls)
+    assert any(uid == 1000 and gid == 1000 and p == observed_secret_paths[0] for p, uid, gid in chown_calls)
+    assert all(not p.exists() for p in (*observed_secret_paths, *observed_seed_paths))

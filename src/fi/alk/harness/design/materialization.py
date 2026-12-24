@@ -63,7 +63,31 @@ _PRIVATE_SPEC_STAGING_FILE = "materialization_spec.private.json"
 PREVIEW_DIR = ".previews"
 MATERIALIZE_CACHE_DIR = ".materialize-cache"
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_CURRENCY_STRIP_RE = re.compile(r"[^\d.\-]")
+_CURRENCY_TOKEN_RE_SRC = (
+    r"(?:"
+    r"Rs\.?|Re\.?|Rp\.?|SFr\.?|Php|RM"
+    r"|INR|USD|EUR|GBP|JPY|CNY|CAD|AUD|CHF|SGD|HKD|AED|SAR|NZD|ZAR|BRL|MXN|KRW"
+    r"|US\$|CA\$|AU\$|NZ\$|HK\$|S\$"
+    r"|[\$€£¥₹₩₽₺₪₫฿₱]"
+    r")"
+)
+_NUMERIC_CURRENCY_RE = re.compile(
+    r"^\s*"
+    r"(?P<sign1>[+-])?\s*"
+    r"(?:(?:" + _CURRENCY_TOKEN_RE_SRC + r")\s*)?"
+    r"(?P<sign2>[+-])?\s*"
+    r"(?P<num>"
+    r"(?:\d{1,3}(?:\.\d{3})+,\d{1,2})"
+    r"|(?:\d{1,3}(?:[,_\u00a0 ]\d{2,3})+(?:\.\d+)?)"
+    r"|(?:\d+(?:\.\d+)?)"
+    r"|(?:\.\d+)"
+    r")"
+    r"(?P<exp>[eE][+-]?\d+)?"
+    r"(?:\s*/-)?"
+    r"(?:\s*(?:" + _CURRENCY_TOKEN_RE_SRC + r"))?"
+    r"\s*$",
+    re.IGNORECASE,
+)
 
 MODALITY_TO_DIRECTIVE_TYPE: dict[str, str] = {
     "ocr_document": "document",
@@ -1087,11 +1111,35 @@ def _coerce_numeric(value: Any) -> float | None:
         f = float(value)
         return f if math.isfinite(f) else None
     if isinstance(value, str):
-        cleaned = _CURRENCY_STRIP_RE.sub("", value.strip())
-        if not cleaned or cleaned in ("-", ".", "-."):
+        text = value.strip()
+        if not text:
             return None
+        negative_paren = False
+        if text.startswith("(") and text.endswith(")"):
+            inner = text[1:-1].strip()
+            if inner:
+                negative_paren = True
+                text = inner
+        match = _NUMERIC_CURRENCY_RE.match(text)
+        if not match:
+            return None
+        sign1 = match.group("sign1") or ""
+        sign2 = match.group("sign2") or ""
+        if sign1 and sign2:
+            return None
+        sign = sign1 or sign2
+        if negative_paren:
+            if sign:
+                return None
+            sign = "-"
+        raw_num = match.group("num")
+        exp = match.group("exp") or ""
+        if "," in raw_num and "." in raw_num and raw_num.rfind(",") > raw_num.rfind("."):
+            normalized = raw_num.replace(".", "").replace(",", ".")
+        else:
+            normalized = re.sub(r"[,_\u00a0 ]+", "", raw_num)
         try:
-            f = float(cleaned)
+            f = float(f"{sign}{normalized}{exp}")
         except ValueError:
             return None
         return f if math.isfinite(f) else None
@@ -1394,9 +1442,13 @@ def _split_sql_values(raw_values: str) -> list[Any]:
             parsed.append(True)
         elif upper == "FALSE":
             parsed.append(False)
-        elif token.startswith("'") and token.endswith("'::jsonb"):
-            inner = token[1 : -len("'::jsonb")].replace("''", "'")
-            parsed.append(json.loads(inner))
+        elif token.startswith("'") and token.lower().endswith(("'::jsonb", "'::json")):
+            suffix_len = len("'::jsonb") if token.lower().endswith("'::jsonb") else len("'::json")
+            inner = token[1:-suffix_len].replace("''", "'")
+            try:
+                parsed.append(json.loads(inner))
+            except ValueError:
+                parsed.append(inner)
         elif token.startswith("'") and token.endswith("'"):
             parsed.append(token[1:-1].replace("''", "'"))
         else:
@@ -1593,18 +1645,108 @@ def apply_answer_mapping(
     return json.dumps(remap_answer_fields(parsed, answer_mapping), ensure_ascii=False)
 
 
+def _try_parse_json_container(value: Any) -> dict[str, Any] | list[Any] | None:
+    """Parse a JSON-encoded object or array string; return None otherwise."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if len(stripped) < 2 or stripped[0] not in ("{", "["):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    if isinstance(parsed, (dict, list)):
+        return parsed
+    return None
+
+
+def _iter_embedded_values(value: Any, *, _depth: int = 0) -> list[Any]:
+    """Return ``value`` plus all recursively nested dict/list/tuple/JSON-string payloads."""
+    if _depth > 16:
+        return [value]
+    collected: list[Any] = [value]
+    if isinstance(value, str):
+        parsed = _try_parse_json_container(value)
+        if parsed is not None:
+            collected.extend(_iter_embedded_values(parsed, _depth=_depth + 1))
+        return collected
+    if isinstance(value, Mapping):
+        for item in value.values():
+            collected.extend(_iter_embedded_values(item, _depth=_depth + 1))
+        return collected
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            collected.extend(_iter_embedded_values(item, _depth=_depth + 1))
+        return collected
+    return collected
+
+
 def _values_equivalent(left: Any, right: Any) -> bool:
-    if left == right:
-        return True
     if left is None or right is None:
-        return False
+        return left is right
     if isinstance(left, bool) or isinstance(right, bool):
         return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if isinstance(left, str):
+        left_json = _try_parse_json_container(left)
+        if left_json is not None:
+            left = left_json
+    if isinstance(right, str):
+        right_json = _try_parse_json_container(right)
+        if right_json is not None:
+            right = right_json
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        if len(left) != len(right):
+            return False
+        left_norm = {" ".join(str(k).split()).casefold(): v for k, v in left.items()}
+        right_norm = {" ".join(str(k).split()).casefold(): v for k, v in right.items()}
+        if set(left_norm) != set(right_norm):
+            return False
+        return all(_values_equivalent(left_norm[k], right_norm[k]) for k in left_norm)
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            _values_equivalent(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, (Mapping, list, tuple)) or isinstance(right, (Mapping, list, tuple)):
+        return False
+    if left == right:
+        return True
     ln = _coerce_numeric(left)
     rn = _coerce_numeric(right)
     if ln is not None and rn is not None:
         return abs(ln - rn) <= 1e-6
-    return str(left).strip() == str(right).strip()
+    return " ".join(str(left).split()).casefold() == " ".join(str(right).split()).casefold()
+
+
+def _value_contains_gt(candidate: Any, target: Any) -> bool:
+    """Return True if ``candidate`` equals or recursively embeds ``target``."""
+    if candidate is None or target is None:
+        return False
+    return any(_values_equivalent(item, target) for item in _iter_embedded_values(candidate))
+
+
+def _find_leaked_graded_gt_key(
+    candidate: Any, graded_gt: Mapping[str, Any]
+) -> str | None:
+    """Return the first graded GT key whose nontrivial value is matched or embedded in ``candidate``."""
+    if candidate is None or not graded_gt:
+        return None
+    embedded_candidates = _iter_embedded_values(candidate)
+    for gt_key, gt_val in graded_gt.items():
+        if not _is_nontrivial_gt_value(gt_val):
+            continue
+        if any(_values_equivalent(item, gt_val) for item in embedded_candidates):
+            return gt_key
+        if (
+            isinstance(gt_val, (Mapping, list, tuple))
+            or _try_parse_json_container(gt_val) is not None
+        ):
+            for gt_leaf in _iter_embedded_values(gt_val)[1:]:
+                if not _is_nontrivial_gt_value(gt_leaf):
+                    continue
+                if any(_values_equivalent(item, gt_leaf) for item in embedded_candidates):
+                    return gt_key
+    return None
 
 
 def verify_hybrid_fact_consistency(
@@ -1887,6 +2029,7 @@ def validate_test_split_world_bindings(
     violations: list[str] = []
     for row in planned_rows:
         tbl = row["table"]
+        flagged_cols: set[str] = set()
         for col, fkey in row["fact_map"].items():
             base_key = fkey.split(".", 1)[0]
             if fkey in graded_keys or base_key in graded_keys:
@@ -1895,23 +2038,32 @@ def validate_test_split_world_bindings(
                         f"{prefix}INV-2 holdout contamination: test-split world_bindings binds "
                         f"graded key {fkey!r} into {tbl}.{col} without an explicit injected discrepancy"
                     )
+                    flagged_cols.add(col)
                 else:
                     disc = disc_by_tc[(tbl, col)]
                     gt_val = graded_gt.get(fkey, disc.get("media_value"))
-                    if _values_equivalent(disc["seed_value"], disc["media_value"]) or (
-                        fkey in graded_gt and _values_equivalent(disc["seed_value"], gt_val)
+                    if _value_contains_gt(disc["seed_value"], disc["media_value"]) or (
+                        fkey in graded_gt and _value_contains_gt(disc["seed_value"], gt_val)
                     ):
                         violations.append(
                             f"{prefix}INV-2 holdout contamination: test-split discrepancy on "
                             f"{tbl}.{col} (for graded key {fkey!r}) still matches graded ground-truth value"
                         )
+                        flagged_cols.add(col)
         for col, col_val in row["columns"].items():
-            if col in row["fact_map"] or (tbl, col) in disc_by_tc:
+            if col in flagged_cols:
                 continue
-            if col in graded_gt and _values_equivalent(col_val, graded_gt[col]):
+            if col in graded_gt and _value_contains_gt(col_val, graded_gt[col]):
                 violations.append(
-                    f"{prefix}INV-2 holdout contamination: test-split literal/default {tbl}.{col} "
+                    f"{prefix}INV-2 holdout contamination: test-split binding {tbl}.{col} "
                     f"leaks graded ground-truth key {col!r}"
+                )
+                continue
+            leaked_gt_key = _find_leaked_graded_gt_key(col_val, graded_gt)
+            if leaked_gt_key is not None:
+                violations.append(
+                    f"{prefix}INV-2 holdout contamination: test-split binding {tbl}.{col} "
+                    f"leaks held-out ground-truth value for {leaked_gt_key!r}"
                 )
     return violations
 
@@ -1973,33 +2125,39 @@ def check_hybrid_seed_sql_test_leak(
     prefix = f"{scenario_key}: " if scenario_key else ""
     for tbl, cols in _parse_insert_rows(seed_sql):
         for col, sql_val in cols.items():
+            col_flagged = False
             if (tbl, col) in disc_by_tc:
                 disc = disc_by_tc[(tbl, col)]
                 fk = str(disc.get("fact_key") or col)
-                if fk in graded_gt and _values_equivalent(sql_val, graded_gt[fk]):
+                if fk in graded_gt and _value_contains_gt(sql_val, graded_gt[fk]):
                     violations.append(
                         f"{prefix}INV-2 holdout contamination: test-split seed {tbl}.{col} "
                         f"equals graded ground-truth field {fk!r}"
                     )
-                elif _values_equivalent(sql_val, disc.get("media_value")):
+                    col_flagged = True
+                elif _value_contains_gt(sql_val, disc.get("media_value")):
                     violations.append(
                         f"{prefix}INV-2 holdout contamination: test-split discrepancy "
                         f"{tbl}.{col} does not differ from media value"
                     )
-                continue
-            if col in graded_gt and _values_equivalent(sql_val, graded_gt[col]):
+                    col_flagged = True
+            if (
+                not col_flagged
+                and col in graded_gt
+                and _value_contains_gt(sql_val, graded_gt[col])
+            ):
                 violations.append(
                     f"{prefix}INV-2 holdout contamination: test-split seed {tbl}.{col} "
                     f"leaks graded ground-truth field {col!r}"
                 )
-                continue
-            for gt_key, gt_val in graded_gt.items():
-                if _is_nontrivial_gt_value(gt_val) and _values_equivalent(sql_val, gt_val):
+                col_flagged = True
+            if not col_flagged:
+                leaked_gt_key = _find_leaked_graded_gt_key(sql_val, graded_gt)
+                if leaked_gt_key is not None:
                     violations.append(
                         f"{prefix}INV-2 holdout contamination: test-split seed {tbl}.{col} "
-                        f"leaks held-out ground-truth value for {gt_key!r}"
+                        f"leaks held-out ground-truth value for {leaked_gt_key!r}"
                     )
-                    break
     return violations
 
 
