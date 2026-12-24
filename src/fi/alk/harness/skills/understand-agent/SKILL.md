@@ -404,6 +404,15 @@ Find, in roughly this order:
    the process an empty list (`{"agent": []}`): an empty `required_environment` says nothing, and
    the save asks once for an answer.
 
+   **Python callable agents (`kind: "callable"`).** Whenever a Python repository exports an
+   importable chat function or method (for example `def run_agent(message: str) -> str`,
+   `def chat(...)`, or `Class.respond`) and has no HTTP server, Compose topology, or
+   noninteractive CLI entrypoint, declare `execution: "auto"`, `command: []`, and
+   `interface: {"kind": "callable", "protocol": "fi.alk", "entrypoint": "module:callable"}`
+   (omit `entrypoint` only when the repository defines a unique module-level agent callback or
+   a single-graph `langgraph.json` without `langgraph-cli`). Never declare `kind: "command"` on a
+   Python library module that has no `if __name__ == "__main__":` block or CLI/stdin handling.
+
    **Noninteractive CLI agents (`kind: "command"`).** When a repository ships a noninteractive
    one-shot CLI (and no HTTP server, exported agent callback, or `langgraph.json`), declare
    `interface: {"kind": "command", "protocol": "fi.alk", "command_input": ...}` and set

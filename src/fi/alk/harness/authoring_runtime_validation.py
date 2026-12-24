@@ -2222,15 +2222,86 @@ async def _certify_surface(
     ]
     if not failing_checks:
         failing_checks = [check for check in report.checks if not check.passed]
-    soft_problems = tuple(
+    soft_problems = _run_cua_cert_soft_problems(failing_checks)
+    return False, "cua_certification_failed", soft_problems
+
+
+def _format_cua_cert_detail(check: Any) -> str:
+    """Format a CUA certification check failure detail for repair, preserving ``check.detail`` as prefix."""
+    from .outbound import redact_outbound_text
+
+    base = str(getattr(check, "detail", "") or "")
+    evidence = getattr(check, "evidence", None)
+    if not isinstance(evidence, Mapping):
+        return base
+    facts: list[str] = []
+    scenarios_map = evidence.get("scenarios")
+    if isinstance(scenarios_map, Mapping):
+        for key, info in scenarios_map.items():
+            if not isinstance(info, Mapping):
+                continue
+            parts: list[str] = []
+            step_errors = [
+                str(e).strip()
+                for e in (info.get("step_errors") or ())
+                if str(e).strip()
+            ]
+            if step_errors:
+                parts.append("step_errors=" + "; ".join(step_errors[:3]))
+            failed_det = [
+                f"{v.get('name') or v.get('kind')}({v.get('kind')})"
+                for v in (info.get("verifiers") or ())
+                if isinstance(v, Mapping)
+                and not v.get("passed")
+                and str(v.get("kind") or "").strip().lower()
+                not in ("visual", "web_judge")
+            ]
+            if failed_det:
+                parts.append("failed_verifiers=" + ", ".join(failed_det[:5]))
+            pert_err = str(info.get("perturbation_error") or "").strip()
+            if pert_err:
+                parts.append(pert_err)
+            if parts:
+                facts.append(f"{key}: {'; '.join(parts)}")
+    per_scenario = evidence.get("per_scenario")
+    seen_cheat = False
+    if isinstance(per_scenario, Mapping):
+        for key, item in per_scenario.items():
+            if not isinstance(item, Mapping):
+                continue
+            sub_ev = item.get("evidence")
+            if isinstance(sub_ev, Mapping):
+                sub_failures = [
+                    str(f).strip()
+                    for f in (sub_ev.get("failures") or ())
+                    if str(f).strip()
+                ]
+                if sub_failures:
+                    seen_cheat = True
+                    facts.append(f"{key}: {', '.join(sub_failures[:6])}")
+    if not seen_cheat:
+        top_failures = [
+            str(f).strip()
+            for f in (evidence.get("failures") or ())
+            if str(f).strip()
+        ]
+        if top_failures:
+            facts.append("failures=" + ", ".join(top_failures[:6]))
+    if not facts:
+        return base
+    extra = redact_outbound_text(" | ".join(facts))[:600].strip()
+    return f"{base} [{extra}]" if extra else base
+
+
+def _run_cua_cert_soft_problems(failing_checks: Sequence[Any]) -> tuple[RepairProblem, ...]:
+    return tuple(
         RepairProblem(
             code=f"cua_certification_failed:{check.name}",
-            detail=check.detail,
+            detail=_format_cua_cert_detail(check),
             severity="soft",
         )
         for check in failing_checks
     )
-    return False, "cua_certification_failed", soft_problems
 
 
 def _unsupported_chat_ingress_error(
@@ -2530,6 +2601,33 @@ async def _probe_runtime_readiness(
         raise RuntimeValidationError(
             "runtime", "generated_runtime_plan_invalid: unsupported chat ingress"
         )
+    if (
+        interface.kind == "command"
+        and contract.runtime is not None
+        and contract.runtime.command
+    ):
+        from .bundle_author_v2 import _is_streamlit_command
+        from .runtime_repair import command_entrypoint_not_cli_problem
+
+        if not _is_streamlit_command(contract.runtime.command):
+            if cli_problem := command_entrypoint_not_cli_problem(
+                contract.runtime, source
+            ):
+                from .diagnostics import HarnessDiagnostic
+                from .job import HarnessStage
+
+                raise RuntimeValidationError(
+                    "environment",
+                    cli_problem,
+                    diagnostics=(
+                        HarnessDiagnostic.create(
+                            stage=HarnessStage.CONNECTING_AGENT,
+                            component="chat_ingress",
+                            code="chat_ingress_failed",
+                            message=cli_problem,
+                        ),
+                    ),
+                )
     baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
     baseline_digest = _baseline_world_digest(baseline) if compare_baseline else None
     receipt = {
@@ -3808,16 +3906,47 @@ async def validate_once(
                 )
                 invariants[:] = []
             else:
+                from .source_data_invariants import SourceInvariantReviewEmptyError
+
                 print("runtime validation: reviewing source data invariants", flush=True)
-                invariants[:] = await author_invariants(
-                    source,
-                    authoring,
-                    baseline.read_only(),
-                    endpoints=runtime.endpoints,
-                    reuse_only=reuse_invariants_only,
-                    allow_empty_on_reuse=warn_on_source_invariants,
-                    remote_surface=remote_cua_surface(job),
-                )
+                try:
+                    invariants[:] = await author_invariants(
+                        source,
+                        authoring,
+                        baseline.read_only(),
+                        endpoints=runtime.endpoints,
+                        reuse_only=reuse_invariants_only,
+                        allow_empty_on_reuse=warn_on_source_invariants,
+                        remote_surface=remote_cua_surface(job),
+                    )
+                except SourceInvariantReviewEmptyError as exc:
+                    if warn_on_source_invariants:
+                        redacted = record_invariant_warning(str(exc))
+                        print(f"runtime validation: warning: {redacted}", flush=True)
+                        invariants[:] = []
+                    else:
+                        from .diagnostics import HarnessDiagnostic
+                        from .job import FailureDomain, HarnessFailure, HarnessStage
+
+                        diagnostic = HarnessDiagnostic.create(
+                            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                            component="source_data_invariants",
+                            code="source_invariant_review_empty",
+                            message=str(exc),
+                        )
+                        failure = HarnessFailure(
+                            domain=FailureDomain.INFRASTRUCTURE,
+                            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                            code="source_invariant_review_empty",
+                            message=str(exc),
+                            retryable=False,
+                        )
+                        raise RuntimeValidationError(
+                            phase,
+                            str(exc),
+                            diagnostics=(diagnostic,),
+                            failure=failure,
+                        ) from exc
                 # Review probes may have effects; none belongs in the test baseline.
                 await provider.reset(runtime, work_directory=work)
                 baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))

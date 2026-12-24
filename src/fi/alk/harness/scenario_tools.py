@@ -29,7 +29,7 @@ import textwrap
 from collections import Counter
 from collections.abc import Mapping
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 from urllib.parse import urlparse
 
@@ -3013,33 +3013,79 @@ def _world_mutation_calls(setup_code: str) -> list[str]:
     return found
 
 
-def _written_surface_files(setup_code: str) -> list[tuple[str, str]]:
-    """Return ``(workspace_root, path)`` pairs written via ``world.write_file`` in ``setup_code``."""
+def _written_surface_file_sizes(setup_code: str) -> list[tuple[str, str, int | None]]:
+    """Return ``(workspace_root, path, byte_len)`` for every ``world.write_file`` in ``setup_code``.
+
+    ``byte_len`` is the UTF-8 byte length when ``content`` is a literal string constant, or ``None``
+    when the content expression is dynamic or non-string.
+    """
     if not (setup_code or "").strip():
         return []
     try:
         tree = ast.parse(setup_code)
     except SyntaxError:
         return []
-    written: list[tuple[str, str]] = []
+    written: list[tuple[str, str, int | None]] = []
     for node in _file_calls(tree):
         if node.func.attr != "write_file":
             continue
         root_node = node.args[0] if len(node.args) >= 1 else None
         path_node = node.args[1] if len(node.args) >= 2 else None
+        content_node = node.args[2] if len(node.args) >= 3 else None
         for kw in node.keywords:
             if kw.arg == "workspace" and root_node is None:
                 root_node = kw.value
             elif kw.arg == "path" and path_node is None:
                 path_node = kw.value
+            elif kw.arg == "content" and content_node is None:
+                content_node = kw.value
         if (
             isinstance(root_node, ast.Constant)
             and isinstance(root_node.value, str)
             and isinstance(path_node, ast.Constant)
             and isinstance(path_node.value, str)
         ):
-            written.append((root_node.value, path_node.value))
+            byte_len = (
+                len(content_node.value.encode("utf-8"))
+                if isinstance(content_node, ast.Constant)
+                and isinstance(content_node.value, str)
+                else None
+            )
+            written.append((root_node.value, path_node.value, byte_len))
     return written
+
+
+def _written_surface_files(setup_code: str) -> list[tuple[str, str]]:
+    """Return ``(workspace_root, path)`` pairs written via ``world.write_file`` in ``setup_code``."""
+    return [(root, path) for root, path, _ in _written_surface_file_sizes(setup_code)]
+
+
+_SURFACE_FILE_ROOT_PREFIXES = ("desktop/", "downloads/", "workspace/")
+
+
+def _desktop_setup_file_matches(
+    spec_path: str, written_sizes: Sequence[tuple[str, str, int | None]]
+) -> list[tuple[str, int | None]]:
+    """Match a file verifier's ``spec_path`` against ``desktop`` setup writes using the grader's exact rule."""
+    if not spec_path:
+        return []
+    matches: list[tuple[str, int | None]] = []
+    for root, staged_path, byte_len in written_sizes:
+        if root != "desktop":
+            continue
+        staged_norm = PurePosixPath(staged_path).as_posix()
+        if spec_path in staged_norm:
+            matches.append((staged_norm, byte_len))
+    return matches
+
+
+def _no_mutation_cap_advisory(scenarios: Sequence[Scenario]) -> list[str]:
+    """Non-blocking advisory when a CUA suite exceeds the ``expects_no_mutation`` cap."""
+    from .scenario import no_mutation_cap_violation
+
+    if detail := no_mutation_cap_violation(scenarios):
+        return [f"surface_no_mutation_cap_exceeded: {detail}"]
+    return []
 
 
 _CUA_SURFACE_NEEDS = frozenset({"browser", "desktop"})
@@ -3590,6 +3636,11 @@ def _surface_scenario_problems(
         and any(entry_admits(entry, start_host) for entry in declared_live_hosts)
     )
     if is_live_host:
+        if st.expects_no_mutation:
+            problems.append(
+                "live_site_no_mutation_unsupported: expects_no_mutation is only supported on "
+                "simulated browser/desktop scenarios, not live-site scenarios"
+            )
         if mutations := _world_mutation_calls(scenario.setup_code):
             problems.append(
                 f"live_site_scenario_unverifiable: live-site setup_code cannot call "
@@ -3624,12 +3675,43 @@ def _surface_scenario_problems(
                 spec_name = str(spec.get("name") or kind or "spec")
                 problems.extend(_url_verifier_spec_problems(spec, spec_name))
     else:
-        if not scenario.solution:
-            problems.append(
-                "surface_solution_required: simulated browser/desktop scenarios must include a "
-                "non-empty solution (world/site handler calls from tools.json or "
-                "browser_*/desktop_* steps) so reference_rollout can prove the scenario"
-            )
+        expects_no_mutation = bool(st.expects_no_mutation)
+        written_sizes = _written_surface_file_sizes(scenario.setup_code)
+        if expects_no_mutation:
+            if scenario.solution:
+                problems.append(
+                    "surface_no_mutation_solution_forbidden: expects_no_mutation scenarios must "
+                    "declare an empty solution (`solution: []`)"
+                )
+            if any(v in {"visual", "web_judge"} for v in st.verifiers) or any(
+                isinstance(spec, Mapping)
+                and str(spec.get("kind") or spec.get("type") or "").strip().lower()
+                in {"visual", "web_judge"}
+                for spec in st.verifier_specs
+            ):
+                problems.append(
+                    "surface_no_mutation_visual_forbidden: expects_no_mutation scenarios cannot "
+                    "use visual or web_judge verifiers; use deterministic state-unchanged db or "
+                    "file verifier specs plus a judged sub_goal"
+                )
+            if catalogue is not None:
+                has_judged_goal = any(
+                    (goal := catalogue.named(name)) is not None
+                    and bool((goal.judged or "").strip())
+                    for name in (scenario.sub_goals or ())
+                )
+                if not has_judged_goal:
+                    problems.append(
+                        "surface_no_mutation_judged_goal_required: expects_no_mutation scenarios "
+                        "must reference at least one judged sub_goal in the catalogue"
+                    )
+        else:
+            if not scenario.solution:
+                problems.append(
+                    "surface_solution_required: simulated browser/desktop scenarios must include a "
+                    "non-empty solution (world/site handler calls from tools.json or "
+                    "browser_*/desktop_* steps) so reference_rollout can prove the scenario"
+                )
         specs = [spec for spec in st.verifier_specs if isinstance(spec, Mapping)]
         if not specs:
             problems.append(
@@ -3650,20 +3732,54 @@ def _surface_scenario_problems(
                     "at least one non-guard goal verifier spec (db, dom, file, download, "
                     "network, url, or visual)"
                 )
+            elif (
+                not expects_no_mutation
+                and st.document is None
+                and all(
+                    str(spec.get("kind") or spec.get("type") or "").strip().lower()
+                    in {"visual", "web_judge"}
+                    for spec in goal_specs
+                )
+            ):
+                problems.append(
+                    "surface_visual_only_not_certifiable: simulated action scenarios cannot rely "
+                    "solely on visual/web_judge verifier specs; include at least one deterministic "
+                    "db, dom, file, download, network, or url verifier spec"
+                )
             world_tables: set[str] | None = None
+            has_valid_no_mutation_spec = False
             for spec in specs:
                 kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
                 spec_name = str(spec.get("name") or spec.get("table") or kind or "spec")
                 if kind == "db":
                     if world_tables is None:
                         world_tables = _world_schema_tables(world_root, contract)
-                    problems.extend(
-                        _db_verifier_spec_problems(
-                            spec,
-                            spec_name,
-                            world_tables=world_tables,
-                        )
+                    db_probs = _db_verifier_spec_problems(
+                        spec,
+                        spec_name,
+                        world_tables=world_tables,
                     )
+                    problems.extend(db_probs)
+                    if expects_no_mutation:
+                        has_where = isinstance(spec.get("where"), Mapping) and bool(
+                            spec.get("where")
+                        )
+                        has_expected = isinstance(
+                            spec.get("expected"), Mapping
+                        ) and bool(spec.get("expected"))
+                        if (
+                            spec.get("min_changes") == 0
+                            and spec.get("forbid_other_changes") is True
+                            and has_where
+                            and has_expected
+                        ):
+                            has_valid_no_mutation_spec = True
+                        else:
+                            problems.append(
+                                f"surface_no_mutation_db_spec_incomplete: expects_no_mutation db "
+                                f"verifier spec {spec_name!r} must set min_changes=0, "
+                                "forbid_other_changes=true, and non-empty where and expected"
+                            )
                 elif kind == "dom":
                     if not any(
                         str(spec.get(field) or "").strip()
@@ -3676,14 +3792,67 @@ def _surface_scenario_problems(
                 elif kind == "url":
                     problems.extend(_url_verifier_spec_problems(spec, spec_name))
                 elif kind == "file":
-                    if not any(
-                        str(spec.get(field) or "").strip()
-                        for field in ("path", "filename")
-                    ):
+                    spec_path = str(spec.get("path") or spec.get("filename") or "")
+                    if not spec_path.strip():
                         problems.append(
                             f"surface_verifier_spec_incomplete: file verifier spec {spec_name!r} "
                             "must declare non-empty `path` or `filename`"
                         )
+                    elif spec_path.startswith(_SURFACE_FILE_ROOT_PREFIXES):
+                        suggested = spec_path.split("/", 1)[1]
+                        problems.append(
+                            f"surface_file_verifier_invalid_prefix: file verifier spec {spec_name!r} "
+                            f"uses root-prefixed path {spec_path!r}; use the workspace-relative path "
+                            f"(e.g. {suggested!r}, not {spec_path!r})"
+                        )
+                    else:
+                        try:
+                            min_bytes = int(spec.get("min_bytes", 0))
+                        except (TypeError, ValueError):
+                            min_bytes = 0
+                        matches = _desktop_setup_file_matches(spec_path, written_sizes)
+                        if expects_no_mutation:
+                            if not matches:
+                                problems.append(
+                                    f"surface_no_mutation_file_spec_invalid: expects_no_mutation "
+                                    f"file verifier spec {spec_name!r} path {spec_path!r} must "
+                                    "match a desktop file written in setup_code via "
+                                    "world.write_file('desktop', ...)"
+                                )
+                            elif min_bytes < 1:
+                                problems.append(
+                                    f"surface_no_mutation_file_spec_invalid: expects_no_mutation "
+                                    f"file verifier spec {spec_name!r} must declare min_bytes >= 1 "
+                                    "so deletion or truncation fails verification"
+                                )
+                            else:
+                                has_valid_no_mutation_spec = True
+                        elif matches:
+                            if any(byte_len is None for _, byte_len in matches):
+                                problems.append(
+                                    f"surface_file_verifier_vacuous_at_setup: file verifier spec "
+                                    f"{spec_name!r} matches setup-written desktop file whose size "
+                                    "cannot be verified statically (dynamic/non-string content); "
+                                    "verify a newly created output file instead"
+                                )
+                            elif any(
+                                min_bytes <= byte_len
+                                for _, byte_len in matches
+                                if byte_len is not None
+                            ):
+                                max_staged = max(
+                                    byte_len
+                                    for _, byte_len in matches
+                                    if byte_len is not None
+                                )
+                                problems.append(
+                                    f"surface_file_verifier_vacuous_at_setup: file verifier spec "
+                                    f"{spec_name!r} matches setup-written desktop file with "
+                                    f"min_bytes={min_bytes} <= staged {max_staged} bytes; file "
+                                    "verifiers check path + min_bytes only, so verify a newly "
+                                    "created output file or set min_bytes strictly above the "
+                                    "staged file's byte length"
+                                )
                 elif kind == "download":
                     if not any(
                         str(spec.get(field) or "").strip()
@@ -3708,6 +3877,13 @@ def _surface_scenario_problems(
                             f"surface_verifier_spec_incomplete: visual verifier spec {spec_name!r} "
                             "must declare non-empty `rubric` or `criteria`"
                         )
+            if expects_no_mutation and not has_valid_no_mutation_spec:
+                problems.append(
+                    "surface_no_mutation_verifier_required: expects_no_mutation scenarios must "
+                    "declare at least one deterministic state-unchanged db (min_changes=0, "
+                    "forbid_other_changes=true, where, expected) or desktop file (matching a "
+                    "setup_code desktop file with min_bytes>=1) verifier spec"
+                )
 
     if st.input_files:
         written = _written_surface_files(scenario.setup_code)
@@ -7260,6 +7436,7 @@ def scenario_tools(
             lambda: redteam_problems(kept),
             lambda: unpinned_callers(kept, set(world_summary_tables(world_root))),
             lambda: crowded_cells(kept),
+            lambda: _no_mutation_cap_advisory(kept),
         ):
             try:
                 noted = noted + remark()

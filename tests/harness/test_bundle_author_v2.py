@@ -17840,3 +17840,88 @@ def test_dockerfile_readers_follow_in_root_symlinks_and_refuse_escape_loop_or_ov
     )
     with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
         author._read_regular_dockerfile(big_dir / "Dockerfile", root=big_dir)
+
+
+def test_explicit_callable_entrypoint_not_overridden_by_langgraph_json(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import bundle_author_v2 as author
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "agent.py").write_text(
+        "def run_agent(message: str) -> str:\n    return f'ok:{message}'\n",
+        encoding="utf-8",
+    )
+    (repo / "graph.py").write_text("graph = object()\n", encoding="utf-8")
+    (repo / "langgraph.json").write_text(
+        json.dumps({"graphs": {"my_graph": "./graph.py:graph"}}),
+        encoding="utf-8",
+    )
+
+    plan = author.resolve_environment_plan(
+        repo,
+        _job(connector="auto"),
+        contract_interface_kind="callable",
+        contract_modality="chat",
+        contract_runtime={
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": "agent:run_agent",
+            },
+        },
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    assert control.environment.get("ALK_CALLBACK_ENTRYPOINT") == "agent:run_agent"
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+
+def test_explicit_callable_entrypoint_accepted_with_native_command(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import bundle_author_v2 as author
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "agent.py").write_text(
+        "def run_agent(message: str) -> str:\n    return f'ok:{message}'\n",
+        encoding="utf-8",
+    )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "execution": "native",
+                    "command": ["python", "agent.py"],
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "entrypoint": "agent:run_agent",
+                    },
+                },
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (authoring / "scenarios").mkdir()
+    output = tmp_path / "bundle"
+    bundle = author.author_bundle_v2(
+        source=repo,
+        job=_job(connector="auto"),
+        authoring=authoring,
+        output=output,
+        include_scenarios=False,
+    )
+    control = next(
+        p for p in bundle.processes if p.name == bundle.runtime.control_service
+    )
+    assert control.environment.get("ALK_CALLBACK_ENTRYPOINT") == "agent:run_agent"

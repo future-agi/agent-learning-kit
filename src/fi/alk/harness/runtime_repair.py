@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import builtins
 import hashlib
 import json
 import math
@@ -16,7 +17,7 @@ import os
 import re
 import shlex
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePosixPath
@@ -128,9 +129,71 @@ _HTTP_HANDLER_NAMES = frozenset(
 _NONINTERACTIVE_CLI_IMPORTS = frozenset(
     {"argparse", "click", "typer", "fire", "docopt"}
 )
+_CLI_IMPORTS = _NONINTERACTIVE_CLI_IMPORTS | frozenset({"fileinput", "optparse"})
 _ALK_ENV_INPUT_VARS = frozenset(
     {"ALK_USER_MESSAGE", "ALK_MESSAGES_JSON", "ALK_AGENT_INPUT_JSON"}
 )
+_MODULE_INIT_CALL_NAMES = frozenset(
+    {
+        "load_dotenv",
+        "basicConfig",
+        "filterwarnings",
+        "setup_tracing",
+        "init_tracing",
+        "configure_tracing",
+        "register",
+        "instrument",
+        "apply",
+        "set_debug",
+        "set_verbose",
+        "setdefault",
+        "insert",
+        "append",
+        "set_tracer_provider",
+        "add_span_processor",
+        "setLevel",
+    }
+)
+_STDLIB_CONFIG_MODULES = frozenset(
+    {
+        "os",
+        "sys",
+        "logging",
+        "pathlib",
+        "re",
+        "json",
+        "warnings",
+        "dotenv",
+        "functools",
+        "itertools",
+        "collections",
+        "typing",
+        "dataclasses",
+        "pydantic",
+        "opentelemetry",
+        "openinference",
+        "fi_instrumentation",
+        "phoenix",
+        "nest_asyncio",
+    }
+)
+_CLI_RUNNER_CALL_NAMES = frozenset({"main", "cli", "app", "run", "start", "serve"})
+_BUILTIN_NAMES = frozenset(dir(builtins))
+_CHAT_CALLABLE_RANK = {
+    name: idx
+    for idx, name in enumerate(
+        (
+            "agent_callback",
+            "run_agent",
+            "chat",
+            "respond",
+            "invoke",
+            "ask",
+            "handle_message",
+            "run",
+        )
+    )
+}
 _REPL_SKIPPED_DIRS = frozenset(
     {
         "venv",
@@ -2319,6 +2382,624 @@ def _validate_request_variables_repair(before, after, evidence_files):
             raise ValueError("runtime_repair_request_variable_evidence_required")
 
 
+def _iter_module_level_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
+    """Recursively yield module-scope statements without descending into defs/classes/lambdas."""
+    try_star = getattr(ast, "TryStar", ())
+    match_stmt = getattr(ast, "Match", ())
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, ast.If):
+            yield from _iter_module_level_stmts(stmt.body)
+            yield from _iter_module_level_stmts(stmt.orelse)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            yield from _iter_module_level_stmts(stmt.body)
+            yield from _iter_module_level_stmts(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_module_level_stmts(stmt.body)
+        elif isinstance(stmt, ast.Try) or (try_star and isinstance(stmt, try_star)):
+            yield from _iter_module_level_stmts(stmt.body)
+            for handler in stmt.handlers:
+                yield from _iter_module_level_stmts(handler.body)
+            yield from _iter_module_level_stmts(stmt.orelse)
+            yield from _iter_module_level_stmts(stmt.finalbody)
+        elif match_stmt and isinstance(stmt, match_stmt):
+            for case in stmt.cases:
+                yield from _iter_module_level_stmts(case.body)
+
+
+def _is_main_guard_expr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, (ast.And, ast.Or)):
+        return any(_is_main_guard_expr(val) for val in expr.values)
+    if (
+        not isinstance(expr, ast.Compare)
+        or len(expr.ops) != 1
+        or len(expr.comparators) != 1
+    ):
+        return False
+    op = expr.ops[0]
+    left, right = expr.left, expr.comparators[0]
+    if isinstance(op, ast.Eq):
+        return (
+            isinstance(left, ast.Name)
+            and left.id == "__name__"
+            and isinstance(right, ast.Constant)
+            and right.value == "__main__"
+        ) or (
+            isinstance(right, ast.Name)
+            and right.id == "__name__"
+            and isinstance(left, ast.Constant)
+            and left.value == "__main__"
+        )
+    if isinstance(op, ast.In) and isinstance(left, ast.Name) and left.id == "__name__":
+        if isinstance(right, (ast.Tuple, ast.List, ast.Set)):
+            return any(
+                isinstance(elt, ast.Constant) and elt.value == "__main__"
+                for elt in right.elts
+            )
+    return False
+
+
+def _is_main_guard(node: ast.If) -> bool:
+    return _is_main_guard_expr(node.test)
+
+
+def _has_cli_or_input_handling(tree: ast.AST) -> bool:
+    sys_aliases = {"sys"}
+    io_aliases = {"io"}
+    os_aliases = {"os"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top in _CLI_IMPORTS:
+                    return True
+                if alias.name == "sys" and alias.asname:
+                    sys_aliases.add(alias.asname)
+                elif alias.name == "io" and alias.asname:
+                    io_aliases.add(alias.asname)
+                elif alias.name == "os" and alias.asname:
+                    os_aliases.add(alias.asname)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").split(".", 1)[0]
+            if mod in _CLI_IMPORTS:
+                return True
+            if node.module == "sys" and any(
+                alias.name in {"stdin", "argv"} for alias in node.names
+            ):
+                return True
+        elif isinstance(node, ast.Attribute):
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id in sys_aliases
+                and node.attr in {"stdin", "argv"}
+            ):
+                return True
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "input":
+                return True
+            if (
+                (
+                    (isinstance(node.func, ast.Name) and node.func.id == "open")
+                    or (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "open"
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id in io_aliases
+                    )
+                )
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and type(node.args[0].value) is int
+                and node.args[0].value == 0
+            ):
+                return True
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "read"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in os_aliases
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and type(node.args[0].value) is int
+                and node.args[0].value == 0
+            ):
+                return True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in _ALK_ENV_INPUT_VARS or node.value == "/dev/stdin":
+                return True
+    return False
+
+
+def _root_ident(expr: ast.expr) -> str | None:
+    current: ast.expr = expr
+    while isinstance(current, ast.Attribute):
+        current = current.value
+    return current.id if isinstance(current, ast.Name) else None
+
+
+def _contains_non_init_imported_call(
+    expr: ast.AST,
+    imported_names: dict[str, str],
+    has_star_import: bool,
+    local_defs: set[str],
+    *,
+    public_callables: set[str] = set(),
+    module_bound_vars: set[str] = set(),
+    allow_constructors_and_config: bool = False,
+) -> bool:
+    if isinstance(expr, ast.Lambda):
+        return False
+    if isinstance(expr, ast.Call):
+        callee_name = (
+            expr.func.id
+            if isinstance(expr.func, ast.Name)
+            else (expr.func.attr if isinstance(expr.func, ast.Attribute) else "")
+        )
+        if callee_name in _CLI_RUNNER_CALL_NAMES:
+            return True
+        if isinstance(expr.func, ast.Name) and expr.func.id in public_callables:
+            return True
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in _MODULE_INIT_CALL_NAMES:
+            return any(
+                _contains_non_init_imported_call(
+                    arg,
+                    imported_names,
+                    has_star_import,
+                    local_defs,
+                    public_callables=public_callables,
+                    module_bound_vars=module_bound_vars,
+                    allow_constructors_and_config=allow_constructors_and_config,
+                )
+                for arg in expr.args
+            ) or any(
+                _contains_non_init_imported_call(
+                    kw.value,
+                    imported_names,
+                    has_star_import,
+                    local_defs,
+                    public_callables=public_callables,
+                    module_bound_vars=module_bound_vars,
+                    allow_constructors_and_config=allow_constructors_and_config,
+                )
+                for kw in expr.keywords
+            )
+        if isinstance(expr.func, ast.Name) and expr.func.id in _MODULE_INIT_CALL_NAMES:
+            return any(
+                _contains_non_init_imported_call(
+                    arg,
+                    imported_names,
+                    has_star_import,
+                    local_defs,
+                    public_callables=public_callables,
+                    module_bound_vars=module_bound_vars,
+                    allow_constructors_and_config=allow_constructors_and_config,
+                )
+                for arg in expr.args
+            ) or any(
+                _contains_non_init_imported_call(
+                    kw.value,
+                    imported_names,
+                    has_star_import,
+                    local_defs,
+                    public_callables=public_callables,
+                    module_bound_vars=module_bound_vars,
+                    allow_constructors_and_config=allow_constructors_and_config,
+                )
+                for kw in expr.keywords
+            )
+        if isinstance(expr.func, ast.Name) and expr.func.id in local_defs:
+            is_camel_ctor = bool(callee_name) and callee_name[0].isupper()
+            if not (allow_constructors_and_config and is_camel_ctor):
+                return True
+        root_name = _root_ident(expr.func)
+        if root_name in module_bound_vars:
+            return True
+        if root_name in imported_names:
+            mod_top = imported_names[root_name]
+            is_camel_ctor = bool(callee_name) and callee_name[0].isupper()
+            if not (
+                allow_constructors_and_config
+                and (is_camel_ctor or mod_top in _STDLIB_CONFIG_MODULES)
+            ):
+                return True
+        if (
+            has_star_import
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id not in local_defs
+            and expr.func.id not in _BUILTIN_NAMES
+        ):
+            is_camel_ctor = bool(callee_name) and callee_name[0].isupper()
+            if not (allow_constructors_and_config and is_camel_ctor):
+                return True
+        return (
+            _contains_non_init_imported_call(
+                expr.func,
+                imported_names,
+                has_star_import,
+                local_defs,
+                public_callables=public_callables,
+                module_bound_vars=module_bound_vars,
+                allow_constructors_and_config=allow_constructors_and_config,
+            )
+            or any(
+                _contains_non_init_imported_call(
+                    arg,
+                    imported_names,
+                    has_star_import,
+                    local_defs,
+                    public_callables=public_callables,
+                    module_bound_vars=module_bound_vars,
+                    allow_constructors_and_config=allow_constructors_and_config,
+                )
+                for arg in expr.args
+            )
+            or any(
+                _contains_non_init_imported_call(
+                    kw.value,
+                    imported_names,
+                    has_star_import,
+                    local_defs,
+                    public_callables=public_callables,
+                    module_bound_vars=module_bound_vars,
+                    allow_constructors_and_config=allow_constructors_and_config,
+                )
+                for kw in expr.keywords
+            )
+        )
+    return any(
+        _contains_non_init_imported_call(
+            child,
+            imported_names,
+            has_star_import,
+            local_defs,
+            public_callables=public_callables,
+            module_bound_vars=module_bound_vars,
+            allow_constructors_and_config=allow_constructors_and_config,
+        )
+        for child in ast.iter_child_nodes(expr)
+    )
+
+
+def _param_count(args: ast.arguments) -> int:
+    return (
+        len(args.posonlyargs)
+        + len(args.args)
+        + len(args.kwonlyargs)
+        + (1 if args.vararg is not None else 0)
+        + (1 if args.kwarg is not None else 0)
+    )
+
+
+def _module_name_for_entry(entry: Path, callable_folder: Path, root: Path) -> str:
+    from .bundle_author_v2 import _callable_import_roots
+
+    # Prefer the most specific (deepest) matching import root so src/pkg/mod.py resolves to
+    # pkg.mod rather than src.pkg.mod, while sharing the single import-root discovery helper.
+    import_roots = sorted(
+        _callable_import_roots(callable_folder, root),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    )
+    for base in import_roots:
+        if entry.is_relative_to(base):
+            rel = entry.relative_to(base)
+            parts = list(rel.with_suffix("").parts)
+            if parts and parts[-1] == "__init__":
+                parts = parts[:-1]
+            if parts and all(part.isidentifier() for part in parts):
+                return ".".join(parts)
+    return entry.stem
+
+
+def _module_stmt_has_cli_execution(
+    stmt: ast.stmt,
+    imported_names: dict[str, str],
+    has_star_import: bool,
+    local_defs: set[str],
+    public_callables: set[str],
+    module_bound_vars: set[str],
+) -> bool:
+    if isinstance(stmt, ast.Expr):
+        return _contains_non_init_imported_call(
+            stmt.value,
+            imported_names,
+            has_star_import,
+            local_defs,
+            public_callables=public_callables,
+            module_bound_vars=module_bound_vars,
+            allow_constructors_and_config=False,
+        )
+    if isinstance(stmt, (ast.For, ast.AsyncFor)):
+        return _contains_non_init_imported_call(
+            stmt.iter,
+            imported_names,
+            has_star_import,
+            local_defs,
+            public_callables=public_callables,
+            module_bound_vars=module_bound_vars,
+            allow_constructors_and_config=False,
+        )
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return any(
+            _contains_non_init_imported_call(
+                item.context_expr,
+                imported_names,
+                has_star_import,
+                local_defs,
+                public_callables=public_callables,
+                module_bound_vars=module_bound_vars,
+                allow_constructors_and_config=False,
+            )
+            for item in stmt.items
+        )
+    if isinstance(stmt, ast.While):
+        return _contains_non_init_imported_call(
+            stmt.test,
+            imported_names,
+            has_star_import,
+            local_defs,
+            public_callables=public_callables,
+            module_bound_vars=module_bound_vars,
+            allow_constructors_and_config=False,
+        )
+    if isinstance(stmt, ast.Assign):
+        return _contains_non_init_imported_call(
+            stmt.value,
+            imported_names,
+            has_star_import,
+            local_defs,
+            public_callables=public_callables,
+            module_bound_vars=module_bound_vars,
+            allow_constructors_and_config=True,
+        )
+    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        return _contains_non_init_imported_call(
+            stmt.value,
+            imported_names,
+            has_star_import,
+            local_defs,
+            public_callables=public_callables,
+            module_bound_vars=module_bound_vars,
+            allow_constructors_and_config=True,
+        )
+    if isinstance(stmt, ast.AugAssign):
+        return _contains_non_init_imported_call(
+            stmt.value,
+            imported_names,
+            has_star_import,
+            local_defs,
+            public_callables=public_callables,
+            module_bound_vars=module_bound_vars,
+            allow_constructors_and_config=True,
+        )
+    return False
+
+
+def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> str | None:
+    """Detect ``kind='command'`` targeting a library-only Python module with no CLI/main block."""
+    root = source_root.resolve()
+    command = _strip_runner_prefix(list(runtime.command))
+    if not command:
+        return None
+    launcher = Path(command[0]).name.casefold()
+    if not (launcher == "python" or launcher.startswith("python3") or launcher.startswith("python2")):
+        return None
+    entry = _resolve_python_command_entrypoint(root, runtime)
+    if entry is None or not entry.is_relative_to(root) or not entry.is_file():
+        return None
+    if entry.name == "__main__.py":
+        return None
+    try:
+        if entry.stat().st_size > 1_000_000:
+            return None
+        text = entry.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+
+    module_stmts = list(_iter_module_level_stmts(tree.body))
+    # Condition 1: no __main__ guard anywhere at module scope
+    if any(isinstance(stmt, ast.If) and _is_main_guard(stmt) for stmt in module_stmts):
+        return None
+    # Condition 2: no CLI/stdin/argv/ALK-env input handling anywhere in file
+    if _has_cli_or_input_handling(tree):
+        return None
+
+    # Condition 4 (computed ahead of Condition 3 so module-level invocation of a public callable is detected)
+    raw_candidates: list[tuple[str, str]] = []
+    public_fn_names: set[str] = set()
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and not stmt.name.startswith("_")
+            and stmt.name != "main"
+            and _param_count(stmt.args) >= 1
+        ):
+            raw_candidates.append((stmt.name, stmt.name))
+            public_fn_names.add(stmt.name)
+        elif isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_"):
+            for item in stmt.body:
+                if (
+                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and not item.name.startswith("_")
+                    and _param_count(item.args) >= 2
+                ):
+                    raw_candidates.append((f"{stmt.name}.{item.name}", item.name))
+    if not raw_candidates:
+        return None
+
+    imported_names: dict[str, str] = {}
+    has_star_import = False
+    local_defs: set[str] = set()
+    module_bound_vars: set[str] = set()
+    for stmt in module_stmts:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                top = alias.name.split(".", 1)[0]
+                imported_names[alias.asname or top] = top
+        elif isinstance(stmt, ast.ImportFrom):
+            mod_top = (stmt.module or "").split(".", 1)[0]
+            for alias in stmt.names:
+                if alias.name == "*":
+                    has_star_import = True
+                else:
+                    imported_names[alias.asname or alias.name] = mod_top
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local_defs.add(stmt.name)
+    for stmt in module_stmts:
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
+            root_call = _root_ident(stmt.value.func)
+            if root_call in imported_names or root_call in local_defs:
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        module_bound_vars.add(target.id)
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.target, ast.Name)
+        ):
+            root_call = _root_ident(stmt.value.func)
+            if root_call in imported_names or root_call in local_defs:
+                module_bound_vars.add(stmt.target.id)
+
+    # Condition 3: no module-level statement invokes a non-init imported/local/CLI/bound-object helper
+    if any(
+        _module_stmt_has_cli_execution(
+            stmt,
+            imported_names,
+            has_star_import,
+            local_defs,
+            public_fn_names,
+            module_bound_vars,
+        )
+        for stmt in module_stmts
+    ):
+        return None
+
+    _, callable_folder = _chat_ingress_scope(root, runtime)
+    module_name = _module_name_for_entry(entry, callable_folder, root)
+    ranked = sorted(
+        enumerate(raw_candidates),
+        key=lambda pair: (
+            0 if pair[1][1] in _CHAT_CALLABLE_RANK else 1,
+            _CHAT_CALLABLE_RANK.get(pair[1][1], 999),
+            pair[0],
+        ),
+    )
+    formatted = [f"{module_name}:{attr}" for _, (attr, _) in ranked]
+    rel_path = entry.relative_to(root).as_posix()
+    return (
+        f"command-entrypoint-not-cli: {rel_path} has no __main__ block or CLI/stdin input "
+        f"handling, but exports Python callable(s): {', '.join(formatted[:4])}. "
+        f"Use execution='auto', runtime.command=[], and "
+        f"interface={{'kind': 'callable', 'protocol': 'fi.alk', 'entrypoint': '{formatted[0]}'}} "
+        "instead of kind='command'."
+    )
+
+
+def _validate_ingress_callable(
+    root: Path, runtime: Runtime, evidence_files: list[Path]
+) -> None:
+    from .bundle_author_v2 import (
+        BundleAuthorError,
+        _discover_callback_entrypoint,
+        _langgraph_entrypoint,
+        verify_callable_entrypoint,
+    )
+
+    if runtime.command or runtime.interface is None:
+        raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
+    if runtime.source_subfolder and runtime.workdir:
+        explicit_workdir = (root / runtime.workdir).resolve()
+        if not explicit_workdir.is_relative_to(root) or not explicit_workdir.is_dir():
+            raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
+    _, callable_folder = _chat_ingress_scope(root, runtime)
+    evidence = set(evidence_files)
+    explicit_ep = (runtime.interface.entrypoint or "").strip()
+    if explicit_ep:
+        resolved_path, err = verify_callable_entrypoint(
+            callable_folder, explicit_ep, root=root
+        )
+        if err is not None or resolved_path is None or resolved_path not in evidence:
+            raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
+        return
+    try:
+        discovered = _discover_callback_entrypoint(callable_folder)
+    except BundleAuthorError as exc:
+        raise ValueError("runtime_repair_ingress_entrypoint_evidence_required") from exc
+    if discovered is not None:
+        resolved_path, err = verify_callable_entrypoint(
+            callable_folder, discovered, root=root
+        )
+        if err is not None or resolved_path is None or resolved_path not in evidence:
+            raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
+        return
+    try:
+        graph = _langgraph_entrypoint(callable_folder)
+    except BundleAuthorError as exc:
+        raise ValueError("runtime_repair_ingress_entrypoint_evidence_required") from exc
+    if graph is not None and (callable_folder / "langgraph.json").resolve() in evidence:
+        return
+    raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
+
+
+def _is_allowed_ingress_execution(
+    root: Path, original: Runtime, runtime: Runtime
+) -> bool:
+    if original.execution == runtime.execution:
+        return True
+    if (
+        original.execution == "native"
+        and runtime.execution == "auto"
+        and runtime.interface is not None
+        and runtime.interface.kind == "callable"
+        and not runtime.command
+        and not (runtime.dockerfile or "").strip()
+    ):
+        from .runtime_selection import (
+            NativeSelection,
+            RuntimeSelectionError,
+            select_runtime,
+        )
+
+        try:
+            return isinstance(select_runtime(root, runtime), NativeSelection)
+        except (RuntimeSelectionError, OSError):
+            return False
+    return False
+
+
+def _command_can_offer_callable_repair(
+    contract: AgentContract, allowed_diagnostic_codes: set[str]
+) -> bool:
+    return (
+        allowed_diagnostic_codes == {"chat_tool_evidence_unverified"}
+        and contract.modality == "chat"
+        and contract.runtime is not None
+        and contract.runtime.interface is not None
+        and contract.runtime.interface.kind == "command"
+    )
+
+
+def _command_to_callable_tool_evidence_repair_allowed(
+    contract: AgentContract,
+    patch_runtime: Runtime | None,
+    allowed_diagnostic_codes: set[str],
+) -> bool:
+    return (
+        _command_can_offer_callable_repair(contract, allowed_diagnostic_codes)
+        and patch_runtime is not None
+        and patch_runtime.interface is not None
+        and patch_runtime.interface.kind == "callable"
+        and bool((patch_runtime.interface.entrypoint or "").strip())
+        and not patch_runtime.command
+    )
+
+
 def _validate_ingress_repair(
     root,
     contract,
@@ -2337,6 +3018,7 @@ def _validate_ingress_repair(
         or runtime.model_dump(
             exclude={
                 "command",
+                "execution",
                 "workdir",
                 "interface",
                 "required_environment",
@@ -2347,6 +3029,7 @@ def _validate_ingress_repair(
         != original.model_dump(
             exclude={
                 "command",
+                "execution",
                 "workdir",
                 "interface",
                 "required_environment",
@@ -2354,6 +3037,7 @@ def _validate_ingress_repair(
                 "extras",
             }
         )
+        or not _is_allowed_ingress_execution(root, original, runtime)
         or not _is_allowed_required_env_addition(
             original.required_environment,
             runtime.required_environment,
@@ -2365,9 +3049,17 @@ def _validate_ingress_repair(
         raise ValueError("runtime_repair_ingress_runtime_changed")
     if (root / runtime.workdir).resolve() != (root / original.workdir).resolve():
         raise ValueError("runtime_repair_ingress_component_changed")
-    if runtime.command != original.command:
-        _validate_ingress_command(root, runtime, evidence_files, declared=declared)
     before, after = original.interface, runtime.interface
+    if after is not None and after.kind == "callable":
+        if (
+            before is None
+            or before.kind != "callable"
+            or after.entrypoint != before.entrypoint
+            or runtime.command != original.command
+        ):
+            _validate_ingress_callable(root, runtime, evidence_files)
+    elif runtime.command != original.command:
+        _validate_ingress_command(root, runtime, evidence_files, declared=declared)
     if (
         before is None
         or after is None
@@ -2379,6 +3071,7 @@ def _validate_ingress_repair(
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     if (
         runtime.command == original.command
+        and runtime.execution == original.execution
         and after == before
         and runtime.required_environment == original.required_environment
         and runtime.install == original.install
@@ -3046,10 +3739,16 @@ def validate_runtime_plan_patch(
     if patch.mode not in {RuntimeRepairMode.RUNTIME_PLAN, RuntimeRepairMode.CHAT_INGRESS}:
         raise ValueError("runtime_repair_mode_invalid")
     ingress_repair = patch.mode is RuntimeRepairMode.CHAT_INGRESS
-    if ingress_repair and (
-        not allow_ingress_repair
-        or allowed_diagnostic_codes
-        not in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
+    command_to_callable_seal = _command_to_callable_tool_evidence_repair_allowed(
+        contract, patch.runtime, allowed_diagnostic_codes
+    )
+    if ingress_repair and not (
+        (
+            allow_ingress_repair
+            and allowed_diagnostic_codes
+            in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
+        )
+        or command_to_callable_seal
     ):
         raise ValueError("runtime_repair_ingress_repair_not_allowed")
     if patch.base_contract_hash != _contract_hash(contract):
@@ -3120,6 +3819,14 @@ def validate_runtime_plan_patch(
             available_secret_aliases=available_secret_aliases,
             declared=declared,
         )
+        if command_to_callable_seal and (
+            contract.runtime is None
+            or patch.runtime.model_dump(exclude={"command", "execution", "interface"})
+            != contract.runtime.model_dump(
+                exclude={"command", "execution", "interface"}
+            )
+        ):
+            raise ValueError("runtime_repair_ingress_runtime_changed")
 
     if patch.runtime_dependencies is not None:
         if allowed_diagnostic_codes != {"generated_runtime_plan_invalid"} or set(
@@ -3191,6 +3898,7 @@ def validate_runtime_plan_patch(
     if (
         allowed_diagnostic_codes == {"chat_tool_evidence_unverified"}
         and not provider_selector_repair
+        and not (ingress_repair and command_to_callable_seal)
     ):
         original = contract.runtime
         transport_fields = {
@@ -3216,6 +3924,13 @@ def validate_runtime_plan_patch(
             or runtime.interface.model_dump(exclude=mutable)
             != original.interface.model_dump(exclude=mutable)
         ):
+            if _command_can_offer_callable_repair(contract, allowed_diagnostic_codes):
+                raise ValueError(
+                    "runtime_repair_only_tool_observation_allowed: to switch a kind='command' "
+                    "agent to a Python callable, use mode=chat_ingress with "
+                    "interface.kind='callable', interface.entrypoint='module:callable', "
+                    "execution='auto', and command=[]"
+                )
             raise ValueError("runtime_repair_only_tool_observation_allowed")
         if not evidence_files or runtime.interface == original.interface:
             raise ValueError("runtime_repair_tool_observation_evidence_required")
@@ -3337,8 +4052,15 @@ def validate_runtime_plan_patch(
         )
 
         original = contract.runtime
+        ingress_exclude = (
+            {"command", "execution", "interface"}
+            if original is not None
+            and _is_allowed_ingress_execution(root, original, runtime)
+            else {"command", "interface"}
+        )
         ingress_hint = (
-            ": correcting command, interface kind/protocol, port/path/health_path, "
+            ": correcting command, execution='auto' (when converting a native command to "
+            "kind='callable'), interface kind/protocol/entrypoint, port/path/health_path, "
             "request_template, response_path, refusal_path, or command_input requires mode=chat_ingress"
             if (
                 allow_ingress_repair
@@ -3347,8 +4069,8 @@ def validate_runtime_plan_patch(
                 and original is not None
                 and original.interface is not None
                 and runtime.interface is not None
-                and runtime.model_dump(exclude={"command", "interface"})
-                == original.model_dump(exclude={"command", "interface"})
+                and runtime.model_dump(exclude=ingress_exclude)
+                == original.model_dump(exclude=ingress_exclude)
                 and runtime.interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
                 == original.interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
             )
@@ -4540,9 +5262,13 @@ async def request_runtime_plan_patch(
             return candidate
     captured: list[RuntimePlanPatch] = []
     submission_schema = _RuntimeSubmission.model_json_schema()
-    if not allow_ingress_repair or allowed not in (
-        {"chat_ingress_failed"},
-        {"chat_ingress_timeout"},
+    offer_command_to_callable = _command_can_offer_callable_repair(contract, allowed)
+    if not (
+        (
+            allow_ingress_repair
+            and allowed in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
+        )
+        or offer_command_to_callable
     ):
         submission_schema["properties"].pop("mode")
     missing_loader = any(
@@ -4625,7 +5351,9 @@ Entrypoint capabilities supported natively by ALK:
 - interface.kind="command" supports the {{user_message}} placeholder inside runtime.command argv
   tokens (e.g. ["agent_s", "--provider", "openai", "--task", "{{user_message}}"]). Prefer
   kind="command" over kind="callable" whenever the repository provides a CLI script
-  (console_scripts or argparse entrypoint) rather than an importable zero-arg chat function.
+  (console_scripts or argparse entrypoint) rather than an importable Python chat function/method
+  (e.g. module:run_agent or pkg.mod:Agent.chat, hosted via interface.kind='callable',
+  entrypoint='module:callable', execution='auto', command=[]).
 - Streamlit chat apps (e.g. streamlit.py using st.chat_input / st.chat_message) are supported
   natively via runtime.command=["streamlit", "run", "<script>.py"] with interface.kind="command"
   (ALK automatically wraps Streamlit into /health and /invoke).
@@ -4694,7 +5422,7 @@ The identical chat request and reset must pass after rebuilding before readiness
     ):
         system_prompt += """ Before certification only, you may instead select mode=chat_ingress
 when the generated connection declaration itself is wrong. This is separate from runtime_plan
-setup repair: do not combine the two. Correct only command, interface kind/protocol,
+setup repair: do not combine the two. Correct only command, interface kind/protocol/entrypoint,
 port/path/health_path, request_template, response_path, refusal_path, and command_input (mode/filename for
 kind=command: stdin_json, stdin_text, argv with exact {{new_message_content}} argv token, or
 temp_file with exact {{input_file}} argv token), plus additive LLM provider or
@@ -4703,7 +5431,9 @@ declared-secret required_environment entries, local editable install `pip instal
 Preserve the resolved working directory
 and package/component selection; equivalent workdir spelling is allowed. Cite regular source files containing
 the existing launcher, route handler or CLI entrypoint, and shared agent invocation. Do not generate a bridge or
-replace the agent. Preserve execution/deployment selection, dependencies, config, auth,
+replace the agent. Preserve execution/deployment selection, except switching execution from 'native' to 'auto'
+when converting a native command to kind='callable' with interface.entrypoint='module:callable', command=[],
+and command_input=None (only when no Compose file would be selected). Preserve dependencies, config, auth,
 secret bindings, known model/profile selectors, tools, failure rules and completed-tool mappings.
 A previously absent API profile may be declared only from its source handler/config evidence;
 it is an API selector, never permission to change the backing model/provider or required job intent.
@@ -4713,7 +5443,20 @@ Source evidence does not statically prove semantic equivalence: rebuilding and t
 private conversation with real completed-tool evidence must still pass. Use runtime_plan for
 setup corrections; its existing restrictions remain unchanged."""
     if allowed == {"chat_tool_evidence_unverified"}:
-        system_prompt += """ A private tool-workflow conversation captured no completed tool
+        if offer_command_to_callable:
+            system_prompt += """ A private tool-workflow conversation captured no completed tool
+execution while running a kind='command' runtime. Inspect the target Python module to check
+whether the submitted command failed to invoke the agent because the file is a library module
+exporting a Python chat callable (e.g. module:run_agent or pkg.mod:Agent.chat). When source
+evidence proves an importable Python chat callable, select mode=chat_ingress and ONLY switch
+interface.kind='command' to interface.kind='callable' with interface.entrypoint='module:callable',
+interface.protocol='fi.alk', interface.command_input=None, execution='auto', and command=[].
+Cite the Python source file defining the callable, and keep every other runtime field
+(required_environment, install, extras, workdir, dependencies, config) identical. Switching to
+http/mcp/websocket or another command is forbidden here. If no importable Python callable exists,
+stop without submitting a patch."""
+        else:
+            system_prompt += """ A private tool-workflow conversation captured no completed tool
 execution. This does not prove the target used tools: it may have refused or failed its task.
 First inspect the response and its source producer for structured application failure flags,
 including HTTP 200 responses. If failure_rule is absent, you may add only that source-backed
