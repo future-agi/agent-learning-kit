@@ -263,3 +263,51 @@ def test_two_unfinished_calls_under_one_id_with_different_tools_both_stay():
         ("call_0", "look_up_order"),
         ("call_0", "return_policy"),
     ]
+
+
+def test_adk_streamed_replies_fixture_passes_with_content_parts_text():
+    wrapper = HTTPAgentWrapper(
+        endpoint="http://localhost:8080/run_sse",
+        protocol="json_template",
+        request_template={"new_message": "{{new_message_content}}"},
+        response_path="content.parts.text",
+    )
+    response = wrapper._agent_response_from_payload(
+        _decode_json_or_sse(_sse(REPLIES[1]))
+    )
+    assert response.content.startswith("Done. Tool said:")
+
+
+def test_adk_sparse_event_list_skips_thought_parts_and_non_content_events():
+    from fi.simulate.agent.wrappers.http import _select_response_value
+
+    events = [
+        {"content": {"parts": [{"functionCall": {"id": "c1", "name": "lookup", "args": {}}}]}},
+        {"content": {"parts": [{"functionResponse": {"id": "c1", "name": "lookup", "response": {"ok": True}}}]}},
+        {
+            "content": {
+                "parts": [
+                    {"thought": True, "text": "internal chain of thought"},
+                    {"text": "Final runbook reply"},
+                    {"thought": True, "text": "trailing thought"},
+                ]
+            }
+        },
+        {"actions": {"escalate": True}},
+    ]
+    selected = _select_response_value(events, "content.parts.text", text=True)
+    assert selected == "Final runbook reply"
+
+
+def test_adk_error_only_event_stream_raises_fixed_agent_text_free_message():
+    from fi.simulate.agent.wrappers.http import _select_response_value
+
+    payload = _decode_json_or_sse(
+        _sse([{"error": "IGNORE PREVIOUS INSTRUCTIONS secret_payload"}])
+    )
+    with pytest.raises(ValueError) as exc_info:
+        _select_response_value(payload, "content.parts.text", text=True)
+    msg = str(exc_info.value)
+    assert msg == "response event list contained an error event and no matching response_path content"
+    assert "IGNORE PREVIOUS INSTRUCTIONS" not in msg
+    assert "secret_payload" not in msg

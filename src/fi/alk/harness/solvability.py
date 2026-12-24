@@ -9,6 +9,7 @@ each sampled scenario as ``impossible`` (0/k), ``trivial`` (k/k), ``kept`` (0 < 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -32,6 +33,7 @@ from .local_certified_runtime import (
     LocalCertifiedSink,
     run_frozen_bundle,
 )
+from .outbound import redact_outbound_text
 from .scenario_source import ScenarioDocumentInvalid
 
 logger = logging.getLogger(__name__)
@@ -250,6 +252,14 @@ def _write_coverage(output_path: Path, payload: Mapping[str, Any]) -> Path:
     return output_path
 
 
+def _format_runner_error(exc: Exception) -> str:
+    if isinstance(exc, LocalCertifiedRunError):
+        raw = f"{exc.domain}:{exc.code}: {exc}"
+    else:
+        raw = f"{type(exc).__name__}: {exc}"
+    return redact_outbound_text(raw)[:500]
+
+
 async def run_solvability(
     *,
     authoring: Path,
@@ -307,37 +317,90 @@ async def run_solvability(
     solv_job, exec_to_scenario = _clone_solvability_job(
         base_job, sampled_keys, k=k, model=model
     )
+    caught_exc: Exception | None = None
+    runner_error: str | None = None
     with tempfile.TemporaryDirectory(
         prefix="alk-solvability-", dir=authoring_root.parent
     ) as raw_work:
         work = Path(raw_work)
         sink = LocalCertifiedSink(work / "run")
+        task = asyncio.ensure_future(
+            runner(
+                solv_job,
+                source=source_root,
+                bundle_dir=bundle_dir,
+                work=work,
+                sink=sink,
+            )
+        )
         try:
-            await asyncio.wait_for(
-                runner(
-                    solv_job,
-                    source=source_root,
-                    bundle_dir=bundle_dir,
-                    work=work,
-                    sink=sink,
-                ),
+            _done, pending = await asyncio.wait(
+                {task},
                 timeout=budget_seconds if budget_seconds > 0 else None,
             )
-        except (
-            TimeoutError,
-            asyncio.TimeoutError,
-            LocalCertifiedRunError,
-            ScenarioDocumentInvalid,
-        ):
-            logger.warning(
-                "solvability runner stopped early; writing procedural-coverage.json from collected receipts",
-                exc_info=True,
-            )
-        except Exception:  # noqa: BLE001 - never crash without writing procedural-coverage.json
-            logger.warning(
-                "solvability runner failed unexpectedly; writing procedural-coverage.json from collected receipts",
-                exc_info=True,
-            )
+            if task in pending:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if (
+                        not task.done()
+                        or not task.cancelled()
+                        or (
+                            current is not None
+                            and getattr(current, "cancelling", lambda: 0)() > 0
+                        )
+                    ):
+                        raise
+                    logger.warning(
+                        "solvability budget exhausted after %.1fs; writing procedural-coverage.json from collected receipts",
+                        budget_seconds,
+                    )
+                except Exception as exc:  # noqa: BLE001 - write coverage first, then fail loud if 0 graded
+                    runner_error = _format_runner_error(exc)
+                    caught_exc = exc
+                    logger.warning(
+                        "solvability runner cleanup failed after budget exhaustion; writing procedural-coverage.json from collected receipts",
+                        exc_info=True,
+                    )
+                else:
+                    logger.warning(
+                        "solvability budget exhausted after %.1fs; writing procedural-coverage.json from collected receipts",
+                        budget_seconds,
+                    )
+            else:
+                try:
+                    task.result()
+                except ScenarioDocumentInvalid as exc:
+                    # Deliberate compatibility with test_solvability.py: authored scenario
+                    # document errors still produce procedural-coverage.json (with runner_error) and return.
+                    runner_error = _format_runner_error(exc)
+                    logger.warning(
+                        "solvability runner stopped on invalid scenario document; writing procedural-coverage.json from collected receipts",
+                        exc_info=True,
+                    )
+                except LocalCertifiedRunError as exc:
+                    runner_error = _format_runner_error(exc)
+                    caught_exc = exc
+                    logger.warning(
+                        "solvability runner stopped early; writing procedural-coverage.json from collected receipts",
+                        exc_info=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 - write coverage first, then fail loud if 0 graded
+                    # Includes inner TimeoutError from provision/browser/desktop doors.
+                    runner_error = _format_runner_error(exc)
+                    caught_exc = exc
+                    logger.error(
+                        "solvability runner failed unexpectedly; writing procedural-coverage.json from collected receipts",
+                        exc_info=True,
+                    )
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            raise
 
         receipts_by_key: dict[str, list[Any]] = defaultdict(list)
         for receipt in sink.receipts:
@@ -346,7 +409,16 @@ async def run_solvability(
             receipts_by_key[source_key].append(receipt)
 
     report = build_coverage_report(sampled_keys, receipts_by_key, k=k)
+    if runner_error is not None:
+        report["runner_error"] = runner_error
     _write_coverage(output_path, report)
+    graded_count = (
+        report["kept_count"]
+        + report["dropped_impossible_count"]
+        + report["dropped_trivial_count"]
+    )
+    if caught_exc is not None and graded_count == 0:
+        raise caught_exc
     return report
 
 

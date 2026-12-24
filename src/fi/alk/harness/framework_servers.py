@@ -707,7 +707,7 @@ def _adk_interface_for(command: list[str], app_name: str) -> dict[str, Any]:
                 "parts": [{"text": "{{new_message_content}}"}],
             },
         },
-        "response_path": "content.parts.0.text",
+        "response_path": "content.parts.text",
     }
 
 
@@ -965,6 +965,23 @@ def server_app(source: Path, contract: dict[str, Any]) -> dict[str, str]:
     return {"adk_web_app": app_name}
 
 
+_ADK_SELECTOR_FIELDS = frozenset({"response_path", "refusal_path", "failure_rule"})
+
+
+def _comparable_adk_interface(interface_dict: Any, *, expected_path: str) -> Any:
+    """Exclude ADK selector fields on matching json_template path so existing bundles are not rebuilt."""
+    if not isinstance(interface_dict, dict):
+        return interface_dict
+    comparable = dict(interface_dict)
+    if (
+        comparable.get("protocol") == "json_template"
+        and comparable.get("path") == expected_path
+    ):
+        for field in _ADK_SELECTOR_FIELDS:
+            comparable.pop(field, None)
+    return comparable
+
+
 def server_interface_rewritten(sealed: dict[str, Any], metadata: dict[str, Any]) -> bool:
     """Whether a chat ADK server bundle seals an HTTP interface other than the one its
     build derived from the app it resolved. An ``adk web`` bundle that recorded no app predates that."""
@@ -987,7 +1004,12 @@ def server_interface_rewritten(sealed: dict[str, Any], metadata: dict[str, Any])
         # With no resolvable app a build keeps the written interface too.
         return False
     own = {"interface": _adk_interface_for(command, app_name)}
-    return _sealed_interface(runtime) != _sealed_interface(own)
+    expected_path = str(own["interface"]["path"])
+    return _comparable_adk_interface(
+        _sealed_interface(runtime), expected_path=expected_path
+    ) != _comparable_adk_interface(
+        _sealed_interface(own), expected_path=expected_path
+    )
 
 
 def _sealed_interface(runtime: dict[str, Any]) -> Any:

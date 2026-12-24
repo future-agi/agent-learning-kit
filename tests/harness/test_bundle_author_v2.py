@@ -9730,8 +9730,11 @@ def test_native_node_plan_installs_and_starts_in_its_workdir(
     assert install == _NPM_INSTALL_ARGV
     assert agent.run_command == ["node", "server.js"]
     assert "must-not-execute" not in repr(agent.build_commands)
+    # ALK wires Node's own in-process tool trace preload, never Python's tracer or bindings.
+    assert agent.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
     assert agent.environment["ALK_NODE_TOOL_TRACE"] == "1"
     assert "ALK_OBSERVE_FRAMEWORKS" not in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" not in agent.environment
 
 
 def test_native_node_is_read_from_its_command_without_python_tracing(
@@ -9755,8 +9758,10 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
     assert plan.packaging == "generated_node"
     assert agent.build_commands[-1] == _NPM_INSTALL_ARGV
     assert len(agent.build_commands) == 2
+    assert agent.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
     assert agent.environment["ALK_NODE_TOOL_TRACE"] == "1"
     assert "ALK_OBSERVE_FRAMEWORKS" not in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" not in agent.environment
     with pytest.raises(BundleAuthorError, match="runtime_node_http_interface_required"):
         resolve_environment_plan(
             tmp_path,
@@ -12939,8 +12944,10 @@ def test_compose_node_control_service_gets_no_python_tracer(tmp_path):
 
     agent = _agent_of(plan)
     assert agent.build_commands[-1] == _NPM_INSTALL_ARGV
+    assert agent.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
     assert agent.environment["ALK_NODE_TOOL_TRACE"] == "1"
     assert "ALK_OBSERVE_FRAMEWORKS" not in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" not in agent.environment
 
 
 @pytest.mark.parametrize(
@@ -13168,9 +13175,15 @@ def test_an_inferred_compose_node_control_starts_in_runtime_workdir(tmp_path):
 
 def _node_tool_wiring(process, plan_processes) -> dict[str, object]:
     return {
-        "trace": sorted(
-            process.environment.keys()
-            & {"HARNESS_TOOL_TRACE", "ALK_TOOL_TRACE_BINDINGS", "ALK_NODE_TOOL_TRACE"}
+        "python_trace": sorted(
+            key
+            for key in process.environment
+            if key in {"ALK_OBSERVE_FRAMEWORKS", "ALK_TOOL_TRACE_BINDINGS"}
+        ),
+        "node_trace": sorted(
+            key
+            for key in process.environment
+            if key in {"HARNESS_TOOL_TRACE", "ALK_NODE_TOOL_TRACE"}
         ),
         "door": "ALK_WORLD_DOOR_URL" in process.environment
         or any(p.name == "world-door" for p in plan_processes),
@@ -13179,7 +13192,8 @@ def _node_tool_wiring(process, plan_processes) -> dict[str, object]:
 
 @pytest.mark.parametrize("language", ["", "node"])
 def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, language):
-    """Python import bindings (the tool tracer, the in-process door) never reach a Node process."""
+    """Python import bindings (the Python tracer, the in-process door) never reach a Node process,
+    while Node's own in-process tool trace preload stays wired across seal and reseal."""
     source = tmp_path / "source"
     source.mkdir()
     _node_package(source)
@@ -13210,7 +13224,8 @@ def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, l
     )
     control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
     assert _node_tool_wiring(control, sealed.processes) == {
-        "trace": ["ALK_NODE_TOOL_TRACE", "HARNESS_TOOL_TRACE"],
+        "python_trace": [],
+        "node_trace": ["ALK_NODE_TOOL_TRACE", "HARNESS_TOOL_TRACE"],
         "door": False,
     }
 
@@ -13226,7 +13241,8 @@ def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, l
         p for p in resealed.processes if p.name == resealed.runtime.control_service
     )
     assert _node_tool_wiring(control, resealed.processes) == {
-        "trace": ["ALK_NODE_TOOL_TRACE", "HARNESS_TOOL_TRACE"],
+        "python_trace": [],
+        "node_trace": ["ALK_NODE_TOOL_TRACE", "HARNESS_TOOL_TRACE"],
         "door": False,
     }
 
@@ -17933,3 +17949,116 @@ def test_explicit_callable_entrypoint_accepted_with_native_command(
         p for p in bundle.processes if p.name == bundle.runtime.control_service
     )
     assert control.environment.get("ALK_CALLBACK_ENTRYPOINT") == "agent:run_agent"
+
+
+def test_adk_legacy_response_path_not_flagged_as_server_interface_rewritten() -> None:
+    """Bug #23: existing ADK bundles sealed with content.parts.0.text must not force rebuilds."""
+    from fi.alk.harness.framework_servers import _adk_interface_for, server_interface_rewritten
+
+    legacy_iface = {**_adk_interface_for(["adk", "api_server"], "support_agent"), "response_path": "content.parts.0.text"}
+    sealed = {
+        "modality": "chat",
+        "runtime": {
+            "language": "python",
+            "command": ["adk", "api_server"],
+            "interface": legacy_iface,
+        },
+    }
+    assert server_interface_rewritten(sealed, {"adk_web_app": "support_agent"}) is False
+
+    # Stale non-ADK path still flags rewritten.
+    stale_sealed = {
+        "modality": "chat",
+        "runtime": {
+            "language": "python",
+            "command": ["adk", "api_server"],
+            "interface": {**legacy_iface, "path": "/wrong"},
+        },
+    }
+    assert server_interface_rewritten(stale_sealed, {"adk_web_app": "support_agent"}) is True
+
+
+def test_adk_bundle_preserves_repaired_selectors_on_matching_path_and_replaces_stale(
+    tmp_path: Path,
+) -> None:
+    """Bug #23: bundle authoring preserves response_path/refusal_path/failure_rule on matching ADK path,
+    while replacing stale openai_chat or wrong-path interfaces with server_runtime()."""
+    source = tmp_path / "source"
+    app_dir = source / "support_agent"
+    app_dir.mkdir(parents=True)
+    (source / "requirements.txt").write_text("google-adk\n", encoding="utf-8")
+    (app_dir / "__init__.py").write_text("from . import agent\n", encoding="utf-8")
+    (app_dir / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+
+    # 1. Matching /run_sse json_template keeps repaired selectors & failure_rule.
+    authoring = _authoring(tmp_path / "case1")
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "execution": "native",
+                    "command": ["adk", "api_server", "--port", "8000", "."],
+                    "interface": {
+                        "kind": "http",
+                        "protocol": "json_template",
+                        "port": 8000,
+                        "path": "/run_sse",
+                        "health_path": "/docs",
+                        "request_template": {"new_message": "{{new_message_content}}"},
+                        "response_path": "content.parts.text",
+                        "refusal_path": "errorMessage",
+                        "failure_rule": {
+                            "status_path": "error",
+                            "failure_values": ["failed"],
+                            "message_path": "errorMessage",
+                        },
+                    },
+                },
+                "data_store": {"kind": "none"},
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out1 = tmp_path / "bundle1"
+    author_bundle_v2(source=source, authoring=authoring, job=_job(connector="auto"), output=out1)
+    sealed1 = json.loads((out1 / "contract.json").read_text(encoding="utf-8"))["runtime"]["interface"]
+    assert sealed1["path"] == "/run_sse"
+    assert sealed1["response_path"] == "content.parts.text"
+    assert sealed1["refusal_path"] == "errorMessage"
+    assert sealed1["failure_rule"]["status_path"] == "error"
+
+    # 2. Stale wrong-path / openai_chat interface is replaced wholesale by server_runtime().
+    authoring2 = _authoring(tmp_path / "case2")
+    (authoring2 / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "execution": "native",
+                    "command": ["adk", "api_server", "--port", "8000", "."],
+                    "interface": {
+                        "kind": "http",
+                        "protocol": "openai_chat",
+                        "port": 8000,
+                        "path": "/v1/chat/completions",
+                        "health_path": "/health",
+                        "response_path": "wrong.selector",
+                    },
+                },
+                "data_store": {"kind": "none"},
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out2 = tmp_path / "bundle2"
+    author_bundle_v2(source=source, authoring=authoring2, job=_job(connector="auto"), output=out2)
+    sealed2 = json.loads((out2 / "contract.json").read_text(encoding="utf-8"))["runtime"]["interface"]
+    assert sealed2["protocol"] == "json_template"
+    assert sealed2["path"] == "/run_sse"
+    assert sealed2["response_path"] == "content.parts.text"
+    assert sealed2.get("refusal_path") in ("", None)

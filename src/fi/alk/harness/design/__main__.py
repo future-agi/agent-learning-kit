@@ -37,6 +37,8 @@ from .tools import (
     PARKED,
     PENDING_QUESTION,
     RESULT,
+    _pending,
+    proposal_rejection_note,
     settle_proposal,
 )
 from .workspace import DESIGN, Modality, load_design, open_design, output_problem
@@ -152,11 +154,16 @@ async def _resumed(person: Person) -> str:
     )
     if person.parked:
         return ""
+    asked = _pending(load_design(person.workspace))
     approved = settle_proposal(person.workspace, answer)
     return (
         "[Resumed from the checkpoint. You had asked:\n"
         f"{pending['question']}\nThe person answered: {answer}"
-        + ("\nThe design is approved: build it." if approved else "")
+        + (
+            "\nThe design is approved: build it."
+            if approved
+            else proposal_rejection_note(asked, answer)
+        )
         + "]"
     )
 

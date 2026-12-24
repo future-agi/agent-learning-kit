@@ -1155,6 +1155,7 @@ async def _check_reference_rollout(
                 )
                 nm_info["steps_run"] = 0
                 nm_info["step_errors"] = []
+                nm_info["has_browser"] = browser is not None
                 per_scenario[key] = nm_info
                 if not ok_nm:
                     failed_scenarios.append(key)
@@ -1189,6 +1190,7 @@ async def _check_reference_rollout(
                 "score": score,
                 "verifiers": list(report.get("verifiers") or []),
                 "passed_guards": bool(guards.get("passed_guards", True)),
+                "has_browser": browser is not None,
             }
             if not ok:
                 failed_scenarios.append(key)
