@@ -530,6 +530,48 @@ def _replace_spoken_number_words(tokens: Sequence[str]) -> list[str]:
     return out
 
 
+_DEVANAGARI_DIGITS_TRANS = str.maketrans("०१२३४५६७८९", "0123456789")
+
+
+def _levenshtein_script_aware(
+    a: Sequence[str],
+    b: Sequence[str],
+    matcher: Callable[[str, str], bool],
+) -> int:
+    """Levenshtein distance using a custom token equality predicate."""
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i] + [0] * len(b)
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if matcher(ca, cb) else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[-1]
+
+
+def _asr_tokens_match_by_script(a: str, b: str) -> bool:
+    """Compare two normalized ASR tokens: lossless within same script, transliterated across scripts."""
+    if a == b:
+        return True
+    a_deva = _has_devanagari(a)
+    b_deva = _has_devanagari(b)
+    # Same-script Devanagari tokens (e.g. "दीन" vs "दिन", "नही" vs "नहीं") must match losslessly.
+    if a_deva == b_deva:
+        return False
+    # Exactly one token contains Devanagari: compare via transliteration only if the other is Latin.
+    a_latin = _has_latin(a)
+    b_latin = _has_latin(b)
+    if (a_deva and not a_latin and b_latin) or (b_deva and not b_latin and a_latin):
+        ta = normalize_asr_text(a, "transcription", transliterate_devanagari=True)
+        tb = normalize_asr_text(b, "transcription", transliterate_devanagari=True)
+        return bool(ta) and ta == tb
+    return False
+
+
 def normalize_asr_text(
     text: str,
     family: str = "transcription",
@@ -549,6 +591,7 @@ def normalize_asr_text(
     """
     out = unicodedata.normalize("NFKC", text)
     if family == "transcription":
+        out = out.translate(_DEVANAGARI_DIGITS_TRANS)
         if transliterate_devanagari:
             out = _transliterate_devanagari(out)
         # Strip grouped thousands-separator commas (Western 1,500 & Indian 1,25,000) ONLY.
@@ -1006,18 +1049,27 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
 
     pred_has_deva = _has_devanagari(raw_pred)
     pred_has_latin = _has_latin(raw_pred)
-    pred_is_deva_only = pred_has_deva and not pred_has_latin
     pred_is_latin_only = pred_has_latin and not pred_has_deva
     pred_is_mixed = pred_has_deva and pred_has_latin
     any_ref_has_deva = any(_has_devanagari(cand_ref) for cand_ref, _, _ in normalized_refs)
-    # P1-5: When the prediction is Devanagari-only and at least one Devanagari reference
-    # exists, skip Latin-only references (e.g. `romanized_form`) so lossy cross-script
-    # transliteration cannot bypass Devanagari vowel/minimal-pair distinctions (दीन vs दिन).
-    if pred_is_deva_only and any_ref_has_deva:
+    # P1-5 & R3-P1-1: When the prediction contains Devanagari and at least one Devanagari
+    # reference exists, skip Latin-only references (e.g. `romanized_form`) so lossy
+    # cross-script transliteration cannot bypass Devanagari minimal pairs (दीन vs दिन),
+    # even when the prediction also includes an ASCII token ("aaj दीन").
+    # Collect any Latin-only companion references (e.g. `romanized_form`) so mixed-script
+    # Hinglish predictions can match Latin loanwords ("order", "deliver") against their
+    # exact Latin spelling while keeping EVERY Devanagari token strictly lossless against
+    # the Devanagari reference ("दीन" != "दिन", "नही" != "नहीं").
+    latin_companion_refs: list[list[str]] = [
+        entry[2]
+        for entry in normalized_refs
+        if not _has_devanagari(entry[0]) and _has_latin(entry[0])
+    ]
+    if pred_has_deva and any_ref_has_deva:
         candidate_refs = [
             entry
             for entry in normalized_refs
-            if not (not _has_devanagari(entry[0]) and _has_latin(entry[0]))
+            if _has_devanagari(entry[0])
         ]
         if not candidate_refs:
             candidate_refs = normalized_refs
@@ -1035,19 +1087,25 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
     for cand_ref, ref_norm_native, ref_tokens_native in candidate_refs:
         ref_has_deva = _has_devanagari(cand_ref)
         ref_has_latin = _has_latin(cand_ref)
-        ref_is_deva_only = ref_has_deva and not ref_has_latin
         ref_is_latin_only = ref_has_latin and not ref_has_deva
         ref_is_mixed = ref_has_deva and ref_has_latin
-        # R2-P2-4: Treat mixed-script Hinglish vs Devanagari-only (as well as Devanagari
-        # vs Latin-only) as cross-script so code-switched Hinglish matches cleanly while
-        # same-script Devanagari-only comparisons remain lossless.
-        cross_script = family == "transcription" and (
+        # R3-P1-1: Never run whole mixed-script strings through lossy transliteration
+        # when comparing against a Devanagari reference. Instead:
+        # - Whole-string transliteration ONLY when one side is purely Latin (no Devanagari
+        #   tokens to conflate on that side).
+        # - Token-by-token script-aware comparison whenever either side is mixed-script
+        #   against a Devanagari reference: same-script Devanagari tokens stay lossless
+        #   ("दीन" != "दिन"), while cross-script token pairs ("aaj" == "आज") match and
+        #   Latin loanwords ("order", "deliver") may also match aligned `romanized_form` tokens.
+        pure_cross_script = family == "transcription" and (
             (pred_has_deva and ref_is_latin_only)
             or (ref_has_deva and pred_is_latin_only)
-            or (pred_is_mixed and ref_is_deva_only)
-            or (ref_is_mixed and pred_is_deva_only)
         )
-        if cross_script:
+        mixed_with_deva = family == "transcription" and (
+            (pred_is_mixed and ref_has_deva)
+            or (ref_is_mixed and pred_has_deva)
+        )
+        if pure_cross_script:
             if pred_norm_translit is None or pred_tokens_translit is None:
                 pred_norm_translit = normalize_asr_text(
                     raw_pred, family, transliterate_devanagari=True
@@ -1062,14 +1120,80 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
             if not eff_ref_tokens:
                 eff_ref_norm = ref_norm_native
                 eff_ref_tokens = ref_tokens_native
+            err = _levenshtein(eff_pred_tokens, eff_ref_tokens) / len(eff_ref_tokens)
+            exact = eff_pred_norm == eff_ref_norm
+        elif mixed_with_deva:
+            if unit == "wer":
+                # Build per-position accepted Latin aliases from same-length Latin-only
+                # companion references (e.g. `romanized_form`), applied ONLY to Latin pred tokens.
+                aligned_companions = [
+                    comp for comp in latin_companion_refs if len(comp) == len(ref_tokens_native)
+                ]
+                # Position-aware token matching when aligned companions exist, else plain token matcher.
+                if aligned_companions:
+                    m_len = len(pred_tokens_native)
+                    n_len = len(ref_tokens_native)
+                    dp_prev = list(range(n_len + 1))
+                    for i_idx, p_tok in enumerate(pred_tokens_native, start=1):
+                        dp_curr = [i_idx] + [0] * n_len
+                        p_is_latin_only = _has_latin(p_tok) and not _has_devanagari(p_tok)
+                        for j_idx, r_tok in enumerate(ref_tokens_native, start=1):
+                            matched = _asr_tokens_match_by_script(p_tok, r_tok) or (
+                                p_is_latin_only
+                                and any(comp[j_idx - 1] == p_tok for comp in aligned_companions)
+                            )
+                            dp_curr[j_idx] = min(
+                                dp_prev[j_idx] + 1,
+                                dp_curr[j_idx - 1] + 1,
+                                dp_prev[j_idx - 1] + (0 if matched else 1),
+                            )
+                        dp_prev = dp_curr
+                    err = dp_prev[-1] / n_len
+                    exact = m_len == n_len and dp_prev[-1] == 0
+                else:
+                    err = _levenshtein_script_aware(
+                        pred_tokens_native, ref_tokens_native, _asr_tokens_match_by_script
+                    ) / len(ref_tokens_native)
+                    exact = len(pred_tokens_native) == len(ref_tokens_native) and all(
+                        _asr_tokens_match_by_script(p, r)
+                        for p, r in zip(pred_tokens_native, ref_tokens_native)
+                    )
+            else:
+                # CER with mixed-script + Devanagari: align word-by-word so only
+                # cross-script word pairs transliterate while same-script Devanagari
+                # words keep exact character-level error rates.
+                p_words = pred_norm_native.split()
+                r_words = ref_norm_native.split()
+                if len(p_words) == len(r_words) and r_words:
+                    aligned_p: list[str] = []
+                    aligned_r: list[str] = []
+                    for pw, rw in zip(p_words, r_words):
+                        if _has_devanagari(pw) != _has_devanagari(rw) and (
+                            (_has_devanagari(pw) and not _has_latin(pw) and _has_latin(rw))
+                            or (_has_devanagari(rw) and not _has_latin(rw) and _has_latin(pw))
+                        ):
+                            aligned_p.append(
+                                normalize_asr_text(pw, "transcription", transliterate_devanagari=True)
+                            )
+                            aligned_r.append(
+                                normalize_asr_text(rw, "transcription", transliterate_devanagari=True)
+                            )
+                        else:
+                            aligned_p.append(pw)
+                            aligned_r.append(rw)
+                    eff_p = " ".join(aligned_p)
+                    eff_r = " ".join(aligned_r)
+                    eff_p_toks = _tokenize(eff_p)
+                    eff_r_toks = _tokenize(eff_r) or ref_tokens_native
+                    err = _levenshtein(eff_p_toks, eff_r_toks) / len(eff_r_toks)
+                    exact = eff_p == eff_r
+                else:
+                    err = _levenshtein(pred_tokens_native, ref_tokens_native) / len(ref_tokens_native)
+                    exact = pred_norm_native == ref_norm_native
         else:
-            eff_pred_norm = pred_norm_native
-            eff_pred_tokens = pred_tokens_native
-            eff_ref_norm = ref_norm_native
-            eff_ref_tokens = ref_tokens_native
+            err = _levenshtein(pred_tokens_native, ref_tokens_native) / len(ref_tokens_native)
+            exact = pred_norm_native == ref_norm_native
 
-        err = _levenshtein(eff_pred_tokens, eff_ref_tokens) / len(eff_ref_tokens)
-        exact = eff_pred_norm == eff_ref_norm
         reward = ERROR_WEIGHT * max(0.0, 1.0 - err) + EXACT_WEIGHT * float(exact)
         if (
             err < best_err

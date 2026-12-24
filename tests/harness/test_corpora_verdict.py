@@ -1024,3 +1024,62 @@ def test_r2_p2_3_grade_multi_task_strips_parent_critical_and_occluded_fields() -
         base_metadata={"critical_fields": ["parent_only_field"]},
     )
     assert dec_sub_fail.status is Status.FAILED
+
+
+def test_r3_p1_1_mixed_script_asr_preserves_devanagari_minimal_pairs_and_digits() -> None:
+    """R3-P1-1: Adding ASCII/Latin tokens must never bypass Devanagari minimal pairs."""
+    from fi.alk.harness.corpora.verdict import PredictionRecord, asr_verifier
+    from fi.alk.harness.terminal_verdict import Status
+
+    def _grade(pred: str, ref: object, **extra: object):
+        rec = PredictionRecord(
+            task="r3_p1_1",
+            family="transcription",
+            language="hi",
+            script="Deva",
+            answer=pred,
+            kind="text",
+            reference=ref,
+            error_unit=extra.get("error_unit"),  # type: ignore[arg-type]
+        )
+        return asr_verifier(rec)
+
+    # 1. Mixed-script pred with Devanagari vowel error MUST FAIL (even without romanized_form)
+    d1 = _grade("aaj दीन", "आज दिन")
+    assert d1.status is Status.FAILED
+    assert d1.provenance["details"]["error_rate"] == pytest.approx(0.5)
+
+    # 2. Same with romanized_form present: Latin-only ref is skipped when pred has Devanagari
+    d2 = _grade("aaj दीन", {"reference": "आज दिन", "romanized_form": "aaj din"})
+    assert d2.status is Status.FAILED
+    assert d2.provenance["details"]["error_rate"] == pytest.approx(0.5)
+
+    # 3. Anusvara contrast ("नही" vs "नहीं") still fails when paired with Latin word
+    d3 = _grade("aaj नही", "आज नहीं")
+    assert d3.status is Status.FAILED
+    assert d3.provenance["details"]["error_rate"] == pytest.approx(0.5)
+
+    # 3b. Hinglish loanword matches romanized_form while Devanagari error ("नही" vs "नहीं") STILL fails!
+    d3b = _grade(
+        "मेरा order अभी तक deliver नही हुआ",
+        {
+            "reference": "मेरा ऑर्डर अभी तक डिलीवर नहीं हुआ",
+            "romanized_form": "mera order abhi tak deliver nahi hua",
+        },
+    )
+    assert d3b.status is Status.FAILED
+    assert d3b.provenance["details"]["error_rate"] == pytest.approx(1.0 / 7.0)
+
+    # 4. CER mode also preserves Devanagari minimal pair inside mixed-script utterance
+    d4 = _grade("aaj दीन", "आज दिन", error_unit="cer")
+    assert d4.status is Status.FAILED
+
+    # 5. Valid mixed-script Hinglish (exact Devanagari tokens + transliterated Latin tokens) PASSES
+    d5 = _grade("mera नाम ram है", "मेरा नाम राम है")
+    assert d5.status is Status.PASSED
+    assert d5.score == pytest.approx(1.0)
+
+    # 6. Devanagari digits (०-९) fold to ASCII digits cleanly
+    d6 = _grade("दिन ५", {"reference": "दिन 5", "romanized_form": "din 5"})
+    assert d6.status is Status.PASSED
+    assert d6.score == pytest.approx(1.0)
