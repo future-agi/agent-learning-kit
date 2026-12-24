@@ -543,6 +543,15 @@ All notable release changes for Agent Learning Kit are tracked here.
   from GitHub or spec sources, have no copied instructions, so their task-completion eval now reads
   not measured (TH-8376).
 
+- A Node chat agent built with LangChain or LangGraph JS now records each tool it runs in its own process, as a
+  Python agent's framework spans do, so its environment validation and calls have tool evidence. The hook loads
+  with Node's `--require`, changes nothing in the agent's source, and records nothing for other Node frameworks,
+  nor in a Node process that the agent starts itself through a shell, by name or with a `*Sync` call.
+
+- The tool-trace reader now takes the token of the agent process that is running. After a world reset, or once
+  the conformance gate had restarted the agent, it kept the earlier token and refused every signed line as an
+  unreadable record.
+
 - Under per-user isolation, the harness's own world tables (`_alk_trial_faults`, `_alk_action_keys`, and the
   action log's `method` and `fault` columns) are made on the baseline before the world role's grant. Before,
   a proxied trial's every write was refused as `faults_unknown`, and every keyed actor action as `key_unknown`,
