@@ -4,6 +4,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Mark rollouts cut off by the episode budget (`fi.alk.trainer_adapters.trl`): a rollout batch from
+  `make_rollout_func` carries `truncated`, one entry per row (`"max_completion_length"`,
+  `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward
+  functions; one warning per batch for each kind of cut-off. Grading is unchanged.
 - A one-shot command's reply no longer includes a tracing SDK's start-up banner
   (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
   Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only
