@@ -235,10 +235,14 @@ def bind_reviewed_sources(
                 "Start a new design to replace unreviewed source changes.",
             )
         _validate_receipt(receipt, reviewed, design.reviewable_documents)
+        from .materialization import SYNTHETIC_MODALITIES  # noqa: PLC0415
+
+        is_synthetic_modality = str(design.modality or "").strip() in SYNTHETIC_MODALITIES
         evidence = project_evidence(
             reviewed,
             task=design.requirements.strip() or f"Design {design.name}",
             count=design.scenario_count,
+            assigned_cases=[] if is_synthetic_modality else None,
         )
     except OSError as exc:
         raise ReleaseError(

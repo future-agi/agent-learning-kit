@@ -216,7 +216,7 @@ class ProceduralTaskMaterializationSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    domain: Literal["portsim", "airops", "wordle", "cards", "card_arithmetic"] = "portsim"
+    domain: Literal["portsim", "airops", "wordle", "cards", "card_arithmetic", "sqlfix"] = "portsim"
     difficulty_tier: Literal["easy", "medium", "hard", "mixed"] = "medium"
     parameters: dict[str, Any] = Field(default_factory=dict)
     operational_brief: str | None = None
