@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -1229,13 +1230,28 @@ def test_a_slack_post_replays_with_its_key_and_posts_once(built: Path) -> None:
         world.close()
 
 
+def _example_ids(text: str) -> list[str]:
+    """Every id-shaped value (it holds a digit) a description offers after "e.g.", "for example" or "such as", up to
+    the end of that sentence: "e.g. T01 or T02" offers both."""
+    offered = []
+    for clause in re.findall(r"(?:e\.g\.,?|for example,?|such as)\s+([^.;)]*(?:\.[^\s.;)][^.;)]*)*)", text, flags=re.I):
+        offered += [word for word in re.findall(r"[A-Za-z0-9_@-]+(?:\.[A-Za-z0-9_@-]+)*", clause) if re.search(r"\d", word)]
+    return offered
+
+
+def test_example_ids_reads_every_phrasing():
+    assert _example_ids("Tenant id, e.g. T01") == ["T01"]
+    assert _example_ids("A user (for example U01_ADMIN or U02_MEMBER, never a name).") == ["U01_ADMIN", "U02_MEMBER"]
+    assert _example_ids("Invoice ids such as inv_09_addon, inv_02_curr; never guess.") == ["inv_09_addon", "inv_02_curr"]
+    assert _example_ids("Timestamp, e.g. \"1234567890.123456\".") == ["1234567890.123456"]
+    assert _example_ids("System IDs such as INBOX, UNREAD.") == []
+    assert _example_ids("The id the person gave; never guess one.") == []
+
 
 def test_tool_schemas_never_offer_a_seeded_id_as_an_example():
     """A model copies an id a schema gives as an example. `actor_id` said "e.g. U01_ADMIN": in round-2 training
     (24 Dec) 802 calls carried that id and 781 were refused, the person signed in being someone else. No
-    description at any depth of any tool may give, as an example, a value the seeded world holds."""
-    import re
-
+    description at any depth of any tool may give, as an example, an id the seeded world holds."""
     here = Path(environments.__file__).parent / "saas_subscriptions"
     world = (here / "world.sql").read_text(encoding="utf-8")
     offered = []
@@ -1244,9 +1260,7 @@ def test_tool_schemas_never_offer_a_seeded_id_as_an_example():
         if isinstance(node, dict):
             text = node.get("description")
             if isinstance(text, str):
-                for example in re.findall(r"e\.g\.,?\s+[\"'`]?([A-Za-z0-9_.@-]+)", text):
-                    if f"'{example.rstrip('.')}'" in world:
-                        offered.append((tool, path, example))
+                offered.extend((tool, path, example) for example in _example_ids(text) if f"'{example}'" in world)
             for key, value in node.items():
                 walk(tool, value, f"{path}.{key}" if path else key)
         elif isinstance(node, list):
