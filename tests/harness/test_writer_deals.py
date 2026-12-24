@@ -673,8 +673,8 @@ def _deals_in(said: str) -> dict[str, list[tuple[str, str]]]:
             deals[current] = []
         elif current and line.startswith("  - "):
             placed, times = line[4:].rsplit(" x", 1)
-            levels = dict(part.split("=") for part in placed.split(", "))
-            deals[current] += [(levels["task"], levels["disposition"])] * int(times)
+            levels = dict(part.split("=") for part in placed.split(", ") if "=" in part)
+            deals[current] += [(levels.get("task", ""), levels.get("disposition", ""))] * int(times)
     return deals
 
 
@@ -884,6 +884,10 @@ def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(t
     assert "kept" in said
 
 
+# How _deals_in reads a case dealt by count alone, with no cell named.
+ANY_CELL = ("", "")
+
+
 def _reopened(tmp_path, monkeypatch, saved_tasks: list[str]):
     """A session on a suite that already holds one case per task given, with no grid declared."""
     monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
@@ -897,17 +901,6 @@ def _reopened(tmp_path, monkeypatch, saved_tasks: list[str]):
     return {one.name: one.handler for one in server.tools}, kept
 
 
-def _dealt(said: str) -> dict[str, list[str]]:
-    """Each deal's cell lines, by deal."""
-    deals: dict[str, list[str]] = {}
-    for line in said.splitlines():
-        if line.startswith("Deal "):
-            deals[line.split()[1].rstrip(":")] = []
-        elif deals and line.startswith("  - "):
-            deals[list(deals)[-1]].append(line[4:].rsplit(" x", 1)[0])
-    return deals
-
-
 def test_adding_to_a_reopened_suite_with_no_grid_is_dealt_by_count_and_may_add_a_new_task(tmp_path, monkeypatch):
     handlers, kept = _reopened(tmp_path, monkeypatch, ["t1", "t2", "t1"])
     assert not asyncio.run(handlers["aim_for"]({"count": 503})).get("is_error")
@@ -916,9 +909,9 @@ def test_adding_to_a_reopened_suite_with_no_grid_is_dealt_by_count_and_may_add_a
     assert asyncio.run(handlers["submit_scenario"](_case("alone", ("t3", "hurried")))).get("is_error")
     assert len(kept) == 3
 
-    deals = _dealt(_text(asyncio.run(handlers["suite_progress"]({}))))
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
     assert len(deals) == -(-500 // cases_per_writer()) >= 30
-    assert all(cells == ["any cell"] for cells in deals.values())
+    assert sum(deals.values(), []) == [ANY_CELL] * 500
     # A task the suite never held is kept under a deal.
     assert not asyncio.run(handlers["submit_scenario"](_case("new-task", ("t3", "hurried"), "d1"))).get("is_error")
     assert len(kept) == 4
@@ -928,9 +921,9 @@ def test_adding_to_a_reopened_suite_deals_only_the_levels_asked_for(tmp_path, mo
     handlers, kept = _reopened(tmp_path, monkeypatch, TASKS)
     assert not asyncio.run(handlers["aim_for"]({"count": 45, "asked_for": {"task": ["t1"]}})).get("is_error")
 
-    deals = _dealt(_text(asyncio.run(handlers["suite_progress"]({}))))
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
 
-    assert len(deals) == 3 and all(cells == ["task=t1"] for cells in deals.values())
+    assert len(deals) == 3 and sum(deals.values(), []) == [("t1", "")] * 40
     assert asyncio.run(handlers["submit_scenario"](_case("other", ("t2", "hurried"), "d1"))).get("is_error")
     assert not asyncio.run(handlers["submit_scenario"](_case("asked", ("t1", "confused"), "d1"))).get("is_error")
 
@@ -942,7 +935,7 @@ def test_a_first_suite_with_no_grid_is_never_dealt(tmp_path, monkeypatch):
     for task in ("t1", "t2"):
         assert not asyncio.run(handlers["submit_scenario"](_case(f"first-{task}", (task, "hurried")))).get("is_error")
 
-    assert len(kept) == 2 and not _dealt(_text(asyncio.run(handlers["suite_progress"]({}))))
+    assert len(kept) == 2 and not _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
 
 
 def test_cannot_widen_with_no_grid_short_of_the_count_is_refused_and_changes_nothing(tmp_path, monkeypatch):
@@ -956,8 +949,21 @@ def test_cannot_widen_with_no_grid_short_of_the_count_is_refused_and_changes_not
     # Variations stayed off, so a case still needs a deal; the count, grid and asked levels are as they were.
     assert asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))).get("is_error")
     assert len(kept) == 3
-    deals = _dealt(_text(asyncio.run(handlers["suite_progress"]({}))))
-    assert len(deals) == -(-300 // cases_per_writer()) and all(cells == ["any cell"] for cells in deals.values())
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+    assert len(deals) == -(-300 // cases_per_writer()) and sum(deals.values(), []) == [ANY_CELL] * 300
+
+
+def test_levels_asked_for_once_do_not_steer_a_later_plain_add(tmp_path, monkeypatch):
+    handlers, kept = _reopened(tmp_path, monkeypatch, ["t1", "t2", "t3"])
+    assert not asyncio.run(handlers["aim_for"]({"count": 23, "asked_for": {"task": ["t1"]}})).get("is_error")
+    asked = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+    assert sum(asked.values(), []) == [("t1", "")] * 20
+    asyncio.run(handlers["suite_progress"]({"end_round": True}))
+
+    assert not asyncio.run(handlers["aim_for"]({"count": 63})).get("is_error")
+
+    later = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+    assert sum(later.values(), []) == [ANY_CELL] * 60
 
 
 def test_a_suite_within_one_writer_s_share_needs_no_deal(tmp_path, monkeypatch):

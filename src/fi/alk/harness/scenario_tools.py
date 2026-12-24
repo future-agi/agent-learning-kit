@@ -1261,6 +1261,15 @@ def capacity_line(supports: int, written: int, asked: int) -> str:
     return f"this agent supports about {supports} distinct scenarios; wrote {written} of {asked}"
 
 
+def _merged_grid(held: dict[str, list[str]] | None, given: dict[str, list[str]]) -> dict[str, list[str]]:
+    """The held grid with the given levels added: merged, never replaced, since cases were counted against it."""
+    merged = {axis: list(levels) for axis, levels in (held or {}).items()}
+    for axis, levels in given.items():
+        seen = merged.setdefault(axis, [])
+        seen.extend(level for level in levels if level not in seen)
+    return merged
+
+
 def _dealt_axes(grid: dict[str, list[str]] | None) -> dict[str, list[str]]:
     """The axes a deal divides: every one but those rare by design, which each writer spreads across its own cases."""
     return {
@@ -5982,14 +5991,12 @@ def scenario_tools(
         )
 
     def round_grid() -> dict[str, list[str]]:
-        """The grid a round is dealt on: the declared one. A reopened suite with none is dealt on the levels the
-        person asked for, else on no grid: the count alone, every cell left to the writers."""
-        asked = (target.get("asked") or {}) if reopened else {}
+        """The declared grid; a reopened suite with none is dealt on the levels last asked for, else by count alone."""
+        asked = (target.get("deal_on") or {}) if reopened else {}
         return target.get("axes") or {axis: levels for axis, levels in asked.items() if axis in CANONICAL_AXES}
 
     def needs_a_round() -> bool:
-        """Whether what is left to write is more than one writer's share, with a grid to deal or a reopened suite,
-        and no round out."""
+        """Whether more than one writer's share is left, with a grid or a reopened suite to deal and no round out."""
         return (
             not target.get("variations")
             and (bool(target.get("axes")) or reopened)
@@ -6666,13 +6673,14 @@ def scenario_tools(
                 "targeted variations mode."
             )
         why = " ".join(str(args.get("cannot_widen") or "").split())
+        grid = {
+            str(axis).strip(): [str(one).strip() for one in levels if str(one).strip()]
+            for axis, levels in (args.get("axes") or {}).items()
+            if str(axis).strip() and isinstance(levels, list)
+        }
         if why:
             # Decided before anything changes: the reason stands only where the declared grid is short of the count.
-            plan = {axis: list(levels) for axis, levels in (target.get("axes") or {}).items()}
-            for axis, levels in (args.get("axes") or {}).items():
-                if isinstance(levels, list):
-                    plan[str(axis).strip()] = list(dict.fromkeys([*plan.get(str(axis).strip(), []), *map(str, levels)]))
-            holds = suite_capacity(plan)
+            holds = suite_capacity(_merged_grid(target.get("axes"), grid))
             if want_variations or not holds or (count if can_grow else wanted) <= holds:
                 return _err(
                     f"cannot_widen is not taken: no declared grid holds fewer cases than {count}. Nothing "
@@ -6731,6 +6739,8 @@ def scenario_tools(
             for axis, levels in (args.get("asked_for") or {}).items()
             if isinstance(levels, list)
         }
+        # A round is dealt on the levels this call asked for; the share bound keeps every level asked so far.
+        target["deal_on"] = asked
         if asked:
             target["asked"] = asked
             said += ". Asked for, not held to a share: " + "; ".join(
@@ -6739,11 +6749,6 @@ def scenario_tools(
         vocabulary = [
             str(one).strip() for one in (args.get("keywords") or []) if str(one).strip()
         ]
-        grid = {
-            str(axis).strip(): [str(one).strip() for one in levels if str(one).strip()]
-            for axis, levels in (args.get("axes") or {}).items()
-            if str(axis).strip() and isinstance(levels, list)
-        }
         if grid:
             if "none" in grid.get("overlay_intensity", []):
                 grid["overlay_intensity"] = list(dict.fromkeys(
@@ -6754,14 +6759,7 @@ def scenario_tools(
             wrong = _grid_off_the_framework({**(target.get("axes") or {}), **grid})
             if wrong:
                 return _err(wrong)
-            # Merged, never replaced: scenarios have already been counted against this grid.
-            merged = {
-                axis: list(levels)
-                for axis, levels in (target.get("axes") or {}).items()
-            }
-            for axis, levels in grid.items():
-                seen = merged.setdefault(axis, [])
-                seen.extend(level for level in levels if level not in seen)
+            merged = _merged_grid(target.get("axes"), grid)
             target["axes"] = merged
             grid = merged
             said += (

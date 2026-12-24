@@ -191,7 +191,8 @@ what the gates check. Then:
   those to a new writer at once.
   When the person asks for a level of an axis (no
   background noise, only one kind of caller), pass it in `aim_for`'s `asked_for` so it is not held to
-  its usual share.
+  its usual share. Every case of that `aim_for` is then dealt on that level: where only some of the new ones are
+  for it, add those first with `asked_for`, then the rest with a plain `aim_for`.
 - **Delete**: resolve numbers, a range or a description to names with `find_scenarios` (filters find
   "everything with accent X"), then `drop_scenarios`.
 - **Restore one that was removed.** Any request to bring back, restore or undo the removal of a case, or
