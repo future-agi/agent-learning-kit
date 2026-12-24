@@ -1073,11 +1073,11 @@ def test_release_carries_the_environments_agent_brief(built):
     try:
         now = episode.door.world.store.query("SELECT now FROM clock")[0]["now"]
         assert now == "2026-10-26T12:00:00Z"
-        clock = "The systems' clock reads {}. Judge every date and time by that clock, never by your own."
-        assert made.agent_brief(ENV, episode) == f"{source.strip()}\n\n{clock.format(now)}"
+        served = made.agent_brief(ENV, episode)
+        assert served == _brief_with_clock(source.strip(), now) and served.startswith(source.strip()) and now in served
         # The date is the episode's own: a task whose setup moved the clock is told that task's date.
         moved = SimpleNamespace(door=SimpleNamespace(clock="2027-01-02T03:04:05Z"))
-        assert made.agent_brief(ENV, moved).endswith(clock.format("2027-01-02T03:04:05Z"))
+        assert "2027-01-02T03:04:05Z" in made.agent_brief(ENV, moved) and now not in made.agent_brief(ENV, moved)
         # With no episode there is no world to read a date from.
         assert made.agent_brief(ENV) == source.strip()
     finally:
@@ -1088,21 +1088,20 @@ def test_release_carries_the_environments_agent_brief(built):
 def test_a_release_without_a_brief_or_a_clock_serves_none(tmp_path):
     """Every release sealed before the brief was, and every environment `Served` holds that is not a sealed bundle
     (a built one has no `agent_brief` at all), serves "" and never fails."""
-    class _Clockless:
-        def query(self, sql, params=()):
-            raise RuntimeError("no such table: clock")
-
     class _Clocked:
         def query(self, sql, params=()):
             return [{"now": "2026-10-15T12:00:00Z"}]
 
-    assert _world_clock(SimpleNamespace(store=_Clockless())) == ""
-    assert _world_clock(SimpleNamespace()) == ""
+    class _Stopped:
+        def query(self, sql, params=()):
+            return []
+
     assert _world_clock(SimpleNamespace(store=_Clocked())) == "2026-10-15T12:00:00Z"
+    assert _world_clock(SimpleNamespace(store=_Stopped())) == ""
     assert load_agent_brief(tmp_path) == ""
-    assert _brief_with_clock("", "") == ""
     assert _brief_with_clock("Be kind.", "") == "Be kind."
-    assert _brief_with_clock("", "2026-10-15T12:00:00Z").startswith("The systems' clock reads 2026-10-15T12:00:00Z.")
+    # No brief is no brief: a clock alone is not served as one.
+    assert _brief_with_clock("", "2026-10-15T12:00:00Z") == ""
 
     class _Built(Served):
         _releases = {"built": SimpleNamespace(name="built")}

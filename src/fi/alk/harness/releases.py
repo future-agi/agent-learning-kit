@@ -81,9 +81,8 @@ ENVIRONMENT_MANIFEST = "release.json"
 SUITE_MANIFEST = "suite.json"
 TOOLS = "tools.json"
 POLICY = "policy.json"
-# The brief the environment gives the agent that works in it: its role, the world's clock, what it may and may not do.
+# The environment's brief for its agent; bounded because it opens every episode's system prompt.
 AGENT_BRIEF = "agent_brief.md"
-# It opens every episode's system prompt, so it is bounded: the longest shipped brief is about 5,000 characters.
 AGENT_BRIEF_LIMIT = 16_000
 SERVERS = "servers.json"
 SITE = "site"

@@ -132,24 +132,21 @@ class _Release:
     identity: Mapping[str, Any]
     # The environment's brief for its agent ("" when the release carries none): served with the tool listing.
     agent_brief: str = ""
+    # Whether that brief is closed with the world's clock: there is a brief and the world keeps a clock table.
+    clocked: bool = False
 
 
 def _world_clock(world: Any) -> str:
-    """The date and time the world's own clock holds, or "" for a world that keeps none."""
-    try:
-        rows = world.store.query("SELECT now FROM clock LIMIT 1")
-    except Exception:  # noqa: BLE001 - a world with no clock table has no date to give
-        return ""
+    """What the world's clock table reads; only asked of a world that keeps one."""
+    rows = world.store.query("SELECT * FROM clock LIMIT 1")
     return str((rows[0] if rows else {}).get("now") or "").strip()
 
 
 def _brief_with_clock(brief: str, now: str) -> str:
-    """The brief, closed with the date and time of the episode's world: no tool returns it, and a brief's prose may
-    not say it. Read from the world the task runs on, so the two never drift apart; no clock adds nothing."""
-    if not now:
+    """The brief closed with its world's date and time, which no tool returns; no brief stays ""."""
+    if not brief or not now:
         return brief
-    clock = f"The systems' clock reads {now}. Judge every date and time by that clock, never by your own."
-    return f"{brief}\n\n{clock}" if brief else clock
+    return f"{brief}\n\nThe systems' clock reads {now}. Judge every date and time by that clock, never by your own."
 
 
 class _Catalogue:
@@ -199,14 +196,15 @@ class _Trial:
         checked: Any = None,
         door: Callable[[list[Any]], Any] | None = None,
         user_built: bool = False,
+        clock: str = "",
     ) -> None:
         self.scenario = scenario
         # What this trial plays: the releases by digest, the task and its split. Stamped on its grade.
         self.provenance = dict(provenance or {})
         self.speech_tool = speech_tool
         self.world = world
-        # Read once, on the thread that prepared the world and after the scenario's setup ran on it.
-        self.clock = _world_clock(world)
+        # The world's date and time after the scenario's setup ran, for the agent brief.
+        self.clock = clock
         self.checked = world if checked is None else checked
         self.catalogue = catalogue
         self.faults = routed_faults([one.model_dump(mode="json") for one in scenario.faults], None)
@@ -526,8 +524,7 @@ class Served:
         return [Split(name, _SPLIT_TYPES.get(name, SplitType.VALIDATION)) for name in names]
 
     def agent_brief(self, environment: str, episode: Any = None) -> str:
-        """The brief this environment gives its agent, closed with the clock of that episode's world; "" when the
-        release carries no brief and the episode's world keeps no clock (or no episode is given)."""
+        """The brief this environment gives its agent, closed with the clock of that episode's world; "" for none."""
         brief = str(getattr(self._release(environment), "agent_brief", "") or "")
         return _brief_with_clock(brief, str(getattr(getattr(episode, "door", None), "clock", "") or ""))
 
@@ -633,6 +630,7 @@ class BundleReleases(Served):
         try:
             tools = _Catalogue(load_tools(environment_root), probe, speaks=self._customer is not None)
             agent_brief = load_agent_brief(environment_root)
+            clocked = bool(agent_brief) and probe.store.holds("clock")
         finally:
             probe.close()
         if tools.hollow_writes:
@@ -661,6 +659,7 @@ class BundleReleases(Served):
                 "suite": {"name": suite.name, "digest": suite.digest},
             },
             agent_brief=agent_brief,
+            clocked=clocked,
         )
 
     def close(self) -> None:
@@ -702,6 +701,7 @@ class BundleReleases(Served):
                     speech,
                     provenance={**release.identity, "task": task, "split": release.splits[task]},
                     user_built=self._user_built,
+                    clock=_world_clock(world) if getattr(release, "clocked", False) else "",
                 ),  # type: ignore[arg-type]  # door-shaped, plus the trial
                 catalogue=release.tools,
                 customer=customer,
