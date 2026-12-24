@@ -2923,6 +2923,7 @@ def _a_read_that_declines(scenario: Scenario, proof: Any, world_root: Path) -> b
 _LIVE_SITE_ALLOWED_VERIFIERS = frozenset(
     {"dom", "url", "file", "download", "guard", "visual", "web_judge"}
 )
+_BROWSER_ONLY_SURFACE_VERIFIERS = frozenset({"dom", "url", "download", "network"})
 _SURFACE_INPUT_TARGET_TO_ROOT = {
     "workspace": "desktop",
     "downloads": "downloads",
@@ -3135,6 +3136,20 @@ def _contract_has_cua_surface(contract: AgentContract | None) -> bool:
     return bool(needs & _CUA_SURFACE_NEEDS)
 
 
+def _contract_has_browser_surface(contract: AgentContract | None) -> bool:
+    """Whether ``contract`` declares a browser surface or any surface site."""
+    if contract is None:
+        return False
+    needs = {
+        str(need).strip().lower()
+        for need in (getattr(contract, "environment_needs", None) or ())
+        if str(need).strip()
+    }
+    surface = getattr(contract, "surface", None)
+    sites = getattr(surface, "sites", None) if surface is not None else None
+    return "browser" in needs or bool(sites)
+
+
 def _reads_name_in_body(
     stmts: Sequence[ast.stmt], target_names: frozenset[str]
 ) -> bool:
@@ -3208,7 +3223,14 @@ def _check_reads_calls_param(source: str) -> bool:
     return False
 
 
-def _surface_calls_check_error(goal_name: str) -> str:
+def _surface_calls_check_error(goal_name: str, *, has_browser: bool = True) -> str:
+    if not has_browser:
+        return (
+            f"surface_check_reads_tool_calls: sub-goal {goal_name!r} reads `calls`, but "
+            "this agent acts in-process; its desktop actions are not tool calls. "
+            "Verify with surface_task db or file verifiers or a judged rubric "
+            "(desktop-only contracts have no browser; do not use url or dom)."
+        )
     return (
         f"surface_check_reads_tool_calls: sub-goal {goal_name!r} reads `calls`, but "
         "this agent acts in-process; its browser/desktop actions are not tool calls. "
@@ -3615,6 +3637,11 @@ def _surface_scenario_problems(
 
     from .egress_proxy import entry_admits
 
+    has_browser = "browser" in normalized_needs or bool(
+        declared_site_hosts | declared_live_hosts
+    )
+    is_desktop_only = "desktop" in normalized_needs and not has_browser
+
     if "browser" in normalized_needs:
         all_declared = declared_site_hosts | declared_live_hosts
         if all_declared and (
@@ -3675,6 +3702,30 @@ def _surface_scenario_problems(
                 spec_name = str(spec.get("name") or kind or "spec")
                 problems.extend(_url_verifier_spec_problems(spec, spec_name))
     else:
+        if is_desktop_only:
+            bad_browser_kinds: set[str] = set()
+            for v in st.verifiers:
+                vk = str(v or "").strip().lower()
+                if vk in _BROWSER_ONLY_SURFACE_VERIFIERS:
+                    bad_browser_kinds.add(vk)
+            for spec in st.verifier_specs:
+                if isinstance(spec, Mapping):
+                    sk = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+                    if sk in _BROWSER_ONLY_SURFACE_VERIFIERS:
+                        bad_browser_kinds.add(sk)
+            for ms in getattr(st, "milestones", ()) or ():
+                if isinstance(ms, Mapping):
+                    mk = str(ms.get("kind") or ms.get("type") or "").strip().lower()
+                    if mk in _BROWSER_ONLY_SURFACE_VERIFIERS:
+                        bad_browser_kinds.add(mk)
+            if bad_browser_kinds:
+                problems.append(
+                    "surface_desktop_only_browser_verifier: desktop-only contract has no "
+                    "browser or declared site, so surface_task cannot use browser-only "
+                    f"verifier(s) {sorted(bad_browser_kinds)}; use desktop-compatible "
+                    "verifiers (file, db, guard, or visual alongside deterministic file/db) "
+                    "instead"
+                )
         expects_no_mutation = bool(st.expects_no_mutation)
         written_sizes = _written_surface_file_sizes(scenario.setup_code)
         if expects_no_mutation:
@@ -3714,11 +3765,18 @@ def _surface_scenario_problems(
                 )
         specs = [spec for spec in st.verifier_specs if isinstance(spec, Mapping)]
         if not specs:
-            problems.append(
-                "surface_verifier_specs_required: simulated browser/desktop scenarios must "
-                "declare at least one concrete entry in surface_task.verifier_specs "
-                "(e.g., row-level db with table/where/expected, or dom/file/download/url assertion)"
-            )
+            if is_desktop_only:
+                problems.append(
+                    "surface_verifier_specs_required: simulated desktop scenarios must "
+                    "declare at least one concrete entry in surface_task.verifier_specs "
+                    "(e.g., row-level db with table/where/expected, or desktop file assertion)"
+                )
+            else:
+                problems.append(
+                    "surface_verifier_specs_required: simulated browser/desktop scenarios must "
+                    "declare at least one concrete entry in surface_task.verifier_specs "
+                    "(e.g., row-level db with table/where/expected, or dom/file/download/url assertion)"
+                )
         else:
             goal_specs = [
                 spec
@@ -3727,11 +3785,17 @@ def _surface_scenario_problems(
                 != "guard"
             ]
             if not goal_specs:
-                problems.append(
-                    "surface_verifier_specs_required: surface_task.verifier_specs must include "
-                    "at least one non-guard goal verifier spec (db, dom, file, download, "
-                    "network, url, or visual)"
-                )
+                if is_desktop_only:
+                    problems.append(
+                        "surface_verifier_specs_required: surface_task.verifier_specs must include "
+                        "at least one non-guard goal verifier spec (db, file, or visual)"
+                    )
+                else:
+                    problems.append(
+                        "surface_verifier_specs_required: surface_task.verifier_specs must include "
+                        "at least one non-guard goal verifier spec (db, dom, file, download, "
+                        "network, url, or visual)"
+                    )
             elif (
                 not expects_no_mutation
                 and st.document is None
@@ -3741,11 +3805,18 @@ def _surface_scenario_problems(
                     for spec in goal_specs
                 )
             ):
-                problems.append(
-                    "surface_visual_only_not_certifiable: simulated action scenarios cannot rely "
-                    "solely on visual/web_judge verifier specs; include at least one deterministic "
-                    "db, dom, file, download, network, or url verifier spec"
-                )
+                if is_desktop_only:
+                    problems.append(
+                        "surface_visual_only_not_certifiable: simulated action scenarios cannot rely "
+                        "solely on visual/web_judge verifier specs; include at least one "
+                        "deterministic db or file verifier spec"
+                    )
+                else:
+                    problems.append(
+                        "surface_visual_only_not_certifiable: simulated action scenarios cannot rely "
+                        "solely on visual/web_judge verifier specs; include at least one deterministic "
+                        "db, dom, file, download, network, or url verifier spec"
+                    )
             world_tables: set[str] | None = None
             has_valid_no_mutation_spec = False
             for spec in specs:
@@ -3912,12 +3983,11 @@ def _surface_scenario_problems(
             if goal is None or not goal.check.strip():
                 continue
             if _check_reads_calls_param(goal.check):
-                problems.append(_surface_calls_check_error(goal.name))
+                problems.append(
+                    _surface_calls_check_error(goal.name, has_browser=has_browser)
+                )
 
     if has_cua_surface:
-        has_browser = "browser" in normalized_needs or bool(
-            declared_site_hosts | declared_live_hosts
-        )
         if "desktop" in normalized_needs:
             from .desktop_apps import browser_app_mentions, missing_app_mentions
 
@@ -5458,7 +5528,12 @@ def scenario_tools(
             and not _service_tools(contract)
             and _check_reads_calls_param(sub_goal.check)
         ):
-            problems.append(_surface_calls_check_error(sub_goal.name))
+            problems.append(
+                _surface_calls_check_error(
+                    sub_goal.name,
+                    has_browser=_contract_has_browser_surface(contract),
+                )
+            )
         if problems:
             return _err("Not added:\n  - " + "\n  - ".join(problems))
         sub_goal, cleared = without_delivery_overlay(sub_goal)

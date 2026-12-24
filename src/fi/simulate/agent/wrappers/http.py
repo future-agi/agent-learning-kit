@@ -28,7 +28,11 @@ from .http_stream import (
     _select,
 )
 
-from fi._diagnostics import safe_endpoint, sanitize_diagnostic
+from fi._diagnostics import (
+    filter_diagnostic_redaction_values,
+    safe_endpoint,
+    sanitize_diagnostic,
+)
 
 from fi.simulate.agent.wrapper import (
     AgentInput,
@@ -389,7 +393,10 @@ class HTTPAgentWrapper(AgentWrapper):
                     endpoint, status_code
                 )
                 if self._is_async_job_launch(
-                    status_code, response_payload, location_url=location_url
+                    status_code,
+                    response_payload,
+                    location_url=location_url,
+                    endpoint=endpoint,
                 ):
                     (
                         response_payload,
@@ -464,11 +471,17 @@ class HTTPAgentWrapper(AgentWrapper):
                 )
             )
             if self.secret_values is not None:
+                filtered_secret_values = (
+                    filter_diagnostic_redaction_values(
+                        self.secret_values, target_only=True
+                    )
+                    or {}
+                )
                 secrets = {
                     str(index): value
                     for index, value in enumerate(
                         (
-                            *(self.secret_values or {}).values(),
+                            *filtered_secret_values.values(),
                             *self._auth_values,
                             self._resolved_api_key(),
                             *self.headers.values(),
@@ -742,10 +755,12 @@ class HTTPAgentWrapper(AgentWrapper):
             if not isinstance(captures, Mapping):
                 raise ValueError("HTTP setup capture must be an object")
             allow_non_json = (
-                bool(captures)
-                and all(
-                    isinstance(raw_path, str) and raw_path.startswith("cookie:")
-                    for raw_path in captures.values()
+                (
+                    not captures
+                    or all(
+                        isinstance(raw_path, str) and raw_path.startswith("cookie:")
+                        for raw_path in captures.values()
+                    )
                 )
                 and not item.get("failure_rule")
             )
@@ -948,7 +963,10 @@ class HTTPAgentWrapper(AgentWrapper):
                                     endpoint, status
                                 )
                                 if isinstance(parsed, Mapping) and self._is_async_job_launch(
-                                    status, parsed, location_url=location_url
+                                    status,
+                                    parsed,
+                                    location_url=location_url,
+                                    endpoint=endpoint,
                                 ):
                                     for cookie in response.cookies.jar:
                                         self._cookies.set_cookie(cookie)
@@ -1087,9 +1105,22 @@ class HTTPAgentWrapper(AgentWrapper):
         payload: Any,
         *,
         location_url: str | None = None,
+        endpoint: str = "",
     ) -> bool:
         if not isinstance(payload, Mapping):
             return False
+        gradio_event_id = _gradio_call_event_id(endpoint, payload)
+        if (
+            gradio_event_id
+            and status_code in (200, 202)
+            and _launch_response_needs_completion(
+                payload,
+                self.response_path,
+                run_id=gradio_event_id,
+                refusal_path=self.refusal_path,
+            )
+        ):
+            return True
         stream_url = _extract_async_url(payload, _ASYNC_STREAM_URL_KEYS)
         poll_url = _extract_async_url(payload, _ASYNC_POLL_URL_KEYS)
         run_id = _extract_async_run_id(payload)
@@ -1216,6 +1247,14 @@ class HTTPAgentWrapper(AgentWrapper):
         poll_url = _extract_async_url(launch_payload, _ASYNC_POLL_URL_KEYS)
         replay_url = _extract_async_url(launch_payload, _ASYNC_REPLAY_URL_KEYS)
         run_id = _extract_async_run_id(launch_payload)
+        gradio_event_id = (
+            None if stream_url else _gradio_call_event_id(endpoint, launch_payload)
+        )
+        gradio_mode = False
+        if gradio_event_id is not None:
+            stream_url = _child_resource_url(endpoint, gradio_event_id)
+            run_id = run_id or gradio_event_id
+            gradio_mode = True
         derived_urls = [
             _child_resource_url(endpoint, candidate_id)
             for candidate_id in _async_resource_ids(launch_payload, endpoint)
@@ -1241,6 +1280,7 @@ class HTTPAgentWrapper(AgentWrapper):
                         headers=headers,
                         launch_status=status_code,
                         run_id=run_id,
+                        gradio_mode=gradio_mode,
                     ),
                     timeout=self._remaining_timeout(),
                 )
@@ -1255,6 +1295,20 @@ class HTTPAgentWrapper(AgentWrapper):
                     self._response_status or status_code,
                     "Async event stream deadline exceeded",
                 ) from exc
+
+            if gradio_mode:
+                if terminal_state != "completed":
+                    raise _ResponseFailure(
+                        "stream",
+                        self._response_status or status_code,
+                        "Gradio event stream ended before completion",
+                    )
+                if not final_text:
+                    raise _ResponseFailure(
+                        "extract",
+                        self._response_status or status_code,
+                        "Gradio completion event yielded no text at response_path",
+                    )
 
             detail_payload: Mapping[str, Any] | None = None
             if not final_text:
@@ -1417,6 +1471,7 @@ class HTTPAgentWrapper(AgentWrapper):
         headers: Mapping[str, str],
         launch_status: int,
         run_id: str | None = None,
+        gradio_mode: bool = False,
     ) -> tuple[str | None, str, list[Any], Mapping[str, Any] | None]:
         req_headers = self._safe_async_get_headers(headers, accept_sse=True)
         decoder = SSEDecoder()
@@ -1448,9 +1503,17 @@ class HTTPAgentWrapper(AgentWrapper):
             if data == "[DONE]":
                 return True
             collected_events.append(data)
-            state = _async_frame_terminal_state(frame.event, data)
+            state = (
+                "completed"
+                if (gradio_mode and frame.event == "complete")
+                else _async_frame_terminal_state(frame.event, data)
+            )
             if state == "failed":
-                error_msg = _extract_async_error(data)
+                error_msg = (
+                    "Gradio event stream reported an error"
+                    if gradio_mode
+                    else _extract_async_error(data)
+                )
                 raise _ResponseFailure(
                     "application",
                     self._response_status or launch_status,
@@ -1462,6 +1525,39 @@ class HTTPAgentWrapper(AgentWrapper):
                     self._response_status or launch_status,
                     "Async run was cancelled",
                 )
+            if gradio_mode and isinstance(data, list):
+                if state == "completed":
+                    envelope: Mapping[str, Any] = {"data": data}
+                    if self.response_path:
+                        selected: Any = None
+                        try:
+                            selected = _select_response_value(
+                                envelope, self.response_path, text=True
+                            )
+                        except ValueError:
+                            normalized_path = self.response_path.lstrip("$.")
+                            if (
+                                normalized_path != "data"
+                                and not normalized_path.startswith("data.")
+                            ):
+                                try:
+                                    selected = _select_response_value(
+                                        data, self.response_path, text=True
+                                    )
+                                except ValueError:
+                                    selected = None
+                        extracted = (
+                            _content_text(selected).strip()
+                            if selected is not None
+                            else ""
+                        )
+                    else:
+                        extracted = _text_from_async_value(data)
+                    terminal_state = "completed"
+                    terminal_payload = envelope
+                    final_text = extracted
+                    return True
+                return False
             if isinstance(data, Mapping):
                 extracted_final = _extract_async_text(
                     data,
@@ -1579,7 +1675,9 @@ class HTTPAgentWrapper(AgentWrapper):
                                 raise _ResponseFailure(
                                     "application",
                                     status,
-                                    _extract_async_error(payload),
+                                    "Gradio event stream reported an error"
+                                    if gradio_mode
+                                    else _extract_async_error(payload),
                                 )
                             if state == "cancelled":
                                 raise _ResponseFailure(
@@ -1621,8 +1719,12 @@ class HTTPAgentWrapper(AgentWrapper):
                     self._response_text = ""
                     resolved_text = (
                         final_text
-                        or latest_text
-                        or ("".join(delta_parts).strip() if delta_parts else "")
+                        if gradio_mode
+                        else (
+                            final_text
+                            or latest_text
+                            or ("".join(delta_parts).strip() if delta_parts else "")
+                        )
                     )
                     return terminal_state, resolved_text, collected_events, terminal_payload
         except httpx.TimeoutException as exc:
@@ -2627,6 +2729,8 @@ def _select_response_value(payload: Any, path: str, *, text: bool = False) -> An
                 if text and isinstance(current, _StreamedEvents):
                     pieces = []
                     for item in current:
+                        if isinstance(item, Mapping) and item.get("thought") is True:
+                            continue
                         try:
                             piece = select(item, offset)
                         except ValueError:
@@ -2637,12 +2741,31 @@ def _select_response_value(payload: Any, path: str, *, text: bool = False) -> An
                         return _streamed_text(pieces)
                 last_error: ValueError | None = None
                 for item in reversed(current):
+                    if text and isinstance(item, Mapping) and item.get("thought") is True:
+                        continue
                     try:
                         return select(item, offset)
                     except ValueError as exc:
                         last_error = exc
+                if text and isinstance(current, _StreamedEvents) and any(
+                    isinstance(item, Mapping)
+                    and any(
+                        item.get(err_key) not in (None, "", False)
+                        for err_key in ("error", "error_message", "errorMessage")
+                    )
+                    for item in current
+                ):
+                    raise ValueError(
+                        "response event list contained an error event and no matching response_path content"
+                    ) from last_error
+                default_msg = f"response_path segment not found: {raw}"
+                suffix = (
+                    f" ({last_error})"
+                    if last_error is not None and str(last_error) != default_msg
+                    else ""
+                )
                 raise ValueError(
-                    f"response_path segment not found in list elements: {raw}"
+                    f"response_path segment not found in list elements: {raw}{suffix}"
                 ) from last_error
             try:
                 return select(current[index], offset + 1)
@@ -3283,6 +3406,27 @@ def _async_payload_has_signal(
             run_id=run_id,
         )
     )
+
+
+_GRADIO_CALL_PATH_RE = re.compile(r"(?:^|/)gradio_api/call/[^/]+/?$")
+_GRADIO_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,256}$")
+
+
+def _gradio_call_event_id(endpoint: str, payload: Any) -> str | None:
+    """Return the Gradio 5 ``event_id`` when ``endpoint`` is ``/gradio_api/call/<fn>``
+    and ``payload`` is strictly ``{"event_id": "<safe_single_segment>"}``."""
+    if not isinstance(payload, Mapping) or set(payload.keys()) != {"event_id"}:
+        return None
+    event_id = payload["event_id"]
+    if (
+        not isinstance(event_id, str)
+        or event_id in {".", ".."}
+        or not _GRADIO_EVENT_ID_RE.fullmatch(event_id)
+    ):
+        return None
+    if not _GRADIO_CALL_PATH_RE.search(urlsplit(endpoint).path):
+        return None
+    return event_id
 
 
 def _child_resource_url(endpoint: str, resource_id: str) -> str:
