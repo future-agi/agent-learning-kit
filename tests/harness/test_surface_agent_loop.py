@@ -1410,3 +1410,135 @@ def test_loop_reports_deadline_exceeded_when_later_turn_observe_crosses_run_dead
     assert res.status == "deadline_exceeded"
     assert res.turns == 1
     assert policy.closed is True
+
+
+def test_surface_agent_call_runner_loads_reference_image_slugged_and_caps_size(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import base64
+    from fi.alk.harness.cua_rl_lane import (
+        DEFAULT_MAX_REFERENCE_IMAGE_BYTES,
+        load_surface_reference_png,
+    )
+
+    class _Adapter:
+        async def upload_artifact(self, *_a: Any, **_k: Any) -> str:
+            return "sha256:t"
+
+    class _World:
+        def __init__(self) -> None:
+            self.browser_session = _FakeBrowser()
+            self.desktop_session = None
+
+    class _CapturingPolicy:
+        def __init__(self) -> None:
+            self.seen_tasks: list[dict[str, Any]] = []
+
+        async def act(self, obs, *, task, tools):
+            del obs, tools
+            self.seen_tasks.append(dict(task))
+            return PolicyTurn(actions=[], done=True, message="done")
+
+        async def close(self) -> None:
+            pass
+
+    ctx = _context(tmp_path / "run", connector="hosted_agent", environment_needs=["browser"])
+    scenarios_dir = ctx.bundle_dir / "scenarios"
+    # Invalid / non-dict scenario.json files must be skipped safely during slug scan.
+    bad_dir = scenarios_dir / "00_corrupt"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "scenario.json").write_text("{not-json", encoding="utf-8")
+    list_dir = scenarios_dir / "01_list"
+    list_dir.mkdir(parents=True)
+    (list_dir / "scenario.json").write_text("[]", encoding="utf-8")
+
+    # Slugged folder whose scenario_key matches "sc-ref".
+    slug_dir = scenarios_dir / "folder_slug"
+    slug_dir.mkdir(parents=True)
+    png_bytes = b"\x89PNG\r\n\x1a\nFAKEPNG"
+    (slug_dir / "ref.png").write_bytes(png_bytes)
+    (slug_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "sc-ref",
+                "name": "display-name",
+                "instruction": "Match the reference screenshot.",
+                "surface_task": {
+                    "category": "core_workflow",
+                    "reference_image": "  ref.png  ",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    scenario = SimpleNamespace(
+        scenario_key="sc-ref",
+        scenario_id="id-ref",
+        instruction="Match the reference screenshot.",
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-0",
+        bundle_digest="sha256:" + "0" * 64,
+        world_index=0,
+        state=RuntimeState.READY,
+        endpoints={},
+    )
+
+    policy = _CapturingPolicy()
+    runner = SurfaceAgentCallRunner(_Adapter(), ctx, policy_factory=lambda _s: policy)
+    outcome = asyncio.run(runner.run(scenario, runtime, world=_World()))
+    assert outcome.stop_reason == "completed"
+    assert len(policy.seen_tasks) == 1
+    assert policy.seen_tasks[0]["reference_png_b64"] == base64.b64encode(
+        png_bytes
+    ).decode("ascii")
+
+    # Oversized reference image fails open in SurfaceAgentCallRunner (no crash, key omitted)
+    # while load_surface_reference_png(..., fail_open=False) raises OSError for lane_releases.
+    monkeypatch.setattr(
+        "fi.alk.harness.surface_agent.DEFAULT_MAX_REFERENCE_IMAGE_BYTES", 4
+    )
+    policy2 = _CapturingPolicy()
+    runner2 = SurfaceAgentCallRunner(_Adapter(), ctx, policy_factory=lambda _s: policy2)
+    outcome2 = asyncio.run(runner2.run(scenario, runtime, world=_World()))
+    assert outcome2.stop_reason == "completed"
+    assert "reference_png_b64" not in policy2.seen_tasks[0]
+
+    with pytest.raises(OSError, match="exceeds max_bytes"):
+        load_surface_reference_png(
+            scenarios_dir,
+            "ref.png",
+            ("sc-ref",),
+            max_bytes=4,
+            fail_open=False,
+        )
+
+    # Unreadable file raises OSError when fail_open=False and returns None when fail_open=True.
+    ref_path = slug_dir / "ref.png"
+    original_read_bytes = Path.read_bytes
+
+    def _fail_read(self: Path) -> bytes:
+        if self == ref_path.resolve():
+            raise PermissionError("denied")
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _fail_read)
+    assert (
+        load_surface_reference_png(
+            scenarios_dir,
+            "ref.png",
+            ("sc-ref",),
+            max_bytes=DEFAULT_MAX_REFERENCE_IMAGE_BYTES,
+            fail_open=True,
+        )
+        is None
+    )
+    with pytest.raises(OSError, match="denied"):
+        load_surface_reference_png(
+            scenarios_dir,
+            "ref.png",
+            ("sc-ref",),
+            max_bytes=None,
+            fail_open=False,
+        )

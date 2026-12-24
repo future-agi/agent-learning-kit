@@ -122,8 +122,11 @@ must never be conflated:
 
 For `desktop` scenarios, **never** use an LLM judge to decide whether a workspace file, window
 state, or database row changed. Every scenario must list the exact deterministic surfaces it checks
-in `surface_task.verifiers` (`"file"`, `"db"`, `"visual"`, `"guard"`, and `"dom"`/`"download"`
-when a browser is also involved) and enforce them in `checks/<goal>.py`:
+in `surface_task.verifiers` (`"file"`, `"db"`, `"guard"`, or `"visual"` alongside a deterministic
+`"file"`/`"db"` verifier; on **desktop-only** contracts with no `"browser"` in `environment_needs`
+and no declared sites, **never** use browser-only verifiers `"dom"`, `"url"`, `"download"`, or
+`"network"` in `verifiers`, `verifier_specs`, or `milestones` — those require a browser surface)
+and enforce them in `checks/<goal>.py`:
 
 - **Desktop / File Surface (`"file"` — `world.desktop_state()`):** assert `workspace_files`
   (existence, parsed CSV/JSON/text content, exact row values or hashes), `windows`, and `actions`.
@@ -172,7 +175,10 @@ Follow these three rules so both `submit_scenario` and `cua_certification` (`res
      they detect file creation, deletion/truncation, or size growth — not same-size in-place content
      overwrites). For mutating action scenarios, verify a newly created output file or set
      `"min_bytes"` strictly above the staged file's UTF-8 byte length; never make `"guard"` or
-     `"visual"` the sole verifier spec.
+     `"visual"` the sole verifier spec. On desktop-only contracts (no browser surface or declared
+     sites), stick to `"file"`, `"db"`, `"guard"`, and optional `"visual"` alongside `"file"`/`"db"`
+     — never declare `"dom"`, `"url"`, `"download"`, or `"network"` in `verifiers`,
+     `verifier_specs`, or `milestones`.
 
 ```json
 {

@@ -402,8 +402,8 @@ CHECK_RULES = (
     "For a browser or desktop agent with no HTTP service tools, the agent acts in-process and its "
     "browser/desktop actions are not tool calls: never read `calls` in `check(world, calls)` "
     "(including brittle exact-shell-string checks on in-process bash tools); verify with "
-    "`world.state()`, `surface_task` `url` (use `match: 'visited'` for navigation), `dom`, `db`, "
-    "`file` verifiers, or a `judged` rubric. "
+    "`world.state()`, `surface_task` `db` or `file` verifiers (and `url` with `match: 'visited'` "
+    "or `dom` only when a browser surface is declared), or a `judged` rubric. "
     "`output` is pass_fail.\n"
 )
 

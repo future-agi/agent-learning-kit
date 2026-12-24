@@ -2407,8 +2407,17 @@ def _build_step_evidence(
     directory: Path,
     secret_values: dict[str, str] | None,
     retain_log: Callable[[Path], None] | None,
+    secret_purposes: Mapping[str, Any] | None = None,
 ) -> str:
     from fi._diagnostics import sanitize_diagnostic
+
+    from .process_diagnostics import filter_harness_diagnostic_redactions
+
+    effective_secrets = (
+        filter_harness_diagnostic_redactions(secret_values, purposes=secret_purposes)
+        if secret_purposes is not None
+        else secret_values
+    )
 
     def text(value: str | bytes | None) -> str:
         return (
@@ -2418,10 +2427,10 @@ def _build_step_evidence(
         )
 
     body = "stdout:\n" + text(stdout) + "\nstderr:\n" + text(stderr)
-    body = sanitize_diagnostic(body, secret_values, limit=len(body))[-7600:]
+    body = sanitize_diagnostic(body, effective_secrets, limit=len(body))[-7600:]
     header = sanitize_diagnostic(
         f"Build process {process}, attempt {attempt + 1}, command {step!r}\n",
-        secret_values,
+        effective_secrets,
         limit=512,
     )
     evidence = header + body
@@ -2505,6 +2514,7 @@ def _run_ladder_tier(
     secret_values: dict[str, str] | None,
     retain_process_log: Callable[[Path], None] | None,
     remaining_budget: Callable[[], float] | None = None,
+    secret_purposes: Mapping[str, Any] | None = None,
 ) -> bool | None:
     """Execute one validated install ladder tier.
 
@@ -2549,6 +2559,7 @@ def _run_ladder_tier(
                 directory=build_root.parent,
                 secret_values=secret_values,
                 retain_log=retain_process_log,
+                secret_purposes=secret_purposes,
             )
             return None
         except FileNotFoundError:
@@ -2563,6 +2574,7 @@ def _run_ladder_tier(
                 directory=build_root.parent,
                 secret_values=secret_values,
                 retain_log=retain_process_log,
+                secret_purposes=secret_purposes,
             )
             return False
 
@@ -2594,6 +2606,7 @@ def _run_ladder_tier(
                     directory=build_root.parent,
                     secret_values=secret_values,
                     retain_log=retain_process_log,
+                    secret_purposes=secret_purposes,
                 )
                 return None
             except FileNotFoundError:
@@ -2609,6 +2622,7 @@ def _run_ladder_tier(
                 directory=build_root.parent,
                 secret_values=secret_values,
                 retain_log=retain_process_log,
+                secret_purposes=secret_purposes,
             )
             if network_attempt < max(
                 0, build_step_network_retries
@@ -2633,6 +2647,163 @@ def _run_ladder_tier(
     return True
 
 
+_VCS_BYPASS_VERSION = "0.0.0"
+_MAX_PYPROJECT_BYTES = 512 * 1024
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def _normalized_req_name(req: Any) -> str:
+    if not isinstance(req, str):
+        return ""
+    match = _REQ_NAME_RE.match(req)
+    if not match:
+        return ""
+    return match.group(1).lower().replace("_", "-").replace(".", "-")
+
+
+def _vcs_versioning_bypass_env(build_dir: Path) -> dict[str, str]:
+    """Return VCS-versioning bypass env vars for a ``.git``-stripped ``build_dir``.
+
+    ``_copytree_preserving_symlinks`` strips ``.git`` before running ``build_commands``, which
+    causes VCS-backed build backends (``uv-dynamic-versioning``, ``setuptools-scm``,
+    ``hatch-vcs``, ``poetry-dynamic-versioning``, ``pdm-backend``) to fail when resolving
+    dynamic package versions.
+
+    Notes:
+    - ``UV_DYNAMIC_VERSIONING_BYPASS``, ``POETRY_DYNAMIC_VERSIONING_BYPASS``, and
+      ``PDM_BUILD_SCM_VERSION`` are global to the build step because those backends have no
+      per-distribution env var; they are emitted only when declared by the root or a UV
+      workspace member ``pyproject.toml``.
+    - ``hatch-vcs`` does not pass ``dist_name`` to ``setuptools_scm`` (empirically verified via
+      real ``hatchling`` + ``hatch-vcs`` build), so per-dist ``SETUPTOOLS_SCM_PRETEND_VERSION_FOR_*``
+      fails there; emit ``SETUPTOOLS_SCM_PRETEND_VERSION`` specifically when ``hatch-vcs`` is
+      declared.
+    - ``setuptools-scm`` honors scoped ``SETUPTOOLS_SCM_PRETEND_VERSION_FOR_<NORM>`` when a
+      static ``[project].name`` is declared (preventing third-party PyPI sdists from being
+      affected), falling back to ``SETUPTOOLS_SCM_PRETEND_VERSION`` only if the root omits
+      ``[project].name``.
+    """
+    from ._toml import tomllib
+
+    if tomllib is None or (build_dir / ".git").exists():
+        return {}
+
+    root_pyproject = build_dir / "pyproject.toml"
+    pyproject_paths: list[tuple[Path, bool]] = [(root_pyproject, True)]
+    try:
+        from .generated_runtime import GeneratedRuntimeError, python_workspace_members
+
+        for member in sorted(python_workspace_members(build_dir)):
+            candidate = member / "pyproject.toml"
+            if candidate != root_pyproject:
+                pyproject_paths.append((candidate, False))
+    except (
+        GeneratedRuntimeError,
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        RuntimeError,
+    ):
+        pass
+
+    env: dict[str, str] = {}
+    for path, is_root in pyproject_paths:
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.stat().st_size > _MAX_PYPROJECT_BYTES:
+                continue
+            doc = tomllib.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                continue
+
+            build_system = doc.get("build-system")
+            raw_requires = (
+                build_system.get("requires") if isinstance(build_system, dict) else None
+            )
+            requires = (
+                {
+                    name
+                    for req in raw_requires
+                    if (name := _normalized_req_name(req))
+                }
+                if isinstance(raw_requires, list)
+                else set()
+            )
+
+            tool = doc.get("tool")
+            tool_dict = tool if isinstance(tool, dict) else {}
+
+            hatch = tool_dict.get("hatch")
+            hatch_version = hatch.get("version") if isinstance(hatch, dict) else None
+            hatch_source = (
+                hatch_version.get("source") if isinstance(hatch_version, dict) else None
+            )
+            hatch_source_norm = (
+                hatch_source.strip().lower().replace("_", "-")
+                if isinstance(hatch_source, str)
+                else ""
+            )
+
+            pdm = tool_dict.get("pdm")
+            pdm_version = pdm.get("version") if isinstance(pdm, dict) else None
+            pdm_source = (
+                pdm_version.get("source") if isinstance(pdm_version, dict) else None
+            )
+            pdm_source_norm = (
+                pdm_source.strip().lower() if isinstance(pdm_source, str) else ""
+            )
+
+            project = doc.get("project")
+            project_name = (
+                project.get("name") if isinstance(project, dict) else None
+            )
+            project_name_clean = (
+                project_name.strip()
+                if isinstance(project_name, str) and project_name.strip()
+                else ""
+            )
+
+            if (
+                "uv-dynamic-versioning" in requires
+                or hatch_source_norm == "uv-dynamic-versioning"
+                or "uv-dynamic-versioning" in tool_dict
+            ):
+                env["UV_DYNAMIC_VERSIONING_BYPASS"] = _VCS_BYPASS_VERSION
+
+            if (
+                "poetry-dynamic-versioning" in requires
+                or "poetry-dynamic-versioning" in tool_dict
+            ):
+                env["POETRY_DYNAMIC_VERSIONING_BYPASS"] = _VCS_BYPASS_VERSION
+
+            if pdm_source_norm == "scm":
+                env["PDM_BUILD_SCM_VERSION"] = _VCS_BYPASS_VERSION
+
+            if "hatch-vcs" in requires or hatch_source_norm == "vcs":
+                env["SETUPTOOLS_SCM_PRETEND_VERSION"] = _VCS_BYPASS_VERSION
+
+            if (
+                "setuptools-scm" in requires
+                or "setuptools_scm" in tool_dict
+                or "setuptools-scm" in tool_dict
+            ):
+                if project_name_clean:
+                    norm = re.sub(
+                        r"[^A-Za-z0-9]+", "_", project_name_clean
+                    ).strip("_").upper()
+                    if norm:
+                        env[f"SETUPTOOLS_SCM_PRETEND_VERSION_FOR_{norm}"] = (
+                            _VCS_BYPASS_VERSION
+                        )
+                elif is_root:
+                    env["SETUPTOOLS_SCM_PRETEND_VERSION"] = _VCS_BYPASS_VERSION
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            continue
+    return env
+
+
 def build_process_tree(
     process: SourceProcess,
     *,
@@ -2649,6 +2820,7 @@ def build_process_tree(
     secret_values: dict[str, str] | None = None,
     retain_process_log: Callable[[Path], None] | None = None,
     ladder: Any = None,
+    secret_purposes: Mapping[str, Any] | None = None,
 ) -> Path:
     """§2b: copy `source_root/<working_directory>` to `build_root/<name>/`, chowned to the
     process's `user` (F1), then argv-exec each `build_commands` step there under that same user —
@@ -2777,6 +2949,8 @@ def build_process_tree(
         build_dir, process.build_environment, node_version=process.node_version
     )
     env.update(runtime_environment)
+    for vcs_key, vcs_value in _vcs_versioning_bypass_env(build_dir).items():
+        env.setdefault(vcs_key, vcs_value)
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     for step in process.build_commands:
@@ -2803,6 +2977,7 @@ def build_process_tree(
                     directory=build_root.parent,
                     secret_values=secret_values,
                     retain_log=retain_process_log,
+                    secret_purposes=secret_purposes,
                 )
                 # F15, p5-round1-review: an install step wedged on a private registry with no DNS
                 # answer used to block the provisioner forever — the only backstop was the gateway's
@@ -2869,6 +3044,7 @@ def build_process_tree(
                 directory=build_root.parent,
                 secret_values=secret_values,
                 retain_log=retain_process_log,
+                secret_purposes=secret_purposes,
             )
             if network_attempt < max(
                 0, build_step_network_retries
@@ -2926,6 +3102,7 @@ def build_process_tree(
                             secret_values=secret_values,
                             retain_process_log=retain_process_log,
                             remaining_budget=remaining_budget,
+                            secret_purposes=secret_purposes,
                         )
                         if outcome is True:
                             ladder.record(process.name, tier, step)
@@ -2996,6 +3173,7 @@ def build_process_tree(
                         secret_values=secret_values,
                         retain_process_log=retain_process_log,
                         remaining_budget=remaining_budget,
+                        secret_purposes=secret_purposes,
                     )
                     if outcome is True:
                         ladder.record(process.name, tier, step)
@@ -7916,6 +8094,7 @@ def build_process_trees(
             secret_values=context.secret_values,
             retain_process_log=context.retain_process_log,
             ladder=ladder,
+            secret_purposes=context.secret_purposes,
         )
         for process in manifest.processes
         if isinstance(process, SourceProcess)
@@ -12755,6 +12934,9 @@ class ProcessRuntimeProvider:
                     job_shared_handles=self._job_shared_handles,
                     world_handles=self._world_handles,
                 )
+                for gate_world_index in (0, 1):
+                    if (gate_rt := self._runtimes.get(gate_world_index)) is not None:
+                        self._refresh_hook_auth_token(gate_rt)
                 build_output.conformance = passed
                 build_output.conformance_reason = reason
                 self._conformance_checked = True
@@ -13735,6 +13917,23 @@ class ProcessRuntimeProvider:
                 metadata["hook_auth_token"] = token
         return metadata
 
+    def _refresh_hook_auth_token(self, target: EnvironmentRuntime) -> None:
+        trace_path = target.metadata.get("tool_trace_path")
+        if not isinstance(trace_path, str) or not trace_path:
+            return
+        token = _read_hook_auth_token(Path(trace_path).parent)
+        if token:
+            # Mutate metadata dict in place so shallow copies (e.g. clone_world_database)
+            # stay synchronized.
+            target.metadata["hook_auth_token"] = token
+        elif target.metadata.get("hook_auth_token"):
+            # Fail closed: NEVER pop hook_auth_token (call_runner accepts unsigned records
+            # when token is None/empty). Keep the prior token and log loudly.
+            logger.warning(
+                "hook auth token missing after reset for %s; keeping prior token (fail-closed)",
+                trace_path,
+            )
+
     def _drop_world_shared_databases(self, world_index: int) -> None:
         """m4, p6-review-r1: reconciling W down (e.g. after a conformance-gate degrade from 3 to
         1) used to leave `w1`/`w2` behind forever on a job-shared `template_database` engine —
@@ -13800,12 +13999,21 @@ class ProcessRuntimeProvider:
                 )
 
     def _retain_process_log(self, path: Path) -> None:
-        from .process_diagnostics import retain_process_log
+        from .process_diagnostics import (
+            filter_harness_diagnostic_redactions,
+            retain_process_log,
+        )
 
         work = self._diagnostic_work_directory
         if work is None or self._diagnostic_logs_retained >= 512:
             return
-        secrets = dict(self._secret_values) if self._secrets_loaded else None
+        secrets = (
+            filter_harness_diagnostic_redactions(
+                self._secret_values, purposes=self._secret_purposes
+            )
+            if self._secrets_loaded
+            else None
+        )
         if secrets is not None:
             secrets.update(self._diagnostic_engine_secrets)
         if self._context and self._context.local_auth_redactions:
@@ -14061,6 +14269,9 @@ class ProcessRuntimeProvider:
         current._egress_proxy = self._context.egress_proxies.get(world_index)
         current._site_key = self._context.site_keys.get(world_index)
         current._agent_log_path = self._agent_log_path_for(world_index, handles)
+        self._refresh_hook_auth_token(current)
+        if runtime is not current:
+            self._refresh_hook_auth_token(runtime)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
             return

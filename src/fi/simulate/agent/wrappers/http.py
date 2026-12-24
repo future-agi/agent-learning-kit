@@ -28,7 +28,11 @@ from .http_stream import (
     _select,
 )
 
-from fi._diagnostics import safe_endpoint, sanitize_diagnostic
+from fi._diagnostics import (
+    filter_diagnostic_redaction_values,
+    safe_endpoint,
+    sanitize_diagnostic,
+)
 
 from fi.simulate.agent.wrapper import (
     AgentInput,
@@ -464,11 +468,17 @@ class HTTPAgentWrapper(AgentWrapper):
                 )
             )
             if self.secret_values is not None:
+                filtered_secret_values = (
+                    filter_diagnostic_redaction_values(
+                        self.secret_values, target_only=True
+                    )
+                    or {}
+                )
                 secrets = {
                     str(index): value
                     for index, value in enumerate(
                         (
-                            *(self.secret_values or {}).values(),
+                            *filtered_secret_values.values(),
                             *self._auth_values,
                             self._resolved_api_key(),
                             *self.headers.values(),

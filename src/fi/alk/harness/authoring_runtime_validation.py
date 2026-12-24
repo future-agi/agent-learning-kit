@@ -2248,16 +2248,29 @@ def _format_cua_cert_detail(check: Any) -> str:
             ]
             if step_errors:
                 parts.append("step_errors=" + "; ".join(step_errors[:3]))
-            failed_det = [
-                f"{v.get('name') or v.get('kind')}({v.get('kind')})"
+            failed_det_entries = [
+                v
                 for v in (info.get("verifiers") or ())
                 if isinstance(v, Mapping)
                 and not v.get("passed")
                 and str(v.get("kind") or "").strip().lower()
                 not in ("visual", "web_judge")
             ]
+            failed_det = [
+                f"{v.get('name') or v.get('kind')}({v.get('kind')})"
+                for v in failed_det_entries
+            ]
             if failed_det:
-                parts.append("failed_verifiers=" + ", ".join(failed_det[:5]))
+                verifiers_text = "failed_verifiers=" + ", ".join(failed_det[:5])
+                if info.get("has_browser") is False and any(
+                    str(v.get("kind") or "").strip().lower()
+                    in {"dom", "url", "download", "network"}
+                    for v in failed_det_entries
+                ):
+                    verifiers_text += (
+                        " (desktop-only world has no browser; replace with file/db verifiers)"
+                    )
+                parts.append(verifiers_text)
             pert_err = str(info.get("perturbation_error") or "").strip()
             if pert_err:
                 parts.append(pert_err)
@@ -3112,23 +3125,29 @@ async def validate_once(
             job, work, secrets_path, local_runtime=local_runtime
         )
         raw_secrets = json.loads(secrets.read_text())
+        from .process_diagnostics import filter_harness_diagnostic_redactions
+
+        purposes = job_secret_purposes(job)
+        filtered_raw_secrets = (
+            filter_harness_diagnostic_redactions(raw_secrets, purposes=purposes) or {}
+        )
         # Redact both secrets and non-secret build inputs long enough not to be short config
         # values (e.g. "3") so user-supplied values never leak into LLM repair prompts without
-        # mangling timestamps and ordinary log text. Real secrets remain unfiltered at any length.
-        redaction_values = {**redactable_build_inputs, **raw_secrets}
+        # mangling timestamps and ordinary log text. Real secrets remain unfiltered at any length;
+        # only verified plain target_provider model-ID settings (e.g. DEFAULT_MODEL) are exempt
+        # from diagnostic redaction while redactable_build_inputs stays untouched.
+        redaction_values = {**redactable_build_inputs, **filtered_raw_secrets}
         process_logs = authoring / "generic-harness" / "process-logs"
         logs_before = set(process_logs.glob("*.log"))
         validation_error = None
         manifest = None
         from .hosted_entrypoint import peek_target_provider_secret_values
 
-        target_secret_values = peek_target_provider_secret_values(
-            secrets, job_secret_purposes(job)
-        )
+        target_secret_values = peek_target_provider_secret_values(secrets, purposes)
         secret_values = tuple(
             dict.fromkeys(
                 [
-                    *(str(value) for value in raw_secrets.values()),
+                    *(str(value) for value in filtered_raw_secrets.values()),
                     *redactable_build_inputs.values(),
                 ]
             )

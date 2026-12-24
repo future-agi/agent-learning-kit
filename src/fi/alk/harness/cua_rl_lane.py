@@ -22,7 +22,7 @@ import shutil
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -68,6 +68,107 @@ from .world_door import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+def load_surface_reference_png(
+    scenarios_roots: Path | Sequence[Path],
+    reference_image: str | None,
+    candidate_keys: Sequence[str | None],
+    *,
+    max_bytes: int | None = None,
+    fail_open: bool = False,
+) -> bytes | None:
+    """Read an optional plain-filename ``surface_task.reference_image`` from a scenario folder.
+
+    Tries direct folder matches first, then scans ``*/scenario.json`` for slugged scenario
+    folders whose ``scenario_key`` or ``task_id`` matches ``candidate_keys``.
+
+    Distinguishes "not declared / not found" (returns ``None``) from "declared file exists
+    but cannot be read or exceeds ``max_bytes``": when ``fail_open=True``, logs a warning
+    and returns ``None``; when ``fail_open=False``, raises ``OSError``.
+    """
+    if not isinstance(reference_image, str):
+        return None
+    cleaned = reference_image.strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or any(ch in cleaned for ch in ("/", "\\", "\0"))
+    ):
+        return None
+
+    roots = (
+        (scenarios_roots,)
+        if isinstance(scenarios_roots, Path)
+        else tuple(scenarios_roots)
+    )
+    keys = [k.strip() for k in candidate_keys if isinstance(k, str) and k.strip()]
+    key_set = set(keys)
+
+    def _try_read_from_folder(base_resolved: Path, folder: Path) -> tuple[bool, bytes | None]:
+        folder_resolved = folder.resolve()
+        try:
+            folder_resolved.relative_to(base_resolved)
+        except ValueError:
+            return False, None
+        target = (folder_resolved / cleaned).resolve()
+        try:
+            target.relative_to(folder_resolved)
+        except ValueError:
+            return False, None
+        if not target.is_file():
+            return False, None
+        try:
+            if max_bytes is not None:
+                size = target.stat().st_size
+                if size > max_bytes:
+                    msg = (
+                        f"reference_image {cleaned!r} exceeds max_bytes "
+                        f"({size} > {max_bytes})"
+                    )
+                    if fail_open:
+                        logger.warning("%s; skipping", msg)
+                        return True, None
+                    raise OSError(msg)
+            return True, target.read_bytes()
+        except OSError:
+            if fail_open:
+                logger.warning(
+                    "failed reading reference_image %s; skipping",
+                    target,
+                    exc_info=True,
+                )
+                return True, None
+            raise
+
+    for raw_base in roots:
+        base = Path(raw_base)
+        if not base.is_dir():
+            continue
+        base_resolved = base.resolve()
+        for key in keys:
+            found, data = _try_read_from_folder(base_resolved, base / key)
+            if found:
+                return data
+        if key_set:
+            for doc_path in sorted(base.glob("*/scenario.json")):
+                try:
+                    body = json.loads(doc_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(body, dict):
+                    continue
+                doc_key = body.get("scenario_key")
+                doc_task_id = body.get("task_id")
+                if (isinstance(doc_key, str) and doc_key.strip() in key_set) or (
+                    isinstance(doc_task_id, str) and doc_task_id.strip() in key_set
+                ):
+                    found, data = _try_read_from_folder(base_resolved, doc_path.parent)
+                    if found:
+                        return data
+    return None
 
 
 def _run_coro(coro: Coroutine[Any, Any, Any]) -> Any:

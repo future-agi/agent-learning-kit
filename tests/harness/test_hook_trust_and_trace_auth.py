@@ -400,3 +400,280 @@ if __name__ == "__main__":
     assert cr._observing(runtime) == {("crewai", "on")}
     assert "mp_tool" in cr._armed_tools(runtime)
 
+
+def test_reset_refreshes_hook_auth_token_in_place_and_verifies_trial_2(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    import hashlib
+    import hmac
+    from types import SimpleNamespace
+
+    def _sign(record: dict, token: str) -> dict:
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        sig = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+        return {**record, "_alk_sig": sig}
+
+    world_dir = tmp_path / "w0"
+    world_dir.mkdir()
+    trace_path = world_dir / "agent-tool-calls.jsonl"
+    token_path = pr._hook_auth_token_path(world_dir)
+    token_v1 = "token-trial-1-" + "a" * 32
+    token_v2 = "token-trial-2-" + "b" * 32
+    token_path.write_text(token_v1 + "\n", encoding="utf-8")
+
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-reset",
+        bundle_digest="sha256:test",
+        state=pr.RuntimeState.READY,
+        world_index=0,
+        endpoints={},
+        metadata={
+            "tool_trace_path": str(trace_path),
+            "hook_auth_token": token_v1,
+        },
+    )
+    # Shallow copy shares the metadata dict (same pattern as clone_world_database).
+    shallow = runtime.model_copy()
+
+    # Trial 1: signed with token_v1
+    trace_path.write_text(
+        json.dumps(_sign({"name": "trial1_tool", "arguments": {}, "output": "ok", "at": 1.0}, token_v1))
+        + "\n",
+        encoding="utf-8",
+    )
+    t1_calls, _ = cr._read_file_tool_calls(runtime, strict=True)
+    assert [c.name for c in t1_calls] == ["trial1_tool"]
+
+    # Simulate provider.reset() rotating .hook-auth on disk during reset_world().
+    provider = pr.ProcessRuntimeProvider()
+    provider._manifest = SimpleNamespace(processes=(), capabilities=(), metadata={})
+    provider._context = SimpleNamespace(
+        work_directory=tmp_path,
+        prober=lambda *_a, **_k: True,
+        egress_proxies={},
+        site_keys={},
+    )
+    provider._build_output = SimpleNamespace()
+    provider._runtimes = {0: runtime}
+    provider._world_handles = {0: {}}
+    provider._agent_log_path_for = lambda *_a, **_k: None  # type: ignore[method-assign]
+    provider._control_handle_for = lambda *_a, **_k: None  # type: ignore[method-assign]
+
+    def _fake_reset_world(*_a, **_k):
+        token_path.write_text(token_v2 + "\n", encoding="utf-8")
+        return {}, True
+
+    monkeypatch.setattr(pr, "reset_world_surface", lambda *_a, **_k: None)
+    monkeypatch.setattr(pr, "reset_world", _fake_reset_world)
+    monkeypatch.setattr(pr, "_poll_runtime_health", lambda *_a, **_k: True)
+
+    asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+
+    assert runtime.metadata["hook_auth_token"] == token_v2
+    assert shallow.metadata["hook_auth_token"] == token_v2
+
+    # Simulate PermissionError on unlink during _clear_file_tool_calls -> falls back to _TRACE_FROM.
+    orig_unlink = Path.unlink
+
+    def _deny_trace_unlink(self: Path, *args, **kwargs):
+        if self == trace_path:
+            raise PermissionError("owned by agent uid")
+        return orig_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", _deny_trace_unlink)
+    cr._clear_file_tool_calls(runtime)
+
+    # Trial 2 appends a call signed with rotated token_v2 after the prior trial's line.
+    with trace_path.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                _sign(
+                    {"name": "trial2_tool", "arguments": {"n": 2}, "output": "ok", "at": 2.0},
+                    token_v2,
+                )
+            )
+            + "\n"
+        )
+
+    t2_calls, _ = cr._read_file_tool_calls(runtime, strict=True)
+    assert [c.name for c in t2_calls] == ["trial2_tool"]
+
+
+def test_refresh_hook_auth_token_fails_closed_when_token_file_missing(
+    tmp_path: Path, caplog
+) -> None:
+    import logging
+
+    world_dir = tmp_path / "w0"
+    world_dir.mkdir()
+    trace_path = world_dir / "agent-tool-calls.jsonl"
+    prior_token = "prior-token-" + "c" * 32
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-missing",
+        bundle_digest="sha256:test",
+        state=pr.RuntimeState.READY,
+        world_index=0,
+        endpoints={},
+        metadata={
+            "tool_trace_path": str(trace_path),
+            "hook_auth_token": prior_token,
+        },
+    )
+    provider = pr.ProcessRuntimeProvider()
+    with caplog.at_level(logging.WARNING):
+        provider._refresh_hook_auth_token(runtime)
+
+    # Prior token is preserved (never popped!) so unsigned lines remain rejected.
+    assert runtime.metadata["hook_auth_token"] == prior_token
+    assert any("hook auth token missing after reset" in r.message for r in caplog.records)
+
+    trace_path.write_text(
+        json.dumps({"name": "unsigned_tool", "arguments": {}, "output": "ok", "at": 1.0})
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(cr._TraceFileReadFailed, match="unreadable record"):
+        cr._read_file_tool_calls(runtime, strict=True)
+
+
+def test_conformance_gate_refreshes_hook_auth_token_for_worlds_0_and_1(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    w0_dir = tmp_path / "w0"
+    w1_dir = tmp_path / "w1"
+    w0_dir.mkdir()
+    w1_dir.mkdir()
+    pr._hook_auth_token_path(w0_dir).write_text("w0-old\n", encoding="utf-8")
+    pr._hook_auth_token_path(w1_dir).write_text("w1-old\n", encoding="utf-8")
+
+    rt0 = EnvironmentRuntime(
+        runtime_id="rt-0",
+        bundle_digest="sha256:test",
+        state=pr.RuntimeState.READY,
+        world_index=0,
+        endpoints={},
+        metadata={
+            "tool_trace_path": str(w0_dir / "trace.jsonl"),
+            "hook_auth_token": "w0-old",
+        },
+    )
+    rt1 = EnvironmentRuntime(
+        runtime_id="rt-1",
+        bundle_digest="sha256:test",
+        state=pr.RuntimeState.READY,
+        world_index=1,
+        endpoints={},
+        metadata={
+            "tool_trace_path": str(w1_dir / "trace.jsonl"),
+            "hook_auth_token": "w1-old",
+        },
+    )
+
+    provider = pr.ProcessRuntimeProvider()
+    bundle = SimpleNamespace(
+        digest="sha256:test",
+        runtime=SimpleNamespace(kind=pr.RuntimeKindV2.PROCESS),
+        processes=(),
+        capabilities={},
+        seed=SimpleNamespace(stores={}),
+        stores=(),
+        declared_ports=(),
+        metadata={},
+    )
+    provider._manifest = bundle
+    provider._bundle_digest = "sha256:test"
+    provider._effective_ceiling = 2
+    provider._conformance_checked = False
+    provider._runtimes = {0: rt0, 1: rt1}
+    provider._world_handles = {0: {}, 1: {}}
+    provider._job_shared_handles = {}
+    provider._build_output = SimpleNamespace(
+        conformance=None,
+        conformance_reason=None,
+        effective_ceiling=2,
+        degrades=[],
+        inputs_digest="sha256:in",
+    )
+
+    def _fake_gate(*_a, **_k):
+        pr._hook_auth_token_path(w0_dir).write_text("w0-rotated\n", encoding="utf-8")
+        pr._hook_auth_token_path(w1_dir).write_text("w1-rotated\n", encoding="utf-8")
+        return True, None
+
+    # Exercise Stage 4 in provision() via _provision_sync with minimal stubs.
+    monkeypatch.setattr(pr, "run_conformance_gate", _fake_gate)
+    monkeypatch.setattr(pr, "write_build_output", lambda *_a, **_k: None)
+    monkeypatch.setattr(provider, "_ensure_world", lambda idx: provider._runtimes[idx])
+    monkeypatch.setattr(provider, "_check_no_declared_port_listener", lambda *_a: None)
+    monkeypatch.setattr(provider, "_mirror_ledger", lambda *_a, **_k: None)
+    monkeypatch.setattr(pr, "_poll_runtime_health", lambda *_a, **_k: True)
+    monkeypatch.setattr(provider, "_control_handle_for", lambda _idx: None)
+    provider._context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=pr.plan_ports(bundle, instances=2),
+        credentials={},
+        secret_values={},
+        secret_purposes={},
+        bundle_dir=tmp_path,
+        prober=lambda *_a, **_k: True,
+    )
+
+    runtimes = asyncio.run(
+        provider.provision(
+            bundle,
+            source=tmp_path,
+            bundle_dir=tmp_path,
+            work_directory=tmp_path,
+            instances=2,
+        )
+    )
+    assert len(runtimes) == 2
+    assert provider._runtimes[0].metadata["hook_auth_token"] == "w0-rotated"
+    assert provider._runtimes[1].metadata["hook_auth_token"] == "w1-rotated"
+
+
+def test_mcp_toolbox_adapter_signs_tool_trace_via_simulation_mark_bootstrap(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    import hmac
+    import types
+
+    from fi.alk.harness import mcp_toolbox_adapter
+
+    token = "mcp-toolbox-sign-token-" + "d" * 24
+
+    def _sign_hook_record(record: dict) -> dict:
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        sig = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+        return {**record, "_alk_sig": sig}
+
+    stub_mod = types.ModuleType("simulation_mark_bootstrap")
+    stub_mod.sign_hook_record = _sign_hook_record  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "simulation_mark_bootstrap", stub_mod)
+
+    signed = mcp_toolbox_adapter._sign_hook_record(
+        {
+            "name": "lookup_order",
+            "arguments": {"id": "ORD-1"},
+            "output": {"status": "ok"},
+            "is_error": False,
+            "error": None,
+            "at": 123.45,
+        }
+    )
+    assert "_alk_sig" in signed
+    assert cr._verify_hook_record(dict(signed), token) is True
+
+    # Tampered line must be rejected by _verify_hook_record.
+    tampered = {**signed, "name": "forged_order"}
+    assert cr._verify_hook_record(tampered, token) is False
+
