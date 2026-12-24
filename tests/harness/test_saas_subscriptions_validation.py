@@ -1227,3 +1227,22 @@ def test_a_slack_post_replays_with_its_key_and_posts_once(built: Path) -> None:
         assert len(desk) == 1
     finally:
         world.close()
+
+
+
+def test_tool_schemas_never_offer_a_real_actor_or_tenant_id_as_an_example():
+    """A model copies an id a schema gives as an example. `actor_id` said "e.g. U01_ADMIN": in round-2 training
+    (24 Dec) 802 calls carried that id and 781 were refused, the person signed in being someone else."""
+    import re
+
+    here = Path(environments.__file__).parent / "saas_subscriptions"
+    world = (here / "world.sql").read_text(encoding="utf-8")
+    offered = []
+    for tool in json.loads((here / "tools.json").read_text(encoding="utf-8")):
+        for name, spec in (tool.get("parameters", {}).get("properties") or {}).items():
+            if name not in ("actor_id", "tenant_id", "user_id"):
+                continue
+            for example in re.findall(r"e\.g\.\s+([A-Za-z0-9_-]+)", str(spec.get("description") or "")):
+                if f"'{example}'" in world:
+                    offered.append((tool["name"], name, example))
+    assert offered == []
