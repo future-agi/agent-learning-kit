@@ -289,6 +289,126 @@ def writer_worker(
     }
 
 
+def synthetic_modality_of(contract: AgentContract | None) -> str | None:
+    """Return the synthetic modality name if ``contract`` targets a synthetic modality, else ``None``."""
+    if contract is None:
+        return None
+    for attr in ("input_modality", "modality"):
+        raw = str(getattr(contract, attr, "") or "").strip()
+        if raw in SYNTHETIC_MODALITIES:
+            return raw
+    return None
+
+
+def materialized_authoring_protocol(
+    contract: AgentContract,
+    destination: Path,
+    *,
+    wanted: int = 10,
+    include_finish_build: bool = False,
+) -> str:
+    """Shared single-source-of-truth instructions for synthetic-modality scenario authoring.
+
+    Used by both ``scenarios.open_materialized_stage`` (CLI/staged authoring) and
+    ``builder.open_builder`` (hosted Mode 2/3 ``--await-harness`` builds).
+    """
+    modality = synthetic_modality_of(contract)
+    if modality is None:
+        raise ValueError(
+            f"materialized_authoring_protocol requires a synthetic modality, got "
+            f"input_modality={getattr(contract, 'input_modality', None)!r}, "
+            f"modality={getattr(contract, 'modality', None)!r}"
+        )
+    existing = load_scenarios(destination)
+    min_test = max(2, round(wanted * 0.3)) if wanted >= 5 else (1 if wanted >= 2 else 0)
+    kind_guidance = discovered_skills(modality=modality)
+    media_note = (
+        "Every scenario must render a real media artifact under `scenarios/<scenario_key>/media.*`."
+        if modality in ("ocr_document", "speech_asr", "multimodal_vqa")
+        else "Every scenario must produce a solver-verified procedural task with sealed optimal certificate."
+    )
+    existing_note = (
+        f"\n\n{len(existing)} scenario(s) already exist on disk: "
+        + ", ".join(f"{one.scenario_key} ({one.name})" for one in existing)
+        + ". Re-materializing an existing `scenario_key` replaces it cleanly; use "
+        "`drop_materialized_scenario` to remove an excess scenario."
+        if existing
+        else f"\n\nMaterialize exactly {wanted} distinct scenarios."
+    )
+    finish_step = (
+        "\n6. **Finish the build (`finish_build`):** Once `finalize_materialized_suite` succeeds "
+        f"with all {wanted} scenarios sealed, call `finish_build` to hand the environment on for "
+        "validation and sealing."
+        if include_finish_build
+        else ""
+    )
+    override_note = (
+        "This protocol **supersedes** any conversational `plan-suite`, `write-scenarios`, "
+        "eight-axis grid, `submit_scenario`, `save_scenarios`, or writer sub-agent guidance above. "
+        if include_finish_build
+        else ""
+    )
+    return (
+        (f"\n\n{kind_guidance}" if kind_guidance else "")
+        + "\n\n## Synthetic-modality code-repo scenario authoring protocol\n\n"
+        f"This code repository's detected/configured synthetic modality is `{modality}`.\n"
+        + override_note
+        + "You are authoring a **sealed synthetic-modality evaluation suite** directly in this "
+        "session — there are no conversational persona scripts, no `submit_scenario`, no "
+        "`save_scenarios`, and no writer sub-agents. Every scenario MUST be materialized through "
+        "`materialize_batch` or `materialize_scenario`.\n\n"
+        "Follow these steps in order:\n"
+        "1. **Inspect the world (hybrid worlds):** If the world summary above shows database "
+        "tables or tools (e.g. Postgres ERP/banking tables paired with documents/audio), call "
+        "`inspect_world` first so your `world_bindings` and `scenario_facts` match the exact "
+        "table and column names.\n"
+        "2. **Bind media input (`bind_media_input`):** Inspect the agent's entrypoint/runtime "
+        "above and call `bind_media_input` to record how the uploaded code agent receives media "
+        "(`entry`, `mode`, `path_param`, and `answer_mapping` mapping the agent's JSON output "
+        "keys onto the suite's `field_schema` keys) onto `contract.json`.\n"
+        f"3. **Configure materialization (`configure_materialization`):** Call "
+        f"`configure_materialization` for `{modality}` with `domain`, `field_schema`, "
+        "`languages`, default capture/acoustic/difficulty settings, and `world_bindings` when "
+        "world tables must align with generated document/media facts. Inspect the returned "
+        "`mutation_catalog` (and `html_data_gt_skeleton` when present).\n"
+        f"4. **Materialize exactly {wanted} scenarios (`materialize_batch` / `materialize_scenario`):**\n"
+        "   - `name`: human-readable **Title Case** label (e.g. "
+        "`\"Tally GST Invoice — Duplicate Submission Blocked\"`, NEVER raw `snake_case`).\n"
+        "   - `scenario_key`: unique lowercase `snake_case` identifier (directory name under `scenarios/`).\n"
+        "   - `brief`: Write `brief` as a concise 1–2 sentence description of the edge case "
+        "being tested — NEVER prefix it with 'Held-out evaluation...' or 'Test split...' "
+        "(the UI already displays the Held out split badge) and never leak `test`-split "
+        "ground truth values.\n"
+        "   - `use_case`: concrete domain use case from the contract.\n"
+        f"   - `split`: ~70% `\"train\"` and ~30% `\"test\"` (at least {min_test} `\"test\"` "
+        f"scenario(s) for a {wanted}-scenario suite).\n"
+        "   - `materialization.spec`: for `document`, use `family` (e.g. `\"invoice\"`) + "
+        "optional `template_variant` (e.g. `\"invoice_gst_tally\"`, NOT in `domain`), "
+        "`perturb_profile` (NOT `scan_profile`), and `mutations` objects using key `\"op\"` "
+        "(NOT `\"name\"`).\n"
+        "   - `sub_goals`: 2–4 explicit, specific sub-goals (never empty!). For hybrid worlds "
+        "that need deterministic DB/tool-call assertions, define Python checks via `add_sub_goal` "
+        "(with `subject=\"task\"`, and verify with `try_calls` / `try_check` if helpful) or "
+        "declare `expected_state_checks` / `expected_calls` in `world_bindings`.\n"
+        "   - `world_bindings` & `scenario_facts`: whenever the world has DB tables that must "
+        "match generated document/media facts (hybrid worlds), supply `world_bindings` and "
+        "`scenario_facts` so the media artifact and Postgres rows share one source of truth. "
+        "**INV-2 holdout rule:** for `test`-split scenarios, NEVER bind graded `field_schema` / "
+        "oracle ground-truth keys directly into live Postgres tables unless you declare an "
+        "explicit `discrepancy` whose seeded value intentionally differs from the media answer "
+        "(bind only non-graded lookup keys or discrepancy columns on `test` split).\n"
+        f"   - {media_note}\n"
+        "   - If authoring `custom_html` documents, keep each `materialize_batch` call to 2–4 "
+        "scenarios per turn so payloads stay compact.\n"
+        "5. **Seal & verify (`finalize_materialized_suite`):** Once all "
+        f"{wanted} scenarios pass quality gates, call `finalize_materialized_suite` to move "
+        "all ground truth into `private/ground_truth/<key>.json`, verify zero `ground_truth.json` "
+        "remains under `scenarios/`, and refresh `scenarios.json` + `proofs.json`."
+        + finish_step
+        + existing_note
+    )
+
+
 def open_materialized_stage(
     contract: AgentContract,
     *,
@@ -305,11 +425,12 @@ def open_materialized_stage(
     chat/voice ``submit_scenario``, ``save_scenarios``, or the ``WRITER`` sub-agent.
     """
     destination = out or artifact_dir(contract.agent)
-    modality = str(contract.input_modality or "").strip()
+    modality = synthetic_modality_of(contract)
     mat_server = materialization_tool_server(contract, destination)
-    if mat_server is None:
+    if modality is None or mat_server is None:
         raise ValueError(
-            f"open_materialized_stage requires a synthetic input_modality, got {modality!r}"
+            f"open_materialized_stage requires a synthetic input_modality, got "
+            f"{getattr(contract, 'input_modality', None)!r}"
         )
     helper_server = materialized_helper_server(
         contract,
@@ -318,82 +439,14 @@ def open_materialized_stage(
         wanted=wanted,
         reviewed=reviewed,
     )
-    existing = load_scenarios(destination)
     budget = max_turns or max(80, wanted * 8)
-    min_test = max(2, round(wanted * 0.3)) if wanted >= 5 else (1 if wanted >= 2 else 0)
-    kind_guidance = discovered_skills(modality=modality)
-    media_note = (
-        "Every scenario must render a real media artifact under `scenarios/<scenario_key>/media.*`."
-        if modality in ("ocr_document", "speech_asr", "multimodal_vqa")
-        else "Every scenario must produce a solver-verified procedural task with sealed optimal certificate."
-    )
-    existing_note = (
-        f"\n\n{len(existing)} scenario(s) already exist on disk: "
-        + ", ".join(f"{one.scenario_key} ({one.name})" for one in existing)
-        + ". Re-materializing an existing `scenario_key` replaces it cleanly; use "
-        "`drop_materialized_scenario` to remove an excess scenario."
-        if existing
-        else f"\n\nMaterialize exactly {wanted} distinct scenarios."
-    )
     spec = SessionSpec(
         system_prompt=(
             f"## This agent\n\n{contract.brief(with_data=True, sample_rows=3)}"
             f"\n\n## Its world\n\n{world_summary(destination)}"
-            + (f"\n\n{kind_guidance}" if kind_guidance else "")
-            + "\n\n## Synthetic-modality code-repo scenario authoring protocol\n\n"
-            f"This code repository's detected/configured `input_modality` is `{modality}`.\n"
-            "You are authoring a **sealed synthetic-modality evaluation suite** directly in this "
-            "session — there are no conversational persona scripts, no `submit_scenario`, no "
-            "`save_scenarios`, and no writer sub-agents. Every scenario MUST be materialized through "
-            "`materialize_batch` or `materialize_scenario`.\n\n"
-            "Follow these steps in order:\n"
-            "1. **Inspect the world (hybrid worlds):** If the world summary above shows database "
-            "tables or tools (e.g. Postgres ERP/banking tables paired with documents/audio), call "
-            "`inspect_world` first so your `world_bindings` and `scenario_facts` match the exact "
-            "table and column names.\n"
-            "2. **Bind media input (`bind_media_input`):** Inspect the agent's entrypoint/runtime "
-            "above and call `bind_media_input` to record how the uploaded code agent receives media "
-            "(`entry`, `mode`, `path_param`, and `answer_mapping` mapping the agent's JSON output "
-            "keys onto the suite's `field_schema` keys) onto `contract.json`.\n"
-            f"3. **Configure materialization (`configure_materialization`):** Call "
-            f"`configure_materialization` for `{modality}` with `domain`, `field_schema`, "
-            "`languages`, default capture/acoustic/difficulty settings, and `world_bindings` when "
-            "world tables must align with generated document/media facts. Inspect the returned "
-            "`mutation_catalog` (and `html_data_gt_skeleton` when present).\n"
-            f"4. **Materialize exactly {wanted} scenarios (`materialize_batch` / `materialize_scenario`):**\n"
-            "   - `name`: human-readable **Title Case** label (e.g. "
-            "`\"Tally GST Invoice — Duplicate Submission Blocked\"`, NEVER raw `snake_case`).\n"
-            "   - `scenario_key`: unique lowercase `snake_case` identifier (directory name under `scenarios/`).\n"
-            "   - `brief`: Write `brief` as a concise 1–2 sentence description of the edge case "
-            "being tested — NEVER prefix it with 'Held-out evaluation...' or 'Test split...' "
-            "(the UI already displays the Held out split badge) and never leak `test`-split "
-            "ground truth values.\n"
-            "   - `use_case`: concrete domain use case from the contract.\n"
-            f"   - `split`: ~70% `\"train\"` and ~30% `\"test\"` (at least {min_test} `\"test\"` "
-            f"scenario(s) for a {wanted}-scenario suite).\n"
-            "   - `materialization.spec`: for `document`, use `family` (e.g. `\"invoice\"`) + "
-            "optional `template_variant` (e.g. `\"invoice_gst_tally\"`, NOT in `domain`), "
-            "`perturb_profile` (NOT `scan_profile`), and `mutations` objects using key `\"op\"` "
-            "(NOT `\"name\"`).\n"
-            "   - `sub_goals`: 2–4 explicit, specific sub-goals (never empty!). For hybrid worlds "
-            "that need deterministic DB/tool-call assertions, define Python checks via `add_sub_goal` "
-            "(with `subject=\"task\"`, and verify with `try_calls` / `try_check` if helpful) or "
-            "declare `expected_state_checks` / `expected_calls` in `world_bindings`.\n"
-            "   - `world_bindings` & `scenario_facts`: whenever the world has DB tables that must "
-            "match generated document/media facts (hybrid worlds), supply `world_bindings` and "
-            "`scenario_facts` so the media artifact and Postgres rows share one source of truth. "
-            "**INV-2 holdout rule:** for `test`-split scenarios, NEVER bind graded `field_schema` / "
-            "oracle ground-truth keys directly into live Postgres tables unless you declare an "
-            "explicit `discrepancy` whose seeded value intentionally differs from the media answer "
-            "(bind only non-graded lookup keys or discrepancy columns on `test` split).\n"
-            f"   - {media_note}\n"
-            "   - If authoring `custom_html` documents, keep each `materialize_batch` call to 2–4 "
-            "scenarios per turn so payloads stay compact.\n"
-            "5. **Seal & verify (`finalize_materialized_suite`):** Once all "
-            f"{wanted} scenarios pass quality gates, call `finalize_materialized_suite` to move "
-            "all ground truth into `private/ground_truth/<key>.json`, verify zero `ground_truth.json` "
-            "remains under `scenarios/`, and refresh `scenarios.json` + `proofs.json`."
-            + existing_note
+            + materialized_authoring_protocol(
+                contract, destination, wanted=wanted, include_finish_build=False
+            )
             + (
                 f"\n\n## Run-specific authoring policy\n\n{authoring_guidance}"
                 if authoring_guidance
@@ -423,7 +476,7 @@ def materialized_opening(
     wanted: int = 10,
     existing: int = 0,
 ) -> str:
-    modality = str(contract.input_modality or "").strip()
+    modality = synthetic_modality_of(contract) or str(contract.input_modality or "").strip()
     min_test = max(2, round(wanted * 0.3)) if wanted >= 5 else (1 if wanted >= 2 else 0)
     if existing:
         return (
@@ -466,7 +519,7 @@ def open_stage(
     reviewed: ReviewedBuild | None = None,
 ) -> tuple[Stage, Path]:
     """A live write-the-scenarios stage, and where it will write."""
-    if contract.input_modality in SYNTHETIC_MODALITIES:
+    if synthetic_modality_of(contract) is not None:
         return open_materialized_stage(
             contract,
             out=out,
@@ -609,7 +662,7 @@ def opening(
     wanted: int = 10,
     existing: int = 0,
 ) -> str:
-    if contract.input_modality in SYNTHETIC_MODALITIES:
+    if synthetic_modality_of(contract) is not None:
         return materialized_opening(contract, wanted=wanted, existing=existing)
     if existing:
         return (

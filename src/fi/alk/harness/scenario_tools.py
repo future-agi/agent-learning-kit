@@ -7589,6 +7589,7 @@ def materialized_helper_server(
     destination: Path,
     *,
     wanted: int = 10,
+    catalogue: Catalogue | None = None,
     reviewed: ReviewedBuild | None = None,
 ) -> Any:
     """Helper tool server for dedicated synthetic-modality scenario authoring.
@@ -7602,12 +7603,19 @@ def materialized_helper_server(
     )
     from .releases import ReleaseError
 
+    modality = str(getattr(contract, "input_modality", "") or "").strip()
+    if modality not in SYNTHETIC_MODALITIES:
+        alt = str(getattr(contract, "modality", "") or "").strip()
+        if alt in SYNTHETIC_MODALITIES:
+            modality = alt
+
     full_server, _ = scenario_tools(
         contract,
         world_root,
         destination,
         wanted=wanted,
         can_save=False,
+        catalogue=catalogue,
         reviewed=reviewed,
     )
     allowed = set(MATERIALIZED_SCENARIO_HELPER_TOOLS)
@@ -7642,7 +7650,7 @@ def materialized_helper_server(
             payload = await asyncio.to_thread(
                 finalize_materialized_workspace,
                 Path(destination),
-                modality=contract.input_modality,
+                modality=modality or None,
             )
         except (ReleaseError, ValueError) as exc:
             return _err(str(exc))
@@ -7743,9 +7751,12 @@ def materialization_tool_server(
     """Expose the existing DesignTools materialization handlers for synthetic code-authoring sessions.
 
     Reuses ``DesignTools.server()`` directly so tool schemas and execution bodies live in one place.
-    Returns ``None`` when ``contract.input_modality`` is not a synthetic modality.
+    Returns ``None`` when neither ``contract.input_modality`` nor ``contract.modality`` is synthetic.
     """
-    modality = contract.input_modality
+    modality = str(getattr(contract, "input_modality", "") or "").strip()
+    if modality not in SYNTHETIC_MODALITIES:
+        alt = str(getattr(contract, "modality", "") or "").strip()
+        modality = alt if alt in SYNTHETIC_MODALITIES else ""
     if modality not in SYNTHETIC_MODALITIES:
         return None
 

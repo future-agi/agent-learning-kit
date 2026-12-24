@@ -428,6 +428,8 @@ _PUBLISHED_PARTS = (
     "contract.json",
     "simulator_prompt.md",
     "world.sqlite",
+    "materialization_config.json",
+    "private",
     PIN_FILE,
     # A composition's agent trajectories: proof inputs saved with its suite.
     "trajectories.json",
@@ -440,6 +442,12 @@ _WRITING_TOOLS = frozenset(
         "drop_scenario",
         "drop_scenarios",
         "save_scenarios",
+        "bind_media_input",
+        "configure_materialization",
+        "materialize_scenario",
+        "materialize_batch",
+        "drop_materialized_scenario",
+        "finalize_materialized_suite",
         "add_sub_goal",
         "amend_contract",
         "set_worker_tools",
@@ -1396,6 +1404,9 @@ class HostedChatRuntime:
                         print_trace(exc)
                 stage = self._open_for_building(contract)
             else:
+                if contract is not None and not getattr(contract, "input_modality", None):
+                    await asyncio.to_thread(self._ensure_input_modality)
+                    contract = load_contract(self.workspace)
                 try:
                     overview = await self.client.overview()
                 except ConversationTransportError:
@@ -1435,8 +1446,10 @@ class HostedChatRuntime:
             stage.validation_progress = self._progress_mark
         return stage
 
-    def _hosted_prompt(self) -> str:
+    def _hosted_prompt(self, contract: Any = None) -> str:
+        from .authoring_runtime_validation import supported_count
         from .input_needed import load_user_inputs, user_inputs_guidance
+        from .scenarios import synthetic_modality_of
 
         base = (
             "\n\n## Hosted conversation behavior\n"
@@ -1445,6 +1458,24 @@ class HostedChatRuntime:
             "requested work as completed until a tool result proves it."
             + _HOSTED_CHAT_CAPABILITIES
         )
+        synth_modality = synthetic_modality_of(contract)
+        if synth_modality is not None:
+            wanted = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
+            count_text = f"all {wanted} scenarios" if wanted else "the requested scenarios"
+            closing_tool = "finish_build" if self._control_only() else "save_changes"
+            base += (
+                f"\n\n## Hosted synthetic-modality build workflow (`{synth_modality}`)\n"
+                f"This environment uses synthetic `{synth_modality}` evaluation scenarios. "
+                "Do NOT call `submit_scenario`, `save_scenarios`, or writer sub-agents — they are "
+                "intentionally absent. Author "
+                f"{count_text} strictly through: "
+                "`bind_media_input` -> `configure_materialization` -> "
+                "`materialize_batch` / `materialize_scenario` (Title Case `name`, unique snake_case "
+                "`scenario_key`, concise 1–2 sentence `brief` with NO 'Held-out evaluation...' or "
+                "'Test split...' prefix, ~70/30 `train`/`test` split, explicit `sub_goals`, and "
+                "INV-2-safe `world_bindings` for hybrid worlds) -> `finalize_materialized_suite` "
+                f"-> `{closing_tool}`."
+            )
         guidance = user_inputs_guidance(load_user_inputs(None))
         if not guidance:
             return base
@@ -1851,6 +1882,7 @@ class HostedChatRuntime:
         return "\n".join(str(part.get("text") or "") for part in content or [])
 
     def _open_built(self, contract: Any, overview: Any) -> Stage:
+        from .authoring_runtime_validation import supported_count
         from .builder import environment_brief, open_builder
         from .job import HarnessJob
         from .nudge import ENVIRONMENT
@@ -1865,6 +1897,7 @@ class HostedChatRuntime:
         # Separate loads leave aim_for/submit_scenario reporting newly added goals missing.
         catalogue = load_catalogue(self.workspace)
         world = self._control_only() or (self._nudge or {}).get("stage") == ENVIRONMENT
+        wanted = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
         stage = open_builder(
             contract,
             brief=environment_brief(contract, self.workspace, overview),
@@ -1872,7 +1905,7 @@ class HostedChatRuntime:
             source_root=source_root,
             platform=self._builder_platform_server(),
             ask=self._ask,
-            hosted_prompt=self._hosted_prompt(),
+            hosted_prompt=self._hosted_prompt(contract=contract),
             sealed=not self._control_only(),
             # While building, the world itself (tools, data, caller prompt) can still change; once built, only the cast.
             more_servers=self._world_servers(contract, catalogue)
@@ -1884,6 +1917,7 @@ class HostedChatRuntime:
             tab_status=self._tab_status,
             progress_factory=self._make_progress_bridge,
             require_tool_entrypoints=job_requires_tool_entrypoints(parsed_job, source_root),
+            wanted=wanted or None,
         )
         if self._nudge is not None:
             self._nudge_tools(stage, catalogue)
@@ -2481,20 +2515,69 @@ class HostedChatRuntime:
             hint="Prove fewer scenarios with check_health, drop or fix the hanging one, or retry finish_build.",
         )
         async def finish_build(args: dict[str, Any]) -> dict[str, Any]:
+            from .authoring_runtime_validation import supported_count
             from .builder import suite_health
+            from .design.materialization import (
+                PRIVATE_GROUND_TRUTH_DIR,
+                finalize_materialized_workspace,
+                materialized_suite_ready,
+            )
             from .scenario_tools import load_scenarios
+            from .scenarios import synthetic_modality_of
 
             contract = load_contract(self.workspace)
             has_contract, has_world = self._what_exists()
             kept = load_scenarios(self.workspace) if has_world else []
-            from .authoring_runtime_validation import supported_count
+            synth_modality = synthetic_modality_of(contract)
 
             # Fewer when the plan's cells hold fewer distinct cases than were asked for; yield.json says so.
             asked = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
+            missing: list[str] = []
             if not has_contract:
                 missing = ["no contract is saved"]
             elif not has_world:
                 missing = ["no world is saved"]
+            elif synth_modality is not None:
+                target_wanted = asked if asked > 0 else max(len(kept), 1)
+                ready, mat_problems = await run_blocking_with_progress(
+                    materialized_suite_ready,
+                    self.workspace,
+                    modality=synth_modality,
+                    wanted=target_wanted,
+                    max_duration_seconds=120.0,
+                    bridge=self._make_progress_bridge(event_type="finish_build_progress"),
+                    keepalive_message="checking materialized scenarios",
+                )
+                if not ready:
+                    missing = list(mat_problems)
+                elif asked and len(kept) > asked:
+                    missing = [
+                        f"{len(kept)} scenarios are materialized but the build asked for {asked}; "
+                        "drop the extra ones with drop_materialized_scenario, then call "
+                        "finalize_materialized_suite and finish_build"
+                    ]
+                else:
+                    try:
+                        await run_blocking_with_progress(
+                            finalize_materialized_workspace,
+                            self.workspace,
+                            modality=synth_modality,
+                            max_duration_seconds=suite_budget_seconds(len(kept)),
+                            bridge=self._make_progress_bridge(event_type="finish_build_progress"),
+                            keepalive_message="finalizing materialized suite",
+                        )
+                    except (ReleaseError, ValueError) as exc:
+                        missing = [f"materialized suite finalization failed: {exc}"]
+                    else:
+                        kept = load_scenarios(self.workspace)
+                        for one in kept:
+                            key = str(getattr(one, "scenario_key", "") or "").strip()
+                            gt_path = self.workspace / PRIVATE_GROUND_TRUTH_DIR / f"{key}.json"
+                            if not key or not gt_path.is_file():
+                                missing.append(
+                                    f"{key or one.name}: missing {PRIVATE_GROUND_TRUTH_DIR}/{key}.json "
+                                    "(call finalize_materialized_suite)"
+                                )
             elif not kept:
                 missing = ["no scenarios are saved"]
             else:
@@ -2511,13 +2594,25 @@ class HostedChatRuntime:
                 )
             if not missing and len(kept) < asked:
                 missing = [
-                    f"{len(kept)} of the {asked} scenarios the build asked for are saved; "
-                    "write and prove the rest"
+                    (
+                        f"{len(kept)} of the {asked} scenarios the build asked for are materialized; "
+                        "materialize the rest with materialize_batch / materialize_scenario and call "
+                        "finalize_materialized_suite"
+                        if synth_modality is not None
+                        else f"{len(kept)} of the {asked} scenarios the build asked for are saved; "
+                        "write and prove the rest"
+                    )
                 ]
             if not missing and asked and len(kept) > asked:
                 missing = [
-                    f"{len(kept)} scenarios are saved but the build asked for {asked}; drop the "
-                    "extra ones, keeping the spread, then finish"
+                    (
+                        f"{len(kept)} scenarios are materialized but the build asked for {asked}; "
+                        "drop the extra ones with drop_materialized_scenario, then call "
+                        "finalize_materialized_suite and finish_build"
+                        if synth_modality is not None
+                        else f"{len(kept)} scenarios are saved but the build asked for {asked}; drop the "
+                        "extra ones, keeping the spread, then finish"
+                    )
                 ]
             if not missing and self.reviewed is not None:
                 try:
@@ -2656,17 +2751,23 @@ class HostedChatRuntime:
         """The suite this conversation holds: its session's list, else the scenarios on disk; None before there is a
         suite at all. Read from disk too, so every kind of conversation (the builder, the coordinator, a builder still
         opening) closes with the same line."""
+        from .scenarios import synthetic_modality_of
+
+        is_synthetic_workspace = (
+            (self.workspace / "materialization_config.json").is_file()
+            or synthetic_modality_of(load_contract(self.workspace)) is not None
+        )
         kept = getattr(getattr(self.conversation, "stage", None), "kept", None)
-        if kept is not None:
+        if kept is not None and not is_synthetic_workspace:
             return kept
         if not (self.workspace / "scenarios").is_dir():
-            return None
+            return kept if kept is not None else None
         from .scenario_tools import load_scenarios
 
         try:
             return load_scenarios(self.workspace)
         except Exception:  # noqa: BLE001 - a suite that cannot be read is not counted, never guessed
-            return None
+            return kept if kept is not None else None
 
     def _review_line(self) -> str:
         """The texts a rule or tool change listed for review that still read as they did then: never left to the
@@ -3379,13 +3480,35 @@ class HostedChatRuntime:
                     flush=True,
                 )
                 print_trace(exc)
+            from .authoring_runtime_validation import supported_count
+            from .scenarios import synthetic_modality_of
+
+            asked = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
+            synth_modality = (
+                synthetic_modality_of(load_contract(self.workspace))
+                if exists[0] and exists[1]
+                else None
+            )
             if self._opened_with is not None and exists != self._opened_with:
                 await self.conversation.close()
-                said = "[What you saved opened the next part of the build: your tools now cover it. Carry on.]"
+                if synth_modality is not None:
+                    count_note = f" (for {asked} scenarios)" if asked else ""
+                    said = (
+                        f"[What you saved opened the synthetic `{synth_modality}` scenario stage: "
+                        f"use bind_media_input, configure_materialization, materialize_batch / "
+                        f"materialize_scenario{count_note}, finalize_materialized_suite, and then "
+                        "finish_build. Carry on.]"
+                    )
+                else:
+                    said = "[What you saved opened the next part of the build: your tools now cover it. Carry on.]"
+            elif synth_modality is not None:
+                count_note = f"all {asked} `{synth_modality}` scenarios" if asked else f"the `{synth_modality}` scenarios"
+                said = (
+                    f"[The build is not finished: materialize {count_note} via bind_media_input, "
+                    "configure_materialization, and materialize_batch / materialize_scenario, "
+                    "then call finalize_materialized_suite and finish_build.]"
+                )
             else:
-                from .authoring_runtime_validation import supported_count
-
-                asked = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
                 said = (
                     f"[The build is not finished: the test environment for this agent, with {asked} "
                     "scenarios. Carry on, and call finish_build when it is.]"
@@ -3616,19 +3739,35 @@ class HostedChatRuntime:
             f"The person answered: {said}" + approved_line + "]"
         )
 
+    def _ensure_input_modality(self) -> str | None:
+        """Detect or apply ``input_modality`` onto ``contract.json`` whenever a contract is saved."""
+        from .cli import apply_input_modality
+        from .job import HarnessJob
+
+        if load_contract(self.workspace) is None:
+            return None
+        try:
+            parsed_job: Any = HarnessJob.model_validate(self.job)
+        except Exception:  # noqa: BLE001 - raw job dict still carries metadata.input_modality
+            parsed_job = self.job if isinstance(self.job, Mapping) else None
+        return apply_input_modality(self.workspace, self.source, job=parsed_job)
+
     def _after_saved(self) -> None:
-        """Record the source model after a contract is saved, if it has not been written yet.
+        """Record input_modality and the source model after a contract is saved, if not written yet.
         Hosted builds seal their environment bundle during runtime validation (V2), never via
         the legacy v1 session export."""
         from .cli import after_contract
         from .job import HarnessJob
 
         has_contract, _has_world = self._what_exists()
+        if not has_contract:
+            return
+        self._ensure_input_modality()
         try:
             job = HarnessJob.model_validate(self.job)
         except Exception:  # noqa: BLE001 - only a generic-harness job needs it
             job = None
-        if has_contract and not (self.workspace / "generic-harness" / "source-model.json").is_file():
+        if not (self.workspace / "generic-harness" / "source-model.json").is_file():
             after_contract(self.workspace, self.source, job)
 
     def _environment_refused(self) -> bool:

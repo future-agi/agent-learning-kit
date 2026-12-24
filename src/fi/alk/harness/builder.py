@@ -31,14 +31,22 @@ from .config import SKILLS_ROOT, chosen_model, discovered_skills, load_skill
 from .contract import AgentContract
 from .scenario import Scenario, voicemail_enabled
 from .scenario_tools import (
+    MATERIALIZATION_SERVER,
     SCENARIO_SERVER,
     attached_tools,
     load_scenarios,
+    materialization_tool_server,
+    materialized_helper_server,
     scenario_tools,
     world_summary,
 )
 from .source_folder import contract_folder
-from .scenarios import contract_flags, writer_worker
+from .scenarios import (
+    contract_flags,
+    materialized_authoring_protocol,
+    synthetic_modality_of,
+    writer_worker,
+)
 from .session import Stage
 from .tools import TOOL_ENTRY_SCHEMA, module_problems, schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
@@ -118,7 +126,7 @@ def knowledge_server(contract: AgentContract | None, destination: Path) -> ToolS
         text = _skill_text(name)
         if name in {"write-scenarios", "plan-suite"} and contract is not None:
             text += discovered_skills(
-                modality=contract.modality,
+                modality=synthetic_modality_of(contract) or contract.modality,
                 voicemail="on" if voicemail_enabled() else "off",
                 conversational="yes" if contract.conversational else "no",
                 **contract_flags(contract),
@@ -213,6 +221,7 @@ def suite_server(
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
     require_tool_entrypoints: bool = False,
+    include_chat_suite_tools: bool = True,
 ) -> ToolServer:
     """Whole-suite operations the single-scenario tools would take one call per scenario to do. ``tab_status`` reads
     the Scenarios tab's own states where the platform can be asked: its counts, and the rows of the scenarios
@@ -363,7 +372,10 @@ def suite_server(
     async def check_health(args: dict[str, Any]) -> dict[str, Any]:
         current = contract_of(out)
         prove_all = bool(args.get("prove"))
-        snapshot = list(kept)
+        if synthetic_modality_of(current or contract) is not None:
+            snapshot = load_scenarios(out)
+        else:
+            snapshot = list(kept)
         problems = await run_blocking_with_progress(
             suite_health,
             current,
@@ -592,17 +604,18 @@ def suite_server(
             f"{name} added to the contract. Re-prove the scenarios that use it, then save_changes."
         )
 
+    suite_tools = [
+        scenario_status,
+        check_health,
+        impact_of,
+        change_world,
+        declare_tool,
+    ]
+    if include_chat_suite_tools:
+        suite_tools = [drop_scenarios, prove_scenarios, *suite_tools]
     return tool_server(
         name="suite",
-        tools=[
-            drop_scenarios,
-            prove_scenarios,
-            scenario_status,
-            check_health,
-            impact_of,
-            change_world,
-            declare_tool,
-        ],
+        tools=suite_tools,
     )
 
 
@@ -723,9 +736,13 @@ def dependents(out: Path, kept: list, name: str) -> str:
 def scenario_problems(scenario: Scenario, defined: set[str], tools: set[str]) -> list[str]:
     """What one scenario names that the catalogue or the contract lacks."""
     problems: list[str] = []
-    missing = [goal for goal in scenario.sub_goals if goal not in defined]
-    if missing:
-        problems.append(f"names sub-goals the catalogue lacks: {', '.join(missing)}")
+    is_materialized = isinstance(getattr(scenario, "materialization_spec", None), dict) and bool(
+        scenario.materialization_spec
+    )
+    if not is_materialized:
+        missing = [goal for goal in scenario.sub_goals if goal not in defined]
+        if missing:
+            problems.append(f"names sub-goals the catalogue lacks: {', '.join(missing)}")
     unknown = sorted(
         {step.tool for step in scenario.solution if tools and step.tool not in tools}
     )
@@ -747,6 +764,7 @@ def suite_health(
 ) -> list[str]:
     """Everything broken in the suite, one line each, or nothing."""
     from .catalogue import load_catalogue
+    from .folder import _scenario_folder_name
 
     problems: list[str] = []
     catalogue = load_catalogue(out)
@@ -760,10 +778,11 @@ def suite_health(
         )
     folders = {path.name for path in (out / "scenarios").iterdir() if path.is_dir()} if (out / "scenarios").is_dir() else set()
     names = {scenario.name for scenario in kept}
-    if folders != names:
+    expected_folders = {_scenario_folder_name(out, scenario) for scenario in kept}
+    if folders != expected_folders:
         problems.append(
             "scenario folders and the loaded suite differ: "
-            + ", ".join(sorted(folders ^ names)[:20])
+            + ", ".join(sorted(folders ^ expected_folders)[:20])
         )
     try:
         index = json.loads((out / "scenarios.json").read_text(encoding="utf-8"))
@@ -777,11 +796,11 @@ def suite_health(
         problems.append("the index (scenarios.json) is missing or unreadable")
     bundle = out / "environment-bundle"
     if sealed and (bundle / "manifest.json").is_file():
-        sealed = {path.name for path in (bundle / "scenarios").iterdir() if path.is_dir()} if (bundle / "scenarios").is_dir() else set()
-        if sealed != names:
+        sealed_folders = {path.name for path in (bundle / "scenarios").iterdir() if path.is_dir()} if (bundle / "scenarios").is_dir() else set()
+        if sealed_folders != expected_folders:
             problems.append(
-                f"the sealed bundle runs play is out of step with the suite ({len(sealed - names)} "
-                f"sealed scenarios no longer in it, {len(names - sealed)} in it but not sealed): "
+                f"the sealed bundle runs play is out of step with the suite ({len(sealed_folders - expected_folders)} "
+                f"sealed scenarios no longer in it, {len(expected_folders - sealed_folders)} in it but not sealed): "
                 "runs would not play what the suite says; save_changes with force reseals it"
             )
         else:
@@ -792,12 +811,40 @@ def suite_health(
                 _verify_digest(bundle, load_bundle_v2(bundle))
             except (PreflightError, Exception) as failed:  # noqa: BLE001 - reported, not raised
                 problems.append(f"the sealed bundle does not verify: {failed}; save_changes with force reseals it")
+    synth_modality = synthetic_modality_of(contract)
     if prove_all:
+        from .design.materialization import (
+            is_materialized_scenario_dir,
+            materialized_suite_ready,
+            verify_materialized_scenario_sealed,
+        )
         from .prove import prove
+        from .releases import ReleaseError
+
+        if synth_modality is not None:
+            ready, mat_problems = materialized_suite_ready(
+                out, modality=synth_modality, wanted=max(len(kept), 1)
+            )
+            if not ready:
+                problems.extend(mat_problems)
 
         total = len(kept)
         for index, scenario in enumerate(kept, start=1):
             report_progress(f"proving {index} of {total}", on_progress=on_progress)
+            folder_name = _scenario_folder_name(out, scenario)
+            scenario_dir = out / "scenarios" / folder_name
+            if is_materialized_scenario_dir(scenario_dir):
+                key = str(getattr(scenario, "scenario_key", "") or folder_name)
+                try:
+                    verify_materialized_scenario_sealed(
+                        out, key, f"scenarios/{folder_name}"
+                    )
+                except (ReleaseError, ValueError) as exc:
+                    problems.append(f"{scenario.name}: {exc}"[:600])
+                continue
+            if synth_modality is not None:
+                # Already reported by materialized_suite_ready above; do not run chat prove().
+                continue
             proof = prove(scenario, catalogue, out, postgres_only=attached)
             if not proof.holds:
                 problems.append(f"{scenario.name}: proof no longer holds. {proof.why()}"[:600])
@@ -837,8 +884,11 @@ def environment_brief(contract: AgentContract, out: Path, overview: dict[str, An
             + (f", mode {env.get('mode')}" if env.get("mode") else "")
             + (f", source {env.get('source_kind')}" if env.get("source_kind") else "")
         )
+    input_mod = str(getattr(contract, "input_modality", "") or "").strip()
     lines.append(
-        f"- Modality {contract.modality}; {len(contract.tools)} tools: "
+        f"- Modality {contract.modality}"
+        + (f" (input_modality {input_mod})" if input_mod else "")
+        + f"; {len(contract.tools)} tools: "
         + (", ".join(tool.name for tool in contract.tools) or "none (judged from the conversation)")
     )
     lines.extend(attached_files_brief(contract, out))
@@ -1085,6 +1135,7 @@ def open_builder(
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
     require_tool_entrypoints: bool = False,
+    wanted: int | None = None,
 ) -> Stage:
     """The one session that owns an environment once it has a world: every tool, every skill.
     ``sealed`` is False while the environment is still being built and has no sealed bundle yet.
@@ -1093,34 +1144,83 @@ def open_builder(
     ``postgres_proof`` proves scenarios that call attached servers' tools; ``catalogue`` is shared
     with the caller's servers; the stage's ``kept`` is the suite list."""
     existing = load_scenarios(out)
-    server, kept = scenario_tools(
-        contract,
-        out,
-        out,
-        wanted=reviewed.evidence.get("scenario_count", len(reviewed.cases)) if reviewed is not None else max(len(existing), 1),
-        can_grow=reviewed is None,
-        scenario_problem=scenario_problem,
-        catalogue=catalogue,
-        postgres_proof=postgres_proof,
-        reviewed=reviewed,
-        removed_lookup=removed_lookup,
-        progress_factory=progress_factory,
-    )
-    servers: dict[str, ToolServer] = {
-        SCENARIO_SERVER: server,
-        KNOWLEDGE_SERVER: knowledge_server(contract, out),
-        "suite": suite_server(
-            out,
-            kept,
+    synth_modality = synthetic_modality_of(contract)
+    is_synthetic = synth_modality is not None
+    if is_synthetic:
+        target_wanted = (
+            wanted
+            if wanted and wanted > 0
+            else (
+                reviewed.evidence.get("scenario_count", len(reviewed.cases))
+                if reviewed is not None
+                else max(len(existing), 10)
+            )
+        )
+        mat_server = materialization_tool_server(contract, out)
+        if mat_server is None:
+            raise ValueError(
+                f"open_builder could not construct materialization_tool_server for synthetic modality {synth_modality!r}"
+            )
+        server = materialized_helper_server(
             contract,
-            source_root,
-            sealed=sealed,
+            out,
+            out,
+            wanted=target_wanted,
+            catalogue=catalogue,
+            reviewed=reviewed,
+        )
+        kept = list(existing)
+        servers: dict[str, ToolServer] = {
+            MATERIALIZATION_SERVER: mat_server,
+            SCENARIO_SERVER: server,
+            KNOWLEDGE_SERVER: knowledge_server(contract, out),
+            "suite": suite_server(
+                out,
+                kept,
+                contract,
+                source_root,
+                sealed=sealed,
+                postgres_proof=postgres_proof,
+                tab_status=tab_status,
+                progress_factory=progress_factory,
+                require_tool_entrypoints=require_tool_entrypoints,
+                include_chat_suite_tools=False,
+            ),
+        }
+    else:
+        target_wanted = (
+            reviewed.evidence.get("scenario_count", len(reviewed.cases))
+            if reviewed is not None
+            else max(len(existing), 1)
+        )
+        server, kept = scenario_tools(
+            contract,
+            out,
+            out,
+            wanted=target_wanted,
+            can_grow=reviewed is None,
+            scenario_problem=scenario_problem,
+            catalogue=catalogue,
             postgres_proof=postgres_proof,
-            tab_status=tab_status,
+            reviewed=reviewed,
+            removed_lookup=removed_lookup,
             progress_factory=progress_factory,
-            require_tool_entrypoints=require_tool_entrypoints,
-        ),
-    }
+        )
+        servers = {
+            SCENARIO_SERVER: server,
+            KNOWLEDGE_SERVER: knowledge_server(contract, out),
+            "suite": suite_server(
+                out,
+                kept,
+                contract,
+                source_root,
+                sealed=sealed,
+                postgres_proof=postgres_proof,
+                tab_status=tab_status,
+                progress_factory=progress_factory,
+                require_tool_entrypoints=require_tool_entrypoints,
+            ),
+        }
     if platform is not None:
         servers[platform.name] = platform
     if reviewed is not None:
@@ -1153,6 +1253,19 @@ def open_builder(
             else ""
         )
     )
+    has_finish_build = bool(
+        platform is not None and any(t.name == "finish_build" for t in platform.tools)
+    )
+    synth_protocol = (
+        materialized_authoring_protocol(
+            contract,
+            out,
+            wanted=target_wanted,
+            include_finish_build=has_finish_build,
+        )
+        if is_synthetic
+        else ""
+    )
     spec = SessionSpec(
         system_prompt=(
             load_skill(skill)
@@ -1164,13 +1277,14 @@ def open_builder(
             + f"\n\n## Its world\n\n{world_summary(out)}"
             + where
             + (f"\n\n{brief}" if brief else "")
+            + synth_protocol
             + health_note
             + hosted_prompt
             + (reviewed.brief() if reviewed is not None else "")
         ),
         servers=servers,
-        builtins=(*FILE_TOOLS, ASK_TOOL, DELEGATE_TOOL),
-        workers=writer_worker(contract, out, server, BUILDER_TURNS, reviewed=reviewed),
+        builtins=(*FILE_TOOLS, ASK_TOOL) if is_synthetic else (*FILE_TOOLS, ASK_TOOL, DELEGATE_TOOL),
+        workers={} if is_synthetic else writer_worker(contract, out, server, BUILDER_TURNS, reviewed=reviewed),
         cwd=str(out),
         max_turns=BUILDER_TURNS,
         model=chosen_model(),

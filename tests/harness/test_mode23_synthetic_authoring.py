@@ -1835,3 +1835,253 @@ def test_p0_2_round2_all_six_inv2_bypass_vectors_rejected_across_all_gates(tmp_p
         )
         == []
     )
+
+
+# ---------------------------------------------------------------------------
+# 14. Hosted Mode 2/3 builder (builder.open_builder + hosted_chat_entrypoint)
+# ---------------------------------------------------------------------------
+
+
+def _enabled_builder_chat_policy():
+    from fi.alk.harness.chat_policy import (
+        EffectiveChatPolicy,
+        HarnessChatPolicy,
+        LifecyclePolicy,
+        PolicyDocument,
+        StagePolicy,
+    )
+
+    doc = PolicyDocument(
+        schema_version=1,
+        harness_chat=HarnessChatPolicy(
+            enabled=True,
+            stages={"builder": StagePolicy(enabled=True)},
+            lifecycle=LifecyclePolicy(request_user_input=True, interrupt_response=True),
+        ),
+    )
+    return EffectiveChatPolicy(doc, digest="test-policy")
+
+
+@pytest.mark.parametrize(
+    "modality",
+    ["ocr_document", "multimodal_vqa", "procedural_sim"],
+)
+def test_open_builder_mounts_materialization_servers_and_passes_chat_policy(
+    tmp_path: Path, modality: str
+):
+    from fi.alk.harness.backends import DELEGATE_TOOL
+    from fi.alk.harness.builder import BUILDER, open_builder
+    from fi.alk.harness.chat_policy import apply_chat_policy
+
+    _seed_minimal_world(tmp_path)
+    contract = _synth_contract(modality)
+    write_contract(contract, tmp_path)
+
+    stage = open_builder(
+        contract,
+        out=tmp_path,
+        source_root=None,
+        sealed=False,
+        wanted=6,
+    )
+    assert MATERIALIZATION_SERVER in stage.spec.servers
+    assert SCENARIO_SERVER in stage.spec.servers
+    assert stage.spec.workers == {}
+    assert DELEGATE_TOOL not in stage.spec.builtins
+
+    mat_names = {t.name for t in stage.spec.servers[MATERIALIZATION_SERVER].tools}
+    helper_names = {t.name for t in stage.spec.servers[SCENARIO_SERVER].tools}
+    suite_names = {t.name for t in stage.spec.servers["suite"].tools}
+
+    assert mat_names == set(MATERIALIZATION_TOOL_NAMES)
+    assert set(MATERIALIZED_SCENARIO_HELPER_TOOLS).issubset(helper_names)
+    assert "drop_materialized_scenario" in helper_names
+    assert "finalize_materialized_suite" in helper_names
+
+    for forbidden in (
+        "submit_scenario",
+        "save_scenarios",
+        "edit_scenario",
+        "suite_progress",
+        "drop_scenario",
+        "drop_scenarios",
+        "prove_scenarios",
+    ):
+        assert forbidden not in helper_names
+        assert forbidden not in mat_names
+        assert forbidden not in suite_names
+
+    prompt_text = stage.spec.system_prompt
+    for phrase in (
+        "bind_media_input",
+        "configure_materialization",
+        "materialize_batch",
+        "Title Case",
+        "scenario_key",
+        "finalize_materialized_suite",
+    ):
+        assert phrase in prompt_text
+
+    configured = apply_chat_policy(
+        stage.spec, stage=BUILDER, policy=_enabled_builder_chat_policy()
+    )
+    granted = set(configured.granted_anywhere())
+    for tool_name in (
+        "configure_materialization",
+        "materialize_scenario",
+        "materialize_batch",
+        "preview_materialization",
+    ):
+        assert f"mcp__{MATERIALIZATION_SERVER}__{tool_name}" in granted
+    for tool_name in (
+        "bind_media_input",
+        "finalize_materialized_suite",
+        "drop_materialized_scenario",
+        "inspect_world",
+    ):
+        assert f"mcp__{SCENARIO_SERVER}__{tool_name}" in granted
+
+
+def test_open_builder_preserves_standard_tools_for_non_synthetic_contract(tmp_path: Path):
+    from fi.alk.harness.backends import DELEGATE_TOOL
+    from fi.alk.harness.builder import open_builder
+
+    _seed_minimal_world(tmp_path)
+    contract = AgentContract(
+        agent="chat_support",
+        one_liner="Handles ordinary text support",
+        modality="chat",
+        real_use_cases=["Reset password"],
+    )
+    write_contract(contract, tmp_path)
+
+    stage = open_builder(contract, out=tmp_path, source_root=None, sealed=False)
+    assert MATERIALIZATION_SERVER not in stage.spec.servers
+    assert stage.spec.workers
+    assert DELEGATE_TOOL in stage.spec.builtins
+    helper_names = {t.name for t in stage.spec.servers[SCENARIO_SERVER].tools}
+    suite_names = {t.name for t in stage.spec.servers["suite"].tools}
+    assert "submit_scenario" in helper_names
+    assert "save_scenarios" in helper_names
+    assert "drop_scenarios" in suite_names
+    assert "prove_scenarios" in suite_names
+
+
+def test_suite_health_accepts_finalized_materialized_suite_without_false_positives(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from fi.alk.harness.builder import suite_health
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    _seed_minimal_world(tmp_path)
+    contract = _synth_contract("ocr_document")
+    write_contract(contract, tmp_path)
+    _populate_materialized_workspace(monkeypatch, tmp_path, finalize=True)
+
+    kept = load_scenarios(tmp_path)
+    assert len(kept) == 2
+    assert suite_health(contract, tmp_path, kept, prove_all=False, sealed=False) == []
+    assert suite_health(contract, tmp_path, kept, prove_all=True, sealed=False) == []
+
+
+def test_hosted_chat_runtime_opens_materialized_builder_and_gates_finish_build(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from test_builder_chat import _live_build_runtime
+
+    from fi.alk.harness.hosted_chat_entrypoint import _BUILD_FINISHED
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    # Replace workspace with a clean synthetic-modality world whose contract does NOT yet
+    # have input_modality persisted — job metadata carries input_modality="ocr_document".
+    ws = runtime.workspace
+    for child in list((ws / "scenarios").iterdir()) if (ws / "scenarios").is_dir() else []:
+        import shutil
+
+        shutil.rmtree(child, ignore_errors=True)
+    (ws / "scenarios.json").unlink(missing_ok=True)
+    (ws / "proofs.json").unlink(missing_ok=True)
+
+    contract = _synth_contract(None)  # type: ignore[arg-type]
+    write_contract(contract, ws)
+    runtime.job["metadata"] = {**(runtime.job.get("metadata") or {}), "input_modality": "ocr_document"}
+
+    # 1. _open_builder runs _ensure_input_modality before _open_built and mounts materialization servers.
+    stage = asyncio.run(runtime._open_builder())
+    reloaded = json.loads((ws / "contract.json").read_text(encoding="utf-8"))
+    assert reloaded["input_modality"] == "ocr_document"
+
+    assert MATERIALIZATION_SERVER in stage.spec.servers
+    assert SCENARIO_SERVER in stage.spec.servers
+    assert stage.spec.workers == {}
+    granted = set(stage.spec.granted_anywhere())
+    assert f"mcp__{MATERIALIZATION_SERVER}__configure_materialization" in granted
+    assert f"mcp__{MATERIALIZATION_SERVER}__materialize_batch" in granted
+    assert f"mcp__{SCENARIO_SERVER}__bind_media_input" in granted
+    assert f"mcp__{SCENARIO_SERVER}__finalize_materialized_suite" in granted
+    assert f"mcp__{SCENARIO_SERVER}__submit_scenario" not in granted
+    assert f"mcp__{SCENARIO_SERVER}__save_scenarios" not in granted
+    assert "bind_media_input" in stage.spec.system_prompt
+    assert "materialize_batch" in stage.spec.system_prompt
+    assert "finish_build" in stage.spec.system_prompt
+
+    finish_tool = next(
+        t for t in stage.spec.servers["platform"].tools if t.name == "finish_build"
+    )
+
+    # 2. Unmaterialized plain-text scenario MUST be refused by finish_build.
+    bad_dir = ws / "scenarios" / "plain_chat_case"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    (bad_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "name": "plain_chat_case",
+                "scenario_key": "plain_chat_case",
+                "instruction": "Plain text chat case with no PNG or materialization_spec",
+                "sub_goals": ["check_dup"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    refused = asyncio.run(finish_tool.handler({}))
+    assert refused.get("is_error") is True
+    refused_text = refused["content"][0]["text"]
+    assert "Not finished:" in refused_text
+    assert "materialization_config.json" in refused_text
+    assert "materialization_spec" in refused_text
+    assert not (ws / _BUILD_FINISHED).is_file()
+
+    # Remove the unmaterialized stub before materializing properly.
+    import shutil
+
+    shutil.rmtree(bad_dir)
+
+    # 3. Materialized (but NOT yet explicitly finalized) suite -> finish_build auto-finalizes & succeeds!
+    _populate_materialized_workspace(monkeypatch, ws, modality="ocr_document", finalize=False)
+    assert list((ws / "scenarios").rglob("ground_truth.json"))  # not finalized yet
+
+    # Excess count check first: temporarily ask for 1 while 2 are materialized.
+    runtime.job["scenario_count"] = 1
+    too_many = asyncio.run(finish_tool.handler({}))
+    assert too_many.get("is_error") is True
+    assert "drop_materialized_scenario" in too_many["content"][0]["text"]
+    assert not (ws / _BUILD_FINISHED).is_file()
+
+    # Matching count=2 succeeds and auto-finalizes private/ground_truth + scenarios.json + proofs.json.
+    runtime.job["scenario_count"] = 2
+    finished = asyncio.run(finish_tool.handler({"note": "synthetic suite complete"}))
+    assert not finished.get("is_error"), finished
+    assert "Finished: 2 scenarios" in finished["content"][0]["text"]
+    assert (ws / _BUILD_FINISHED).is_file()
+    assert list((ws / "scenarios").rglob("ground_truth.json")) == []
+    for key in ("tally_gst_duplicate_blocked", "handwritten_kalam_total_overwrite"):
+        gt_path = ws / "private" / "ground_truth" / f"{key}.json"
+        assert gt_path.is_file()
+        assert stat.S_IMODE(gt_path.stat().st_mode) == 0o600
+    proofs = json.loads((ws / "proofs.json").read_text(encoding="utf-8"))
+    assert set(proofs) == {"tally_gst_duplicate_blocked", "handwritten_kalam_total_overwrite"}
+    assert all(entry["proved"] is True and entry["holds"] is True for entry in proofs.values())
+    finished_doc = json.loads((ws / _BUILD_FINISHED).read_text(encoding="utf-8"))
+    assert finished_doc["scenarios"] == 2
+    assert finished_doc["proofs"]["proved"] == 2
+

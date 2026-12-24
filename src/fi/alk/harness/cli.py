@@ -285,7 +285,11 @@ def resolve_input_modality(
 
     explicit = _normalize_input_modality_override(override)
     if explicit is None and job is not None:
-        metadata = getattr(job, "metadata", None)
+        metadata = (
+            job.get("metadata")
+            if isinstance(job, Mapping)
+            else getattr(job, "metadata", None)
+        )
         if isinstance(metadata, Mapping):
             explicit = _normalize_input_modality_override(
                 metadata.get("input_modality")
@@ -297,7 +301,16 @@ def resolve_input_modality(
         return None, None
     scan_root = Path(source_path)
     if job is not None:
-        subfolder = getattr(getattr(job, "source", None), "subfolder", None)
+        raw_source = (
+            job.get("source")
+            if isinstance(job, Mapping)
+            else getattr(job, "source", None)
+        )
+        subfolder = (
+            raw_source.get("subfolder")
+            if isinstance(raw_source, Mapping)
+            else getattr(raw_source, "subfolder", None)
+        )
         if isinstance(subfolder, str) and subfolder.strip():
             candidate = scan_root / subfolder.strip()
             if candidate.is_dir():
