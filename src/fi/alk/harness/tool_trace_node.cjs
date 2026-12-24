@@ -699,20 +699,26 @@ if (!globalThis[INSTALLED_KEY]) {
     let safeCallId = "";
     let callExecutionId = "";
     let normArgs = { value: {}, truncated: false };
-    let dedupKey = `${framework}:tool`;
-    let parentSet = null;
+    let parentFrame = null;
+    let skipRecording = false;
     try {
       safeName = safeToString(name || "tool", "tool") || "tool";
       safeCallId = callId ? safeToString(callId, "") : "";
-      dedupKey = `${framework}:${safeName}`;
-      parentSet = activeCall.getStore() || null;
-      if (parentSet && parentSet.has(dedupKey)) {
-        return run();
+      parentFrame = activeCall.getStore() || null;
+      if (
+        parentFrame &&
+        (parentFrame.framework !== framework || parentFrame.names.has(safeName))
+      ) {
+        skipRecording = true;
+      } else {
+        callExecutionId = currentCallExecutionId();
+        normArgs = normalizeArguments(rawArgs);
       }
-      callExecutionId = currentCallExecutionId();
-      normArgs = normalizeArguments(rawArgs);
     } catch (_) {
       reportFailureOnce();
+    }
+    if (skipRecording) {
+      return run();
     }
     const startMs = Date.now();
 
@@ -763,9 +769,10 @@ if (!globalThis[INSTALLED_KEY]) {
       throw err;
     };
 
-    const nextSet = new Set(parentSet || []);
-    nextSet.add(dedupKey);
-    return activeCall.run(nextSet, () => {
+    const nextNames = new Set(parentFrame ? parentFrame.names : []);
+    nextNames.add(safeName);
+    const nextFrame = { framework, names: nextNames };
+    return activeCall.run(nextFrame, () => {
       let out;
       try {
         out = run();
@@ -893,8 +900,12 @@ if (!globalThis[INSTALLED_KEY]) {
     if (typeof origTool === "function" && !origTool[PATCHED_KEY]) {
       const wrappedTool = function (...args) {
         const created = origTool.apply(this, args);
-        if (created && typeof created === "object") {
-          patchLangChainToolTarget(created);
+        try {
+          if (created && typeof created === "object") {
+            patchLangChainToolTarget(created);
+          }
+        } catch (_) {
+          reportFailureOnce();
         }
         return created;
       };
@@ -971,11 +982,21 @@ if (!globalThis[INSTALLED_KEY]) {
     if (typeof OrigClass !== "function" || OrigClass[PATCHED_KEY]) return OrigClass;
     const WrappedAgent = class extends OrigClass {
       constructor(settings, ...rest) {
-        if (settings && typeof settings === "object" && settings.tools && typeof settings.tools === "object") {
-          super({ ...settings, tools: wrapVercelToolsMap(settings.tools) }, ...rest);
-        } else {
-          super(settings, ...rest);
+        let nextSettings = settings;
+        try {
+          if (
+            settings &&
+            typeof settings === "object" &&
+            settings.tools &&
+            typeof settings.tools === "object"
+          ) {
+            nextSettings = { ...settings, tools: wrapVercelToolsMap(settings.tools) };
+          }
+        } catch (_) {
+          reportFailureOnce();
+          nextSettings = settings;
         }
+        super(nextSettings, ...rest);
       }
     };
     WrappedAgent[PATCHED_KEY] = true;
@@ -1065,7 +1086,12 @@ if (!globalThis[INSTALLED_KEY]) {
     if (typeof origTool === "function" && !origTool[PATCHED_KEY]) {
       const wrappedTool = function (...args) {
         const created = origTool.apply(this, args);
-        return wrapOpenAiToolObject(created);
+        try {
+          wrapOpenAiToolObject(created);
+        } catch (_) {
+          reportFailureOnce();
+        }
+        return created;
       };
       wrappedTool[PATCHED_KEY] = true;
       setExportProp(mod, overrides, "tool", wrappedTool);
@@ -1129,7 +1155,12 @@ if (!globalThis[INSTALLED_KEY]) {
     if (typeof origCreate === "function" && !origCreate[PATCHED_KEY]) {
       const wrappedCreate = function (...args) {
         const created = origCreate.apply(this, args);
-        return wrapMastraToolObject(created);
+        try {
+          wrapMastraToolObject(created);
+        } catch (_) {
+          reportFailureOnce();
+        }
+        return created;
       };
       wrappedCreate[PATCHED_KEY] = true;
       setExportProp(mod, overrides, "createTool", wrappedCreate);

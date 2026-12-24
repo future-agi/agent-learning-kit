@@ -770,3 +770,80 @@ def test_cjs_getter_only_exports_capture_vercel_openai_mastra_and_langchain(
     assert by_name["lookup"].arguments == {"id": "42"}
     assert by_name["oa_getter_tool"].arguments == {"q": "hi"}
     assert by_name["ms_getter_tool"].arguments == {"k": "v"}
+
+
+def test_nested_same_name_sync_error_runs_once_and_layered_frameworks_record_once(
+    tmp_path: Path,
+) -> None:
+    """Opus Audit R2 N1 & N2:
+    - N1: nested suppressed same-framework/same-name sync tool throwing must run ONCE and
+      propagate the exact original error without swallowing or re-running.
+    - N2: layered frameworks (LangChain -> MCP Client, Vercel AI -> Mastra) must emit
+      EXACTLY ONE trace record per logical call (not 2).
+    """
+    _write_mock_node_packages(tmp_path, esm=False)
+    trace_path = tmp_path / "agent-tool-calls.jsonl"
+    call_file = tmp_path / "simulation_call_execution_id"
+    call_file.write_text("call-exec-r2-n1-n2\n", encoding="utf-8")
+    token = secrets.token_hex(32)
+    script = tmp_path / "nested_and_layered.cjs"
+    script.write_text(
+        "const { StructuredTool } = require('@langchain/core/tools');\n"
+        "const { Client } = require('@modelcontextprotocol/sdk/client/index.js');\n"
+        "const { createTool } = require('@mastra/core/tools');\n"
+        "const ai = require('ai');\n"
+        "(async () => {\n"
+        "  // N1: outer sync tool 'dup' calls inner sync tool 'dup' that increments counter & throws.\n"
+        "  let innerRuns = 0;\n"
+        "  const sentinelErr = new Error('inner_sync_boom');\n"
+        "  const innerDup = createTool({\n"
+        "    id: 'dup',\n"
+        "    execute: () => { innerRuns += 1; throw sentinelErr; },\n"
+        "  });\n"
+        "  const outerDup = createTool({\n"
+        "    id: 'dup',\n"
+        "    execute: () => innerDup.execute({ context: { depth: 2 } }),\n"
+        "  });\n"
+        "  let caught = null;\n"
+        "  try { outerDup.execute({ context: { depth: 1 } }); } catch (e) { caught = e; }\n"
+        "  if (innerRuns !== 1) throw new Error('expected innerRuns === 1, got ' + innerRuns);\n"
+        "  if (caught !== sentinelErr) throw new Error('expected exact sentinelErr');\n"
+        "\n"
+        "  // N2a: LangChain tool wrapping MCP Client.callTool -> exactly 1 record.\n"
+        "  const mcpClient = new Client();\n"
+        "  const lcMcpTool = new StructuredTool('lc_mcp_fetch', async (args) => {\n"
+        "    return await mcpClient.callTool({ name: 'lc_mcp_fetch', arguments: args });\n"
+        "  });\n"
+        "  await lcMcpTool.invoke({ type: 'tool_call', id: 'tc_lc_mcp_1', name: 'lc_mcp_fetch', args: { q: 'docs' } });\n"
+        "\n"
+        "  // N2b: Vercel AI generateText wrapping Mastra createTool -> exactly 1 record.\n"
+        "  const mastraTool = createTool({\n"
+        "    id: 'lookup_weather',\n"
+        "    execute: async (ctx) => ({ temp: 22, city: ctx.context.city }),\n"
+        "  });\n"
+        "  await ai.generateText({\n"
+        "    tools: {\n"
+        "      lookup_weather: {\n"
+        "        execute: async (args) => mastraTool.execute({ context: args }),\n"
+        "      },\n"
+        "    },\n"
+        "  });\n"
+        "})().catch((err) => { console.error(err); process.exit(1); });\n",
+        encoding="utf-8",
+    )
+    proc = _run_node(
+        script,
+        cwd=tmp_path,
+        trace_path=trace_path,
+        hook_token=token,
+        call_file=call_file,
+    )
+    assert proc.returncode == 0, proc.stderr
+    runtime = _make_fake_runtime(trace_path, token, call_execution_id="call-exec-r2-n1-n2")
+    calls, _ = call_runner._read_file_tool_calls(runtime, strict=True)
+    # Exactly 3 logical calls total: 1 dup (error), 1 lc_mcp_fetch, 1 lookup_weather
+    names = [c.name for c in calls]
+    assert names == ["dup", "lc_mcp_fetch", "lookup_weather"], f"unexpected calls: {names}"
+    assert calls[0].ok is False
+    assert calls[1].ok is True and calls[1].arguments == {"q": "docs"}
+    assert calls[2].ok is True
