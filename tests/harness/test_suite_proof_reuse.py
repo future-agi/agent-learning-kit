@@ -311,3 +311,150 @@ def test_trusted_proofs_are_not_reused_by_an_untrusted_save(built, tmp_path, on_
     on_postgres.clear()
     child = _seal_on(built, parent, tmp_path)
     assert len(on_postgres) == len(load_suite_release(child).scenarios)
+
+
+def _composition(built: Path, tmp_path: Path, suite_source: Path | None = None):
+    """Lay out a composition workspace from `built` (or a postgres-sealed `suite_source`)."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness.composition_edit import Composition, _lay_out
+    from fi.alk.harness.releases import BindingMode, load_policy
+
+    env_root = built / "environment"
+    env = load_environment_release(env_root)
+    suite_root = tmp_path / "workspace" / "releases" / "suite"
+    shutil.copytree(suite_source or (built / "suite"), suite_root)
+    suite = load_suite_release(suite_root)
+    workspace = tmp_path / "workspace"
+    binding = SimpleNamespace(
+        mode=BindingMode.CANONICAL,
+        agent=SimpleNamespace(connector="chat"),
+        tools=[],
+        agent_tools=[],
+    )
+    comp = Composition(
+        workspace=workspace,
+        document={"suite": {"digest": suite.digest, "name": suite.name}},
+        environments=[env],
+        environment_root=env_root,
+        suite_root=suite_root,
+        suite=suite,
+        binding=binding,
+        policy=load_policy(env_root),
+    )
+    _lay_out(comp)
+    return comp
+
+
+def _run_check_health(comp) -> str:
+    import asyncio
+
+    from fi.alk.harness.builder import open_for_composition
+
+    stage = open_for_composition(comp, check_opening_health=False)
+    check = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
+    res = asyncio.run(check.handler({"prove": True}))
+    return res["content"][0]["text"]
+
+
+def test_check_health_reuses_sealed_proofs_and_only_proves_new_or_changed(built, tmp_path, proved):
+    comp = _composition(built, tmp_path)
+    assert "Healthy" in _run_check_health(comp)
+    assert proved == []
+
+    # Edit one scenario and add one new scenario in the working copy.
+    edited = comp.suite.scenarios[1]
+    edited_json = comp.workspace / edited.path / "scenario.json"
+    data = json.loads(edited_json.read_text())
+    data["instruction"] += " Say it twice."
+    edited_json.write_text(json.dumps(data))
+
+    added_dir = comp.workspace / "scenarios" / "added_one"
+    shutil.copytree(comp.workspace / comp.suite.scenarios[0].path, added_dir)
+    added_data = json.loads((added_dir / "scenario.json").read_text())
+    added_data.update(scenario_key="added_one", name="added_one")
+    (added_dir / "scenario.json").write_text(json.dumps(added_data))
+    from fi.alk.harness.folder import write_index
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    write_index(load_scenarios(comp.workspace), comp.workspace)
+
+    assert "Healthy" in _run_check_health(comp)
+    assert set(proved) == {edited.key, "added_one"}
+
+    # Changing a sub-goal proves every scenario naming it again, plus the edited/added ones.
+    proved.clear()
+    goals = json.loads((comp.workspace / "sub_goals.json").read_text())
+    first = goals["sub_goals"][0]
+    first["what"] += " (reworded)"
+    (comp.workspace / "sub_goals.json").write_text(json.dumps(goals))
+    naming = {
+        json.loads(p.read_text())["scenario_key"]
+        for p in (comp.workspace / "scenarios").glob("*/scenario.json")
+        if first["name"] in json.loads(p.read_text())["sub_goals"]
+    }
+    assert naming
+    _run_check_health(comp)
+    assert set(proved) == naming | {edited.key, "added_one"}
+
+
+def test_check_health_postgres_backed_world_reuses_runtime_and_reproves_unproved(
+    built, tmp_path, proved, on_postgres, monkeypatch
+):
+    from fi.alk.harness import builder
+
+    parent = _postgres_parent(built, tmp_path, trusted_source=True)
+    comp = _composition(built, tmp_path / "pg", suite_source=parent)
+    proved.clear()
+    assert "Healthy" in _run_check_health(comp)
+    assert proved == []
+
+    # A scenario whose PostgreSQL runtime proof did not hold is proved again.
+    bad_key = comp.suite.scenarios[0].key
+    _edit_proofs(comp.suite_root, lambda p: p["runtime"]["scenarios"][bad_key].update(holds=False))
+    proved.clear()
+    _run_check_health(comp)
+    assert proved == [bad_key]
+
+    # With attached servers and no runtime proof in proofs.json, every scenario is proved again.
+    _edit_proofs(comp.suite_root, lambda p: p.pop("runtime", None))
+    monkeypatch.setattr(builder, "attached_tools", lambda _out: frozenset({"fs_read"}))
+    proved.clear()
+    _run_check_health(comp)
+    assert len(proved) == len(comp.suite.scenarios)
+
+
+def test_check_health_reuses_updated_proofs_after_accept_change(built, tmp_path, proved):
+    import asyncio
+
+    from fi.alk.harness.builder import open_for_composition
+    from fi.alk.harness.composition_edit import CHANGE, CHANGE_MANIFEST, accept_change
+    from fi.alk.harness.folder import write_index
+    from fi.alk.harness.releases import RELEASES_SUITE
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    comp = _composition(built, tmp_path)
+    stage = open_for_composition(comp, check_opening_health=False)
+    check = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
+
+    # Add a scenario to the workspace and stage a sealed child suite as save_changes does.
+    added_dir = comp.workspace / "scenarios" / "added_one"
+    shutil.copytree(comp.workspace / comp.suite.scenarios[0].path, added_dir)
+    added_data = json.loads((added_dir / "scenario.json").read_text())
+    added_data.update(scenario_key="added_one", name="added_one")
+    (added_dir / "scenario.json").write_text(json.dumps(added_data))
+    write_index(load_scenarios(comp.workspace), comp.workspace)
+
+    child, entries = _child(comp.suite_root, tmp_path / "stage")
+    _seal(built, child, entries, reuse_parent_proofs=True)
+    change_dir = comp.workspace / CHANGE
+    shutil.copytree(child, change_dir / RELEASES_SUITE)
+    (change_dir / CHANGE_MANIFEST).write_text(json.dumps({"schema_version": "futureagi.composition-change.v1"}))
+    accept_change(comp)
+
+    # Same open check_health tool sees the updated composition.suite immediately and proves 0 scenarios.
+    stage.kept.append(read_folder(comp.workspace, "added_one"))
+    proved.clear()
+    res = asyncio.run(check.handler({"prove": True}))
+    assert "Healthy" in res["content"][0]["text"]
+    assert proved == []

@@ -1933,9 +1933,15 @@ def _parent_proofs(
     ]:
         return {}, {}
 
-    def defined(source: Any, name: str) -> Any:
-        goal = source.named(name)
-        return None if goal is None else goal.model_dump(mode="json")
+    def definitions(source: Any) -> dict[str, Any]:
+        # Pre-indexed once so checking thousands of scenarios stays O(N) instead of O(N * G).
+        out: dict[str, Any] = {}
+        for goal in source.sub_goals:
+            out.setdefault(goal.name, goal.model_dump(mode="json"))
+        return out
+
+    before_goals = definitions(before)
+    after_goals = definitions(catalogue)
 
     paths = {entry.key: entry.path for entry in parent_suite.scenarios}
     sqlite, on_postgres = {}, {}
@@ -1955,7 +1961,7 @@ def _parent_proofs(
             or _scenario_files(root, entry.path)
             != _scenario_files(parent_root, paths[entry.key])
             or any(
-                defined(catalogue, name) != defined(before, name)
+                after_goals.get(name) != before_goals.get(name)
                 for name in scenario.sub_goals
             )
         ):
