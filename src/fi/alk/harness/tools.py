@@ -2961,6 +2961,32 @@ def contract_tools(
                                         },
                                     },
                                 },
+                                "mode": {
+                                    "type": "string",
+                                    "enum": ["", "persistent"],
+                                    "description": RuntimeInterface.model_fields[
+                                        "mode"
+                                    ].description,
+                                },
+                                "end_marker": {
+                                    "type": "string",
+                                    "maxLength": 128,
+                                    "description": RuntimeInterface.model_fields[
+                                        "end_marker"
+                                    ].description,
+                                },
+                                "frames": {
+                                    **sse_schema,
+                                    "description": RuntimeInterface.model_fields[
+                                        "frames"
+                                    ].description,
+                                },
+                                "session_path": {
+                                    "type": "string",
+                                    "description": RuntimeInterface.model_fields[
+                                        "session_path"
+                                    ].description,
+                                },
                                 "setup_secrets": {
                                     "type": "object",
                                     "additionalProperties": {"type": "string"},

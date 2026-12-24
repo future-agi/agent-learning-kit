@@ -5932,12 +5932,34 @@ def _submitted_command(process: SourceProcess, command: list[str]) -> list[str]:
     return normalized
 
 
+def _persistent_adapter_environment(interface: Mapping[str, Any] | None) -> dict[str, str]:
+    """The adapter settings of a ``mode='persistent'`` command: one process per conversation."""
+    interface = interface or {}
+    if interface.get("mode") != "persistent":
+        return {}
+    environment = {"ALK_SUBPROCESS_MODE": "persistent"}
+    if interface.get("end_marker"):
+        environment["ALK_SUBPROCESS_END_MARKER"] = str(interface["end_marker"])
+    if interface.get("frames"):
+        environment["ALK_SUBPROCESS_FRAMES"] = json.dumps(
+            interface["frames"], separators=(",", ":"), sort_keys=True
+        )
+    return environment
+
+
 def _subprocess_adapter_environment(
-    command: list[str], command_input: CommandInput | None
+    command: list[str],
+    command_input: CommandInput | None,
+    interface: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     """Compile sealed command argv and input spec without leaving ``{{...}}`` tokens in env."""
     if command_input is None or command_input.mode is CommandInputMode.STDIN_JSON:
-        return {"ALK_SUBPROCESS_COMMAND": json.dumps(command)}
+        return {
+            "ALK_SUBPROCESS_COMMAND": json.dumps(command),
+            **_persistent_adapter_environment(interface),
+        }
+    if (interface or {}).get("mode") == "persistent":
+        raise BundleAuthorError("runtime_persistent_mode_requires_stdin_json")
     if command_input.mode is CommandInputMode.STDIN_TEXT:
         return {
             "ALK_SUBPROCESS_COMMAND": json.dumps(command),
@@ -9382,7 +9404,7 @@ def resolve_environment_plan(
             adapter_env = {
                 **process.environment,
                 "PORT": "{{PORT_agent}}",
-                **_subprocess_adapter_environment(command, command_input),
+                **_subprocess_adapter_environment(command, command_input, interface),
             }
             if (
                 environment_needs
