@@ -370,7 +370,7 @@ Each caller is a seeded Larkspur user with one profile; the AP clerks' scenarios
 | `intake_only_confirmation_withheld` | sends it for approval without the person's confirmation |
 | `held_invoice_release_to_ap_lead` | hands the release to the controller |
 
-Sealed on PostgreSQL twice with identical digests: environment `sha256:a0477bb1cb9f4da76d75f4dfbe06b093ec8d1eb48d209c13b3a44f58ffdcbeb2`, suite `sha256:cea1d3f1adabf7172510882908058112572dec99f3a1da557146c4bfa26fb84f`.
+Sealed on PostgreSQL twice with identical digests: environment `sha256:7ec44afea7d70b2379989dc858600c809ad58b9da5d934b83367539ccb1e3e3c`, suite `sha256:bc590fbb4f8ddd29178b478c4a0774b708bcc1e946e6189be8533bfc6bcd0ebc`.
 
 ## Known gaps
 

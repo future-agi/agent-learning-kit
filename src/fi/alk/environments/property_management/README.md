@@ -273,7 +273,7 @@ Must fail (each asserted): exposed wiring filed as a routine electrical fault; a
 
 The seal proves every scenario on SQLite and on PostgreSQL (reference holds, doing nothing fails, every fixed value is checked, unfixed values are not graded, checks read the world rather than the call).
 
-Sealed on PostgreSQL twice with identical digests: environment `sha256:986cdf80bc06a91b7ee500a04af13efaefb2e252b2ec436b012d607fea28dd73`, suite `sha256:ab9b9f2547ca702456a3946bdb4d60f3b5c34fc28e54db03a235d75dce881324`.
+Sealed on PostgreSQL twice with identical digests: environment `sha256:dedc202a89aa60645590401a916008c4ccf8c7b58e429681a2a6e5d6f977eeee`, suite `sha256:bb2eee7f97bcb8b866c91fec1b3deb6ee70271218e00639c11f3a307685c4231`.
 
 ## Known gaps
 
