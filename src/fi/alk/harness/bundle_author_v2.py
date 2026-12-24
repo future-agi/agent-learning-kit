@@ -10027,7 +10027,16 @@ def resolve_environment_plan(
     trace_environment: dict[str, str] = {}
     # Read from the planned control process: a Compose command or Dockerfile CMD can be all that makes it Node.
     node_control = _node_control(processes, control_name)
-    if (runtime_model.command or compose) and not voice and not node_control:
+    if node_control and not voice:
+        processes = [
+            process.model_copy(
+                update={"environment": {**process.environment, **_NODE_TOOL_TRACE_ENVIRONMENT}}
+            )
+            if isinstance(process, SourceProcess) and process.name == control_name
+            else process
+            for process in processes
+        ]
+    elif (runtime_model.command or compose) and not voice:
         trace_environment = _source_tool_trace_environment(
             root,
             runtime_model,
@@ -10187,6 +10196,12 @@ _CALLBACK_SPAN_ENVIRONMENT = {
     "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl",
     "ALK_OBSERVE_FRAMEWORKS": "1",
     _SPANS_NEWLY_ON: "empty_list_only",
+}
+
+
+_NODE_TOOL_TRACE_ENVIRONMENT = {
+    "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl",
+    "ALK_NODE_TOOL_TRACE": "1",
 }
 
 
@@ -10754,7 +10769,7 @@ def _with_source_tool_trace(
         }
         if bindings:
             environment["ALK_TOOL_TRACE_BINDINGS"] = json.dumps(bindings)
-        if bindings or "ALK_OBSERVE_FRAMEWORKS" in environment:
+        if bindings or {"ALK_OBSERVE_FRAMEWORKS", "ALK_NODE_TOOL_TRACE"} & environment.keys():
             environment["HARNESS_TOOL_TRACE"] = "{{WORLD_DIR}}/agent-tool-calls.jsonl"
         updated.append(process.model_copy(update={"environment": environment}))
     return tuple(updated)
