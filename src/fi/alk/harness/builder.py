@@ -52,6 +52,7 @@ from .progress import (
 )
 
 if TYPE_CHECKING:
+    from .composition_edit import Composition
     from .reviewed_build import ReviewedBuild
 
 BUILDER = "builder"
@@ -213,6 +214,7 @@ def suite_server(
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
     require_tool_entrypoints: bool = False,
+    composition: Composition | None = None,
 ) -> ToolServer:
     """Whole-suite operations the single-scenario tools would take one call per scenario to do. ``tab_status`` reads
     the Scenarios tab's own states where the platform can be asked: its counts, and the rows of the scenarios
@@ -371,6 +373,7 @@ def suite_server(
             snapshot,
             prove_all=prove_all,
             sealed=sealed,
+            composition=composition,
             max_duration_seconds=suite_budget_seconds(len(snapshot)) if prove_all else 300.0,
             progress_factory=progress_factory,
             keepalive_message="checking suite health" if prove_all else None,
@@ -744,6 +747,7 @@ def suite_health(
     prove_all: bool = False,
     sealed: bool = True,
     on_progress: Callable[[str], None] | None = None,
+    composition: Composition | None = None,
 ) -> list[str]:
     """Everything broken in the suite, one line each, or nothing."""
     from .catalogue import load_catalogue
@@ -793,10 +797,29 @@ def suite_health(
             except (PreflightError, Exception) as failed:  # noqa: BLE001 - reported, not raised
                 problems.append(f"the sealed bundle does not verify: {failed}; save_changes with force reseals it")
     if prove_all:
+        from .composition_edit import world_is_sealed
         from .prove import prove
+        from .releases import reusable_proof_keys
 
-        total = len(kept)
-        for index, scenario in enumerate(kept, start=1):
+        # Reuse unchanged composition proofs only while the working-copy world is the sealed one.
+        reused = (
+            reusable_proof_keys(
+                out,
+                composition.suite_root,
+                composition.suite,
+                composition.environments[-1].digest,
+                catalogue,
+                kept,
+                attached=attached,
+            )
+            if composition is not None and composition.environments
+            else set()
+        )
+        if reused and not world_is_sealed(composition):
+            reused = set()
+        to_prove = [one for one in kept if one.scenario_key not in reused]
+        total = len(to_prove)
+        for index, scenario in enumerate(to_prove, start=1):
             report_progress(f"proving {index} of {total}", on_progress=on_progress)
             proof = prove(scenario, catalogue, out, postgres_only=attached)
             if not proof.holds:
@@ -1031,7 +1054,7 @@ def open_for_adapting(
 
 
 def open_for_composition(
-    composition: Any,
+    composition: Composition,
     *,
     platform: ToolServer | None = None,
     ask: Callable[..., Any] | None = None,
@@ -1062,6 +1085,7 @@ def open_for_composition(
         without=FIXED_ENVIRONMENT_TOOLS,
         postgres_proof=postgres_proof,
         progress_factory=progress_factory,
+        composition=composition,
     )
 
 
@@ -1088,6 +1112,7 @@ def open_builder(
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
     require_tool_entrypoints: bool = False,
+    composition: Composition | None = None,
 ) -> Stage:
     """The one session that owns an environment once it has a world: every tool, every skill.
     ``sealed`` is False while the environment is still being built and has no sealed bundle yet,
@@ -1125,6 +1150,7 @@ def open_builder(
             tab_status=tab_status,
             progress_factory=progress_factory,
             require_tool_entrypoints=require_tool_entrypoints,
+            composition=composition,
         ),
     }
     if platform is not None:

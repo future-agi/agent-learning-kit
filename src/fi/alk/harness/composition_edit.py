@@ -16,8 +16,10 @@ session only drafts scenarios and trajectories.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
+import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,7 +29,8 @@ from typing import Any
 from .binding_proof import BindingProofV1, proof_digest, prove_binding
 from .bindings import MappedToolBinding
 from .contract import AgentContract
-from .folder import read_folder, write_index
+from .folder import INDEX, read_folder, write_index
+from .proofs import PROOFS, VALIDATED_PROOFS
 from .releases import (
     ATTACHED,
     CHAT_CONNECTORS,
@@ -46,7 +49,7 @@ from .releases import (
     SuiteReleaseV1,
     SuiteScenario,
     _contract,
-    _scenario_files,
+    same_scenario,
     apply_policy_profile,
     environment_directory,
     graded_rules,
@@ -74,6 +77,26 @@ CHANGE = "composition-change"
 CHANGE_MANIFEST = "change.json"
 CHANGE_SCHEMA = "futureagi.composition-change.v1"
 SIMULATOR_PROMPT = "simulator_prompt.md"
+# What a workspace holds beside its world: the suite, its proof records and the composition.
+_SUITE_FILES = frozenset(
+    {
+        SCENARIOS,
+        INDEX,
+        PROOFS,
+        VALIDATED_PROOFS,
+        "coverage.json",
+        SUB_GOALS,
+        SIMULATOR_PROMPT,
+        COMPOSITION,
+        RELEASES,
+        BINDING,
+        BINDING_PROOF,
+        TRAJECTORIES,
+        CHANGE,
+    }
+)
+# A hosted session's own journals; its other state is in dot-named files and directories.
+_SESSION_FILES = frozenset({"cost.json", "harness-events.jsonl"})
 
 # The builder's tools that change the world or the contract. A composition's environment is a
 # shared release, so its session never gets them.
@@ -371,37 +394,68 @@ def open_composition(workspace: Path) -> tuple[Composition, bool]:
         policy=load_policy(directories[-1]),
     )
     if (workspace / "contract.json").is_file():
-        _lay_out_servers(composition)
+        _lay_out_servers(composition, composition.workspace)
         return composition, False
     _lay_out(composition)
     return composition, True
 
 
-def _lay_out_servers(composition: Composition) -> None:
+def _lay_out_servers(composition: Composition, workspace: Path) -> None:
     """The environment's attached servers, which the scenario tools read from the workspace."""
-    workspace, root = composition.workspace, composition.environment_root
+    root = composition.environment_root
     if (root / SERVERS).is_file():
         shutil.copyfile(root / SERVERS, workspace / SERVERS)
     if (root / ATTACHED).is_dir():
         shutil.copytree(root / ATTACHED, workspace / ATTACHED, dirs_exist_ok=True)
 
 
-def _lay_out(composition: Composition) -> None:
-    """The world with the suite's profile applied, the contract, and the suite to edit."""
-    workspace = composition.workspace
+def _lay_out_world(composition: Composition, workspace: Path) -> None:
+    """The sealed world with the suite's profile applied, its servers and the contract."""
     for path in (composition.environment_root / WORLD).iterdir():
         target = workspace / path.name
         if path.is_dir():
             shutil.copytree(path, target, dirs_exist_ok=True)
         else:
             shutil.copyfile(path, target)
-    _lay_out_servers(composition)
+    _lay_out_servers(composition, workspace)
     apply_policy_profile(
         workspace, composition.policy, composition.suite.policy_profile
     )
     _write_json(
         workspace / "contract.json", composition.contract.model_dump(mode="json")
     )
+
+
+def _world_files(root: Path) -> dict[str, str]:
+    """Digest of every file under `root` that is not the suite's or the session's own."""
+    found: dict[str, str] = {}
+    for top in root.iterdir():
+        if top.name in _SUITE_FILES | _SESSION_FILES or top.name.startswith("."):
+            continue
+        for file in [top, *top.rglob("*")]:
+            if file.is_symlink():
+                raise ValueError(f"{file.name} is a link, which no sealed world holds")
+            if file.is_file() and "__pycache__" not in file.parts:
+                found[file.relative_to(root).as_posix()] = hashlib.sha256(
+                    file.read_bytes()
+                ).hexdigest()
+    return found
+
+
+def world_is_sealed(composition: Composition) -> bool:
+    """True while the working copy holds the sealed layout's world files and no others."""
+    try:
+        with tempfile.TemporaryDirectory() as fresh:
+            _lay_out_world(composition, Path(fresh))
+            return _world_files(Path(fresh)) == _world_files(composition.workspace)
+    except Exception:  # noqa: BLE001 - a layout that cannot be read is not a sealed one
+        return False
+
+
+def _lay_out(composition: Composition) -> None:
+    """The world with the suite's profile applied, the contract, and the suite to edit."""
+    workspace = composition.workspace
+    _lay_out_world(composition, workspace)
     shutil.rmtree(workspace / SCENARIOS, ignore_errors=True)
     for entry in composition.suite.scenarios:
         shutil.copytree(composition.suite_root / entry.path, workspace / entry.path)
@@ -466,32 +520,30 @@ def plan_change(composition: Composition) -> ChangePlan | None:
     kept = load_scenarios(workspace)
     if not kept:
         raise CompositionEditError("suite_empty", "a suite keeps at least one scenario")
-    held = {
-        entry.key: (entry, read_folder(composition.suite_root, Path(entry.path).name))
-        for entry in parent.scenarios
-    }
+    held = {entry.key: entry for entry in parent.scenarios}
     entries: list[SuiteScenario] = []
     sources: dict[str, Path] = {}
     added, changed = [], []
     for scenario in sorted(kept, key=lambda one: one.scenario_key):
         key = scenario.scenario_key
         before = held.get(key)
-        if (
-            before is not None
-            and before[1] == scenario
-            and _scenario_files(workspace, f"{SCENARIOS}/{scenario.name}/checks")
-            == _scenario_files(composition.suite_root, f"{before[0].path}/checks")
+        if before is not None and same_scenario(
+            workspace,
+            f"{SCENARIOS}/{scenario.name}",
+            composition.suite_root,
+            before.path,
+            scenario,
         ):
             # Unchanged: carried over byte for byte, so the sealer can check it is the parent's.
             entries.append(
                 SuiteScenario(
                     key=key,
-                    path=before[0].path,
+                    path=before.path,
                     origin=ScenarioOrigin.BASE,
                     derived_from=key,
                 )
             )
-            sources[before[0].path] = composition.suite_root / before[0].path
+            sources[before.path] = composition.suite_root / before.path
             continue
         path = f"{SCENARIOS}/{scenario.name}"
         if before is not None:
@@ -568,6 +620,8 @@ def seal_change(plan: ChangePlan, *, postgres_dsn: str) -> dict[str, Any]:
             parent_root=composition.suite_root,
             policy_profile=profile,
             postgres_dsn=postgres_dsn,
+            # Reuse unchanged parent proofs so save time scales with the edit, not the suite.
+            reuse_parent_proofs=True,
         )
     except ReleaseError as exc:
         shutil.rmtree(change, ignore_errors=True)
