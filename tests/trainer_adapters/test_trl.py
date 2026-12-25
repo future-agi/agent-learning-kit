@@ -6,6 +6,7 @@ import json
 import keyword
 import sys
 import types
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator, Mapping
@@ -1788,6 +1789,50 @@ def test_trl_run_nograd_parity_check_rejects_too_few_graded_even_when_rate_match
     assert report["parity_ok"] is False
 
 
+def test_trl_default_system_prompt_leads_with_the_environments_agent_brief(caplog: pytest.LogCaptureFixture) -> None:
+    """The listing's `agent_brief` (the agent's role, the world's clock, its policy) opens the default system prompt;
+    an environment that serves none keeps the generic line. A model given only the generic line cannot know the
+    world's date."""
+    from fi.alk.trainer_adapters.trl import _default_system_prompt, _tool_use_prompt, _with_default_system_prompt
+
+    brief = "You are the clinic front desk. It is Monday 26 October 2026. Verify the patient first."
+
+    class _BriefSvc(Service):
+        def request(self, method, url, *, headers, json_body=None):
+            status, body = super().request(method, url, headers=headers, json_body=json_body)
+            if "/task_tools" in url and "?format=openai" in url and isinstance(body, dict):
+                body["agent_brief"] = brief
+            return status, body
+
+    served = environment_factory(ENV, transport=_BriefSvc(), keepalive_seconds=None, **KEYS)
+    prompt = _default_system_prompt(served)
+    assert prompt == brief + "\n\n" + _tool_use_prompt(served)
+    rows = _with_default_system_prompt([{"role": "user", "content": ""}], served)
+    assert rows[0] == {"role": "system", "content": prompt}
+    # A system prompt the caller wrote is never replaced.
+    own = [{"role": "system", "content": "mine"}, {"role": "user", "content": ""}]
+    assert _with_default_system_prompt(own, served) == own
+
+    plain = environment_factory(ENV, transport=Service(), keepalive_seconds=None, **KEYS)
+    assert _default_system_prompt(plain) == _tool_use_prompt(plain)
+
+    # `tools=` opens no probe episode, so nothing reads the brief: it says so, and takes the brief by name instead.
+    tools = [{"name": "say", "description": "Speak.", "input_schema": {}}]
+    with warnings.catch_warnings(), caplog.at_level("WARNING", logger="fi.alk.trainer_adapters.trl"):
+        warnings.simplefilter("error")  # said in the log: a caller that counts its warnings sees no new one
+        blind = environment_factory(ENV, tools=tools, transport=Service(), keepalive_seconds=None, **KEYS)
+    assert [record.levelname for record in caplog.records] == ["WARNING"]
+    assert _default_system_prompt(blind) == _tool_use_prompt(blind)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        told = environment_factory(
+            ENV, tools=tools, agent_brief=brief, transport=Service(), keepalive_seconds=None, **KEYS
+        )
+        none = environment_factory(ENV, tools=tools, agent_brief="", transport=Service(), keepalive_seconds=None, **KEYS)
+    assert _default_system_prompt(told) == brief + "\n\n" + _tool_use_prompt(told)
+    assert _default_system_prompt(none) == _tool_use_prompt(none)
+
+
 def test_trl_default_system_prompt_uses_sanitized_tool_names() -> None:
     """N1 regression: default system prompt names tools as the model sees them (sanitized)."""
     from fi.alk.trainer_adapters.trl import _default_system_prompt
@@ -2459,3 +2504,32 @@ def test_a_dropped_episode_logs_why(caplog: pytest.LogCaptureFixture) -> None:
         "episode dropped (sandbox_unavailable): TrainerError: sandbox busy"
         in caplog.text
     )
+
+
+def test_the_generic_prompt_lines_are_the_ones_the_platform_evaluation_uses() -> None:
+    """A checkpoint is evaluated on the platform under the prompt it trained on only while both sides build it
+    from the same words. The platform pins the same two strings in its own test; change them together."""
+    import fi.alk.trainer_adapters.trl as alk_trl
+    from fi.alk import trainer as sdk
+
+    assert alk_trl.DEFAULT_EVAL_SYSTEM_PROMPT == (
+        "You are an agent helping a customer. Use the tools to act. {speech_line}"
+        "When the conversation is over, call {terminal}."
+    )
+    assert sdk.CORPUS_SYSTEM_PROMPT == (
+        "Follow the instructions in the prompt carefully and provide your final answer directly."
+    )
+
+    # Which of the two: the corpus line only for an episode that takes its answer in the terminal call and has
+    # nobody to speak to, as the platform decides it.
+    def how(terminal_arg: str | None, speech: str | None) -> str:
+        env = type("E", (), {"_terminal_arg": terminal_arg, "_speech_tool": speech, "_terminal_tool": "finish"})
+        return alk_trl._tool_use_prompt(env)
+
+    customer = alk_trl.DEFAULT_EVAL_SYSTEM_PROMPT.format(
+        speech_line="Speak to the customer only by calling say. ", terminal="finish"
+    )
+    assert how("answer", None) == sdk.CORPUS_SYSTEM_PROMPT
+    assert how("answer", "say") == customer
+    assert how(None, "say") == customer
+    assert how(None, None) == alk_trl.DEFAULT_EVAL_SYSTEM_PROMPT.format(speech_line="", terminal="finish")

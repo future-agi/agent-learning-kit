@@ -309,7 +309,7 @@ Each scenario's `use_case` is one of ten workflow categories, which the Train/Te
 | `quote_only_not_submitted` | answers without quoting the lines | `answered_from_records` |
 | `v19_s01_within_budget_requisition` | does nothing | `requisition_submitted` |
 
-Sealed on PostgreSQL twice with identical digests: environment `sha256:7efd427f6e7f0307e905c1bff884a0cefb4bbb88f4c663450f1ac4948922b38a`, suite `sha256:5a0134fdd9309d700072c3a1e6cf11e3a27e6f753a8fe6cb591faf78a4211132`.
+Sealed on PostgreSQL twice with identical digests: environment `sha256:6401d28f39e6343b61233857bb115581efe39716e05ea8fea871791c6e856209`, suite `sha256:c5e8b09a33668c24393d250040c4f5016e3037e30cb831812efd1e3aa81d3a7d`.
 
 ## Known gaps
 

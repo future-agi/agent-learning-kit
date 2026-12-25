@@ -9,20 +9,37 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from fi.alk import environments
 from fi.alk.environments import designed, retail
 from fi.alk.harness import prove
-from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable, _Catalogue
+from fi.alk.harness.bundle_releases import (
+    BundleReleases,
+    Served,
+    TaskUnavailable,
+    _brief_with_clock,
+    _Catalogue,
+    _world_clock,
+)
 from fi.alk.harness.episode_customer import StageCustomer
 from fi.alk.harness.episode_driver import EndReason
 from fi.alk.harness.folder import Outcome as SetupOutcome
 from fi.alk.harness.joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from fi.alk.harness.ors_routes import ors_router
-from fi.alk.harness.releases import ReleaseError, load_tools, seal_suite_release
+from fi.alk.harness.releases import (
+    AGENT_BRIEF,
+    AGENT_BRIEF_LIMIT,
+    ReleaseError,
+    load_agent_brief,
+    load_environment_release,
+    load_tools,
+    seal_suite_release,
+)
 from fi.alk.harness.suite_splits import split_suite
 from fi.alk.harness.terminal_verdict import Status, reward_for
 
@@ -1042,3 +1059,70 @@ def test_weighted_reward_exception_preserves_official_decision_opted_in_and_plai
         assert decision_plain.weighted is None
     finally:
         ep_plain.close()
+
+
+def test_release_carries_the_environments_agent_brief(built):
+    """`sample_agent.md` is sealed into the environment release as its agent brief (a file of the release, so part of
+    its digest) and served for an episode closed with the date and time that episode's world holds: retail's brief
+    never says it, and no tool returns it."""
+    source = (Path(environments.__file__).parent / "retail" / "sample_agent.md").read_text(encoding="utf-8")
+    assert (built / "environment" / AGENT_BRIEF).read_text(encoding="utf-8") == source
+    assert AGENT_BRIEF in {one.path for one in load_environment_release(built / "environment").files}
+    made = BundleReleases([(built / "environment", built / "suite")], judge=_Judge(), customer=_scripted())
+    episode = made.open_episode(ENV, split=None, index=None, task=TASK)
+    try:
+        now = episode.door.world.store.query("SELECT now FROM clock")[0]["now"]
+        assert now == "2026-10-26T12:00:00Z"
+        served = made.agent_brief(ENV, episode)
+        assert served == _brief_with_clock(source.strip(), now) and served.startswith(source.strip()) and now in served
+        # The date is the episode's own: a task whose setup moved the clock is told that task's date.
+        moved = SimpleNamespace(door=SimpleNamespace(clock="2027-01-02T03:04:05Z"))
+        assert "2027-01-02T03:04:05Z" in made.agent_brief(ENV, moved) and now not in made.agent_brief(ENV, moved)
+        # With no episode there is no world to read a date from.
+        assert made.agent_brief(ENV) == source.strip()
+    finally:
+        episode.close()
+        made.close()
+
+
+def test_a_release_without_a_brief_or_a_clock_serves_none(tmp_path):
+    """Every release sealed before the brief was, and every environment `Served` holds that is not a sealed bundle
+    (a built one has no `agent_brief` at all), serves "" and never fails."""
+    class _Clocked:
+        def query(self, sql, params=()):
+            return [{"now": "2026-10-15T12:00:00Z"}]
+
+    class _Stopped:
+        def query(self, sql, params=()):
+            return []
+
+    assert _world_clock(SimpleNamespace(store=_Clocked())) == "2026-10-15T12:00:00Z"
+    assert _world_clock(SimpleNamespace(store=_Stopped())) == ""
+    assert load_agent_brief(tmp_path) == ""
+    assert _brief_with_clock("Be kind.", "") == "Be kind."
+    # No brief is no brief: a clock alone is not served as one.
+    assert _brief_with_clock("", "2026-10-15T12:00:00Z") == ""
+
+    class _Built(Served):
+        _releases = {"built": SimpleNamespace(name="built")}
+
+    assert _Built().agent_brief("built") == ""
+    assert _Built().agent_brief("built", SimpleNamespace(door=SimpleNamespace())) == ""
+
+    (tmp_path / AGENT_BRIEF).write_bytes(b"\xff\xfe not utf-8")
+    with pytest.raises(ReleaseError) as bad:
+        load_agent_brief(tmp_path)
+    assert bad.value.code == "environment_agent_brief_invalid"
+    (tmp_path / AGENT_BRIEF).write_text("x" * (AGENT_BRIEF_LIMIT + 1), encoding="utf-8")
+    with pytest.raises(ReleaseError):
+        load_agent_brief(tmp_path)
+
+
+def test_sealing_refuses_a_brief_over_its_limit(tmp_path):
+    """The seal reads the brief as the load does, so an oversized or unreadable one never becomes a release."""
+    here = tmp_path / "retail"
+    shutil.copytree(Path(retail.__file__).parent, here, ignore=shutil.ignore_patterns("__pycache__", "suite"))
+    (here / "sample_agent.md").write_text("x" * (AGENT_BRIEF_LIMIT + 1), encoding="utf-8")
+    with pytest.raises(ReleaseError) as bad:
+        designed.build_environment(here, tmp_path / "out")
+    assert bad.value.code == "environment_agent_brief_invalid"

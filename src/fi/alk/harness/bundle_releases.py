@@ -58,6 +58,7 @@ from .releases import (
     ReleaseError,
     ToolDefinition,
     apply_policy_profile,
+    load_agent_brief,
     load_environment_release,
     load_policy,
     load_suite_release,
@@ -129,6 +130,23 @@ class _Release:
     splits: Mapping[str, str]
     # The sealed releases by name and digest: the digests pin the world, the checks and the sub-goals.
     identity: Mapping[str, Any]
+    # The environment's brief for its agent ("" when the release carries none): served with the tool listing.
+    agent_brief: str = ""
+    # Whether that brief is closed with the world's clock: there is a brief and the world keeps a clock table.
+    clocked: bool = False
+
+
+def _world_clock(world: Any) -> str:
+    """What the world's clock table reads; only asked of a world that keeps one."""
+    rows = world.store.query("SELECT * FROM clock LIMIT 1")
+    return str((rows[0] if rows else {}).get("now") or "").strip()
+
+
+def _brief_with_clock(brief: str, now: str) -> str:
+    """The brief closed with its world's date and time, which no tool returns; no brief stays ""."""
+    if not brief or not now:
+        return brief
+    return f"{brief}\n\nThe systems' clock reads {now}. Judge every date and time by that clock, never by your own."
 
 
 class _Catalogue:
@@ -178,12 +196,15 @@ class _Trial:
         checked: Any = None,
         door: Callable[[list[Any]], Any] | None = None,
         user_built: bool = False,
+        clock: str = "",
     ) -> None:
         self.scenario = scenario
         # What this trial plays: the releases by digest, the task and its split. Stamped on its grade.
         self.provenance = dict(provenance or {})
         self.speech_tool = speech_tool
         self.world = world
+        # The world's date and time after the scenario's setup ran, for the agent brief.
+        self.clock = clock
         self.checked = world if checked is None else checked
         self.catalogue = catalogue
         self.faults = routed_faults([one.model_dump(mode="json") for one in scenario.faults], None)
@@ -502,6 +523,11 @@ class Served:
         names = sorted(set(self._release(environment).splits.values()))
         return [Split(name, _SPLIT_TYPES.get(name, SplitType.VALIDATION)) for name in names]
 
+    def agent_brief(self, environment: str, episode: Any = None) -> str:
+        """The brief this environment gives its agent, closed with the clock of that episode's world; "" for none."""
+        brief = str(getattr(self._release(environment), "agent_brief", "") or "")
+        return _brief_with_clock(brief, str(getattr(getattr(episode, "door", None), "clock", "") or ""))
+
     def tools(self, environment: str) -> list[PublicTool]:
         return list(self._release(environment).tools.published())
 
@@ -603,6 +629,8 @@ class BundleReleases(Served):
         probe = restore(world_root)
         try:
             tools = _Catalogue(load_tools(environment_root), probe, speaks=self._customer is not None)
+            agent_brief = load_agent_brief(environment_root)
+            clocked = bool(agent_brief) and probe.store.holds("clock")
         finally:
             probe.close()
         if tools.hollow_writes:
@@ -630,6 +658,8 @@ class BundleReleases(Served):
                 "environment": {"name": environment.name, "digest": environment.digest},
                 "suite": {"name": suite.name, "digest": suite.digest},
             },
+            agent_brief=agent_brief,
+            clocked=clocked,
         )
 
     def close(self) -> None:
@@ -671,6 +701,7 @@ class BundleReleases(Served):
                     speech,
                     provenance={**release.identity, "task": task, "split": release.splits[task]},
                     user_built=self._user_built,
+                    clock=_world_clock(world) if getattr(release, "clocked", False) else "",
                 ),  # type: ignore[arg-type]  # door-shaped, plus the trial
                 catalogue=release.tools,
                 customer=customer,
