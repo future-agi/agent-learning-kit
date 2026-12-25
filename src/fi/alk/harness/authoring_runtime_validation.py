@@ -26,7 +26,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-import fi.alk
 
 from . import (
     bundle_v2,
@@ -612,7 +611,9 @@ def _with_judge_check(checks, authoring: Path):
 
 
 def _harness_version() -> str | None:
-    return None if fi.alk.__version__.startswith("0.0.0+") else fi.alk.__version__
+    from .releases import kit_version
+
+    return kit_version()
 
 
 def _write_generic_certificate(

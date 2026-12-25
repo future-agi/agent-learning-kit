@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -371,37 +372,75 @@ def open_composition(workspace: Path) -> tuple[Composition, bool]:
         policy=load_policy(directories[-1]),
     )
     if (workspace / "contract.json").is_file():
-        _lay_out_servers(composition)
+        _lay_out_servers(composition, composition.workspace)
         return composition, False
     _lay_out(composition)
     return composition, True
 
 
-def _lay_out_servers(composition: Composition) -> None:
+def _lay_out_servers(composition: Composition, workspace: Path) -> None:
     """The environment's attached servers, which the scenario tools read from the workspace."""
-    workspace, root = composition.workspace, composition.environment_root
+    root = composition.environment_root
     if (root / SERVERS).is_file():
         shutil.copyfile(root / SERVERS, workspace / SERVERS)
     if (root / ATTACHED).is_dir():
         shutil.copytree(root / ATTACHED, workspace / ATTACHED, dirs_exist_ok=True)
 
 
-def _lay_out(composition: Composition) -> None:
-    """The world with the suite's profile applied, the contract, and the suite to edit."""
-    workspace = composition.workspace
+def _lay_out_world(composition: Composition, workspace: Path) -> None:
+    """The sealed world with the suite's profile applied, its servers and the contract."""
     for path in (composition.environment_root / WORLD).iterdir():
         target = workspace / path.name
         if path.is_dir():
             shutil.copytree(path, target, dirs_exist_ok=True)
         else:
             shutil.copyfile(path, target)
-    _lay_out_servers(composition)
+    _lay_out_servers(composition, workspace)
     apply_policy_profile(
         workspace, composition.policy, composition.suite.policy_profile
     )
     _write_json(
         workspace / "contract.json", composition.contract.model_dump(mode="json")
     )
+
+
+# World-root files a proof reads when present, whether or not the sealed layout holds them.
+_WORLD_ROOT_FILES = (
+    "store.json",
+    "state.json",
+    "environment.json",
+    "world.sqlite-wal",
+    "world.sqlite-journal",
+)
+
+
+def _world_files(root: Path) -> set[Path]:
+    return {
+        path.relative_to(root)
+        for path in root.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+
+
+def world_is_sealed(composition: Composition) -> bool:
+    """True while the working copy's world, servers and contract are the sealed layout."""
+    workspace = composition.workspace
+    with tempfile.TemporaryDirectory() as fresh:
+        sealed = Path(fresh)
+        _lay_out_world(composition, sealed)
+        for top in sealed.iterdir():
+            if top.is_dir() and _world_files(top) != _world_files(workspace / top.name):
+                return False
+        return all(
+            _same(sealed / one, workspace / one)
+            for one in _world_files(sealed) | {Path(name) for name in _WORLD_ROOT_FILES}
+        )
+
+
+def _lay_out(composition: Composition) -> None:
+    """The world with the suite's profile applied, the contract, and the suite to edit."""
+    workspace = composition.workspace
+    _lay_out_world(composition, workspace)
     shutil.rmtree(workspace / SCENARIOS, ignore_errors=True)
     for entry in composition.suite.scenarios:
         shutil.copytree(composition.suite_root / entry.path, workspace / entry.path)

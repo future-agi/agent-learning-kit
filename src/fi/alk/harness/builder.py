@@ -797,10 +797,11 @@ def suite_health(
             except (PreflightError, Exception) as failed:  # noqa: BLE001 - reported, not raised
                 problems.append(f"the sealed bundle does not verify: {failed}; save_changes with force reseals it")
     if prove_all:
+        from .composition_edit import world_is_sealed
         from .prove import prove
         from .releases import reusable_proof_keys
 
-        # Reuse unchanged composition proofs so health checks scale with edits, not the suite.
+        # Reuse unchanged composition proofs only while the working-copy world is the sealed one.
         reused = (
             reusable_proof_keys(
                 out,
@@ -814,6 +815,8 @@ def suite_health(
             if composition is not None and composition.environments
             else set()
         )
+        if reused and not world_is_sealed(composition):
+            reused = set()
         to_prove = [one for one in kept if one.scenario_key not in reused]
         total = len(to_prove)
         for index, scenario in enumerate(to_prove, start=1):

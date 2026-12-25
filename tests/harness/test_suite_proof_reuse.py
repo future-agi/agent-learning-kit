@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import fi.alk
 from fi.alk.environments import designed, retail
 from fi.alk.harness import builder, job as job_module, prove as prove_module, releases
 from fi.alk.harness.builder import open_for_composition
@@ -40,8 +42,16 @@ from fi.alk.harness.releases import (
 from fi.alk.harness.scenario_tools import load_scenarios, write_scenarios
 
 
+@pytest.fixture(scope="module", autouse=True)
+def kit_version():
+    # A source tree has no version, and unversioned proofs are never reused.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fi.alk, "__version__", "1.2.3")
+        yield
+
+
 @pytest.fixture(scope="module")
-def built(tmp_path_factory) -> Path:
+def built(tmp_path_factory, kit_version) -> Path:
     out = tmp_path_factory.mktemp("retail")
     here = Path(retail.__file__).parent
     designed.build_environment(here, out / "environment")
@@ -250,6 +260,8 @@ def test_seal_reuses_unchanged_and_proves_added_changed_or_sub_goal_edited(
         "policy_profile",
         "suite_evals",
         "prover_version",
+        "kit_version",
+        "kit_unversioned",
         "actors",
         "base_era",
         "missing_proofs",
@@ -276,6 +288,11 @@ def test_suite_wide_invalidation_gates_reprove_all(built, tmp_path, gate, monkey
         monkeypatch.setattr(
             prove_module, "PROVER_VERSION", prove_module.PROVER_VERSION + 1
         )
+    elif gate == "kit_version":
+        monkeypatch.setattr(fi.alk, "__version__", "1.2.4")
+    elif gate == "kit_unversioned":
+        monkeypatch.setattr(fi.alk, "__version__", "0.0.0+unknown")
+        _edit_proofs(parent, lambda p: p.update(kit_version=None))
     elif gate == "actors":
         was_on = job_module.actors_on(job_module.current_actors_switch())
         monkeypatch.setattr(
@@ -379,6 +396,10 @@ def test_check_health_reuses_sealed_proofs_and_only_proves_new_or_changed(
     _add_scenario(comp.workspace, comp.suite.scenarios[0].path)
     assert "Healthy" in _run_check_health(comp)
     assert set(proved) == {edited.key, "added_one"}
+    # Proving leaves the working world as sealed, so the next check still reuses.
+    proved.clear()
+    _run_check_health(comp)
+    assert set(proved) == {edited.key, "added_one"}
 
 
 def test_check_health_postgres_backed_world_reuses_runtime_and_reproves_unproved(
@@ -476,3 +497,45 @@ def test_plan_change_and_reusable_proof_keys_agree_on_rewritten_scenario(
         load_scenarios(comp.workspace),
     )
     assert reused == base_keys == {e.key for e in comp.suite.scenarios}
+
+
+def test_save_reproves_every_scenario_after_a_kit_version_change(
+    built, tmp_path, proved, on_postgres, monkeypatch
+):
+    parent = _postgres_parent(built, tmp_path)
+    comp = _composition(built, tmp_path / "comp", suite_source=parent)
+    _add_scenario(comp.workspace, comp.suite.scenarios[0].path)
+    monkeypatch.setattr(fi.alk, "__version__", "1.2.4")
+    proved.clear()
+    on_postgres.clear()
+    seal_change(plan_change(comp), postgres_dsn="fake")
+    everything = {e.key for e in comp.suite.scenarios} | {"added_one"}
+    assert set(proved) == set(on_postgres) == everything
+
+
+@pytest.mark.parametrize(
+    "edit", ["world_file", "policy_parameter", "new_handler", "new_state_file"]
+)
+def test_check_health_reproves_every_scenario_when_the_working_world_changed(
+    built, tmp_path, proved, edit
+):
+    comp = _composition(built, tmp_path)
+    assert "Healthy" in _run_check_health(comp)
+    assert proved == []
+    if edit == "world_file":
+        with (comp.workspace / "world.py").open("a") as world:
+            world.write("\n# edited\n")
+    elif edit == "policy_parameter":
+        world = sqlite3.connect(comp.workspace / "world.sqlite")
+        with world:
+            changed = world.execute(
+                f"UPDATE {releases.POLICY_TABLE} SET value = json_quote(value)"
+            ).rowcount
+        world.close()
+        assert changed
+    elif edit == "new_handler":
+        (comp.workspace / "handlers" / "added.py").write_text("X = 1\n")
+    else:
+        (comp.workspace / "state.json").write_text("{}")
+    _run_check_health(comp)
+    assert set(proved) == {e.key for e in comp.suite.scenarios}

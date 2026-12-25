@@ -1900,6 +1900,13 @@ def _prove_all(
 RUNTIME_ENGINE = "postgres"
 
 
+def kit_version() -> str | None:
+    """The installed kit's version, or None for a source tree, which has none."""
+    import fi.alk
+
+    return None if fi.alk.__version__.startswith("0.0.0+") else fi.alk.__version__
+
+
 def same_scenario(
     root: Path,
     path: str,
@@ -1945,6 +1952,8 @@ def _parent_proofs(
     from .catalogue import load_catalogue
 
     parent_root, parent_suite = parent
+    # A source tree has no version to name its code, so its proofs are never carried.
+    kit = kit_version()
     try:
         proofs = _read_json(parent_root / PROOFS, "suite_release_invalid")
     except ReleaseError:
@@ -1957,6 +1966,8 @@ def _parent_proofs(
         proofs.get("environment") != environment_digest
         or proofs.get("policy_profile") != profile.model_dump(mode="json")
         or proofs.get("prover_version") != prove_module.PROVER_VERSION
+        or kit is None
+        or proofs.get("kit_version") != kit
         or proofs.get("actors") != job_module.actors_on(job_module.current_actors_switch())
         or (require_pg and runtime.get("engine") != RUNTIME_ENGINE)
         or (require_pg and runtime.get("trusted_source") and not trusted_source)
@@ -2695,6 +2706,7 @@ def seal_suite_release(
                 "environment": environment.digest,
                 "policy_profile": profile.model_dump(mode="json"),
                 "prover_version": prove_module.PROVER_VERSION,
+                "kit_version": kit_version(),
                 "actors": job_module.actors_on(job_module.current_actors_switch()),
                 "scenarios": proofs,
                 "runtime": runtime,
