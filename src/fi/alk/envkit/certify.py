@@ -286,7 +286,7 @@ _HARBOR_MUTATING_TOOLS: Final[frozenset[str]] = frozenset(
     {"bash", "write_file", "submit_flag"}
 )
 _HARBOR_QUOTED_LITERAL_RE: Final[re.Pattern[str]] = re.compile(
-    r"""(['"])((?:\\.|(?!\1).)+)\1"""
+    r"""(['"])((?:\\.|(?!\1)[^\\])+)\1"""
 )
 _HARBOR_HEREDOC_START_RE: Final[re.Pattern[str]] = re.compile(
     r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?"

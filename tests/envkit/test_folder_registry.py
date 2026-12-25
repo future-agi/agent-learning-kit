@@ -209,11 +209,6 @@ def test_build_tar_delegates_to_envkit_select_and_reproducible_tar_writer(
     _write_text(source, ".env", "API_KEY=secret\n")
     _write_text(source, "solution/answer.txt", "42\n")
 
-    assert (
-        release_registry._write_reproducible_tar_gz
-        is tau_world_sealing._write_reproducible_tar_gz
-    )
-
     select_calls: list[Path] = []
     real_select = envkit_files.select
 
@@ -222,14 +217,15 @@ def test_build_tar_delegates_to_envkit_select_and_reproducible_tar_writer(
         return real_select(root, *args, **kwargs)  # type: ignore[arg-type]
 
     tar_calls: list[tuple[Path, list[str]]] = []
-    real_write = release_registry._write_reproducible_tar_gz
+    # release_registry imports the writer lazily, so patch it at its source.
+    real_write = tau_world_sealing._write_reproducible_tar_gz
 
     def spy_write(archive_path: Path, files: dict[str, bytes]) -> str:
         tar_calls.append((archive_path, sorted(files.keys())))
         return real_write(archive_path, files)
 
     monkeypatch.setattr(envkit_files, "select", spy_select)
-    monkeypatch.setattr(release_registry, "_write_reproducible_tar_gz", spy_write)
+    monkeypatch.setattr(tau_world_sealing, "_write_reproducible_tar_gz", spy_write)
 
     manifest = release_registry.publish_environment_release(
         source,

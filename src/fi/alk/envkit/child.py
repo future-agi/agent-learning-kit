@@ -140,10 +140,15 @@ def _install_extensions_shim(contracts_source: str) -> types.ModuleType:
     for existing in list(sys.modules):
         if existing == "fi" or existing.startswith("fi."):
             del sys.modules[existing]
-    sys.modules["fi"] = fi_pkg
-    sys.modules["fi.alk"] = alk_pkg
-    sys.modules["fi.alk.extensions"] = ext_pkg
-    sys.modules["fi.alk.extensions.contracts"] = contracts_mod
+    # Empty placeholder packages: no harness module is reachable through them.
+    sys.modules.update(
+        {
+            "fi": fi_pkg,
+            "fi.alk": alk_pkg,
+            "fi.alk.extensions": ext_pkg,
+            "fi.alk.extensions.contracts": contracts_mod,
+        }
+    )
 
     exec(  # noqa: S102 - authoritative fi.alk.extensions.contracts source from host
         compile(contracts_source, "fi/alk/extensions/contracts.py", "exec"),
