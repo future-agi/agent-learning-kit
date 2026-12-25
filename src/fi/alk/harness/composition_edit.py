@@ -16,6 +16,7 @@ session only drafts scenarios and trajectories.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import tempfile
@@ -28,7 +29,8 @@ from typing import Any
 from .binding_proof import BindingProofV1, proof_digest, prove_binding
 from .bindings import MappedToolBinding
 from .contract import AgentContract
-from .folder import read_folder, write_index
+from .folder import INDEX, read_folder, write_index
+from .proofs import PROOFS, VALIDATED_PROOFS
 from .releases import (
     ATTACHED,
     CHAT_CONNECTORS,
@@ -75,6 +77,26 @@ CHANGE = "composition-change"
 CHANGE_MANIFEST = "change.json"
 CHANGE_SCHEMA = "futureagi.composition-change.v1"
 SIMULATOR_PROMPT = "simulator_prompt.md"
+# What a workspace holds beside its world: the suite, its proof records and the composition.
+_SUITE_FILES = frozenset(
+    {
+        SCENARIOS,
+        INDEX,
+        PROOFS,
+        VALIDATED_PROOFS,
+        "coverage.json",
+        SUB_GOALS,
+        SIMULATOR_PROMPT,
+        COMPOSITION,
+        RELEASES,
+        BINDING,
+        BINDING_PROOF,
+        TRAJECTORIES,
+        CHANGE,
+    }
+)
+# A hosted session's own journals; its other state is in dot-named files and directories.
+_SESSION_FILES = frozenset({"cost.json", "harness-events.jsonl"})
 
 # The builder's tools that change the world or the contract. A composition's environment is a
 # shared release, so its session never gets them.
@@ -404,37 +426,30 @@ def _lay_out_world(composition: Composition, workspace: Path) -> None:
     )
 
 
-# World-root files a proof reads when present, whether or not the sealed layout holds them.
-_WORLD_ROOT_FILES = (
-    "store.json",
-    "state.json",
-    "environment.json",
-    "world.sqlite-wal",
-    "world.sqlite-journal",
-)
-
-
-def _world_files(root: Path) -> set[Path]:
-    return {
-        path.relative_to(root)
-        for path in root.rglob("*")
-        if path.is_file() and "__pycache__" not in path.parts
-    }
+def _world_files(root: Path) -> dict[str, str]:
+    """Digest of every file under `root` that is not the suite's or the session's own."""
+    found: dict[str, str] = {}
+    for top in root.iterdir():
+        if top.name in _SUITE_FILES | _SESSION_FILES or top.name.startswith("."):
+            continue
+        for file in [top, *top.rglob("*")]:
+            if file.is_symlink():
+                raise ValueError(f"{file.name} is a link, which no sealed world holds")
+            if file.is_file() and "__pycache__" not in file.parts:
+                found[file.relative_to(root).as_posix()] = hashlib.sha256(
+                    file.read_bytes()
+                ).hexdigest()
+    return found
 
 
 def world_is_sealed(composition: Composition) -> bool:
-    """True while the working copy's world, servers and contract are the sealed layout."""
-    workspace = composition.workspace
-    with tempfile.TemporaryDirectory() as fresh:
-        sealed = Path(fresh)
-        _lay_out_world(composition, sealed)
-        for top in sealed.iterdir():
-            if top.is_dir() and _world_files(top) != _world_files(workspace / top.name):
-                return False
-        return all(
-            _same(sealed / one, workspace / one)
-            for one in _world_files(sealed) | {Path(name) for name in _WORLD_ROOT_FILES}
-        )
+    """True while the working copy holds the sealed layout's world files and no others."""
+    try:
+        with tempfile.TemporaryDirectory() as fresh:
+            _lay_out_world(composition, Path(fresh))
+            return _world_files(Path(fresh)) == _world_files(composition.workspace)
+    except Exception:  # noqa: BLE001 - a layout that cannot be read is not a sealed one
+        return False
 
 
 def _lay_out(composition: Composition) -> None:

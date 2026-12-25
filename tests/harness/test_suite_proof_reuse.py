@@ -514,7 +514,17 @@ def test_save_reproves_every_scenario_after_a_kit_version_change(
 
 
 @pytest.mark.parametrize(
-    "edit", ["world_file", "policy_parameter", "new_handler", "new_state_file"]
+    "edit",
+    [
+        "world_file",
+        "policy_parameter",
+        "new_handler",
+        "new_state_file",
+        "new_servers_file",
+        "new_attached_file",
+        "new_top_level_dir",
+        "linked_handler",
+    ],
 )
 def test_check_health_reproves_every_scenario_when_the_working_world_changed(
     built, tmp_path, proved, edit
@@ -535,7 +545,67 @@ def test_check_health_reproves_every_scenario_when_the_working_world_changed(
         assert changed
     elif edit == "new_handler":
         (comp.workspace / "handlers" / "added.py").write_text("X = 1\n")
+    elif edit == "linked_handler":
+        (comp.workspace / "handlers" / "linked").symlink_to(tmp_path)
     else:
-        (comp.workspace / "state.json").write_text("{}")
+        added = {
+            "new_state_file": "state.json",
+            "new_servers_file": "servers.json",
+            "new_attached_file": "attached/one/tools.json",
+            "new_top_level_dir": "extra/module.py",
+        }[edit]
+        (comp.workspace / added).parent.mkdir(parents=True, exist_ok=True)
+        (comp.workspace / added).write_text("{}")
     _run_check_health(comp)
     assert set(proved) == {e.key for e in comp.suite.scenarios}
+
+
+def test_check_health_reproves_every_scenario_when_the_sealed_layout_cannot_be_read(
+    built, tmp_path, proved, monkeypatch
+):
+    from fi.alk.harness import composition_edit
+
+    comp = _composition(built, tmp_path)
+
+    calls = []
+
+    def unreadable(*_args, **_kwargs):
+        calls.append(1)
+        raise OSError("release archive is unreadable")
+
+    monkeypatch.setattr(composition_edit, "_lay_out_world", unreadable)
+    _run_check_health(comp)
+    assert calls
+    assert set(proved) == {e.key for e in comp.suite.scenarios}
+
+
+def test_check_health_reuses_beside_a_hosted_sessions_own_files(
+    built, tmp_path, proved
+):
+    comp = _composition(built, tmp_path)
+    for name in (
+        "cost.json",
+        "harness-events.jsonl",
+        ".futureagi-ledger.json",
+        ".claude/settings.json",
+    ):
+        (comp.workspace / name).parent.mkdir(exist_ok=True)
+        (comp.workspace / name).write_text("{}")
+    assert "Healthy" in _run_check_health(comp)
+    assert proved == []
+
+
+def test_check_health_reuses_after_prove_scenarios_records_a_proof(
+    built, tmp_path, proved
+):
+    comp = _composition(built, tmp_path)
+    stage = open_for_composition(comp, check_opening_health=False)
+    again = next(
+        one for one in stage.spec.servers["suite"].tools if one.name == "prove_scenarios"
+    )
+    name = Path(comp.suite.scenarios[0].path).name
+    asyncio.run(again.handler({"names": [name]}))
+    assert (comp.workspace / "proofs.json").is_file()
+    proved.clear()
+    assert "Healthy" in _run_check_health(comp)
+    assert proved == []
