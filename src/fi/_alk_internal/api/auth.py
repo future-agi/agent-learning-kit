@@ -16,7 +16,7 @@ from requests.models import PreparedRequest
 from requests_futures.sessions import FuturesSession
 from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError
 
-from fi._alk_internal.api.types import RequestConfig
+from fi._alk_internal.api.types import HttpMethod, RequestConfig
 from fi._alk_internal.utils.constants import (
     API_KEY_ENVVAR_NAME,
     DEFAULT_MAX_QUEUE,
@@ -46,7 +46,8 @@ U = TypeVar("U")
 # Methods that may be sent again after any failure. Any other method (POST,
 # PATCH, ...) may start work on the server that is finished, and billed, even
 # when the client never sees the answer, so it is sent again only when the
-# failure proves the request never left the client.
+# failure proves the request never left the client, or when the server answers
+# with a 500 that reports nothing ran (see _declares_no_progress).
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
 # urllib3 reasons raised before a single byte of the request is written: the
@@ -56,7 +57,8 @@ _NEVER_CONNECTED = (NewConnectionError, NameResolutionError, ConnectTimeoutError
 
 # Errors raised at once and never sent again, whatever the method: a missing
 # dataset, a batch refused partway (the finished items would run, and be
-# charged, again), and a refusal, which is final.
+# charged, again), and a refusal (a 400 included: resending it repeats the
+# same failure), which is final.
 _RAISE_AT_ONCE = (
     DatasetNotFoundError,
     EvaluationBadRequestError,
@@ -64,6 +66,57 @@ _RAISE_AT_ONCE = (
     EvaluationRefused,
     InvalidAuthError,
 )
+
+
+_UNSET = object()
+
+
+def _decode_error_body(response: Any) -> Any:
+    """Decode an HTTP error response's JSON body at most once.
+
+    Returns ``None`` when the body is not valid JSON or exceeds the parser's
+    nesting limit, caching the result on the response so both the retry check
+    and the response handler share one decode.
+    """
+    cached = getattr(response, "_fi_decoded_error_body", _UNSET)
+    if cached is not _UNSET:
+        return cached
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        body = None
+    try:
+        setattr(response, "_fi_decoded_error_body", body)
+    except Exception:
+        pass
+    return body
+
+
+def _declares_no_progress(response: Any) -> bool:
+    """True only for a 500 whose JSON body says that no item of the request ran.
+
+    The body must be a JSON object holding both ``completed_results``, an empty
+    list, and ``failed_index``, the integer 0 (a boolean does not count). Such
+    an answer ran (and charged) nothing, so the request may be sent again.
+    Current servers report a request in which nothing ran with a 400, which is
+    never sent again; this covers a 500 that says the same.
+    """
+    if getattr(response, "status_code", None) != 500:
+        return False
+    body = _decode_error_body(response)
+    if not isinstance(body, dict):
+        return False
+    if "completed_results" not in body or "failed_index" not in body:
+        return False
+    completed_results = body["completed_results"]
+    failed_index = body["failed_index"]
+    return (
+        isinstance(completed_results, list)
+        and len(completed_results) == 0
+        and isinstance(failed_index, int)
+        and not isinstance(failed_index, bool)
+        and failed_index == 0
+    )
 
 
 def _record_responses(seen: List[Any]):
@@ -175,7 +228,9 @@ class HttpClient:
         url = config.url
         headers = {**self._default_headers, **(config.headers or {})}
         params = config.params or {}
-        json_body = config.json or {}
+        # Don't turn an empty GET configuration into a JSON request body.
+        # Keep explicit nonempty payloads and the existing default for writes.
+        json_body = config.json or (None if config.method == HttpMethod.GET else {})
         timeout = config.timeout or self._default_timeout
         files = config.files or {}
         data = config.data or {}
@@ -214,6 +269,11 @@ class HttpClient:
                     exc, method, url, params, responses
                 ):
                     raise
+                time.sleep(config.retry_delay)
+                continue
+
+            if not idempotent and not last_attempt and _declares_no_progress(response):
+                # The server says nothing ran, so nothing was charged: send it again.
                 time.sleep(config.retry_delay)
                 continue
 

@@ -32,10 +32,14 @@ export abstract class AbstractLLM implements BaseLLM {
     abstract readonly model: string;
 
     protected config: Required<BaseLLMConfig>;
+    protected readonly explicitTemperature: boolean;
+    protected readonly explicitMaxTokens: boolean;
 
     constructor(config: BaseLLMConfig = {}) {
         config = snapshotBoundary(config, 'JUDGE_CONFIG_INVALID');
         if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('JUDGE_CONFIG_INVALID');
+        this.explicitTemperature = Object.prototype.hasOwnProperty.call(config, 'temperature');
+        this.explicitMaxTokens = Object.prototype.hasOwnProperty.call(config, 'maxTokens');
         this.config = snapshotBoundary({ ...DEFAULT_CONFIG, ...config }, 'JUDGE_CONFIG_INVALID');
         // Provider-specific fields are preserved; only base numeric fields share this range check.
         for (const field of ['temperature', 'maxTokens', 'timeout'] as const) {

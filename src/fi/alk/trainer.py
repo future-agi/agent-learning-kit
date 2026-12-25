@@ -52,18 +52,27 @@ import uuid
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
 from urllib.parse import quote
 
 import httpx
 import requests
 
 from .config import current_config, get_api_key, get_secret_key
+from .media import Media, from_wire
 
 logger = logging.getLogger(__name__)
 
+# Neutral default system prompt for corpus/answer-carrying tasks (shared by trainers and Platform evaluator).
+CORPUS_SYSTEM_PROMPT = (
+    "Follow the instructions in the prompt carefully and provide your final answer directly."
+)
+
 # Our own field on a terminal result, carrying what the standard cannot express.
 GRADING_FIELD = "futureagi_grading"
+WEIGHTED_REWARD_V1 = "futureagi.reward.weighted_subgoals.v1"
+WEIGHTED_REWARD_HEADER = "X-FI-Weighted-Reward"
+WEIGHTED_REWARD_UNAVAILABLE_CODE = "weighted_reward_unavailable"
 _DEFAULT_TIMEOUT = 60.0
 # A create waits for about two lane jobs, each up to the sandbox's lane timeout (300s by default, longer for a slow-probing
 # agent): its own reset, and before it either the job ahead of it or the one failed lane its mend repairs (a create that
@@ -346,6 +355,33 @@ def _starting(status: int, headers: Mapping[str, str]) -> BackendStarting | None
 
 
 @dataclass(frozen=True)
+class Observation:
+    """One observation from an episode, preserving ordered text and multimodal parts."""
+
+    parts: tuple[str | Media, ...] = ()
+
+    @property
+    def text(self) -> str:
+        """All text parts joined with blank lines, matching ``Episode.prompt()``."""
+        return "\n\n".join(part for part in self.parts if isinstance(part, str))
+
+    @property
+    def media(self) -> tuple[Media, ...]:
+        """All image/audio media parts in wire order."""
+        return tuple(part for part in self.parts if isinstance(part, Media))
+
+
+@dataclass(frozen=True)
+class TaskGroup:
+    """One contiguous group of tasks within a split, addressed by ``[start, start + count)``."""
+
+    key: str
+    labels: Mapping[str, str]
+    start: int
+    count: int
+
+
+@dataclass(frozen=True)
 class ToolResult:
     """One action's outcome, as the participant sees it."""
 
@@ -359,6 +395,8 @@ class ToolResult:
     # The episode ended on this action (the simulated person left the conversation). Its
     # reward is already decided: call `finish()` to collect it.
     finished: bool = False
+    # Decoded multimodal blocks (image/audio) returned alongside the tool output, in wire order.
+    media: tuple[Media, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -376,6 +414,12 @@ class EpisodeResult:
     # Each sub-goal's outcome (True, False, or None when undecided), to shape your own signal from. Not the reward:
     # the reward is ``reward``, and these never change it.
     sub_goals: Mapping[str, bool | None] | None = None
+    # The optional weighted reward, for training only, when the episode was opened with ``weighted_reward=``. None when
+    # the trial has none; ``weighted_reward_reason`` says why. Never use it to evaluate: report ``reward``.
+    weighted_reward: float | None = None
+    weighted_reward_definition: str | None = None
+    weighted_reward_reason: str | None = None
+    weighted_reward_detail: Mapping[str, Any] | None = None
     # How the episode stopped, apart from its verdict: "completed", "step_limit", "customer_done", ...
     ended: str | None = None
 
@@ -755,9 +799,18 @@ def speech_tool_name(listing: Mapping[str, Any]) -> str | None:
 
 
 def _note_listing(episode: Any, listing: Mapping[str, Any]) -> None:
-    """Keep what a tools listing says on a sync or async episode: its terminal tool, and its speech tool when the
+    """Keep what a tools listing says on a sync or async episode: its terminal tool (and arg), and its speech tool when the
     listing carries the key (only the provider-shaped ones do; the plain ORS one never does)."""
-    episode._terminal_tool = (listing.get("terminal_tool") or {}).get("name")
+    terminal_entry = listing.get("terminal_tool")
+    if isinstance(terminal_entry, Mapping):
+        episode._terminal_tool = terminal_entry.get("name")
+        arg = terminal_entry.get("arg")
+        episode._terminal_arg = str(arg) if arg else None
+        episode._terminal_listed = True
+    elif "terminal_tool" in listing:
+        episode._terminal_tool = None
+        episode._terminal_arg = None
+        episode._terminal_listed = True
     if "speech_tool" in listing:
         episode._speech_tool = speech_tool_name(listing)
         episode._listed = True
@@ -783,8 +836,11 @@ class Episode:
         self._finished = False
         self._last_action: tuple[str, str, Mapping[str, Any]] | None = None
         self._terminal_tool: str | None = None
+        self._terminal_arg: str | None = None
+        self._terminal_listed = False
         self._speech_tool: str | None = None
         self._listed = False
+        self._warned_prompt_media = False
         # Set when an action came back finished, e.g. the simulated person ended the conversation.
         self._ended: EpisodeResult | None = None
 
@@ -798,9 +854,16 @@ class Episode:
     @property
     def terminal_tool(self) -> str | None:
         """The tool that ends the episode and returns its reward, as the environment advertises it."""
-        if self._terminal_tool is None:
+        if not self._terminal_listed and self._terminal_tool is None:
             self._listing()
         return self._terminal_tool
+
+    @property
+    def terminal_arg(self) -> str | None:
+        """The string argument the terminal tool expects for a final answer, or ``None``."""
+        if not self._terminal_listed:
+            self._listing()
+        return self._terminal_arg
 
     @property
     def speech_tool(self) -> str | None:
@@ -811,20 +874,44 @@ class Episode:
         """
         if not self._listed:
             terminal = self._terminal_tool
+            terminal_arg = self._terminal_arg
+            terminal_listed = self._terminal_listed
             self._listing("openai")
             # Keep the terminal tool's own name if it was already read; the provider alias is not needed here.
             self._terminal_tool = terminal or self._terminal_tool
+            if terminal_listed:
+                self._terminal_arg = terminal_arg
+                self._terminal_listed = True
             self._listed = True
         return self._speech_tool
 
     @staticmethod
-    def _parse_prompt(body: Any) -> str:
+    def _parse_observation(body: Any) -> Observation:
         blocks = body if isinstance(body, list) else []
-        return "\n\n".join(
-            str(block.get("text") or "")
-            for block in blocks
-            if block.get("type") == "text"
-        )
+        decoded: list[str | Media] = []
+        # Decode through fi.alk.media.from_wire to preserve wire order and strip audio marker text,
+        # while still handling bare {"type": "text"} blocks with missing/None "text" as "" and
+        # skipping legacy URL-only image blocks (no "data" field) for backwards compatibility.
+        normalized: list[Mapping[str, Any]] = []
+        for block in blocks:
+            if not isinstance(block, Mapping):
+                continue
+            btype = block.get("type")
+            if btype == "image" and (
+                "data" not in block
+                or (block.get("data") is None and bool(block.get("url")))
+            ):
+                continue
+            if btype == "text" and not isinstance(block.get("text"), str):
+                normalized.append({**block, "text": str(block.get("text") or "")})
+            else:
+                normalized.append(block)
+        decoded.extend(from_wire(normalized))
+        return Observation(parts=tuple(decoded))
+
+    @staticmethod
+    def _parse_prompt(body: Any) -> str:
+        return Episode._parse_observation(body).text
 
     @staticmethod
     def _tools_query(format: str | None = None) -> str:  # noqa: A002
@@ -890,11 +977,24 @@ class Episode:
             return body
         raise AssertionError("unreachable")
 
-    def prompt(self) -> str:
-        """The task, and anything the simulated person has said so far."""
-        return self._parse_prompt(
+    def observation(self) -> Observation:
+        """The task observation with ordered text and multimodal image/audio parts."""
+        return self._parse_observation(
             self._get_once(f"{self._base}/{self._environment}/prompt")
         )
+
+    def prompt(self) -> str:
+        """The task, and anything the simulated person has said so far."""
+        obs = self.observation()
+        if obs.media and not self._warned_prompt_media:
+            self._warned_prompt_media = True
+            warnings.warn(
+                "this episode's prompt includes image or audio media that prompt() discards; "
+                "call episode.observation() instead",
+                UserWarning,
+                stacklevel=2,
+            )
+        return obs.text
 
     def tools(self, format: str | None = None) -> list[dict[str, Any]]:  # noqa: A002
         """The tools this task permits, with their argument schemas.
@@ -1004,7 +1104,8 @@ class Episode:
     @staticmethod
     def _to_result(tool: str, payload: Mapping[str, Any]) -> ToolResult:
         """A `RunToolOutput` as the participant sees it. The tool's own result rides in a text
-        block as JSON, so it is decoded back to the value the tool returned."""
+        block as JSON, so it is decoded back to the value the tool returned, while any image/audio
+        blocks are decoded into ``ToolResult.media``."""
         if not payload.get("ok"):
             return ToolResult(
                 tool=tool,
@@ -1014,23 +1115,56 @@ class Episode:
             )
         body = payload.get("output") or {}
         blocks = body.get("blocks") or []
-        text = "\n".join(
-            str(b.get("text") or "") for b in blocks if b.get("type") == "text"
-        )
+        obs = Episode._parse_observation(blocks)
+        text = "\n".join(part for part in obs.parts if isinstance(part, str))
         try:
             output: Any = json.loads(text) if text else None
         except ValueError:
             output = text
         return ToolResult(
-            tool=tool, ok=True, output=output, finished=bool(body.get("finished"))
+            tool=tool,
+            ok=True,
+            output=output,
+            finished=bool(body.get("finished")),
+            media=obs.media,
         )
 
     # --- finishing ---------------------------------------------------------------------
 
-    def finish(self) -> EpisodeResult:
+    @staticmethod
+    def _terminal_arguments(
+        answer: str | None, terminal_arg: str | None
+    ) -> dict[str, Any]:
+        if answer is not None:
+            if terminal_arg is None:
+                raise TrainerError(
+                    "this environment's terminal tool accepts no answer argument; call finish() without answer"
+                )
+            if not isinstance(answer, str):
+                raise TrainerError("finish(answer=...) requires a string answer")
+            return {terminal_arg: answer}
+        if terminal_arg is not None:
+            return {terminal_arg: ""}
+        return {}
+
+    def finish(self, answer: str | None = None) -> EpisodeResult:
         """Grade the episode and release it. Safe to call once; the context manager will not."""
         if self._finished:
             raise TrainerError("this episode is already finished")
+        if self._ended is None:
+            if not self._terminal_listed:
+                self._listing()
+            if self._terminal_tool is None:
+                raise TrainerError(
+                    "this environment advertises no terminal tool to end an episode"
+                )
+            terminal_args = self._terminal_arguments(answer, self._terminal_arg)
+        else:
+            if answer is not None and self._terminal_arg is None:
+                raise TrainerError(
+                    "this environment's terminal tool accepts no answer argument; call finish() without answer"
+                )
+            terminal_args = {}
         self._finished = True
         unreleased: str | None = None
         try:
@@ -1038,21 +1172,15 @@ class Episode:
                 # Already graded on the action that ended it; asking again would be refused.
                 payload = None
             else:
-                if self._terminal_tool is None:
-                    self._listing()
-                if self._terminal_tool is None:
-                    raise TrainerError(
-                        "this environment advertises no terminal tool to end an episode"
-                    )
                 action_id = uuid.uuid4().hex
                 try:
-                    payload = self._run(self._terminal_tool, {}, action_id)
+                    payload = self._run(self._terminal_tool, terminal_args, action_id)
                 except (TrainerError, requests.RequestException) as exc:
                     if not retry_terminal(exc):
                         raise
                     # Same id: the service replays the call if it already ran, never runs it twice.
                     payload = self._run(
-                        self._terminal_tool, {}, action_id, reconnecting=True
+                        self._terminal_tool, terminal_args, action_id, reconnecting=True
                     )
         finally:
             try:
@@ -1072,6 +1200,10 @@ class Episode:
         grading = (output.get("metadata") or {}).get(GRADING_FIELD) or {}
         graded = bool(grading.get("graded"))
         reward = output.get("reward")
+        block = grading.get("weighted_reward")
+        block = block if isinstance(block, Mapping) else None
+        value = block.get("value") if block else None
+        numeric = isinstance(value, (int, float)) and not isinstance(value, bool)
         return EpisodeResult(
             # Guard rather than trust: a null reward with graded=True would otherwise read as a
             # usable label, which is the one mistake this type exists to prevent.
@@ -1083,6 +1215,10 @@ class Episode:
             reward_definition=grading.get("reward_definition"),
             provenance=grading.get("provenance"),
             sub_goals=(grading.get("observations") or {}).get("sub_goals"),
+            weighted_reward=float(value) if graded and numeric else None,
+            weighted_reward_definition=block.get("definition") if block else None,
+            weighted_reward_reason=block.get("reason") if block else None,
+            weighted_reward_detail=block,
             ended=grading.get("ended"),
         )
 
@@ -1167,6 +1303,45 @@ def _root(base_url: str | None) -> str:
     return (current_config().api_url or "").rstrip("/") + RL_PATH
 
 
+def _raise_if_split_too_large(
+    status: int, body: Any, environment: str, split: str
+) -> None:
+    if status != 400:
+        return
+    code = _extract_error_code(body)
+    detail_text = str(_error_fields(body).get("detail") or _error_fields(body).get("message") or "")
+    if code == "split_too_large" or "split_too_large" in detail_text:
+        raise TrainerError(
+            f"split {split!r} of {environment!r} is too large to list all task handles; "
+            "use task_groups() and open episodes by split+index instead",
+            code="split_too_large",
+            status=400,
+        )
+
+
+def _parse_task_groups(body: Any) -> list[TaskGroup]:
+    raw_groups = (body or {}).get("groups") if isinstance(body, Mapping) else None
+    groups: list[TaskGroup] = []
+    for entry in raw_groups or ():
+        if not isinstance(entry, Mapping):
+            continue
+        labels_raw = entry.get("labels")
+        labels = (
+            {str(k): str(v) for k, v in labels_raw.items()}
+            if isinstance(labels_raw, Mapping)
+            else {}
+        )
+        groups.append(
+            TaskGroup(
+                key=str(entry.get("key") or ""),
+                labels=labels,
+                start=int(entry.get("start") or 0),
+                count=int(entry.get("count") or 0),
+            )
+        )
+    return groups
+
+
 def tasks(
     environment: str,
     *,
@@ -1186,8 +1361,55 @@ def tasks(
         headers=headers,
         json_body={"split": split},
     )
+    _raise_if_split_too_large(status, body, environment, split)
     Episode._raise_for(status, body)
     return list((body or {}).get("tasks") or [])
+
+
+def task_groups(
+    environment: str,
+    *,
+    split: str = "train",
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> list[TaskGroup]:
+    """The contiguous task groups in one split, for lazy index-based addressing over large corpora."""
+    base = _root(base_url)
+    headers = _headers(api_key, secret_key)
+    client = _Patient(transport or RequestsTransport())
+    status, body = client.request(
+        "POST",
+        f"{base}/{environment}/task_groups",
+        headers=headers,
+        json_body={"split": split},
+    )
+    Episode._raise_for(status, body)
+    return _parse_task_groups(body)
+
+
+def num_tasks(
+    environment: str,
+    *,
+    split: str = "train",
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> int:
+    """Total number of tasks in one split without downloading handle lists."""
+    base = _root(base_url)
+    headers = _headers(api_key, secret_key)
+    client = _Patient(transport or RequestsTransport())
+    status, body = client.request(
+        "POST",
+        f"{base}/{environment}/num_tasks",
+        headers=headers,
+        json_body={"split": split},
+    )
+    Episode._raise_for(status, body)
+    return int((body or {}).get("num_tasks") or 0)
 
 
 _MAX_LABEL_CHARS = 128
@@ -1216,6 +1438,16 @@ def _validate_round(value: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError("round must be a non-negative integer")
     return value
+
+
+def _weighted_reward_id(weighted_reward: str | None) -> str | None:
+    if weighted_reward is None:
+        return None
+    if not isinstance(weighted_reward, str) or not weighted_reward.strip():
+        raise ValueError(
+            "weighted_reward is a reward definition id, such as fi.alk.trainer.WEIGHTED_REWARD_V1"
+        )
+    return weighted_reward.strip()
 
 
 def _label_headers(
@@ -1260,6 +1492,7 @@ def episode(
     training_run: str | None = None,
     round: int | None = None,  # noqa: A002
     checkpoint: str | None = None,
+    weighted_reward: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     secret_key: str | None = None,
@@ -1285,11 +1518,17 @@ def episode(
     it re-provisions, then its own reset. So ``create_timeout`` (default 660s) is how long ``/create`` is waited for; keep
     it above twice the sandbox's ``ALK_RL_LANE_TIMEOUT_SECONDS`` plus a margin.
     A create that fails or times out closes its session.
+
+    ``weighted_reward=fi.alk.trainer.WEIGHTED_REWARD_V1`` asks for the optional weighted reward: a number from 0.0 to
+    1.0 on ``result.weighted_reward`` (for an environment graded by one continuous score, that score mapped so a pass
+    is 0.5 or more) that gives partial credit for a failed train-split episode. ``result.reward`` stays the official
+    1.0 or 0.0. For training only.
     """
     if (index is None) == (task is None):
         raise TrainerError("give exactly one of index= or task=")
     if keepalive_seconds is not None and keepalive_seconds <= 0:
         raise ValueError("keepalive_seconds must be positive or None")
+    weighted = _weighted_reward_id(weighted_reward)
 
     base = _root(base_url)
     # A session plays one environment, named when it opens: ORS leaves that to the deployment.
@@ -1297,6 +1536,7 @@ def episode(
         **_headers(api_key, secret_key),
         "X-Deployment": environment,
         **_label_headers(training_run, round, checkpoint),
+        **({WEIGHTED_REWARD_HEADER: weighted} if weighted else {}),
     }
     # A transport made here is closed here, however the episode ends; one passed in belongs to the caller.
     owned = (
@@ -1311,6 +1551,7 @@ def episode(
             split=split,
             index=index,
             task=task,
+            weighted_reward=weighted,
             keepalive_seconds=keepalive_seconds,
             own_pings=transport is None,
         ) as open_episode:
@@ -1330,6 +1571,7 @@ def _open_episode(
     split: str,
     index: int | None,
     task: str | None,
+    weighted_reward: str | None = None,
     keepalive_seconds: float | None,
     own_pings: bool,
 ) -> Iterator[Episode]:
@@ -1356,6 +1598,8 @@ def _open_episode(
     else:
         opening["split"] = split
         opening["index"] = index
+    if weighted_reward:
+        opening["weighted_reward"] = weighted_reward
     in_session = {**headers, "X-Session-ID": session_id}
     keepalive: _Keepalive | None = None
     ping_transport: RequestsTransport | None = None
@@ -1416,6 +1660,104 @@ def _open_episode(
 # --- "train my model": we run your agent, your model answers its calls -------------------------
 
 
+_HARNESS_ALLOWED_KEYS = frozenset(
+    {"names", "max_calls", "timeout_seconds", "context_tokens"}
+)
+_HARNESS_INT_KEYS = frozenset({"max_calls", "timeout_seconds", "context_tokens"})
+
+
+def _normalize_harness_payload(
+    harness: Mapping[str, Any] | Sequence[str] | str,
+) -> dict[str, Any]:
+    """Validate and normalize a CLI harness spec to match Platform ``RlHarnessSerializer``.
+
+    Platform accepts ONLY ``{names, max_calls, timeout_seconds, context_tokens}``
+    with ``extra="forbid"``.
+    """
+    if isinstance(harness, str):
+        names = [part.strip() for part in harness.split(",") if part.strip()]
+        if not names:
+            raise ValueError("harness names must be a non-empty list of strings")
+        return {"names": names}
+    if isinstance(harness, Mapping):
+        extra = set(harness.keys()) - _HARNESS_ALLOWED_KEYS
+        if extra:
+            raise ValueError(
+                f"unknown harness key(s) {sorted(extra)}; "
+                f"allowed keys are {sorted(_HARNESS_ALLOWED_KEYS)}"
+            )
+        raw_names = harness.get("names")
+        if (
+            not isinstance(raw_names, (list, tuple))
+            or not raw_names
+            or any(not isinstance(n, str) or not n.strip() for n in raw_names)
+        ):
+            raise ValueError("harness['names'] must be a non-empty list of harness names")
+        out: dict[str, Any] = {"names": [n.strip() for n in raw_names]}
+        for key in ("max_calls", "timeout_seconds", "context_tokens"):
+            if key in harness and harness[key] is not None:
+                val = harness[key]
+                if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                    raise ValueError(f"harness[{key!r}] must be a positive integer")
+                out[key] = val
+        return out
+    if isinstance(harness, Sequence):
+        return _normalize_legacy_harnesses(harness)
+    raise ValueError("harness must be a mapping matching {names, max_calls, timeout_seconds, context_tokens}")
+
+
+def _normalize_legacy_harnesses(
+    harnesses: Sequence[str | Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Convert a legacy list of harness names/mappings into a single Platform ``harness`` dict."""
+    if not harnesses:
+        raise ValueError("harnesses must be non-empty")
+    names: list[str] = []
+    options: dict[str, int] = {}
+    for item in harnesses:
+        if isinstance(item, str):
+            for part in item.split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in names:
+                    names.append(cleaned)
+        elif isinstance(item, Mapping):
+            allowed_legacy = _HARNESS_ALLOWED_KEYS | {"name"}
+            extra = set(item.keys()) - allowed_legacy
+            if extra:
+                raise ValueError(
+                    f"unknown harness key(s) {sorted(extra)}; "
+                    f"allowed keys are {sorted(_HARNESS_ALLOWED_KEYS)}"
+                )
+            if "names" in item:
+                raw_names = item["names"]
+                if not isinstance(raw_names, (list, tuple)) or not raw_names:
+                    raise ValueError("harness['names'] must be a non-empty list of strings")
+                for n in raw_names:
+                    if not isinstance(n, str) or not n.strip():
+                        raise ValueError("harness['names'] entries must be non-empty strings")
+                    if n.strip() not in names:
+                        names.append(n.strip())
+            elif "name" in item:
+                raw_name = item["name"]
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    raise ValueError("harness['name'] must be a non-empty string")
+                if raw_name.strip() not in names:
+                    names.append(raw_name.strip())
+            else:
+                raise ValueError("harness mapping must include 'names'")
+            for key in _HARNESS_INT_KEYS:
+                if key in item and item[key] is not None:
+                    val = item[key]
+                    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                        raise ValueError(f"harness[{key!r}] must be a positive integer")
+                    options[key] = val
+        else:
+            raise ValueError("harnesses entries must be strings or mappings")
+    if not names:
+        raise ValueError("harnesses must specify at least one harness name")
+    return _normalize_harness_payload({"names": names, **options})
+
+
 def start_run(
     environment: str,
     *,
@@ -1426,6 +1768,7 @@ def start_run(
     tasks: list[str] | None = None,
     trials: int = 1,
     parallelism: int | None = None,
+    harness: Mapping[str, Any] | None = None,
     release_digest: str | None = None,
     training_run: str | None = None,
     round: int | None = None,  # noqa: A002
@@ -1466,6 +1809,8 @@ def start_run(
         body["task_specs"] = list(tasks)
     if parallelism is not None:
         body["parallelism"] = parallelism
+    if harness is not None:
+        body["harness"] = _normalize_harness_payload(harness)
     if release_digest is not None:
         body["release_digest"] = release_digest
     client = _Patient(transport or RequestsTransport())
@@ -1828,7 +2173,10 @@ def start_evaluation(
     policy_api_key: str,
     policy_model: str | None = None,
     trials: int = 1,
+    harness: Mapping[str, Any] | None = None,
+    harnesses: Sequence[str | Mapping[str, Any]] | None = None,
     agent_prompt: str | None = None,
+    training_run: str | None = None,
     idempotency_key: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
@@ -1841,7 +2189,13 @@ def start_evaluation(
     ``policy_model``), or ``"hosted_agent"`` when it was trained through ``start_run``. Returns the
     evaluation (``evaluation_id``, ``state``); pass its id to ``wait_for_evaluation``. You get counts
     and a pass rate back, never a test task. Keep the model endpoint up until the state is
-    ``completed``."""
+    ``completed``. ``training_run`` names the labelled run this checkpoint came from, in either mode,
+    so the result shows on that run. A name the environment has no run for is refused
+    (``training_run_not_found``), and so is a run the mode does not fit
+    (``training_run_kind_mismatch``): ``policy_only`` fits a run of sessions, ``hosted_agent`` a run
+    started with ``start_run``."""
+    if harness is not None and harnesses is not None:
+        raise ValueError("pass either harness or harnesses, not both")
     policy: dict[str, Any] = {"base_url": policy_base_url, "api_key": policy_api_key}
     if policy_model is not None:
         policy["model"] = policy_model
@@ -1852,8 +2206,14 @@ def start_evaluation(
         "policy": policy,
         "trials": trials,
     }
+    if harness is not None:
+        body["harness"] = _normalize_harness_payload(harness)
+    elif harnesses is not None:
+        body["harness"] = _normalize_legacy_harnesses(harnesses)
     if agent_prompt is not None:
         body["agent_prompt"] = agent_prompt
+    if training_run is not None:
+        body["training_run"] = _validate_label_str("training_run", training_run)
     answer = _ask(
         "POST",
         "/evaluations",

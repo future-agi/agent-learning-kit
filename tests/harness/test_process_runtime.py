@@ -334,17 +334,8 @@ def test_a_datadir_copy_managed_engine_is_per_world_not_job_shared() -> None:
     assert plan.port_for("postgres", 1) == 15100
 
 
-def test_a_managed_engine_with_no_seed_entry_at_all_defaults_to_per_world() -> None:
-    """§2b: "per-world is the only safe default" when a managed engine has no `seed.stores`
-    entry — a shared engine one world reset could otherwise corrupt for the others.
-
-    T4, p5-round1-review: a REDIS capability with no store entry (§2c: implicitly `empty`, safe
-    with no `seed` block at all) rather than the old postgres one — a postgres capability with no
-    store entry is preflight-*invalid* (`seed_missing`), so the old fixture proved this branch on
-    a manifest that could never reach the provisioner for real. `postgres`'s own `seed.stores`
-    entry (`template_database`) is left in place, unrelated to the branch under test.
-    """
-    manifest = _manifest(
+def _manifest_with_storeless_redis() -> EnvironmentBundleV2:
+    return _manifest(
         lambda body: {
             **body,
             "processes": [
@@ -368,7 +359,10 @@ def test_a_managed_engine_with_no_seed_entry_at_all_defaults_to_per_world() -> N
             },
         }
     )
-    plan = pr.plan_ports(manifest, instances=2)
+
+
+def test_a_managed_engine_with_no_seed_entry_at_all_defaults_to_per_world() -> None:
+    plan = pr.plan_ports(_manifest_with_storeless_redis(), instances=2)
     assert not plan.is_job_shared("cache")
     assert plan.port_for("cache", 0) != plan.port_for("cache", 1)
 
@@ -6290,6 +6284,33 @@ def test_reset_world_terminates_only_per_world_handles(tmp_path: Path) -> None:
     )  # SqlSpy answers `SELECT 1` -> 1 by default (no `answers` override).
 
 
+def test_reset_stops_storeless_redis_before_replacing_it(tmp_path: Path) -> None:
+    manifest = _manifest_with_storeless_redis()
+    redis_handles: list[FakeHandle] = []
+
+    def runner(argv, **kwargs):
+        handle = FakeHandle()
+        if argv[0] == "redis-server":
+            assert not any(previous.is_running() for previous in redis_handles)
+            redis_handles.append(handle)
+        return handle
+
+    ctx = _spawn_context(manifest, bundle_dir=tmp_path, work_directory=tmp_path, runner=runner)
+    frozen = pr.freeze_baseline(manifest, bundle_digest=manifest.digest, context=ctx)
+    world = pr._clone_or_reset_world(
+        manifest, 0, context=ctx, baseline=frozen.build_output,
+        job_shared_handles=frozen.job_shared_handles, existing_handles={},
+    )
+    handles, healthy = pr.reset_world(
+        manifest, 0, context=ctx, baseline=frozen.build_output,
+        job_shared_handles=frozen.job_shared_handles, existing_handles=world.handles,
+        keep_processes=True,
+    )
+    assert healthy
+    assert redis_handles == [world.handles["cache"].handle, handles["cache"].handle]
+    assert handles["postgres"] is world.handles["postgres"]
+
+
 def test_reset_world_sentinel_failure_reports_unhealthy_without_raising(
     tmp_path: Path,
 ) -> None:
@@ -9174,18 +9195,72 @@ def _manifest_with_terminal_readiness(
     )
 
 
+@pytest.mark.parametrize("probe_result", [False, True])
+def test_standalone_control_exit_ends_readiness_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_result: bool
+) -> None:
+    manifest = _manifest_with_terminal_readiness(timeout_seconds=0.3)
+    source, bundle_dir = _provision_dirs(tmp_path)
+    probes: list[int] = []
+    poll = pr._poll_runtime_health
+    monkeypatch.setattr(
+        pr,
+        "_poll_runtime_health",
+        lambda *args, **kwargs: poll(
+            *args, **kwargs, clock=lambda: float(len(probes))
+        ),
+    )
+
+    def exit_during_readiness(**kwargs: Any) -> bool:
+        if kwargs["protocol"] is CapabilityProtocol.HTTP:
+            probes.append(1)
+            provider._world_handles[0]["agent"].handle.terminated = True
+            return probe_result
+        return True
+
+    provider = _sql_spy_provider(
+        prober=exit_during_readiness, secrets_path=tmp_path / "secrets.json"
+    )
+    [runtime] = asyncio.run(
+        provider.provision(
+            manifest,
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=1,
+            require_declared_user=False,
+        )
+    )
+    assert runtime.state is pr.RuntimeState.UNHEALTHY
+    assert probes == [1]
+    assert runtime.unhealthy_cause is FailureCause.AGENT_EXITED_BEFORE_READY
+
+
+@pytest.mark.parametrize(
+    "service, expected",
+    [
+        ("agent", FailureCause.AGENT_NOT_READY_IN_TIME),
+        ("tools-api", FailureCause.DEPENDENCY_NOT_READY_IN_TIME),
+    ],
+)
 def test_provision_promotion_exhausts_the_poll_and_returns_unhealthy_never_raises(
-    tmp_path: Path,
+    tmp_path: Path, service: str, expected: FailureCause
 ) -> None:
     """N2, p6-review-r2 (BLOCKER): exhaustion is a state DECISION, not a provisioning failure —
     `provision()` must return the world `UNHEALTHY`, never raise, when the declared probe never
     passes within its own timeout — pinned against the exact §2a "terminal process" shape N2
     itself names."""
     manifest = _manifest_with_terminal_readiness(timeout_seconds=0.05)
+    manifest.capabilities["control"] = manifest.capabilities["control"].model_copy(
+        update={"service": service}
+    )
     source, bundle_dir = _provision_dirs(tmp_path)
 
     def always_fails_http(**kwargs: Any) -> bool:
-        return kwargs.get("protocol") is not CapabilityProtocol.HTTP
+        return (
+            not provider._world_handles
+            or kwargs.get("protocol") is not CapabilityProtocol.HTTP
+        )
 
     provider = _sql_spy_provider(
         prober=always_fails_http,
@@ -9202,6 +9277,7 @@ def test_provision_promotion_exhausts_the_poll_and_returns_unhealthy_never_raise
         )
     )
     assert runtimes[0].state is pr.RuntimeState.UNHEALTHY
+    assert runtimes[0].unhealthy_cause is expected
 
 
 # --- N3, p6-review-r2 (MAJOR): a failed first provision() must not poison the provider -----------
@@ -10376,6 +10452,36 @@ def test_spawn_source_process_injects_sitecustomize_for_the_openai_agents_mark_a
     process = _source_process(
         environment={"ALK_OPENAI_AGENTS_CHAT_COMPLETIONS": "1"}
     ).model_copy(update={"run_command": [".venv/bin/python", "agent.py"]})
+    world_dir = tmp_path / "worlds" / "w0" / "svc"
+    pr.spawn_source_process(
+        process,
+        build_dir=build_dir,
+        world_dir=world_dir,
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={},
+        secret_purposes={},
+        runner=fake_runner,
+    )
+    assert captured["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(world_dir)
+    assert (world_dir / "sitecustomize.py").read_bytes() == _LIVEKIT_HOOK.read_bytes()
+
+
+def test_spawn_source_process_injects_sitecustomize_for_livekit_agent_name_alone(
+    tmp_path: Path,
+) -> None:
+    build_dir = tmp_path / "build" / "svc"
+    build_dir.mkdir(parents=True)
+    captured: dict[str, Any] = {}
+
+    def fake_runner(argv, *, cwd, env, log_path, user=None, group=None):
+        captured.update(argv=argv, env=env)
+        return FakeHandle()
+
+    process = _source_process(
+        environment={"LIVEKIT_AGENT_NAME": "agent-w{{WORLD_INDEX}}"}
+    ).model_copy(update={"run_command": [".venv/bin/python", "agent.py", "start"]})
     world_dir = tmp_path / "worlds" / "w0" / "svc"
     pr.spawn_source_process(
         process,
@@ -12613,7 +12719,12 @@ print(json.dumps({
 """
 
 
-def test_livekit_hook_and_mark_hook_share_one_file(tmp_path: Path) -> None:
+def test_livekit_hook_and_mark_hook_share_one_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc_tmp = tmp_path / "proc-tmp"
+    proc_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(proc_tmp))
     python = _interpreter_without_fi(tmp_path / "venv")
     site = _opentelemetry_only_site(tmp_path / "otel-site")
     # The repository's own `sitecustomize.py`, which our file shadows and so must hand on to.
@@ -14070,6 +14181,40 @@ def test_the_tool_trace_is_read_from_the_process_that_writes_it(tmp_path: Path, 
     assert "tool_spans_join" not in metadata
 
 
+def _traced_agent(body: dict[str, Any]) -> dict[str, Any]:
+    for process in body["processes"]:
+        if process["name"] == "agent":
+            process["environment"]["HARNESS_TOOL_TRACE"] = "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    return body
+
+
+@pytest.mark.parametrize("instances", [1, 2], ids=["one world", "after the conformance gate"])
+def test_the_reader_holds_the_token_of_the_agent_now_running(tmp_path: Path, instances: int) -> None:
+    source, bundle_dir = _provision_dirs(tmp_path)
+    provider = _sql_spy_provider()
+    runtimes = asyncio.run(
+        provider.provision(
+            _manifest(_traced_agent),
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=instances,
+            require_declared_user=False,
+        )
+    )
+
+    def running_token(runtime: Any) -> str:
+        return provider.agent_process(runtime).environment["ALK_HOOK_AUTH_TOKEN"]
+
+    assert len(runtimes) == instances
+    for runtime in runtimes:
+        started_with = running_token(runtime)
+        assert runtime.metadata["hook_auth_token"] == started_with
+        asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+        assert running_token(runtime) != started_with
+        assert runtime.metadata["hook_auth_token"] == running_token(runtime)
+
+
 def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_starts(tmp_path: Path) -> None:
     world_dir = tmp_path / "worlds" / "w0" / "svc"
     world_dir.mkdir(parents=True)
@@ -14284,13 +14429,13 @@ def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_no
         for one in tools_only_context.policy_relays.values():
             one.close()
 
-    # Non-OpenAI SDK secret claimed by SVC_AGENT fails fast with policy_unsupported_sdk.
+    # Unsupported SDK secret (Cohere) claimed by SVC_AGENT fails fast with policy_unsupported_sdk.
     bad_context = pr.SpawnContext(
         work_directory=tmp_path,
         port_plan=plan,
         credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
-        secret_values={"ANTHROPIC_API_KEY": "sk-ant-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
-        secret_purposes={"ANTHROPIC_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        secret_values={"COHERE_API_KEY": "sk-coh-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"COHERE_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
         policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
         runner=fake_runner,
         sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
@@ -14928,7 +15073,8 @@ def test_build_process_tree_classifies_npm_lockfile_and_python_version_failures(
             run=fake_uv_fail,
             require_declared_user=False,
         )
-    assert py_exc.value.code == "build_failed"
+    assert py_exc.value.code == "runtime_unsupported"
+    assert py_exc.value.domain is pr.FailureDomain.ENVIRONMENT
     assert py_exc.value.reason == FailureReason(
         code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
         owner=RepairOwner.SOURCE,
@@ -15226,3 +15372,827 @@ def test_bundle_origin_world_door_exit_and_timeout_report_infrastructure_not_com
         code=ReasonCode.DEPENDS_ON_TIMEOUT,
         owner=RepairOwner.INFRASTRUCTURE,
     )
+
+
+def test_spawn_world_remote_cua_starts_and_reuses_browser_without_svc_agent(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.browser_environment import SurfaceConfig
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+
+    def _no_agent(body: dict[str, Any]) -> dict[str, Any]:
+        body["runtime"]["control_service"] = None
+        body["processes"] = [p for p in body["processes"] if p["kind"] == "managed"]
+        body["capabilities"] = {
+            k: v
+            for k, v in body["capabilities"].items()
+            if v["service"] in {p["name"] for p in body["processes"]}
+        }
+        body["readiness"] = []
+        body["metadata"] = {"packaging": REMOTE_CUA_PACKAGING}
+        return body
+
+    manifest = _manifest(_no_agent)
+    created: list[Any] = []
+
+    class _FakeBrowserSession:
+        def __init__(self) -> None:
+            self.alive = True
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+    class _FakeKitBrowser:
+        def __init__(self) -> None:
+            self.started = 0
+            self.routes: dict[str, Any] = {}
+            self.browser_session = _FakeBrowserSession()
+
+        def set_routes(self, routes: dict[str, Any]) -> None:
+            self.routes = dict(routes)
+
+        def start(self) -> None:
+            self.started += 1
+
+        def environment(self) -> dict[str, str]:
+            return {"ALK_BROWSER_CDP_URL": "http://127.0.0.1:9222"}
+
+    def _make_browser(_world_index: int, _log: Any) -> _FakeKitBrowser:
+        inst = _FakeKitBrowser()
+        created.append(inst)
+        return inst
+
+    from dataclasses import replace as _replace
+
+    ctx = _replace(
+        _spawn_context(
+            manifest,
+            instances=1,
+            bundle_dir=tmp_path,
+            work_directory=tmp_path / "work",
+        ),
+        surface_config=SurfaceConfig(local_world=True),
+        needs_browser=True,
+        browser_factory=_make_browser,
+    )
+
+    pr.spawn_world(manifest, world_index=0, context=ctx)
+    assert 0 in ctx.browsers
+    assert len(created) == 1
+    assert created[0].started == 1
+
+    # keep_surface_alive=True reuses the live session without calling start() again.
+    pr.spawn_world(manifest, world_index=0, context=ctx, keep_surface_alive=True)
+    assert len(created) == 1
+    assert created[0].started == 1
+
+
+def test_spawn_world_remote_cua_starts_desktop_and_provider_connect_only_starts_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness.browser_environment import DesktopConfig, SurfaceConfig
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+
+    def _empty_manifest(packaging: str) -> EnvironmentBundleV2:
+        def _mutate(body: dict[str, Any]) -> dict[str, Any]:
+            body["runtime"]["control_service"] = None
+            body["processes"] = [p for p in body["processes"] if p["kind"] == "managed"]
+            body["capabilities"] = {
+                k: v
+                for k, v in body["capabilities"].items()
+                if v["service"] in {p["name"] for p in body["processes"]}
+            }
+            body["readiness"] = []
+            body["metadata"] = {"packaging": packaging}
+            return body
+
+        return _manifest(_mutate)
+
+    class _FakeProxy:
+        url = "http://127.0.0.1:18080"
+
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            self.routes: dict[str, Any] = {}
+
+        def set_routes(self, routes: dict[str, Any]) -> None:
+            self.routes = dict(routes)
+
+        def close(self) -> None:
+            return None
+
+    class _FakeDesktop:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            self.started = 0
+            self.browser = None
+
+        def start(self) -> None:
+            self.started += 1
+
+        def environment(self) -> dict[str, str]:
+            return {"DISPLAY": ":99"}
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("fi.alk.harness.kit_browser.BrowserProxy", _FakeProxy)
+    monkeypatch.setattr("fi.alk.harness.desktop_door.DesktopSession", _FakeDesktop)
+    monkeypatch.setattr(
+        "fi.alk.harness.adopted_browser_shim.shim_enabled_by_env", lambda: False
+    )
+
+    from dataclasses import replace as _replace
+
+    desktop_manifest = _empty_manifest(REMOTE_CUA_PACKAGING)
+    desktop_ctx = _replace(
+        _spawn_context(
+            desktop_manifest,
+            instances=1,
+            bundle_dir=tmp_path,
+            work_directory=tmp_path / "work-desk",
+        ),
+        surface_config=SurfaceConfig(
+            local_world=True,
+            desktop=DesktopConfig(enabled=True, width=1280, height=800),
+        ),
+    )
+    pr.spawn_world(desktop_manifest, world_index=0, context=desktop_ctx)
+    assert 0 in desktop_ctx.desktops
+    assert desktop_ctx.desktops[0].started == 1
+
+    # provider_connect_only still starts neither browser nor desktop.
+    provider_manifest = _empty_manifest("provider_connect_only")
+    provider_ctx = _replace(
+        _spawn_context(
+            provider_manifest,
+            instances=1,
+            bundle_dir=tmp_path,
+            work_directory=tmp_path / "work-prov",
+        ),
+        surface_config=SurfaceConfig(
+            local_world=True,
+            desktop=DesktopConfig(enabled=True, width=1280, height=800),
+        ),
+    )
+    pr.spawn_world(provider_manifest, world_index=0, context=provider_ctx)
+    assert provider_ctx.browsers == {}
+    assert provider_ctx.desktops == {}
+
+
+def test_clone_or_reset_world_in_place_restores_remote_cua_surface(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace as _replace
+
+    from fi.alk.harness.browser_environment import SurfaceConfig
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+
+    def _no_agent(body: dict[str, Any]) -> dict[str, Any]:
+        body["runtime"]["control_service"] = None
+        body["processes"] = [p for p in body["processes"] if p["kind"] == "managed"]
+        body["capabilities"] = {
+            k: v
+            for k, v in body["capabilities"].items()
+            if v["service"] in {p["name"] for p in body["processes"]}
+        }
+        body["readiness"] = []
+        body["metadata"] = {"packaging": REMOTE_CUA_PACKAGING}
+        return body
+
+    manifest = _manifest(_no_agent)
+
+    class _FakeBrowserNoLiveReset:
+        def __init__(self) -> None:
+            self.starts = 0
+            self.stops = 0
+            self.browser_session = None
+
+        def set_routes(self, _routes: dict[str, Any]) -> None:
+            return None
+
+        def start(self) -> None:
+            self.starts += 1
+
+        def stop(self) -> None:
+            self.stops += 1
+
+        def environment(self) -> dict[str, str]:
+            return {"ALK_BROWSER_CDP_URL": "http://127.0.0.1:9222"}
+
+    browser = _FakeBrowserNoLiveReset()
+    base_ctx = _spawn_context(
+        manifest,
+        instances=1,
+        bundle_dir=tmp_path,
+        work_directory=tmp_path / "work",
+    )
+    job_shared_plan = _replace(
+        base_ctx.port_plan,
+        job_shared=frozenset(p.name for p in manifest.processes),
+    )
+    ctx = _replace(
+        base_ctx,
+        port_plan=job_shared_plan,
+        surface_config=SurfaceConfig(local_world=True),
+        needs_browser=True,
+        browser_factory=lambda _wi, _log: browser,
+    )
+    # Initial spawn starts the browser once.
+    initial = pr.spawn_world(manifest, world_index=0, context=ctx)
+    assert browser.starts == 1
+    assert browser.stops == 0
+
+    baseline = pr.BuildOutput(
+        bundle_digest=manifest.digest,
+        stores=[
+            pr.StoreBaselineRecord(
+                capability=manifest.seed.stores[0].capability,
+                process_name=manifest.processes[0].name,
+                engine=manifest.processes[0].engine,
+                strategy=manifest.seed.stores[0].baseline.strategy,
+                inputs_digest=manifest.seed.stores[0].baseline.inputs_digest,
+                baseline_reference="tpl_base",
+                row_counts={},
+            ),
+        ],
+        conformance=True,
+    )
+    # In-place reset stops a non-live-reset browser, then respawn via spawn_world restarts it.
+    pr._clone_or_reset_world(
+        manifest,
+        world_index=0,
+        context=ctx,
+        baseline=baseline,
+        job_shared_handles=initial.handles,
+        existing_handles=initial.handles,
+        keep_processes=True,
+    )
+    assert browser.stops == 1
+    assert browser.starts == 2
+    assert ctx.browsers[0] is browser
+
+
+def test_read_job_document_unifies_missing_valid_and_malformed_job_json(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fi.alk.harness.process_runtime import (
+        ProcessRuntimeError,
+        _read_customer_code_environment,
+        _read_job_document,
+        _read_job_id,
+        _read_job_metadata,
+        _read_job_secret_purposes,
+    )
+
+    # 1. Missing job.json: local/test lane returns None and keeps defaults working.
+    assert _read_job_document(tmp_path) is None
+    assert _read_job_document(tmp_path, strict=True) is None
+    assert _read_job_metadata(tmp_path) == {}
+    assert _read_customer_code_environment(tmp_path) == {}
+    assert _read_job_id(tmp_path).startswith("local-")
+
+    # 2. Malformed JSON: non-strict logs debug (no warning) & returns None; strict raises typed error.
+    (tmp_path / "job.json").write_text("{not valid json", encoding="utf-8")
+    with caplog.at_level("DEBUG"):
+        assert _read_job_document(tmp_path) is None
+    assert any("job.json" in rec.message and rec.levelname == "DEBUG" for rec in caplog.records)
+    assert not any(rec.levelname == "WARNING" for rec in caplog.records)
+    with pytest.raises(ProcessRuntimeError, match="unreadable or not valid JSON"):
+        _read_job_document(tmp_path, strict=True)
+    with pytest.raises(ProcessRuntimeError, match="unreadable or not valid JSON"):
+        _read_job_secret_purposes(tmp_path)
+
+    # 3. Non-object JSON: non-strict returns None; strict raises typed error.
+    (tmp_path / "job.json").write_text("[]", encoding="utf-8")
+    assert _read_job_document(tmp_path) is None
+    with pytest.raises(ProcessRuntimeError, match="expected a JSON object"):
+        _read_job_document(tmp_path, strict=True)
+
+    # 4. Valid job.json: all readers read consistently from the same document.
+    (tmp_path / "job.json").write_text(
+        json.dumps(
+            {
+                "job_id": "job-42",
+                "metadata": {"customer_code_environment": {"FI_MARK": "1"}},
+                "agent": {"secret_refs": {"OPENAI_API_KEY": {"purpose": "agent_runtime"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    doc = _read_job_document(tmp_path, strict=True)
+    assert isinstance(doc, dict)
+    assert _read_job_id(tmp_path) == "job-42"
+    assert _read_job_metadata(tmp_path) == {"customer_code_environment": {"FI_MARK": "1"}}
+    assert _read_customer_code_environment(tmp_path) == {"FI_MARK": "1"}
+    assert _read_job_secret_purposes(tmp_path) == {"OPENAI_API_KEY": "agent_runtime"}
+
+
+def test_relocate_runtime_files_rewrites_links_and_launchers_by_descriptor(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.runtime_files import relocate_runtime_files
+    from fi.alk.harness.user_files import copy_tree
+
+    build = tmp_path / "build"
+    scripts = build / ".venv" / "bin"
+    site = build / ".venv" / "lib" / "site-packages"
+    scripts.mkdir(parents=True)
+    site.mkdir(parents=True)
+    resolved_build = str(build.resolve())
+    (scripts / "serve").write_text(f"#!{resolved_build}/.venv/bin/python\n")
+    (scripts / "python").symlink_to("/usr/bin/python3")
+    (site / "app.pth").write_text(f"{resolved_build}/src\n")
+    (site / "__editable___app_1_finder.py").write_text(
+        f"ROOT = {resolved_build!r}\n"
+    )
+    (build / "launch").symlink_to(f"{resolved_build}/.venv/bin/serve")
+    (build / "external").symlink_to("/usr/bin/env")
+
+    runtime = tmp_path / "world-0"
+    copy_tree(build, runtime, ignore=frozenset())
+    relocate_runtime_files(build, runtime)
+
+    resolved_runtime = str(runtime.resolve())
+    assert (runtime / ".venv" / "bin" / "serve").read_text() == (
+        f"#!{resolved_runtime}/.venv/bin/python\n"
+    )
+    assert (runtime / ".venv" / "lib" / "site-packages" / "app.pth").read_text() == (
+        f"{resolved_runtime}/src\n"
+    )
+    finder_text = (
+        runtime / ".venv" / "lib" / "site-packages" / "__editable___app_1_finder.py"
+    ).read_text()
+    assert finder_text == f"ROOT = {resolved_runtime!r}\n"
+    assert os.readlink(runtime / "launch") == f"{resolved_runtime}/.venv/bin/serve"
+    assert os.readlink(runtime / "external") == "/usr/bin/env"
+    assert (scripts / "serve").read_text() == f"#!{resolved_build}/.venv/bin/python\n"
+
+
+def test_relocate_runtime_files_refuses_symlinked_root_and_skips_dir_symlinks(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.runtime_files import relocate_runtime_files
+
+    build = tmp_path / "build"
+    build.mkdir()
+    outside = tmp_path / "outside"
+    outside_bin = outside / "bin"
+    outside_bin.mkdir(parents=True)
+    outside_script = outside_bin / "tool"
+    original = f"#!{build.resolve()}/python\n"
+    outside_script.write_text(original)
+
+    runtime_link = tmp_path / "runtime-link"
+    runtime_link.symlink_to(outside)
+    with pytest.raises(OSError):
+        relocate_runtime_files(build, runtime_link)
+    assert outside_script.read_text() == original
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "linked_dir").symlink_to(outside)
+    relocate_runtime_files(build, runtime)
+    assert outside_script.read_text() == original
+    assert os.readlink(runtime / "linked_dir") == str(outside)
+
+
+def test_relocate_runtime_files_refuses_hard_linked_candidate_files(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.runtime_files import relocate_runtime_files
+
+    build = tmp_path / "build"
+    build.mkdir()
+    outside_target = tmp_path / "outside_launcher"
+    original = f"#!{build.resolve()}/python\n"
+    outside_target.write_text(original)
+
+    runtime = tmp_path / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    os.link(outside_target, runtime / "bin" / "serve")
+
+    with pytest.raises(OSError):
+        relocate_runtime_files(build, runtime)
+    assert outside_target.read_text() == original
+
+
+@pytest.mark.parametrize(
+    "log_line",
+    [
+        "psycopg.errors.InsufficientPrivilege: permission denied for schema public\n",
+        "ERROR:  permission denied for schema public (CREATE TABLE IF NOT EXISTS)\n",
+        "pg error: CREATE TABLE IF NOT EXISTS items (SQLSTATE 42501)\n",
+        "psycopg error: pgcode='42501' on ALTER TABLE orders ADD COLUMN x INT\n",
+    ],
+)
+def test_tools_api_exit_with_schema_change_error_sets_environment_cause(
+    log_line: str,
+) -> None:
+    manifest = _manifest()
+    plan = pr.plan_ports(manifest, instances=1)
+    handle = FakeHandle(log_line)
+    handle.terminated = True
+    spawned = pr.SpawnedWorldProcess("tools-api", handle, 15001, 0)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned,
+            prober=lambda **kwargs: False,
+            sleep=lambda _: None,
+        )
+
+    assert excinfo.value.code == "spawn_failed"
+    assert excinfo.value.domain is FailureDomain.ENVIRONMENT
+    assert excinfo.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    assert excinfo.value.reason is None
+
+
+def test_tools_api_timeout_with_sqlstate_42501_sets_environment_cause() -> None:
+    manifest = _manifest()
+    plan = pr.plan_ports(manifest, instances=1)
+    handle = FakeHandle("ERROR: permission denied for schema public\n")
+    spawned = pr.SpawnedWorldProcess("tools-api", handle, 15001, 0)
+    ticks = {"t": 0.0}
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned,
+            prober=lambda **kwargs: False,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+
+    assert excinfo.value.code == "depends_on_timeout"
+    assert excinfo.value.domain is FailureDomain.ENVIRONMENT
+    assert excinfo.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    assert excinfo.value.reason is None
+
+
+def test_started_check_exit_and_timeout_classify_schema_change_error() -> None:
+    def _with_started_check(body: dict[str, Any]) -> dict[str, Any]:
+        body["capabilities"].pop("tools", None)
+        body["readiness"] = []
+        for proc in body["processes"]:
+            if proc["name"] == "tools-api":
+                proc["started_check"] = {"log_marker": "READY", "timeout_seconds": 5}
+        return body
+
+    manifest = _manifest(_with_started_check)
+    plan = pr.plan_ports(manifest, instances=1)
+
+    exited_handle = FakeHandle(
+        "ERROR: SQLSTATE 42501 on CREATE TABLE IF NOT EXISTS items\n"
+    )
+    exited_handle.terminated = True
+    spawned_exit = pr.SpawnedWorldProcess("tools-api", exited_handle, 15001, 0)
+    with pytest.raises(pr.ProcessRuntimeError) as exit_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned_exit,
+            sleep=lambda _: None,
+        )
+    assert exit_exc.value.domain is FailureDomain.ENVIRONMENT
+    assert exit_exc.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    assert exit_exc.value.reason is None
+
+    stalled_handle = FakeHandle("ERROR: permission denied for schema public\n")
+    spawned_stall = pr.SpawnedWorldProcess("tools-api", stalled_handle, 15001, 0)
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as stall_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned_stall,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert stall_exc.value.domain is FailureDomain.ENVIRONMENT
+    assert stall_exc.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    assert stall_exc.value.reason is None
+
+
+def test_poll_runtime_health_schema_error_scoping_and_reset_offsets() -> None:
+    manifest = _manifest()
+    runtime = pr.EnvironmentRuntime(
+        runtime_id="rt-schema",
+        world_index=0,
+        bundle_digest="abc1234",
+        state=pr.RuntimeState.PREPARING,
+        endpoints={
+            "tools": pr.RuntimeEndpoint(
+                capability="tools",
+                protocol="http",
+                address="http://127.0.0.1:15001",
+            )
+        },
+    )
+    dead_tools = FakeHandle("ERROR: permission denied for schema public\n")
+    dead_tools.terminated = True
+    live_agent = FakeHandle("")
+    slept: list[float] = []
+
+    healthy = pr._poll_runtime_health(
+        manifest,
+        runtime,
+        prober=lambda **kwargs: False,
+        control_handle=live_agent,
+        handles={"tools-api": dead_tools, "agent": live_agent},
+        clock=lambda: 0.0,
+        sleep=slept.append,
+    )
+    assert healthy is False
+    assert slept == []
+    assert runtime.unhealthy_cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+    # A still-running sibling with a 42501 line must not override control exit.
+    sibling_tools = FakeHandle("SQLSTATE 42501 from earlier query\n")
+    dead_agent = FakeHandle("Agent crashed with unrelated error\n")
+    dead_agent.terminated = True
+    healthy_exit = pr._poll_runtime_health(
+        manifest,
+        runtime,
+        prober=lambda **kwargs: False,
+        control_handle=dead_agent,
+        handles={"tools-api": sibling_tools, "agent": dead_agent},
+        clock=lambda: 0.0,
+        sleep=lambda _: None,
+    )
+    assert healthy_exit is False
+    assert runtime.unhealthy_cause is FailureCause.AGENT_EXITED_BEFORE_READY
+
+    # Output written before an in-place reset offset must not classify as 42501.
+    stale_line = "ERROR: permission denied for schema public\n"
+    kept_tools = FakeHandle(stale_line + "still starting\n")
+    ticks = {"t": 0.0}
+    healthy_reset = pr._poll_runtime_health(
+        manifest,
+        runtime,
+        prober=lambda **kwargs: False,
+        control_handle=live_agent,
+        handles={"tools-api": kept_tools, "agent": live_agent},
+        output_offsets={"tools-api": (kept_tools, len(stale_line))},
+        clock=lambda: ticks["t"],
+        sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+    )
+    assert healthy_reset is False
+    assert runtime.unhealthy_cause is FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+
+    # A respawned handle with a new (truncated) log ignores the old handle's offset.
+    respawned_tools = FakeHandle("ERROR: permission denied for schema public\n")
+    respawned_tools.terminated = True
+    healthy_respawn = pr._poll_runtime_health(
+        manifest,
+        runtime,
+        prober=lambda **kwargs: False,
+        control_handle=live_agent,
+        handles={"tools-api": respawned_tools, "agent": live_agent},
+        output_offsets={"tools-api": (kept_tools, len(stale_line) + 100)},
+        clock=lambda: 0.0,
+        sleep=lambda _: None,
+    )
+    assert healthy_respawn is False
+    assert runtime.unhealthy_cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+    # wait_for_dependency also honors the since-reset offset on kept handles.
+    plan = pr.plan_ports(manifest, instances=1)
+    spawned_kept = pr.SpawnedWorldProcess("tools-api", kept_tools, 15001, 0)
+    dep_ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as dep_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned_kept,
+            prober=lambda **kwargs: False,
+            output_offset=(kept_tools, len(stale_line)),
+            clock=lambda: dep_ticks["t"],
+            sleep=lambda s: dep_ticks.__setitem__("t", dep_ticks["t"] + s),
+        )
+    assert dep_exc.value.cause is FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+
+
+@pytest.mark.parametrize(
+    "benign_log",
+    [
+        "Error: order 42501 not found\n",
+        "FATAL: [worker pid 42501] crashed\n",
+        "Server failed binding to port 42501\n",
+        "ERROR: permission denied for table orders (SQLSTATE 42501)\n",
+        "ERROR: permission denied for database world_db (SQLSTATE 42501)\n",
+        "INFO: schema check saw CREATE TABLE orders\n"
+        "ERROR: permission denied for table orders (SQLSTATE 42501)\n",
+        "error: { code: '42501' }\n",
+    ],
+)
+def test_non_schema_42501_or_table_denials_are_not_misclassified(
+    benign_log: str,
+) -> None:
+    manifest = _manifest()
+    plan = pr.plan_ports(manifest, instances=1)
+    handle = FakeHandle(benign_log)
+    handle.terminated = True
+    spawned = pr.SpawnedWorldProcess("tools-api", handle, 15001, 0)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned,
+            prober=lambda **kwargs: False,
+            sleep=lambda _: None,
+        )
+    assert excinfo.value.cause is not FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+
+def test_non_postgres_bundle_does_not_classify_schema_change_cause() -> None:
+    def _drop_postgres(body: dict[str, Any]) -> dict[str, Any]:
+        body["processes"] = [p for p in body["processes"] if p["name"] != "postgres"]
+        for proc in body["processes"]:
+            proc["depends_on"] = [d for d in proc["depends_on"] if d != "postgres"]
+            proc["environment"].pop("DATABASE_URL", None)
+        body["capabilities"].pop("database", None)
+        body["seed"]["stores"] = []
+        return body
+
+    manifest = _manifest(_drop_postgres)
+    plan = pr.plan_ports(manifest, instances=1)
+    handle = FakeHandle("ERROR: permission denied for schema public\n")
+    handle.terminated = True
+    spawned = pr.SpawnedWorldProcess("tools-api", handle, 15001, 0)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned,
+            prober=lambda **kwargs: False,
+            sleep=lambda _: None,
+        )
+    assert excinfo.value.cause is not FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+
+def test_scheduler_health_poll_abort_and_fault_do_not_retry_schema_change() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import hosted_scheduler as hs
+    from fi.alk.harness.job import HarnessFailure, HarnessStage
+
+    exc = hs.NoWorldsAvailable(
+        "1/1 worlds unhealthy",
+        cause=FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED,
+    )
+    failure = hs._abort_from_no_worlds(exc)
+    assert failure.domain == FailureDomain.ENVIRONMENT.value
+    assert failure.code == "spawn_failed"
+    assert failure.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+    scheduler = hs.HostedScheduler.__new__(hs.HostedScheduler)
+    scenario = SimpleNamespace(scenario_key="s1", scenario_id="id-1")
+    outcome = scheduler._fault(
+        scenario,  # type: ignore[arg-type]
+        world_index=0,
+        attempt=1,
+        failure=failure,
+        sub_goals=(),
+    )
+    assert isinstance(outcome, hs.ResultReceipt)
+    assert outcome.failure is failure
+
+    hf = HarnessFailure(
+        domain=FailureDomain.ENVIRONMENT,
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        code="spawn_failed",
+        message="service schema change refused",
+        retryable=False,
+        cause=FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED,
+    )
+    dumped = hf.model_dump(mode="json")
+    assert dumped["cause"] == "service_schema_change_refused"
+    assert "42501" not in dumped["cause"]
+
+
+@pytest.mark.parametrize(
+    "ddl_error_log",
+    [
+        "ERROR: must be owner of table orders (SQLSTATE 42501)\n",
+        "ERROR: must be owner of index idx_orders_created\n",
+        "ERROR: must be owner of materialized view mv_orders\n",
+        'ERROR: permission denied to create extension "pgcrypto"\n',
+    ],
+)
+def test_owner_and_extension_ddl_denials_classify_as_schema_change(
+    ddl_error_log: str,
+) -> None:
+    manifest = _manifest()
+    plan = pr.plan_ports(manifest, instances=1)
+    handle = FakeHandle(ddl_error_log)
+    handle.terminated = True
+    spawned = pr.SpawnedWorldProcess("tools-api", handle, 15001, 0)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned,
+            prober=lambda **kwargs: False,
+            sleep=lambda _: None,
+        )
+    assert excinfo.value.domain is FailureDomain.ENVIRONMENT
+    assert excinfo.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+
+def test_reset_sync_plumbs_kept_handle_offsets_to_poll_runtime_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    manifest = _manifest()
+    stale_line = "ERROR: permission denied for schema public\n"
+    kept_tools = FakeHandle(stale_line)
+    live_agent = FakeHandle("")
+    spawned_tools = pr.SpawnedWorldProcess("tools-api", kept_tools, 15001, 0)
+    spawned_agent = pr.SpawnedWorldProcess("agent", live_agent, 15002, 0)
+
+    runtime = pr.EnvironmentRuntime(
+        runtime_id="rt-reset-offset",
+        world_index=0,
+        bundle_digest="abc1234",
+        state=pr.RuntimeState.READY,
+        endpoints={},
+    )
+
+    mgr = pr.ProcessRuntimeProvider.__new__(pr.ProcessRuntimeProvider)
+    mgr._manifest = manifest
+    mgr._context = SimpleNamespace(
+        egress_proxies={},
+        site_keys={},
+        prober=None,
+        browsers={},
+        desktops={},
+    )
+    mgr._build_output = SimpleNamespace(bundle_digest="abc1234")
+    mgr._job_shared_handles = {}
+    mgr._world_handles = {
+        0: {"tools-api": spawned_tools, "agent": spawned_agent},
+    }
+    mgr._runtimes = {0: runtime}
+    mgr._provider_receipts = {}
+
+    captured: dict[str, Any] = {}
+
+    def _fake_reset_world(
+        _manifest,
+        _world_index: int,
+        *,
+        existing_handles: Any,
+        keep_processes: bool = False,
+        **_kwargs: Any,
+    ):
+        captured["keep_processes"] = keep_processes
+        return dict(existing_handles), True
+
+    def _fake_poll_health(
+        _manifest,
+        _runtime,
+        *,
+        output_offsets: Any = None,
+        **_kwargs: Any,
+    ) -> bool:
+        captured["output_offsets"] = output_offsets
+        return True
+
+    monkeypatch.setattr(pr, "reset_world", _fake_reset_world)
+    monkeypatch.setattr(pr, "reset_world_surface", lambda *_a, **_k: None)
+    monkeypatch.setattr(pr, "_poll_runtime_health", _fake_poll_health)
+    monkeypatch.setattr(
+        mgr, "_ensure_job_shared_handles_alive", lambda **_k: None
+    )
+    monkeypatch.setattr(mgr, "_agent_log_path_for", lambda _w, _h: None)
+    monkeypatch.setattr(mgr, "_control_handle_for", lambda _w: live_agent)
+    monkeypatch.setattr(mgr, "_provider_spec", lambda: None)
+    monkeypatch.setattr(mgr, "_provider_import_spec", lambda: None)
+
+    mgr._reset_sync(runtime, keep_processes=True)
+    assert captured["keep_processes"] is True
+    assert captured["output_offsets"]["tools-api"] == (kept_tools, len(stale_line))
+    assert captured["output_offsets"]["agent"] == (live_agent, 0)
+    assert runtime.state is pr.RuntimeState.READY

@@ -229,6 +229,8 @@ def read_module(
     undecoded: list[bytes] | None = None,
     escapes: EscapeBudget | None = None,
     also: list[str] | None = None,
+    *,
+    unread: list[Path] | None = None,
 ) -> str | None:
     """The file as text, or None: not a regular file, larger than ``limit`` bytes, not readable
     in the encoding its coding line or byte-order mark names (UTF-8 without one), or, given
@@ -244,20 +246,29 @@ def read_module(
     there, for the caller to read on its own: joined to the first, one text's syntax error would
     sink the other.
     """
+    def _mark_unread() -> None:
+        if unread is not None:
+            unread.append(path)
+
     try:
         # A link can name a device or a pipe, which reads without end.
         if not path.is_file():
+            _mark_unread()
             return None
         with path.open("rb") as handle:
             raw = handle.read(limit + 1)
     except (OSError, ValueError):
+        _mark_unread()
         return None
     if len(raw) > limit:
+        _mark_unread()
         return None
     coding = _coding(raw)
+    escapes_before = escapes.left if escapes is not None else 0
     taken, text, other = _decoded_readings(raw, coding, escapes)
     if taken:
         if text is None:
+            _mark_unread()
             return None
         readings = [text] if other is None else [text, other]
         # The bytes too, as for any other file: the parser folds a fullwidth name the text spells
@@ -272,21 +283,26 @@ def read_module(
         if other is not None and also is not None:
             also.append(other)
         return text
+    if escapes is not None and escapes.left < 0 and escapes.left < escapes_before:
+        _mark_unread()
     # A literal match: a name spelled in other characters that Python folds to the same one,
     # such as a fullwidth `ｐlaywright`, isn't found.
     if needles and not any(needle in raw for needle in needles):
         return None
     if coding is None:
+        _mark_unread()
         return None
     encoding, info = coding
     if info.name in _UNREAD_CODECS:
         if undecoded is not None:
             undecoded.append(raw)
+        _mark_unread()
         return None
     try:
         # A codec such as rot13 or base64 isn't a text encoding, so decode refuses it.
         return raw.decode(encoding)
     except (UnicodeError, LookupError):
+        _mark_unread()
         return None
 
 

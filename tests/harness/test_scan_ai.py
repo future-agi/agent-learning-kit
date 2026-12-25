@@ -1090,3 +1090,32 @@ def test_a_tool_fault_logs_the_workers_own_error(tmp_path, monkeypatch, caplog):
     assert said == scan_ai._FAILED
     assert "a tool call failed" in caplog.text
     assert "KeyError" in caplog.text and "a fault in the glob worker" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status", "errors", "expected_retryable", "expected_kind"),
+    [
+        (401, ["provider_UNAUTHENTICATED: missing credential"], False, "auth"),
+        (403, ["PERMISSION_DENIED"], False, "auth"),
+        (403, ["Request is prohibited by organization policy"], False, "auth"),
+        (500, ["upstream safety gateway timeout"], True, "unknown"),
+        (402, ["billing limit exceeded"], False, "quota"),
+        (429, ["RESOURCE_EXHAUSTED"], True, "quota"),
+        (400, ["invalid model argument"], False, "bad_request"),
+        (400, ["blocked by safety content_filter"], False, "policy_refusal"),
+        (451, ["policy restriction"], False, "policy_refusal"),
+        (500, ["internal server error"], True, "unknown"),
+    ],
+)
+def test_model_error_classifies_error_kind_without_leaking_provider_text(
+    tmp_path, monkeypatch, quick, status, errors, expected_retryable, expected_kind
+):
+    backend = _Backend(
+        _done(outcome="failed", is_error=True, api_error_status=status, errors=errors)
+    )
+    outcome = _scan(monkeypatch, _repo(tmp_path), backend)
+    assert outcome.kind == "model_error"
+    assert outcome.retryable is expected_retryable
+    assert outcome.error_kind == expected_kind
+    for raw in errors:
+        assert raw not in outcome.message

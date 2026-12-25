@@ -46,6 +46,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 if __package__:
@@ -357,7 +358,6 @@ def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = 
     Arguments the function, or its framework's schema, will not take are the caller's mistake, refused as
     `invalid_input` before the tool runs; whatever the tool's own body raises is its own outcome."""
     import inspect
-    from types import SimpleNamespace
 
     arguments = dict(args)
     # A handler naming the tool's own `invoke` (a factory-built toolkit tool) means the tool.
@@ -742,7 +742,6 @@ def _userdata_type(kind: type) -> type | None:
 def _new_userdata(kind: type | None) -> Any:
     """A fresh userdata: of no declared type a bag the tools fill; else the type built with no arguments, or by a
     zero-argument function of its module that returns one."""
-    from types import SimpleNamespace
 
     if kind is None:
         return SimpleNamespace()
@@ -828,6 +827,7 @@ class AuthoredOutcome:
     ok: bool
     said: str = ""
     broken: bool = False
+    unmeasured: str = ""
 
 
 _ID_NOISE = re.compile(r"[\s\-_.:/#]")
@@ -870,11 +870,11 @@ def _digit_splits(value: str) -> set[int]:
     return splits
 
 
-# A number as text: an optional sign, a currency (a symbol, a code or a word, before or after), thousands commas, a
-# fraction. A leading zero (`007`) is an identifier's, never a number's.
+# A leading zero (`007`) is an identifier's, never a bare number's.
 _NUMBER_TEXT = re.compile(
-    r"^(?P<sign>[-+]?)(?P<before>US\$|[$€£₹]|[A-Za-z]{3}(?=\s?\d))?\s?"
-    r"(?P<digits>(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?)\s?(?P<after>[A-Za-z]+\.?)?$"
+    r"(?P<sign>[-+]?)(?:(?P<before>US\$|[$€£₹]|[A-Za-z]{3})(?P<currency_sign>[-+]?))?\s*"
+    r"(?P<digits>(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?|\.\d+)"
+    r"\s*(?P<after>%|[A-Za-z]+\.?)?"
 )
 # A currency symbol and the ISO 4217 code it stands for; any other currency is written as its code.
 _CURRENCIES = {"$": "USD", "us$": "USD", "€": "EUR", "£": "GBP", "₹": "INR"}
@@ -889,27 +889,31 @@ _CURRENCY_CODES = frozenset(
 )
 
 
-def _number(value: Any) -> tuple[str, decimal.Decimal] | None:
-    """A number and the currency it is written in ("" for none), by symbol or ISO code: `$89` and `89 USD` are one
-    currency. A word after the number (`89 dollars`, `89 items`) makes it something other than an amount."""
+@dataclass(frozen=True)
+class _Amount:
+    value: decimal.Decimal
+    currency: str = ""
+    unit: str = ""
+
+
+def _number(value: Any) -> _Amount | None:
+    """Read a quantity with a normalized unit and an ISO currency code."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float, decimal.Decimal)):
-        return "", decimal.Decimal(str(value))
-    found = _NUMBER_TEXT.match(value.strip()) if isinstance(value, str) else None
-    if not found or (found["before"] and found["after"]):
+        return _Amount(decimal.Decimal(str(value)))
+    found = _NUMBER_TEXT.fullmatch(value.strip()) if isinstance(value, str) else None
+    if not found or (found["sign"] and found["currency_sign"]):
         return None
-    marker = found["before"] or found["after"] or ""
+    sign = found["sign"] or found["currency_sign"] or ""
+    marker, unit = found["before"] or "", found["after"] or ""
+    if not marker and unit.upper() in _CURRENCY_CODES:
+        marker, unit = unit, ""
+    unit = unit.rstrip(".").casefold()
     currency = _CURRENCIES.get(marker.casefold(), marker.upper())
     if currency and currency not in _CURRENCY_CODES:
         return None
-    return currency, decimal.Decimal(found["sign"] + found["digits"].replace(",", ""))
-
-
-def _same_amount(mine: tuple[str, decimal.Decimal], theirs: tuple[str, decimal.Decimal]) -> bool:
-    """One amount: the same number, and never two different currencies. A bare number matches an amount in one
-    currency, since the world often holds the number and the person says the currency."""
-    return mine[1] == theirs[1] and (not mine[0] or not theirs[0] or mine[0] == theirs[0])
+    return _Amount(decimal.Decimal(sign + found["digits"].replace(",", "")), currency, unit)
 
 
 def _iso(value: Any) -> datetime.date | datetime.time | datetime.datetime | None:
@@ -926,10 +930,10 @@ def _iso(value: Any) -> datetime.date | datetime.time | datetime.datetime | None
 
 def same_value(first: Any, second: Any) -> bool:
     """Whether two values are the same value however they were written: a number by its value (`89`, `89.0`,
-    `"$89.00"`, `"89 USD"`; two different currencies never match), an ISO 8601 date or time by its value
-    (`14:00` and `14:00:00`), and any other text as `same_id` reads it (case and separators ignored). A date said in
-    words is compared as text: write the reference in the form the world holds. Lists and objects compare item by
-    item.
+    `"$89.00"`, `"89 USD"`; two different currencies never match), a quantity by its number and unit (`2.50%` and
+    `2.5%`), an ISO 8601 date or time by its value (`14:00` and `14:00:00`), and any other text as `same_id`
+    reads it (case and separators ignored). A date said in words is compared as text: write the reference in the
+    form the world holds. Lists and objects compare item by item.
 
     It never makes two different values the same: another number, moment or id is still different."""
     if first is None or second is None:
@@ -950,16 +954,23 @@ def same_value(first: Any, second: Any) -> bool:
             and len(first) == len(second)
             and all(same_value(one, two) for one, two in zip(first, second))
         )
-    amounts = _number(first), _number(second)
-    if amounts[0] is not None and amounts[1] is not None:
-        return _same_amount(*amounts)
+    mine, theirs = _number(first), _number(second)
+    if mine is not None and theirs is not None and not (mine.unit or theirs.unit):
+        # A bare number may match a currency amount.
+        return mine.value == theirs.value and (
+            not mine.currency or not theirs.currency or mine.currency == theirs.currency
+        )
     moments = _iso(first), _iso(second)
     if moments[0] is not None and moments[1] is not None:
         return moments[0] == moments[1]
+    if mine is not None and theirs is not None:
+        return mine == theirs
     return same_id(first, second)
 
 
 def _with(call: Any, arguments: Mapping[str, Any]) -> bool:
+    if not arguments:
+        return True
     given = getattr(call, "arguments", None) or {}
     return all(same_value(given.get(field), value) for field, value in arguments.items())
 
@@ -1101,6 +1112,86 @@ def committed_writes(world: Any) -> list[dict[str, Any]]:
 
 
 # What a check is given wherever it runs: these read only the values and calls they are handed.
+# The two ways livekit_tool_trace_bootstrap marks a value in a bounded record.
+_CUT_NOTE = re.compile(r" \[cut from [0-9]+ characters\]")
+_UNENCODABLE = "the tracer could not encode this value"
+TRUNCATED_EVIDENCE = (
+    "the tool trace did not capture the complete field read by this check"
+)
+
+
+class TruncatedEvidence(Exception):
+    """A check read a value for which the tracer recorded only a placeholder."""
+
+
+def _contains_cut(value: Any) -> bool:
+    if isinstance(value, str):
+        # A failed output can be the string representation of a mapping of cut values.
+        return value == _UNENCODABLE or _CUT_NOTE.search(value) is not None
+    if isinstance(value, dict):
+        return any(_contains_cut(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_cut(item) for item in value)
+    return False
+
+
+@dataclass
+class _MissingField:
+    reads: set[str]
+
+
+class _Call:
+    """Plain Python call record inside the isolated child, compatible with guarded_calls."""
+
+    def __init__(self, **fields: Any) -> None:
+        vars(self).update(fields)
+
+    def __repr__(self) -> str:
+        items = ", ".join(f"{key}={value!r}" for key, value in vars(self).items())
+        return f"_Call({items})"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _Call):
+            return vars(self) == vars(other)
+        return NotImplemented
+
+
+class _CheckFields:
+    def __getattribute__(self, name: str) -> Any:
+        value = super().__getattribute__(name)
+        if isinstance(value, _MissingField):
+            value.reads.add(name)
+            raise TruncatedEvidence(TRUNCATED_EVIDENCE)
+        return value
+
+
+def guarded_calls(calls: Sequence[Any], reads: set[str]) -> list[Any]:
+    """Give checks their usual Call fields, except a field containing cut evidence.
+
+    Guard the whole arguments/result/error field: a check can compare a container or
+    test the type of a value without ever asking a placeholder inside for its value.
+    No cut prefix is copied into the guarded field. Never modify the receipt's calls.
+    """
+    checked = []
+    types: dict[type, type] = {}
+    for call in calls:
+        if getattr(call, "truncated", False):
+            fields = vars(call).copy()
+            for key in ("arguments", "result", "error"):
+                if _contains_cut(fields.get(key)):
+                    fields[key] = _MissingField(reads)
+            # Hosted Call and the standalone child's _Call are different dataclasses.
+            # Keep their normal methods (including dataclass repr) reading guarded fields.
+            kind = type(call)
+            if kind not in types:
+                types[kind] = type("_CheckCall", (_CheckFields, kind), {})
+            guarded: Any = types[kind].__new__(types[kind])
+            vars(guarded).update(fields)
+            call = guarded
+        checked.append(call)
+    return checked
+
+
 PURE_HELPERS = {
     "answered": answered,
     "succeeded": succeeded,
@@ -1189,11 +1280,22 @@ def evaluate_authored(
     with track_interrupt() as interrupted:
         try:
             if kind == "check":
-                value = (
-                    function(world, list(calls), list(reference))
-                    if takes_reference(function)
-                    else function(world, list(calls))
-                )
+                reads: set[str] = set()
+                observed = guarded_calls(calls, reads)
+                try:
+                    value = (
+                        function(world, observed, list(reference))
+                        if takes_reference(function)
+                        else function(world, observed)
+                    )
+                except Exception:
+                    if not reads:
+                        raise
+                # An authored check may catch the missing-field exception itself.
+                if reads:
+                    return AuthoredOutcome(
+                        False, TRUNCATED_EVIDENCE, unmeasured="truncated_tool_trace"
+                    )
             elif kind == "world-check":
                 try:
                     wants = len(inspect.signature(function).parameters)
@@ -1239,6 +1341,11 @@ def evaluate_authored(
             broken=True,
         )
     return AuthoredOutcome(False, str(value))
+
+
+DB_PUBLIC_METHODS = frozenset(
+    ("query", "one", "execute", "collections", "records", "find", "add")
+)
 
 
 class _Db:
@@ -1289,43 +1396,18 @@ class _Db:
         return self._ask("add", collection, dict(record))
 
 
-@dataclass(frozen=True)
-class _Call:
-    name: str
-    arguments: dict[str, Any]
-    result: Any = None
-    ok: bool | None = True
-    error: str = ""
-    refused: bool = False
-    at: float = 0.0
-    refusal_code: str = ""
-    worker_id: str = ""
-    worker_label: str = ""
-    task_id: str = ""
-    task_label: str = ""
-    delegated_to: str = ""
-
-
-def _call(value: dict[str, Any]) -> _Call:
-    return _Call(
-        name=str(value.get("name") or ""),
-        arguments=dict(value.get("arguments") or {}),
-        result=value.get("result"),
-        ok=None if (ok := value.get("ok", True)) is None else bool(ok),
-        error=str(value.get("error") or ""),
-        refused=bool(value.get("refused", False)),
-        at=float(value.get("at") or 0.0),
-        refusal_code=str(value.get("refusal_code") or ""),
-        worker_id=str(value.get("worker_id") or ""),
-        worker_label=str(value.get("worker_label") or ""),
-        task_id=str(value.get("task_id") or ""),
-        task_label=str(value.get("task_label") or ""),
-        delegated_to=str(value.get("delegated_to") or ""),
-    )
+HOSTED_METHODS = {
+    "read_file", "write_file", "request", "observe", "set_headers",
+    "browser_state", "desktop_state", "browser_screenshot", "desktop_screenshot",
+    "surface_actions", "browser_navigate", "browser_click", "browser_click_selector",
+    "browser_fill", "browser_evaluate", "browser_inject_perturbation", "desktop_action",
+}
 
 
 class _World:
     def __init__(self, authored: dict[str, Any]) -> None:
+        if "capabilities" in authored:
+            self.capabilities = tuple(authored["capabilities"])
         if authored.get("has_world_index"):
             self.world_index = int(authored["world_index"])
         if "rng" in authored:
@@ -1349,7 +1431,12 @@ class _World:
             raised = type(str(reply["error"]["type"]), (Exception,), {})
             raise raised(str(reply["error"]["message"]))
         value = decode(reply["reply"])
-        return _call(value) if method == "call" else value
+        return _Call(**value) if method == "call" else value
+
+    def __getattr__(self, method: str) -> Any:
+        if "capabilities" in vars(self) and method in HOSTED_METHODS:
+            return functools.partial(self._ask, method)
+        raise AttributeError(method)
 
     def state(self, table: str | None = None) -> Any:
         return self._ask("state") if table is None else self._ask("state", table)
@@ -1357,8 +1444,8 @@ class _World:
     def query(self, sql: str, params: Any = ()) -> Any:
         return self._ask("query", sql, params)
 
-    def events(self, actor_id: str | None = None, outcome: str | None = None) -> Any:
-        return self._ask("events", actor_id, outcome)
+    def events(self, actor_id: str | None = None, outcome: str | None = None, **kwargs: Any) -> Any:
+        return self._ask("events", actor_id, outcome, **kwargs)
 
     def put(self, collection: str, record: dict[str, Any], *, key: str = "") -> Any:
         return self._ask("put", collection, dict(record), key=key)
@@ -1431,7 +1518,7 @@ def main() -> None:
         while (request := _receive()) is not None:
             if "authored" in request:
                 authored = request["authored"]
-                calls = [_call(decode(one)) for one in authored.get("calls") or []]
+                calls = [_Call(**decode(one)) for one in authored.get("calls") or []]
                 world = _World(authored)
                 # One `with` per manager: grouping them in parentheses is a syntax error before Python 3.9.
                 with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
@@ -1447,12 +1534,16 @@ def main() -> None:
                     "ok": outcome.ok,
                     "said": outcome.said,
                     "broken": outcome.broken,
+                    "unmeasured": outcome.unmeasured,
                 }
                 if hasattr(world, "rng"):
                     result["rng"] = encode(world.rng.getstate())
                 _send({"outcome": result})
                 continue
             call = request["call"]
+            if "import_paths" in call:
+                sys.path[:0] = [os.path.abspath(path) for path in call["import_paths"]]
+                sys.modules["fi.alk.harness.world.runtime"] = sys.modules[__name__]
             db = _Db(
                 decode(call["session"]) if "session" in call else None,
                 state=decode(call["state"]) if "state" in call else None,
@@ -1536,7 +1627,8 @@ def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
         _send({"raised": _raised(exc)})
 
 
-# An agent's child is given only its socket's descriptor (`fi.alk.harness.handler_child`); a world's, world_door's source.
+# An agent's child is given its socket's descriptor (`fi.alk.harness.handler_child`); a world's receives world_door's
+# source as the first JSON line on stdin (or via argv[1] for backward compatibility).
 _AGENT_SOCKET = int(sys.argv[1]) if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1].isdigit() else None
 
 
@@ -1547,9 +1639,17 @@ if __name__ == "__main__":
         # import on the oldest Pythons an agent may use.
         from types import ModuleType
 
+        if len(sys.argv) > 1:
+            _door_source = sys.argv[1]
+        else:
+            _bootstrap_line = sys.stdin.readline()
+            if not _bootstrap_line:
+                sys.exit(0)
+            _door_source = json.loads(_bootstrap_line)["world_door"]
+
         _door = ModuleType("world_door")
         sys.modules["world_door"] = _door
-        exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
+        exec(compile(_door_source, "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
         from world_door import (  # noqa: E402
             AGENT,
             is_committed,

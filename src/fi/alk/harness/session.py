@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import os
 import sys
@@ -199,6 +200,7 @@ class Turn:
     tools_used: list[str] = field(default_factory=list)
     artifacts: list[str] = field(default_factory=list)
     outcome: str = ""
+    stop_reason: str = ""
     turns: int = 0
     cost_usd: float | None = None
     tokens_in: int = 0
@@ -229,6 +231,8 @@ def _why_it_failed(done: StageDone) -> str:
             "first: set -a; . ./.env.acceptance; set +a"
         )
     status = done.api_error_status
+    if not said and done.outcome == "tool_use":
+        said = "stop_reason=tool_use"
     return f"the model call failed{f' ({status})' if status else ''}: {said or 'no detail given'}"
 
 
@@ -368,6 +372,25 @@ class Stage:
             self._record_interrupted_usage()
             await self._session.stop()
             self._session = None
+
+    async def reset_stateless_session(self, *, call_budget: int | None = None) -> None:
+        """Replace the provider session for a stateless stage, preserving usage and remaining budget."""
+        if self._spec.conversation is not None:
+            raise RuntimeError(
+                "cannot reset a stage with an active ConversationSession"
+            )
+        if self._session is not None:
+            self._record_interrupted_usage()
+            await self._session.stop()
+            self._session = None
+        assert self._backend is not None
+        spec = (
+            dataclasses.replace(self._spec, call_budget=call_budget)
+            if call_budget is not None
+            else self._spec
+        )
+        self._session = self._backend.create(spec)
+        await self._session.start()
 
     async def stream(self, message: str) -> AsyncIterator[Event]:
         """Send a new message and yield events as they arrive."""
@@ -593,10 +616,14 @@ class Stage:
             # still arrive saying "success", so reporting it verbatim tells somebody their
             # stage worked when nothing happened at all.
             failed = bool(
-                received.is_error or received.api_error_status or received.errors
-                or received.outcome == "failed" or received.outcome.startswith("error")
+                received.is_error
+                or received.api_error_status
+                or received.errors
+                or received.outcome in {"failed", "tool_use"}
+                or received.outcome.startswith("error")
             )
             turn.outcome = "failed" if failed else received.outcome
+            turn.stop_reason = received.outcome
             turn.turns = received.turns
             turn.cost_usd = received.cost_usd
             turn.tokens_in = received.tokens_in
@@ -628,6 +655,7 @@ class Stage:
                         "turns": received.turns,
                         "cost_usd": received.cost_usd,
                         "error": turn.error,
+                        "api_error_status": received.api_error_status,
                         "models": sorted(received.models),
                         "unexpected_model": sorted(unexpected),
                     },

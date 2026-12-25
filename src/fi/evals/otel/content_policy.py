@@ -8,7 +8,7 @@ characters. PII patterns are best-effort, not a DLP guarantee.
 import copy
 import logging
 import re
-from typing import Any, List, Optional, Pattern, Sequence
+from typing import Any, Callable, List, NamedTuple, Optional, Pattern, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -101,17 +101,66 @@ def apply(text: Any, kind: str, capture: Optional[bool] = None) -> Optional[str]
     fails or the limit is not a positive integer, the content is omitted; the
     error never reaches the caller.
     """
+    if text is None:
+        return None
+    transform = capture_filter(kind, capture)
+    return transform(text) if transform is not None else None
+
+
+_TextFilter = Callable[[Any], Optional[str]]
+
+
+class StreamFilters(NamedTuple):
+    completion: Optional[_TextFilter]
+    error: Optional[_TextFilter]
+
+
+def stream_filters(capture_prompts: Optional[bool], capture_completions: Optional[bool]) -> StreamFilters:
+    """A provider error may quote either side; bind both decisions to one policy snapshot."""
     policy, patterns = _state
+    completion = _capture_filter("completion", capture_completions, policy, patterns)
+    if capture_prompts is None:
+        capture_prompts = getattr(policy, "capture_prompts", True)
+    # Without redaction rules the only safe default for arbitrary provider diagnostics is the type.
+    return StreamFilters(completion, completion if capture_prompts and patterns else None)
+
+
+def capture_filter(kind: str, capture: Optional[bool] = None) -> Optional[_TextFilter]:
+    """Bind the current capture flag, patterns and length limit to one request."""
+    return _capture_filter(kind, capture, *_state)
+
+
+def _capture_filter(kind, capture, policy, patterns):
     if capture is None:
         capture = getattr(policy, f"capture_{kind}s", True)
-    if text is None or not capture:
+    if not capture:
         return None
     limit = getattr(policy, "max_content_length", 10000)
     if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
         logger.warning(f"max_content_length is not a positive integer, {kind} omitted")
         return None
-    try:
-        return redact_and_truncate(str(text), patterns, limit) or None
-    except Exception as e:
-        logger.warning(f"Content redaction failed, {kind} omitted: {type(e).__name__}")
+
+    def transform(text):
+        try:
+            return redact_and_truncate(str(text), patterns, limit) or None
+        except Exception as e:
+            logger.warning(f"Content redaction failed, {kind} omitted: {type(e).__name__}")
+            return None
+
+    return transform
+
+
+def apply_error(error: Any, capture_prompts=None, capture_completions=None) -> Optional[str]:
+    """An error may quote input or output, so require both permissions from one snapshot.
+
+    As with a failed call's status, the text also needs redaction rules; without them it is omitted.
+    """
+    policy, patterns = _state
+    if capture_prompts is None:
+        capture_prompts = getattr(policy, "capture_prompts", True)
+    if capture_completions is None:
+        capture_completions = getattr(policy, "capture_completions", True)
+    if error is None or not patterns:
         return None
+    transform = _capture_filter("error", bool(capture_prompts and capture_completions), policy, patterns)
+    return transform(error) if transform is not None else None

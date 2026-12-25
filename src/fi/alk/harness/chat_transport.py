@@ -50,17 +50,18 @@ def create_chat_wrapper(
         else interface.protocol,
         model=interface.model,
         include_tools=interface.include_tools,
-        request_template=interface.request_template,
-        response_path=interface.response_path,
-        sse=interface.sse.model_dump(mode="python") if interface.sse else None,
-        setup_requests=[
-            item.model_dump(mode="python") for item in interface.setup_requests
-        ],
         timeout=timeout,
         metadata=metadata,
     )
     if interface.kind != "websocket":
         options.update(
+            request_template=interface.request_template,
+            response_path=interface.response_path,
+            refusal_path=interface.refusal_path,
+            sse=interface.sse.model_dump(mode="python") if interface.sse else None,
+            setup_requests=[
+                item.model_dump(mode="python") for item in interface.setup_requests
+            ],
             headers_template=interface.headers_template,
             setup_secrets=setup_secrets,
             request_variables=dict(getattr(interface, "request_variables", None) or {})

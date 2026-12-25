@@ -60,6 +60,20 @@ behavior policies, writes a content-addressed library, computes obligation
 coverage with a budgeted residual estimator, runs the set-level bias lint, and
 imports Vapi/Retell personas byte-exact. No network, no API key.
 
+### Policy-document-to-scenario & rule coverage
+
+Extract testable policy rules from PDF, Markdown, text, JSON, or YAML documents,
+generate rule-mapped scenarios, and report uncovered policy obligations:
+
+```bash
+agent-learn scenario from-policy --policy refund_policy.pdf --library .agent-learning/library --output bundle.json
+agent-learn scenario generate --name refund-suite --policy refund_policy.pdf --output scenarios.json
+agent-learn scenario coverage --library .agent-learning/library --policy refund_policy.pdf
+```
+
+When zero obligations or policy rules are declared, `scenario coverage` reports
+`status="undefined"` and `rate=null` (`measured=false`) rather than `1.0`.
+
 ## 3. What you built
 
 A content-addressed persona/scenario library (`agent-learning.persona-library.v1`):

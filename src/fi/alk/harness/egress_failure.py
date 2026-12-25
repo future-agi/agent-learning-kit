@@ -76,22 +76,16 @@ _HOST_PATTERNS = (
     ),
     re.compile(r"\benotfound\s+([A-Za-z0-9._-]+)", re.IGNORECASE),
 )
-_EGRESS_BLOCK_ERROR_PATTERN = re.compile(
+_PROXY_REFUSAL_SIGNATURE = re.compile(
     r"(?:"
     r"tls\s+handshake\s+eof"
     r"|unexpected_eof_while_reading"
     r"|eof\s+occurred\s+in\s+violation\s+of\s+protocol"
     r"|ssleoferror"
     r"|ssl_error_syscall"
-    r"|ssl_connect"
     r"|before\s+secure\s+tls\s+connection\s+was\s+established"
     r"|err_ssl_protocol_error"
-    r"|err_connection_closed"
-    r"|err_connection_reset"
-    r"|err_connection_refused"
     r"|err_tunnel_connection_failed"
-    r"|err_name_not_resolved"
-    r"|err_blocked_by_client"
     r"|tunnel\s+connection\s+failed:\s*403"
     r"|received\s+http\s+code\s+403\s+from\s+proxy"
     r"|proxyconnect"
@@ -99,6 +93,17 @@ _EGRESS_BLOCK_ERROR_PATTERN = re.compile(
     r"|tunnel\s+connection\s+failed"
     r"|clienthttpproxyerror"
     r"|clientproxyconnectionerror"
+    r")",
+    re.IGNORECASE,
+)
+_GENERIC_NETWORK_ERROR_PATTERN = re.compile(
+    r"(?:"
+    r"ssl_connect"
+    r"|err_connection_closed"
+    r"|err_connection_reset"
+    r"|err_connection_refused"
+    r"|err_name_not_resolved"
+    r"|err_blocked_by_client"
     r"|connectionerror"
     r"|sslerror"
     r"|maxretryerror"
@@ -332,7 +337,7 @@ def analyze_blocked_egress(
     """Classify blocked outbound hosts into confirmed causes vs advisory notes.
 
     A proxy-recorded refusal confirms ``egress_blocked`` only when the failure
-    text itself names that host or matches a hostless network-error pattern.
+    text itself names that host or matches a hostless proxy-refusal signature.
     Matches that come only from text scanning, or proxy refusals unrelated to
     the failure text, are returned in ``note_hosts`` so callers attach them as
     a note without replacing the original failure.
@@ -387,7 +392,11 @@ def analyze_blocked_egress(
     for text in valid_texts:
         lines = text.splitlines()
         for line_index, line in enumerate(lines):
-            if _EGRESS_BLOCK_ERROR_PATTERN.search(line) is None:
+            is_proxy_refusal = _PROXY_REFUSAL_SIGNATURE.search(line) is not None
+            if (
+                not is_proxy_refusal
+                and _GENERIC_NETWORK_ERROR_PATTERN.search(line) is None
+            ):
                 continue
             candidates, saw_target_host = _extract_line_hosts(line)
             if not saw_target_host:
@@ -403,7 +412,7 @@ def analyze_blocked_egress(
                         candidates = neighbor_hosts
                         saw_target_host = True
                         break
-            if not saw_target_host:
+            if not saw_target_host and is_proxy_refusal:
                 has_hostless_network_error = True
             if effective_allowed is not None:
                 for host in candidates:

@@ -12,13 +12,13 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from .backends import DELEGATE_TOOL, WorkerSpec, tool_server
 from .config import artifact_dir, load_skill, read_only_session
 from .contract import AgentContract
 from .session import Stage
-from .sources import AgentSource
+from .sources import AgentSource, RemoteCuaSource
 from .tools import CONTRACT_SERVER, contract_tools
 
 SKILL = "understand-agent"
@@ -40,6 +40,8 @@ _READER_INSTRUCTIONS = (
     "the contract."
 )
 PROVIDER_IMPORT_PROFILE_PATH_ENV = "ALK_PROVIDER_IMPORT_PROFILE_PATH"
+READING_CALL_LIMIT_ENV = "ALK_READING_MAX_MODEL_CALLS"
+HOSTED_READING_CALL_LIMIT_ENV = "ALK_HOSTED_READING_MAX_MODEL_CALLS"
 # Said once when a model ends its turn without saving; every unattended reading uses these words.
 SUBMIT_REMINDER = (
     "Nothing was saved: you finished without calling submit_contract. Call it now "
@@ -135,6 +137,21 @@ def _eval_catalogue_briefing(available_evals: list[dict[str, Any]] | None) -> st
     )
 
 
+def _configured_reading_max_turns(default: int) -> int:
+    """Lift the default ``max_turns`` floor when a higher call budget is configured."""
+    for env_name in (READING_CALL_LIMIT_ENV, HOSTED_READING_CALL_LIMIT_ENV):
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        try:
+            configured = int(raw)
+        except ValueError:
+            continue
+        if configured > 0:
+            return max(default, configured)
+    return default
+
+
 def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
     """The ``open_stage`` arguments a job's agent is read with, by a build or by a reading alone.
 
@@ -147,12 +164,30 @@ def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
     metadata = metadata if isinstance(metadata, dict) else {}
     offered = metadata.get("available_evals")
     generic = metadata.get("generic_harness_v1") is True and not interactive
+    default_max_turns = 140 if generic else 70
     return {
         "available_evals": offered if isinstance(offered, list) else None,
         "require_setup_contract": generic,
         "provider_owned_tools": job is not None and provider_owns_tool_execution(job),
-        "max_turns": 140 if generic else 70,
+        "max_turns": _configured_reading_max_turns(default_max_turns),
+        "declared_modality": job_declared_modality(job),
     }
+
+
+def job_declared_modality(job: Any) -> Literal["chat"] | None:
+    from .adaptation.profile import HTTP_CHAT_CONNECTORS
+    from .job import ProviderExecutionMode, SourceKind
+
+    agent = getattr(job, "agent", None) if job is not None else None
+    source = getattr(job, "source", None) if job is not None else None
+    if (
+        getattr(source, "kind", None) is SourceKind.PROVIDER
+        and getattr(agent, "mode", None) is ProviderExecutionMode.CONNECT_ONLY
+        and str(getattr(agent, "connector", "") or "").strip().lower()
+        in HTTP_CHAT_CONNECTORS
+    ):
+        return "chat"
+    return None
 
 
 def job_requires_tool_entrypoints(
@@ -166,6 +201,7 @@ def job_requires_tool_entrypoints(
     Shares ``reading_settings`` and ``requires_tool_entrypoints`` with ``submit_contract`` so
     ``declare_tool`` and the contract save gate cannot drift. Never fetches a provider profile.
     """
+    from .browser_environment import remote_cua_surface
     from .job import SourceKind
     from .tools import requires_tool_entrypoints
 
@@ -174,11 +210,16 @@ def job_requires_tool_entrypoints(
     metadata = metadata if isinstance(metadata, dict) else {}
     source = getattr(job, "source", None) if job is not None else None
     is_provider_source = getattr(source, "kind", None) is SourceKind.PROVIDER
+    is_remote_cua = remote_cua_surface(job) is not None
     raw_kind = str(metadata.get("source_kind") or "repo")
     source_kind = (
         "provider"
         if is_provider_source
-        else (raw_kind if raw_kind in {"repo", "spec"} else "repo")
+        else (
+            "cua_endpoint"
+            if is_remote_cua
+            else (raw_kind if raw_kind in {"repo", "spec"} else "repo")
+        )
     )
     return requires_tool_entrypoints(
         require_setup_contract=bool(settings["require_setup_contract"])
@@ -197,6 +238,7 @@ def open_stage(
     available_evals: list[dict[str, Any]] | None = None,
     require_setup_contract: bool = False,
     provider_owned_tools: bool = False,
+    declared_modality: Literal["chat"] | None = None,
 ) -> tuple[Stage, Path]:
     """A live understand-the-agent stage, and where it will write."""
     from .compose_integration import runtime_capability_briefing
@@ -210,7 +252,7 @@ def open_stage(
             # separately injected profile so the model can reconcile both sources of truth.
             f"{_provider_import_briefing() if source.kind != 'provider' else ''}"
             f"{_eval_catalogue_briefing(available_evals)}"
-            f"{runtime_capability_briefing() if require_setup_contract and source.kind in {'repo', 'github'} else ''}"
+            f"{runtime_capability_briefing() if source.kind in {'repo', 'github'} else ''}"
         ),
         cwd=source.workdir(),
         servers={
@@ -226,6 +268,10 @@ def open_stage(
                 subfolder=source.subfolder if source.kind == "repo" else None,
                 provider_owned_state=source.kind == "provider",
                 provider_profile=profile_in_force(source),
+                declared_surface=(
+                    source.surface if isinstance(source, RemoteCuaSource) else None
+                ),
+                declared_modality=declared_modality,
             ),
         },
         extra_builtins=source.builtin_tools(),

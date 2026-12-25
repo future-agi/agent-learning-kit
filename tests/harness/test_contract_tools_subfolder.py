@@ -1125,7 +1125,9 @@ def test_a_crafted_python_file_does_not_hold_up_the_conversation(tmp_path, repo)
 
     assert not result.get("is_error"), result
     assert _saved(destination)["instrumentation"] == "traceai"
-    assert worst < 0.25
+    # Absorbs shared CI runner scheduling jitter (up to ~0.32 s) while remaining
+    # well below a real 1 MiB crafted-file parse stall (~0.7 s on 3.11, ~7 s on 3.12).
+    assert worst < 0.5, f"event loop stalled for {worst:.3f}s (limit 0.5s)"
 
 
 @pytest.mark.parametrize("copies, refused", [(3, False), (4, True)])

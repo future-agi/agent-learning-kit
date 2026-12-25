@@ -58,6 +58,7 @@ from .releases import (
     check_tool_routed,
     load_agent_binding,
     load_environment_release,
+    load_servers,
     load_suite_release,
     object_digest,
 )
@@ -520,7 +521,7 @@ def prove_binding(
     ) as proof:
         # A binding may map the agent onto an attached server's tool, as a run serves it.
         definitions = [*proof.environment_tools, *proof.attached_definitions()]
-        check_tool_routed(binding, definitions)
+        check_tool_routed(binding, definitions, servers=load_servers(environment_root))
         # An attached server's tool changes state unless its server marks it read-only, and a
         # call routed onto it is skipped and perturbed like one onto the environment's own.
         changing = {tool.name for tool in definitions if tool.mutates_state}

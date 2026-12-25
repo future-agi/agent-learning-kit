@@ -31,7 +31,8 @@ Requests asking for `agent.config.surface_access` of `"raw_cdp"` or `"raw_vnc"` 
   "task": {
     "instruction": "Approve invoice INV-42 in the billing portal.",
     "start_url": "https://portal.acme.test/invoices",
-    "surface": "browser"
+    "surface": "browser",
+    "reference_png_b64": "<optional base64 PNG target image, sent on step 0 only>"
   },
   "observation": {
     "screenshot_png_b64": "<base64-encoded PNG>",
@@ -69,6 +70,8 @@ Requests asking for `agent.config.surface_access` of `"raw_cdp"` or `"raw_vnc"` 
 ### Data & Screenshot Scope
 
 Screenshots leave the sandbox in `observation.screenshot_png_b64`. For simulated environments, screenshots contain only synthetic simulated-site data. For eval-only live-site runs (`browser_allowed_sites`), screenshots may contain data rendered from the allowlisted live site.
+
+When a task declares `surface_task.reference_image`, its base64-encoded PNG bytes are sent once in `task.reference_png_b64` on `step == 0` only (omitted on later steps). When a task sets `surface_task.observation: "screenshot"`, `observation.a11y_tree` is always sent as `[]`.
 
 ## Response Body
 
@@ -110,3 +113,16 @@ Every response field is treated as untrusted input: navigation URLs are validate
 | Invalid JSON, extra/missing fields, > 2 MiB body, > 10 actions, or message > 4000 chars | `target_protocol_error` |
 | Tool name not in request `tools` | `policy_protocol_error` |
 | Other HTTP `4xx`/`5xx` or connect failure after retry | `target_agent_failed` |
+
+## Build-Time Validation Probe
+
+Before an environment build completes, ALK runs a single-turn validation probe (`max_turns=1`, up to 10 actions, 90 s overall deadline with up to 30 s reserved for surface observation and the full 60 s per-turn timeout for the endpoint) against `<source.endpoint>` using a representative scenario and a real sandbox browser or desktop surface. Validation requests carry `X-FI-Episode-Id: validate-<id>` and the optional `Authorization: Bearer <CUA_ENDPOINT_TOKEN>` header. Any valid HTTP `200` `TurnResponse` (whether `done: true` or `done: false`) passes the probe, and the world is reset before baseline certification so probe actions do not affect stored baselines.
+
+Endpoint failures during this probe fail the build immediately as agent-owned errors (no LLM repair rounds) using closed build failure codes. Sandbox-side failures (no surface attached, screenshot/observe timeout) are platform errors and are not attributed to the endpoint.
+
+| Condition | Build Failure Code |
+|---|---|
+| HTTP `401` or `403` | `cua_endpoint_auth_failed` |
+| Endpoint did not reply within the 60 s turn timeout or before the probe deadline | `cua_endpoint_timeout` |
+| Invalid URL, non-JSON, schema violation, > 2 MiB body, > 10 actions, or disallowed tool | `cua_endpoint_protocol_error` |
+| Other HTTP `4xx`/`5xx` or connect failure after retry | `cua_endpoint_unreachable` |

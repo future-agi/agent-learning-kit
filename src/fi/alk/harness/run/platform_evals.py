@@ -16,6 +16,7 @@ to send a question a database can answer to a language model.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -40,6 +41,7 @@ MODEL = "turing_large"
 # Names the platform accepts, and which are stable for the same sub-goal on the same agent, so
 # that running a suite twice reuses one eval rather than making a second.
 _ALLOWED = re.compile(r"[^a-z0-9_-]+")
+_MAX_NAME_LENGTH = 64
 
 
 def _credentials() -> tuple[str, str, str]:
@@ -88,19 +90,41 @@ def configured() -> bool:
     return bool(api_key and secret_key)
 
 
-def eval_name(agent: str, sub_goal: str) -> str:
-    """A stable name for one agent's sub-goal.
+def _platform_name(raw: str) -> str:
+    slug = _ALLOWED.sub("-", raw.lower()).strip("-")
+    stem = slug.strip("-_")
+    if "-_" in stem or "_-" in stem:
+        stem = re.sub(r"[-_]+", "-", stem)
+    if stem == slug and 0 < len(stem) <= _MAX_NAME_LENGTH:
+        return stem
 
-    Includes the agent, because two agents can reasonably have a sub-goal called the same thing
-    and mean different questions by it. Uniqueness on the platform is per organisation, so a
-    bare `refused_clearly` would collide across every agent anybody tests.
-    """
-    return _ALLOWED.sub("-", f"{agent}-{sub_goal}".lower()).strip("-")[:64]
+    # Keep repaired or shortened names distinct even when their prefixes match.
+    suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    prefix = stem[: _MAX_NAME_LENGTH - len(suffix) - 1].rstrip("-_") or "eval"
+    return f"{prefix}-{suffix}"
+
+
+def eval_name(
+    agent: str,
+    sub_goal: str,
+    claim: str | None = None,
+    rules: list[str] | None = None,
+) -> str:
+    """Name one version of a sub-goal, within the platform's 64-character limit."""
+    if claim is None and rules is None:
+        return _platform_name(f"{agent}-{sub_goal}")
+    identity = json.dumps([sub_goal, instructions_for(claim or "", agent, rules)])
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    slug = _ALLOWED.sub("-", f"{agent}-{sub_goal}".lower()).strip("-_")
+    if "-_" in slug or "_-" in slug:
+        slug = re.sub(r"[-_]+", "-", slug)
+    prefix = slug[: _MAX_NAME_LENGTH - len(digest) - 1].rstrip("-_")
+    return f"{prefix}-{digest}" if prefix else digest
 
 
 def suite_eval_name(agent: str, eval_name: str) -> str:
     """A stable, non-colliding platform name for a suite-wide evaluation."""
-    return _ALLOWED.sub("-", f"{agent}-suite-{eval_name}".lower()).strip("-")[:64]
+    return _platform_name(f"{agent}-suite-{eval_name}")
 
 
 def judge_builtin(
@@ -173,12 +197,11 @@ def ensure(name: str, claim: str, agent: str, rules: list[str] | None = None) ->
         (one for one in getattr(found, "items", []) or [] if one.name == name), None
     )
     if existing is not None:
-        # Same eval, kept at the same name and id, rather than a second one beside it. Its
-        # instructions are the harness's, so when those change the eval on the platform is
-        # behind: an old one silently judging new runs is the failure mode worth avoiding, and
-        # a new name every time would litter the account with near-duplicates.
-        if (getattr(existing, "instructions", "") or "") != wanted:
-            manager.update_template(existing.id, instructions=wanted, model=MODEL)
+        # Refresh the harness instructions while preserving the owner's model and settings.
+        get_template = getattr(manager, "get_template", None)
+        detail = get_template(existing.id) if callable(get_template) else existing
+        if getattr(detail, "instructions", None) != wanted:
+            manager.update_template(existing.id, instructions=wanted)
         return True
     try:
         manager.create_template(

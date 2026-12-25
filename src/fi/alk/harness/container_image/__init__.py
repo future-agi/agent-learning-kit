@@ -7,6 +7,7 @@ from .hosted import (
     load_hosted_container_image,
 )
 from .models import (
+    TRUSTED_PROBE_SOURCES,
     ContainerImageError,
     ContainerImageInspection,
     ContainerProofReport,
@@ -19,6 +20,7 @@ from .models import (
     ProofCheck,
     RegistryAuth,
 )
+from .oci import verify_oci_image_digest
 from .probe import (
     derive_container_limits,
     inspect_container_image,
@@ -38,6 +40,7 @@ from .world_builder import (
 
 __all__ = [
     "CONTAINER_IMAGE",
+    "TRUSTED_PROBE_SOURCES",
     "ContainerImageError",
     "ContainerImageInspection",
     "ContainerImageRef",
@@ -62,4 +65,5 @@ __all__ = [
     "resolve_image_digest",
     "seal_container_suite",
     "seal_container_world",
+    "verify_oci_image_digest",
 ]

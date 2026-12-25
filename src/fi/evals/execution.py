@@ -13,6 +13,11 @@ Typical usage::
     mgr = EvalTemplateManager()
 
     # --- Single eval: real backend async via is_async=True ---
+    # By default, evaluate() sends every evaluation (a single row included)
+    # as async and polls it for up to poll_timeout seconds (default 600, set
+    # on the Evaluator or per call); is_async=False blocks on one
+    # request. To get the eval_id back at once, pass is_async=True and poll
+    # for the result, or use submit() for a handle.
     handle = ev.submit("tone", {"output": "I love this!"})
     handle.wait()                # polls until completion
     print(handle.result.output)  # -> "love"

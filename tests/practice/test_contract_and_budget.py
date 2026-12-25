@@ -67,5 +67,10 @@ def test_store_path_env_override(monkeypatch, tmp_path):
 
 def test_lazy_facade():
     from fi.alk import practice
+    from fi.alk.practice import _schedule
+
+    for name in practice._LAZY_EXPORTS:
+        assert getattr(practice, name) is not None
+    assert practice.due_reviews is _schedule.due_reviews
     assert practice.PRACTICE_PHASES == _contract.PRACTICE_PHASES
     assert practice.BudgetMeter is BudgetMeter

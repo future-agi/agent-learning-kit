@@ -16,12 +16,21 @@ union-of-verified-chains across machines — no merge path exists.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import tempfile
+import threading
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 from ..live._contract import AGENT_LEARNING_RUN_KIND
 from ._contract import (
@@ -40,6 +49,39 @@ from ._row import canonical_row_address
 CHAIN_HEAD_KIND = "agent-learning.ledger-chain-head.v1"
 SYNC_CURSOR_KIND = "agent-learning.ledger-sync-cursor.v1"
 VERIFY_KIND = "agent-learning.ledger-verify.v1"
+LOCK_FILENAME = ".ledger.lock"
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _thread_lock_for(directory: Path) -> threading.Lock:
+    key = directory.resolve()
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _utc_now_iso() -> str:
@@ -68,6 +110,23 @@ class RunLedger:
         self.rows_path = self.dir / ROWS_FILENAME
         self.head_path = self.dir / CHAIN_HEAD_FILENAME
         self.cursor_path = self.dir / SYNC_CURSOR_FILENAME
+        self.lock_path = self.dir / LOCK_FILENAME
+
+    @contextlib.contextmanager
+    def _write_lock(self) -> Iterator[None]:
+        """Serialize concurrent writers across both threads and processes."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        thread_lock = _thread_lock_for(self.dir)
+        with thread_lock:
+            if fcntl is None:
+                yield
+                return
+            with open(self.lock_path, "a+", encoding="utf-8") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     # -- chain state ---------------------------------------------------------
 
@@ -93,13 +152,13 @@ class RunLedger:
 
     def _write_chain_head(self, chain: str, rows: int) -> None:
         try:
-            self.head_path.write_text(
+            _atomic_write_text(
+                self.head_path,
                 json.dumps(
                     {"kind": CHAIN_HEAD_KIND, "chain": chain, "rows": rows},
                     sort_keys=True,
                 )
                 + "\n",
-                encoding="utf-8",
             )
         except OSError:
             # Best-effort sidecar: the verifier never trusts it anyway.
@@ -111,20 +170,20 @@ class RunLedger:
         """Append one chained row: compute ``chain_i``, stamp ``created_at``
         (envelope — excluded from the address), write one JSONL line."""
 
-        record = dict(row)
-        prev, count = self._last_state()
-        record["chain"] = _chain_link(prev, str(record.get("run_id") or ""))
-        record["created_at"] = _utc_now_iso()
-        self.dir.mkdir(parents=True, exist_ok=True)
-        with open(self.rows_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        self._write_chain_head(record["chain"], count + 1)
-        return record
+        with self._write_lock():
+            record = dict(row)
+            prev, count = self._last_state()
+            record["chain"] = _chain_link(prev, str(record.get("run_id") or ""))
+            record["created_at"] = _utc_now_iso()
+            with open(self.rows_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            self._write_chain_head(record["chain"], count + 1)
+            return record
 
     def append_tombstone(
         self,
@@ -283,14 +342,22 @@ class RunLedger:
         }
 
     def write_cursor(self, run_id: str, channel: str) -> dict[str, Any]:
-        cursor = self.read_cursor()
-        cursor["synced"][str(run_id)] = str(channel)
-        cursor["cursor"] = str(run_id)  # high-water: last confirmed address
-        self.dir.mkdir(parents=True, exist_ok=True)
-        try:
-            self.cursor_path.write_text(
-                json.dumps(cursor, sort_keys=True) + "\n", encoding="utf-8"
-            )
-        except OSError:
-            pass
-        return cursor
+        with self._write_lock():
+            cursor = self.read_cursor()
+            key = str(run_id)
+            new_channel = str(channel)
+            existing = cursor["synced"].get(key)
+            # Never downgrade a row-sent state back to "trace" (e.g. an auto-mode
+            # trace emit finishing after a concurrent `runs sync` sent the row).
+            if not (
+                existing in ("metadata", "metadata+content") and new_channel == "trace"
+            ):
+                cursor["synced"][key] = new_channel
+            cursor["cursor"] = key  # high-water: last confirmed address
+            try:
+                _atomic_write_text(
+                    self.cursor_path, json.dumps(cursor, sort_keys=True) + "\n"
+                )
+            except OSError:
+                pass
+            return cursor

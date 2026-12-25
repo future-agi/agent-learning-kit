@@ -6,11 +6,10 @@ per fresh environment, then held fixed while the environment is repaired.
 
 from __future__ import annotations
 
-import logging
-
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -29,6 +28,7 @@ ARTIFACT = "source-data-invariants.json"
 BATCHES = "generic-harness/source-data-review-batches.json"
 _SUFFIXES = {".py", ".sql", ".ts", ".js", ".go", ".rs", ".java"}
 _EXCLUDED = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+_CHECK_TIMEOUT_SECONDS = 15
 
 
 def source_files(root: Path, folder: str = "") -> dict[str, Path]:
@@ -149,21 +149,175 @@ def violations_in_ir(world, checks: list[dict]) -> list[str]:
 
 
 _ANY = re.compile(r"=\s*ANY\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)", re.IGNORECASE)
-_LITERAL = re.compile(r"('(?:[^']|'')*')")
+_QUOTED_OR_COMMENT = re.compile(
+    r"""('(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|/\*.*?\*/)""", re.DOTALL
+)
+_SQL_TOKEN = re.compile(
+    r"""(?P<squote>'(?:''|[^'])*')"""
+    r"""|(?P<dquote>"(?:""|[^"])*")"""
+    r"""|(?P<lcomment>--[^\n]*)"""
+    r"""|(?P<bcomment>/\*.*?\*/)"""
+    r"""|(?P<cast>::\s*(?:numeric|decimal|float|real|double\s+precision)\b(?!\s*[(\[]))"""
+    r"""|(?P<num>(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)"""
+    r"""|(?P<word>[a-z_]\w*)"""
+    r"""|(?P<ws>\s+)"""
+    r"""|(?P<punct>.)""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+_SQL_KEYWORDS_BEFORE_PAREN = frozenset(
+    {
+        "all",
+        "and",
+        "any",
+        "as",
+        "between",
+        "by",
+        "case",
+        "distinct",
+        "else",
+        "except",
+        "exists",
+        "filter",
+        "from",
+        "having",
+        "ilike",
+        "in",
+        "intersect",
+        "is",
+        "join",
+        "like",
+        "not",
+        "on",
+        "or",
+        "over",
+        "returning",
+        "select",
+        "set",
+        "some",
+        "then",
+        "union",
+        "values",
+        "when",
+        "where",
+        "within",
+    }
+)
+
+
+def _walk_qualified_identifier_start(tokens: list[tuple[str, str]], idx: int) -> int:
+    start = idx
+    while True:
+        prev = start - 1
+        while prev >= 0 and tokens[prev][0] in ("ws", "lcomment", "bcomment"):
+            prev -= 1
+        if prev >= 0 and tokens[prev] == ("punct", "."):
+            before_dot = prev - 1
+            while before_dot >= 0 and tokens[before_dot][0] in (
+                "ws",
+                "lcomment",
+                "bcomment",
+            ):
+                before_dot -= 1
+            if before_dot >= 0 and tokens[before_dot][0] in ("word", "dquote"):
+                start = before_dot
+                continue
+        break
+    return start
+
+
+def _find_cast_operand_start(tokens: list[tuple[str, str]], cast_idx: int) -> int | None:
+    """Return the token index where the numeric-cast operand starts, or None."""
+    idx = cast_idx - 1
+    while idx >= 0 and tokens[idx][0] in ("ws", "lcomment", "bcomment"):
+        idx -= 1
+    if idx < 0:
+        return None
+    kind, text = tokens[idx]
+    if kind in ("num", "expr"):
+        return idx
+    if kind == "punct" and text == ")":
+        depth = 1
+        j = idx - 1
+        while j >= 0:
+            if tokens[j][0] == "punct":
+                if tokens[j][1] == ")":
+                    depth += 1
+                elif tokens[j][1] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        prev = j - 1
+                        while prev >= 0 and tokens[prev][0] in (
+                            "ws",
+                            "lcomment",
+                            "bcomment",
+                        ):
+                            prev -= 1
+                        if prev >= 0 and (
+                            tokens[prev][0] == "dquote"
+                            or (
+                                tokens[prev][0] == "word"
+                                and tokens[prev][1].lower()
+                                not in _SQL_KEYWORDS_BEFORE_PAREN
+                            )
+                        ):
+                            return _walk_qualified_identifier_start(tokens, prev)
+                        return j
+            j -= 1
+        return None
+    if kind == "word" and text.lower() == "end":
+        depth = 1
+        j = idx - 1
+        while j >= 0:
+            if tokens[j][0] == "word":
+                low = tokens[j][1].lower()
+                if low == "end":
+                    depth += 1
+                elif low == "case":
+                    depth -= 1
+                    if depth == 0:
+                        return j
+            j -= 1
+        return None
+    if kind in ("word", "dquote"):
+        return _walk_qualified_identifier_start(tokens, idx)
+    return None
+
+
+def _rewrite_numeric_casts(sql: str) -> str:
+    tokens: list[tuple[str, str]] = [
+        (m.lastgroup or "punct", m.group(0)) for m in _SQL_TOKEN.finditer(sql)
+    ]
+    out: list[tuple[str, str]] = []
+    for kind, text in tokens:
+        if kind == "cast":
+            start = _find_cast_operand_start(out, len(out))
+            if start is not None:
+                end = len(out)
+                while end > start and out[end - 1][0] in ("ws", "lcomment", "bcomment"):
+                    end -= 1
+                operand_sql = "".join(t for _, t in out[start:end])
+                out[start : len(out)] = [("expr", f"CAST({operand_sql} AS REAL)")]
+                continue
+        out.append((kind, text))
+    return "".join(t for _, t in out)
 
 
 def sqlite_dialect(sql: str) -> str:
     """Postgres invariant SQL as SQLite can run it on a saved world, where arrays are JSON.
 
-    Rewrites ILIKE, ``= ANY(array)``, ``::`` casts, ``~`` and ``!~`` (REGEXP, see
-    ``sqlite_regexp``), ``btrim`` and the empty array literal; SQLite refuses anything else.
+    Rewrites ILIKE, ``= ANY(array)``, simple numeric casts (including quoted qualified
+    identifiers and ``CASE ... END`` expressions), ``~`` and ``!~`` (REGEXP,
+    see ``sqlite_regexp``), ``btrim`` and the empty array literal. Other casts are left
+    for SQLite to refuse rather than changing the meaning of the check.
     """
     sql = sql.replace("'{}'", "'[]'")
     sql = _ANY.sub(r"IN (SELECT value FROM json_each(\1))", sql)
-    parts = _LITERAL.split(sql)
+    sql = _rewrite_numeric_casts(sql)
+    parts = _QUOTED_OR_COMMENT.split(sql)
     for index in range(0, len(parts), 2):
         part = re.sub(r"\bILIKE\b", "LIKE", parts[index], flags=re.IGNORECASE)
-        part = re.sub(r"::\s*\w+(?:\[\])?", "", part)
         part = part.replace("!~", " NOT REGEXP ")
         part = re.sub(r"(?<![<>])~", " REGEXP ", part)
         parts[index] = re.sub(r"\bbtrim\s*\(", "trim(", part, flags=re.IGNORECASE)
@@ -223,17 +377,34 @@ async def _submitted(world, check: dict, lines: list[str]) -> list:
     return submitted_rows(rows, lines)
 
 
+class SourceInvariantViolation(ValueError):
+    """Rows violated source checks, as distinct from a query failing to execute."""
+
+    def __init__(self, names: list[str], detail: str) -> None:
+        self.names = names
+        super().__init__(detail)
+
+
 async def check_invariants(
     world, checks: list[dict], *, scenario_key: str | None = None
 ) -> None:
     failures: list[str] = []
+    names: list[str] = []
+    had_timeout = False
     for check in checks:
         if check.get("scenarios") and scenario_key not in check["scenarios"]:
             continue
-        rows = await asyncio.wait_for(
-            asyncio.to_thread(world.query, check["violations_sql"]), timeout=15
-        )
+        try:
+            rows = await asyncio.wait_for(
+                asyncio.to_thread(world.query, check["violations_sql"]),
+                timeout=_CHECK_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            had_timeout = True
+            failures.append(f"{check['name']!r} timed out. Query: {check['violations_sql']}")
+            continue
         if rows:
+            names.append(check["name"])
             failures.append(
                 f"{check['name']!r} failed ({len(rows)} violating rows"
                 f"{_first_rows(rows)}). Query: {check['violations_sql']}. Evidence: "
@@ -243,7 +414,10 @@ async def check_invariants(
         # Report the complete repair set in one pass. Raising on the first violation made the
         # model fix one relationship per runtime attempt, so a valid world with three missing
         # companion relationships exhausted the bounded repair budget deterministically.
-        raise ValueError("Source data invariants failed:\n- " + "\n- ".join(failures))
+        message = "Source data invariants failed:\n- " + "\n- ".join(failures)
+        if names and not had_timeout:
+            raise SourceInvariantViolation(names, message)
+        raise ValueError(message)
 
 
 def local_services(endpoints) -> dict[str, str]:
@@ -320,6 +494,34 @@ def prune_invariant_scopes(authoring: Path) -> list[str]:
     return dropped
 
 
+def _record_not_applicable(
+    artifact: Path,
+    contract_path: Path,
+    files: dict[str, Path],
+    reason: str,
+) -> list[dict]:
+    """Persist an explicit not-applicable source-data invariant record and verify stability on reuse."""
+    evidence = {
+        "status": "not_applicable",
+        "reason": reason,
+        "checks": [],
+        "tool_execution_proven": False,
+        "contract_sha256": (
+            hashlib.sha256(contract_path.read_bytes()).hexdigest()
+            if contract_path.is_file()
+            else None
+        ),
+        "source_sha256": {
+            name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for name, path in files.items()
+        },
+    }
+    if artifact.exists() and json.loads(artifact.read_text()) != evidence:
+        raise ValueError("Source or contract changed after data-free review")
+    artifact.write_text(json.dumps(evidence, indent=2) + "\n")
+    return []
+
+
 async def author_invariants(
     source: Path,
     authoring: Path,
@@ -328,6 +530,7 @@ async def author_invariants(
     endpoints=None,
     reuse_only: bool = False,
     allow_empty_on_reuse: bool = False,
+    remote_surface: str | None = None,
 ) -> list[dict]:
     files = source_files(source, saved_folder(authoring))
     scenarios = {}
@@ -339,9 +542,20 @@ async def author_invariants(
         scenarios[key] = path
     artifact = authoring / ARTIFACT
     unavailable = "Certify-only: no saved source-data invariant review to reuse"
+    contract_path = authoring / "contract.json"
+    if remote_surface and not files:
+        return _record_not_applicable(
+            artifact,
+            contract_path,
+            files,
+            (
+                f"Remote cua_endpoint agent ({remote_surface}) has no source to review; "
+                "the generated world's business tables are written by the harness and "
+                "are not certified against source"
+            ),
+        )
     # A non-relational declaration is insufficient on its own: even empty business
     # tables require SQL review. Private application state is not certified here.
-    contract_path = authoring / "contract.json"
     if contract_path.is_file():
         contract = AgentContract.model_validate_json(contract_path.read_text())
         store_kind = (
@@ -352,32 +566,15 @@ async def author_invariants(
             state = await asyncio.to_thread(world.state)
             business_tables = {name for name in state if not is_harness_table(name)}
             if not business_tables:
-                evidence = {
-                    "status": "not_applicable",
-                    "reason": (
-                        "In-process agent state has no runtime SQL business tables"
-                        if store_kind == "in_process"
-                        else "Declared non-relational store has no runtime SQL business tables; "
-                        "private application state is not certified"
-                        if non_relational_store
-                        else "No custom tools, data-store seam, dependencies or runtime business tables"
-                    ),
-                    "checks": [],
-                    "tool_execution_proven": False,
-                    "contract_sha256": hashlib.sha256(
-                        contract_path.read_bytes()
-                    ).hexdigest(),
-                    "source_sha256": {
-                        name: hashlib.sha256(path.read_bytes()).hexdigest()
-                        for name, path in files.items()
-                    },
-                }
-                if artifact.exists() and json.loads(artifact.read_text()) != evidence:
-                    raise ValueError(
-                        "Source or contract changed after data-free review"
-                    )
-                artifact.write_text(json.dumps(evidence, indent=2) + "\n")
-                return []
+                reason = (
+                    "In-process agent state has no runtime SQL business tables"
+                    if store_kind == "in_process"
+                    else "Declared non-relational store has no runtime SQL business tables; "
+                    "private application state is not certified"
+                    if non_relational_store
+                    else "No custom tools, data-store seam, dependencies or runtime business tables"
+                )
+                return _record_not_applicable(artifact, contract_path, files, reason)
             unavailable = (
                 "Certify-only: the live world has business tables, so the data-free "
                 "source review no longer applies and invariants must be authored again"
@@ -387,7 +584,9 @@ async def author_invariants(
         if not isinstance(checks, list) or not checks:
             if reuse_only and allow_empty_on_reuse and isinstance(checks, list):
                 return []
-            raise ValueError("Saved invariant review contains no executable checks")
+            raise SourceInvariantReviewEmptyError(
+                "Saved invariant review contains no executable checks"
+            )
         # A changed source is not the same certification; never silently reuse its checks.
         for check in checks:
             verified = validate_evidence(check, files)
@@ -439,7 +638,51 @@ async def author_invariants(
         )
         result = [check for check in result if check["name"] not in intended]
     if not result:
-        raise ValueError(
+        if intended:
+            retry_feedback = (
+                "The previous attempt's universal checks ("
+                + ", ".join(intended)
+                + ") were all dropped because the submitted source's own seed data violates "
+                "them. Declare at least one executable SELECT invariant that the submitted "
+                "seed data satisfies (exclude intended negative seed rows in WHERE, or scope "
+                "checks to specific scenarios)."
+            )
+        else:
+            retry_feedback = (
+                "The previous attempt declared 0 surviving executable SELECT checks. Inspect "
+                "the submitted source queries and schema and declare at least one "
+                "source-evidenced executable SELECT check returning violating rows before "
+                "calling finish_review."
+            )
+        logger.warning(
+            "source data invariant review yielded 0 checks; purging cached batches for %s "
+            "and retrying full review once",
+            world_key[:12],
+        )
+        _purge_world_batches(authoring, world_key)
+        batches = await review_missing(
+            files,
+            dict(scenarios),
+            world,
+            local_services(endpoints),
+            world_key=world_key,
+            earlier=[],
+            retry_feedback=retry_feedback,
+        )
+        result = _merge(batches, hashes)
+        intended = [
+            check["name"]
+            for check in result
+            if not check["scenarios"] and await _submitted(world, check, lines)
+        ]
+        if intended:
+            logger.warning(
+                "dropping universal checks the submitted source data violates (retry): %s",
+                ", ".join(intended),
+            )
+            result = [check for check in result if check["name"] not in intended]
+    if not result:
+        raise SourceInvariantReviewEmptyError(
             "Source data invariant review declared no executable check, so nothing was certified"
         )
     artifact.write_text(
@@ -454,6 +697,22 @@ async def author_invariants(
         + "\n"
     )
     return result
+
+
+class SourceInvariantReviewEmptyError(ValueError):
+    """The source-data invariant reviewer produced no surviving executable checks after retry."""
+
+
+def _purge_world_batches(authoring: Path, world_key: str) -> None:
+    """Drop cached invariant batches for ``world_key`` so a retry starts from a clean slate."""
+    path = authoring / BATCHES
+    if not path.exists():
+        return
+    kept = [batch for batch in _read_batches(authoring) if batch.get("world") != world_key]
+    if kept:
+        path.write_text(json.dumps(kept, indent=2) + "\n", encoding="utf-8")
+    else:
+        path.unlink(missing_ok=True)
 
 
 def _setting(name: str, default: int) -> int:
@@ -513,10 +772,24 @@ def _merge(batches: list[dict], hashes: dict[str, str]) -> list[dict]:
 
 
 async def _review(
-    files, scenarios: dict[str, Path], world, services, *, world_key: str, known=()
+    files,
+    scenarios: dict[str, Path],
+    world,
+    services,
+    *,
+    world_key: str,
+    known=(),
+    retry_feedback: str = "",
 ) -> dict:
     digests = {key: scenario_digest(path.parent) for key, path in scenarios.items()}
-    checks, probes = await _review_session(files, scenarios, world, services, known=known)
+    checks, probes = await _review_session(
+        files,
+        scenarios,
+        world,
+        services,
+        known=known,
+        retry_feedback=retry_feedback,
+    )
     return {
         "world": world_key,
         "session": os.urandom(8).hex(),
@@ -534,6 +807,7 @@ async def review_missing(
     *,
     world_key: str,
     earlier: list[dict],
+    retry_feedback: str = "",
 ) -> list[dict]:
     """Review what earlier reviews of this world do not cover.
 
@@ -548,7 +822,12 @@ async def review_missing(
         first = shares.pop(0) if shares else []
         added.append(
             await _review(
-                files, {key: missing[key] for key in first}, world, services, world_key=world_key
+                files,
+                {key: missing[key] for key in first},
+                world,
+                services,
+                world_key=world_key,
+                retry_feedback=retry_feedback,
             )
         )
     known = _merge([*earlier, *added], {})
@@ -563,6 +842,7 @@ async def review_missing(
                 services,
                 world_key=world_key,
                 known=known,
+                retry_feedback=retry_feedback,
             )
 
     added += await asyncio.gather(*(one(share) for share in shares))
@@ -759,6 +1039,7 @@ async def _review_session(
     known=(),
     turns: asyncio.Queue | None = None,
     record=None,
+    retry_feedback: str = "",
 ) -> tuple[list[dict], list[dict]]:
     """One review conversation. With `turns`, each dict taken from it is a further turn over newly
     saved (or changed) scenarios and `record` gets what each turn reviewed; None ends it."""
@@ -1021,6 +1302,11 @@ async def _review_session(
             "declare only checks scoped to the scenarios listed to you:\n"
             + "\n".join(f"- {check['name']}: {check['violations_sql']}" for check in known)
             if known
+            else ""
+        )
+        + (
+            f"\n\nRetry feedback from prior attempt:\n{retry_feedback.strip()}"
+            if retry_feedback.strip()
             else ""
         )
     )

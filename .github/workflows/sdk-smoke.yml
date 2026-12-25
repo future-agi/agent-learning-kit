@@ -8,6 +8,10 @@ on:
   push:
     branches: [dev, main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    # Nightly CPU verification of optional heavyweight trainer-trl multimodal gradients (R2-P1-2 / R-15).
+    - cron: "0 3 * * *"
 
 # Only first-attempt PR runs share a group; keep pushes and explicit reruns independent.
 concurrency:
@@ -161,7 +165,7 @@ jobs:
       - name: Run the Node mark hook tests, failing if they skip
         shell: bash
         run: |
-          python -m pytest -q -rs tests/harness/test_simulation_mark_node.py | tee pytest.out
+          python -m pytest -q -rs tests/harness/test_simulation_mark_node.py tests/harness/test_tool_trace_node.py | tee pytest.out
           ! grep -q "skipped" pytest.out
 
   python-3-12-3:
@@ -217,6 +221,10 @@ jobs:
           tests/harness/test_source_tool_evidence.py
           tests/harness/test_instrumentation_evidence.py
           tests/harness/test_agent_type_refusal.py
+          tests/harness/test_static_analyzer.py
+          tests/harness/test_static_env_runtime.py
+          tests/harness/test_static_fallback_llm.py
+          tests/harness/test_static_tools_prompts.py
           | tee pytest.out;
           ! grep '^SKIPPED' pytest.out
           | grep -v -e 'root reads a mode-000' -e "case-sensitive disk can't spell"
@@ -427,7 +435,7 @@ jobs:
         # Unpinned install resolves OpenTelemetry SDK >= 1.40 so real Span.end() -> _on_ending dispatch is exercised.
         run: >-
           python -c "import opentelemetry.sdk.trace as t; assert hasattr(t.SpanProcessor, '_on_ending'), 'expected OTel SDK >= 1.40'"
-          && python -m pytest -q tests/test_otel_and_namespace_packaging.py
+          && python -m pytest -q tests/test_otel_and_namespace_packaging.py tests/test_cli_wheel_packaging.py
       - name: Build and install the wheel in a clean environment
         if: matrix.dependencies == 'newest'
         run: |
@@ -441,6 +449,15 @@ jobs:
           "$RUNNER_TEMP/kit-venv/bin/python" -I -m pytest -q --import-mode=importlib
           "$GITHUB_WORKSPACE/tests/practice/test_cli_simulation.py::test_default_practice_manifest_uses_committed_routing_table"
           "$GITHUB_WORKSPACE/tests/practice/test_cli_simulation.py::test_packaged_routing_table_matches_example_bytes"
+      - name: Verify fi.cli and fi.cli.output from the installed wheel outside the checkout
+        if: matrix.dependencies == 'newest'
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -c "from fi.cli.output import format_results, ResultReporter; import fi.cli.main"
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -m fi.cli --help > /dev/null
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -m fi.cli.main --help > /dev/null
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -m fi.cli.main --version
+          "$RUNNER_TEMP/kit-venv/bin/alk" --help > /dev/null
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         # Exercise the minimum LiveKit version supported by pyproject.toml. It needs openai 2, so
@@ -550,7 +567,7 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,scan-static,corpora,cua-render,bench-chem]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
@@ -559,7 +576,7 @@ jobs:
         # which the handler host imports.
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,cua-render,bench-chem]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -652,16 +669,19 @@ jobs:
               tests/test_live_mcp_worker_errors.py \
               tests/harness/test_grade.py \
               tests/harness/test_vertex_gemini_backend.py \
+              tests/harness/test_authoring_gateway.py \
               tests/harness/test_claude_workers.py \
               tests/test_harness.py \
               tests/harness/test_runtime_repair.py \
               tests/harness/test_runtime_builder_regressions.py \
               tests/harness/test_runtime_selection_admission.py \
+              tests/harness/test_dockerfile_spec_parsing.py \
               tests/harness/test_nudge_turn.py \
               tests/harness/test_seed_rows.py \
               tests/harness/test_builder_chat.py \
               --deselect tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta \
               tests/harness/test_hosted_conversation.py \
+              tests/harness/test_design_check_and_loop_fixes.py \
               tests/harness/test_source_tool_evidence.py \
               tests/harness/test_source_directory_names.py \
               tests/harness/test_storage_decision_admission.py \
@@ -669,6 +689,7 @@ jobs:
               tests/harness/test_failure_file.py \
               tests/harness/test_contract_tools_subfolder.py \
               tests/harness/test_native_workspace.py \
+              tests/harness/test_node_single_package_compile.py \
               tests/harness/test_secret_paths.py \
               tests/harness/test_secret_cleaning_files.py \
               tests/harness/test_contract_tool_seams.py \
@@ -678,9 +699,11 @@ jobs:
               tests/harness/test_import_roots.py \
               tests/harness/test_source_data_invariants_folder.py \
               tests/harness/test_hosted_authoring_entrypoint.py \
+              tests/harness/test_model_route.py \
               tests/harness/test_certify_only.py \
               tests/harness/test_bundle_author_v2.py \
               tests/harness/test_in_process_door.py \
+              tests/harness/test_world_door_script_launcher.py \
               tests/harness/test_framework_tool_spans.py \
               tests/harness/test_python_extras.py \
               tests/harness/test_tool_certification.py \
@@ -729,6 +752,7 @@ jobs:
               tests/harness/test_langgraph_reference.py \
               tests/harness/test_reading_entry.py \
               tests/harness/test_agent_reading.py \
+              tests/harness/test_reading_effort.py \
               tests/harness/test_newer_python_syntax.py \
               tests/harness/test_crewai_reference.py \
               tests/harness/test_langchain_reference.py \
@@ -747,6 +771,10 @@ jobs:
               tests/harness/test_scan_env_ai.py \
               tests/harness/test_scan_multi_agent_and_scripts.py \
               tests/harness/test_agent_scan.py \
+              tests/harness/test_static_analyzer.py \
+              tests/harness/test_static_env_runtime.py \
+              tests/harness/test_static_fallback_llm.py \
+              tests/harness/test_static_tools_prompts.py \
               tests/harness/test_authoring_entrypoint_find_agents.py \
               tests/harness/test_seed_contract.py \
               tests/harness/test_seed_record_inputs_golden.py \
@@ -793,8 +821,33 @@ jobs:
               tests/harness/test_observe_adapters.py \
               tests/harness/test_runtime_repair_observed.py \
               tests/harness/test_input_requests_observed.py \
+              tests/harness/test_track_b_protocols_and_relay.py \
+              tests/harness/test_track_b_tito_and_capture.py \
+              tests/harness/test_track_c_sdk_media.py \
+              tests/harness/test_track_c_corpora.py \
+              tests/harness/test_track_c_adapters_and_trl.py \
+              tests/harness/test_track_d_cua_limits_and_tools.py \
+              tests/harness/test_track_d_artifacts_and_render.py \
+              tests/harness/test_track_d_designworld_and_eval_card.py \
+              tests/harness/test_corpora_verdict.py \
+              tests/harness/test_corpora_latex.py \
+              tests/harness/test_geoguesser_full.py \
+              tests/harness/test_multilingual_c9.py \
+              tests/harness/test_fleurs_remote_index.py \
+              tests/harness/test_desktop_cua_tasks.py \
+              tests/harness/test_license_texts.py \
+              tests/harness/test_document_verifier.py \
+              tests/environments/test_watercolour.py \
+              tests/environments/test_designworld_six_editors.py \
+              tests/bench/test_distinct_uid_shell.py \
+              tests/bench/test_portsim_v3_v5.py \
+              tests/bench/test_airops_crews_pax.py \
+              tests/bench/test_retro_c10.py \
+              tests/bench/test_package_rl_catalog_release.py \
               tests/test_pydantic_floor.py \
-              tests/test_hosted_runner.py
+              tests/test_hosted_runner.py \
+              tests/test_rw1_decision_score.py \
+              tests/test_e2b_template_phase2.py
             echo "::endgroup::"
           done
 
@@ -826,13 +879,13 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -889,13 +942,13 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -946,13 +999,13 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -1042,7 +1095,7 @@ jobs:
     # Final gate for the sharded suites (preserving exact required check names and
     # test_claude_cost.py's main_jobs == ["kit-tests"] invariant) plus spend/cost and
     # LiveKit-pinned reference reruns.
-    needs: [kit-tests-shard, kit-tests-serial, kit-tests-timing, kit-tests-contract, postgres-judge-snapshot]
+    needs: [kit-tests-shard, kit-tests-serial, kit-tests-timing, kit-tests-contract, postgres-judge-snapshot, compose-real]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -1068,13 +1121,13 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -1118,6 +1171,30 @@ jobs:
             tests/test_reasoning_and_code_benchmarks.py \
             tests/test_rewardhack_bench.py \
             tests/test_shell_and_swe_benchmarks.py \
+            tests/bench/test_wave0_contracts.py \
+            tests/bench/test_track_a_bench_releases.py \
+            tests/bench/test_track_a_harbor_and_warm.py \
+            tests/bench/test_track_a_domains_and_from_repo.py \
+            tests/bench/test_catalog_count_integrity.py \
+            tests/bench/test_from_repo_canary_order.py \
+            tests/bench/test_image_backed_harbor.py \
+            tests/bench/test_card_arithmetic.py \
+            tests/bench/test_rubric_judge_probes.py \
+            tests/bench/test_lean_harbor.py \
+            tests/bench/test_notebook_cells.py \
+            tests/bench/test_wordle_50.py \
+            tests/bench/test_sealers.py \
+            tests/bench/test_harbor_notice_coverage.py \
+            tests/bench/test_fineenvs_weighted_reward_integration.py \
+            tests/bench/test_airops_crews_pax.py \
+            --deselect tests/bench/test_airops_crews_pax.py::test_airops_solver_highspy_mip_solve_when_installed \
+            tests/bench/test_distinct_uid_shell.py \
+            tests/bench/test_portsim_v3_v5.py \
+            --deselect tests/bench/test_portsim_v3_v5.py::test_berth_solver_live_cpsat \
+            tests/bench/test_retro_c10.py \
+            tests/harness/test_fleurs_remote_index.py \
+            tests/test_harbor_contrast_matrix.py \
+            tests/harness/test_track_b_cli_harness.py \
             tests/test_task_dataset_shipped.py \
             | tee "${RUNNER_TEMP:-/tmp}/bench_offline.out"
           if grep -E '^SKIPPED[[:space:]]' "${RUNNER_TEMP:-/tmp}/bench_offline.out" \
@@ -1143,11 +1220,37 @@ jobs:
             exit 1
           fi
           grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/bench_tau.out"
+      - name: Run live-lane CLI front-door tests
+        # Extras-free CLI front-door gate covering exit policy, void failure layers,
+        # and fixture capture. Fails if any test skips so regressions never hide.
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest -q -rs --color=no \
+            tests/live/test_cli_live_front_door.py \
+            | tee "${RUNNER_TEMP:-/tmp}/live_front_door.out"
+          if grep -E '^SKIPPED[[:space:]]' "${RUNNER_TEMP:-/tmp}/live_front_door.out" \
+            || grep -Eq '[1-9][0-9]* (skipped|xfailed|xpassed)' "${RUNNER_TEMP:-/tmp}/live_front_door.out"; then
+            echo "Unexpected skipped/xfail test(s) in live-lane CLI front-door suite" >&2
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/live_front_door.out"
       - name: Run engine + dispatch + acceptance tests
         run: >-
           python -m pytest -q --durations=10
           tests/harness/test_spend.py
           tests/harness/test_claude_cost.py
+          tests/harness/test_catalogue_weight_role.py
+          tests/harness/test_reward_weighting.py
+          tests/harness/test_bundle_releases.py
+          tests/harness/test_ors_adapter.py
+          tests/harness/test_ors_routes.py
+          tests/harness/test_terminal_verdict.py
+          tests/harness/test_trainer_adapters.py
+          tests/harness/test_trainer_async.py
+          tests/harness/test_trainer_sdk.py
+          tests/harness/test_gates.py
+          tests/test_harness_surface_conformance.py
           tests/test_benchmark_ci_coverage.py
       - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
@@ -1214,6 +1317,46 @@ jobs:
           tests/harness/test_hosted_conversation.py
           -k "mirrored or real_cli or empty_store or nothing_left_to_mirror"
 
+  compose-real:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUN_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            pyproject.toml
+          cache-suffix: compose-real
+      - name: Install the kit with its test dependencies
+        run: uv pip install --system --python "$(command -v python)" '.[harness-stores]' pytest pytest-asyncio
+      - name: Use the Compose that Dockerfile.sandbox ships
+        shell: bash
+        run: |
+          image="$(awk '$1 == "FROM" && $2 ~ /^docker:/ { print $2; exit }' Dockerfile.sandbox)"
+          test -n "$image"
+          docker pull "$image"
+          container="$(docker create "$image")"
+          mkdir -p "$HOME/.docker/cli-plugins"
+          docker cp "$container:/usr/local/libexec/docker/cli-plugins/docker-compose" "$HOME/.docker/cli-plugins/docker-compose"
+          docker rm "$container"
+          docker compose version
+      - name: Pull the image the accepted-path test starts
+        run: docker pull busybox:1.36
+      - name: Run the Compose rules against the real Compose, failing if they skip
+        shell: bash
+        run: |
+          python -m pytest -q -rs tests/test_harness_compose_real.py | tee pytest.out
+          ! grep -q "skipped" pytest.out
+
   before-push-scripts:
     # The tests of scripts/check_new_tests_in_ci.py and scripts/before_push.py. They build
     # throwaway git repositories and install nothing. Named here so that CI runs them: the
@@ -1230,3 +1373,38 @@ jobs:
           python -I scripts/test_check_new_tests_in_ci.py
           python -I scripts/test_before_push.py
           python -m unittest -v tests/test_fi_namespace_coinstall.py
+
+  trainer-trl-multimodal:
+    # Opt-in / nightly CPU verification of real trl==1.19.0 GRPOTrainer multimodal log-prob
+    # & gradient propagation (R2-P1-2 / R-15). Kept off PR kit-tests so PR CI stays fast without torch.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            pyproject.toml
+          cache-suffix: trainer-trl-cpu
+      - name: Install CPU torch and trainer-trl extra
+        run: >-
+          uv pip install --system --python "$(command -v python)"
+          --extra-index-url https://download.pytorch.org/whl/cpu
+          'torch>=2.10.0,<3' '.[trainer-trl,corpora,cua-render]' pytest
+      - name: Run real TRL 1.19 multimodal & adapter tests, failing if skipped
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest -v -rs \
+            tests/harness/test_track_c_adapters_and_trl.py \
+            tests/trainer_adapters/test_trl.py | tee trl.out
+          ! grep -q "skipped" trl.out
+          grep -Eq '[1-9][0-9]* passed' trl.out

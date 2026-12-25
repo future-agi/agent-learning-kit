@@ -203,7 +203,7 @@ def test_native_evidence_records_unobserved_state_as_not_applicable(tmp_path):
     assert any("opaque" in item for item in evidence.limitations)
 
 
-def test_observation_phase_runs_in_worker_and_rejects_state_reads(monkeypatch):
+def test_observation_phase_runs_in_worker_and_rejects_state_reads(monkeypatch, scenario_launcher):
     from concurrent.futures import ThreadPoolExecutor
     from fi.alk.harness.hosted_scheduler import _run_phase
     from fi.alk.harness import process_runtime

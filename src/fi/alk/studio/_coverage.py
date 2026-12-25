@@ -109,6 +109,7 @@ def coverage_report(
     scenarios: Sequence[Scenario] | GeneratedScenarioDraftSet,
     *,
     axes: Sequence[str] = SCENARIO_COVERAGE_AXES,
+    policy: Any = None,
 ) -> Dict[str, Any]:
     """Report structural obligations for scenarios or trusted draft readiness.
 
@@ -161,11 +162,46 @@ def coverage_report(
         declared_total += len(source_drafts)
         covered_total += ready_count
         uncovered_cells.extend(f"source_cases:{identifier}" for identifier in blocked)
-    report = {
+    from ._policy_scenarios import policy_coverage_report
+
+    scenario_list = [scenario for scenario, _ in rows]
+    rule_cov = (
+        policy_coverage_report(scenario_list, policy=policy)
+        if (policy is not None or any(getattr(getattr(s, "coverage", None), "rule_obligations", None) for s in scenario_list))
+        else None
+    )
+    if rule_cov is not None and policy is not None:
+        declared_total += int(rule_cov["total_rules"])
+        covered_total += int(rule_cov["covered_count"])
+        uncovered_cells.extend(f"policy_rule:{rid}" for rid in rule_cov["uncovered_rules"])
+
+    cov_status = (
+        "undefined"
+        if declared_total == 0
+        else ("partial" if uncovered_cells else "complete")
+    )
+    measured = declared_total > 0
+    note = (
+        "No obligations declared; coverage is undefined rather than complete."
+        if not measured
+        else (
+            f"{len(uncovered_cells)} declared obligation(s) remain uncovered."
+            if uncovered_cells
+            else "All declared obligations are covered."
+        )
+    )
+    report: Dict[str, Any] = {
         "obligation_coverage": {
             "declared": declared_total,
             "covered": covered_total,
-            "rate": round(covered_total / declared_total, 6) if declared_total else 1.0,
+            "rate": (
+                None
+                if (policy is not None and declared_total == 0)
+                else (round(covered_total / declared_total, 6) if declared_total else 1.0)
+            ),
+            "status": cov_status,
+            "measured": measured,
+            "note": note,
             "per_axis": per_axis,
             "uncovered": uncovered_cells,
         },
@@ -173,6 +209,8 @@ def coverage_report(
         # axis grid is available; reported here as the structural headline.
         "residual_uncovered": {
             "rate": round(1.0 - (covered_total / declared_total), 6) if declared_total else 0.0,
+            "status": cov_status,
+            "measured": measured,
             "method": "declared_obligations",
         },
         "metadata": {
@@ -180,6 +218,8 @@ def coverage_report(
             "library_size": len(rows),
         },
     }
+    if rule_cov is not None:
+        report["rule_coverage"] = rule_cov
     for key in COVERAGE_FORBIDDEN_HEADLINE_KEYS:
         assert key not in report, "forbidden headline key leaked to top level"
     return report

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+from collections.abc import Mapping
 
 from fi.simulate.environments.base import EnvironmentManifest
 from fi.simulate.registry import register_environment
@@ -153,11 +154,9 @@ class VoiceEnvironmentPlugin:
 
     @classmethod
     def _attach_goal_machine(cls, scenario, report: TestReport) -> None:
-        """Voice world-contract (plan §1.9, settle-only). A declared
-        ``scenario.goal`` is scored over each case transcript at episode end and
-        attached as metadata — the same idiom chat uses. No declared goal ⇒ no-op
-        (byte-identical). Voice has no per-turn hook, so this scores the run; it
-        does not (and must not) early-stop a live call or fail the run.
+        """Attach a declared goal's settle checks to each completed voice case.
+        Checks without observed environment state are recorded as unmeasured.
+        This metadata neither stops a live call nor changes its run status.
 
         Idempotent: overwrites ``goal_machine`` with the same value the streaming
         path already wrote, so streamed and reconciled cases stay identical.
@@ -167,24 +166,23 @@ class VoiceEnvironmentPlugin:
 
     @staticmethod
     def _attach_goal_to_case(scenario, case) -> None:
-        """Score ``scenario.goal`` over one case's transcript, in place."""
+        """Record the settle verdict from the case's environment state, when available."""
         goal = getattr(scenario, "goal", None)
         if goal is None:
             return
         from fi.simulate.simulation import goal_machine
 
         verification = getattr(scenario, "verification", None)
+        state = case.metadata.get("environment_state")
         settle = goal_machine.evaluate_settle(
             goal,
             verification,
-            environment_state={},
-            world_status={},
-            messages=getattr(case, "messages", None) or [],
+            environment_state=state if isinstance(state, Mapping) else None,
         )
         case.metadata["goal_machine"] = {
-            "states_reached": settle.get("states_reached", []),
-            "stop_reason": None,
-            "checks": settle.get("checks", []),
+            "states_reached": settle["states_reached"],
+            "stop_reason": settle["stop"],
+            "checks": settle["checks"],
         }
 
     def finalize_run_status(self, report: SimulationReport) -> SimulationReport:

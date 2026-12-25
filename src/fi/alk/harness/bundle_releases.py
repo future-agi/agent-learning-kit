@@ -51,7 +51,7 @@ from .hosted_scheduler import JUDGE_MODE_ENV, SubGoalResult
 from .job import actors_on, current_actors_switch
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, UNMEASURED, judge_sub_goal
-from .ors_adapter import Split, SplitType
+from .ors_adapter import Split, SplitType, is_train_split
 from .prove import executes, has_actors, prepared
 from .releases import (
     WORLD,
@@ -62,6 +62,15 @@ from .releases import (
     load_policy,
     load_suite_release,
     load_tools,
+)
+from .reward_weighting import (
+    BASELINE_UNREADABLE,
+    COMPUTATION_FAILED,
+    TRAIN_ONLY,
+    Term,
+    no_value,
+    terms_at_open,
+    weighted_reward,
 )
 from .scenario import Scenario
 from .simulator import SIMULATOR
@@ -182,6 +191,10 @@ class _Trial:
         self.user_built = bool(user_built)
         self.sub_goal_reasons: dict[str, str] | None = None
         self.episode_log_snapshot: dict[str, Any] | None = None
+        # Set by `arm_weighted_reward` when the session asked for the weighted reward: the roles and weights read off
+        # the opening state, or why there is none ("train_only", "baseline_unreadable").
+        self.reward_terms: tuple[Term, ...] | None = None
+        self.reward_unavailable: str = ""
         # A check reading `world.events` reads this trial's action log, as a hosted world's does.
         self.checked.events = lambda actor_id=None, outcome=None: self.door.events(actor_id, outcome)
 
@@ -257,12 +270,40 @@ def open_customer(
         raise TaskUnavailable(f"{task}: {exc}") from exc
 
 
+def _merge_provenance(door_provenance: Mapping[str, Any], decision: Decision) -> Decision:
+    """Stamp the door's provenance (split and digests always win), merging only `verifier` if present."""
+    provenance = dict(door_provenance)
+    if decision.provenance and "verifier" in decision.provenance:
+        provenance["verifier"] = decision.provenance["verifier"]
+    return replace(decision, provenance=provenance)
+
+
 def grade_trial(episode: Episode, judge: Judge, joint_judge: Judge | None = None) -> Decision:
     """An episode's terminal decision, stamped with what it scored (T32), on every path: the one grading every
     `Releases` shares, so a reward means the same whatever world the episode ran on. The episode's `door` is its
     `_Trial`. As the hosted scheduler, judged sub-goals go to `joint_judge` together when there is one; those it
     leaves out, or a joint judge that fails, fall back to `judge` alone."""
-    return replace(_decision(episode, judge, joint_judge), provenance=episode.door.provenance)
+    decision = _decision(episode, judge, joint_judge)
+    return _merge_provenance(episode.door.provenance, decision)
+
+
+def arm_weighted_reward(episode: Any, *, train_only: bool = True) -> None:
+    """Read the roles and weights off the opening state, for an episode whose session asked for the weighted
+    reward. Call it once, after the episode opened and before its first action. An episode these releases did
+    not open as a `_Trial` (a browser or desktop episode) is left alone, and reads `not_supported` at its end."""
+    trial = getattr(episode, "door", None)
+    if not isinstance(trial, _Trial):
+        return
+    if train_only and not is_train_split(trial.provenance.get("split")):
+        trial.reward_unavailable = TRAIN_ONLY
+        return
+    try:
+        trial.reward_terms = terms_at_open(
+            trial.scenario, trial.catalogue, trial.checked, reference=reference_of(trial.scenario.solution)
+        )
+    except Exception:  # noqa: BLE001 - a baseline that cannot be read costs the weighted value, never the episode
+        _log.warning("the opening state could not be read for the weighted reward", exc_info=True)
+        trial.reward_unavailable = BASELINE_UNREADABLE
 
 
 def _decision_parts(
@@ -274,10 +315,13 @@ def _decision_parts(
     scenario, world = trial.scenario, trial.checked
     end_reason = episode.observe().end_reason
     if end_reason is EndReason.SIMULATOR_FAILED:
-        return Decision(
-            Status.ERRORED,
-            "simulator_failed",
-            "the simulated customer's model failed, so this trial cannot be graded",
+        return (
+            Decision(
+                Status.ERRORED,
+                "simulator_failed",
+                "the simulated customer's model failed, so this trial cannot be graded",
+            ),
+            {},
         )
     if end_reason is EndReason.FAILED:
         # The customer could not answer, so the conversation is half of one: a fault, never the agent's score.
@@ -342,11 +386,12 @@ def _decision_parts(
             held, why = together.get(goal.name) or _judged(judge, goal, world, calls, messages, scenario)
             results[place] = replace(results[place], held=held, reason=why)
     log = trial.door.log.rows()
+    duplicates = duplicate_commits(log, scenario.solution)
     decision = decide(
         results,
         unmeasured=unmeasured_reasons(fault_notices(trial.faults, log, calls)) if trial.faults else (),
         world_failures=world_failure_reasons(world_failure_notices(log)),
-        duplicates=duplicate_commits(log, scenario.solution),
+        duplicates=duplicates,
         lacking_evidence=frozenset(lacking),
         off_script=off_script or None,
         failed_checks=failed_checks,
@@ -362,7 +407,7 @@ def _decision_parts(
             results, off_script=off_script, failed_checks=failed_checks, caused_by_contradiction=caused
         )
     # Fail closed: expose failure reasons only on train-split episodes of user-built environments.
-    if trial.user_built and str(trial.provenance.get("split") or "") == TRAIN:
+    if trial.user_built and is_train_split(trial.provenance.get("split")):
         reasons: dict[str, str] = {}
         for result in task_results(results):
             if result.held is not False:
@@ -373,7 +418,24 @@ def _decision_parts(
         trial.sub_goal_reasons = reasons
     else:
         trial.sub_goal_reasons = None
-    return replace(decision, sub_goals={result.name: result.held for result in task_results(results)}), parts
+    scoped = task_results(results)
+    weighted: dict[str, Any] | None = None
+    if trial.reward_terms is not None or trial.reward_unavailable:
+        try:
+            if trial.reward_terms is not None:
+                weighted = weighted_reward(
+                    passed=decision.status is Status.PASSED,
+                    off_script=bool(off_script),
+                    duplicates=bool(duplicates),
+                    results=scoped,
+                    terms=trial.reward_terms,
+                )
+            elif trial.reward_unavailable:
+                weighted = no_value(trial.reward_unavailable)
+        except Exception:  # noqa: BLE001 - a weighted-reward bug never loses or alters the official decision
+            _log.exception("weighted reward computation failed; preserving official decision")
+            weighted = no_value(COMPUTATION_FAILED)
+    return replace(decision, sub_goals={result.name: result.held for result in scoped}, weighted=weighted), parts
 
 
 def _decision(episode: Episode, judge: Judge, joint_judge: Judge | None) -> Decision:
@@ -448,6 +510,9 @@ class Served:
         if split not in set(splits.values()):
             raise ValueError(f"{environment} has no split {split!r}")
         return sorted(key for key, name in splits.items() if name == split)
+
+    def arm_weighted_reward(self, episode: Any, *, train_only: bool = True) -> None:
+        arm_weighted_reward(episode, train_only=train_only)
 
     def _release(self, environment: str) -> Any:
         try:
@@ -629,4 +694,4 @@ class BundleReleases(Served):
         if not isinstance(episode.door, _Trial):
             raise ValueError(f"episode {episode.episode_id} was not opened by these releases")
         decision, parts = _decision_parts(episode, self._judge, self._joint_judge)
-        return replace(decision, provenance=episode.door.provenance), parts
+        return _merge_provenance(episode.door.provenance, decision), parts

@@ -843,3 +843,30 @@ def test_a_credential_in_a_rows_key_is_cleaned_and_a_page_query_is_kept(ledger_e
     assert telemetry.canonical_row_bytes(
         _row._redact_value(row, ())
     ) == telemetry.canonical_row_bytes(row)
+
+
+def test_write_cursor_does_not_downgrade_row_sent_states_to_trace(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.telemetry._ledger import RunLedger
+
+    store = RunLedger(tmp_path)
+    run_meta = "run-meta-1"
+    run_full = "run-full-1"
+    run_upgrade = "run-upgrade-1"
+
+    store.write_cursor(run_meta, "metadata")
+    after_meta = store.write_cursor(run_meta, "trace")
+    assert after_meta["synced"][run_meta] == "metadata"
+    assert store.read_cursor()["synced"][run_meta] == "metadata"
+
+    store.write_cursor(run_full, "metadata+content")
+    after_full = store.write_cursor(run_full, "trace")
+    assert after_full["synced"][run_full] == "metadata+content"
+    assert store.read_cursor()["synced"][run_full] == "metadata+content"
+
+    # Upgrading from "trace" to a row-sent state still works.
+    store.write_cursor(run_upgrade, "trace")
+    upgraded = store.write_cursor(run_upgrade, "metadata")
+    assert upgraded["synced"][run_upgrade] == "metadata"
+    assert store.read_cursor()["synced"][run_upgrade] == "metadata"

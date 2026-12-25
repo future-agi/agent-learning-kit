@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
-from ..catalogue import load_catalogue
+from ..catalogue import load_catalogue, save_catalogue, unused_sub_goals
 from ..folder import check_file_drift, read_all, write_index
 from ..releases import (
     _SLUG_PATTERN,
@@ -505,6 +505,37 @@ def output_problem(out: Path) -> str:
     return f"{out} already holds {', '.join(held[:5])}" if held else ""
 
 
+def prune_unused_sub_goals(
+    suite_root: str | Path,
+    policy_profile: PolicyProfile | None = None,
+) -> list[str]:
+    """Remove sub-goals no scenario names from ``suite_root``'s catalogue, keeping any
+    referenced by ``policy_profile.scored_agent_rules``. Returns the pruned names."""
+    root = Path(suite_root)
+    if not (root / SUB_GOALS).is_file():
+        return []
+    catalogue = load_catalogue(root)
+    if not catalogue.sub_goals:
+        return []
+    scenarios = read_all(root)
+    exempt = (
+        {name for names in policy_profile.scored_agent_rules.values() for name in names}
+        if policy_profile is not None
+        else set()
+    )
+    pruned = [
+        name for name in unused_sub_goals(catalogue, scenarios) if name not in exempt
+    ]
+    if not pruned:
+        return []
+    drop = set(pruned)
+    catalogue.sub_goals = [
+        sub_goal for sub_goal in catalogue.sub_goals if sub_goal.name not in drop
+    ]
+    save_catalogue(catalogue, root)
+    return pruned
+
+
 def seal_design(
     workspace: str | Path,
     out: str | Path,
@@ -547,6 +578,7 @@ def seal_design(
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
     try:
         environment_root, suite_root = release_view(workspace, staging)
+        prune_unused_sub_goals(suite_root, design.policy_profile)
         environment_metadata: dict[str, JsonValue] = {
             **(_provenance(design, environment_root) or {}),
             **source_metadata,

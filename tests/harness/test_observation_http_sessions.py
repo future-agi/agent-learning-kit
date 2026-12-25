@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
-from pathlib import Path
 import random
 import threading
 from urllib.parse import parse_qs
@@ -108,18 +107,9 @@ def application():
 
 
 @pytest.fixture
-def phase(monkeypatch, tmp_path):
-    from fi.alk.harness import process_runtime, hosted_scheduler
+def phase(monkeypatch, tmp_path, scenario_launcher):
+    from fi.alk.harness import hosted_scheduler
 
-    original = process_runtime._allowlisted_ambient_env
-    monkeypatch.setattr(
-        process_runtime,
-        "_allowlisted_ambient_env",
-        lambda env: {
-            **original(env),
-            "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
-        },
-    )
     monkeypatch.setattr(hosted_scheduler.tempfile, "gettempdir", lambda: str(tmp_path))
 
     def invoke(source, world, entry="setup"):

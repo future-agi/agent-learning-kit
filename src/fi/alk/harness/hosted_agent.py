@@ -15,6 +15,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import logging
 import sys
 from contextlib import AsyncExitStack
 from dataclasses import replace
@@ -52,6 +53,8 @@ from .run.conversation import Transcript, converse
 from .usage import simulator_funding
 from .world_door import CALL_EXECUTION_ID_HEADER
 from .world_mcp import MCP_PATH
+
+logger = logging.getLogger(__name__)
 
 # Gateway names: the `vertex_ai/` prefix routes to Vertex; a bare name would go to the Gemini API.
 Model = Literal["vertex_ai/gemini-3.7-flash", "vertex_ai/gemini-3.8-flash"]
@@ -362,7 +365,15 @@ class McpAgent:
             arguments = json.loads(raw or "{}")
         except ValueError:
             return "error: the arguments are not valid JSON"
-        result = await self._session.call_tool(name, arguments)
+        try:
+            result = await self._session.call_tool(name, arguments)
+        except CallAborted:
+            raise
+        except Exception as exc:  # noqa: BLE001 - world MCP transport failure is platform infra
+            raise CallAborted(
+                f"world_mcp_call_failed: {type(exc).__name__}: {exc}",
+                code="call_failed",
+            ) from exc
         return ("error: " if _result_is_error(result) else "") + _text(result)
 
     async def close(self) -> None:
@@ -428,6 +439,7 @@ class HostedAgentCallRunner:
                 _scenario_document(self._context.bundle_dir, source_key),
                 getattr(self._context.job, "metadata", None),
                 source_key,
+                scenario.scenario_key,
             )
         )
         mcp_url = endpoint.address.rstrip("/")
@@ -458,8 +470,9 @@ class HostedAgentCallRunner:
                 world_root=self._context.bundle_dir,
             )
         except CallAborted as exc:
+            # The call started: seal what it kept below, then raise.
             failure = exc
-            raise
+            transcript = getattr(exc, "partial_transcript", None) or Transcript()
         except asyncio.CancelledError as exc:
             if not self._context.stop_requested():
                 raise
@@ -470,11 +483,12 @@ class HostedAgentCallRunner:
                 f"hosted_agent_failed: {type(exc).__name__}: {exc}",
                 code="target_agent_failed",
             )
+            wrapped.__cause__ = exc
             partial = getattr(exc, "partial_transcript", None)
             if partial is not None:
                 wrapped.partial_transcript = partial  # type: ignore[attr-defined]
             failure = wrapped
-            raise wrapped from exc
+            transcript = partial or Transcript()
         finally:
             sealing.set()
             await _record_text_usage(
@@ -486,6 +500,9 @@ class HostedAgentCallRunner:
                 failure=failure,
                 agent_tokens=agent.tokens,
             )
+        if failure is not None and failure.code == "world_unavailable":
+            # The world never opened, so there is no call: no transcript or trace to save.
+            raise failure
         ended = datetime.now(timezone.utc)
         trace = (
             ()
@@ -498,18 +515,27 @@ class HostedAgentCallRunner:
         )
         calls = trace or ()
         transcript.calls = list(calls)
-        transcript_id = await self._adapter.upload_artifact(
-            transcript.artifact(),
-            kind=ArtifactKind.TRANSCRIPT,
-            scenario_key=scenario.scenario_key,
-        )
-        await _upload_tool_trace(
-            self._adapter,
-            calls,
-            scenario_key=scenario.scenario_key,
-            binding=None,
-            **({"call_execution_id": call_execution_id} if call_execution_id else {}),
-        )
+        transcript_id: str | None = None
+        try:
+            transcript_id = await self._adapter.upload_artifact(
+                transcript.artifact(),
+                kind=ArtifactKind.TRANSCRIPT,
+                scenario_key=scenario.scenario_key,
+            )
+            await _upload_tool_trace(
+                self._adapter,
+                calls,
+                scenario_key=scenario.scenario_key,
+                binding=None,
+                **({"call_execution_id": call_execution_id} if call_execution_id else {}),
+            )
+        except Exception:  # noqa: BLE001 - never mask the original call failure
+            if failure is None:
+                raise
+            logger.warning(
+                "hosted agent failure artifact upload failed; keeping original failure",
+                exc_info=True,
+            )
         outcome = CallOutcome(
             calls=calls,
             turns=len(transcript.exchanges),
@@ -524,5 +550,13 @@ class HostedAgentCallRunner:
         )
         if isinstance(failure, CallCancelled):
             failure.partial = replace(outcome, stop_reason="user_canceled")
+            raise failure
+        if failure is not None:
+            if (
+                failure.partial is None
+                and failure.code != "world_unavailable"
+                and (transcript.exchanges or agent.tokens > 0)
+            ):
+                failure.partial = outcome
             raise failure
         return outcome

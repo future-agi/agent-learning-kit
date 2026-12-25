@@ -684,7 +684,7 @@
           [
             "sh",
             "-c",
-            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --extra voice --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev --extra voice\nfi\nexit \"$status\""
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --extra voice --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated' -e 'Unable to find lockfile'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev --extra voice\nfi\nexit \"$status\""
           ],
           [
             "sh",
@@ -710,7 +710,7 @@
           [
             "sh",
             "-c",
-            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev\nfi\nexit \"$status\""
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated' -e 'Unable to find lockfile'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev\nfi\nexit \"$status\""
           ],
           [
             "sh",
@@ -736,7 +736,7 @@
           [
             "sh",
             "-c",
-            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --package member-agent --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev --package member-agent\nfi\nexit \"$status\""
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --package member-agent --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated' -e 'Unable to find lockfile'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev --package member-agent\nfi\nexit \"$status\""
           ],
           [
             "ln",

@@ -259,8 +259,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self._enter()
 
+    do_PUT = do_PATCH = do_HEAD = do_OPTIONS = do_POST  # noqa: N815 - BaseHTTPRequestHandler API
+
     def do_DELETE(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        self._not_allowed("GET, POST")
+        route = self.path.split("?", 1)[0]
+        if route == "/mcp" or route.endswith("/mcp"):
+            self._not_allowed("GET, POST")
+            return
+        self._enter()
 
     def _not_allowed(self, allow: str) -> None:
         self.send_response(405)
@@ -367,9 +373,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("content-type", outcome.content_type)
         for header_name, header_value in outcome.headers.items():
             self.send_header(header_name, header_value)
-        self.send_header("content-length", str(len(content)))
+        if self.command != "HEAD":
+            self.send_header("content-length", str(len(content)))
         self.end_headers()
-        self.wfile.write(content)
+        if self.command != "HEAD":
+            self.wfile.write(content)
 
     def _reply(self, status: int, payload: object) -> None:
         self._reply_raw(status, json.dumps(payload).encode())
@@ -379,7 +387,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(content)))
         self.end_headers()
-        self.wfile.write(content)
+        if self.command != "HEAD":
+            self.wfile.write(content)
 
 
 if __name__ == "__main__":

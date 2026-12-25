@@ -98,7 +98,7 @@ def test_constants_and_vocabularies_are_the_published_ones():
 def test_registered_providers():
     # Rises with each converter: ("vapi",) once the Vapi converter lands, then
     # ("retell", "vapi") once Retell's does.
-    assert registered_providers() == ()
+    assert registered_providers() == ("retell", "vapi")
 
 
 def test_register_converter_rejects_a_duplicate(monkeypatch):

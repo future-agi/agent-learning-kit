@@ -8,7 +8,9 @@ import logging
 import math
 import os
 import shutil
+import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -21,7 +23,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, IO, Literal, Protocol
+from typing import IO, Any, Literal, Protocol
 
 from ..releases import ToolDefinition
 from ..source_model import (
@@ -38,6 +40,7 @@ from . import ddl_introspect, sqlite_introspect
 from .models import (
     AUTO_RUNTIME,
     SUPPORTED_RUNTIMES_TEXT,
+    TRUSTED_PROBE_SOURCES,
     ArtifactOrigin,
     ArtifactSourceKey,
     ContainerImageError,
@@ -47,6 +50,7 @@ from .models import (
     ImageProbeOutput,
     InspectionStageId,
     ProbeErrorItem,
+    ProbeSource,
     RegistryAuth,
     build_completed_stages,
     build_failed_stages,
@@ -57,6 +61,13 @@ from .models import (
     validate_inspect_runtime,
     validate_pinned_image_ref,
     validate_runtime,
+)
+from .oci import (
+    DEFAULT_OCI_DEADLINE_SECONDS,
+    MAX_COMPRESSED_BYTES,
+    MAX_LAYERS,
+    MAX_MANIFEST_BYTES,
+    OciRegistryClient,
 )
 from .parsers import merge_discovered_tools, parse_mcp_tools, parse_openapi_tools
 from .pii import detect_personal_data
@@ -93,6 +104,8 @@ _MAX_EXPORT_TOTAL_BYTES = 600 * 1024 * 1024  # 600 MiB
 _MAX_EXPORT_FILES = 500
 _MAX_EXPORT_SCANNED_ENTRIES = 50_000
 _MAX_EXPORT_SCANNED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+_OCI_MAX_SCANNED_ENTRIES = 1_000_000
+_OCI_MAX_SCANNED_BYTES = 10 * 1024 * 1024 * 1024  # 10 GiB
 _RUNTIME_LABEL_KEY = "ai.futureagi.alk.runtime"
 
 _CP_NOT_FOUND_PATTERNS = (
@@ -708,6 +721,75 @@ def _normalize_image_path(raw: str | None, *, allow_root: bool = False) -> str |
     return normalized
 
 
+def _path_in_allowed_dirs(
+    image_path: str,
+    prefixes: Sequence[str],
+    extra_allow: frozenset[str],
+) -> bool:
+    if image_path in extra_allow:
+        return True
+    return any(
+        image_path == prefix or image_path.startswith(prefix + "/")
+        for prefix in prefixes
+    )
+
+
+def _whiteout_affects_scope(
+    target_path: str,
+    prefixes: Sequence[str],
+    extra_allow: frozenset[str],
+) -> bool:
+    if target_path == "/":
+        return True
+    if _path_in_allowed_dirs(target_path, prefixes, extra_allow):
+        return True
+    prefix_with_slash = target_path.rstrip("/") + "/"
+    return any(p.startswith(prefix_with_slash) for p in prefixes) or any(
+        p.startswith(prefix_with_slash) for p in extra_allow
+    )
+
+
+def _preserved_ancestors(
+    preserve_paths: frozenset[Path], resolved_dest: Path
+) -> set[Path]:
+    ancestors: set[Path] = set()
+    for item in preserve_paths:
+        cur = item.parent
+        while cur != resolved_dest and cur != cur.parent:
+            ancestors.add(cur)
+            cur = cur.parent
+    return ancestors
+
+
+def _clear_directory_children(
+    target_dir: Path,
+    resolved_dest: Path,
+    *,
+    preserve_paths: frozenset[Path] = frozenset(),
+) -> None:
+    if not target_dir.exists() or not target_dir.is_dir() or target_dir.is_symlink():
+        return
+    resolved_dir = target_dir.resolve()
+    try:
+        resolved_dir.relative_to(resolved_dest)
+    except ValueError:
+        return
+    ancestors = _preserved_ancestors(preserve_paths, resolved_dest)
+    for child in list(resolved_dir.iterdir()):
+        resolved_child = child.resolve() if not child.is_symlink() else child
+        if resolved_child in preserve_paths:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            if resolved_child in ancestors:
+                _clear_directory_children(
+                    resolved_child, resolved_dest, preserve_paths=preserve_paths
+                )
+            else:
+                shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+
+
 def _extract_allowlisted(
     tar_stream: IO[bytes],
     dest_root: Path,
@@ -715,6 +797,8 @@ def _extract_allowlisted(
     image_root: str = "/",
     extra_allow_image_paths: frozenset[str] = frozenset(),
     extra_db_image_paths: frozenset[str] = frozenset(),
+    allowed_dir_prefixes: Sequence[str] | None = None,
+    apply_whiteouts: bool = False,
     budget: _ExportBudget | None = None,
     max_db_file_bytes: int = _MAX_EXPORT_DB_FILE_BYTES,
     max_text_file_bytes: int = _MAX_EXPORT_TEXT_FILE_BYTES,
@@ -728,10 +812,17 @@ def _extract_allowlisted(
     Skips symlinks, hardlinks, devices, directories, vendor dirs, denylisted DB data dirs,
     down-migrations, and any member with absolute or ``..`` paths. Bounds both extracted
     and skipped entries/bytes and drops ``TarInfo`` records as it streams.
+
+    When ``allowed_dir_prefixes`` is provided, only members inside those directories (or
+    explicitly listed in ``extra_allow_image_paths``) are extracted. When
+    ``apply_whiteouts`` is True, OCI/Docker whiteout markers (``.wh..wh..opq`` and
+    ``.wh.<name>``) are applied in layer order to previously extracted entries.
     """
     active_budget = budget if budget is not None else _ExportBudget()
     resolved_dest = dest_root.resolve()
     extracted: list[Path] = []
+    written_in_layer: set[Path] = set()
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
 
     with tarfile.open(fileobj=tar_stream, mode="r|") as archive:
         for member in archive:
@@ -784,6 +875,70 @@ def _extract_allowlisted(
             ):
                 continue
 
+            if apply_whiteouts and rel_pure.name.startswith(".wh."):
+                if rel_pure.name == ".wh..wh..opq":
+                    parent_image_path = str(image_pure.parent)
+                    if allowed_dir_prefixes is None or _whiteout_affects_scope(
+                        parent_image_path,
+                        allowed_dir_prefixes,
+                        extra_allow_image_paths,
+                    ):
+                        rel_parent = parent_image_path.lstrip("/")
+                        target_dir = (
+                            resolved_dest / rel_parent if rel_parent else resolved_dest
+                        )
+                        _clear_directory_children(
+                            target_dir,
+                            resolved_dest,
+                            preserve_paths=frozenset(written_in_layer),
+                        )
+                    continue
+                if rel_pure.name.startswith(".wh..wh."):
+                    continue
+                deleted_name = rel_pure.name[4:]
+                if (
+                    not deleted_name
+                    or deleted_name in (".", "..")
+                    or "/" in deleted_name
+                    or "\\" in deleted_name
+                    or "\x00" in deleted_name
+                ):
+                    continue
+                deleted_image_path = str(image_pure.parent / deleted_name)
+                if _is_denylisted_image_path(deleted_image_path):
+                    continue
+                if allowed_dir_prefixes is None or _whiteout_affects_scope(
+                    deleted_image_path,
+                    allowed_dir_prefixes,
+                    extra_allow_image_paths,
+                ):
+                    rel_victim = deleted_image_path.lstrip("/")
+                    if rel_victim:
+                        victim = (resolved_dest / rel_victim).resolve()
+                        try:
+                            victim.relative_to(resolved_dest)
+                        except ValueError:
+                            continue
+                        if victim != resolved_dest and victim not in written_in_layer:
+                            if victim.is_dir() and not victim.is_symlink():
+                                preserved = frozenset(written_in_layer)
+                                if victim in _preserved_ancestors(
+                                    preserved, resolved_dest
+                                ):
+                                    _clear_directory_children(
+                                        victim, resolved_dest, preserve_paths=preserved
+                                    )
+                                else:
+                                    shutil.rmtree(victim)
+                            elif victim.exists() or victim.is_symlink():
+                                victim.unlink(missing_ok=True)
+                continue
+
+            if allowed_dir_prefixes is not None and not _path_in_allowed_dirs(
+                image_path, allowed_dir_prefixes, extra_allow_image_paths
+            ):
+                continue
+
             filename_lower = rel_pure.name.lower()
             is_explicit = image_path in extra_allow_image_paths
             is_db = (
@@ -822,9 +977,7 @@ def _extract_allowlisted(
                     stages=build_failed_stages("inspect_schema", detail),
                 )
             if active_budget.total_bytes + member.size > max_total_bytes:
-                detail = (
-                    f"total exported size exceeds cap ({max_total_bytes} bytes)"
-                )
+                detail = f"total exported size exceeds cap ({max_total_bytes} bytes)"
                 raise ContainerImageError(
                     "image_export_too_large",
                     detail,
@@ -844,11 +997,13 @@ def _extract_allowlisted(
             src = archive.extractfile(member)
             if src is None:
                 continue
+            if apply_whiteouts and target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
             target.parent.mkdir(parents=True, exist_ok=True)
             written = 0
             fd = os.open(
                 target,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                open_flags,
                 0o600,
             )
             try:
@@ -861,9 +1016,7 @@ def _extract_allowlisted(
                         written > per_file_cap
                         or active_budget.total_bytes + written > max_total_bytes
                     ):
-                        detail = (
-                            f"exported file {image_path} exceeded size cap while streaming"
-                        )
+                        detail = f"exported file {image_path} exceeded size cap while streaming"
                         raise ContainerImageError(
                             "image_export_too_large",
                             detail,
@@ -880,6 +1033,8 @@ def _extract_allowlisted(
 
             active_budget.file_count += 1
             active_budget.total_bytes += written
+            if apply_whiteouts:
+                written_in_layer.add(target)
             extracted.append(target)
 
     return extracted
@@ -917,7 +1072,9 @@ def _make_child_rlimit_preexec(
 
         try:
             soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-            capped_mem = min(mem_bytes, hard) if hard != resource.RLIM_INFINITY else mem_bytes
+            capped_mem = (
+                min(mem_bytes, hard) if hard != resource.RLIM_INFINITY else mem_bytes
+            )
             resource.setrlimit(resource.RLIMIT_AS, (capped_mem, capped_mem))
         except (ValueError, OSError) as exc:
             if not is_darwin:
@@ -1211,7 +1368,328 @@ class ImageProbeRunner(Protocol):
     ) -> ImageProbeOutput: ...
 
 
-class DockerImageProbeRunner:
+@dataclass(frozen=True)
+class _ExportPlan:
+    cp_targets: list[tuple[str, str]]
+    copy_dirs: tuple[str, ...]
+    search_roots: list[str]
+    explicit_allow: frozenset[str]
+    explicit_db: frozenset[str]
+
+
+class _ExportProbeRunnerBase:
+    """Shared export-planning and post-export sandboxed introspection base for Docker & OCI runners."""
+
+    def __init__(
+        self,
+        *,
+        db_path: str | None = None,
+        ddl_path: str | None = None,
+        openapi_path: str | None = None,
+        mcp_tools_path: str | None = None,
+        registry_auth: RegistryAuth | None = None,
+        timeout_seconds: float | None = None,
+        memory_mb: int | None = None,
+        cpus: float | None = None,
+        pids_limit: int | None = None,
+        max_output_bytes: int = _DEFAULT_MAX_OUTPUT_BYTES,
+        max_export_db_bytes: int = _MAX_EXPORT_DB_FILE_BYTES,
+        max_export_text_bytes: int = _MAX_EXPORT_TEXT_FILE_BYTES,
+        max_export_total_bytes: int = _MAX_EXPORT_TOTAL_BYTES,
+        max_export_files: int = _MAX_EXPORT_FILES,
+        skip_schema: bool = False,
+        skip_openapi: bool = False,
+        skip_mcp: bool = False,
+    ) -> None:
+        self.db_path = db_path
+        self.ddl_path = ddl_path
+        self.openapi_path = openapi_path
+        self.mcp_tools_path = mcp_tools_path
+        self.registry_auth = registry_auth
+        self.limits = derive_container_limits(
+            memory_mb=memory_mb,
+            cpus=cpus,
+            pids_limit=pids_limit,
+            timeout_seconds=timeout_seconds,
+        )
+        self.timeout_seconds = self.limits.timeout_seconds
+        self.max_output_bytes = max_output_bytes
+        self.max_export_db_bytes = max_export_db_bytes
+        self.max_export_text_bytes = max_export_text_bytes
+        self.max_export_total_bytes = max_export_total_bytes
+        self.max_export_files = max_export_files
+        self.skip_schema = skip_schema
+        self.skip_openapi = skip_openapi
+        self.skip_mcp = skip_mcp
+
+    def _compute_export_plan(self, working_dir: str | None) -> _ExportPlan:
+        """Compute deduplicated directory export roots, ``docker cp`` targets, and explicit paths."""
+        search_roots: list[str] = []
+        if working_dir and working_dir not in search_roots:
+            search_roots.append(working_dir)
+        for root in ddl_introspect.DEFAULT_CONTAINER_SEARCH_ROOTS:
+            normalized = _normalize_image_path(root, allow_root=False)
+            if normalized and normalized not in search_roots:
+                search_roots.append(normalized)
+
+        explicit_allow: set[str] = set()
+        explicit_db: set[str] = set()
+        explicit_dir_roots: list[str] = []
+        explicit_root_files: list[str] = []
+
+        for raw_path, is_db_flag in (
+            (self.db_path, True),
+            (self.ddl_path, False),
+            (self.openapi_path, False),
+            (self.mcp_tools_path, False),
+        ):
+            if not raw_path:
+                continue
+            normalized = _normalize_image_path(raw_path, allow_root=False)
+            if normalized is None:
+                detail = f"disallowed or invalid explicit container path: {raw_path!r}"
+                raise ContainerImageError(
+                    "image_export_failed",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                )
+            explicit_allow.add(normalized)
+            if is_db_flag:
+                explicit_db.add(normalized)
+            parent = str(PurePosixPath(normalized).parent)
+            if parent == "/":
+                if normalized not in explicit_root_files:
+                    explicit_root_files.append(normalized)
+            elif not _is_denylisted_image_path(parent):
+                if parent not in explicit_dir_roots:
+                    explicit_dir_roots.append(parent)
+            else:
+                detail = f"explicit path targets denylisted directory: {raw_path!r}"
+                raise ContainerImageError(
+                    "image_export_failed",
+                    detail,
+                    failed_stage="inspect_schema",
+                    stages=build_failed_stages("inspect_schema", detail),
+                )
+
+        # Deduplicate directory copy targets: skip a root if a shallower ancestor is already copied.
+        all_dir_roots: list[str] = []
+        for root in [*search_roots, *explicit_dir_roots]:
+            if root not in all_dir_roots:
+                all_dir_roots.append(root)
+
+        def _is_covered_by_ancestor(candidate: str, chosen: Sequence[str]) -> bool:
+            return any(
+                candidate == existing or candidate.startswith(existing + "/")
+                for existing in chosen
+            )
+
+        sorted_by_depth = sorted(
+            all_dir_roots, key=lambda r: (len(PurePosixPath(r).parts), r)
+        )
+        copy_dirs: list[str] = []
+        for root in sorted_by_depth:
+            if not _is_covered_by_ancestor(root, copy_dirs):
+                copy_dirs.append(root)
+
+        # Copy each directory WITHOUT trailing "/." so symlinked directories (e.g.
+        # /data -> /var/lib/postgresql/data) emit a SYMTYPE tar entry that is skipped
+        # instead of dereferencing into denylisted database data folders.
+        cp_targets: list[tuple[str, str]] = [
+            (d, str(PurePosixPath(d).parent)) for d in copy_dirs
+        ]
+        for root_file in explicit_root_files:
+            cp_targets.append((root_file, "/"))
+
+        return _ExportPlan(
+            cp_targets=cp_targets,
+            copy_dirs=tuple(copy_dirs),
+            search_roots=search_roots,
+            explicit_allow=frozenset(explicit_allow),
+            explicit_db=frozenset(explicit_db),
+        )
+
+    def _build_export_plan(
+        self, working_dir: str | None
+    ) -> tuple[list[tuple[str, str]], list[str], frozenset[str], frozenset[str]]:
+        """Compute deduplicated ``docker cp`` targets and ordered search roots."""
+        plan = self._compute_export_plan(working_dir)
+        return (
+            plan.cp_targets,
+            plan.search_roots,
+            plan.explicit_allow,
+            plan.explicit_db,
+        )
+
+    def _introspect_exported_dir(
+        self,
+        export_dir: Path,
+        *,
+        runtime_token: str,
+        search_roots: Sequence[str],
+        label_runtime: str | None,
+        probe_source: ProbeSource,
+        resolved_digest: str,
+        deadline: float,
+    ) -> ImageProbeOutput:
+        """Run sandboxed stdlib introspection against exported container files."""
+        rebased_config: dict[str, Any] = {
+            "runtime": runtime_token,
+            "search_roots": [
+                _rebase_image_path(export_dir, root) for root in search_roots
+            ],
+        }
+        if label_runtime:
+            rebased_config["label_runtime"] = label_runtime
+        if self.db_path:
+            rebased_config["db_path"] = _rebase_image_path(export_dir, self.db_path)
+        if self.ddl_path:
+            rebased_config["ddl_path"] = _rebase_image_path(export_dir, self.ddl_path)
+        if self.openapi_path:
+            rebased_config["openapi_path"] = _rebase_image_path(
+                export_dir, self.openapi_path
+            )
+        if self.mcp_tools_path:
+            rebased_config["mcp_tools_path"] = _rebase_image_path(
+                export_dir, self.mcp_tools_path
+            )
+        if self.skip_schema:
+            rebased_config["skip_schema"] = True
+        if self.skip_openapi:
+            rebased_config["skip_openapi"] = True
+        if self.skip_mcp:
+            rebased_config["skip_mcp"] = True
+
+        parse_timeout = max(5.0, deadline - time.monotonic())
+        returncode, stdout, stderr = _run_capped_subprocess(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                _INTROSPECT_SOURCE,
+                json.dumps(rebased_config),
+            ],
+            timeout_seconds=parse_timeout,
+            max_stdout_bytes=self.max_output_bytes,
+            label="sandboxed schema introspection",
+            env={},
+            cwd=export_dir,
+            preexec_fn=_make_child_rlimit_preexec(self.limits.memory_mb, parse_timeout),
+            stage="inspect_schema",
+            registry_auth=self.registry_auth,
+        )
+
+        parsed_payload: dict[str, Any] | None = None
+        if stdout.strip():
+            try:
+                loaded = json.loads(stdout)
+                if isinstance(loaded, dict):
+                    parsed_payload = loaded
+            except (ValueError, RecursionError):
+                parsed_payload = None
+
+        if parsed_payload is not None and (
+            parsed_payload.get("error_items") or parsed_payload.get("errors")
+        ):
+            rewritten_payload = dict(parsed_payload)
+            if isinstance(parsed_payload.get("errors"), list):
+                rewritten_payload["errors"] = [
+                    _rewrite_export_paths(str(err), export_dir)
+                    for err in parsed_payload["errors"]
+                ]
+            if isinstance(parsed_payload.get("error_items"), list):
+                rewritten_items: list[Any] = []
+                for item in parsed_payload["error_items"]:
+                    if isinstance(item, Mapping):
+                        updated = dict(item)
+                        if "detail" in updated:
+                            updated["detail"] = _rewrite_export_paths(
+                                str(updated["detail"]), export_dir
+                            )
+                        rewritten_items.append(updated)
+                    else:
+                        rewritten_items.append(item)
+                rewritten_payload["error_items"] = rewritten_items
+            _raise_structured_probe_errors(rewritten_payload)
+
+        if returncode != 0:
+            raw_detail = _rewrite_export_paths(
+                (stderr or stdout or "").strip(), export_dir
+            )
+            detail = (
+                f"sandboxed schema introspection failed ({returncode}): {raw_detail}"
+            )
+            raise ContainerImageError(
+                "image_probe_failed",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            )
+
+        if parsed_payload is None:
+            detail = "container inspection did not emit a valid JSON object"
+            raise ContainerImageError(
+                "image_probe_failed",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            )
+
+        try:
+            tables, row_counts = _raw_tables_to_source_tables(
+                parsed_payload.get("tables") or (),
+                parsed_payload.get("relationships") or (),
+            )
+            raw_engine = parsed_payload.get("detected_engine")
+            detected_engine: Literal["sqlite", "postgres", "mysql", "sql"] | None = (
+                raw_engine
+                if raw_engine in ("sqlite", "postgres", "mysql", "sql")
+                else None
+            )
+            raw_schema_src = parsed_payload.get("detected_schema_source")
+            raw_openapi_src = parsed_payload.get("detected_openapi_source")
+            raw_mcp_src = parsed_payload.get("detected_mcp_source")
+            return ImageProbeOutput(
+                tables=tables,
+                table_row_counts=row_counts,
+                schema_sql=str(parsed_payload.get("schema_sql") or ""),
+                openapi_spec=parsed_payload.get("openapi_spec"),
+                mcp_tools=parsed_payload.get("mcp_tools"),
+                declared_runtime=parsed_payload.get("declared_runtime"),
+                detected_engine=detected_engine,
+                detected_schema_source=(
+                    _rewrite_export_paths(str(raw_schema_src), export_dir)
+                    if raw_schema_src
+                    else None
+                ),
+                detected_openapi_source=(
+                    _rewrite_export_paths(str(raw_openapi_src), export_dir)
+                    if raw_openapi_src
+                    else None
+                ),
+                detected_mcp_source=(
+                    _rewrite_export_paths(str(raw_mcp_src), export_dir)
+                    if raw_mcp_src
+                    else None
+                ),
+                probe_source=probe_source,
+                resolved_image_digest=resolved_digest,
+            )
+        except Exception as exc:
+            detail = _rewrite_export_paths(
+                f"container inspection output failed schema validation: {exc}",
+                export_dir,
+            )
+            raise ContainerImageError(
+                "image_probe_failed",
+                detail,
+                failed_stage="inspect_schema",
+                stages=build_failed_stages("inspect_schema", detail),
+            ) from exc
+
+
+class DockerImageProbeRunner(_ExportProbeRunnerBase):
     """Probe runner that exports allowlisted files via ``docker create`` + ``docker cp`` without ever starting the image."""
 
     def __init__(
@@ -1236,27 +1714,26 @@ class DockerImageProbeRunner:
         skip_openapi: bool = False,
         skip_mcp: bool = False,
     ) -> None:
-        self.db_path = db_path
-        self.ddl_path = ddl_path
-        self.openapi_path = openapi_path
-        self.mcp_tools_path = mcp_tools_path
-        self.registry_auth = registry_auth
-        self.pull = pull
-        self.limits = derive_container_limits(
+        super().__init__(
+            db_path=db_path,
+            ddl_path=ddl_path,
+            openapi_path=openapi_path,
+            mcp_tools_path=mcp_tools_path,
+            registry_auth=registry_auth,
+            timeout_seconds=timeout_seconds,
             memory_mb=memory_mb,
             cpus=cpus,
             pids_limit=pids_limit,
-            timeout_seconds=timeout_seconds,
+            max_output_bytes=max_output_bytes,
+            max_export_db_bytes=max_export_db_bytes,
+            max_export_text_bytes=max_export_text_bytes,
+            max_export_total_bytes=max_export_total_bytes,
+            max_export_files=max_export_files,
+            skip_schema=skip_schema,
+            skip_openapi=skip_openapi,
+            skip_mcp=skip_mcp,
         )
-        self.timeout_seconds = self.limits.timeout_seconds
-        self.max_output_bytes = max_output_bytes
-        self.max_export_db_bytes = max_export_db_bytes
-        self.max_export_text_bytes = max_export_text_bytes
-        self.max_export_total_bytes = max_export_total_bytes
-        self.max_export_files = max_export_files
-        self.skip_schema = skip_schema
-        self.skip_openapi = skip_openapi
-        self.skip_mcp = skip_mcp
+        self.pull = pull
 
     def _run_docker_pull(
         self, validated_ref: str, *, env: Mapping[str, str] | None = None
@@ -1365,95 +1842,6 @@ class DockerImageProbeRunner:
             if isinstance(raw_rt, str) and raw_rt.strip():
                 label_runtime = raw_rt.strip()
         return working_dir, label_runtime
-
-    def _build_export_plan(
-        self, working_dir: str | None
-    ) -> tuple[list[tuple[str, str]], list[str], frozenset[str], frozenset[str]]:
-        """Compute deduplicated ``docker cp`` targets and ordered search roots."""
-        search_roots: list[str] = []
-        if working_dir and working_dir not in search_roots:
-            search_roots.append(working_dir)
-        for root in ddl_introspect.DEFAULT_CONTAINER_SEARCH_ROOTS:
-            normalized = _normalize_image_path(root, allow_root=False)
-            if normalized and normalized not in search_roots:
-                search_roots.append(normalized)
-
-        explicit_allow: set[str] = set()
-        explicit_db: set[str] = set()
-        explicit_dir_roots: list[str] = []
-        explicit_root_files: list[str] = []
-
-        for raw_path, is_db_flag in (
-            (self.db_path, True),
-            (self.ddl_path, False),
-            (self.openapi_path, False),
-            (self.mcp_tools_path, False),
-        ):
-            if not raw_path:
-                continue
-            normalized = _normalize_image_path(raw_path, allow_root=False)
-            if normalized is None:
-                detail = f"disallowed or invalid explicit container path: {raw_path!r}"
-                raise ContainerImageError(
-                    "image_export_failed",
-                    detail,
-                    failed_stage="inspect_schema",
-                    stages=build_failed_stages("inspect_schema", detail),
-                )
-            explicit_allow.add(normalized)
-            if is_db_flag:
-                explicit_db.add(normalized)
-            parent = str(PurePosixPath(normalized).parent)
-            if parent == "/":
-                if normalized not in explicit_root_files:
-                    explicit_root_files.append(normalized)
-            elif not _is_denylisted_image_path(parent):
-                if parent not in explicit_dir_roots:
-                    explicit_dir_roots.append(parent)
-            else:
-                detail = f"explicit path targets denylisted directory: {raw_path!r}"
-                raise ContainerImageError(
-                    "image_export_failed",
-                    detail,
-                    failed_stage="inspect_schema",
-                    stages=build_failed_stages("inspect_schema", detail),
-                )
-
-        # Deduplicate directory copy targets: skip a root if a shallower ancestor is already copied.
-        all_dir_roots: list[str] = []
-        for root in [*search_roots, *explicit_dir_roots]:
-            if root not in all_dir_roots:
-                all_dir_roots.append(root)
-
-        def _is_covered_by_ancestor(candidate: str, chosen: Sequence[str]) -> bool:
-            return any(
-                candidate == existing or candidate.startswith(existing + "/")
-                for existing in chosen
-            )
-
-        sorted_by_depth = sorted(
-            all_dir_roots, key=lambda r: (len(PurePosixPath(r).parts), r)
-        )
-        copy_dirs: list[str] = []
-        for root in sorted_by_depth:
-            if not _is_covered_by_ancestor(root, copy_dirs):
-                copy_dirs.append(root)
-
-        # Copy each directory WITHOUT trailing "/." so symlinked directories (e.g.
-        # /data -> /var/lib/postgresql/data) emit a SYMTYPE tar entry that is skipped
-        # instead of dereferencing into denylisted database data folders.
-        cp_targets: list[tuple[str, str]] = [
-            (d, str(PurePosixPath(d).parent)) for d in copy_dirs
-        ]
-        for root_file in explicit_root_files:
-            cp_targets.append((root_file, "/"))
-
-        return (
-            cp_targets,
-            search_roots,
-            frozenset(explicit_allow),
-            frozenset(explicit_db),
-        )
 
     def _copy_target_into_export(
         self,
@@ -1615,8 +2003,8 @@ class DockerImageProbeRunner:
 
         resolved_digest, resolved_platform = self._pull_and_verify_digest(validated_ref)
         working_dir, label_runtime = self._inspect_image_config(validated_ref)
-        cp_targets, search_roots, explicit_allow, explicit_db = (
-            self._build_export_plan(working_dir)
+        cp_targets, search_roots, explicit_allow, explicit_db = self._build_export_plan(
+            working_dir
         )
 
         container_name = f"alk-inspect-{uuid.uuid4().hex[:16]}"
@@ -1672,161 +2060,148 @@ class DockerImageProbeRunner:
             finally:
                 _force_remove_container(container_name)
 
-            rebased_config: dict[str, Any] = {
-                "runtime": runtime_token,
-                "search_roots": [
-                    _rebase_image_path(export_dir, root) for root in search_roots
-                ],
-            }
-            if label_runtime:
-                rebased_config["label_runtime"] = label_runtime
-            if self.db_path:
-                rebased_config["db_path"] = _rebase_image_path(export_dir, self.db_path)
-            if self.ddl_path:
-                rebased_config["ddl_path"] = _rebase_image_path(
-                    export_dir, self.ddl_path
-                )
-            if self.openapi_path:
-                rebased_config["openapi_path"] = _rebase_image_path(
-                    export_dir, self.openapi_path
-                )
-            if self.mcp_tools_path:
-                rebased_config["mcp_tools_path"] = _rebase_image_path(
-                    export_dir, self.mcp_tools_path
-                )
-            if self.skip_schema:
-                rebased_config["skip_schema"] = True
-            if self.skip_openapi:
-                rebased_config["skip_openapi"] = True
-            if self.skip_mcp:
-                rebased_config["skip_mcp"] = True
-
-            parse_timeout = max(5.0, deadline - time.monotonic())
-            returncode, stdout, stderr = _run_capped_subprocess(
-                [
-                    sys.executable,
-                    "-I",
-                    "-c",
-                    _INTROSPECT_SOURCE,
-                    json.dumps(rebased_config),
-                ],
-                timeout_seconds=parse_timeout,
-                max_stdout_bytes=self.max_output_bytes,
-                label="sandboxed schema introspection",
-                env={},
-                cwd=export_dir,
-                preexec_fn=_make_child_rlimit_preexec(
-                    self.limits.memory_mb, parse_timeout
-                ),
-                stage="inspect_schema",
-                registry_auth=self.registry_auth,
+            return self._introspect_exported_dir(
+                export_dir,
+                runtime_token=runtime_token,
+                search_roots=search_roots,
+                label_runtime=label_runtime,
+                probe_source="docker",
+                resolved_digest=resolved_digest,
+                deadline=deadline,
             )
 
-            parsed_payload: dict[str, Any] | None = None
-            if stdout.strip():
-                try:
-                    loaded = json.loads(stdout)
-                    if isinstance(loaded, dict):
-                        parsed_payload = loaded
-                except (ValueError, RecursionError):
-                    parsed_payload = None
 
-            if parsed_payload is not None and (
-                parsed_payload.get("error_items") or parsed_payload.get("errors")
-            ):
-                rewritten_payload = dict(parsed_payload)
-                if isinstance(parsed_payload.get("errors"), list):
-                    rewritten_payload["errors"] = [
-                        _rewrite_export_paths(str(err), export_dir)
-                        for err in parsed_payload["errors"]
-                    ]
-                if isinstance(parsed_payload.get("error_items"), list):
-                    rewritten_items: list[Any] = []
-                    for item in parsed_payload["error_items"]:
-                        if isinstance(item, Mapping):
-                            updated = dict(item)
-                            if "detail" in updated:
-                                updated["detail"] = _rewrite_export_paths(
-                                    str(updated["detail"]), export_dir
-                                )
-                            rewritten_items.append(updated)
-                        else:
-                            rewritten_items.append(item)
-                    rewritten_payload["error_items"] = rewritten_items
-                _raise_structured_probe_errors(rewritten_payload)
+class OciRegistryProbeRunner(_ExportProbeRunnerBase):
+    """Daemonless probe runner that pulls OCI manifests/layers over HTTPS directly into allowlisted extraction."""
 
-            if returncode != 0:
-                raw_detail = _rewrite_export_paths(
-                    (stderr or stdout or "").strip(), export_dir
-                )
-                detail = f"sandboxed schema introspection failed ({returncode}): {raw_detail}"
-                raise ContainerImageError(
-                    "image_probe_failed",
-                    detail,
-                    failed_stage="inspect_schema",
-                    stages=build_failed_stages("inspect_schema", detail),
-                )
+    def __init__(
+        self,
+        *,
+        db_path: str | None = None,
+        ddl_path: str | None = None,
+        openapi_path: str | None = None,
+        mcp_tools_path: str | None = None,
+        registry_auth: RegistryAuth | None = None,
+        deadline_seconds: float | None = None,
+        timeout_seconds: float | None = None,
+        memory_mb: int | None = None,
+        cpus: float | None = None,
+        pids_limit: int | None = None,
+        max_output_bytes: int = _DEFAULT_MAX_OUTPUT_BYTES,
+        max_export_db_bytes: int = _MAX_EXPORT_DB_FILE_BYTES,
+        max_export_text_bytes: int = _MAX_EXPORT_TEXT_FILE_BYTES,
+        max_export_total_bytes: int = _MAX_EXPORT_TOTAL_BYTES,
+        max_export_files: int = _MAX_EXPORT_FILES,
+        max_manifest_bytes: int = MAX_MANIFEST_BYTES,
+        max_layers: int = MAX_LAYERS,
+        max_compressed_bytes: int = MAX_COMPRESSED_BYTES,
+        max_scanned_entries: int = _OCI_MAX_SCANNED_ENTRIES,
+        max_scanned_bytes: int = _OCI_MAX_SCANNED_BYTES,
+        ssl_context: ssl.SSLContext | None = None,
+        connector: Callable[..., socket.socket] | None = None,
+        skip_schema: bool = False,
+        skip_openapi: bool = False,
+        skip_mcp: bool = False,
+    ) -> None:
+        effective_deadline = (
+            deadline_seconds
+            if deadline_seconds is not None
+            else (
+                timeout_seconds
+                if timeout_seconds is not None
+                else DEFAULT_OCI_DEADLINE_SECONDS
+            )
+        )
+        super().__init__(
+            db_path=db_path,
+            ddl_path=ddl_path,
+            openapi_path=openapi_path,
+            mcp_tools_path=mcp_tools_path,
+            registry_auth=registry_auth,
+            timeout_seconds=effective_deadline,
+            memory_mb=memory_mb,
+            cpus=cpus,
+            pids_limit=pids_limit,
+            max_output_bytes=max_output_bytes,
+            max_export_db_bytes=max_export_db_bytes,
+            max_export_text_bytes=max_export_text_bytes,
+            max_export_total_bytes=max_export_total_bytes,
+            max_export_files=max_export_files,
+            skip_schema=skip_schema,
+            skip_openapi=skip_openapi,
+            skip_mcp=skip_mcp,
+        )
+        self.max_manifest_bytes = max_manifest_bytes
+        self.max_layers = max_layers
+        self.max_compressed_bytes = max_compressed_bytes
+        self.max_scanned_entries = max_scanned_entries
+        self.max_scanned_bytes = max_scanned_bytes
+        self.ssl_context = ssl_context
+        self.connector = connector
 
-            if parsed_payload is None:
-                detail = "container inspection did not emit a valid JSON object"
-                raise ContainerImageError(
-                    "image_probe_failed",
-                    detail,
-                    failed_stage="inspect_schema",
-                    stages=build_failed_stages("inspect_schema", detail),
-                )
+    def probe(
+        self, image_ref: str, runtime: str | ContainerRuntime
+    ) -> ImageProbeOutput:
+        validated_ref = validate_inspect_image_ref(image_ref)
+        requested_runtime = validate_inspect_runtime(runtime)
+        runtime_token = (
+            requested_runtime.value if requested_runtime is not None else AUTO_RUNTIME
+        )
 
-            try:
-                tables, row_counts = _raw_tables_to_source_tables(
-                    parsed_payload.get("tables") or (),
-                    parsed_payload.get("relationships") or (),
-                )
-                raw_engine = parsed_payload.get("detected_engine")
-                detected_engine: Literal["sqlite", "postgres", "mysql", "sql"] | None = (
-                    raw_engine
-                    if raw_engine in ("sqlite", "postgres", "mysql", "sql")
-                    else None
-                )
-                raw_schema_src = parsed_payload.get("detected_schema_source")
-                raw_openapi_src = parsed_payload.get("detected_openapi_source")
-                raw_mcp_src = parsed_payload.get("detected_mcp_source")
-                return ImageProbeOutput(
-                    tables=tables,
-                    table_row_counts=row_counts,
-                    schema_sql=str(parsed_payload.get("schema_sql") or ""),
-                    openapi_spec=parsed_payload.get("openapi_spec"),
-                    mcp_tools=parsed_payload.get("mcp_tools"),
-                    declared_runtime=parsed_payload.get("declared_runtime"),
-                    detected_engine=detected_engine,
-                    detected_schema_source=(
-                        _rewrite_export_paths(str(raw_schema_src), export_dir)
-                        if raw_schema_src
-                        else None
-                    ),
-                    detected_openapi_source=(
-                        _rewrite_export_paths(str(raw_openapi_src), export_dir)
-                        if raw_openapi_src
-                        else None
-                    ),
-                    detected_mcp_source=(
-                        _rewrite_export_paths(str(raw_mcp_src), export_dir)
-                        if raw_mcp_src
-                        else None
-                    ),
-                    probe_source="docker",
-                    resolved_image_digest=resolved_digest,
-                )
-            except Exception as exc:
-                detail = _rewrite_export_paths(
-                    f"container inspection output failed schema validation: {exc}",
+        deadline = time.monotonic() + self.timeout_seconds
+        client = OciRegistryClient(
+            registry_auth=self.registry_auth,
+            deadline=deadline,
+            max_manifest_bytes=self.max_manifest_bytes,
+            max_layers=self.max_layers,
+            max_compressed_bytes=self.max_compressed_bytes,
+            ssl_context=self.ssl_context,
+            connector=self.connector,
+        )
+        resolved = client.resolve_image(validated_ref)
+        working_dir = _normalize_image_path(resolved.working_dir_raw, allow_root=False)
+        raw_label_runtime = resolved.labels.get(_RUNTIME_LABEL_KEY)
+        label_runtime = (
+            raw_label_runtime.strip()
+            if isinstance(raw_label_runtime, str) and raw_label_runtime.strip()
+            else None
+        )
+        plan = self._compute_export_plan(working_dir)
+
+        with tempfile.TemporaryDirectory(prefix="alk-oci-export-") as tmp_dir:
+            export_dir = Path(tmp_dir)
+            budget = _ExportBudget()
+
+            def _extract_layer(tar_stream: IO[bytes]) -> None:
+                _extract_allowlisted(
+                    tar_stream,
                     export_dir,
+                    image_root="/",
+                    extra_allow_image_paths=plan.explicit_allow,
+                    extra_db_image_paths=plan.explicit_db,
+                    allowed_dir_prefixes=plan.copy_dirs,
+                    apply_whiteouts=True,
+                    budget=budget,
+                    max_db_file_bytes=self.max_export_db_bytes,
+                    max_text_file_bytes=self.max_export_text_bytes,
+                    max_total_bytes=self.max_export_total_bytes,
+                    max_files=self.max_export_files,
+                    max_scanned_entries=self.max_scanned_entries,
+                    max_scanned_bytes=self.max_scanned_bytes,
                 )
-                raise ContainerImageError(
-                    "image_probe_failed",
-                    detail,
-                    failed_stage="inspect_schema",
-                    stages=build_failed_stages("inspect_schema", detail),
-                ) from exc
+
+            for layer in resolved.layers:
+                client.stream_layer(resolved, layer, _extract_layer)
+
+            return self._introspect_exported_dir(
+                export_dir,
+                runtime_token=runtime_token,
+                search_roots=plan.search_roots,
+                label_runtime=label_runtime,
+                probe_source="oci_registry",
+                resolved_digest=resolved.pinned_ref,
+                deadline=deadline,
+            )
 
 
 class LocalFixtureProbeRunner:
@@ -1968,9 +2343,7 @@ def _check_engine_artifacts(
         return
     expected = runtime.source_engine
     if expected == "sqlite" and detected != "sqlite":
-        detail = (
-            f"runtime {runtime.value!r} expects SQLite schema, but discovered {detected} DDL"
-        )
+        detail = f"runtime {runtime.value!r} expects SQLite schema, but discovered {detected} DDL"
         raise ContainerImageError(
             "runtime_unsupported",
             detail,
@@ -1978,9 +2351,7 @@ def _check_engine_artifacts(
             stages=build_failed_stages("detect_runtime", detail),
         )
     if expected in ("postgres", "mysql") and detected == "sqlite":
-        detail = (
-            f"runtime {runtime.value!r} expects {expected} DDL, but discovered a SQLite database"
-        )
+        detail = f"runtime {runtime.value!r} expects {expected} DDL, but discovered a SQLite database"
         raise ContainerImageError(
             "runtime_unsupported",
             detail,
@@ -1988,9 +2359,7 @@ def _check_engine_artifacts(
             stages=build_failed_stages("detect_runtime", detail),
         )
     if expected == "postgres" and detected == "mysql":
-        detail = (
-            f"runtime {runtime.value!r} expects postgres DDL, but discovered MySQL-dialect DDL"
-        )
+        detail = f"runtime {runtime.value!r} expects postgres DDL, but discovered MySQL-dialect DDL"
         raise ContainerImageError(
             "runtime_unsupported",
             detail,
@@ -1998,9 +2367,7 @@ def _check_engine_artifacts(
             stages=build_failed_stages("detect_runtime", detail),
         )
     if expected == "mysql" and detected == "postgres":
-        detail = (
-            f"runtime {runtime.value!r} expects mysql DDL, but discovered Postgres-specific DDL"
-        )
+        detail = f"runtime {runtime.value!r} expects mysql DDL, but discovered Postgres-specific DDL"
         raise ContainerImageError(
             "runtime_unsupported",
             detail,
@@ -2183,9 +2550,7 @@ def _run_sandboxed_supplied_parser(
             )
         except ContainerImageError as exc:
             if exc.code == "image_output_too_large":
-                detail = (
-                    f"supplied {label} expanded beyond {_MAX_EXPORT_TEXT_FILE_BYTES} bytes"
-                )
+                detail = f"supplied {label} expanded beyond {_MAX_EXPORT_TEXT_FILE_BYTES} bytes"
                 raise ContainerImageError(
                     "image_export_too_large",
                     detail,
@@ -2256,7 +2621,9 @@ def _parse_supplied_openapi(raw: Mapping[str, Any] | str) -> dict[str, Any]:
                 stages=build_failed_stages("inspect_schema", detail),
             ) from exc
         if len(encoded) > _MAX_EXPORT_TEXT_FILE_BYTES:
-            detail = f"supplied openapi_spec exceeds {_MAX_EXPORT_TEXT_FILE_BYTES} bytes"
+            detail = (
+                f"supplied openapi_spec exceeds {_MAX_EXPORT_TEXT_FILE_BYTES} bytes"
+            )
             raise ContainerImageError(
                 "image_export_too_large",
                 detail,
@@ -2300,7 +2667,9 @@ def _parse_supplied_mcp_tools(
     elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
         items = list(raw)
     else:
-        detail = "supplied mcp_tools must be a JSON list or an object with a 'tools' list"
+        detail = (
+            "supplied mcp_tools must be a JSON list or an object with a 'tools' list"
+        )
         raise ContainerImageError(
             "mcp_tools_parse_failed",
             detail,
@@ -2375,12 +2744,17 @@ def inspect_container_image(
     runtime: str | ContainerRuntime = AUTO_RUNTIME,
     *,
     runner: ImageProbeRunner | None = None,
+    backend: Literal["docker", "oci"] = "docker",
+    deadline_seconds: float | None = None,
     db_path: str | None = None,
     ddl_path: str | None = None,
     openapi_path: str | None = None,
     mcp_tools_path: str | None = None,
     supplied_openapi_spec: Mapping[str, Any] | str | None = None,
-    supplied_mcp_tools: Sequence[Mapping[str, Any]] | Mapping[str, Any] | str | None = None,
+    supplied_mcp_tools: Sequence[Mapping[str, Any]]
+    | Mapping[str, Any]
+    | str
+    | None = None,
     supplied_schema_sql: str | None = None,
     registry_auth: RegistryAuth | Mapping[str, str] | None = None,
     timeout_seconds: float | None = None,
@@ -2389,6 +2763,16 @@ def inspect_container_image(
     pids_limit: int | None = None,
 ) -> ContainerImageInspection:
     """Validate and inspect a container image (pinning tags to digest) into a canonical ``SourceModel``."""
+    if backend not in ("docker", "oci"):
+        detail = (
+            f"unsupported inspection backend {backend!r}; expected 'docker' or 'oci'"
+        )
+        raise ContainerImageError(
+            "probe_config_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
     validated_input_ref = validate_inspect_image_ref(image_ref)
     requested_runtime = validate_inspect_runtime(runtime)
     runtime_arg: str | ContainerRuntime = (
@@ -2416,60 +2800,111 @@ def inspect_container_image(
         else None
     )
 
-    original_tag_ref: str | None = None
-    if "@" not in validated_input_ref:
-        if runner is not None and not isinstance(runner, DockerImageProbeRunner):
-            validate_pinned_image_ref(validated_input_ref)
-        resolve_pull = runner.pull if isinstance(runner, DockerImageProbeRunner) else True
-        resolve_timeout = (
-            runner.timeout_seconds
-            if isinstance(runner, DockerImageProbeRunner)
-            else timeout_seconds
-        )
-        validated_ref = resolve_image_digest(
-            validated_input_ref,
-            registry_auth=resolved_auth,
-            pull=resolve_pull,
-            timeout_seconds=resolve_timeout,
-        )
-        original_tag_ref = validated_input_ref
-    else:
-        validated_ref = validate_pinned_image_ref(validated_input_ref)
-
     skip_schema = parsed_supplied_schema is not None
     skip_openapi = (
         parsed_supplied_openapi is not None or parsed_supplied_mcp is not None
     )
     skip_mcp = parsed_supplied_mcp is not None or parsed_supplied_openapi is not None
 
-    if runner is not None:
-        if isinstance(runner, DockerImageProbeRunner) and (
-            skip_schema or skip_openapi or skip_mcp
-        ):
-            runner_copy = copy.copy(runner)
-            runner_copy.skip_schema = runner.skip_schema or skip_schema
-            runner_copy.skip_openapi = runner.skip_openapi or skip_openapi
-            runner_copy.skip_mcp = runner.skip_mcp or skip_mcp
-            probe_runner: ImageProbeRunner = runner_copy
+    use_oci = isinstance(runner, OciRegistryProbeRunner) or (
+        runner is None and backend == "oci"
+    )
+
+    original_tag_ref: str | None = None
+    if use_oci:
+        if "@" not in validated_input_ref:
+            original_tag_ref = validated_input_ref
+        if runner is not None:
+            if isinstance(runner, _ExportProbeRunnerBase) and (
+                skip_schema or skip_openapi or skip_mcp
+            ):
+                runner_copy = copy.copy(runner)
+                runner_copy.skip_schema = runner.skip_schema or skip_schema
+                runner_copy.skip_openapi = runner.skip_openapi or skip_openapi
+                runner_copy.skip_mcp = runner.skip_mcp or skip_mcp
+                probe_runner: ImageProbeRunner = runner_copy
+            else:
+                probe_runner = runner
         else:
-            probe_runner = runner
+            probe_runner = OciRegistryProbeRunner(
+                db_path=db_path,
+                ddl_path=ddl_path,
+                openapi_path=openapi_path,
+                mcp_tools_path=mcp_tools_path,
+                registry_auth=resolved_auth,
+                deadline_seconds=deadline_seconds,
+                timeout_seconds=timeout_seconds,
+                memory_mb=memory_mb,
+                cpus=cpus,
+                pids_limit=pids_limit,
+                skip_schema=skip_schema,
+                skip_openapi=skip_openapi,
+                skip_mcp=skip_mcp,
+            )
+        output = probe_runner.probe(validated_input_ref, runtime_arg)
+        if original_tag_ref is not None:
+            validated_ref = validate_pinned_image_ref(
+                output.resolved_image_digest or ""
+            )
+        else:
+            input_pinned = validate_pinned_image_ref(validated_input_ref)
+            if output.resolved_image_digest:
+                validated_ref = validate_pinned_image_ref(output.resolved_image_digest)
+            else:
+                validated_ref = input_pinned
     else:
-        probe_runner = DockerImageProbeRunner(
-            db_path=db_path,
-            ddl_path=ddl_path,
-            openapi_path=openapi_path,
-            mcp_tools_path=mcp_tools_path,
-            registry_auth=resolved_auth,
-            pull=original_tag_ref is None,
-            timeout_seconds=timeout_seconds,
-            memory_mb=memory_mb,
-            cpus=cpus,
-            pids_limit=pids_limit,
-            skip_schema=skip_schema,
-            skip_openapi=skip_openapi,
-            skip_mcp=skip_mcp,
+        effective_docker_timeout = (
+            timeout_seconds if timeout_seconds is not None else deadline_seconds
         )
-    output = probe_runner.probe(validated_ref, runtime_arg)
+        if "@" not in validated_input_ref:
+            if runner is not None and not isinstance(runner, DockerImageProbeRunner):
+                validate_pinned_image_ref(validated_input_ref)
+            resolve_pull = (
+                runner.pull if isinstance(runner, DockerImageProbeRunner) else True
+            )
+            resolve_timeout = (
+                runner.timeout_seconds
+                if isinstance(runner, DockerImageProbeRunner)
+                else effective_docker_timeout
+            )
+            validated_ref = resolve_image_digest(
+                validated_input_ref,
+                registry_auth=resolved_auth,
+                pull=resolve_pull,
+                timeout_seconds=resolve_timeout,
+            )
+            original_tag_ref = validated_input_ref
+        else:
+            validated_ref = validate_pinned_image_ref(validated_input_ref)
+
+        if runner is not None:
+            if isinstance(runner, _ExportProbeRunnerBase) and (
+                skip_schema or skip_openapi or skip_mcp
+            ):
+                runner_copy = copy.copy(runner)
+                runner_copy.skip_schema = runner.skip_schema or skip_schema
+                runner_copy.skip_openapi = runner.skip_openapi or skip_openapi
+                runner_copy.skip_mcp = runner.skip_mcp or skip_mcp
+                probe_runner = runner_copy
+            else:
+                probe_runner = runner
+        else:
+            probe_runner = DockerImageProbeRunner(
+                db_path=db_path,
+                ddl_path=ddl_path,
+                openapi_path=openapi_path,
+                mcp_tools_path=mcp_tools_path,
+                registry_auth=resolved_auth,
+                pull=original_tag_ref is None,
+                timeout_seconds=effective_docker_timeout,
+                memory_mb=memory_mb,
+                cpus=cpus,
+                pids_limit=pids_limit,
+                skip_schema=skip_schema,
+                skip_openapi=skip_openapi,
+                skip_mcp=skip_mcp,
+            )
+        output = probe_runner.probe(validated_ref, runtime_arg)
 
     artifact_sources: dict[ArtifactSourceKey, ArtifactOrigin] = (
         default_artifact_sources()
@@ -2586,7 +3021,7 @@ def inspect_container_image(
         artifact_sources=artifact_sources,
     )
     if (
-        effective_output.probe_source == "docker"
+        effective_output.probe_source in TRUSTED_PROBE_SOURCES
         and effective_output.resolved_image_digest
     ):
         inspection.mark_docker_verified(effective_output.resolved_image_digest)

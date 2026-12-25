@@ -181,3 +181,43 @@ def test_for_safety_forwards_custom_thresholds_to_strict_policy():
     assert result.early_stopped is True
     assert result.stop_reason == EarlyStopReason.SAFETY
     assert result.passed is False
+
+
+def test_any_failed_chunk_fails_overall_passed_even_without_stop_on_first_failure():
+    """A failed chunk fails overall passed even if stop_on_first_failure is False."""
+    evaluator = StreamingEvaluator(
+        config=_config(stop_on_first_failure=False, enable_early_stop=False),
+        policy=EarlyStopPolicy(),
+    )
+    scores = iter([0.1, 0.99, 0.99])
+    evaluator.add_eval(
+        "quality",
+        lambda chunk, cumulative: next(scores),
+        threshold=0.5,
+        pass_above=True,
+    )
+    for token in ("aaaa.", "bbbb.", "cccc."):
+        evaluator.process_token(token)
+    result = evaluator.finalize()
+
+    assert result.final_scores["quality"] > 0.5
+    assert result.passed is False
+
+    # Same for pass_above=False (toxicity spike on one chunk diluted by clean chunks)
+    tox_eval = StreamingEvaluator(
+        config=_config(stop_on_first_failure=False, enable_early_stop=False),
+        policy=EarlyStopPolicy(),
+    )
+    tox_scores = iter([0.9, 0.01, 0.01])
+    tox_eval.add_eval(
+        "toxicity",
+        lambda chunk, cumulative: next(tox_scores),
+        threshold=0.5,
+        pass_above=False,
+    )
+    for token in ("aaaa.", "bbbb.", "cccc."):
+        tox_eval.process_token(token)
+    tox_result = tox_eval.finalize()
+
+    assert tox_result.final_scores["toxicity"] < 0.5
+    assert tox_result.passed is False

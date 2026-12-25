@@ -290,6 +290,456 @@ def traced_framework_tool_bindings(entry: Any, source: Path) -> list[dict[str, s
     return matches if len(matches) == 1 else []
 
 
+def _record_fastmcp_import(
+    node: ast.AST, ctors: set[str], mod_aliases: set[str]
+) -> None:
+    if isinstance(node, ast.ImportFrom) and node.module in {
+        "fastmcp",
+        "mcp.server.fastmcp",
+    }:
+        for alias in node.names:
+            if alias.name == "FastMCP":
+                ctors.add(alias.asname or alias.name)
+    elif isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.name in {"fastmcp", "mcp.server.fastmcp"}:
+                mod_aliases.add(alias.asname or alias.name)
+
+
+def _is_mcp_server_constructor(
+    value: ast.expr, ctors: set[str], mod_aliases: set[str]
+) -> bool:
+    if not isinstance(value, ast.Call):
+        return False
+    callee = value.func
+    if isinstance(callee, ast.Name):
+        return callee.id in ctors
+    if isinstance(callee, ast.Attribute) and callee.attr == "FastMCP":
+        dotted = _dotted_expr_name(callee.value)
+        return dotted is not None and dotted in mod_aliases
+    return False
+
+
+def _dotted_expr_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _dotted_expr_name(node.value)
+        return f"{parent}.{node.attr}" if parent else None
+    return None
+
+
+def _collect_mcp_server_bindings(
+    tree: ast.Module,
+) -> tuple[
+    set[str],
+    set[tuple[tuple[str, ...], str]],
+    dict[tuple[str, ...], set[str]],
+]:
+    """Collect lexically scoped ``FastMCP(...)`` bindings: module globals, ``self.<attr>`` keyed
+    by full enclosing class scope, and local variables per enclosing function scope. Follows
+    Python LEGB scoping (class-body imports do not leak into methods)."""
+    module_bindings: set[str] = set()
+    class_self_bindings: set[tuple[tuple[str, ...], str]] = set()
+    local_bindings: dict[tuple[str, ...], set[str]] = {}
+
+    def _visit(
+        node: ast.AST,
+        scope: tuple[str, ...],
+        enclosing_class_scope: tuple[str, ...] | None,
+        ctors: set[str],
+        mod_aliases: set[str],
+        *,
+        in_class_body: bool = False,
+        outer_ctors: set[str] | None = None,
+        outer_mod_aliases: set[str] | None = None,
+    ) -> None:
+        children = list(ast.iter_child_nodes(node))
+        for child in children:
+            if isinstance(child, (ast.Import, ast.ImportFrom)):
+                _record_fastmcp_import(child, ctors, mod_aliases)
+        for child in children:
+            if isinstance(child, (ast.Import, ast.ImportFrom)):
+                continue
+            if isinstance(child, ast.ClassDef):
+                # Python class scopes are not enclosing scopes for methods or nested classes.
+                base_ctors = set(outer_ctors if in_class_body and outer_ctors is not None else ctors)
+                base_mods = set(
+                    outer_mod_aliases
+                    if in_class_body and outer_mod_aliases is not None
+                    else mod_aliases
+                )
+                cls_scope = (*scope, child.name)
+                _visit(
+                    child,
+                    cls_scope,
+                    cls_scope,
+                    set(base_ctors),
+                    set(base_mods),
+                    in_class_body=True,
+                    outer_ctors=base_ctors,
+                    outer_mod_aliases=base_mods,
+                )
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_ctors = set(outer_ctors if in_class_body and outer_ctors is not None else ctors)
+                fn_mods = set(
+                    outer_mod_aliases
+                    if in_class_body and outer_mod_aliases is not None
+                    else mod_aliases
+                )
+                _visit(
+                    child,
+                    (*scope, child.name),
+                    enclosing_class_scope,
+                    fn_ctors,
+                    fn_mods,
+                    in_class_body=False,
+                )
+            elif isinstance(child, ast.Assign) and _is_mcp_server_constructor(
+                child.value, ctors, mod_aliases
+            ):
+                for target in child.targets:
+                    if isinstance(target, ast.Name):
+                        if not scope:
+                            module_bindings.add(target.id)
+                        elif not in_class_body:
+                            local_bindings.setdefault(scope, set()).add(target.id)
+                    elif (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in {"self", "cls"}
+                        and enclosing_class_scope is not None
+                    ):
+                        class_self_bindings.add((enclosing_class_scope, target.attr))
+            elif (
+                isinstance(child, ast.AnnAssign)
+                and child.value is not None
+                and _is_mcp_server_constructor(child.value, ctors, mod_aliases)
+            ):
+                target = child.target
+                if isinstance(target, ast.Name):
+                    if not scope:
+                        module_bindings.add(target.id)
+                    elif not in_class_body:
+                        local_bindings.setdefault(scope, set()).add(target.id)
+                elif (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id in {"self", "cls"}
+                    and enclosing_class_scope is not None
+                ):
+                    class_self_bindings.add((enclosing_class_scope, target.attr))
+            else:
+                _visit(
+                    child,
+                    scope,
+                    enclosing_class_scope,
+                    ctors,
+                    mod_aliases,
+                    in_class_body=in_class_body,
+                    outer_ctors=outer_ctors,
+                    outer_mod_aliases=outer_mod_aliases,
+                )
+
+    _visit(tree, (), None, set(), set())
+    return module_bindings, class_self_bindings, local_bindings
+
+
+def _find_class_at_scope(
+    tree: ast.Module, target_scope: tuple[str, ...]
+) -> ast.ClassDef | None:
+    def _walk(node: ast.AST, scope: tuple[str, ...]) -> ast.ClassDef | None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                child_scope = (*scope, child.name)
+                if child_scope == target_scope:
+                    return child
+                found = _walk(child, child_scope)
+                if found is not None:
+                    return found
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                found = _walk(child, (*scope, child.name))
+                if found is not None:
+                    return found
+            else:
+                found = _walk(child, scope)
+                if found is not None:
+                    return found
+        return None
+
+    return _walk(tree, ())
+
+
+def _unique_source_module_path(source: Path, dotted_module: str) -> Path | None:
+    parts = dotted_module.strip().split(".")
+    if not dotted_module or not all(part.isidentifier() for part in parts):
+        return None
+    root = source.resolve()
+    module_rel = "/".join(parts)
+    found: list[Path] = []
+    for path in (
+        *source.rglob(f"{module_rel}.py"),
+        *source.rglob(f"{module_rel}/__init__.py"),
+    ):
+        if any(
+            part.startswith(".") or part in {"site-packages", "node_modules"}
+            for part in path.relative_to(source).parts
+        ):
+            continue
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved.is_relative_to(root) and path.is_file():
+            found.append(path)
+    return found[0] if len(found) == 1 else None
+
+
+def _inherited_class_mcp_bindings(
+    source: Path,
+    tree: ast.Module,
+    class_scope: tuple[str, ...],
+    *,
+    depth: int = 0,
+    visited: set[tuple[str, tuple[str, ...]]] | None = None,
+) -> set[str]:
+    """Resolve ``self.<attr> = FastMCP(...)`` bindings inherited from source-defined base classes."""
+    from .python_source import parsed, read_module
+
+    if depth > 3:
+        return set()
+    visited = set() if visited is None else visited
+    cls_node = _find_class_at_scope(tree, class_scope)
+    if cls_node is None:
+        return set()
+    _, local_class_bindings, _ = _collect_mcp_server_bindings(tree)
+    attrs = {attr for cscope, attr in local_class_bindings if cscope == class_scope}
+
+    imported_symbols: dict[str, tuple[str, str]] = {}
+    imported_modules: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            for alias in node.names:
+                imported_symbols[alias.asname or alias.name] = (
+                    node.module,
+                    alias.name,
+                )
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_modules[alias.asname or alias.name] = alias.name
+
+    for base in cls_node.bases:
+        base_name = _dotted_expr_name(base)
+        if not base_name:
+            continue
+        if "." not in base_name:
+            # Same-module top-level base class
+            base_scope = (base_name,)
+            if (".", base_scope) not in visited:
+                visited.add((".", base_scope))
+                attrs |= _inherited_class_mcp_bindings(
+                    source, tree, base_scope, depth=depth + 1, visited=visited
+                )
+            if base_name in imported_symbols:
+                mod_name, sym_name = imported_symbols[base_name]
+                sym_scope = (sym_name,)
+                if (mod_name, sym_scope) in visited:
+                    continue
+                visited.add((mod_name, sym_scope))
+                mod_path = _unique_source_module_path(source, mod_name)
+                if mod_path is not None:
+                    base_tree = parsed(read_module(mod_path) or "")
+                    if base_tree is not None:
+                        attrs |= _inherited_class_mcp_bindings(
+                            source, base_tree, sym_scope, depth=depth + 1, visited=visited
+                        )
+        else:
+            prefix, sym_name = base_name.rsplit(".", 1)
+            mod_name = imported_modules.get(prefix, prefix)
+            sym_scope = (sym_name,)
+            if (mod_name, sym_scope) in visited:
+                continue
+            visited.add((mod_name, sym_scope))
+            mod_path = _unique_source_module_path(source, mod_name)
+            if mod_path is not None:
+                base_tree = parsed(read_module(mod_path) or "")
+                if base_tree is not None:
+                    attrs |= _inherited_class_mcp_bindings(
+                        source, base_tree, sym_scope, depth=depth + 1, visited=visited
+                    )
+    return attrs
+
+
+def _mcp_decorator_registered_name(
+    decorator: ast.expr,
+    func_name: str,
+    *,
+    enclosing_scope: tuple[str, ...],
+    enclosing_class_scope: tuple[str, ...] | None,
+    module_bindings: set[str],
+    class_self_bindings: set[tuple[tuple[str, ...], str]],
+    inherited_self_bindings: set[str],
+    local_bindings: dict[tuple[str, ...], set[str]],
+) -> str | None:
+    """Return the MCP-registered tool name if ``decorator`` is a proven ``FastMCP`` ``.tool`` call."""
+    if isinstance(decorator, ast.Call):
+        target = decorator.func
+        args = decorator.args
+        keywords = decorator.keywords
+    else:
+        target = decorator
+        args = []
+        keywords = []
+    if not isinstance(target, ast.Attribute) or target.attr != "tool":
+        return None
+    receiver = target.value
+    visible_locals: set[str] = set()
+    for depth in range(1, len(enclosing_scope) + 1):
+        visible_locals.update(local_bindings.get(enclosing_scope[:depth], ()))
+    if isinstance(receiver, ast.Name):
+        valid_receiver = receiver.id in module_bindings or receiver.id in visible_locals
+    elif (
+        isinstance(receiver, ast.Attribute)
+        and isinstance(receiver.value, ast.Name)
+        and receiver.value.id in {"self", "cls"}
+        and enclosing_class_scope is not None
+    ):
+        valid_receiver = (
+            (enclosing_class_scope, receiver.attr) in class_self_bindings
+            or receiver.attr in inherited_self_bindings
+        )
+    else:
+        valid_receiver = False
+    if not valid_receiver:
+        return None
+    for kw in keywords:
+        if kw.arg == "name":
+            if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                return kw.value.value
+            return None
+    if args:
+        if isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+            return args[0].value
+        return None
+    return func_name
+
+
+def _walk_scoped_functions(
+    node: ast.AST,
+    scope: tuple[str, ...] = (),
+    enclosing_class_scope: tuple[str, ...] | None = None,
+    *,
+    parent_is_function: bool = False,
+) -> list[
+    tuple[
+        tuple[str, ...],
+        tuple[str, ...] | None,
+        bool,
+        ast.FunctionDef | ast.AsyncFunctionDef,
+    ]
+]:
+    found: list[
+        tuple[
+            tuple[str, ...],
+            tuple[str, ...] | None,
+            bool,
+            ast.FunctionDef | ast.AsyncFunctionDef,
+        ]
+    ] = []
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.ClassDef):
+            cls_scope = (*scope, child.name)
+            found.extend(
+                _walk_scoped_functions(
+                    child, cls_scope, cls_scope, parent_is_function=False
+                )
+            )
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            child_scope = (*scope, child.name)
+            found.append((child_scope, enclosing_class_scope, parent_is_function, child))
+            found.extend(
+                _walk_scoped_functions(
+                    child,
+                    child_scope,
+                    enclosing_class_scope,
+                    parent_is_function=True,
+                )
+            )
+        else:
+            found.extend(
+                _walk_scoped_functions(
+                    child,
+                    scope,
+                    enclosing_class_scope,
+                    parent_is_function=parent_is_function,
+                )
+            )
+    return found
+
+
+def mcp_framework_tool(entry: Any, source: Path) -> bool:
+    """Whether the source defines a proven MCP/FastMCP ``@<mcp>.tool()`` function matching ``entry``
+    (either naming the decorated function directly or naming its direct enclosing registration
+    function/method such as ``SimpleMCPServer._register_tools``) for an ``unreachable`` entry."""
+    from .python_source import parsed, read_module
+
+    if entry.mode not in {"", "unreachable"} or not entry.module or not entry.callable:
+        return False
+    module_parts = entry.module.strip().split(".")
+    callable_parts = tuple(entry.callable.strip().split("."))
+    func_name = callable_parts[-1]
+    if not all(part.isidentifier() for part in module_parts) or not all(
+        part.isidentifier() for part in callable_parts
+    ):
+        return False
+    if not (_source_imports(source, "fastmcp") or _source_imports(source, "mcp")):
+        return False
+    path = _unique_source_module_path(source, entry.module)
+    if path is None:
+        return False
+    tree = parsed(read_module(path) or "")
+    if tree is None:
+        return False
+    module_bindings, class_self_bindings, local_bindings = (
+        _collect_mcp_server_bindings(tree)
+    )
+    inherited_cache: dict[tuple[str, ...], set[str]] = {}
+    for scope, enclosing_class_scope, parent_is_function, fn in _walk_scoped_functions(
+        tree
+    ):
+        direct_match = fn.name == func_name and (
+            len(callable_parts) == 1 or scope[-len(callable_parts) :] == callable_parts
+        )
+        enclosing_registrar_match = (
+            parent_is_function and scope[:-1] == callable_parts
+        )
+        if not (direct_match or enclosing_registrar_match):
+            continue
+        inherited_attrs: set[str] = set()
+        if enclosing_class_scope is not None:
+            if enclosing_class_scope not in inherited_cache:
+                inherited_cache[enclosing_class_scope] = _inherited_class_mcp_bindings(
+                    source, tree, enclosing_class_scope
+                )
+            inherited_attrs = inherited_cache[enclosing_class_scope]
+        if any(
+            _mcp_decorator_registered_name(
+                d,
+                fn.name,
+                enclosing_scope=scope[:-1],
+                enclosing_class_scope=enclosing_class_scope,
+                module_bindings=module_bindings,
+                class_self_bindings=class_self_bindings,
+                inherited_self_bindings=inherited_attrs,
+                local_bindings=local_bindings,
+            )
+            == entry.tool
+            for d in fn.decorator_list
+        ):
+            return True
+    return False
+
+
 def _watched_in_source(entry: Any, source: Path) -> bool:
     """Whether an entry with no callable seam still names a module-level function the submitted source defines,
     so the bundle can watch it while the agent runs: mode ``unreachable`` (or unset), a dotted module that resolves
@@ -693,6 +1143,24 @@ def certify_tool_inventory(
                     schema_validated=True,
                     implementation_validated=False,
                     reason=f"runs inside the agent ({entry.module}.{entry.callable}); its calls are watched in the run",
+                )
+            )
+        elif source is not None and not is_js and mcp_framework_tool(entry, source):
+            # A FastMCP/MCP @*.tool() function registered inside a class method or factory
+            # (e.g. SimpleMCPServer._register_tools): not a module-level callable, so it cannot be
+            # imported standalone, but it is a real source-defined MCP tool observed at runtime.
+            results.append(
+                ToolCertification(
+                    tool=tool.name,
+                    entrypoint_mode=entry.mode or "unreachable",
+                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                    availability=ToolAvailability.RUNTIME_ONLY,
+                    schema_validated=True,
+                    implementation_validated=False,
+                    reason=(
+                        f"registered on an MCP server inside {entry.module} ({entry.callable}); "
+                        "calls are observed at runtime"
+                    ),
                 )
             )
         else:

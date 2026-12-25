@@ -4,6 +4,38 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- A one-shot command's reply no longer includes a tracing SDK's start-up banner
+  (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
+  Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only
+  the banner still fails.
+- An HTTP chat agent that streams an error event and no reply, as a Google ADK server does when its model call
+  fails, now fails with `agent streamed an error instead of a reply: <the agent's error>` at the application
+  stage. Before, the error was dropped and the call failed with `response_path segment not found`. A reply or a
+  refusal in the same stream is still used first. ADK's `errorCode` and `errorMessage` (a blocked reply) are read
+  too, and so is an error that a declared `sse` stream ends on, which used to read as an incomplete stream.
+- A held-out evaluation can name its training run (`fi.alk.trainer`, `fi.alk.rl_cli`, TH-16453):
+  `start_evaluation(..., training_run=None)` and `alk rl eval-start --training-run <name>` send the labelled
+  run's name, so the result shows on that run; left out, the request is unchanged.
+- Preserve `python -m <module>` start commands during upload scan (`fi.alk.harness.scan_entry`,
+  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
+  `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`
+  launches a packaged module, keeping the runnable server entry instead of falling back to another file.
+- Wire read `*_PORT` env aliases to per-world port placeholders (`fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.scenario_tools`, `fi.alk.harness.input_requests`): non-LiveKit control `*_PORT`
+  variables equal to the contract port without a remote or malformed `*_HOST`/`*_URL` peer now resolve
+  to `{{PORT_<control>}}` across Python and JS/TS/Deno env-read forms (reusing `env_read_patterns_for`
+  and `strip_comments_preserving_lines`) and clear `fixed_port=None` for parallel `W >= 2` execution.
+
+- Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
+  a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with
+  modality `chat` whatever modality the reading submits, so a build no longer authors voice scenarios for it.
+- Opt-in continuous weighted training reward (`fi.alk.harness.reward_weighting`, `fi.alk.harness.catalogue`,
+  `fi.alk.harness.ors_routes`, `fi.alk.trainer`, `fi.alk.trainer_adapters.rewards`, TH-15423):
+  - Added optional `weight` (1 to 5, default 1) and `role` (`progress`, `guard`, or empty) fields on `SubGoal`,
+    omitted from serialized `sub_goals.json` when at defaults so standard builds remain byte-identical.
+  - Added opt-in `weighted_reward="futureagi.reward.weighted_subgoals.v1"` (`WEIGHTED_REWARD_V1`) across ORS
+    `/create`, `/batch/create`, sync/async SDK clients, and TRL/veRL/Tinker trainer adapters while keeping
+    default binary `reward` semantics unchanged.
 - Unified hosted E2B template (`Dockerfile.hosted`, `scripts/e2b-template.py`):
   - Folded the Desktop CUA X11/AT-SPI runtime packages and `/opt/alk/desktop-runtime` marker directly into
     `Dockerfile.hosted` (stripping `utempter`'s setgid bit during image hardening) and deleted the separate
@@ -523,6 +555,15 @@ All notable release changes for Agent Learning Kit are tracked here.
   from GitHub or spec sources, have no copied instructions, so their task-completion eval now reads
   not measured (TH-8376).
 
+- A Node chat agent built with LangChain or LangGraph JS now records each tool it runs in its own process, as a
+  Python agent's framework spans do, so its environment validation and calls have tool evidence. The hook loads
+  with Node's `--require`, changes nothing in the agent's source, and records nothing for other Node frameworks,
+  nor in a Node process that the agent starts itself through a shell, by name or with a `*Sync` call.
+
+- The tool-trace reader now takes the token of the agent process that is running. After a world reset, or once
+  the conformance gate had restarted the agent, it kept the earlier token and refused every signed line as an
+  unreadable record.
+
 - Under per-user isolation, the harness's own world tables (`_alk_trial_faults`, `_alk_action_keys`, and the
   action log's `method` and `fault` columns) are made on the baseline before the world role's grant. Before,
   a proxied trial's every write was refused as `faults_unknown`, and every keyed actor action as `key_unknown`,
@@ -973,6 +1014,23 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   `fi.alk.harness.source_tool_evidence.adk_agent_tool_names` / `exposes_adk_agent_tool`: unshadowed
   `google.adk` imports, a literal sub-agent `name=`, unique exposure across agent modules, no `def <tool>(`,
   no `tables_read`/`tables_changed`, and no local `google/adk` package shipped in the submitted source.
+- TypeScript env scan (`fi.alk.harness.static_env_runtime`): an OpenAI client that gets its key from a
+  `createOpenAI({ apiKey })` binding, an options variable, a spread or a typed `{ apiKey: string }` parameter no
+  longer makes `OPENAI_API_KEY` required. The default provider still requires it: a binding counts as keyed only
+  when every value assigned to it is a keyed `createOpenAI(...)` call, bindings written in comments or strings are
+  ignored, a file that imports the default `openai` from `@ai-sdk/openai` (under any name, ES or CommonJS) keeps
+  the key, an `options.apiKey = ...` assignment keys the options only when it runs unconditionally in the options'
+  own scope, a name counts as keyed only when every binding of it in its scope (declarations, parameters,
+  destructuring, imports, `catch` and `for...of` bindings) is keyed, an `apiKey: string` counts only at the top
+  level of a parameter's type, a `let`/`var` declared without a value is keyed only after an unconditional keyed
+  assignment in its own scope, a property or later assignment keys only the client calls that start after it in
+  the same function scope as the declaration (a call in a nested or hoisted function, arrow or method keeps the
+  key required), and Mastra `new Agent({ model: 'openai/...' })` model strings require it on both the tree-sitter
+  and the fallback scan. Out of scope: `apiKey: undefined` and a ternary that can be `undefined` still count as an
+  explicit key, `delete opts.apiKey`, `opts.apiKey = undefined` and `Object.assign(opts, { apiKey: undefined })`
+  after a keyed `opts` are not followed, `openai.chat(...)` beside a keyed client is not counted (ES modules and
+  CommonJS), a factory imported under another name (`createOpenAI as mk`) is not tracked, and a nested
+  `opts.openai` options member is not followed.
 
 ## v1.0.0-rc.1 — 2026-06-10
 

@@ -110,7 +110,8 @@ def _log_summary(summary: RunSummary) -> None:
     """Render the W&B / promptfoo line to stderr."""
 
     metric_bits = " · ".join(
-        f"{k} {v}" for k, v in summary.metrics.items()
+        f"{k} {v}"
+        for k, v in summary.metrics.items()
         if isinstance(v, (int, float, str))
     )
     head = f"agent-learning: {summary.kind} '{summary.name}'"
@@ -120,9 +121,15 @@ def _log_summary(summary: RunSummary) -> None:
 
     if summary.status == "synced" and summary.dashboard_url:
         if summary.url_kind == "deep_link":
-            print(f"agent-learning: 🔗 view in dashboard → {summary.dashboard_url}", file=sys.stderr)
+            print(
+                f"agent-learning: 🔗 view in dashboard → {summary.dashboard_url}",
+                file=sys.stderr,
+            )
         elif summary.url_kind == "project":
-            print(f"agent-learning: 🔗 view in dashboard (project) → {summary.dashboard_url}", file=sys.stderr)
+            print(
+                f"agent-learning: 🔗 view in dashboard (project) → {summary.dashboard_url}",
+                file=sys.stderr,
+            )
         else:  # list_fallback
             print(
                 f"agent-learning: 🔗 dashboard → {summary.dashboard_url} "
@@ -145,11 +152,13 @@ def _log_summary(summary: RunSummary) -> None:
         print(f"agent-learning: logged locally → {ledger_dir()}", file=sys.stderr)
         from fi.alk import _mode
 
-        hint = (
-            "set ALK_TELEMETRY=auto (reporting is opt-in)"
-            if _mode.keys_present()
-            else "set FI_API_KEY + FI_SECRET_KEY and ALK_TELEMETRY=auto"
-        )
+        cfg = AgentLearningConfig.from_env()
+        if cfg.api_key and not cfg.secret_key:
+            hint = "set FI_SECRET_KEY (FI_API_KEY alone is not enough)"
+        elif _mode.keys_present():
+            hint = "set ALK_TELEMETRY=auto (reporting is opt-in)"
+        else:
+            hint = "set FI_API_KEY + FI_SECRET_KEY and ALK_TELEMETRY=auto"
         print(f"agent-learning: {hint} to view runs in the dashboard", file=sys.stderr)
 
 
@@ -175,13 +184,22 @@ def _finalize(rec: RunRecorder, *, project_name: str | None) -> RunSummary:
     from fi.alk import _mode
 
     # Keys that came only from the agent repo's .env never report a run (TH-11282).
-    if not (config.api_key and config.secret_key and _mode.keys_present()) or sync_mode() != SYNC_MODE_AUTO:
+    if (
+        not (config.api_key and config.secret_key and _mode.keys_present())
+        or sync_mode() != SYNC_MODE_AUTO
+    ):
         summary.status = "local"
         return summary
 
     # Cloud path — additive (FR3). Import network-capable code only here.
     from .._user_agent import with_alk_user_agent
-    from . import _emit, _url
+    from . import _emit, _sync, _url
+
+    reachable, reason = _sync._collector_reachable(config.api_url)
+    if not reachable:
+        summary.status = "deferred"
+        summary.reason = reason
+        return summary
 
     proj = project_name or "agent-learning"
     summary.metrics.setdefault("project_name", proj)

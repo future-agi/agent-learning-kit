@@ -17,6 +17,7 @@ from typing import Any
 from claude_agent_sdk import ClaudeAgentOptions
 
 REREAD_COVERED = 0.8
+REREADS_BEFORE_ESCALATE = 3
 REREADS_BEFORE_STOP = 10
 DEFAULT_READ_LIMIT = 2000  # Claude Code's built-in default Read line limit
 READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob"})
@@ -230,6 +231,11 @@ def _deny_reread(
             f" Re-read {count}/{REREADS_BEFORE_STOP}: "
             f"at {REREADS_BEFORE_STOP} this session is stopped."
         )
+        if REREADS_BEFORE_ESCALATE <= count < REREADS_BEFORE_STOP:
+            reason += (
+                " Stop re-reading files you already have in context "
+                "and call your submission tool now."
+            )
 
     result: dict[str, Any] = {
         "hookSpecificOutput": {

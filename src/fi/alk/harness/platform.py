@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import urllib.error
@@ -441,17 +442,34 @@ def evaluations_of(result: Any) -> list[dict[str, Any]]:
             evaluation["grading_error"] = True
         judged.append(evaluation)
     for metric in (getattr(result, "measured", None) or {}).get("metrics") or []:
-        if not metric.get("applicable", True):
+        if not isinstance(metric, dict) or not metric.get("applicable", True):
+            continue
+        name = str(metric.get("name", ""))
+        if not name:
+            continue
+        score = _finite_metric_score(metric.get("score"))
+        if score is None:
             continue
         judged.append(
             {
-                "name": str(metric.get("name", "")),
+                "name": name,
                 "kind": "metric",
-                "score": float(metric.get("score", 0.0) or 0.0),
+                "score": score,
                 "reason": str(metric.get("reason", ""))[:2000],
             }
         )
     return [one for one in judged if one["name"]]
+
+
+def _finite_metric_score(raw: Any) -> float | None:
+    """Return a finite float score, or None when absent, bool, or non-finite."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def unmeasured_of(result: Any) -> list[dict[str, Any]]:
@@ -460,7 +478,7 @@ def unmeasured_of(result: Any) -> list[dict[str, Any]]:
     Kept out of ``harness_evaluations`` on purpose: a platform that reads every entry there as a
     pass or a fail would store one of these as a failed eval. Not measured is neither.
     """
-    return [
+    unmeasured: list[dict[str, Any]] = [
         {
             "name": str(getattr(item, "kind", "")),
             "cause": str(getattr(item, "unmeasured", "")),
@@ -469,6 +487,24 @@ def unmeasured_of(result: Any) -> list[dict[str, Any]]:
         for item in getattr(result, "conduct", None) or []
         if getattr(item, "unmeasured", "")
     ]
+    for metric in (getattr(result, "measured", None) or {}).get("metrics") or []:
+        if not isinstance(metric, dict) or not metric.get("applicable", True):
+            continue
+        name = str(metric.get("name", ""))
+        if not name:
+            continue
+        if _finite_metric_score(metric.get("score")) is not None:
+            continue
+        unmeasured.append(
+            {
+                "name": name,
+                "cause": str(metric.get("cause") or "missing_score"),
+                "reason": str(
+                    metric.get("reason") or "Metric produced no finite score."
+                )[:2000],
+            }
+        )
+    return unmeasured
 
 
 def conversation_seconds(result: Any) -> int:

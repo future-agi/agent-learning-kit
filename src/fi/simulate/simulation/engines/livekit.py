@@ -1270,6 +1270,8 @@ class _TestRunnerAgent(Agent):
             raise
         except Exception as exc:
             state = type(exc).__name__
+            if not self._saying:
+                self._on_reply_failed(state)
             raise
         finally:
             logger.info(
@@ -1284,6 +1286,61 @@ class _TestRunnerAgent(Agent):
     _saying: str = ""
 
     _answered_again_at: int = -1
+    _failed_reply_at: int = -1
+    _failed_reply_retries: int = 0
+
+    def _on_reply_failed(self, cause: str) -> None:
+        """A reply the model never wrote is asked for again, so one failed turn cannot end the call.
+
+        LiveKit gives up on a reply after its own retries and leaves the session listening, and
+        nothing else asks the caller to speak: the target waits for an answer that never comes
+        until the silence backstop ends the call as stalled. Asked again a bounded number of times
+        per target turn, so a provider that stays down still ends in the backstop.
+        """
+        session = self._session
+        if session is None or self._call_over or self._end_requested.is_set():
+            return
+        heard = len(_session_messages(session))
+        if self._failed_reply_at != heard:
+            self._failed_reply_at = heard
+            self._failed_reply_retries = 0
+        if self._failed_reply_retries >= _FAILED_REPLY_RETRIES:
+            logger.warning(
+                "simulator reply failed recovery exhausted cause=%s messages=%s retries=%s",
+                cause,
+                heard,
+                self._failed_reply_retries,
+            )
+            return
+        self._failed_reply_retries += 1
+        logger.warning(
+            "simulator reply failed cause=%s messages=%s; asking again retry=%s",
+            cause,
+            heard,
+            self._failed_reply_retries,
+        )
+        self._answer_again = asyncio.get_running_loop().create_task(
+            self._reply_again(heard)
+        )
+
+    async def _reply_again(self, heard: int) -> None:
+        await asyncio.sleep(_FAILED_REPLY_BACKOFF_SECONDS)
+        session = self._session
+        if session is None or self._call_over or self._end_requested.is_set():
+            logger.info("simulator failed reply recovery cancelled reason=session_ended")
+            return
+        if len(_session_messages(session)) != heard or _either_side_busy(session):
+            # The conversation moved on, or a reply is already under way: that turn answers it.
+            logger.info(
+                "simulator failed reply recovery cancelled heard=%s messages=%s agent=%s user=%s",
+                heard,
+                len(_session_messages(session)),
+                getattr(session, "agent_state", None),
+                getattr(session, "user_state", None),
+            )
+            return
+        logger.info("simulator failed reply recovery generating reply")
+        session.generate_reply()
 
     def _on_unspoken(self, text: str) -> None:
         """A reply with no words in it is dropped; the caller answers once instead of going quiet."""
@@ -1722,6 +1779,13 @@ async def _spoken_words(text: AsyncIterable[Any]) -> AsyncIterable[Any]:
 
 # Under the settled-silence floor, so the caller checks in before a quiet line is taken for the end.
 _HOLD_PATIENCE_SECONDS = 10.0
+
+# How many times the caller's reply to one target turn is asked for again after the model failed to
+# write it (each ask is itself LiveKit's full set of retries), and the pause before each ask. On dev
+# the simulator's model ran out of its 10 s deadline on all four of LiveKit's attempts for single
+# turns, while the turns around them were answered: a fresh ask usually lands.
+_FAILED_REPLY_RETRIES = 2
+_FAILED_REPLY_BACKOFF_SECONDS = 2.0
 _HOLD_CHECK_IN = (
     "The agent asked you to wait and has said nothing since. Say once, briefly and in your own "
     "words, that you are still on the line. If it had said it was transferring you or ending the "
@@ -6068,15 +6132,57 @@ def _has_natural_terminal_exchange(
     return False
 
 
+_BILLING_REFUSAL_PHRASES = (
+    "wallet balance",
+    "purchase more credits",
+    "insufficient credits",
+    "insufficient balance",
+    "account frozen",
+    "payment required",
+    "billing limit",
+)
+
+
 def _web_bridge_start_failure(exc: BaseException) -> _CaseOutcome:
     """The case outcome when a provider's web bridge doesn't start. A cause the bridge marks
     as passing (a rate limit, media servers at capacity, a timeout) can be retried."""
+    has_provider_reason = hasattr(exc, "provider_message")
+    status = getattr(exc, "status", None)
+    provider_message = str(getattr(exc, "provider_message", "") or "").strip()
+    retryable = bool(getattr(exc, "retryable", False))
+    code = "web_bridge_start_failed"
+    if (
+        has_provider_reason
+        and isinstance(status, int)
+        and 400 <= status < 500
+        and status != 429
+        and not retryable
+    ):
+        if status in (401, 403):
+            code = "target_auth_failed"
+        elif status == 402 or (
+            status == 400
+            and provider_message
+            and any(
+                phrase in provider_message.lower()
+                for phrase in _BILLING_REFUSAL_PHRASES
+            )
+        ):
+            code = "target_billing_refused"
+    if has_provider_reason and provider_message and isinstance(status, int):
+        message = f"Provider refused the call (HTTP {status}): {provider_message}"
+    elif has_provider_reason and provider_message:
+        message = f"Provider refused the call: {provider_message}"
+    elif has_provider_reason and isinstance(status, int):
+        message = f"Failed to start the provider web bridge (HTTP {status})"
+    else:
+        message = "Failed to start the provider web bridge"
     return _failure_outcome(
         TestCaseStatus.FAILED,
         FailureStage.PREPARING,
-        "web_bridge_start_failed",
-        "Failed to start the provider web bridge",
-        retryable=bool(getattr(exc, "retryable", False)),
+        code,
+        message,
+        retryable=retryable,
         details=_safe_provider_error_details(exc, operation="web_bridge_start"),
     )
 
@@ -6665,6 +6771,10 @@ async def _ensure_sip_inbound_dispatch(
     """
 
     existing = await api_client.sip.list_sip_dispatch_rule(ListSIPDispatchRuleRequest())
+    # An explicit inbound trunk (e.g. the leased carrier pool trunk) pins the
+    # carrier; it takes precedence over the LIVEKIT_INBOUND_TRUNK_ID env, which
+    # is only a fallback for a self-provisioned rule.
+    explicit_trunk = transport.sip_inbound_trunk_id
     if transport.dispatch_rule_name:
         for rule in existing.items:
             if rule.name != transport.dispatch_rule_name:
@@ -6683,12 +6793,21 @@ async def _ensure_sip_inbound_dispatch(
                     "sip_inbound_rule_mismatch: "
                     f"{transport.dispatch_rule_name} targets a different room"
                 )
+            # When the caller pins a trunk, the reused rule must belong to it —
+            # otherwise a stale/other-carrier rule of the same name would route
+            # the call onto the wrong (e.g. Twilio) trunk.
+            if explicit_trunk and explicit_trunk not in list(rule.trunk_ids):
+                raise RuntimeError(
+                    "sip_inbound_rule_trunk_mismatch: "
+                    f"{transport.dispatch_rule_name} is not bound to {explicit_trunk}"
+                )
             return rule.sip_dispatch_rule_id, False
         raise RuntimeError(f"sip_inbound_rule_missing: {transport.dispatch_rule_name}")
-    trunk_id = os.environ.get(_LIVEKIT_INBOUND_TRUNK_ENV)
+    trunk_id = explicit_trunk or os.environ.get(_LIVEKIT_INBOUND_TRUNK_ENV)
     if not trunk_id:
         raise RuntimeError(
-            f"sip_inbound_trunk_missing: set {_LIVEKIT_INBOUND_TRUNK_ENV}"
+            "sip_inbound_trunk_missing: set transport.sip_inbound_trunk_id or "
+            f"{_LIVEKIT_INBOUND_TRUNK_ENV}"
         )
     for rule in existing.items:
         if trunk_id and trunk_id in rule.trunk_ids:

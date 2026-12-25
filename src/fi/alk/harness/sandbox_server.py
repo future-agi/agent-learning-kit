@@ -315,13 +315,30 @@ _CANCEL_WAIT_SECONDS = 170
 _CANCEL_RESPONSE_SECONDS = 20
 
 
+_ALLOWED_WORKER_MODULES: dict[str, str] = {
+    "fi.alk.harness.cli": "fi.alk.harness.cli",
+    "fi.alk.harness.sandbox_worker": "fi.alk.harness.sandbox_worker",
+}
+
+
 def _start_worker(
     command: list[str], *, log_handle: Any, env: dict[str, str]
 ) -> subprocess.Popen:
     """Start a worker in its own session. Synchronous, so a loop shutting down can't cancel it
     halfway: asyncio's own start can wait for good when the loop closes mid-start."""
+    if (
+        len(command) < 3
+        or command[0] != sys.executable
+        or command[1] != "-m"
+        or command[2] not in _ALLOWED_WORKER_MODULES
+    ):
+        raise ValueError(f"disallowed worker command: {command[:3]!r}")
+    module = _ALLOWED_WORKER_MODULES[command[2]]
+    worker_args = [str(arg) for arg in command[3:]]
     return subprocess.Popen(
-        command,
+        [sys.executable, "-m", module, *worker_args],
+        executable=sys.executable,
+        shell=False,
         stdout=log_handle,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -2104,6 +2121,10 @@ def _worker_failure_retryable(
 
 def _allowed_source(raw: str) -> Path:
     source_text = raw
+    if "\x00" in source_text:
+        raise HTTPException(
+            status_code=400, detail="source_path contains invalid NUL byte"
+        )
     for mapping in os.getenv("ALK_SANDBOX_PATH_MAP", "").split(os.pathsep):
         if "=" not in mapping:
             continue
@@ -2115,22 +2136,36 @@ def _allowed_source(raw: str) -> Path:
                 internal.rstrip("/") + source_text[len(external.rstrip("/")) :]
             )
             break
-    source = Path(source_text).expanduser().resolve()
-    if not source.is_dir():
-        raise HTTPException(
-            status_code=400, detail="source_path must be an existing directory"
-        )
     configured = os.getenv("ALK_SANDBOX_SOURCE_ROOTS")
-    roots = [
-        Path(item).expanduser().resolve()
+    raw_roots = [
+        item
         for item in (
             configured.split(os.pathsep) if configured else [str(Path.cwd().parent)]
         )
         if item
     ]
-    if not any(source == root or root in source.parents for root in roots):
+    resolved_roots = [Path(item).expanduser().resolve() for item in raw_roots]
+    candidate = os.path.normpath(os.path.abspath(os.path.expanduser(source_text)))
+    source: Path | None = None
+    for item, resolved_root in zip(raw_roots, resolved_roots):
+        norm_root = os.path.normpath(os.path.abspath(os.path.expanduser(item)))
+        for root_str in dict.fromkeys((norm_root, str(resolved_root))):
+            prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+            if candidate == root_str:
+                source = resolved_root
+                break
+            if candidate.startswith(prefix):
+                source = Path(candidate).resolve()
+                break
+        if source is not None:
+            break
+    if source is None or not any(source.is_relative_to(root) for root in resolved_roots):
         raise HTTPException(
             status_code=403, detail="source_path is outside allowed roots"
+        )
+    if not source.is_dir():
+        raise HTTPException(
+            status_code=400, detail="source_path must be an existing directory"
         )
     return source
 
@@ -2778,9 +2813,9 @@ def create_app(
         status_code=status.HTTP_201_CREATED,
     )
     async def upload_source(
-        files: list[UploadFile] = File(...),
-        paths: list[str] = Form(...),
-        name: str = Form(default="uploaded-agent"),
+        files: list[UploadFile] = File(...),  # noqa: B008
+        paths: list[str] = Form(...),  # noqa: B008
+        name: str = Form(default="uploaded-agent"),  # noqa: B008
     ) -> UploadedSourceResponse:
         return await sandbox.upload_source(files, paths, name)
 
@@ -2791,8 +2826,8 @@ def create_app(
         status_code=status.HTTP_201_CREATED,
     )
     async def upload_secret_file(
-        file: UploadFile = File(...),
-        environment_name: str = Form(...),
+        file: UploadFile = File(...),  # noqa: B008
+        environment_name: str = Form(...),  # noqa: B008
     ) -> UploadedSecretFileResponse:
         return await sandbox.upload_secret_file(file, environment_name)
 
@@ -2918,6 +2953,25 @@ class ServeSecret(BaseModel):
     value: SecretStr = Field(min_length=1)
 
 
+class CorpusGrant(BaseModel):
+    """Per-session read access grant for lazy corpus releases (no cloud SDK or bucket keys inside sandbox)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    urls: dict[str, SecretStr] = Field(default_factory=dict)
+    base_url: str | None = None
+    headers: dict[str, SecretStr] = Field(default_factory=dict)
+
+
+    @model_validator(mode="after")
+    def _validate_base_url(self) -> CorpusGrant:
+        if self.base_url is not None:
+            parsed = urlsplit(self.base_url)
+            if parsed.scheme != "https" or not parsed.netloc:
+                raise ValueError("CorpusGrant.base_url must be a valid https:// URL")
+        return self
+
+
 class ServeRequest(BaseModel):
     """What Platform tells an RL sandbox to serve: one locked environment, staged on disk.
 
@@ -2945,6 +2999,8 @@ class ServeRequest(BaseModel):
     surface: Literal["chat", "browser", "desktop"] | None = None
     browser_sites: list[str] | None = None
     desktop_environment: dict[str, Any] | bool | None = None
+    # Optional corpus read grant for lazy CorpusReleases (signed URLs or public HTTPS base_url).
+    corpus: CorpusGrant | None = None
 
 
 _CUA_ENVIRONMENT_NEEDS = frozenset({"browser", "desktop"})
@@ -3007,6 +3063,14 @@ def _open_source_tree(path: Path) -> None:
                 item.chmod((item_mode & ~0o022) | 0o444)
 
 
+_RL_REQUIRES_CUA_ATTESTATION: Mapping[str, bool] = {
+    "cua": True,
+    "bench": False,
+    "corpus": False,
+    "standard": False,
+}
+
+
 class _ServedReleases:
     """The trainer protocol over whatever `/rl/serve` loaded: nothing until then, one after.
 
@@ -3020,6 +3084,7 @@ class _ServedReleases:
         self._lock = threading.Lock()
 
     def serve(self, root: Path, request: ServeRequest) -> dict[str, Any]:
+        from .bench_releases import BENCH_ENV_ARCHIVE, is_bench_release_dir
         from .episode_customer import customer_timeout
         from .lane_releases import BUNDLE
         from .releases import ReleaseError
@@ -3042,12 +3107,13 @@ class _ServedReleases:
                 status_code=500, detail=f"sandbox misconfigured: {exc}"
             ) from exc
         built = (bundle / BUNDLE).is_dir()
-        if not built and not (
+        bench = not built and is_bench_release_dir(bundle)
+        if not built and not bench and not (
             (bundle / "environment").is_dir() and (bundle / "suite").is_dir()
         ):
             raise HTTPException(
                 status_code=400,
-                detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/",
+                detail=f"bundle_root needs environment/ and suite/, {BENCH_ENV_ARCHIVE}, or {BUNDLE}/",
             )
         if ineligible_reason := self._rl_ineligible_reason(
             bundle, surface=getattr(request, "surface", None)
@@ -3071,6 +3137,8 @@ class _ServedReleases:
                 loaded = (
                     self._lane_releases(bundle, Path(base), request)
                     if built
+                    else self._bench_releases(bundle, request)
+                    if bench
                     else self._bundle_releases(bundle, request)
                 )
             except ReleaseError as exc:
@@ -3090,7 +3158,7 @@ class _ServedReleases:
             len(self._loaded.task_handles(environment, split.name))
             for split in self._loaded.splits(environment)
         )
-        served = {"environment": environment, "tasks": tasks}
+        served: dict[str, Any] = {"environment": environment, "tasks": tasks}
         if hasattr(
             self._loaded, "lane_count"
         ):  # a built environment: its lanes and what they cannot serve
@@ -3098,17 +3166,75 @@ class _ServedReleases:
                 "lanes": self._loaded.lane_count,
                 "unserved": self._loaded.unserved(environment),
             }
+        elif hasattr(self._loaded, "unserved"):
+            raw_unserved = self._loaded.unserved
+            served["unserved"] = dict(
+                raw_unserved(environment) if callable(raw_unserved) else raw_unserved
+            )
         return served
 
     @staticmethod
-    def _rl_ineligible_reason(
-        bundle: Path, *, surface: str | None = None
-    ) -> str | None:
-        """Return a block reason if bundle/certified-bundle metadata marks the environment RL-ineligible.
+    def _classify_release_kind(bundle: Path) -> str:
+        """Classify a staged RL release root for table-driven RL eligibility checks.
 
-        CUA (browser/desktop) bundles fail closed: unless metadata explicitly attests
-        ``rl_eligible: True``, serving is refused with ``cua_certification_missing``.
-        Non-CUA bundles without an ``rl_eligible`` stamp remain unaffected.
+        Returns one of ``"bench"``, ``"corpus"``, or ``"standard"`` (CUA overrides via
+        manifest metadata, ``environment/release.json``, or explicit request ``surface``).
+        """
+        from ..bench.tau_world_sealing import BENCHMARK_WORLD_RUNTIMES
+        from .bench_releases import is_bench_release_dir
+
+        if is_bench_release_dir(bundle):
+            return "bench"
+
+        for env_meta in (
+            bundle / "environment" / "manifest.json",
+            bundle / "environment" / "world_config.json",
+            bundle / "environment" / "world" / "world_config.json",
+            bundle / "world" / "world_config.json",
+        ):
+            if not env_meta.is_file():
+                continue
+            try:
+                doc = json.loads(env_meta.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(doc, Mapping):
+                runtime = doc.get("world_runtime")
+                if isinstance(runtime, str) and runtime in BENCHMARK_WORLD_RUNTIMES:
+                    return "bench"
+
+        suite_json = bundle / "suite" / "suite.json"
+        if suite_json.is_file():
+            try:
+                suite_doc = json.loads(suite_json.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                suite_doc = None
+            if isinstance(suite_doc, Mapping):
+                source = str(suite_doc.get("source") or "").strip().lower()
+                if source == "corpus":
+                    return "corpus"
+                if source == "public_benchmark":
+                    return "bench"
+        return "standard"
+
+    @classmethod
+    def _rl_ineligible_reason(
+        cls, bundle: Path, *, surface: str | None = None
+    ) -> str | None:
+        """Table-driven RL eligibility gate for all release kinds (standard, bench, corpus, CUA).
+
+        Rules:
+        - Any explicit ``rl_eligible: False`` or non-empty ``rl_blocked_reason`` in a bundle-v2
+          manifest blocks serving immediately.
+        - CUA bundles (``environment_needs`` containing ``browser``/``desktop`` in either a
+          bundle-v2 manifest or ``environment/release.json``) and CUA ``surface`` requests fail
+          closed unless a manifest explicitly attests ``rl_eligible: True`` (otherwise
+          ``cua_certification_missing``). Checked BEFORE release-kind classification so a bench
+          or corpus marker can never bypass CUA attestation.
+        - Unparseable bundle-v2 manifests fail closed with ``cua_certification_missing``.
+        - Recognized sealed ``bench`` (``BENCHMARK_WORLD_RUNTIMES`` / ``public_benchmark``),
+          ``corpus`` (``source == "corpus"``), and non-CUA ``standard`` releases are eligible
+          unless blocked by the rules above.
         """
         from .bundle_v2 import BUNDLE_V2_MANIFEST
         from .lane_releases import BUNDLE
@@ -3120,8 +3246,10 @@ class _ServedReleases:
             bundle / "environment" / BUNDLE_V2_MANIFEST,
             bundle / BUNDLE_V2_MANIFEST,
         )
-        cua_requested = isinstance(surface, str) and surface.strip().lower() in _CUA_ENVIRONMENT_NEEDS
-        cua_cert_missing = False
+        cua_requested = (
+            isinstance(surface, str) and surface.strip().lower() in _CUA_ENVIRONMENT_NEEDS
+        )
+        cua_bundle = False
         cua_attested = False
         parsed_any = False
         found_any = False
@@ -3149,22 +3277,116 @@ class _ServedReleases:
                 return raw_reason.strip()
             if meta.get("rl_eligible") is True:
                 cua_attested = True
-            if _is_cua_bundle(meta) and meta.get("rl_eligible") is not True:
-                cua_cert_missing = True
+            if _is_cua_bundle(meta):
+                cua_bundle = True
+
         if found_any and not parsed_any:
             return "cua_certification_missing"
-        if (cua_cert_missing or cua_requested) and not cua_attested:
+
+        # Read release.json CUA needs (unpacked environment/, bundle root, AND inside
+        # environment_release.tar.gz) BEFORE classifying release kind so a bench or
+        # corpus marker can never bypass CUA attestation (Wave 0 Opus N1 / P2-A1).
+        if cls._release_needs_cua(bundle):
+            cua_bundle = True
+
+        release_kind = (
+            "cua" if (cua_bundle or cua_requested) else cls._classify_release_kind(bundle)
+        )
+        if _RL_REQUIRES_CUA_ATTESTATION.get(release_kind, True) and not cua_attested:
             return "cua_certification_missing"
         return None
 
     @staticmethod
+    def _release_needs_cua(bundle: Path) -> bool:
+        """Inspect ``release.json`` at ``environment/``, bundle root, and inside ``environment_release.tar.gz``."""
+        import tarfile
+
+        max_release_json_bytes = 2 * 1024 * 1024
+        for rel_path in (bundle / "environment" / "release.json", bundle / "release.json"):
+            if not rel_path.is_file() or rel_path.is_symlink():
+                continue
+            try:
+                with open(rel_path, "rb") as fp:
+                    raw = fp.read(max_release_json_bytes + 1)
+                if len(raw) > max_release_json_bytes:
+                    continue
+                rel_doc = json.loads(raw.decode("utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(rel_doc, Mapping) and _is_cua_bundle(rel_doc):
+                return True
+
+        env_tar = bundle / "environment_release.tar.gz"
+        if env_tar.is_file() and not env_tar.is_symlink():
+            try:
+                with tarfile.open(env_tar, mode="r:gz") as tf:
+                    checked = 0
+                    for member in tf:
+                        checked += 1
+                        if checked > 5000:
+                            break
+                        norm = member.name.lstrip("./")
+                        if norm not in {"release.json", "environment/release.json"}:
+                            continue
+                        if not member.isfile() or member.size < 0 or member.size > max_release_json_bytes:
+                            continue
+                        extracted = tf.extractfile(member)
+                        if extracted is None:
+                            continue
+                        raw = extracted.read(max_release_json_bytes + 1)
+                        if len(raw) > max_release_json_bytes:
+                            continue
+                        rel_doc = json.loads(raw.decode("utf-8"))
+                        if isinstance(rel_doc, Mapping) and _is_cua_bundle(rel_doc):
+                            return True
+            except (OSError, tarfile.TarError, ValueError):
+                pass
+        return False
+
+    @staticmethod
+    def _bench_releases(bundle: Path, request: ServeRequest) -> Any:
+        from .bench_releases import BenchReleases
+
+        _lock_owner_only(bundle)
+        return BenchReleases(bundle, roster=request.roster)
+
+    @staticmethod
     def _bundle_releases(bundle: Path, request: ServeRequest) -> Any:
         from .bundle_releases import BundleReleases
+        from .corpora import CorpusReleases, is_corpus_bundle
+        from .corpora.storage import CorpusAccess
         from .episode_customer import StageCustomer
         from .joint_judge import judge_sub_goals_jointly
+        from .releases import ReleaseError
+
+        env_dir = bundle / "environment"
+        suite_dir = bundle / "suite"
+        if is_corpus_bundle(suite_dir):
+            if request.roster:
+                raise ReleaseError(
+                    "corpus_roster_nonempty",
+                    "corpus releases compute task handles lazily and require an empty roster",
+                )
+            grant = request.corpus
+            if grant is None:
+                access = CorpusAccess(root=bundle)
+            elif grant.urls:
+                access = CorpusAccess(
+                    urls={k: v.get_secret_value() for k, v in grant.urls.items()},
+                    headers={k: v.get_secret_value() for k, v in grant.headers.items()},
+                )
+            elif grant.base_url:
+                access = CorpusAccess(
+                    base_url=grant.base_url,
+                    headers={k: v.get_secret_value() for k, v in grant.headers.items()},
+                )
+            else:
+                access = CorpusAccess(root=bundle)
+            _lock_owner_only(bundle)
+            return CorpusReleases([(env_dir, suite_dir)], access=access)
 
         return BundleReleases(
-            [(bundle / "environment", bundle / "suite")],
+            [(env_dir, suite_dir)],
             rosters={request.environment: request.roster},
             # The trainer's model is the agent; the person it serves is the hosted chat customer.
             customer=StageCustomer.for_scenario,
@@ -3266,6 +3488,24 @@ class _ServedReleases:
 
     def grade(self, episode):
         return self._served().grade(episode)
+
+    def terminal(self, environment: str):
+        getter = getattr(self._served(), "terminal", None)
+        return getter(environment) if callable(getter) else None
+
+    def task_groups(self, environment: str, split: str):
+        served = self._served()
+        getter = getattr(served, "task_groups", None)
+        if callable(getter):
+            return getter(environment, split)
+        handles = served.task_handles(environment, split)
+        return [{"key": split, "labels": {}, "start": 0, "count": len(handles)}]
+
+    def arm_weighted_reward(self, episode, **kwargs):
+        arm = getattr(self._served(), "arm_weighted_reward", None)
+        if callable(arm):
+            return arm(episode, **kwargs)
+        return None
 
 
 def isolation_state() -> str:

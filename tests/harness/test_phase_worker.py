@@ -30,7 +30,7 @@ def store():
 
 
 @pytest.fixture
-def world(store):
+def world(store, scenario_launcher):
     store.execute("TRUNCATE markers")
     return HostedWorld(store, 0, random.Random(42), {"markers": 0})
 
@@ -72,6 +72,18 @@ def test_world_error_family_keeps_misuse_classification(world, custom):
         asyncio.run(invoke(source, world))
 
 
+def test_worker_preserves_unavailable_evidence(world, store, monkeypatch):
+    from fi.alk.harness.hosted_scheduler import _PhaseEvidenceUnavailable
+
+    def unreadable_log(statement):
+        raise PermissionError("cannot read action log")
+
+    monkeypatch.setattr(store, "read_log", unreadable_log)
+    source = "def check(world):\n    return world.events() == []\n"
+    with pytest.raises(_PhaseEvidenceUnavailable):
+        asyncio.run(invoke(source, world.read_only(), entry="check"))
+
+
 def test_world_unavailable_subclass_keeps_world_gone_classification(world):
     source = (
         "from fi.alk.harness.world.errors import WorldUnavailable\n"
@@ -91,12 +103,10 @@ def test_unrelated_exception_cannot_impersonate_world_error_by_name(world):
         asyncio.run(invoke(source, world))
 
 
-def test_timeout_cannot_write_after_world_is_released(world, store, tmp_path):
-    started = tmp_path / "phase-started"
+def test_timeout_cannot_write_after_world_is_released(world, store):
     source = (
         "def setup(world):\n"
-        " import time\n from pathlib import Path\n"
-        f" Path({str(started)!r}).touch()\n"
+        " import time\n"
         " time.sleep(3)\n world.put('markers', {'id': 1, 'value': 'late'})\n"
     )
 
@@ -112,13 +122,15 @@ def test_timeout_cannot_write_after_world_is_released(world, store, tmp_path):
 def test_cancel_running_phase_cannot_write_after_world_is_released(
     world, store, tmp_path
 ):
+    world._workspace_roots = {"sync": tmp_path}
     started = tmp_path / "phase-started"
     released = tmp_path / "world-released"
+    released.write_text("")
     source = (
         "def setup(world):\n"
-        " import time\n from pathlib import Path\n"
-        f" Path({str(started)!r}).touch()\n"
-        f" while not Path({str(released)!r}).exists(): time.sleep(.01)\n"
+        " import time\n"
+        " world.write_file('sync', 'phase-started', '')\n"
+        " while not world.read_file('sync', 'world-released'): time.sleep(.01)\n"
         " world.put('markers', {'id': 1, 'value': 'late'})\n"
     )
 
@@ -137,7 +149,7 @@ def test_cancel_running_phase_cannot_write_after_world_is_released(
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            released.touch()
+            released.write_text("released")
             await asyncio.sleep(0.2)
             assert store.table("markers") == []
         finally:

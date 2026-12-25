@@ -83,7 +83,11 @@ def build_environment(destination: Path) -> str:
 
 
 def build_suite(
-    destination: Path, environment: Path, *, postgres_dsn: str | None = None
+    destination: Path,
+    environment: Path,
+    *,
+    postgres_dsn: str | None = None,
+    trusted_source: bool = False,
 ) -> str:
     destination.mkdir(parents=True)
     catalogue = suite.catalogue()
@@ -97,6 +101,7 @@ def build_suite(
         environment_root=environment,
         policy_profile={"scored_agent_rules": suite.SCORED_AGENT_RULES},
         postgres_dsn=postgres_dsn,
+        trusted_source=trusted_source,
     )
     return sealed.digest
 
@@ -118,7 +123,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         environment = build_environment(out / "environment")
         suite_digest = build_suite(
-            out / "suite", out / "environment", postgres_dsn=args.postgres_dsn
+            out / "suite",
+            out / "environment",
+            postgres_dsn=args.postgres_dsn,
+            trusted_source=True,
         )
     except ReleaseError as exc:
         print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)

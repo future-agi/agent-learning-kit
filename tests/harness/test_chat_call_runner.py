@@ -283,7 +283,7 @@ def test_chat_transcript_artifact_preserves_structured_roles() -> None:
     assert payload["ended"] == FINISHED
 
 
-def _context(tmp_path: Path) -> CallRunnerContext:
+def _context(tmp_path: Path, *, include_tools: bool = True) -> CallRunnerContext:
     bundle = tmp_path / "bundle"
     scenario = bundle / "scenarios" / "one"
     scenario.mkdir(parents=True)
@@ -312,7 +312,7 @@ def _context(tmp_path: Path) -> CallRunnerContext:
                         "port": 8080,
                         "path": "/v1/chat/completions",
                         "health_path": "/health",
-                        "include_tools": True,
+                        "include_tools": include_tools,
                     },
                 },
             }
@@ -441,6 +441,60 @@ def test_a_chat_trial_says_its_workers_were_held_on_their_channels_only_behind_a
     world = json.loads(adapter.uploads[0])["world_actors"]
     assert world["door"] is True
     assert world.get("worker_channels") is (True if proxy else None)
+
+
+def test_native_text_only_reply_reaches_the_scenario_check(tmp_path: Path, monkeypatch: Any) -> None:
+    from test_hosted_scheduler import FakeOutbound, FakeScenario, FakeSubGoal, _pool
+
+    from fi.alk.harness.bundle_v2 import EvidenceSeam
+    from fi.alk.harness.hosted_scheduler import HostedScheduler
+    from fi.alk.harness.world.observation import ObservationWorldFactory
+
+    async def reply(self, _request):
+        return AgentResponse(content="I can't share that account.")
+
+    outcomes = []
+
+    class Runner(chat.HostedChatCallRunner):
+        async def run(self, scenario, runtime, **kwargs):
+            outcome = await super().run(scenario, runtime, **kwargs)
+            outcomes.append(outcome)
+            return outcome
+
+    monkeypatch.setattr(HTTPAgentWrapper, "call", reply)
+    monkeypatch.setattr(chat, "_drive_conversation", _single_exchange)
+    context = replace(_context(tmp_path, include_tools=False), evidence_seam=EvidenceSeam.TOOL_TRACE)
+    runner = Runner(_Adapter(), context)
+    scenario = FakeScenario(
+        "one", "scenario-1", requires_tool_evidence=False,
+        sub_goals=[FakeSubGoal("no_lookup", lambda world, calls: not calls)],
+    )
+
+    async def run():
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        (runtime,) = await pool.start()
+        try:
+            runtime.metadata["observation_mode"] = "native"
+            runtime.endpoints["target_http"] = RuntimeEndpoint(
+                capability="target_http", protocol="http", address="http://localhost:18080"
+            )
+            scheduler = HostedScheduler(
+                pool=pool, world_factory=ObservationWorldFactory(context.bundle_dir),
+                call_runner=runner, outbound=outbound, job_seed=1,
+            )
+            (receipt,) = (await scheduler.run([scenario])).receipts
+            assert receipt.failure is None
+            assert receipt.status == "passed"
+            (outcome,) = outcomes
+            assert outcome.calls == ()
+            assert outcome.tool_capture_failed is False
+            assert receipt.scenario_attempt == 1
+            assert [(goal.name, goal.held) for goal in receipt.sub_goals] == [("no_lookup", True)]
+        finally:
+            await pool.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

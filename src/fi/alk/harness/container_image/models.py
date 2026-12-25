@@ -234,7 +234,8 @@ class ContainerRuntime(str, Enum):
 
 SUPPORTED_RUNTIMES_TEXT = ", ".join(r.value for r in ContainerRuntime)
 
-ProbeSource = Literal["docker", "fixture"]
+ProbeSource = Literal["docker", "oci_registry", "fixture"]
+TRUSTED_PROBE_SOURCES: frozenset[str] = frozenset({"docker", "oci_registry"})
 ArtifactOrigin = Literal["image", "supplied"]
 ArtifactSourceKey = Literal["tables", "tools"]
 PersonalDataAction = Literal["replace_with_generated_data", "drop_column"]
@@ -546,8 +547,9 @@ class ContainerImageInspection(_Strict):
     inspected_at: str = Field(default_factory=_utc_now_iso)
 
     # Non-serializable in-process attestation set only by ``inspect_container_image``
-    # after a real Docker probe succeeds. Deserialized JSON payloads leave this None so
-    # callers cannot spoof ``probe_source="docker"`` without live digest re-verification.
+    # after a real Docker or OCI registry probe succeeds. Deserialized JSON payloads leave
+    # this None so callers cannot spoof a trusted ``probe_source`` without live digest
+    # re-verification.
     _verified_docker_digest: str | None = PrivateAttr(default=None)
 
     @field_validator("artifact_sources")
@@ -584,7 +586,7 @@ class ContainerImageInspection(_Strict):
     @property
     def is_docker_verified_in_process(self) -> bool:
         return (
-            self.probe_source == "docker"
+            self.probe_source in TRUSTED_PROBE_SOURCES
             and bool(self.resolved_image_digest)
             and self._verified_docker_digest == self.resolved_image_digest
         )
@@ -656,6 +658,7 @@ __all__ = [
     "SourceColumn",
     "SourceModel",
     "SourceTable",
+    "TRUSTED_PROBE_SOURCES",
     "ToolDefinition",
     "build_completed_stages",
     "build_failed_stages",

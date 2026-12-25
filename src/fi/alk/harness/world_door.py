@@ -283,6 +283,8 @@ class Outcome:
     original: Response | None = None
     # Allowlisted upstream response headers to pass back to the agent (e.g. Mcp-Session-Id).
     headers: dict[str, str] = field(default_factory=dict)
+    # Optional multimodal ORS content blocks produced by a tool call (image/audio/text).
+    blocks: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def delay_seconds(self) -> float:
@@ -1597,7 +1599,6 @@ class WorldDoor:
                 fault=fault,
                 status=504,
                 body=None,
-                refusal_code=None,
                 original=_response(ran),
             )
             self._write(call, logged, key=key, wait=True)
@@ -1984,7 +1985,43 @@ _BROWSER_CUA_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                     "description": "Coordinate system for x/y.",
                 },
                 "button": {"type": "string", "enum": ["left", "middle", "right"]},
+                "click_count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3,
+                    "description": "Number of clicks (1=single, 2=double, 3=triple).",
+                },
+                "modifiers": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["alt", "ctrl", "meta", "shift"]},
+                    "description": "Optional modifier keys held during the click.",
+                },
             },
+        },
+    },
+    {
+        "name": "browser_drag",
+        "description": "Drag the pointer from (x1, y1) to (x2, y2) with smooth interpolation and optional modifiers.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "x1": {"type": "number", "description": "Start viewport X coordinate."},
+                "y1": {"type": "number", "description": "Start viewport Y coordinate."},
+                "x2": {"type": "number", "description": "End viewport X coordinate."},
+                "y2": {"type": "number", "description": "End viewport Y coordinate."},
+                "coord_space": {
+                    "type": "string",
+                    "enum": ["pixel", "normalized_1000"],
+                    "description": "Coordinate system for x1/y1/x2/y2.",
+                },
+                "button": {"type": "string", "enum": ["left", "middle", "right"]},
+                "modifiers": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["alt", "ctrl", "meta", "shift"]},
+                    "description": "Optional modifier keys held during the drag.",
+                },
+            },
+            "required": ["x1", "y1", "x2", "y2"],
         },
     },
     {
@@ -2008,21 +2045,31 @@ _BROWSER_CUA_TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "browser_press_key",
-        "description": "Press a keyboard key (e.g. Enter, Tab, Escape, ArrowDown).",
+        "description": "Press a keyboard key or modifier chord (e.g. Enter, Tab, Escape, ArrowDown, ctrl+a, shift+Tab).",
         "input_schema": {
             "type": "object",
             "properties": {
-                "key": {"type": "string", "description": "Key name to press."}
+                "key": {
+                    "type": "string",
+                    "description": "Key name or modifier chord to press (e.g. Enter, ctrl+a).",
+                }
             },
             "required": ["key"],
         },
     },
     {
         "name": "browser_scroll",
-        "description": "Scroll the page by (dx, dy) pixels.",
+        "description": "Scroll the page or an inner container at optional (x, y) by (dx, dy) pixels.",
         "input_schema": {
             "type": "object",
             "properties": {
+                "x": {"type": "number", "description": "Optional viewport X coordinate for wheel scroll."},
+                "y": {"type": "number", "description": "Optional viewport Y coordinate for wheel scroll."},
+                "coord_space": {
+                    "type": "string",
+                    "enum": ["pixel", "normalized_1000"],
+                    "description": "Coordinate system for x/y.",
+                },
                 "dx": {
                     "type": "number",
                     "description": "Horizontal scroll delta in pixels.",
@@ -2155,6 +2202,29 @@ _DESKTOP_CUA_TOOL_SPECS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "name": "desktop_get_screen_size",
+        "description": "Return the live virtual desktop display width and height in pixels.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "desktop_terminate",
+        "description": (
+            "Signal episode completion on the virtual desktop ('success' or 'failure'). "
+            "Blocks subsequent desktop actions; never awards reward directly."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["success", "failure"],
+                    "description": "Agent-reported stop status ('success' or 'failure').",
+                }
+            },
+            "required": ["status"],
+        },
+    },
 )
 
 _DESKTOP_CUA_TOOL_NAMES = frozenset(spec["name"] for spec in _DESKTOP_CUA_TOOL_SPECS)
@@ -2240,8 +2310,28 @@ class SurfaceExecutor:
         the remote-endpoint surface loop, and certification replay. Keeps ``internal=False``
         on agent CDP input calls so CUA guards attribute input to the agent.
         """
-        from .browser_door import validate_safe_url
+        from .browser_door import modifier_bitmask, parse_key_chord, validate_safe_url
         from .episode_driver import ToolNotPermitted
+
+        def _scale_xy(
+            raw_x: Any, raw_y: Any, coord_space: Any, target_browser: Any
+        ) -> tuple[float, float]:
+            px, py = float(raw_x), float(raw_y)
+            if str(coord_space or "pixel").lower() == "normalized_1000":
+                px = (px / 1000.0) * float(target_browser.width)
+                py = (py / 1000.0) * float(target_browser.height)
+            return px, py
+
+        def _dispatch_pointer(
+            target_browser: Any, events: list[dict[str, Any]]
+        ) -> None:
+            if callable(getattr(target_browser, "pointer", None)):
+                target_browser.pointer(events)
+            else:
+                for ev in events:
+                    target_browser.cdp_call(
+                        "Input.dispatchMouseEvent", ev, internal=False
+                    )
 
         args = dict(arguments)
         browser = self._resolve_browser()
@@ -2258,12 +2348,88 @@ class SurfaceExecutor:
                 return {"ok": bool(ok), "selector": str(args["selector"])}
             if args.get("x") is None or args.get("y") is None:
                 raise ValueError("browser_click requires selector or (x, y)")
-            x, y = float(args["x"]), float(args["y"])
-            if str(args.get("coord_space") or "pixel").lower() == "normalized_1000":
-                x = (x / 1000.0) * float(browser.width)
-                y = (y / 1000.0) * float(browser.height)
-            browser.click(x, y, button=str(args.get("button") or "left"))
+            x, y = _scale_xy(args["x"], args["y"], args.get("coord_space"), browser)
+            button = str(args.get("button") or "left")
+            raw_count = args.get("click_count", 1)
+            click_count = 1 if raw_count is None else int(raw_count)
+            if not (1 <= click_count <= 3):
+                raise ValueError("browser_click click_count must be between 1 and 3")
+            mod_mask = modifier_bitmask(args.get("modifiers"))
+            events: list[dict[str, Any]] = [
+                {"type": "mouseMoved", "x": x, "y": y, "modifiers": mod_mask}
+            ]
+            for count in range(1, click_count + 1):
+                events.append(
+                    {
+                        "type": "mousePressed",
+                        "x": x,
+                        "y": y,
+                        "button": button,
+                        "clickCount": count,
+                        "modifiers": mod_mask,
+                    }
+                )
+                events.append(
+                    {
+                        "type": "mouseReleased",
+                        "x": x,
+                        "y": y,
+                        "button": button,
+                        "clickCount": count,
+                        "modifiers": mod_mask,
+                    }
+                )
+            _dispatch_pointer(browser, events)
             return {"ok": True, "x": x, "y": y}
+        if tool == "browser_drag":
+            if browser is None:
+                raise RuntimeError("no browser session attached")
+            if any(args.get(k) is None for k in ("x1", "y1", "x2", "y2")):
+                raise ValueError("browser_drag requires x1, y1, x2, and y2")
+            coord_space = args.get("coord_space")
+            x1, y1 = _scale_xy(args["x1"], args["y1"], coord_space, browser)
+            x2, y2 = _scale_xy(args["x2"], args["y2"], coord_space, browser)
+            button = str(args.get("button") or "left")
+            buttons_mask = {"left": 1, "right": 2, "middle": 4}.get(button, 1)
+            mod_mask = modifier_bitmask(args.get("modifiers"))
+            drag_steps = 12
+            drag_events: list[dict[str, Any]] = [
+                {"type": "mouseMoved", "x": x1, "y": y1, "modifiers": mod_mask},
+                {
+                    "type": "mousePressed",
+                    "x": x1,
+                    "y": y1,
+                    "button": button,
+                    "buttons": buttons_mask,
+                    "clickCount": 1,
+                    "modifiers": mod_mask,
+                },
+            ]
+            for step_idx in range(1, drag_steps + 1):
+                t = step_idx / float(drag_steps)
+                drag_events.append(
+                    {
+                        "type": "mouseMoved",
+                        "x": x1 + (x2 - x1) * t,
+                        "y": y1 + (y2 - y1) * t,
+                        "button": button,
+                        "buttons": buttons_mask,
+                        "modifiers": mod_mask,
+                    }
+                )
+            drag_events.append(
+                {
+                    "type": "mouseReleased",
+                    "x": x2,
+                    "y": y2,
+                    "button": button,
+                    "buttons": 0,
+                    "clickCount": 1,
+                    "modifiers": mod_mask,
+                }
+            )
+            _dispatch_pointer(browser, drag_events)
+            return {"ok": True, "x1": x1, "y1": y1, "x2": x2, "y2": y2}
         if tool == "browser_type":
             if browser is None:
                 raise RuntimeError("no browser session attached")
@@ -2274,48 +2440,89 @@ class SurfaceExecutor:
                 browser.cdp_call("Input.insertText", {"text": text}, internal=False)
                 ok = True
             if args.get("submit"):
-                browser.cdp_call(
-                    "Input.dispatchKeyEvent",
-                    {
-                        "type": "keyDown",
-                        "key": "Enter",
-                        "code": "Enter",
-                        "windowsVirtualKeyCode": 13,
-                        "text": "\r",
-                    },
-                    internal=False,
-                )
-                browser.cdp_call(
-                    "Input.dispatchKeyEvent",
-                    {
-                        "type": "keyUp",
-                        "key": "Enter",
-                        "code": "Enter",
-                        "windowsVirtualKeyCode": 13,
-                    },
-                    internal=False,
-                )
+                if callable(getattr(browser, "press", None)):
+                    browser.press("Enter")
+                else:
+                    browser.cdp_call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": "keyDown",
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                            "text": "\r",
+                        },
+                        internal=False,
+                    )
+                    browser.cdp_call(
+                        "Input.dispatchKeyEvent",
+                        {
+                            "type": "keyUp",
+                            "key": "Enter",
+                            "code": "Enter",
+                            "windowsVirtualKeyCode": 13,
+                        },
+                        internal=False,
+                    )
             return {"ok": bool(ok), "length": len(text)}
         if tool == "browser_press_key":
             if browser is None:
                 raise RuntimeError("no browser session attached")
             key = str(args["key"])
-            browser.cdp_call(
-                "Input.dispatchKeyEvent",
-                {"type": "keyDown", "key": key},
-                internal=False,
-            )
-            browser.cdp_call(
-                "Input.dispatchKeyEvent",
-                {"type": "keyUp", "key": key},
-                internal=False,
-            )
+            if callable(getattr(browser, "press", None)):
+                browser.press(key)
+            else:
+                spec = parse_key_chord(key)
+                down_payload: dict[str, Any] = {
+                    "type": "keyDown",
+                    "key": spec["key"],
+                    "code": spec["code"],
+                    "windowsVirtualKeyCode": spec["windowsVirtualKeyCode"],
+                    "modifiers": spec["modifiers"],
+                }
+                if spec.get("text"):
+                    down_payload["text"] = spec["text"]
+                    down_payload["unmodifiedText"] = spec["text"]
+                up_payload: dict[str, Any] = {
+                    "type": "keyUp",
+                    "key": spec["key"],
+                    "code": spec["code"],
+                    "windowsVirtualKeyCode": spec["windowsVirtualKeyCode"],
+                    "modifiers": spec["modifiers"],
+                }
+                browser.cdp_call(
+                    "Input.dispatchKeyEvent", down_payload, internal=False
+                )
+                browser.cdp_call(
+                    "Input.dispatchKeyEvent", up_payload, internal=False
+                )
             return {"ok": True, "key": key}
         if tool == "browser_scroll":
             if browser is None:
                 raise RuntimeError("no browser session attached")
-            dx = float(args.get("dx") or 0)
-            dy = float(args.get("dy") or 300)
+            raw_dx = args.get("dx")
+            raw_dy = args.get("dy")
+            dx = float(raw_dx) if raw_dx is not None else 0.0
+            dy = (
+                float(raw_dy)
+                if raw_dy is not None
+                else (0.0 if raw_dx is not None else 300.0)
+            )
+            if args.get("x") is not None and args.get("y") is not None:
+                x, y = _scale_xy(args["x"], args["y"], args.get("coord_space"), browser)
+                _dispatch_pointer(
+                    browser,
+                    [
+                        {
+                            "type": "mouseWheel",
+                            "x": x,
+                            "y": y,
+                            "deltaX": dx,
+                            "deltaY": dy,
+                        }
+                    ],
+                )
+                return {"ok": True, "x": x, "y": y, "dx": dx, "dy": dy}
             browser.evaluate(f"window.scrollBy({dx}, {dy})", internal=True)
             return {"ok": True, "dx": dx, "dy": dy}
         if tool == "browser_screenshot":
@@ -2372,7 +2579,7 @@ class SurfaceExecutor:
                 )
                 url = _strip_url_secrets(str(raw_url or "")) if raw_url else ""
             a11y: list[Any] = []
-            if callable(getattr(desktop, "a11y_tree", None)):
+            if a11y_nodes > 0 and callable(getattr(desktop, "a11y_tree", None)):
                 try:
                     a11y = list(desktop.a11y_tree(max_nodes=a11y_nodes) or ())
                 except TypeError:
@@ -2414,7 +2621,7 @@ class SurfaceExecutor:
                 raw_url = ""
         url = _strip_url_secrets(raw_url) if raw_url else ""
         a11y = []
-        if callable(getattr(browser, "a11y_tree", None)):
+        if a11y_nodes > 0 and callable(getattr(browser, "a11y_tree", None)):
             try:
                 a11y = list(browser.a11y_tree(max_nodes=a11y_nodes) or ())
             except TypeError:

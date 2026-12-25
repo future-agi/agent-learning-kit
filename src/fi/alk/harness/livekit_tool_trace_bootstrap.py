@@ -17,6 +17,12 @@ absent), this isolation flip is a no-op and ``run()`` behaves exactly as the lib
 it. Simulation mode also disables the worker's own load shedding (it never reports itself
 ``WS_FULL``) -- intended, since the harness routes each world to exactly one worker, but an
 operator reading worker logs should know that report is suppressed by design, not a bug.
+
+Third responsibility: in livekit-agents, an ``agent_name`` written in code takes precedence
+over ``LIVEKIT_AGENT_NAME``, whereas ALK dispatches each world's calls to the rendered
+per-world ``LIVEKIT_AGENT_NAME``. Whenever ``LIVEKIT_AGENT_NAME`` is present, the same
+``AgentServer.run`` wrapper overrides ``_agent_name`` (and its source marker) before ``run()``
+registers the worker.
 """
 
 from __future__ import annotations
@@ -60,6 +66,9 @@ _TOOL_TRACE_NEEDS_OWNER: bool | None = None
 # A declared tool's trace line is kept under this size by cutting its values, never the line.
 _MAX_RECORD_CHARS = 10000
 _MAX_VALUE_CHARS = 2000
+_MAX_DEPTH = 32
+_MAX_NODES = 256
+_MAX_LIST_ITEMS = 64
 
 
 def _sign_hook_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -91,16 +100,37 @@ class _Cut(str):
     so `_cut_text` and `_bounded` leave one as it is."""
 
 
+class _CutList(list):
+    """A list already cut by `_bounded`, so a second pass leaves it intact."""
+
+
+def _has_cut(value: Any, *, _depth: int = 0) -> bool:
+    if isinstance(value, (_Cut, _CutList)):
+        return True
+    if _depth >= _MAX_DEPTH:
+        return False
+    if isinstance(value, Mapping):
+        return any(_has_cut(item, _depth=_depth + 1) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_cut(item, _depth=_depth + 1) for item in value)
+    return False
+
+
 def _cut_text(value: Any) -> Any:
     """The value unchanged when its JSON fits a value's share, otherwise its text cut, with a
     note giving the full length so that a reader knows the cut happened."""
-    if isinstance(value, _Cut):
+    if isinstance(value, (_Cut, _CutList)):
         return value
-    text = (
-        value
-        if isinstance(value, str)
-        else json.dumps(value, default=_text, sort_keys=True)
-    )
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, default=_text, sort_keys=True)
+        except (RecursionError, TypeError, ValueError):
+            text = _text(value)
+            if len(text) <= _MAX_VALUE_CHARS:
+                return text
+            return _cut_note(text)
     if len(text) <= _MAX_VALUE_CHARS:
         return value
     return _cut_note(text)
@@ -114,27 +144,69 @@ def _entry_value(value: Any) -> Any:
     """What a monitoring-path call records for one argument, taken when the call starts: the value
     as it was passed (a JSON round trip, so a list the tool mutates is recorded as passed), except
     that one too large to be written whole is cut there and then, as `write_record` would cut it,
-    so only what is written is copied. A mapping is kept whole: its cut is per key."""
+    so only what is written is copied. A mapping or list is bounded per element."""
     if isinstance(value, str):
         text = str.__str__(value)
     elif isinstance(value, (dict, list, tuple, int, float, bool, type(None))):
         try:
             text = json.dumps(value, default=_text, sort_keys=True)
         except TypeError:  # keys that do not sort together: as a round trip would have them
-            return json.loads(json.dumps(value, default=_text))
+            try:
+                return json.loads(json.dumps(value, default=_text))
+            except (RecursionError, TypeError, ValueError):
+                return _bounded(value)
+        except (RecursionError, ValueError):
+            return _bounded(value)
         if len(text) <= _MAX_RECORD_CHARS or isinstance(value, dict):
             return json.loads(text)
+        if isinstance(value, (list, tuple)):
+            return _bounded(json.loads(text))
         return _cut_note(text)
     else:
         text = _text(value)  # what `json.dumps(default=_text)` makes of it
     return _cut_text(text) if len(text) > _MAX_RECORD_CHARS else text
 
 
-def _bounded(value: Any) -> Any:
-    """Like `_cut_text`, but a mapping keeps its keys and each value is bounded the same way,
-    so a small value beside a large one keeps its JSON type."""
+def _bounded(
+    value: Any,
+    *,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> Any:
+    """Like `_cut_text`, but mappings and lists keep their structure and each element is bounded
+    individually under a depth bound and shared node budget."""
+    if isinstance(value, (_Cut, _CutList)):
+        return value
+    budget = [_MAX_NODES] if _budget is None else _budget
     if isinstance(value, Mapping):
-        return {key: _bounded(item) for key, item in value.items()}
+        if _depth >= _MAX_DEPTH:
+            return _Cut(f"<mapping cut at depth {_MAX_DEPTH}>")
+        bounded_map: dict[Any, Any] = {}
+        omitted = 0
+        for key, item in value.items():
+            if budget[0] <= 0:
+                omitted += 1
+                continue
+            budget[0] -= 1
+            bounded_map[key] = _bounded(item, _depth=_depth + 1, _budget=budget)
+        if omitted:
+            bounded_map["..."] = _Cut(f"[{omitted} more keys cut]")
+        return bounded_map
+    if isinstance(value, (list, tuple)):
+        if _depth >= _MAX_DEPTH:
+            return _Cut(f"<list cut at depth {_MAX_DEPTH}>")
+        bounded_list: list[Any] = []
+        total = len(value)
+        cut_any = False
+        for index, item in enumerate(value):
+            if index >= _MAX_LIST_ITEMS or budget[0] <= 0:
+                remaining = total - index
+                bounded_list.append(_Cut(f"[{remaining} more items cut]"))
+                cut_any = True
+                break
+            budget[0] -= 1
+            bounded_list.append(_bounded(item, _depth=_depth + 1, _budget=budget))
+        return _CutList(bounded_list) if cut_any else bounded_list
     return _cut_text(value)
 
 
@@ -315,8 +387,76 @@ def _apply_worker_isolation(server: Any, env: Mapping[str, str]) -> str:
     return mode
 
 
+def _apply_dispatch_name(server: Any, env: Mapping[str, str]) -> str:
+    """Override a hardcoded LiveKit ``agent_name`` with the harness-assigned
+    ``LIVEKIT_AGENT_NAME``.
+
+    In livekit-agents, an explicit ``agent_name=...`` in code (via
+    ``@server.rtc_session(agent_name=...)`` or ``WorkerOptions(agent_name=...)``)
+    beats ``LIVEKIT_AGENT_NAME``. ALK dispatches every test call to the rendered
+    per-world ``LIVEKIT_AGENT_NAME``, so leaving a hardcoded name in place causes
+    every dispatch to go unacknowledged.
+
+    Uses the same ``hasattr``-then-reread guards as ``_apply_worker_isolation``:
+    never creates attributes the wheel shape did not declare, never raises, and
+    never logs env values (mode only).
+    """
+    name = env.get("LIVEKIT_AGENT_NAME", "").strip()
+    if not name:
+        return "noop"
+    try:
+        has_name = hasattr(server, "_agent_name")
+        current = server._agent_name if has_name else None
+    except Exception:  # noqa: BLE001 - dispatch override must never break the worker
+        has_name = False
+        current = None
+    if not has_name:
+        _WORKER_ISOLATION_LOGGER.warning(
+            "livekit agent_name override could not be applied to this worker "
+            "(unsupported livekit-agents version or worker shape)"
+        )
+        return "unsupported"
+    if current == name:
+        return "noop"
+
+    try:
+        server._agent_name = name
+    except Exception:  # noqa: BLE001, S110 - dispatch override must never break the worker
+        pass
+
+    try:
+        landed = getattr(server, "_agent_name", None) == name
+    except Exception:  # noqa: BLE001 - dispatch override must never break the worker
+        landed = False
+    if not landed:
+        _WORKER_ISOLATION_LOGGER.warning(
+            "livekit agent_name override could not be applied to this worker "
+            "(unsupported livekit-agents version or worker shape)"
+        )
+        return "unsupported"
+
+    # Update the source marker too so livekit-agents 1.8.x's `livekit.toml` fallback
+    # cannot replace `_agent_name` (and 1.5.x reflects that the name came from env).
+    try:
+        if hasattr(server, "_agent_name_source"):
+            server._agent_name_source = "override"
+    except Exception:  # noqa: BLE001, S110 - dispatch override must never break the worker
+        pass
+    try:
+        if hasattr(server, "_agent_name_is_env"):
+            server._agent_name_is_env = True
+    except Exception:  # noqa: BLE001, S110 - dispatch override must never break the worker
+        pass
+
+    _WORKER_ISOLATION_LOGGER.info("livekit agent_name override applied: mode=override")
+    return "override"
+
+
 def _install_worker_isolation() -> None:
-    if not os.environ.get("FI_WORKER_HEALTH_PORT", "").strip():
+    if not (
+        os.environ.get("FI_WORKER_HEALTH_PORT", "").strip()
+        or os.environ.get("LIVEKIT_AGENT_NAME", "").strip()
+    ):
         # Local, unmanaged runs (no harness env at all) leave `run()` behaving exactly
         # as the library defines it -- no wrapper is installed for them.
         return
@@ -339,6 +479,7 @@ def _install_worker_isolation() -> None:
         # Re-derive from `os.environ` here (not a closed-over value) so the check is
         # live at call time too, not just at import time -- cheap, and keeps this
         # wrapper inert if the module is ever imported outside the harness.
+        _apply_dispatch_name(self, os.environ)
         _apply_worker_isolation(self, os.environ)
         return await original_run(self, *args, **kwargs)
 
@@ -579,6 +720,26 @@ def _install_langgraph_postgres_setup(
             hooks[mod_name] = (callback, None)
 
 
+def _install_langchain_gateway_compat(
+    hooks: dict[str, tuple[Any, Any | None]],
+) -> None:
+    if os.environ.get("ALK_LANGCHAIN_GATEWAY_MODEL") != "1":
+        return
+    import importlib.metadata
+
+    try:
+        importlib.metadata.distribution("langchain")
+    except importlib.metadata.PackageNotFoundError:
+        return
+    import langchain_gateway_bootstrap as lc_gw_mod  # type: ignore[import-not-found]
+
+    for mod_name in ("langchain.chat_models.base", "langchain.chat_models"):
+        if mod_name in sys.modules:
+            lc_gw_mod.patch_chat_models(sys.modules[mod_name])
+        else:
+            hooks[mod_name] = (lc_gw_mod.patch_chat_models, None)
+
+
 def _install_lazy_import_hooks() -> None:
     hooks: dict[str, tuple[Any, Any | None]] = {}
     try:
@@ -592,6 +753,12 @@ def _install_lazy_import_hooks() -> None:
     except Exception as exc:  # noqa: BLE001 - must not cost tool tracing or worker isolation
         sys.stderr.write(
             f"alk: could not prepare the LangGraph Postgres setup hook: {type(exc).__name__}\n"
+        )
+    try:
+        _install_langchain_gateway_compat(hooks)
+    except Exception as exc:  # noqa: BLE001 - must not cost tool tracing or worker isolation
+        sys.stderr.write(
+            f"alk: could not prepare the LangChain gateway model hook: {type(exc).__name__}\n"
         )
     if hooks:
         sys.meta_path.insert(0, _LazyImportFinder(hooks))
@@ -772,9 +939,7 @@ def _install_declared_python_tools() -> None:
             line = json.dumps(record, default=_text, sort_keys=True)
             # A value already cut when the call started means the whole line would have been too
             # long: it is bounded the same way, and marked.
-            cut_early = isinstance(arguments, dict) and any(
-                isinstance(item, _Cut) for item in arguments.values()
-            )
+            cut_early = isinstance(arguments, dict) and _has_cut(arguments)
             if len(line) > _MAX_RECORD_CHARS or cut_early:
                 # Cut the values, never the line: a cut line is not JSON, so the call would read
                 # as no evidence at all. Only an oversize value is cut, so the rest keep their

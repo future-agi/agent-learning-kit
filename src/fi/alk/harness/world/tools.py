@@ -496,6 +496,15 @@ def _err(text: str) -> dict[str, Any]:
 _NOT_A_COLUMN = {"CONSTRAINT", "PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "EXCLUDE", ")"}
 
 
+def _unquote_sql_ident(raw: str) -> str:
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        return text[1:-1].replace('""', '"').lower()
+    if len(text) >= 2 and text[0] == "`" and text[-1] == "`":
+        return text[1:-1].replace("``", "`").lower()
+    return text.lower()
+
+
 def _world_columns(world: Any, table: str) -> dict[str, bool] | None:
     """Each column the world models for a table, and whether it refuses NULL."""
     store = getattr(world, "store", None)
@@ -669,47 +678,161 @@ def _tables_the_source_lacks(
         return []
     if not artifacts:
         return []
+    from fi.alk.harness.source_schema.ddl import _SQL_IDENT
+
+    ident_pat = rf"(?:{_SQL_IDENT}|`(?:[^`]|``)+`)"
+    create_re = re.compile(
+        rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:{ident_pat}\.){{0,2}}({ident_pat})\s*\(",
+        re.IGNORECASE,
+    )
+    alter_re = re.compile(
+        rf"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:{ident_pat}\.){{0,2}}({ident_pat})(?:\s*\*)?\s+([^;]+)",
+        re.IGNORECASE,
+    )
+    add_col_re = re.compile(
+        rf"^\s*ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?({ident_pat})(.*)$",
+        re.IGNORECASE | re.DOTALL,
+    )
+    drop_col_re = re.compile(
+        rf"^\s*DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?({ident_pat})(?:\s+RESTRICT|\s+CASCADE)?\s*$",
+        re.IGNORECASE,
+    )
+    rename_col_re = re.compile(
+        rf"^\s*RENAME\s+(?:COLUMN\s+)?({ident_pat})\s+TO\s+({ident_pat})\s*$",
+        re.IGNORECASE,
+    )
+    alter_col_null_re = re.compile(
+        rf"^\s*ALTER\s+(?:COLUMN\s+)?({ident_pat})\s+(DROP|SET)\s+NOT\s+NULL\s*$",
+        re.IGNORECASE,
+    )
+    alter_col_default_re = re.compile(
+        rf"^\s*ALTER\s+(?:COLUMN\s+)?({ident_pat})\s+(DROP|SET)\s+DEFAULT\b",
+        re.IGNORECASE,
+    )
+    references_re = re.compile(
+        rf"REFERENCES\s+(?:{ident_pat}\.){{0,2}}({ident_pat})\s*\(\s*({ident_pat})",
+        re.IGNORECASE,
+    )
+
     declared: dict[str, set[str]] = {}
-    required: dict[str, set[str]] = {}
+    not_null: dict[str, set[str]] = {}
+    has_default: dict[str, set[str]] = {}
     cites: dict[str, dict[str, tuple[str, str]]] = {}
     for artifact in artifacts:
         # Comments first: a trailing `-- matched against caller_ani` is prose, not a column.
         sql = re.sub(r"--[^\n]*", "", artifact.sql)
-        for found in re.finditer(
-            r'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"?\w+"?\.)?"?([A-Za-z_]\w*)"?\s*\(',
-            sql,
-            re.IGNORECASE,
-        ):
-            # Count parentheses: `VARCHAR(20)` or `CHECK (...)` would end a first-close match early.
-            depth, at = 1, found.end()
-            while at < len(sql) and depth:
-                depth += (sql[at] == "(") - (sql[at] == ")")
-                at += 1
-            columns, must = set(), set()
-            points_at: dict[str, tuple[str, str]] = {}
-            for part in re.split(r",(?![^()]*\))", sql[found.end() : at - 1]):
-                word = part.strip().split(" ")[0].strip('"').strip()
-                if not word or word.upper() in _NOT_A_COLUMN:
+        statements = sorted(
+            [
+                *[("create", m) for m in create_re.finditer(sql)],
+                *[("alter", m) for m in alter_re.finditer(sql)],
+            ],
+            key=lambda item: item[1].start(),
+        )
+        for kind, found in statements:
+            if kind == "create":
+                # Count parentheses: `VARCHAR(20)` or `CHECK (...)` would end a first-close match early.
+                depth, at = 1, found.end()
+                while at < len(sql) and depth:
+                    depth += (sql[at] == "(") - (sql[at] == ")")
+                    at += 1
+                columns, nn_cols, def_cols = set(), set(), set()
+                points_at: dict[str, tuple[str, str]] = {}
+                for part in re.split(r",(?![^()]*\))", sql[found.end() : at - 1]):
+                    raw_word = part.strip().split(" ")[0].strip()
+                    word = _unquote_sql_ident(raw_word)
+                    if not word or word.upper() in _NOT_A_COLUMN:
+                        continue
+                    columns.add(word)
+                    said = part.upper()
+                    # PRIMARY KEY counts: it is NOT NULL without saying so.
+                    if "NOT NULL" in said or "PRIMARY KEY" in said:
+                        nn_cols.add(word)
+                    if "DEFAULT" in said:
+                        def_cols.add(word)
+                    cite = references_re.search(part)
+                    if cite:
+                        points_at[word] = (
+                            _unquote_sql_ident(cite.group(1)),
+                            _unquote_sql_ident(cite.group(2)),
+                        )
+                table = _unquote_sql_ident(found.group(1))
+                declared.setdefault(table, set()).update(columns)
+                not_null.setdefault(table, set()).update(nn_cols)
+                has_default.setdefault(table, set()).update(def_cols)
+                cites.setdefault(table, {}).update(points_at)
+                continue
+
+            table = _unquote_sql_ident(found.group(1))
+            # Never conjure a table that was not created by a prior CREATE TABLE.
+            if table not in declared:
+                continue
+            actions = found.group(2)
+            for action in re.split(r",(?![^()]*\))", actions):
+                added = add_col_re.match(action)
+                if added:
+                    col = _unquote_sql_ident(added.group(1))
+                    if not col or col.upper() in _NOT_A_COLUMN:
+                        continue
+                    rest = added.group(2)
+                    declared[table].add(col)
+                    said = rest.upper()
+                    if "NOT NULL" in said or "PRIMARY KEY" in said:
+                        not_null.setdefault(table, set()).add(col)
+                    if "DEFAULT" in said:
+                        has_default.setdefault(table, set()).add(col)
+                    cite = references_re.search(rest)
+                    if cite:
+                        cites.setdefault(table, {})[col] = (
+                            _unquote_sql_ident(cite.group(1)),
+                            _unquote_sql_ident(cite.group(2)),
+                        )
                     continue
-                columns.add(word.lower())
-                said = part.upper()
-                # PRIMARY KEY counts: it is NOT NULL without saying so.
-                insists = "NOT NULL" in said or "PRIMARY KEY" in said
-                if insists and "DEFAULT" not in said:
-                    must.add(word.lower())
-                cite = re.search(
-                    r'REFERENCES\s+"?([A-Za-z_]\w*)"?\s*\(\s*"?([A-Za-z_]\w*)"?',
-                    part,
-                    re.IGNORECASE,
-                )
-                if cite:
-                    points_at[word.lower()] = (
-                        cite.group(1).lower(),
-                        cite.group(2).lower(),
-                    )
-            declared.setdefault(found.group(1).lower(), set()).update(columns)
-            required.setdefault(found.group(1).lower(), set()).update(must)
-            cites.setdefault(found.group(1).lower(), {}).update(points_at)
+                dropped = drop_col_re.match(action)
+                if dropped:
+                    col = _unquote_sql_ident(dropped.group(1))
+                    if col.upper() in _NOT_A_COLUMN:
+                        continue
+                    declared[table].discard(col)
+                    not_null.get(table, set()).discard(col)
+                    has_default.get(table, set()).discard(col)
+                    cites.get(table, {}).pop(col, None)
+                    continue
+                renamed = rename_col_re.match(action)
+                if renamed:
+                    old_col = _unquote_sql_ident(renamed.group(1))
+                    new_col = _unquote_sql_ident(renamed.group(2))
+                    if old_col in declared[table]:
+                        declared[table].discard(old_col)
+                        declared[table].add(new_col)
+                        if old_col in not_null.get(table, set()):
+                            not_null[table].discard(old_col)
+                            not_null[table].add(new_col)
+                        if old_col in has_default.get(table, set()):
+                            has_default[table].discard(old_col)
+                            has_default[table].add(new_col)
+                        if old_col in cites.get(table, {}):
+                            cites[table][new_col] = cites[table].pop(old_col)
+                    continue
+                altered_null = alter_col_null_re.match(action)
+                if altered_null:
+                    col = _unquote_sql_ident(altered_null.group(1))
+                    if altered_null.group(2).upper() == "DROP":
+                        not_null.get(table, set()).discard(col)
+                    elif col in declared[table]:
+                        not_null.setdefault(table, set()).add(col)
+                    continue
+                altered_default = alter_col_default_re.match(action)
+                if altered_default:
+                    col = _unquote_sql_ident(altered_default.group(1))
+                    if altered_default.group(2).upper() == "DROP":
+                        has_default.get(table, set()).discard(col)
+                    elif col in declared[table]:
+                        has_default.setdefault(table, set()).add(col)
+
+    required: dict[str, set[str]] = {
+        tbl: not_null.get(tbl, set()) - has_default.get(tbl, set())
+        for tbl in declared
+    }
 
     problems: list[str] = []
     for name, rows in state.items():
@@ -2977,6 +3100,7 @@ def world_tools(
     native_runtime: bool = False,
     include_site_tools: bool | None = None,
     isolate_source: bool | None = None,
+    keep_contract_tools: bool = False,
 ) -> Any:
     """A server exposing the world-building surface for one agent.
 
@@ -3114,6 +3238,7 @@ def world_tools(
                     world.handlers[tname] = handler_file.read_text(encoding="utf-8")
     kind = for_contract(contract)
     catalogue = catalogue if catalogue is not None else load_catalogue(destination)
+    initial_tools = tuple(contract.tool_names())
     check_failures: list[tuple[str, ...]] = []
     # The checks that decide whether this world is usable, written here rather than fixed in
     # advance, because what makes a world usable is a judgement about this agent.
@@ -3752,9 +3877,9 @@ def world_tools(
 
     @tool(
         "add_rule",
-        "Give the agent a hard rule its source did not state, when the operator asks for one. "
-        "The agent under test is told every rule and the judge grades against them, so this "
-        "changes what is being tested. To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why in one line; it is recorded on the contract.",
+        "Record a hard rule on the harness contract that its source did not state, when the operator asks for one. "
+        "This updates the contract and grading only; it never changes a hosted agent's prompt, model, voice, or tools "
+        "(refuse requests to change a hosted agent instead of calling add_rule). To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why in one line; it is recorded on the contract.",
         {
             "rule": str,
             "why": str,
@@ -3879,33 +4004,52 @@ def world_tools(
             else _err(refused_drop(drops_refused, str(args.get("rule") or ""), said))
         )
 
-    @tool(
-        "fix_tool",
-        "Correct a tool that was read wrong, or remove one the agent does not have. `args` "
+    fix_tool_description = (
+        "Correct a tool that was read wrong. `args` "
+        "replaces its argument names in order; `arg_types`, `arg_units` (the unit or format of a field, a "
+        "currency's minor or major unit, seconds or milliseconds) and `description` update those. "
+        "Never remove contract tools during build to pass coverage; if a tool cannot be bound or "
+        "reached, stop and report why instead. Everything downstream is built from these, so "
+        "a wrong argument name produces a world that refuses everything. "
+        "`refusals` replaces the refusals that turn on a record's field (each: `status`, `table`, `column`, "
+        "`argument`, `field`, `values`, `message`); the world answers each the way the tool does. Say why."
+        if keep_contract_tools
+        else "Correct a tool that was read wrong, or remove one the agent does not have. `args` "
         "replaces its argument names in order; `arg_types`, `arg_units` (the unit or format of a field, a "
         "currency's minor or major unit, seconds or milliseconds) and `description` update those. Set "
         "`remove` to take the tool away entirely. Everything downstream is built from these, so "
         "a wrong argument name produces a world that refuses everything. "
         "`refusals` replaces the refusals that turn on a record's field (each: `status`, `table`, `column`, "
-        "`argument`, `field`, `values`, `message`); the world answers each the way the tool does. Say why.",
-        schema(
-            {
-                "tool_name": str,
-                "args": list,
-                "arg_types": dict,
-                "arg_units": dict,
-                "description": str,
-                "refuses": str,
-                "refusals": list,
-                "effects": str,
-                "inputs_from": dict,
-                "remove": bool,
-                "why": str,
-            },
-            ["tool_name", "why"],
-        ),
+        "`argument`, `field`, `values`, `message`); the world answers each the way the tool does. Say why."
+    )
+    fix_tool_schema_fields: dict[str, Any] = {
+        "tool_name": str,
+        "args": list,
+        "arg_types": dict,
+        "arg_units": dict,
+        "description": str,
+        "refuses": str,
+        "refusals": list,
+        "effects": str,
+        "inputs_from": dict,
+        "why": str,
+    }
+    if not keep_contract_tools:
+        fix_tool_schema_fields["remove"] = bool
+
+    @tool(
+        "fix_tool",
+        fix_tool_description,
+        schema(fix_tool_schema_fields, ["tool_name", "why"]),
     )
     async def fix_tool_tool(args: dict[str, Any]) -> dict[str, Any]:
+        if keep_contract_tools and bool(args.get("remove")):
+            tool_name = str(args.get("tool_name") or "").strip() or "unknown"
+            reason = str(args.get("why") or "").strip() or "could not be bound"
+            return _err(
+                "Refused: never remove contract tools to pass coverage. "
+                f"tool {tool_name} could not be reached: {reason}"
+            )
         done, said = fix_tool(
             contract,
             destination,
@@ -4036,6 +4180,7 @@ def world_tools(
         if sub_goal.deterministic():
             from ..scenario_tools import (
                 _check_reads_calls_param,
+                _contract_has_browser_surface,
                 _contract_has_cua_surface,
                 _service_tools,
                 _surface_calls_check_error,
@@ -4046,7 +4191,12 @@ def world_tools(
                 and not _service_tools(contract)
                 and _check_reads_calls_param(sub_goal.check)
             ):
-                problems.append(_surface_calls_check_error(sub_goal.name))
+                problems.append(
+                    _surface_calls_check_error(
+                        sub_goal.name,
+                        has_browser=_contract_has_browser_surface(contract),
+                    )
+                )
         if problems:
             return _err("Not added:\n  - " + "\n  - ".join(problems))
         sub_goal, cleared = without_delivery_overlay(sub_goal)
@@ -4069,6 +4219,11 @@ def world_tools(
         ]
         catalogue.sub_goals.append(sub_goal)
         save_catalogue(catalogue, destination)
+        # Keep any scenario folders already on disk (e.g. template customization) in step
+        # with the updated sub-goal check so sealing never sees stale checks/*.py drift.
+        from ..folder import refresh_check
+
+        refresh_check(destination, sub_goal)
         if sub_goal.covers_rules:
             for rid in sub_goal.covers_rules:
                 untestable_rules.pop(rid, None)
@@ -5483,6 +5638,19 @@ def world_tools(
         schema({"notes": str}, []),
     )
     async def save_world(args: dict[str, Any]) -> dict[str, Any]:
+        if keep_contract_tools:
+            missing_initial = [
+                name for name in initial_tools if name not in contract.tool_names()
+            ]
+            if missing_initial:
+                details = "; ".join(
+                    f"tool {name} could not be reached: removed from contract"
+                    for name in missing_initial
+                )
+                return _err(
+                    "Not saved. Never remove contract tools to pass coverage: "
+                    + details
+                )
         if _requires_simulated_site(contract) and not site_saved:
             return _err("site_required: call scaffold_site/save_site first")
         # The caller is an actor like any other, listed from the first build so the editor always shows it.

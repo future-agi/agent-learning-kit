@@ -33,7 +33,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
-from .job import HarnessStage, job_actors_switch
+from .job import HarnessStage, actors_on, job_actors_switch
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -63,6 +63,7 @@ from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import AgentProcess, EnvironmentRuntime
 from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
 from .scenario import Scenario as ConversationScenario
+from .scenario_clock import record_date_shift
 from .source_folder import contract_folder
 from .usage import (
     UsageDenied,
@@ -803,6 +804,9 @@ def tool_world(
             random.Random(0),
             http_endpoints(runtime),
             observations=contract.runtime.observations if contract.runtime else {},
+            observation_state=(
+                contract.runtime.observation_state if contract.runtime else None
+            ),
         )
     endpoint = runtime.endpoints.get("world_db")
     if endpoint is None or endpoint.protocol != "postgres":
@@ -1486,6 +1490,16 @@ async def _drive_conversation(
 class HostedChatCallRunner:
     """Drive a repository chat ingress inside its leased world."""
 
+    sends_fixture = False
+
+    @property
+    def sends_starts_with(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
+
+    @property
+    def replays_pre_run(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
+
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
         from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 
@@ -1524,6 +1538,11 @@ class HostedChatCallRunner:
     ) -> None:
         """Whether the trial started from the seed, as the process that ran its setup read it first."""
         self._records.started(id(runtime), state)
+
+    def shift_dates(self, keys: Sequence[str], anchor: Any, days: int) -> None:
+        """The scheduler moved these trials' dates `days` (keys are execution keys): the
+        document read for the trial's call is moved to match."""
+        record_date_shift(self._context.job.metadata, keys, anchor, days)
 
     async def run(
         self,
@@ -1571,6 +1590,7 @@ class HostedChatCallRunner:
             _scenario_document(self._context.bundle_dir, source_key),
             getattr(self._context.job, "metadata", None),
             source_key,
+            scenario.scenario_key,
         )
         runtime_meta = getattr(runtime, "metadata", None) or {}
         bench_world_runtime = str(runtime_meta.get("world_runtime") or "")
@@ -1979,12 +1999,20 @@ class HostedChatCallRunner:
                 if isinstance(exc, HTTPCallFailure)
                 else None
             )
+            from .process_diagnostics import filter_harness_diagnostic_redactions
+
+            filtered_target_secrets = (
+                filter_harness_diagnostic_redactions(
+                    self._context.target_provider_secret_values, target_only=True
+                )
+                or {}
+            )
             wrapped = CallAborted(
                 f"chat_target_failed: {type(exc).__name__}: "
                 + sanitize_diagnostic(
                     str(exc),
                     {
-                        **self._context.target_provider_secret_values,
+                        **filtered_target_secrets,
                         **getattr(runtime, "_local_auth_values", {}),
                     },
                 ),
@@ -2046,7 +2074,9 @@ class HostedChatCallRunner:
                     runtime,
                     self._context.evidence_seam,
                     transcript.calls,
-                    worker_names=contract_worker_names(self._context.bundle_dir),
+                    worker_names=contract_worker_names(
+                        self._context.bundle_dir, include_unlabelled=True
+                    ),
                     strict=True,
                     **(
                         {"call_execution_id": call_execution_id}

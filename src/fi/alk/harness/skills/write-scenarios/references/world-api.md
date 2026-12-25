@@ -104,6 +104,12 @@ Look before you write. `inspect_world` shows which is which, and this applies to
 Python defining `ready(world)`. Return `None` when the world holds what the scenario presumes, or a
 sentence naming what is missing. Check the thing your scenario depends on, not everything.
 
+At runtime, `ready(world)` receives a `ReadOnlyWorld` whose public methods are `world.state()`,
+`world.read_file()`, `world.query()`, `world.events()`, `world.request(capability, "GET"/"HEAD", ...)`,
+`world.observe()`, `world.browser_state()`, and `world.desktop_state()`. Do **not** access
+authoring-only internals (`world.runtime_tools`, `world.local_runtime_tools`, `world.handlers`,
+`world.endpoint_for`, `world.forward`) — they do not exist at runtime and are rejected by validation.
+
 ```python
 def ready(world):
     rows = world.state()["stock"]
@@ -132,6 +138,8 @@ A token obtained from the application's own login API may be supplied explicitly
 Transport-routing headers, including Host and Proxy-Authorization, are rejected.
 
 Setup may POST, PUT, PATCH or DELETE. Ready and outcome checks may only GET or HEAD through `request`.
+Choose endpoints that leave the world unchanged, even on GET or HEAD. On a store-backed hosted
+world, the read-only handle rejects a request that changes the checkpointed state and restores that state.
 For a source-reviewed POST read operation declared in the sealed contract's `runtime.observations`,
 use `world.observe(name, parameters)` instead. It returns the same bounded response shape.
 The declaration fixes the capability, path and JSON body. Parameters replace entire scalar leaves

@@ -380,3 +380,78 @@ def test_live_desktop_atspi_and_ors_cua_lane(tmp_path: Path) -> None:
         desk.close()
         srv.shutdown()
         srv.server_close()
+
+
+def test_live_chromium_remote_cua_endpoint_probe_spine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live Chromium variant of the TH-15460 Remote CUA endpoint validation probe."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import httpx
+
+    from fi.alk.harness.job import (
+        CUA_ENDPOINT,
+        AgentConnection,
+        ExecutionMode,
+        HarnessJob,
+        RepositorySource,
+        RuntimeIsolation,
+        RuntimeRequirements,
+        SourceKind,
+    )
+    from fi.alk.harness.surface_agent import EndpointSurfacePolicy, probe_endpoint
+
+    srv, port = _start_test_site()
+    session = BrowserSession(tmp_path / "live-cua-browser", width=1280, height=800)
+    try:
+        session.start()
+        session.navigate(f"http://127.0.0.1:{port}/")
+
+        seen_bodies: list[dict[str, Any]] = []
+
+        def _mock_endpoint(request: httpx.Request) -> httpx.Response:
+            seen_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                json={"actions": [], "done": True, "message": "Observed live Chromium page"},
+            )
+
+        transport = httpx.MockTransport(_mock_endpoint)
+        orig_init = EndpointSurfacePolicy.__init__
+
+        def _patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
+            kwargs.setdefault("transport", transport)
+            orig_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(EndpointSurfacePolicy, "__init__", _patched_init)
+
+        job = HarnessJob(
+            job_id="live-cua-job",
+            run_id="live-cua-run",
+            execution=ExecutionMode.HOSTED,
+            source=RepositorySource(
+                kind=SourceKind.REMOTE, endpoint="https://agent.example.com/turn"
+            ),
+            agent=AgentConnection(connector=CUA_ENDPOINT, config={}),
+            metadata={"generic_harness_v1": True, "browser_local_world": True},
+            runtime=RuntimeRequirements(isolation=RuntimeIsolation.DEDICATED_VM),
+        )
+        world = SimpleNamespace(browser_session=session, desktop_session=None)
+        scenario = SimpleNamespace(
+            scenario_key="live-sc-1",
+            instruction="Inspect the live order console page.",
+        )
+        result = asyncio.run(
+            probe_endpoint(job, tmp_path, scenario, world, token="live-tok")
+        )
+        assert result.turns == 1
+        assert result.status == "completed"
+        assert len(seen_bodies) == 1
+        assert seen_bodies[0]["observation"]["screenshot_png_b64"]
+        assert f"127.0.0.1:{port}" in seen_bodies[0]["observation"]["url"]
+    finally:
+        session.close()
+        srv.shutdown()
+        srv.server_close()

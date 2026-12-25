@@ -7,7 +7,10 @@ and optionally enriches the current OTEL span with results.
 
 import time
 from typing import List, Any, Dict, Optional
-from ..types import FrameworkEvalResult as EvalResult, EvalStatus, BatchEvalResult
+from ..types import (
+    FrameworkEvalResult as EvalResult, EvalStatus, BatchEvalResult,
+    _span_error_attributes, _span_result_attributes,
+)
 from ..protocols import BaseEvaluation
 from ..context import EvalContext
 from ..enrichment import _enrich_span, get_current_span
@@ -294,16 +297,21 @@ class BlockingEvaluator:
             "version": result.eval_version,
         }
 
-        eval_attrs = {}
-        if result.error:
-            eval_attrs["error"] = result.error
-
+        eval_attrs: Dict[str, Any] = {}
         if result.value is not None and hasattr(evaluation, 'get_span_attributes'):
             try:
-                eval_attrs.update(evaluation.get_span_attributes(result.value))
+                raw_attrs = _span_result_attributes(evaluation.get_span_attributes(result.value))
+                if raw_attrs.get("status") == "failed":
+                    attributes["status"] = "failed"
+                if "error" in raw_attrs:
+                    attributes["error"] = raw_attrs["error"]
+                eval_attrs.update({k: v for k, v in raw_attrs.items() if k not in ("error", "status")})
             except Exception:
                 # Don't fail enrichment if get_span_attributes fails
                 pass
+
+        if result.error is not None:
+            attributes.update(_span_error_attributes(result.error))
 
         _enrich_span(get_current_span(), eval_name, eval_attrs, metadata=attributes)
 

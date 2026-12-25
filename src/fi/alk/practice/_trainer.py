@@ -1,6 +1,6 @@
 """Unit 13 (BBG U13 / ARCH §2d phases 5-6) — the six-phase practice driver.
 
-``run_practice_loop(manifest) -> dict``: the outer loop per round —
+``run_practice_loop(manifest, cell_scorer=...) -> dict``: the outer loop per round —
 rank deficits → drill (interleaved with due reviews at review_ratio, reviews
 ONLY between promotions) → update → consolidate → re-assess; bounded by
 max_rounds and the meter. Entry-point checks (before ANY budget): derived-
@@ -93,8 +93,7 @@ def run_practice_loop(
     store: Optional[_store.ConsolidationStore] = None,
     extension_admission_check: Optional[Callable[[], Optional[dict]]] = None,
 ) -> dict:
-    """Run the practice loop deterministically. Scorers are injected so the gate
-    and capstone run offline; production wires them to the simulation engine."""
+    """Run the practice loop with a caller-supplied evaluator for each cell."""
     practice = dict(manifest.get("practice") or manifest)
     sim_block = dict(practice.get("simulation") or {})
     simulation = dict(sim_block.get("inline") or {})

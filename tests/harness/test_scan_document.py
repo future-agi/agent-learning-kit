@@ -11,8 +11,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-
 from fi.alk.harness import scan_document as sd
+from fi.alk.harness.agent_scan import (
+    _deeper_subfolders,
+    _detect_code_project,
+    _enrich_rows_static,
+)
 from fi.alk.harness.scan_document import (
     ENV_NAMES_KEPT,
     Row,
@@ -23,6 +27,7 @@ from fi.alk.harness.scan_document import (
     wire_problems,
     write_agents_json,
 )
+from fi.alk.harness.scan_walk import Candidate
 
 FIXTURE = Path(__file__).parent / "fixtures" / "agent_scan_e07d56fcd.json"
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -79,7 +84,11 @@ def _finish(
     error: tuple[str, str] | None = None,
 ) -> tuple[dict[str, Any], bytes, bool]:
     body, dropped = finish(
-        rows=rows, root_name=root, commit_sha=commit_sha, truncated=truncated, error=error
+        rows=rows,
+        root_name=root,
+        commit_sha=commit_sha,
+        truncated=truncated,
+        error=error,
     )
     document = json.loads(body)
     assert wire_problems(document) == []
@@ -129,7 +138,9 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
                 "entry": "services/support/graph.py",
                 "framework": {"name": "langgraph", "version": None, "label": None},
                 "confidence": "high",
-                "evidence": ["Builds with LangGraph in services/support/graph.py, line 12."],
+                "evidence": [
+                    "Builds with LangGraph in services/support/graph.py, line 12."
+                ],
                 "env_names": ["OPENAI_API_KEY", "SUPPORT_DB_URL"],
                 "required_env_names": [],
                 "estimates": {"tools": 3, "prompt_files": 1},
@@ -181,22 +192,39 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "required_env_choices",
         "entry_options",
         "instrumentation",
+        "code_project",
+        "tools",
+        "tool_names",
+        "prompt",
+        "run_mode",
+        "install_command",
+        "start_command",
+        "framework_version",
+        "secondary_frameworks",
+        "env_names_truncated",
     )
 
     none, _, _ = _finish([])
     assert (none["status"], none["agents"], none["error"]) == ("none", [], None)
     error, _, _ = _finish([], error=("scan_timed_out", "The scan ran out of time."))
     assert error["status"] == "error"
-    assert error["error"] == {"code": "scan_timed_out", "message": "The scan ran out of time."}
+    assert error["error"] == {
+        "code": "scan_timed_out",
+        "message": "The scan ran out of time.",
+    }
     assert error["truncated"] is False
 
 
 def test_confidence_rules() -> None:
     assert _confidence(_row("a.py", "a")) == ["high"]
     assert _confidence(_row("a.py", "a", builds=("langchain",))) == ["medium"]
-    assert _confidence(_row("a.py", "a", framework=_framework("other", "dspy"))) == ["medium"]
+    assert _confidence(_row("a.py", "a", framework=_framework("other", "dspy"))) == [
+        "medium"
+    ]
     assert _confidence(_row("a.py", "a", framework=_framework("unknown"))) == ["low"]
-    assert _confidence(_row("a.py", "a", framework=_framework("none"), builds=())) == ["low"]
+    assert _confidence(_row("a.py", "a", framework=_framework("none"), builds=())) == [
+        "low"
+    ]
     assert _confidence(_row("a.py", "a", found_by_ai=True)) == ["low"]
     assert _confidence(_row("a.py", "a", build_may_stop="graphs")) == ["low"]
     assert _confidence(_row("a.py", "a", build_may_stop="agent_py")) == ["low"]
@@ -228,7 +256,9 @@ def test_sharing_a_folder_is_decided_over_the_rows_written() -> None:
     shares = sd._TEMPLATES["shares_folder"]
 
     # The neighbour breaks the platform's path rule, so it isn't written and nothing is shared.
-    document, _, dropped = _finish([_row("svc/main.py", "svc"), _row("svc/../x.py", "svc")])
+    document, _, dropped = _finish(
+        [_row("svc/main.py", "svc"), _row("svc/../x.py", "svc")]
+    )
     assert dropped is True
     assert [agent["entry"] for agent in document["agents"]] == ["svc/main.py"]
     assert document["agents"][0]["confidence"] == "high"
@@ -256,9 +286,12 @@ def test_sharing_a_folder_is_decided_over_the_rows_written() -> None:
 
 def test_an_uppercase_commit_is_lowercased() -> None:
     assert _finish([_row("a.py")], commit_sha=SHA.upper())[0]["commit_sha"] == SHA
-    assert _finish([_row("a.py")], commit_sha="0123456789ABCdef" * 2 + "01234567")[0][
-        "commit_sha"
-    ] == SHA
+    assert (
+        _finish([_row("a.py")], commit_sha="0123456789ABCdef" * 2 + "01234567")[0][
+            "commit_sha"
+        ]
+        == SHA
+    )
     assert _finish([_row("a.py")], commit_sha=None)[0]["commit_sha"] is None
     assert _finish([_row("a.py")], commit_sha=SHA[:39])[0]["commit_sha"] is None
     assert _finish([_row("a.py")], commit_sha="g" * 40)[0]["commit_sha"] is None
@@ -277,7 +310,11 @@ def test_rows_and_an_error_together_keep_the_rows() -> None:
 
     # Every row given breaks a rule: nothing is left to list, and the error was already dropped.
     document, _, dropped = _finish([_row("a/../main.py", "a")], error=error)
-    assert (document["status"], document["agents"], document["error"]) == ("none", [], None)
+    assert (document["status"], document["agents"], document["error"]) == (
+        "none",
+        [],
+        None,
+    )
     assert document["truncated"] is True
     assert dropped is True
 
@@ -285,7 +322,9 @@ def test_rows_and_an_error_together_keep_the_rows() -> None:
 def test_names_evidence_and_paths_always_fit_the_platform_rules() -> None:
     def job(agent_name: Any = None, repository: Any = None) -> Any:
         metadata = {} if agent_name is None else {"agent_name": agent_name}
-        return SimpleNamespace(metadata=metadata, source=SimpleNamespace(repository=repository))
+        return SimpleNamespace(
+            metadata=metadata, source=SimpleNamespace(repository=repository)
+        )
 
     assert root_name(job(" Support\u2003Bot\x00 ", "org/shop.git")) == "Support Bot"
     assert root_name(job(3, "org/shop.git")) == "shop"
@@ -313,8 +352,12 @@ def test_names_evidence_and_paths_always_fit_the_platform_rules() -> None:
         "svc (app.py)",
         "svc (main.py)",
     ]
-    assert _finish([_row("main.py")], root="x" * 300)[0]["agents"][0]["name"] == "x" * 255
-    assert _finish([_row("main.py")], root="\u200b\x00")[0]["agents"][0]["name"] == "agent"
+    assert (
+        _finish([_row("main.py")], root="x" * 300)[0]["agents"][0]["name"] == "x" * 255
+    )
+    assert (
+        _finish([_row("main.py")], root="\u200b\x00")[0]["agents"][0]["name"] == "agent"
+    )
 
     long_path = "deep/" * 90 + "graph.py"
     facts = tuple(("builds langgraph", f"f{i}/graph.py", i + 1) for i in range(7))
@@ -339,27 +382,44 @@ def test_names_evidence_and_paths_always_fit_the_platform_rules() -> None:
     ]
     assert agent["env_names"] == [f"NAME_{i}" for i in range(50)]
 
-    assert sd._LONGEST_TEMPLATE == max(len(template) for template in sd._TEMPLATES.values())
+    assert sd._LONGEST_TEMPLATE == max(
+        len(template) for template in sd._TEMPLATES.values()
+    )
     assert sd._LONGEST_TEMPLATE + sd._PATH_ROOM <= sd.EVIDENCE_MAX
     assert sd._PATH_ROOM == 120
 
     aside = (("openai_agents_set_aside", "", 0),)
-    assert sd._TEMPLATES["openai_agents_set_aside"] in _finish(
-        [_row("a/main.py", "a", framework=_framework("unknown"), evidence=aside)]
-    )[0]["agents"][0]["evidence"]
-    assert _finish(
-        [_row("a/main.py", "a", framework=_framework("openai_agents"), evidence=aside)]
-    )[0]["agents"][0]["evidence"] == []
+    assert (
+        sd._TEMPLATES["openai_agents_set_aside"]
+        in _finish(
+            [_row("a/main.py", "a", framework=_framework("unknown"), evidence=aside)]
+        )[0]["agents"][0]["evidence"]
+    )
+    assert (
+        _finish(
+            [
+                _row(
+                    "a/main.py",
+                    "a",
+                    framework=_framework("openai_agents"),
+                    evidence=aside,
+                )
+            ]
+        )[0]["agents"][0]["evidence"]
+        == []
+    )
 
 
 def test_clean_name_collapses_every_kind_of_space() -> None:
     assert sd._clean_name("a\u2003\u3000b") == "a b"
     assert sd._clean_name("\u3000a \t\n b\u2028c\u00a0d\u205f ") == "a b c d"
-    assert sd._clean_name("a\u200bb\x00c\x1bd\ue000e\ud800f\u202eg\ufeffh") == "abcdefgh"
-    assert sd._clean_name("\u3000\u2003\u200b") == ""
-    assert _finish([_row("main.py")], root="Shop\u3000\u2003Bot")[0]["agents"][0]["name"] == (
-        "Shop Bot"
+    assert (
+        sd._clean_name("a\u200bb\x00c\x1bd\ue000e\ud800f\u202eg\ufeffh") == "abcdefgh"
     )
+    assert sd._clean_name("\u3000\u2003\u200b") == ""
+    assert _finish([_row("main.py")], root="Shop\u3000\u2003Bot")[0]["agents"][0][
+        "name"
+    ] == ("Shop Bot")
 
 
 def test_a_sentence_never_names_a_path_the_path_rule_refuses() -> None:
@@ -416,7 +476,9 @@ def test_the_file_is_compact_utf8_and_never_fails_on_broken_characters() -> None
 
     document, body, dropped = _finish(rows, root="Café\ud800 Bot")
 
-    assert body == json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert body == json.dumps(
+        document, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
     body.decode("utf-8")
     assert "Café Bot".encode("utf-8") in body
     assert b"\\u00e9" not in body
@@ -451,12 +513,17 @@ def test_finish_never_writes_more_than_fifty() -> None:
     assert left_out is True
     chosen, left_out = choose_rows(rows, limit=3)
     assert (len(chosen), left_out) == (3, True)
-    assert choose_rows(rows[:3]) == (sorted(rows[:3], key=lambda row: row.candidate.entry), False)
+    assert choose_rows(rows[:3]) == (
+        sorted(rows[:3], key=lambda row: row.candidate.entry),
+        False,
+    )
 
 
 def test_the_models_rows_are_chosen_first_only_when_asked() -> None:
     graph = _row("a/graph.py", "a")
-    helpers = [_row(f"{name}/main.py", name, sign="client", builds=()) for name in ("b", "c")]
+    helpers = [
+        _row(f"{name}/main.py", name, sign="client", builds=()) for name in ("b", "c")
+    ]
     found = _row("z/agent.ts", "z", found_by_ai=True, builds=())
     in_tests = _row("tests/agent.ts", "tests", side=True, found_by_ai=True, builds=())
     rows = [graph, *helpers, found, in_tests]
@@ -466,7 +533,10 @@ def test_the_models_rows_are_chosen_first_only_when_asked() -> None:
 
     plain, plain_left_out = choose_rows(rows, limit=3)
     first, first_left_out = choose_rows(rows, limit=3, models_first=True)
-    many = [_row(f"h{i:02}/main.py", f"h{i:02}", sign="client", builds=()) for i in range(49)]
+    many = [
+        _row(f"h{i:02}/main.py", f"h{i:02}", sign="client", builds=())
+        for i in range(49)
+    ]
     body, dropped = finish(
         rows=[graph, *many, found],
         root_name="shop",
@@ -478,18 +548,32 @@ def test_the_models_rows_are_chosen_first_only_when_asked() -> None:
     written = [agent["entry"] for agent in json.loads(body)["agents"]]
 
     assert _confidence(graph, *helpers, found) == ["high", "medium", "medium", "low"]
-    assert (entries(plain), plain_left_out) == (["a/graph.py", "b/main.py", "c/main.py"], True)
-    assert (entries(first), first_left_out) == (["a/graph.py", "z/agent.ts", "b/main.py"], True)
+    assert (entries(plain), plain_left_out) == (
+        ["a/graph.py", "b/main.py", "c/main.py"],
+        True,
+    )
+    assert (entries(first), first_left_out) == (
+        ["a/graph.py", "z/agent.ts", "b/main.py"],
+        True,
+    )
     # Which rows are kept changes; the order they are written in does not.
     assert dropped is True
-    assert written == ["a/graph.py", *(f"h{i:02}/main.py" for i in range(48)), "z/agent.ts"]
+    assert written == [
+        "a/graph.py",
+        *(f"h{i:02}/main.py" for i in range(48)),
+        "z/agent.ts",
+    ]
 
 
-def test_a_row_the_platform_rules_reject_is_dropped_with_truncated(caplog: pytest.LogCaptureFixture) -> None:
+def test_a_row_the_platform_rules_reject_is_dropped_with_truncated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     good = _row("good/main.py", "good")
     bad = [
         _row("bad/../escape.py", "bad"),
-        _row("label/main.py", "label", framework={"name": "langgraph", "version": None}),
+        _row(
+            "label/main.py", "label", framework={"name": "langgraph", "version": None}
+        ),
         _row("env/main.py", "env", env_names=("BAD-NAME-sk-fake-123",)),
         _row("tools/main.py", "tools", tools=-1),
         _row("word/main.py", "word", framework=_framework("autogen")),
@@ -504,12 +588,18 @@ def test_a_row_the_platform_rules_reject_is_dropped_with_truncated(caplog: pytes
     assert dropped is True
     left_out = [record.getMessage() for record in caplog.records]
     assert len(left_out) == len(bad)
-    assert all(message.startswith("agent scan: row left out, problem=") for message in left_out)
+    assert all(
+        message.startswith("agent scan: row left out, problem=") for message in left_out
+    )
     assert "sk-fake-123" not in caplog.text
     assert "escape" not in caplog.text
 
     document, _, dropped = _finish(bad)
-    assert (document["status"], document["agents"], document["truncated"]) == ("none", [], True)
+    assert (document["status"], document["agents"], document["truncated"]) == (
+        "none",
+        [],
+        True,
+    )
     assert dropped is True
 
 
@@ -531,7 +621,9 @@ def test_a_bad_top_level_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     assert problem(error=("Scan-Failed", "The scan failed.")) == "error.code.pattern"
     assert problem(error=("scan_failed", "  ")) == "error.message.blank"
     assert problem(error=("scan_failed", "m" * 2001)) == "error.message.too_long"
-    assert problem(error=("scan_failed", "sk-fake-123\x00")) == "error.message.null_byte"
+    assert (
+        problem(error=("scan_failed", "sk-fake-123\x00")) == "error.message.null_byte"
+    )
     assert "sk-fake-123" not in problem(error=("sk-fake-123", "The scan failed."))
 
     monkeypatch.setattr(sd, "MAX_BYTES", 100)
@@ -562,7 +654,9 @@ def test_the_file_matches_the_platform_serializer() -> None:
         problems = wire_problems(json.loads(case["document_text"]))
         if (problems == []) != case["accepted"]:
             disagreements.append((case["name"], case["accepted"], problems))
-        assert all(PROBLEM_NAME.fullmatch(problem) for problem in problems), case["name"]
+        assert all(PROBLEM_NAME.fullmatch(problem) for problem in problems), case[
+            "name"
+        ]
     assert disagreements == []
 
 
@@ -627,7 +721,9 @@ def test_a_chat_model_row_is_low_with_its_own_sentence() -> None:
     )[0]["agents"][0]
 
     assert agent["confidence"] == "low"
-    assert agent["evidence"] == ["Calls a chat model through LangChain in app/bot.py, line 4."]
+    assert agent["evidence"] == [
+        "Calls a chat model through LangChain in app/bot.py, line 4."
+    ]
     assert sd._sentence("model no such!", "app.py", 1) == (
         "Calls a chat model through an agent framework in app.py, line 1."
     )
@@ -792,7 +888,10 @@ def test_google_keys_are_left_out_when_the_agent_can_use_vertex() -> None:
     [
         ("A_KEY", "agents[0].required_env_choices.not_a_list"),
         ([["A_KEY"]], "agents[0].required_env_choices[0].too_few"),
-        ([["A_KEY", "OTHER_KEY"]], "agents[0].required_env_choices[0].not_in_env_names"),
+        (
+            [["A_KEY", "OTHER_KEY"]],
+            "agents[0].required_env_choices[0].not_in_env_names",
+        ),
         ([["A_KEY", "B_KEY"]], "agents[0].required_env_choices[0].also_required"),
         ([["A_KEY", "B_KEY"]] * 9, "agents[0].required_env_choices.too_many"),
     ],
@@ -801,7 +900,9 @@ def test_bad_required_env_choices_are_refused(choices: Any, problem: str) -> Non
     document, _, _ = _finish([_row("main.py")])
     required = ["B_KEY"] if problem.endswith("also_required") else []
     document["agents"][0].update(
-        env_names=["A_KEY", "B_KEY"], required_env_names=required, required_env_choices=choices
+        env_names=["A_KEY", "B_KEY"],
+        required_env_names=required,
+        required_env_choices=choices,
     )
 
     assert problem in wire_problems(document)
@@ -915,3 +1016,480 @@ def test_bad_entry_options_are_refused(options: Any, problem: str) -> None:
     document["agents"][0]["entry_options"] = options
 
     assert problem in wire_problems(document)
+
+
+def test_row_required_env_choices_and_optional_wire_fields() -> None:
+    row = replace(
+        _row(
+            "agent.py",
+            env_names=("DB_URL",),
+            required_env=("DB_URL",),
+            env_reads=(("DB_URL", "required", "agent.py", 4),),
+            tools=2,
+        ),
+        required_env_choices=(
+            ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+            ("DB_URL", "FALLBACK_DB_URL"),
+        ),
+        tools=(
+            {
+                "name": "lookup_order",
+                "file": "tools.py",
+                "line": 3,
+                "kind": "python_decorator:tool",
+            },
+            {
+                "name": "transfer_to_billing",
+                "file": "agent.py",
+                "line": 12,
+                "kind": "python_handoff_tool",
+            },
+        ),
+        tool_names=("lookup_order", "transfer_to_billing"),
+        prompt={
+            "has_prompt": True,
+            "prompt_text": "You are a support assistant.",
+            "prompt_files": ["agent.py"],
+            "prompt_source": "python_kwarg:prompt",
+            "confidence": "high",
+        },
+        run_mode={
+            "mode": "cli",
+            "language": "python",
+            "runtime_version": "3.12",
+            "port": None,
+            "install_family": "pip",
+            "runtime_supported": True,
+            "confidence": "high",
+        },
+        install_command="pip install -r requirements.txt",
+        start_command="python agent.py",
+        framework_version="0.2.55",
+        secondary_frameworks=("langchain",),
+    )
+
+    document, _, dropped = _finish([row])
+
+    assert dropped is False
+    agent = document["agents"][0]
+    assert agent["required_env_names"] == ["DB_URL"]
+    assert agent["required_env_choices"] == [["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]]
+    assert {"DB_URL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"} <= set(agent["env_names"])
+    assert agent["estimates"]["tools"] == 2
+    assert agent["tool_names"] == ["lookup_order", "transfer_to_billing"]
+    assert len(agent["tools"]) == 2
+    assert agent["prompt"]["has_prompt"] is True
+    assert agent["run_mode"]["mode"] == "cli"
+    assert agent["install_command"] == "pip install -r requirements.txt"
+    assert agent["start_command"] == "python agent.py"
+    assert agent["framework_version"] == "0.2.55"
+    assert agent["secondary_frameworks"] == ["langchain"]
+
+
+def test_finish_sheds_optional_enrichment_for_50_large_rows_under_max_bytes() -> None:
+    heavy_tools = tuple(
+        {
+            "name": f"tool_{idx}",
+            "file": "tools.py",
+            "line": idx + 1,
+            "kind": "python_decorator:tool",
+            "description": "d" * 200,
+        }
+        for idx in range(100)
+    )
+    heavy_prompt = {
+        "has_prompt": True,
+        "prompt_text": "You are a helpful agent. " * 80,
+        "prompt_files": ["prompts/system.md"],
+        "prompt_source": "prompt_asset_file",
+        "confidence": "high",
+    }
+    rows = [
+        replace(
+            _row(
+                f"agent_{i:02d}/main.py",
+                f"agent_{i:02d}",
+                env_names=("OPENAI_API_KEY",),
+                required_env=("OPENAI_API_KEY",),
+                tools=100,
+            ),
+            tools=heavy_tools,
+            tool_names=tuple(f"tool_{idx}" for idx in range(100)),
+            prompt=heavy_prompt,
+            run_mode={"mode": "cli", "language": "python", "confidence": "high"},
+            install_command="pip install -r requirements.txt",
+            start_command="python main.py",
+            tools_counted=True,
+        )
+        for i in range(50)
+    ]
+
+    document, body, dropped = _finish(rows)
+
+    assert dropped is False
+    assert len(body) <= sd.MAX_BYTES
+    assert len(document["agents"]) == 50
+    assert all(a["estimates"]["tools"] == 100 for a in document["agents"])
+    assert all(a["estimates"]["tools_counted"] is True for a in document["agents"])
+    assert all("tools" not in a for a in document["agents"])
+
+
+def test_estimates_tools_counted_and_tools_validation_in_wire_problems() -> None:
+    row = replace(_row("main.py", tools=0), tools_counted=False)
+    document, _, _ = _finish([row])
+    agent = document["agents"][0]
+    assert agent["estimates"] == {
+        "tools": 0,
+        "prompt_files": 1,
+        "tools_counted": False,
+    }
+    assert "tools" not in agent
+
+    bad_counted = json.loads(json.dumps(document))
+    bad_counted["agents"][0]["estimates"]["tools_counted"] = "no"
+    assert "agents[0].estimates.tools_counted.type" in wire_problems(bad_counted)
+
+    too_many_tools = json.loads(json.dumps(document))
+    too_many_tools["agents"][0]["tools"] = [{"name": f"t_{i}"} for i in range(201)]
+    assert "agents[0].tools.too_many" in wire_problems(too_many_tools)
+
+    nul_tool = json.loads(json.dumps(document))
+    nul_tool["agents"][0]["tools"] = [{"name": "ok", "description": "bad\x00desc"}]
+    assert "agents[0].tools[0].description.null_byte" in wire_problems(nul_tool)
+
+    nul_prompt = json.loads(json.dumps(document))
+    nul_prompt["agents"][0]["prompt"] = {"prompt_text": "bad\x00prompt"}
+    assert "agents[0].prompt.prompt_text.null_byte" in wire_problems(nul_prompt)
+
+
+def _make_code_project_row(code_project: str | None = None) -> Row:
+    candidate = Candidate(
+        entry="agent.py",
+        subfolder="",
+        sign="framework",
+        side=False,
+        builds=("langgraph",),
+        build_may_stop="",
+        partial=False,
+        env_names=("OPENAI_API_KEY",),
+        tools=1,
+        prompt_files=1,
+        evidence=(),
+    )
+    return Row(
+        candidate=candidate,
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+        instrumentation="traceai",
+        code_project=code_project,
+    )
+
+
+def test_detects_python_register_project_name(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text(
+        'from fi_instrumentation import register\nregister(project_name="billing-agent")\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") == "billing-agent"
+
+
+def test_detects_python_register_env_default_and_prefers_env_file(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "agent.py").write_text(
+        "import os\n"
+        "from fi_instrumentation import register\n"
+        'register(project_name=os.getenv("FI_PROJECT_NAME", "default-proj"))\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") == "default-proj"
+
+    (tmp_path / ".env.example").write_text(
+        "FI_PROJECT_NAME=env-configured-proj\n",
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") == "env-configured-proj"
+
+
+def test_detects_js_register_project_name_and_ignores_placeholders(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env.example").write_text(
+        "FI_PROJECT_NAME=your-project-name\n",
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") is None
+
+    (tmp_path / "index.ts").write_text(
+        'register({ projectName: "ts-support-agent" });\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") == "ts-support-agent"
+
+
+def test_subfolder_scoping_avoids_sibling_agent_project(tmp_path: Path) -> None:
+    (tmp_path / "agents" / "billing").mkdir(parents=True)
+    (tmp_path / "agents" / "support").mkdir(parents=True)
+    (tmp_path / "agents" / "billing" / "main.py").write_text(
+        'register(project_name="billing-only")\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "agents" / "support" / "main.py").write_text(
+        'register(project_name="support-only")\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "agents/billing") == "billing-only"
+    assert _detect_code_project(tmp_path, "agents/support") == "support-only"
+
+
+def test_wire_row_and_schema_validate_code_project() -> None:
+    agent_with = sd._wire_row(
+        _make_code_project_row("support-prod"), name="support", shares=False
+    )
+    assert agent_with["code_project"] == "support-prod"
+
+    agent_without = sd._wire_row(
+        _make_code_project_row(None), name="support", shares=False
+    )
+    assert "code_project" not in agent_without
+
+    doc = {
+        "schema_version": sd.SCHEMA_VERSION,
+        "status": "found",
+        "commit_sha": "a" * 40,
+        "agents": [agent_with],
+        "truncated": False,
+        "error": None,
+    }
+    assert wire_problems(doc) == []
+
+    nul_doc = json.loads(json.dumps(doc))
+    nul_doc["agents"][0]["code_project"] = "bad\x00proj"
+    assert "agents[0].code_project.null_byte" in wire_problems(nul_doc)
+
+    long_doc = json.loads(json.dumps(doc))
+    long_doc["agents"][0]["code_project"] = "x" * 201
+    assert "agents[0].code_project.too_long" in wire_problems(long_doc)
+
+
+def test_nested_non_root_subfolder_excludes_deeper_agent_project(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "agents" / "billing").mkdir(parents=True)
+    (tmp_path / "agents" / "billing" / "main.py").write_text(
+        'register(project_name="billing-nested")\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "agents" / "main.py").write_text(
+        "def run():\n    return 1\n",
+        encoding="utf-8",
+    )
+    all_subs = frozenset({"agents", "agents/billing"})
+    deeper = _deeper_subfolders("agents", "agents/main.py", all_subs)
+    assert deeper == ("billing",)
+    assert _detect_code_project(tmp_path, "agents", deeper) is None
+
+
+@pytest.mark.parametrize(
+    ("label", "source"),
+    [
+        (
+            "template_mid_interp",
+            "register({ projectName: `support-${process.env.STAGE}-agent` });\n",
+        ),
+        (
+            "string_concat",
+            'register({ projectName: "billing-" + env });\n',
+        ),
+        (
+            "trailing_line_comment",
+            'const ok = 1; // register({ projectName: "trailing-comment" });\n',
+        ),
+        (
+            "block_and_jsdoc_comment",
+            '/**\n * register({ projectName: "jsdoc-example" })\n */\n'
+            '/* register({ projectName: "block-comment" }); */\n',
+        ),
+    ],
+)
+def test_js_code_project_rejects_template_concat_and_comments(
+    tmp_path: Path, label: str, source: str
+) -> None:
+    case_dir = tmp_path / label
+    case_dir.mkdir()
+    (case_dir / "ignored.ts").write_text(source, encoding="utf-8")
+    assert _detect_code_project(case_dir, "") is None
+
+
+def test_js_code_project_env_fallback_and_url_string_preserved(tmp_path: Path) -> None:
+    env_dir = tmp_path / "env_fallback"
+    env_dir.mkdir()
+    (env_dir / "fallback.js").write_text(
+        'const url = "https://example.com"; // comment\n'
+        'const p = process.env.FI_PROJECT_NAME ?? "js-env-fallback";\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(env_dir, "") == "js-env-fallback"
+
+    # // and /* inside string literals on the same line BEFORE projectName must stay intact.
+    dq_dir = tmp_path / "dq_url_block_marker"
+    dq_dir.mkdir()
+    (dq_dir / "agent.ts").write_text(
+        'register({ endpoint: "https://x/*", projectName: "p" });\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(dq_dir, "") == "p"
+
+    sq_dir = tmp_path / "sq_url_line_marker"
+    sq_dir.mkdir()
+    (sq_dir / "agent.ts").write_text(
+        "register({ endpoint: 'https://x//y', projectName: 'p2' });\n",
+        encoding="utf-8",
+    )
+    assert _detect_code_project(sq_dir, "") == "p2"
+
+
+def test_enrich_rows_static_clamps_and_skips_code_project_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import agent_scan, static_tools_prompts
+
+    # 1. Advancing clock inside row enrichment clamps budget_seconds to
+    #    min(row_budget, enrich_deadline - clock()).
+    now = [0.0]
+    recorded: list[float | None] = []
+
+    def _advancing_extract(*_args: Any, **_kwargs: Any) -> tuple[list[Any], list[Any]]:
+        now[0] += 2.2
+        return ([], [])
+
+    def _stub_detect(*_args: Any, **kwargs: Any) -> str | None:
+        recorded.append(kwargs.get("budget_seconds"))
+        return "clamped-proj"
+
+    monkeypatch.setattr(
+        static_tools_prompts, "extract_tools_and_prompts", _advancing_extract
+    )
+    monkeypatch.setattr(agent_scan, "_detect_code_project", _stub_detect)
+
+    # remaining = 5.0 - 0.0 = 5.0 -> total_budget = 3.0 -> enrich_deadline = 3.0.
+    # With 2 rows, row_budget = 1.5; after now advances to 2.2, remaining = 0.8 <= row_budget.
+    scan = agent_scan._Scan(upload=False, source=tmp_path, deadline=5.0)
+    row1 = _make_code_project_row(None)
+    row2 = replace(row1, candidate=replace(row1.candidate, entry="agent2.py"))
+    enriched = _enrich_rows_static(
+        scan,
+        [row1, row2],
+        orig_subfolders={"agent.py": "", "agent2.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: now[0],
+    )
+    assert len(recorded) == 1
+    assert recorded[0] is not None
+    assert recorded[0] <= 1.5
+    assert recorded[0] == pytest.approx(0.8)
+    assert enriched[0].code_project == "clamped-proj"
+
+    # 2. When enrichment budget is already exhausted (remaining <= 0.0),
+    #    _detect_code_project is not called at all.
+    now[0] = 0.0
+    recorded.clear()
+
+    def _exhausting_extract(*_args: Any, **_kwargs: Any) -> tuple[list[Any], list[Any]]:
+        now[0] += 3.5
+        return ([], [])
+
+    monkeypatch.setattr(
+        static_tools_prompts, "extract_tools_and_prompts", _exhausting_extract
+    )
+    enriched_exhausted = _enrich_rows_static(
+        scan,
+        [_make_code_project_row(None)],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: now[0],
+    )
+    assert recorded == []
+    assert enriched_exhausted[0].code_project is None
+
+
+def test_code_project_guards_value_error_enrichment_exception_and_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import agent_scan
+
+    # 1. ast.parse ValueError is caught cleanly.
+    def _raise_value_error(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("source code string cannot contain null bytes")
+
+    monkeypatch.setattr(agent_scan.ast, "parse", _raise_value_error)
+    assert agent_scan._scan_python_code_project("x = 1\n") == (None, None)
+    monkeypatch.undo()
+
+    # 2. Deadline clamping stops scanning before reading later files.
+    repo = tmp_path / "deadline_repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "b.py").write_text(
+        'register(project_name="after-deadline")\n', encoding="utf-8"
+    )
+    ticks = iter([0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0])
+    assert (
+        _detect_code_project(
+            repo, "", clock=lambda: next(ticks, 2.0), budget_seconds=1.0
+        )
+        is None
+    )
+
+    # 3. Unexpected exception inside _detect_code_project does not abort _enrich_rows_static.
+    def _raise_runtime(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("detector boom")
+
+    monkeypatch.setattr(agent_scan, "_detect_code_project", _raise_runtime)
+    scan = agent_scan._Scan(upload=False, source=repo, deadline=100.0)
+    enriched = _enrich_rows_static(
+        scan,
+        [_make_code_project_row(None)],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: 0.0,
+    )
+    assert len(enriched) == 1
+    assert enriched[0].code_project is None
+
+
+def test_code_project_skips_symlinks_and_handles_null_byte_python(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.py"
+    outside.write_text('register(project_name="escaped")\n', encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "link.py").symlink_to(outside)
+    (repo / "corrupt.py").write_bytes(b"x = 1\x00\n")
+    assert _detect_code_project(repo, "") is None
+
+
+def test_end_to_end_scan_emits_code_project_in_agents_json(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text(
+        'from fi_instrumentation import register\nregister(project_name="e2e-proj")\n',
+        encoding="utf-8",
+    )
+    from fi.alk.harness.agent_scan import _Scan
+
+    scan = _Scan(upload=False, source=tmp_path, deadline=100.0)
+    row = _make_code_project_row(None)
+    enriched = _enrich_rows_static(
+        scan,
+        [row],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: 0.0,
+    )
+    _, body, dropped = _finish(enriched)
+    assert dropped is False
+    out_file = write_agents_json(tmp_path / "out", body)
+    written = json.loads(out_file.read_text(encoding="utf-8"))
+    assert written["agents"][0]["code_project"] == "e2e-proj"
+    assert wire_problems(written) == []

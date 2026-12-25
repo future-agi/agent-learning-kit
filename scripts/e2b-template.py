@@ -42,12 +42,197 @@ from pathlib import Path
 from typing import Any
 
 E2B_SDK_VERSION = "2.37.1"
+PROFILE_HOSTED = "hosted"
+PROFILE_LEAN4 = "lean4"
+SUPPORTED_PROFILES: tuple[str, ...] = (PROFILE_HOSTED, PROFILE_LEAN4)
 DEFAULT_IMAGE_REPOSITORY = "futureagi/alk-hosted-runtime"
 DEFAULT_TEMPLATE_NAME = "alk-hosted-production"
+DEFAULT_HOSTED_TEMPLATE_IDENTITY = "alk-hosted"
+DEFAULT_LEAN4_IMAGE_REPOSITORY = "futureagi/alk-lean4-mathlib"
+DEFAULT_LEAN4_TEMPLATE_NAME = "alk-lean4-mathlib"
+DEFAULT_LEAN4_TEMPLATE_IDENTITY = "alk-lean4-mathlib"
+TEMPLATE_NAME_PATH = "/opt/alk/template-name"
+ALK_NOTICE_PATH = "/opt/alk/NOTICE"
+WATERCOLOUR_VENDOR_DIR = "/opt/watercolour-vendor"
+DESIGNWORLD_FONTS_DIR = "/opt/designworld-fonts"
+LEAN4_TOOLCHAIN = "leanprover/lean4:v4.34.1"
+LEAN4_MATHLIB_REV = "d13f23b723b8a846827a245b89c10fc7d3f11612"
+LEAN4_COMPARATOR_REV = "d03acab154d269c06e60e4de7e4cc85deebff94b"
+GOOGLE_FONTS_PINNED_REV = "214da10a99e5a6d390cb7465c4bd217f4d3f41ce"
+
+PROFILE_TEMPLATE_IDENTITIES: dict[str, str] = {
+    PROFILE_HOSTED: DEFAULT_HOSTED_TEMPLATE_IDENTITY,
+    PROFILE_LEAN4: DEFAULT_LEAN4_TEMPLATE_IDENTITY,
+}
+
+# Build-time fetched Watercolour vendor JS assets (OQ-P2-L1: never committed to git).
+# Mirrored verbatim in Dockerfile.hosted and verified by `watercolour-vendor-licenses`.
+WATERCOLOUR_VENDOR_ASSETS: dict[str, dict[str, str]] = {
+    "p5.min.js": {
+        "url": "https://cdn.jsdelivr.net/npm/p5@2.3.2/lib/p5.min.js",
+        "sha256": "87adc350e8ec0e9bced22d4f03c181bdd208dc997d3956ab3ec2e90537643c9a",
+        "spdx": "LGPL-2.1-or-later",
+        "version": "2.3.2",
+        "license_file": "p5.LICENSE.txt",
+    },
+    "p5.LICENSE.txt": {
+        "url": "https://cdn.jsdelivr.net/npm/p5@2.3.2/license.txt",
+        "sha256": "eb2f25f8f165d5f20682c1ce7e99ce69144ecfd80fbed8c17dfd327ecd8b6cb6",
+        "spdx": "LGPL-2.1-or-later",
+        "version": "2.3.2",
+    },
+    "p5.brush.js": {
+        "url": "https://cdn.jsdelivr.net/npm/p5.brush@2.2.1/dist/p5.brush.js",
+        "sha256": "9c6e271a78e5dcb23c9cfa9d085775317fe5fb2188f976465c83c1f7965d1ec8",
+        "spdx": "MIT",
+        "version": "2.2.1",
+        "license_file": "p5.brush.LICENSE.md",
+    },
+    "p5.brush.LICENSE.md": {
+        "url": "https://cdn.jsdelivr.net/npm/p5.brush@2.2.1/LICENSE.md",
+        "sha256": "cabbece1a276329fa28ab40f1c99af3af2b7852a329551a9a485b2199616583a",
+        "spdx": "MIT",
+        "version": "2.2.1",
+    },
+}
+
+WATERCOLOUR_LGPL_SOURCE_OFFER = (
+    "p5.js v2.3.2 (LGPL-2.1-or-later, /opt/watercolour-vendor/p5.min.js; "
+    "license at /opt/watercolour-vendor/p5.LICENSE.txt).\n"
+    "Corresponding source code is available at "
+    "https://github.com/processing/p5.js/archive/refs/tags/v2.3.2.tar.gz "
+    "or upon written request to hello@futureagi.io for at least three years "
+    "under LGPL-2.1 Section 6."
+)
+
+# Build-time fetched DesignWorld OFL-1.1 font families (never committed to git).
+# Mirrored verbatim in Dockerfile.hosted and verified by `designworld-fonts-ofl`.
+DESIGNWORLD_OFL_FONT_FAMILIES: dict[str, dict[str, str]] = {
+    "Inter": {"subdir": "inter", "spdx": "OFL-1.1", "license_file": "inter/OFL.txt"},
+    "Source Serif 4": {
+        "subdir": "source-serif-4",
+        "spdx": "OFL-1.1",
+        "license_file": "source-serif-4/OFL.txt",
+    },
+    "JetBrains Mono": {
+        "subdir": "jetbrains-mono",
+        "spdx": "OFL-1.1",
+        "license_file": "jetbrains-mono/OFL.txt",
+    },
+    "Noto Sans": {
+        "subdir": "noto-sans",
+        "spdx": "OFL-1.1",
+        "license_file": "noto-sans/OFL.txt",
+    },
+}
+
+_GOOGLE_FONTS_OFL_BASE = (
+    f"https://raw.githubusercontent.com/google/fonts/{GOOGLE_FONTS_PINNED_REV}/ofl"
+)
+
+DESIGNWORLD_OFL_FONT_ASSETS: dict[str, dict[str, str]] = {
+    "inter/Inter-Variable.ttf": {
+        "family": "Inter",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/inter/Inter%5Bopsz,wght%5D.ttf",
+        "sha256": "29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031",
+        "spdx": "OFL-1.1",
+    },
+    "inter/Inter-Italic-Variable.ttf": {
+        "family": "Inter",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/inter/Inter-Italic%5Bopsz,wght%5D.ttf",
+        "sha256": "acd98e64795781b2058f07b18475e0ecee2a0fe2b42a49e2f9e37d0d6bf66ce6",
+        "spdx": "OFL-1.1",
+    },
+    "inter/OFL.txt": {
+        "family": "Inter",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/inter/OFL.txt",
+        "sha256": "5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57",
+        "spdx": "OFL-1.1",
+    },
+    "source-serif-4/SourceSerif4-Variable.ttf": {
+        "family": "Source Serif 4",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/sourceserif4/SourceSerif4%5Bopsz,wght%5D.ttf",
+        "sha256": "97b2d4da6e3cb494b5a1e66ae176914d852ccabef49e0c02c0df25f3e39aca0b",
+        "spdx": "OFL-1.1",
+    },
+    "source-serif-4/SourceSerif4-Italic-Variable.ttf": {
+        "family": "Source Serif 4",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/sourceserif4/SourceSerif4-Italic%5Bopsz,wght%5D.ttf",
+        "sha256": "15fbc7e4679489a501998c3669272637a6646388ef7e4bd77eebb5bf967a1f42",
+        "spdx": "OFL-1.1",
+    },
+    "source-serif-4/OFL.txt": {
+        "family": "Source Serif 4",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/sourceserif4/OFL.txt",
+        "sha256": "5f94c3fd3a23131a417ab5a0c8452de57e70c3cfb9f604d88241f7065ebf9fd9",
+        "spdx": "OFL-1.1",
+    },
+    "jetbrains-mono/JetBrainsMono-Variable.ttf": {
+        "family": "JetBrains Mono",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf",
+        "sha256": "48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda",
+        "spdx": "OFL-1.1",
+    },
+    "jetbrains-mono/JetBrainsMono-Italic-Variable.ttf": {
+        "family": "JetBrains Mono",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/jetbrainsmono/JetBrainsMono-Italic%5Bwght%5D.ttf",
+        "sha256": "85ae2a5cd3f56baf1ce1c21a851322c58e3d8fbe8e8ad4a4d090a820dd7fe558",
+        "spdx": "OFL-1.1",
+    },
+    "jetbrains-mono/OFL.txt": {
+        "family": "JetBrains Mono",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/jetbrainsmono/OFL.txt",
+        "sha256": "b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d",
+        "spdx": "OFL-1.1",
+    },
+    "noto-sans/NotoSans-Variable.ttf": {
+        "family": "Noto Sans",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/notosans/NotoSans%5Bwdth,wght%5D.ttf",
+        "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+        "spdx": "OFL-1.1",
+    },
+    "noto-sans/NotoSans-Italic-Variable.ttf": {
+        "family": "Noto Sans",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/notosans/NotoSans-Italic%5Bwdth,wght%5D.ttf",
+        "sha256": "58e6e0ebd1931b29a365aa2d3e2ee9a9e831a3af7cf3ad1462d4e72154f0b291",
+        "spdx": "OFL-1.1",
+    },
+    "noto-sans/OFL.txt": {
+        "family": "Noto Sans",
+        "url": f"{_GOOGLE_FONTS_OFL_BASE}/notosans/OFL.txt",
+        "sha256": "cee9892f9f0cc8fe882c9e9537ee6a89621d86ee7ceaf70b02e2b2b1c25c061a",
+        "spdx": "OFL-1.1",
+    },
+}
+
+PHASE2_HOSTED_CERT_CHECKS: tuple[str, ...] = (
+    "watercolour-vendor-licenses",
+    "designworld-fonts-ofl",
+    "watercolour-render",
+    "notebook-kernel",
+    "agent-uid-distinct",
+    "no-ortools-no-highspy",
+)
+PHASE2_LEAN4_CERT_CHECKS: tuple[str, ...] = (
+    "lean-toolchain-version",
+    "mathlib-rev",
+    "comparator-builds",
+    "no-oai-reference-proofs",
+)
+
 DEFAULT_CPU_COUNT = 4
 DEFAULT_MEMORY_MB = 8192
 DEFAULT_DISK_GB = 10
+DEFAULT_REQUIRED_FREE_DISK_GB = 4
 DEFAULT_CERTIFICATION_TTL_SECONDS = 900
+CLI_HARNESSES_MANIFEST_PATH = "/opt/alk/cli-harnesses.json"
+OPEN_SOURCE_CLI_HARNESSES: tuple[str, ...] = ("codex", "opencode", "mini-swe-agent")
+ALL_KNOWN_CLI_HARNESSES: tuple[str, ...] = (
+    "codex",
+    "opencode",
+    "mini-swe-agent",
+    "claude-code",
+)
 
 PLATFORM_BOOTSTRAP_COMMAND = (
     "install -d -o svc-control -g svc-control -m 0700 "
@@ -76,6 +261,15 @@ HOSTED_RUNTIME_ENV = {
     "PYTHONDONTWRITEBYTECODE": "1",
     "XDG_RUNTIME_DIR": "/run/user/2000",
     "ALK_HANDLER_ISOLATION": "namespace",
+    "ALK_HOSTED_TEMPLATE_NAME": DEFAULT_HOSTED_TEMPLATE_IDENTITY,
+    "ALK_WATERCOLOUR_VENDOR_DIR": WATERCOLOUR_VENDOR_DIR,
+    "ALK_DESIGNWORLD_FONTS_DIR": DESIGNWORLD_FONTS_DIR,
+}
+LEAN4_RUNTIME_ENV = {
+    "ELAN_HOME": "/opt/elan",
+    "PATH": "/opt/elan/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG": "C.UTF-8",
+    "ALK_HOSTED_TEMPLATE_NAME": DEFAULT_LEAN4_TEMPLATE_IDENTITY,
 }
 
 
@@ -94,6 +288,7 @@ class CertificationResult:
     sandbox_id: str
     disk_gb: int
     checks: tuple[str, ...]
+    free_disk_kib: int = 0
 
 
 def _run(
@@ -176,6 +371,32 @@ def _assert_clean_checkout(repo: Path, *, allow_dirty: bool) -> bool:
     return bool(dirty)
 
 
+def _resolve_expected_build_id(
+    *,
+    expected_build_id: str | None,
+    image_reference: str | None,
+    template_reference: str | None,
+    default_build_id: str | None,
+) -> str:
+    """Resolve the /opt/alk/build-id content certification must enforce.
+
+    When certifying an externally supplied --image-reference or --template-reference,
+    --expected-build-id is strictly required so an old image cannot silently pass.
+    """
+    explicit = (expected_build_id or "").strip()
+    if image_reference or template_reference:
+        if not explicit:
+            raise SystemExit(
+                "--expected-build-id is required when using --image-reference "
+                "or --template-reference"
+            )
+        return explicit
+    resolved = explicit or (default_build_id or "").strip()
+    if not resolved:
+        raise SystemExit("expected build id must not be empty")
+    return resolved
+
+
 def _image_revision(source_revision: str, *, dirty: bool) -> str:
     """The revision an image built here is labelled with, which Dockerfile.hosted also makes the
     build id its readings record. A dirty checkout's code is not its HEAD: the suffix keeps the
@@ -183,14 +404,39 @@ def _image_revision(source_revision: str, *, dirty: bool) -> str:
     return f"{source_revision}-dirty" if dirty else source_revision
 
 
-def _template_envs(image_revision: str | None) -> dict[str, str]:
+def _template_identity_for_profile(profile: str) -> str:
+    if profile not in PROFILE_TEMPLATE_IDENTITIES:
+        raise SystemExit(
+            f"unsupported template profile {profile!r}; expected one of {SUPPORTED_PROFILES}"
+        )
+    return PROFILE_TEMPLATE_IDENTITIES[profile]
+
+
+def _dockerfile_for_profile(repo: Path, profile: str) -> Path:
+    if profile == PROFILE_HOSTED:
+        return repo / "Dockerfile.hosted"
+    if profile == PROFILE_LEAN4:
+        return repo / "docker" / "Dockerfile.lean4"
+    raise SystemExit(
+        f"unsupported template profile {profile!r}; expected one of {SUPPORTED_PROFILES}"
+    )
+
+
+def _template_envs(
+    image_revision: str | None, *, profile: str = PROFILE_HOSTED
+) -> dict[str, str]:
     """The template's environment. The image carries ALK_BUILD_ID, but the template does not
     count on the image's ENV reaching the process (HOSTED_RUNTIME_ENV repeats it), so the id is
     set here too, only for an image this run built, with the value the image was built with. A
     given --image-reference keeps whatever its own image says."""
+    base = (
+        dict(LEAN4_RUNTIME_ENV)
+        if profile == PROFILE_LEAN4
+        else dict(HOSTED_RUNTIME_ENV)
+    )
     if image_revision is None:
-        return dict(HOSTED_RUNTIME_ENV)
-    return {**HOSTED_RUNTIME_ENV, "ALK_BUILD_ID": image_revision}
+        return base
+    return {**base, "ALK_BUILD_ID": image_revision}
 
 
 def _parse_image_digest(metadata_path: Path) -> str:
@@ -261,6 +507,54 @@ with tempfile.TemporaryDirectory() as d:
         session.close()
 PY""",
         ),
+        (
+            "inkscape-roundtrip",
+            """/opt/alk-venv/bin/python - <<'PY'
+import pathlib, subprocess, tempfile
+from fi.alk.harness.desktop_door import DesktopSession
+from fi.alk.harness.surface_artifacts import parse_svg
+
+ver = subprocess.run(["inkscape", "--version"], capture_output=True, text=True, check=True)
+assert "Inkscape" in ver.stdout, ver.stdout
+
+fixture = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240">'
+    '<rect id="box1" x="20" y="30" width="120" height="80" fill="#2563eb"/>'
+    '<text id="lbl1" x="40" y="150" font-size="24">ALK</text>'
+    '</svg>'
+)
+with tempfile.TemporaryDirectory() as d:
+    root = pathlib.Path(d)
+    src_svg = root / "in.svg"
+    out_svg = root / "out.svg"
+    src_svg.write_text(fixture, encoding="utf-8")
+    subprocess.run(
+        ["inkscape", str(src_svg), "--export-plain-svg", f"--export-filename={out_svg}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    doc = parse_svg(out_svg.read_text(encoding="utf-8"), workspace_dir=root)
+    assert doc["schema_version"] == "alk.design-document.v1"
+    assert doc["width"] == 320.0 and doc["height"] == 240.0
+    assert any(el["kind"] == "shape" for el in doc["elements"])
+    assert any(el["kind"] == "text" and "ALK" in el["text"] for el in doc["elements"])
+
+    session = DesktopSession(
+        root / "session",
+        start_browser=False,
+        app="inkscape",
+        design_width=320,
+        design_height=240,
+    )
+    try:
+        session.start()
+        assert session.screenshot()[:8] == b"\\x89PNG\\r\\n\\x1a\\n"
+        assert session.app_exit_status() is None
+    finally:
+        session.close()
+PY""",
+        ),
     ]
 
 
@@ -271,8 +565,10 @@ def build_and_push_image(
     image_tag: str,
     source_revision: str,
     no_cache: bool,
+    profile: str = PROFILE_HOSTED,
 ) -> PublishedImage:
-    dockerfile = repo / "Dockerfile.hosted"
+    dockerfile = _dockerfile_for_profile(repo, profile)
+    template_identity = _template_identity_for_profile(profile)
     if not dockerfile.is_file():
         raise SystemExit(f"missing {dockerfile}")
     tag = f"{repository}:{image_tag}"
@@ -287,15 +583,26 @@ def build_and_push_image(
             "--file",
             str(dockerfile),
             "--build-arg",
-            f"ALK_HOSTED_SOURCE_REVISION={source_revision}",
-            "--tag",
-            tag,
-            "--metadata-file",
-            str(metadata_path),
-            "--provenance=false",
-            "--sbom=false",
-            "--push",
+            f"ALK_TEMPLATE_NAME={template_identity}",
         ]
+        if profile == PROFILE_HOSTED:
+            command.extend(
+                [
+                    "--build-arg",
+                    f"ALK_HOSTED_SOURCE_REVISION={source_revision}",
+                ]
+            )
+        command.extend(
+            [
+                "--tag",
+                tag,
+                "--metadata-file",
+                str(metadata_path),
+                "--provenance=false",
+                "--sbom=false",
+                "--push",
+            ]
+        )
         if no_cache:
             command.append("--no-cache")
         command.append(str(repo))
@@ -323,9 +630,11 @@ def publish_e2b_template(
     image_revision: str | None,
     api_key: str,
     skip_cache: bool,
+    profile: str = PROFILE_HOSTED,
 ):
     from e2b import Template
 
+    template_identity = _template_identity_for_profile(profile)
     registry_username = os.environ.get("E2B_REGISTRY_USERNAME") or None
     registry_password = os.environ.get("E2B_REGISTRY_PASSWORD") or None
     if bool(registry_username) != bool(registry_password):
@@ -338,19 +647,38 @@ def publish_e2b_template(
             "username": registry_username,
             "password": registry_password,
         }
-    template = (
-        Template()
-        .from_image(image_reference, **image_kwargs)
-        .set_envs(_template_envs(image_revision))
-        .run_cmd(_root_lock_and_setuid_strip_command(), user="root")
-        .set_user("svc-control")
-        .set_workdir("/work")
-    )
+    if profile == PROFILE_LEAN4:
+        template = (
+            Template()
+            .from_image(image_reference, **image_kwargs)
+            .set_envs(_template_envs(image_revision, profile=PROFILE_LEAN4))
+            .run_cmd(
+                _write_template_name_command(template_identity),
+                user="root",
+            )
+            .set_workdir("/workspace")
+        )
+        tags = ["lean4-mathlib", f"alk-{source_revision[:12]}"]
+    else:
+        template = (
+            Template()
+            .from_image(image_reference, **image_kwargs)
+            .set_envs(_template_envs(image_revision, profile=PROFILE_HOSTED))
+            .run_cmd(
+                _root_lock_and_setuid_strip_command(
+                    template_identity=template_identity
+                ),
+                user="root",
+            )
+            .set_user("svc-control")
+            .set_workdir("/work")
+        )
+        tags = ["hosted-production", f"alk-{source_revision[:12]}"]
     build = Template.build(
         template,
         name=template_name,
         alias=template_alias,
-        tags=["hosted-production", f"alk-{source_revision[:12]}"],
+        tags=tags,
         cpu_count=cpu_count,
         memory_mb=memory_mb,
         skip_cache=skip_cache,
@@ -396,11 +724,28 @@ BASE_CHECK_USERS = {"root-locked-and-no-su-setuid": "root"}
 SETUID_STRIPPED = ("/bin/su", "/usr/bin/newgrp", "/usr/bin/chsh", "/usr/bin/chfn", "/usr/bin/gpasswd")
 
 
-def _root_lock_and_setuid_strip_command() -> str:
+def _write_template_name_command(template_identity: str) -> str:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", template_identity):
+        raise ValueError(f"invalid template identity: {template_identity!r}")
+    return (
+        "install -d -o root -g root -m 0755 /opt/alk && "
+        "chmod u+w /opt/alk && "
+        f"printf '%s\\n' '{template_identity}' > {TEMPLATE_NAME_PATH} && "
+        f"chmod 0444 {TEMPLATE_NAME_PATH} && "
+        "chmod a-w /opt/alk"
+    )
+
+
+def _root_lock_and_setuid_strip_command(
+    *, template_identity: str | None = None
+) -> str:
     # E2B's base provisioning resets root's password state (NP) and reinstalls /bin/su with setuid
     # after importing the Docker image, so re-apply Dockerfile.hosted's hardening in the builder.
     paths = " ".join(SETUID_STRIPPED)
-    return f'passwd -l root && for f in {paths}; do if [ -e "$f" ]; then chmod u-s "$f" || exit 1; fi; done'
+    cmd = f'passwd -l root && for f in {paths}; do if [ -e "$f" ]; then chmod u-s "$f" || exit 1; fi; done'
+    if template_identity:
+        cmd = f"{cmd} && {_write_template_name_command(template_identity)}"
+    return cmd
 
 
 def _base_check_user(label: str) -> str:
@@ -450,6 +795,17 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
                 "test -f /opt/alk/build-id && "
                 "test ! -L /opt/alk/build-id && "
                 "test \"$(stat -c '%a:%U' /opt/alk/build-id)\" = 444:root"
+            ),
+        ),
+        (
+            # Image-baked template identity read by harbor_bundle._detect_running_template_name().
+            "template-name-file",
+            (
+                f"test -f {TEMPLATE_NAME_PATH} && "
+                f"test ! -L {TEMPLATE_NAME_PATH} && "
+                f"test -s {TEMPLATE_NAME_PATH} && "
+                f"test \"$(stat -c '%a:%U' {TEMPLATE_NAME_PATH})\" = 444:root && "
+                f'test "$(tr -d "\\r\\n" < {TEMPLATE_NAME_PATH})" = "{DEFAULT_HOSTED_TEMPLATE_IDENTITY}"'
             ),
         ),
         (
@@ -510,7 +866,75 @@ if present:
     raise SystemExit("forbidden heavyweight ML packages: " + ", ".join(present))
 PY""",
         ),
+        (
+            "port-python-imports",
+            """/opt/alk-venv/bin/python - <<'PY'
+import defusedxml.ElementTree as DefusedET
+import numpy as np
+import pyarrow as pa
+from PIL import Image
+from rdkit import Chem
+
+mol = Chem.MolFromSmiles("CCO")
+assert mol is not None and mol.GetNumAtoms() == 3
+tbl = pa.table({"x": pa.array([1, 2, 3])})
+assert tbl.num_rows == 3
+img = Image.new("RGB", (4, 4), (10, 20, 30))
+assert img.size == (4, 4)
+arr = np.arange(4, dtype=np.float32)
+assert float(arr.sum()) == 6.0
+root = DefusedET.fromstring(b"<svg width='10' height='10'/>")
+assert root.attrib["width"] == "10"
+PY""",
+        ),
     ]
+    checks.append(
+        (
+            "page-render",
+            """/opt/alk-venv/bin/python - <<'PY'
+import pathlib, subprocess, tempfile
+
+html = (
+    '<!doctype html><html><body>'
+    '<canvas id="c" width="64" height="64"></canvas>'
+    '<script>'
+    'const c = document.getElementById("c");'
+    'const gl = c.getContext("webgl") || c.getContext("experimental-webgl");'
+    'if (!gl) throw new Error("no webgl context");'
+    'gl.clearColor(0.2, 0.6, 0.9, 1.0);'
+    'gl.clear(gl.COLOR_BUFFER_BIT);'
+    '</script></body></html>'
+)
+with tempfile.TemporaryDirectory() as d:
+    root = pathlib.Path(d)
+    in_html = root / "in.html"
+    out_png = root / "out.png"
+    in_html.write_text(html, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            "/opt/alk-venv/bin/python",
+            "-m",
+            "fi.alk.harness.page_render",
+            str(in_html),
+            str(out_png),
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--webgl",
+            "--canvas",
+            "#c",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} stderr={proc.stderr}"
+    data = out_png.read_bytes()
+    assert data[:8] == b"\\x89PNG\\r\\n\\x1a\\n" and len(data) > 64
+PY""",
+        )
+    )
     checks.append(
         (
             # The kit's browser for browser agents (Dockerfile.hosted): any service user can run it,
@@ -539,6 +963,31 @@ PY""",
         )
     )
     checks.extend(_desktop_checks())
+    checks.extend(_phase2_hosted_base_checks())
+    checks.append(
+        (
+            "claude-agent-sdk-bundled-cli",
+            """/opt/alk-venv/bin/python - <<'PY'
+import os, pathlib, subprocess, tempfile
+import claude_agent_sdk
+
+cli = pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+assert cli.is_file() and os.access(cli, os.X_OK), f"missing claude_agent_sdk bundled CLI: {cli}"
+with tempfile.TemporaryDirectory() as home:
+    env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home, XDG_CACHE_HOME=home)
+    proc = subprocess.run(
+        [str(cli), "--version"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert (proc.stdout or proc.stderr).strip(), "empty --version output from claude_agent_sdk bundled CLI"
+PY""",
+        )
+    )
     for version in catalog["runtimes"].get("python", []):
         token = re.sub(r"[^0-9.]", "", str(version))
         if not re.fullmatch(r"\d+\.\d+", token):
@@ -699,6 +1148,448 @@ trap - EXIT
 """.strip()
 
 
+def _verify_build_id_matches(sandbox: Any, expected_build_id: str) -> None:
+    """Verify /opt/alk/build-id matches expected_build_id verbatim and fi.alk resolves inside /opt/alk-venv/."""
+    expected = str(expected_build_id or "").strip()
+    if not expected:
+        raise ValueError("expected_build_id must be a non-empty string")
+    _sandbox_command(
+        sandbox,
+        (
+            'test -z "${ALK_HOSTED_SOURCE_OVERLAY:-}" && '
+            '/opt/alk-venv/bin/python -c "'
+            "import fi.alk; p = str(getattr(fi.alk, '__file__', '') or ''); "
+            "assert p.startswith('/opt/alk-venv/'), f'unexpected fi.alk.__file__={p!r}'\""
+        ),
+        label="build-id-matches-no-overlay",
+    )
+    raw = sandbox.files.read("/opt/alk/build-id", user="svc-control")
+    if isinstance(raw, (bytes, bytearray)):
+        actual = raw.decode("utf-8", errors="replace").strip()
+    else:
+        actual = str(raw).strip()
+    if actual != expected:
+        raise RuntimeError(
+            f"certification failed [build-id-matches]: /opt/alk/build-id={actual!r}, "
+            f"expected {expected!r}"
+        )
+    print(f"CERTIFIED build-id-matches {actual}")
+
+
+def _verify_cli_harnesses(sandbox: Any) -> list[str]:
+    """Certify installed Path B CLI harnesses offline as svc-agent against /opt/alk/cli-harnesses.json."""
+    _sandbox_command(
+        sandbox,
+        (
+            f"test -f {CLI_HARNESSES_MANIFEST_PATH} && "
+            f"test ! -L {CLI_HARNESSES_MANIFEST_PATH} && "
+            f"test \"$(stat -c '%a:%U' {CLI_HARNESSES_MANIFEST_PATH})\" = 444:root && "
+            "test -d /opt/cli-harnesses && "
+            "! find /opt/cli-harnesses ! -type l -perm /0222 | grep -q ."
+        ),
+        label="cli-harnesses-manifest-and-readonly",
+    )
+    raw_manifest = sandbox.files.read(CLI_HARNESSES_MANIFEST_PATH, user="svc-control")
+    if isinstance(raw_manifest, (bytes, bytearray)):
+        manifest_text = raw_manifest.decode("utf-8")
+    else:
+        manifest_text = str(raw_manifest)
+    try:
+        manifest = json.loads(manifest_text)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"certification failed [cli-harnesses-manifest]: invalid JSON: {exc}"
+        ) from exc
+    if not isinstance(manifest, dict):
+        raise RuntimeError(
+            "certification failed [cli-harnesses-manifest]: manifest must be a JSON object"
+        )
+    missing_oss = [name for name in OPEN_SOURCE_CLI_HARNESSES if name not in manifest]
+    if missing_oss:
+        raise RuntimeError(
+            "certification failed [cli-harnesses-manifest]: missing required open-source "
+            f"CLI harnesses: {', '.join(missing_oss)}"
+        )
+
+    labels: list[str] = ["cli-harnesses-manifest-and-readonly"]
+    for name in sorted(manifest):
+        if name not in ALL_KNOWN_CLI_HARNESSES:
+            raise RuntimeError(
+                f"certification failed [cli-harnesses-manifest]: unknown harness {name!r}"
+            )
+        entry = manifest[name]
+        if not isinstance(entry, dict):
+            raise RuntimeError(
+                f"certification failed [cli-harness-{name}]: manifest entry must be an object"
+            )
+        binary = str(entry.get("binary") or "").strip()
+        version = str(entry.get("version") or "").strip()
+        if not version or not re.fullmatch(
+            r"/opt/cli-harnesses/[a-zA-Z0-9._/+-]+", binary
+        ):
+            raise RuntimeError(
+                f"certification failed [cli-harness-{name}]: invalid manifest entry {entry!r}"
+            )
+        label = f"cli-harness-{name}"
+        if name == "mini-swe-agent":
+            probe_cmd = (
+                f'HOME="$h" XDG_CONFIG_HOME="$h" XDG_CACHE_HOME="$h" "{binary}" --help >/dev/null 2>&1 && '
+                f'"$(dirname "{binary}")/python" -c '
+                "\"import importlib.metadata as m; print(m.version('mini-swe-agent'))\" 2>&1"
+            )
+        else:
+            probe_cmd = (
+                f'HOME="$h" XDG_CONFIG_HOME="$h" XDG_CACHE_HOME="$h" "{binary}" --version 2>&1'
+            )
+        probe_out = _sandbox_command(
+            sandbox,
+            (
+                f'test -x "{binary}" && test ! -w "{binary}" && '
+                'h="$(mktemp -d /tmp/alk-cli-cert.XXXXXX)" && '
+                'trap \'rm -rf "$h"\' EXIT && '
+                f"{probe_cmd}"
+            ),
+            label=label,
+            user="svc-agent",
+        )
+        if version not in probe_out:
+            raise RuntimeError(
+                f"certification failed [{label}]: expected version {version!r} in output, "
+                f"got {probe_out.strip()!r}"
+            )
+        labels.append(label)
+
+    if "claude-code" not in manifest:
+        found_claude = _sandbox_command(
+            sandbox,
+            "find /opt/cli-harnesses -type f -name 'claude' -perm /111 2>/dev/null || true",
+            label="cli-harness-no-bundled-claude",
+            user="svc-agent",
+        ).strip()
+        if found_claude:
+            raise RuntimeError(
+                "certification failed [cli-harness-no-bundled-claude]: proprietary claude "
+                f"CLI harness executable present in opt-out image: {found_claude!r}"
+            )
+        labels.append("cli-harness-no-bundled-claude")
+        print(
+            "VERIFIED cli-harness-no-bundled-claude (0 proprietary claude executables in /opt/cli-harnesses; OQ-L1)"
+        )
+    return labels
+
+
+def _phase2_hosted_base_checks() -> list[tuple[str, str]]:
+    """Phase 2 hosted certification checks runnable as svc-control."""
+    wc_expected_json = json.dumps(WATERCOLOUR_VENDOR_ASSETS, sort_keys=True)
+    dw_families_json = json.dumps(DESIGNWORLD_OFL_FONT_FAMILIES, sort_keys=True)
+    dw_assets_json = json.dumps(DESIGNWORLD_OFL_FONT_ASSETS, sort_keys=True)
+    return [
+        (
+            "watercolour-vendor-licenses",
+            f"""/opt/alk-venv/bin/python - <<'PY'
+import hashlib, json, pathlib
+
+root = pathlib.Path({WATERCOLOUR_VENDOR_DIR!r})
+expected = json.loads({wc_expected_json!r})
+licenses_path = root / "licenses.json"
+assert licenses_path.is_file(), f"missing {{licenses_path}}"
+manifest = json.loads(licenses_path.read_text(encoding="utf-8"))
+files = manifest.get("files") or {{}}
+for name, spec in expected.items():
+    path = root / name
+    assert path.is_file() and path.stat().st_size > 0, f"missing or empty {{path}}"
+    actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert actual_sha == spec["sha256"], f"sha256 mismatch for {{name}}: {{actual_sha}} != {{spec['sha256']}}"
+    entry = files.get(name) or {{}}
+    assert entry.get("sha256") == actual_sha, f"licenses.json sha256 mismatch for {{name}}"
+    assert entry.get("spdx") == spec["spdx"], f"licenses.json spdx mismatch for {{name}}"
+    assert entry.get("url") == spec["url"], f"licenses.json url mismatch for {{name}}"
+notice_path = pathlib.Path({ALK_NOTICE_PATH!r})
+assert notice_path.is_file(), f"missing {{notice_path}}"
+notice_text = notice_path.read_text(encoding="utf-8")
+assert "LGPL-2.1" in notice_text and "p5.js" in notice_text and "source" in notice_text.lower(), (
+    "LGPL-2.1 source offer for p5.js missing from /opt/alk/NOTICE"
+)
+PY""",
+        ),
+        (
+            "designworld-fonts-ofl",
+            f"""/opt/alk-venv/bin/python - <<'PY'
+import hashlib, json, pathlib
+
+root = pathlib.Path({DESIGNWORLD_FONTS_DIR!r})
+expected_families = json.loads({dw_families_json!r})
+expected_files = json.loads({dw_assets_json!r})
+licenses_path = root / "licenses.json"
+assert licenses_path.is_file(), f"missing {{licenses_path}}"
+manifest = json.loads(licenses_path.read_text(encoding="utf-8"))
+assert manifest.get("spdx") == "OFL-1.1", f"unexpected spdx: {{manifest.get('spdx')!r}}"
+manifest_families = manifest.get("families") or {{}}
+manifest_files = manifest.get("files") or {{}}
+assert set(manifest_families) == set(expected_families), (
+    f"families mismatch: {{sorted(manifest_families)}} != {{sorted(expected_families)}}"
+)
+for family, fspec in expected_families.items():
+    ofl_path = root / fspec["license_file"]
+    assert ofl_path.is_file() and ofl_path.stat().st_size > 0, f"missing {{ofl_path}}"
+    ofl_text = ofl_path.read_text(encoding="utf-8")
+    assert "SIL OPEN FONT LICENSE" in ofl_text.upper(), f"invalid OFL.txt for {{family}}"
+for rel, spec in expected_files.items():
+    path = root / rel
+    assert path.is_file() and path.stat().st_size > 0, f"missing or empty {{path}}"
+    actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert actual_sha == spec["sha256"], f"sha256 mismatch for {{rel}}"
+    entry = manifest_files.get(rel) or {{}}
+    assert entry.get("sha256") == actual_sha, f"licenses.json sha256 mismatch for {{rel}}"
+    assert entry.get("spdx") == "OFL-1.1", f"non-OFL spdx for {{rel}}: {{entry.get('spdx')!r}}"
+font_exts = {{".ttf", ".otf", ".woff", ".woff2"}}
+for path in sorted(root.rglob("*")):
+    if path.is_file() and path.suffix.lower() in font_exts:
+        rel = path.relative_to(root).as_posix()
+        entry = manifest_files.get(rel)
+        assert entry is not None and entry.get("spdx") == "OFL-1.1", (
+            f"undeclared or non-OFL font file under /opt/designworld-fonts: {{rel}}"
+        )
+PY""",
+        ),
+        (
+            "watercolour-render",
+            """/opt/alk-venv/bin/python - <<'PY'
+import pathlib, time
+import fi.alk.environments.watercolour as wc
+from fi.alk.environments.watercolour.render import SketchRenderer
+
+fixture = pathlib.Path(wc.__file__).parent / "fixtures" / "good_painting.js"
+assert fixture.is_file(), f"missing fixture {fixture}"
+sketch = fixture.read_text(encoding="utf-8")
+t0 = time.monotonic()
+rendered = SketchRenderer(deadline_s=90.0).render(sketch, seed=42)
+elapsed = time.monotonic() - t0
+assert rendered.png[:8] == b"\\x89PNG\\r\\n\\x1a\\n", "invalid PNG header"
+assert rendered.paint_fraction > 0.005, f"paint_fraction too low: {rendered.paint_fraction}"
+assert rendered.finished is True, f"render did not finish cleanly: errors={rendered.errors}"
+assert elapsed < 90.0, f"watercolour render exceeded 90s: {elapsed:.2f}s"
+PY""",
+        ),
+        (
+            "notebook-kernel",
+            """/opt/alk-venv/bin/python - <<'PY'
+import importlib.util, queue, time
+from jupyter_client import KernelManager
+
+assert importlib.util.find_spec("e2b_code_interpreter") is None, (
+    "forbidden nested-sandbox package e2b_code_interpreter is importable"
+)
+km = KernelManager(kernel_name="python3")
+km.start_kernel()
+kc = km.client()
+kc.start_channels()
+try:
+    kc.wait_for_ready(timeout=30)
+    msg_id = kc.execute("print(1+1)")
+    chunks = []
+    deadline = time.monotonic() + 30.0
+    got_reply = False
+    while time.monotonic() < deadline:
+        try:
+            msg = kc.get_iopub_msg(timeout=1.0)
+        except queue.Empty:
+            continue
+        if (msg.get("parent_header") or {}).get("msg_id") != msg_id:
+            continue
+        mtype = msg.get("msg_type")
+        content = msg.get("content") or {}
+        if mtype == "stream" and content.get("name") == "stdout":
+            chunks.append(str(content.get("text") or ""))
+        elif mtype == "error":
+            raise AssertionError(f"kernel execution error: {content}")
+        elif mtype == "status" and content.get("execution_state") == "idle":
+            got_reply = True
+            break
+    assert got_reply, "kernel did not return to idle"
+    output = "".join(chunks).strip()
+    assert output == "2", f"expected '2', got {output!r}"
+finally:
+    kc.stop_channels()
+    km.shutdown_kernel(now=True)
+PY""",
+        ),
+        (
+            "no-ortools-no-highspy",
+            """/opt/alk-venv/bin/python - <<'PY'
+import importlib.util
+from importlib.metadata import distributions
+
+for pkg in ("ortools", "highspy"):
+    assert importlib.util.find_spec(pkg) is None, f"forbidden seal-only package importable: {pkg}"
+installed = {
+    str(d.metadata["Name"]).lower()
+    for d in distributions()
+    if d.metadata["Name"]
+}
+present = sorted({"ortools", "highspy"} & installed)
+assert not present, f"forbidden seal-only distributions installed: {present}"
+PY""",
+        ),
+    ]
+
+
+def _verify_agent_uid_distinct(sandbox: Any) -> None:
+    """Certify svc-agent-0 (uid 2100) isolation, NoNewPrivs, and /opt/alk/template-name."""
+    probe_dir = "/tmp/alk-cert-agent-uid-probe"
+    probe_file = f"{probe_dir}/secret.txt"
+    _sandbox_command(
+        sandbox,
+        (
+            'test "$(id -u svc-agent-0)" = 2100 && '
+            f"test -f {TEMPLATE_NAME_PATH} && test ! -L {TEMPLATE_NAME_PATH} && "
+            f"test -s {TEMPLATE_NAME_PATH} && "
+            f"rm -rf {probe_dir} && install -d -m 0700 {probe_dir} && "
+            f"printf 'svc-control-secret\\n' > {probe_file} && chmod 0600 {probe_file}"
+        ),
+        label="agent-uid-distinct-setup",
+        user="svc-control",
+    )
+    try:
+        _sandbox_command(
+            sandbox,
+            (
+                'test "$(id -u)" = 2100 && '
+                f"test -s {TEMPLATE_NAME_PATH} && "
+                f"! /bin/bash -c 'cat {probe_file} >/dev/null 2>&1' && "
+                "/opt/alk-venv/bin/python -c 'from fi.alk.harness.privilege import set_no_new_privs; "
+                "set_no_new_privs(); "
+                "s = open(\"/proc/self/status\").read(); "
+                "assert next(l.split(\":\", 1)[1].strip() for l in s.splitlines() "
+                "if l.startswith(\"NoNewPrivs:\")) == \"1\"'"
+            ),
+            label="agent-uid-distinct",
+            user="svc-agent-0",
+        )
+    finally:
+        _sandbox_command(
+            sandbox,
+            f"rm -rf {probe_dir}",
+            label="agent-uid-distinct-cleanup",
+            user="svc-control",
+        )
+
+
+def _lean4_checks() -> list[tuple[str, str]]:
+    """Certification checks for the sibling Lean 4 + Mathlib + Comparator template."""
+    return [
+        (
+            "lean-toolchain-version",
+            (
+                f'test "$(tr -d "\\r\\n" < /opt/lean-env/lean-toolchain)" = "{LEAN4_TOOLCHAIN}" && '
+                f'test "$(tr -d "\\r\\n" < /workspace/lean-toolchain)" = "{LEAN4_TOOLCHAIN}" && '
+                'lean --version | grep -q "4.34.1"'
+            ),
+        ),
+        (
+            "mathlib-rev",
+            (
+                'test "$(git -C /opt/lean-env/.lake/packages/mathlib rev-parse HEAD)" = '
+                f'"{LEAN4_MATHLIB_REV}"'
+            ),
+        ),
+        (
+            "comparator-builds",
+            (
+                "command -v comparator >/dev/null && "
+                "command -v lean4export >/dev/null && "
+                "command -v landrun >/dev/null && "
+                "cd /opt/lean-env && lake env comparator --help >/dev/null"
+            ),
+        ),
+        (
+            "no-oai-reference-proofs",
+            (
+                "test ! -e /opt/openai-math/OAI && "
+                "! find /opt/openai-math -maxdepth 3 -iname 'OAI' | grep -q . && "
+                "test -d /opt/openai-math/challenges && "
+                f"test -f {TEMPLATE_NAME_PATH} && "
+                f"test ! -L {TEMPLATE_NAME_PATH} && "
+                f'test "$(tr -d "\\r\\n" < {TEMPLATE_NAME_PATH})" = "{DEFAULT_LEAN4_TEMPLATE_IDENTITY}"'
+            ),
+        ),
+    ]
+
+
+def certify_lean4_template(
+    *,
+    reference: str,
+    api_key: str,
+    ttl_seconds: int,
+    required_disk_gb: int = DEFAULT_DISK_GB,
+    required_free_disk_gb: int = DEFAULT_REQUIRED_FREE_DISK_GB,
+) -> CertificationResult:
+    from e2b import Sandbox
+
+    del required_disk_gb, required_free_disk_gb
+    sandbox = Sandbox.create(
+        template=reference,
+        timeout=ttl_seconds,
+        secure=True,
+        allow_internet_access=False,
+        api_key=api_key,
+        request_timeout=300,
+    )
+    checks: list[str] = []
+    try:
+        for label, command in _lean4_checks():
+            _sandbox_command(sandbox, command, label=label, user="root", timeout=180)
+            checks.append(label)
+        sandbox_id = str(sandbox.sandbox_id)
+    finally:
+        sandbox.kill()
+
+    time.sleep(2)
+    paginator = Sandbox.list(api_key=api_key, limit=100)
+    active_ids = {str(item.sandbox_id) for item in paginator.next_items()}
+    if sandbox_id in active_ids:
+        raise RuntimeError(
+            f"certification sandbox {sandbox_id} still exists after kill"
+        )
+    print(f"CERTIFIED cleanup sandbox={sandbox_id}")
+    checks.append("cleanup")
+    return CertificationResult(
+        sandbox_id=sandbox_id,
+        disk_gb=0,
+        checks=tuple(checks),
+        free_disk_kib=0,
+    )
+
+
+def _verify_disk_free(
+    sandbox: Any,
+    *,
+    required_free_disk_gb: int = DEFAULT_REQUIRED_FREE_DISK_GB,
+) -> int:
+    """Verify /work has at least required_free_disk_gb GiB of AVAILABLE free space (df -Pk col 4)."""
+    free_path = "/tmp/futureagi-certification-disk-free-kib"
+    _sandbox_command(
+        sandbox,
+        f"df -Pk /work | awk 'NR == 2 {{print $4}}' > {free_path}",
+        label="disk-free",
+    )
+    free_output = sandbox.files.read(free_path, user="svc-control")
+    if isinstance(free_output, (bytes, bytearray)):
+        free_text = free_output.decode("utf-8")
+    else:
+        free_text = str(free_output)
+    free_kib = int(free_text.strip())
+    required_kib = required_free_disk_gb * 1024 * 1024
+    free_gb = free_kib // (1024 * 1024)
+    if free_kib < required_kib:
+        raise RuntimeError(
+            f"certification failed [disk-free]: {free_kib} KiB ({free_gb} GiB) available "
+            f"in /work, {required_kib} KiB ({required_free_disk_gb} GiB) required"
+        )
+    print(f"CERTIFIED disk-free {free_gb} GiB available ({free_kib} KiB)")
+    return free_kib
+
+
 def certify_template(
     *,
     reference: str,
@@ -707,6 +1598,8 @@ def certify_template(
     api_key: str,
     ttl_seconds: int,
     required_disk_gb: int,
+    expected_build_id: str,
+    required_free_disk_gb: int = DEFAULT_REQUIRED_FREE_DISK_GB,
     compose_profile: bool = False,
 ) -> CertificationResult:
     from e2b import Sandbox
@@ -768,6 +1661,9 @@ def certify_template(
         for label, command in _base_checks(catalog, compose_profile=compose_profile):
             _sandbox_command(sandbox, command, label=label, user=_base_check_user(label))
             checks.append(label)
+        _verify_build_id_matches(sandbox, expected_build_id)
+        checks.append("build-id-matches")
+        checks.extend(_verify_cli_harnesses(sandbox))
         _sandbox_command(
             sandbox,
             (
@@ -781,6 +1677,8 @@ def certify_template(
             user="svc-agent",
         )
         checks.append("svc-agent-no-new-privs")
+        _verify_agent_uid_distinct(sandbox)
+        checks.append("agent-uid-distinct")
         _sandbox_command(
             sandbox,
             (
@@ -833,6 +1731,10 @@ def certify_template(
                 f"{required_disk_gb} GiB required"
             )
         checks.append("disk-capacity")
+        free_disk_kib = _verify_disk_free(
+            sandbox, required_free_disk_gb=required_free_disk_gb
+        )
+        checks.append("disk-free")
         sandbox_id = str(sandbox.sandbox_id)
     finally:
         sandbox.kill()
@@ -850,21 +1752,26 @@ def certify_template(
         sandbox_id=sandbox_id,
         disk_gb=disk_gb,
         checks=tuple(checks),
+        free_disk_kib=free_disk_kib,
     )
 
 
 def certify_template_with_retries(
     *,
     attempts: int,
+    profile: str = PROFILE_HOSTED,
     **kwargs: Any,
 ) -> CertificationResult:
     from e2b import TimeoutException
 
     if attempts < 1:
         raise SystemExit("--certification-attempts must be at least 1")
+    certifier = (
+        certify_lean4_template if profile == PROFILE_LEAN4 else certify_template
+    )
     for attempt in range(1, attempts + 1):
         try:
-            return certify_template(**kwargs)
+            return certifier(**kwargs)
         except TimeoutException:
             if attempt == attempts:
                 raise
@@ -881,10 +1788,23 @@ def certify_template_with_retries(
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--profile",
+        choices=SUPPORTED_PROFILES,
+        default=PROFILE_HOSTED,
+        help=(
+            "Template profile to build/certify: 'hosted' (Dockerfile.hosted) or "
+            "'lean4' (docker/Dockerfile.lean4)"
+        ),
+    )
     parser.add_argument("--env-file", type=Path)
     parser.add_argument(
         "--image-repository",
-        default=os.environ.get("ALK_E2B_IMAGE_REPOSITORY", DEFAULT_IMAGE_REPOSITORY),
+        default=None,
+        help=(
+            "Docker image repository (defaults to ALK_E2B_IMAGE_REPOSITORY / "
+            f"{DEFAULT_IMAGE_REPOSITORY} for hosted, {DEFAULT_LEAN4_IMAGE_REPOSITORY} for lean4)"
+        ),
     )
     parser.add_argument("--image-tag")
     parser.add_argument(
@@ -896,9 +1816,20 @@ def _parser() -> argparse.ArgumentParser:
         help="Existing immutable template-name:build-id; skips E2B template build",
     )
     parser.add_argument(
+        "--expected-build-id",
+        help=(
+            "Exact /opt/alk/build-id value required during certification "
+            "(required with --image-reference or --template-reference; defaults to "
+            "the built image revision when building from this checkout)"
+        ),
+    )
+    parser.add_argument(
         "--template-name",
         default=None,
-        help="E2B template name (defaults to E2B_TEMPLATE_NAME / alk-hosted-production)",
+        help=(
+            "E2B template name (defaults to E2B_TEMPLATE_NAME / "
+            f"{DEFAULT_TEMPLATE_NAME} for hosted, {DEFAULT_LEAN4_TEMPLATE_NAME} for lean4)"
+        ),
     )
     parser.add_argument(
         "--template-alias", default=os.environ.get("E2B_TEMPLATE_ALIAS")
@@ -906,6 +1837,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--cpu-count", type=int, default=DEFAULT_CPU_COUNT)
     parser.add_argument("--memory-mb", type=int, default=DEFAULT_MEMORY_MB)
     parser.add_argument("--required-disk-gb", type=int, default=DEFAULT_DISK_GB)
+    parser.add_argument(
+        "--required-free-disk-gb",
+        type=int,
+        default=DEFAULT_REQUIRED_FREE_DISK_GB,
+    )
     parser.add_argument(
         "--certification-ttl-seconds",
         type=int,
@@ -925,35 +1861,66 @@ def _parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = _parser().parse_args()
+    profile = args.profile
     repo = Path(__file__).resolve().parent.parent
-    dockerfile = repo / "Dockerfile.hosted"
+    dockerfile = _dockerfile_for_profile(repo, profile)
     catalog_path = repo / "hosted-snapshot" / "catalog.json"
     if not dockerfile.is_file():
         raise SystemExit(f"missing {dockerfile}")
-    template_name_arg = args.template_name or os.environ.get(
-        "E2B_TEMPLATE_NAME", DEFAULT_TEMPLATE_NAME
-    )
-    catalog = _load_catalog(catalog_path)
+    if profile == PROFILE_LEAN4:
+        image_repository = args.image_repository or os.environ.get(
+            "ALK_E2B_LEAN4_IMAGE_REPOSITORY", DEFAULT_LEAN4_IMAGE_REPOSITORY
+        )
+        template_name_arg = args.template_name or os.environ.get(
+            "E2B_LEAN4_TEMPLATE_NAME", DEFAULT_LEAN4_TEMPLATE_NAME
+        )
+        catalog: dict[str, Any] = {}
+    else:
+        image_repository = args.image_repository or os.environ.get(
+            "ALK_E2B_IMAGE_REPOSITORY", DEFAULT_IMAGE_REPOSITORY
+        )
+        template_name_arg = args.template_name or os.environ.get(
+            "E2B_TEMPLATE_NAME", DEFAULT_TEMPLATE_NAME
+        )
+        catalog = _load_catalog(catalog_path)
     if args.env_file:
         _load_selected_env(args.env_file.expanduser().resolve())
     source_revision = _git(repo, "rev-parse", "HEAD")
     dirty = _assert_clean_checkout(repo, allow_dirty=args.allow_dirty)
     # Set only when this run builds the image: a given image or template keeps its own.
     image_revision: str | None = None
+    expected_build_id = (
+        (args.expected_build_id or "").strip() or _image_revision(source_revision, dirty=dirty)
+        if profile == PROFILE_LEAN4
+        else _resolve_expected_build_id(
+            expected_build_id=args.expected_build_id,
+            image_reference=args.image_reference,
+            template_reference=args.template_reference,
+            default_build_id=_image_revision(source_revision, dirty=dirty),
+        )
+    )
     image_tag = args.image_tag or source_revision
+    template_identity = _template_identity_for_profile(profile)
 
+    print(f"E2B_TEMPLATE_PROFILE={profile}")
+    print(f"ALK_TEMPLATE_IDENTITY={template_identity}")
     print(f"ALK_SOURCE_REVISION={source_revision}")
+    print(f"EXPECTED_BUILD_ID={expected_build_id}")
     print(f"DOCKERFILE={dockerfile}")
-    print(f"CATALOG={catalog_path}")
-    print(f"IMAGE_REPOSITORY={args.image_repository}")
+    if profile == PROFILE_HOSTED:
+        print(f"CATALOG={catalog_path}")
+    print(f"IMAGE_REPOSITORY={image_repository}")
     print(f"IMAGE_TAG={image_tag}")
     print(f"E2B_TEMPLATE_NAME={template_name_arg}")
     print(f"E2B_CPU_COUNT={args.cpu_count}")
     print(f"E2B_MEMORY_MB={args.memory_mb}")
     print(f"REQUIRED_DISK_GB={args.required_disk_gb}")
+    print(f"REQUIRED_FREE_DISK_GB={args.required_free_disk_gb}")
 
     if args.dry_run:
-        print("DRY_RUN ok: validated checkout, Dockerfile, catalog, and release inputs")
+        print(
+            f"DRY_RUN ok: validated checkout, Dockerfile ({profile}), and release inputs"
+        )
         return 0
 
     api_key = os.environ.get("E2B_API_KEY", "").strip()
@@ -976,10 +1943,11 @@ def main() -> int:
         image_revision = _image_revision(source_revision, dirty=dirty)
         image = build_and_push_image(
             repo=repo,
-            repository=args.image_repository,
+            repository=image_repository,
             image_tag=image_tag,
             source_revision=image_revision,
             no_cache=args.no_cache,
+            profile=profile,
         )
         image_reference = image.reference
         image_tag_value = image.tag
@@ -1010,25 +1978,48 @@ def main() -> int:
             image_revision=image_revision,
             api_key=api_key,
             skip_cache=args.no_cache,
+            profile=profile,
         )
         template_name = build.name
         template_build_id = build.build_id
         template_alias = build.alias
-    certification = certify_template_with_retries(
-        attempts=args.certification_attempts,
-        reference=template_reference,
-        catalog=catalog,
-        catalog_path=catalog_path,
-        api_key=api_key,
-        ttl_seconds=args.certification_ttl_seconds,
-        required_disk_gb=args.required_disk_gb,
-    )
+    if profile == PROFILE_LEAN4:
+        certification = certify_template_with_retries(
+            attempts=args.certification_attempts,
+            profile=PROFILE_LEAN4,
+            reference=template_reference,
+            api_key=api_key,
+            ttl_seconds=args.certification_ttl_seconds,
+            required_disk_gb=args.required_disk_gb,
+            required_free_disk_gb=args.required_free_disk_gb,
+        )
+    else:
+        certification = certify_template_with_retries(
+            attempts=args.certification_attempts,
+            profile=PROFILE_HOSTED,
+            reference=template_reference,
+            catalog=catalog,
+            catalog_path=catalog_path,
+            api_key=api_key,
+            ttl_seconds=args.certification_ttl_seconds,
+            required_disk_gb=args.required_disk_gb,
+            expected_build_id=expected_build_id,
+            required_free_disk_gb=args.required_free_disk_gb,
+        )
 
-    output = args.output or repo / "dist" / f"e2b-template-{source_revision}.json"
+    default_output_name = (
+        f"e2b-template-{profile}-{source_revision}.json"
+        if profile != PROFILE_HOSTED
+        else f"e2b-template-{source_revision}.json"
+    )
+    output = args.output or repo / "dist" / default_output_name
     output.parent.mkdir(parents=True, exist_ok=True)
     release = {
         "schema_version": "futureagi.e2b-template-release.v1",
+        "profile": profile,
+        "template_identity": template_identity,
         "alk_source_revision": source_revision,
+        "expected_build_id": expected_build_id,
         "image_tag": image_tag_value,
         "image_digest": image_digest,
         "image_reference": image_reference,
@@ -1039,7 +2030,12 @@ def main() -> int:
         "cpu_count": args.cpu_count,
         "memory_mb": args.memory_mb,
         "verified_disk_gb": certification.disk_gb,
-        "catalog_sha256": hashlib.sha256(catalog_path.read_bytes()).hexdigest(),
+        "verified_free_disk_kib": certification.free_disk_kib,
+        "catalog_sha256": (
+            hashlib.sha256(catalog_path.read_bytes()).hexdigest()
+            if profile == PROFILE_HOSTED
+            else ""
+        ),
         "certification_checks": list(certification.checks),
         "certification_sandbox_id": certification.sandbox_id,
     }

@@ -156,7 +156,7 @@ def test_local_run_preserves_scenario_errors_and_evidence(
     ))
     monkeypatch.setattr(local, "_make_local_seed_files_readable", lambda _: None)
     monkeypatch.setattr(local, "WorldPool", Pool)
-    monkeypatch.setattr(local, "load_scenarios", lambda _: [])
+    monkeypatch.setattr(local, "load_scenarios", lambda _, *, defer_execution: [])
     monkeypatch.setattr(local, "_default_build_call_runner", lambda *args: None)
     monkeypatch.setattr(local, "HostedScheduler", Scheduler)
 

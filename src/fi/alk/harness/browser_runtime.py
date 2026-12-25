@@ -644,6 +644,24 @@ def _world_desktop_environment(
             desktop_first_page = canonical_site_url(cfg.first_page, host_aliases)
         elif routes:
             desktop_first_page = f"http://{next(iter(routes))}/"
+        design_w = int(getattr(cfg.desktop, "design_width", 1080) or 1080)
+        design_h = int(getattr(cfg.desktop, "design_height", 1080) or 1080)
+        ctx_doc = getattr(context, "document_spec", None)
+        if not isinstance(ctx_doc, Mapping):
+            ctx_task = getattr(context, "surface_task", None)
+            ctx_doc = (
+                ctx_task.get("document")
+                if isinstance(ctx_task, Mapping)
+                else getattr(ctx_task, "document", None)
+            )
+        if isinstance(ctx_doc, Mapping):
+            dw = ctx_doc.get("width")
+            dh = ctx_doc.get("height")
+            if isinstance(dw, int) and not isinstance(dw, bool) and dw > 0:
+                design_w = dw
+            if isinstance(dh, int) and not isinstance(dh, bool) and dh > 0:
+                design_h = dh
+
         desktop = DesktopSession(
             world_dir,
             width=cfg.desktop.width,
@@ -655,6 +673,9 @@ def _world_desktop_environment(
             start_browser=needs_desktop_browser,
             first_page=desktop_first_page,
             spki_pin=site_tls.spki_pin,
+            app=cfg.desktop.app,
+            design_width=design_w,
+            design_height=design_h,
             egress_proxy=proxy,
             uid=uid,
             gid=gid,

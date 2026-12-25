@@ -128,6 +128,7 @@ class ScannerConfig:
     secrets: bool = True
     urls: bool = False  # Disabled by default (can be noisy)
     invisible_chars: bool = False  # Disabled by default
+    encoded_payload: bool = False  # Disabled by default
     language: Optional[LanguageConfig] = None
     topics: Optional[TopicConfig] = None
 
@@ -144,6 +145,7 @@ class ScannerConfig:
     code_injection_threshold: float = 0.7
     secrets_threshold: float = 0.7
     urls_threshold: float = 0.7
+    encoded_payload_threshold: float = 0.6
 
 
 @dataclass
@@ -156,9 +158,12 @@ class GuardrailsConfig:
         rails: Types of rails to enable
         aggregation: How to combine results from multiple models
         categories: Per-category configuration
-        timeout_ms: Timeout for each model in milliseconds
+        timeout_ms: Milliseconds per sequential model, or per parallel batch
         parallel: Whether to run models in parallel
-        max_workers: Maximum parallel workers
+        max_workers: Maximum parallel workers per screening call; also the number
+            of calls to one model still running past their timeout that a
+            Guardrails instance tolerates before refusing new sync calls to that
+            model (other models are unaffected)
         fail_open: If True, allow content when guardrails fail
         fallback_model: Model to use if primary fails
     """

@@ -1969,3 +1969,1014 @@ def test_tools_left_off_the_door_for_sharing_a_callable_are_not_planned_onto_a_s
     offered = {tool for mapped in servers.values() for tool in mapped.values()}
     assert "slack_post_message" in offered
     assert not offered & {"describe_schema", "run_sql"}
+
+
+def _serve_in_process_door(monkeypatch, faults=()):
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    door, log = _door(faults)
+    monkeypatch.setattr(in_process_door, "_DOOR", door)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), in_process_door.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{server.server_port}", log
+
+
+def test_js_in_process_door_records_async_and_sync_tool_calls_live(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        tools_js = tmp_path / "tools.cjs"
+        tools_js.write_text(
+            "async function issueRefund(args) {\n"
+            "  return { refund_id: 'RF-' + args.order_id, amount: args.amount };\n"
+            "}\n"
+            "function lookupOrder(args) {\n"
+            "  return { order_id: args.order_id, status: 'paid' };\n"
+            "}\n"
+            "function* streamSteps() { yield 'a'; yield 'b'; }\n"
+            "module.exports = { issueRefund, lookupOrder, streamSteps };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const tools = require('./tools.cjs');\n"
+            "(async () => {\n"
+            "  const r1 = await tools.issueRefund({ order_id: '1043', amount: 42 });\n"
+            "  const r2 = tools.lookupOrder({ order_id: '1043' });\n"
+            "  const streamed = Array.from(tools.streamSteps());\n"
+            "  const wrapped = Boolean(tools.issueRefund.__alk_world_door__);\n"
+            "  process.stdout.write(JSON.stringify({ r1, r2, streamed, wrapped }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        mark = tmp_path / "door.mark"
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [
+                {"module": str(tools_js), "export": "issueRefund", "tool": "issue_refund"},
+                {"module": str(tools_js), "export": "lookupOrder", "tool": "lookup_order"},
+                {"module": str(tools_js), "export": "streamSteps", "tool": "stream_steps"},
+            ],
+            door_url=door_url,
+            mark_path=mark,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["r1"] == {"refund_id": "RF-1043", "amount": 42}
+        assert out["r2"] == {"order_id": "1043", "status": "paid"}
+        assert out["streamed"] == ["a", "b"]
+        assert out["wrapped"] is True
+        assert mark.is_file()
+
+        rows = log.rows()
+        assert [(r["name"], r["outcome"], r["result"], r["actor_id"]) for r in rows] == [
+            ("issue_refund", "committed", {"refund_id": "RF-1043", "amount": 42}, "agent"),
+            ("lookup_order", "committed", {"order_id": "1043", "status": "paid"}, "agent"),
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_enforces_faults_lost_answers_and_errors_live(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    faults = [
+        {"action": "issue_refund", "mode": "unavailable", "on_call": 1},
+        {
+            "action": "issue_refund",
+            "mode": "timeout_after_commit",
+            "on_call": 2,
+            "delay_seconds": 0,
+        },
+    ]
+    server, door_url, log = _serve_in_process_door(monkeypatch, faults=faults)
+    try:
+        tools_js = tmp_path / "tools.cjs"
+        tools_js.write_text(
+            "let calls = 0;\n"
+            "async function issueRefund(args) {\n"
+            "  calls += 1;\n"
+            "  if (args.fail) throw new Error('card declined');\n"
+            "  return { refund_id: 'RF-' + calls };\n"
+            "}\n"
+            "module.exports = { issueRefund, getCalls: () => calls };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const tools = require('./tools.cjs');\n"
+            "(async () => {\n"
+            "  const errs = [];\n"
+            "  for (const args of [{ order: 1 }, { order: 2 }, { order: 3, fail: true }]) {\n"
+            "    try {\n"
+            "      await tools.issueRefund(args);\n"
+            "      errs.push('ok');\n"
+            "    } catch (e) {\n"
+            "      errs.push(e.name + ':' + e.message);\n"
+            "    }\n"
+            "  }\n"
+            "  process.stdout.write(JSON.stringify({ errs, calls: tools.getCalls() }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [{"module": str(tools_js), "export": "issueRefund", "tool": "issue_refund"}],
+            door_url=door_url,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        # Call 1 held (unavailable) never ran; call 2 ran then timed out; call 3 threw.
+        assert out["calls"] == 2
+        assert out["errs"][0].startswith("ToolUnavailable:")
+        assert out["errs"][1].startswith("ToolTimedOut:")
+        assert "card declined" in out["errs"][2]
+
+        rows = log.rows()
+        assert len(rows) == 3
+        assert rows[0]["outcome"] == "faulted"
+        assert (rows[1]["outcome"], rows[1]["error"]) == ("committed", "response_lost")
+        assert (rows[2]["outcome"], rows[2]["error"]) == (
+            "refused",
+            "Error: card declined",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_handles_getter_only_frozen_exports_route_refusal_and_fail_closed(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import (
+        JS_DOOR_FAIL_CLOSED_ENV,
+        write_js_door_preload,
+    )
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        # 1. Non-configurable getter-only exports (exact esbuild/tsup __export & tsc shape)
+        #    -> wrapped via replacement object + Module._cache update, both bindings recorded.
+        getter_mod = tmp_path / "esbuild_tools.cjs"
+        getter_mod.write_text(
+            "function doRefund(a) { return { ok: true, id: a.id }; }\n"
+            "function lookupOrder(a) { return { found: a.id }; }\n"
+            "Object.defineProperty(module.exports, '__esModule', { value: true });\n"
+            "Object.defineProperty(module.exports, 'doRefund', {\n"
+            "  enumerable: true,\n"
+            "  get: () => doRefund,\n"
+            "});\n"
+            "Object.defineProperty(module.exports, 'lookupOrder', {\n"
+            "  enumerable: true,\n"
+            "  get: () => lookupOrder,\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        # 2. Frozen module.exports -> also wrapped via replacement object + cache update.
+        frozen_mod = tmp_path / "frozen_tools.cjs"
+        frozen_mod.write_text(
+            "module.exports = Object.freeze({ lockedOp: (a) => ({ kept: a.x }) });\n",
+            encoding="utf-8",
+        )
+        # 2b. Frozen callable export (function with bound property) -> clone preserves
+        #     callability, name/length, sibling properties, and wraps bound property.
+        frozen_fn_mod = tmp_path / "frozen_fn_tools.cjs"
+        frozen_fn_mod.write_text(
+            "function api(x) { return { base: x }; }\n"
+            "module.exports = Object.freeze(\n"
+            "  Object.assign(api, { op: (a) => ({ keptFn: a.n }), label: 'v1' })\n"
+            ");\n",
+            encoding="utf-8",
+        )
+        agent_normal = tmp_path / "agent_normal.cjs"
+        agent_normal.write_text(
+            "const g1 = require('./esbuild_tools.cjs');\n"
+            "const g2 = require('./esbuild_tools.cjs');\n"
+            "const f1 = require('./frozen_tools.cjs');\n"
+            "const f2 = require('./frozen_tools.cjs');\n"
+            "const c1 = require('./frozen_fn_tools.cjs');\n"
+            "const c2 = require('./frozen_fn_tools.cjs');\n"
+            "const r1 = g1.doRefund({ id: 'G1' });\n"
+            "const r2 = g2.lookupOrder({ id: 'G2' });\n"
+            "const r3 = f1.lockedOp({ x: 9 });\n"
+            "const r4 = c1(5);\n"
+            "const r5 = c1.op({ n: 7 });\n"
+            "process.stdout.write(JSON.stringify({\n"
+            "  r1, r2, r3, r4, r5,\n"
+            "  sameGetter: g1 === g2,\n"
+            "  sameFrozen: f1 === f2,\n"
+            "  sameFrozenFn: c1 === c2,\n"
+            "  frozenFnName: c1.name,\n"
+            "  frozenFnLength: c1.length,\n"
+            "  frozenFnLabel: c1.label,\n"
+            "  esModule: g1.__esModule,\n"
+            "  unreached: Array.from(globalThis.__alk_world_door_unreached__),\n"
+            "}));\n",
+            encoding="utf-8",
+        )
+        mark_normal = tmp_path / "normal.mark"
+        env_normal = write_js_door_preload(
+            tmp_path / "preload with spaces",
+            [
+                {"module": str(getter_mod), "export": "doRefund", "tool": "do_refund"},
+                {"module": str(getter_mod), "export": "lookupOrder", "tool": "lookup_order"},
+                {"module": str(frozen_mod), "export": "lockedOp", "tool": "locked_op"},
+                {"module": str(frozen_mod), "export": "missingExport", "tool": "missing_op"},
+                {"module": str(frozen_fn_mod), "export": "op", "tool": "frozen_fn_op"},
+            ],
+            door_url=door_url,
+            mark_path=mark_normal,
+        )
+        assert "ALK_WORLD_DOOR_ROUTE" not in env_normal
+        assert JS_DOOR_FAIL_CLOSED_ENV not in env_normal
+        proc = subprocess.run(
+            [node, str(agent_normal)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_normal},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["r1"] == {"ok": True, "id": "G1"}
+        assert out["r2"] == {"found": "G2"}
+        assert out["r3"] == {"kept": 9}
+        assert out["r4"] == {"base": 5}
+        assert out["r5"] == {"keptFn": 7}
+        assert out["sameGetter"] is True
+        assert out["sameFrozen"] is True
+        assert out["sameFrozenFn"] is True
+        assert out["frozenFnName"] == "api"
+        assert out["frozenFnLength"] == 1
+        assert out["frozenFnLabel"] == "v1"
+        assert out["esModule"] is True
+        assert out["unreached"] == ["missing_op"]
+        assert mark_normal.is_file()
+        assert [r["name"] for r in log.rows()] == [
+            "do_refund",
+            "lookup_order",
+            "locked_op",
+            "frozen_fn_op",
+        ]
+
+        # 3. Fail-closed mode (dedicated ALK_WORLD_DOOR_JS_FAIL_CLOSED env var) refuses
+        #    a mistyped/missing export and does NOT write the mark file even when an
+        #    earlier binding on the same module succeeded.
+        agent_missing = tmp_path / "agent_missing.cjs"
+        agent_missing.write_text("require('./frozen_tools.cjs');\n", encoding="utf-8")
+        mark_fc = tmp_path / "fail_closed.mark"
+        env_fc = write_js_door_preload(
+            tmp_path / "preload fail closed",
+            [
+                {"module": str(frozen_mod), "export": "lockedOp", "tool": "locked_op"},
+                {"module": str(frozen_mod), "export": "mistypedName", "tool": "mistyped_op"},
+            ],
+            door_url=door_url,
+            mark_path=mark_fc,
+            fail_closed=True,
+        )
+        assert env_fc.get(JS_DOOR_FAIL_CLOSED_ENV) == "1"
+        assert "ALK_WORLD_DOOR_ROUTE" not in env_fc
+        proc_fc = subprocess.run(
+            [node, str(agent_missing)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_fc},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc_fc.returncode != 0
+        assert "ToolUnavailable" in proc_fc.stderr
+        assert not mark_fc.exists()
+
+        # 4. ALK_WORLD_DOOR_ROUTE=mcp is refused immediately (even with empty bindings)
+        #    and never writes the mark file.
+        mark_route = tmp_path / "route.mark"
+        env_empty = write_js_door_preload(
+            tmp_path / "preload route",
+            [],
+            door_url=door_url,
+            mark_path=mark_route,
+        )
+        proc_route = subprocess.run(
+            [node, "-e", "process.stdout.write('should-not-run')"],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_empty, "ALK_WORLD_DOOR_ROUTE": "mcp"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc_route.returncode != 0
+        assert "ALK_WORLD_DOOR_ROUTE" in proc_route.stderr
+        assert proc_route.stdout == ""
+        assert not mark_route.exists()
+
+        # 5. Empty bindings or empty door_url never write the mark file.
+        mark_empty = tmp_path / "empty.mark"
+        env_no_bindings = write_js_door_preload(
+            tmp_path / "preload empty",
+            [],
+            door_url=door_url,
+            mark_path=mark_empty,
+        )
+        proc_empty = subprocess.run(
+            [node, "-e", "process.stdout.write('ok')"],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_no_bindings},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc_empty.returncode == 0, proc_empty.stderr
+        assert not mark_empty.exists()
+
+        mark_no_url = tmp_path / "no_url.mark"
+        env_no_url = write_js_door_preload(
+            tmp_path / "preload no url",
+            [{"module": str(frozen_mod), "export": "lockedOp", "tool": "locked_op"}],
+            door_url="",
+            mark_path=mark_no_url,
+        )
+        proc_no_url = subprocess.run(
+            [node, str(agent_missing)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_no_url},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc_no_url.returncode == 0, proc_no_url.stderr
+        assert not mark_no_url.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_preserves_node_options_thenable_dotted_direct_and_metadata(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    monkeypatch.setenv("NODE_OPTIONS", "--no-warnings")
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        # Dotted export + dual sync/thenable fn + transpiled async fn + class export + metadata
+        mod_a = tmp_path / "mod_a.cjs"
+        mod_a.write_text(
+            "const __awaiter = (thisArg, _args, _P, gen) => new Promise((resolve, reject) => {\n"
+            "  const g = gen.call(thisArg);\n"
+            "  const step = (v) => {\n"
+            "    try { const r = g.next(v); r.done ? resolve(r.value) : Promise.resolve(r.value).then(step, reject); }\n"
+            "    catch (e) { reject(e); }\n"
+            "  };\n"
+            "  step();\n"
+            "});\n"
+            "class Client { constructor(id) { this.id = id; } }\n"
+            "function thenableTool(client, tag) {\n"
+            "  if (tag === 'sync') return 77;\n"
+            "  return Promise.resolve({ tag, seen: client.id });\n"
+            "}\n"
+            "thenableTool.description = 'Handles refunds';\n"
+            "thenableTool.schema = { type: 'object' };\n"
+            "function transpiledAsyncTool(orderId) {\n"
+            "  return __awaiter(this, void 0, void 0, function* () {\n"
+            "    return { orderId, mode: 'transpiled' };\n"
+            "  });\n"
+            "}\n"
+            "function _asyncToGenerator(fn) {\n"
+            "  return function () {\n"
+            "    const g = fn.apply(this, arguments);\n"
+            "    return new Promise((resolve, reject) => {\n"
+            "      const step = (v) => {\n"
+            "        try { const r = g.next(v); r.done ? resolve(r.value) : Promise.resolve(r.value).then(step, reject); }\n"
+            "        catch (e) { reject(e); }\n"
+            "      };\n"
+            "      step();\n"
+            "    });\n"
+            "  };\n"
+            "}\n"
+            "function babelAsyncTool({ code }) {\n"
+            "  return _asyncToGenerator(function* () {\n"
+            "    return { code, mode: 'babel' };\n"
+            "  }).apply(this, arguments);\n"
+            "}\n"
+            "function countTools(ids) {\n"
+            "  ids.forEach((id) => __awaiter(this, void 0, void 0, function* () { return id; }));\n"
+            "  return ids.length;\n"
+            "}\n"
+            "function syncWithAsyncDefault(\n"
+            "  cb = () => { return __awaiter(this, void 0, void 0, function* () { return 0; }); }\n"
+            ") {\n"
+            "  return typeof cb === 'function' ? 41 : 0;\n"
+            "}\n"
+            "module.exports = {\n"
+            "  Client,\n"
+            "  api: {\n"
+            "    nested: {\n"
+            "      thenableTool,\n"
+            "      transpiledAsyncTool,\n"
+            "      babelAsyncTool,\n"
+            "      countTools,\n"
+            "      syncWithAsyncDefault,\n"
+            "    },\n"
+            "  },\n"
+            "};\n",
+            encoding="utf-8",
+        )
+        # Direct function export (module.exports = fn)
+        mod_direct = tmp_path / "direct_tool.cjs"
+        mod_direct.write_text(
+            "module.exports = function directAction(x) { return { doubled: x * 2 }; };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const cp = require('node:child_process');\n"
+            "const a = require('./mod_a.cjs');\n"
+            "const d1 = require('./direct_tool.cjs');\n"
+            "const d2 = require('./direct_tool.cjs');\n"
+            "(async () => {\n"
+            "  const c = new a.Client('c-1');\n"
+            "  const r1 = await a.api.nested.thenableTool(c, 'first');\n"
+            "  const r2Sync = a.api.nested.thenableTool(c, 'sync');\n"
+            "  const r3 = d2(21);\n"
+            "  let spawnCount = 0;\n"
+            "  const origSpawnSync = cp.spawnSync;\n"
+            "  cp.spawnSync = (...args) => { spawnCount += 1; return origSpawnSync.apply(cp, args); };\n"
+            "  const r4 = await a.api.nested.transpiledAsyncTool('ORD-9');\n"
+            "  const r5 = await a.api.nested.babelAsyncTool({ code: 'B-1' });\n"
+            "  cp.spawnSync = origSpawnSync;\n"
+            "  const countPlusOne = a.api.nested.countTools(['a', 'b']) + 1;\n"
+            "  const syncDefaultVal = a.api.nested.syncWithAsyncDefault();\n"
+            "  process.stdout.write(JSON.stringify({\n"
+            "    r1, r2Sync, r2SyncType: typeof r2Sync, r3, r4, r5,\n"
+            "    countPlusOne, countType: typeof countPlusOne,\n"
+            "    syncDefaultVal, syncDefaultType: typeof syncDefaultVal,\n"
+            "    transpiledSpawnCount: spawnCount,\n"
+            "    sameDirect: d1 === d2,\n"
+            "    classWrapped: Boolean(a.Client.__alk_world_door__),\n"
+            "    fnName: a.api.nested.thenableTool.name,\n"
+            "    fnLength: a.api.nested.thenableTool.length,\n"
+            "    fnDesc: a.api.nested.thenableTool.description,\n"
+            "    fnSchema: a.api.nested.thenableTool.schema,\n"
+            "  }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        mark_unused = tmp_path / "unused.mark"
+        env_unused = write_js_door_preload(
+            tmp_path / "preload dir",
+            [{"module": str(mod_a), "export": "api.nested.thenableTool", "tool": "thenable_tool"}],
+            door_url=door_url,
+            mark_path=mark_unused,
+        )
+        assert "--no-warnings" in env_unused["NODE_OPTIONS"]
+        assert '--require="' in env_unused["NODE_OPTIONS"]
+        # Mark must NOT be written when bound module is never loaded.
+        noop = subprocess.run(
+            [node, "-e", "process.stdout.write('ok')"],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_unused},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert noop.returncode == 0, noop.stderr
+        assert not mark_unused.exists()
+
+        env_full = write_js_door_preload(
+            tmp_path / "preload dir",
+            [
+                {"module": str(mod_a), "export": "api.nested.thenableTool", "tool": "thenable_tool"},
+                {
+                    "module": str(mod_a),
+                    "export": "api.nested.transpiledAsyncTool",
+                    "tool": "transpiled_async_tool",
+                },
+                {
+                    "module": str(mod_a),
+                    "export": "api.nested.babelAsyncTool",
+                    "tool": "babel_async_tool",
+                },
+                {
+                    "module": str(mod_a),
+                    "export": "api.nested.countTools",
+                    "tool": "count_tools",
+                },
+                {
+                    "module": str(mod_a),
+                    "export": "api.nested.syncWithAsyncDefault",
+                    "tool": "sync_with_async_default",
+                },
+                {"module": str(mod_a), "export": "Client", "tool": "client_ctor"},
+                {"module": str(mod_direct), "export": "", "tool": "direct_action"},
+            ],
+            door_url=door_url,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_full},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["r1"] == {"tag": "first", "seen": "c-1"}
+        # Second call returns a plain sync number (not latched to Promise).
+        assert out["r2Sync"] == 77
+        assert out["r2SyncType"] == "number"
+        assert out["r3"] == {"doubled": 42}
+        assert out["r4"] == {"orderId": "ORD-9", "mode": "transpiled"}
+        assert out["r5"] == {"code": "B-1", "mode": "babel"}
+        # Sync functions with nested transpiled async callbacks/defaults stay sync.
+        assert out["countPlusOne"] == 3
+        assert out["countType"] == "number"
+        assert out["syncDefaultVal"] == 41
+        assert out["syncDefaultType"] == "number"
+        # Top-level transpiled async (__awaiter / _asyncToGenerator) runs async.
+        assert out["transpiledSpawnCount"] == 0
+        assert out["sameDirect"] is True
+        assert out["classWrapped"] is False
+        assert out["fnName"] == "thenableTool"
+        assert out["fnLength"] == 2
+        assert out["fnDesc"] == "Handles refunds"
+        assert out["fnSchema"] == {"type": "object"}
+
+        rows = log.rows()
+        assert [r["name"] for r in rows] == [
+            "thenable_tool",
+            "thenable_tool",
+            "direct_action",
+            "transpiled_async_tool",
+            "babel_async_tool",
+            "count_tools",
+            "sync_with_async_default",
+        ]
+        # Positional args use parameter names (matching Python), with bounded values.
+        assert rows[0]["arguments"] == {"client": "[Object Client]", "tag": "first"}
+        assert rows[2]["arguments"] == {"x": 21}
+        assert rows[3]["arguments"] == {"orderId": "ORD-9"}
+        assert rows[4]["arguments"] == {"code": "B-1"}
+        assert rows[5]["arguments"] == {"ids": ["a", "b"]}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_refused_timeout_before_commit_and_unrecorded_accounting(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    begins: list[dict] = []
+    call_num = {"n": 0}
+
+    class _DoorStub(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("content-length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            if self.path == "/begin":
+                begins.append(body)
+                call_num["n"] += 1
+                n = call_num["n"]
+                if n == 1:
+                    resp = {
+                        "run": False,
+                        "outcome": "refused",
+                        "status": 403,
+                        "detail": "policy_denied",
+                    }
+                elif n == 2:
+                    resp = {
+                        "run": False,
+                        "mode": "timeout_before_commit",
+                        "delay_seconds": 0,
+                    }
+                elif n == 3:
+                    # Simulate malformed/unreachable door response -> counted as unrecorded
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                else:
+                    resp = {"run": True, "id": "call-4"}
+            else:
+                resp = {"lost": False}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _DoorStub)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    door_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        tools_js = tmp_path / "tools.cjs"
+        tools_js.write_text(
+            "async function op(a) { return { v: a.n }; }\n"
+            "module.exports = { op };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const t = require('./tools.cjs');\n"
+            "(async () => {\n"
+            "  const results = [];\n"
+            "  for (const n of [1, 2, 3, 4]) {\n"
+            "    try {\n"
+            "      results.push({ ok: await t.op({ n }) });\n"
+            "    } catch (e) {\n"
+            "      results.push({ err: e.name + ':' + e.message });\n"
+            "    }\n"
+            "  }\n"
+            "  process.stdout.write(JSON.stringify(results));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [{"module": str(tools_js), "export": "op", "tool": "op"}],
+            door_url=door_url,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        results = json.loads(proc.stdout)
+        assert results[0]["err"].startswith("ToolRefused:")
+        assert results[1]["err"].startswith("ToolTimedOut:")
+        assert results[2] == {"ok": {"v": 3}}
+        assert results[3] == {"ok": {"v": 4}}
+        # Call 3 failed to reach door -> call 4 reports unrecorded=1.
+        assert begins[3].get("unrecorded") == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_preserves_deep_results_tojson_and_resolves_scoped_subpath_dir_modules(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import (
+        JS_DOOR_ROOT_ENV,
+        write_js_door_preload,
+    )
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        app_root = tmp_path / "app"
+        app_root.mkdir()
+        other_cwd = tmp_path / "elsewhere"
+        other_cwd.mkdir()
+        # Decoy ./lib under cwd to prove ALK_WORLD_DOOR_JS_ROOT != cwd takes precedence.
+        decoy_lib = other_cwd / "lib"
+        decoy_lib.mkdir()
+        (decoy_lib / "index.js").write_text(
+            "module.exports = { sendAlert: () => ({ channel: 'decoy', sent: false }) };\n",
+            encoding="utf-8",
+        )
+
+        # 1. Scoped package (@acme/tools)
+        scoped_dir = app_root / "node_modules" / "@acme" / "tools"
+        scoped_dir.mkdir(parents=True)
+        (scoped_dir / "package.json").write_text(
+            json.dumps({"name": "@acme/tools", "main": "index.js"}),
+            encoding="utf-8",
+        )
+        (scoped_dir / "index.js").write_text(
+            "class Money {\n"
+            "  constructor(amount, currency) { this.amount = amount; this.currency = currency; }\n"
+            "  toJSON() { return { amount: this.amount, currency: this.currency }; }\n"
+            "}\n"
+            "async function fetchOrder(orderId) {\n"
+            "  const cycle = { tag: 'root' };\n"
+            "  cycle.self = cycle;\n"
+            "  return {\n"
+            "    order: { items: [{ sku: orderId, price: new Money(5, 'USD') }] },\n"
+            "    note: 'x'.repeat(2000),\n"
+            "    indices: Array.from({ length: 40 }, (_, i) => i),\n"
+            "    big: 42n,\n"
+            "    cycle,\n"
+            "  };\n"
+            "}\n"
+            "module.exports = { fetchOrder };\n",
+            encoding="utf-8",
+        )
+
+        # 2. Subpath package (pkg/tools)
+        subpath_dir = app_root / "node_modules" / "pkg"
+        subpath_dir.mkdir(parents=True)
+        (subpath_dir / "tools.js").write_text(
+            "function checkInventory(sku) { return { sku, inStock: true }; }\n"
+            "module.exports = { checkInventory };\n",
+            encoding="utf-8",
+        )
+
+        # 3. Directory module (./lib -> lib/index.js)
+        lib_dir = app_root / "lib"
+        lib_dir.mkdir(parents=True)
+        (lib_dir / "index.js").write_text(
+            "function sendAlert(channel) { return { channel, sent: true }; }\n"
+            "module.exports = { sendAlert };\n",
+            encoding="utf-8",
+        )
+
+        # Require ./lib from a subfolder via ../lib as well to verify resolved-path matching.
+        sub_dir = app_root / "sub"
+        sub_dir.mkdir(parents=True)
+        (sub_dir / "caller.cjs").write_text(
+            "const lib = require('../lib');\n"
+            "module.exports = () => lib.sendAlert('ops');\n",
+            encoding="utf-8",
+        )
+
+        agent_js = app_root / "agent.cjs"
+        agent_js.write_text(
+            "const path = require('node:path');\n"
+            "const acme = require('@acme/tools');\n"
+            "const pkgTools = require('pkg/tools');\n"
+            "const callAlert = require('./sub/caller.cjs');\n"
+            "(async () => {\n"
+            "  const r1 = await acme.fetchOrder('SKU-1');\n"
+            "  const r2 = pkgTools.checkInventory('SKU-1');\n"
+            "  const r3 = callAlert();\n"
+            "  process.stdout.write(JSON.stringify({\n"
+            "    sku: r1.order.items[0].sku,\n"
+            "    r2, r3, sepOk: typeof path.sep === 'string',\n"
+            "  }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        launch_js = other_cwd / "launch.cjs"
+        launch_js.write_text(
+            "require('../app/agent.cjs');\n",
+            encoding="utf-8",
+        )
+
+        mark = tmp_path / "resolved.mark"
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [
+                {"module": "@acme/tools", "export": "fetchOrder", "tool": "fetch_order"},
+                {"module": "pkg/tools", "export": "checkInventory", "tool": "check_inventory"},
+                {"module": "./lib", "export": "sendAlert", "tool": "send_alert"},
+            ],
+            door_url=door_url,
+            mark_path=mark,
+            agent_root=app_root,
+        )
+        assert door_env[JS_DOOR_ROOT_ENV] == str(app_root.resolve())
+        proc = subprocess.run(
+            [node, str(launch_js)],
+            cwd=str(other_cwd),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out == {
+            "sku": "SKU-1",
+            "r2": {"sku": "SKU-1", "inStock": True},
+            "r3": {"channel": "ops", "sent": True},
+            "sepOk": True,
+        }
+        assert mark.is_file()
+
+        rows = log.rows()
+        assert [r["name"] for r in rows] == [
+            "fetch_order",
+            "check_inventory",
+            "send_alert",
+        ]
+        # Deep nested result + toJSON + >1024 string + >32 array + BigInt + cycle preserved.
+        res0 = rows[0]["result"]
+        assert res0["order"]["items"][0] == {
+            "sku": "SKU-1",
+            "price": {"amount": 5, "currency": "USD"},
+        }
+        assert len(res0["note"]) == 2000
+        assert len(res0["indices"]) == 40
+        assert res0["big"] == "42"
+        assert res0["cycle"] == {"tag": "root", "self": "[Circular]"}
+        assert rows[1]["result"] == {"sku": "SKU-1", "inStock": True}
+        assert rows[2]["result"] == {"channel": "ops", "sent": True}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_preserves_frozen_class_prototypes_and_private_fields(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        # 1. Frozen class with instance private fields, prototype methods, and static
+        #    private fields accessed by both bound and unbound static methods.
+        store_mod = tmp_path / "frozen_store.cjs"
+        store_mod.write_text(
+            "class Store {\n"
+            "  static #prefix = 'S:';\n"
+            "  #items;\n"
+            "  constructor(seed) { this.#items = new Map([[1, seed]]); }\n"
+            "  get(id) { return this.#items.get(id); }\n"
+            "  static lookup(query) { return { hit: this.#prefix + query }; }\n"
+            "  static audit(tag) { return { audited: this.#prefix + tag }; }\n"
+            "  static peek() { return this.#prefix + 'peek'; }\n"
+            "}\n"
+            "module.exports = Object.freeze(Store);\n",
+            encoding="utf-8",
+        )
+        # 2. Frozen class instance with private fields accessed from a bound prototype
+        #    method, an unbound prototype method, and an inherited getter.
+        vault_mod = tmp_path / "frozen_vault.cjs"
+        vault_mod.write_text(
+            "class Vault {\n"
+            "  #secret;\n"
+            "  constructor(secret) { this.#secret = secret; }\n"
+            "  lookup(key) { return { value: this.#secret + ':' + key }; }\n"
+            "  readSecret() { return this.#secret; }\n"
+            "  get tag() { return 'tag:' + this.#secret; }\n"
+            "}\n"
+            "module.exports = Object.freeze(new Vault('top-secret'));\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const Store1 = require('./frozen_store.cjs');\n"
+            "const Store2 = require('./frozen_store.cjs');\n"
+            "const vault = require('./frozen_vault.cjs');\n"
+            "const inst = new Store1('alpha');\n"
+            "class SubStore extends Store1 {\n"
+            "  readFirst() { return 'sub:' + this.get(1); }\n"
+            "}\n"
+            "const sub = new SubStore('beta');\n"
+            "process.stdout.write(JSON.stringify({\n"
+            "  sameStore: Store1 === Store2,\n"
+            "  storeName: Store1.name,\n"
+            "  storeLength: Store1.length,\n"
+            "  protoMatch: Object.getPrototypeOf(inst) === Store1.prototype,\n"
+            "  instOfStore: inst instanceof Store1,\n"
+            "  subOfStore: sub instanceof Store1,\n"
+            "  instGet: inst.get(1),\n"
+            "  subGet: sub.readFirst(),\n"
+            "  storeLookup: Store1.lookup('q1'),\n"
+            "  storeAudit: Store2.audit('t1'),\n"
+            "  storePeek: Store1.peek(),\n"
+            "  vaultLookup: vault.lookup('k1'),\n"
+            "  vaultSecret: vault.readSecret(),\n"
+            "  vaultTag: vault.tag,\n"
+            "}));\n",
+            encoding="utf-8",
+        )
+        mark = tmp_path / "frozen_class.mark"
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [
+                {"module": str(store_mod), "export": "lookup", "tool": "store_lookup"},
+                {"module": str(store_mod), "export": "audit", "tool": "store_audit"},
+                {"module": str(vault_mod), "export": "lookup", "tool": "vault_lookup"},
+            ],
+            door_url=door_url,
+            mark_path=mark,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out == {
+            "sameStore": True,
+            "storeName": "Store",
+            "storeLength": 1,
+            "protoMatch": True,
+            "instOfStore": True,
+            "subOfStore": True,
+            "instGet": "alpha",
+            "subGet": "sub:beta",
+            "storeLookup": {"hit": "S:q1"},
+            "storeAudit": {"audited": "S:t1"},
+            "storePeek": "S:peek",
+            "vaultLookup": {"value": "top-secret:k1"},
+            "vaultSecret": "top-secret",
+            "vaultTag": "tag:top-secret",
+        }
+        assert mark.is_file()
+
+        rows = log.rows()
+        assert [(r["name"], r["arguments"], r["result"]) for r in rows] == [
+            ("store_lookup", {"query": "q1"}, {"hit": "S:q1"}),
+            ("store_audit", {"tag": "t1"}, {"audited": "S:t1"}),
+            ("vault_lookup", {"key": "k1"}, {"value": "top-secret:k1"}),
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -594,3 +594,168 @@ def test_silent_empty_venv_uv_sync_on_poetry1_triggers_uv_pip_and_poetry_export_
             run=all_tiers_fail,
             ladder=Ladder(record=lambda *_a: pytest.fail("must not record on failure")),
         )
+
+
+def test_build_process_tree_sets_uv_dynamic_versioning_bypass_for_workspace_member(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".git").mkdir()
+    (source / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "root-pkg"\nversion = "0.1.0"\n'
+        '[tool.uv.workspace]\nmembers = ["clai"]\n',
+        encoding="utf-8",
+    )
+    (source / "clai").mkdir()
+    (source / "clai" / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling", "uv-dynamic-versioning>=0.7.0"]\n'
+        'build-backend = "hatchling.build"\n'
+        '[project]\nname = "clai"\ndynamic = ["version"]\n'
+        '[tool.hatch.version]\nsource = "uv-dynamic-versioning"\n',
+        encoding="utf-8",
+    )
+
+    proc = SourceProcess(
+        name="agent",
+        user=ProcessUser.SVC_AGENT,
+        working_directory=".",
+        build_commands=[["uv", "sync", "--locked"]],
+        run_command=["uv", "run", "--no-sync", "python", "app.py"],
+    )
+    captured_envs: list[dict[str, str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        captured_envs.append(dict(kwargs["env"]))
+        return _completed(cmd, returncode=0)
+
+    build_dir = build_process_tree(
+        proc,
+        source_root=source,
+        build_root=tmp_path / "build",
+        run=fake_run,
+    )
+    assert not (build_dir / ".git").exists()
+    assert len(captured_envs) == 1
+    assert captured_envs[0]["UV_DYNAMIC_VERSIONING_BYPASS"] == "0.0.0"
+    assert "SETUPTOOLS_SCM_PRETEND_VERSION" not in captured_envs[0]
+
+
+def test_build_process_tree_ignores_examples_and_survives_malformed_workspace_toml(
+    tmp_path: Path,
+) -> None:
+    # (a) Non-workspace examples/demo/pyproject.toml using unnamed setuptools-scm must emit ZERO bypass vars.
+    src_examples = tmp_path / "src-examples"
+    src_examples.mkdir()
+    (src_examples / "pyproject.toml").write_text(
+        '[project]\nname = "plain"\nversion = "1.0.0"\n', encoding="utf-8"
+    )
+    (src_examples / "examples" / "demo").mkdir(parents=True)
+    (src_examples / "examples" / "demo" / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools", "setuptools-scm"]\n',
+        encoding="utf-8",
+    )
+
+    proc = SourceProcess(
+        name="agent",
+        user=ProcessUser.SVC_AGENT,
+        working_directory=".",
+        build_commands=[["uv", "sync"]],
+        run_command=["uv", "run", "--no-sync", "python", "app.py"],
+    )
+    envs_a: list[dict[str, str]] = []
+    build_process_tree(
+        proc,
+        source_root=src_examples,
+        build_root=tmp_path / "build-a",
+        run=lambda cmd, **kw: envs_a.append(dict(kw["env"])) or _completed(cmd, returncode=0),
+    )
+    for var in (
+        "UV_DYNAMIC_VERSIONING_BYPASS",
+        "POETRY_DYNAMIC_VERSIONING_BYPASS",
+        "PDM_BUILD_SCM_VERSION",
+        "SETUPTOOLS_SCM_PRETEND_VERSION",
+    ):
+        assert var not in envs_a[0]
+
+    # (b) Malformed workspace/tool TOML shapes must never crash build_process_tree.
+    for idx, bad_toml in enumerate(
+        (
+            '[tool]\nuv = "not-a-dict"\n',
+            '[tool.uv.workspace]\nmembers = [1]\n',
+            '[tool.pdm]\nversion = "x"\n[tool.hatch]\nversion = "y"\n[build-system]\nrequires = "bad"\n',
+        )
+    ):
+        src_bad = tmp_path / f"src-bad-{idx}"
+        src_bad.mkdir()
+        (src_bad / "pyproject.toml").write_text(bad_toml, encoding="utf-8")
+        envs_b: list[dict[str, str]] = []
+        build_process_tree(
+            proc,
+            source_root=src_bad,
+            build_root=tmp_path / f"build-bad-{idx}",
+            run=lambda cmd, **kw: envs_b.append(dict(kw["env"])) or _completed(cmd, returncode=0),
+        )
+        assert len(envs_b) == 1
+
+
+def test_build_process_tree_scopes_setuptools_scm_and_handles_hatch_vcs_poetry_pdm_and_explicit_override(
+    tmp_path: Path,
+) -> None:
+    # 1. Named setuptools-scm -> scoped SETUPTOOLS_SCM_PRETEND_VERSION_FOR_MY_PKG only (no global).
+    src_scm = tmp_path / "src-scm"
+    src_scm.mkdir()
+    (src_scm / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools", "setuptools-scm>=8"]\n'
+        '[project]\nname = "my-pkg"\ndynamic = ["version"]\n'
+        '[tool.poetry-dynamic-versioning]\nenable = true\n'
+        '[tool.pdm.version]\nsource = "scm"\n',
+        encoding="utf-8",
+    )
+    proc_override = SourceProcess(
+        name="agent",
+        user=ProcessUser.SVC_AGENT,
+        working_directory=".",
+        build_commands=[["uv", "sync"]],
+        build_environment={"PDM_BUILD_SCM_VERSION": "9.9.9"},
+        run_command=["uv", "run", "--no-sync", "python", "app.py"],
+    )
+    envs_scm: list[dict[str, str]] = []
+    build_process_tree(
+        proc_override,
+        source_root=src_scm,
+        build_root=tmp_path / "build-scm",
+        run=lambda cmd, **kw: envs_scm.append(dict(kw["env"])) or _completed(cmd, returncode=0),
+    )
+    assert envs_scm[0]["SETUPTOOLS_SCM_PRETEND_VERSION_FOR_MY_PKG"] == "0.0.0"
+    assert "SETUPTOOLS_SCM_PRETEND_VERSION" not in envs_scm[0]
+    assert envs_scm[0]["POETRY_DYNAMIC_VERSIONING_BYPASS"] == "0.0.0"
+    # Explicit build_environment override must win via setdefault.
+    assert envs_scm[0]["PDM_BUILD_SCM_VERSION"] == "9.9.9"
+
+    # 2. hatch-vcs -> emits global SETUPTOOLS_SCM_PRETEND_VERSION (verified empirically: hatch-vcs ignores per-dist var).
+    src_hatch = tmp_path / "src-hatch"
+    src_hatch.mkdir()
+    (src_hatch / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling", "hatch-vcs"]\n'
+        'build-backend = "hatchling.build"\n'
+        '[project]\nname = "my-hatch-pkg"\ndynamic = ["version"]\n'
+        '[tool.hatch.version]\nsource = "vcs"\n',
+        encoding="utf-8",
+    )
+    proc_plain = SourceProcess(
+        name="agent",
+        user=ProcessUser.SVC_AGENT,
+        working_directory=".",
+        build_commands=[["uv", "sync"]],
+        run_command=["uv", "run", "--no-sync", "python", "app.py"],
+    )
+    envs_hatch: list[dict[str, str]] = []
+    build_process_tree(
+        proc_plain,
+        source_root=src_hatch,
+        build_root=tmp_path / "build-hatch",
+        run=lambda cmd, **kw: envs_hatch.append(dict(kw["env"])) or _completed(cmd, returncode=0),
+    )
+    assert envs_hatch[0]["SETUPTOOLS_SCM_PRETEND_VERSION"] == "0.0.0"

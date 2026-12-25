@@ -404,6 +404,30 @@ Find, in roughly this order:
    the process an empty list (`{"agent": []}`): an empty `required_environment` says nothing, and
    the save asks once for an answer.
 
+   **Python callable agents (`kind: "callable"`).** Whenever a Python repository exports an
+   importable chat function or method (for example `def run_agent(message: str) -> str`,
+   `def chat(...)`, or `Class.respond`) and has no HTTP server, Compose topology, or
+   noninteractive CLI entrypoint, declare `execution: "auto"`, `command: []`, and
+   `interface: {"kind": "callable", "protocol": "fi.alk", "entrypoint": "module:callable"}`
+   (omit `entrypoint` only when the repository defines a unique module-level agent callback or
+   a single-graph `langgraph.json` without `langgraph-cli`). Never declare `kind: "command"` on a
+   Python library module that has no `if __name__ == "__main__":` block or CLI/stdin handling.
+
+   **Gradio 5 and `smolagents.GradioUI` apps.** When a Gradio 5 or `smolagents.GradioUI` app
+   wraps an in-process Python agent, prefer `interface.kind: "callable"` (`execution: "auto"`,
+   `command: []`) pointing at the underlying Python agent callable, method, or factory (for
+   example `agent.run` or a factory function) rather than driving the Gradio UI over HTTP:
+   `GradioUI` relies on chained `gr.State` UI events (`skip_api: true`) that cannot be driven
+   by a single stateless HTTP route. If the launcher script executes `GradioUI(...).launch()`
+   at top level (not guarded by `if __name__ == "__main__":`), import the underlying agent or
+   factory from the module that defines it rather than importing the launcher script. Only for
+   stateless Gradio 5 `gr.Interface`, `gr.ChatInterface`, or `gr.Blocks` HTTP servers with no
+   direct Python callable should you declare `kind: "http"`: never POST to `/` or the removed
+   `/gradio_api/run/predict`; target `path: "/gradio_api/call/<api_name>"` with
+   `request_template: {"data": ["{{new_message_content}}"]}`, `health_path: "/gradio_api/info"`
+   (or `"/"`), and `response_path: "data.0..."` — ALK's HTTP wrapper automatically follows the
+   2-step event-ID SSE stream.
+
    **Noninteractive CLI agents (`kind: "command"`).** When a repository ships a noninteractive
    one-shot CLI (and no HTTP server, exported agent callback, or `langgraph.json`), declare
    `interface: {"kind": "command", "protocol": "fi.alk", "command_input": ...}` and set

@@ -512,19 +512,12 @@ class Protect:
         # Default fallback:
         friendly = (
             "We couldn't read that input. Please use text, a direct media URL, "
-            "or a supported file type (MP3/WAV for audio; JPG/PNG/WebP/GIF/BMP/TIFF/SVG for images)."
+            "or an audio or image data URI."
         )
 
         try:
             for err in ve.errors():
                 msg = (err.get("msg") or "").lower()
-
-                # Specific: unsupported local file type (e.g., .ogg)
-                if "unsupported local file type" in msg:
-                    return (
-                        "Unsupported file type. Supported audio: MP3, WAV. "
-                        "Supported image: JPG, PNG, WebP, GIF, BMP, TIFF, SVG."
-                    )
 
                 # Specific: data: URI with non-media
                 if "unsupported data uri mime" in msg:
@@ -559,7 +552,8 @@ class Protect:
         Evaluate input strings against protection rules
 
         Args:
-            inputs: Text or list of texts to check for harmful content
+            inputs: String or list of strings to screen. Local filenames are text;
+                to screen media, pass a direct URL or an audio or image data URI.
             timeout: Time limit for evaluation in milliseconds (default: 30000)
             protect_rules: Rules to check against. Each rule needs:
                 metric: What to check (e.g. 'content_moderation', 'bias_detection')

@@ -37,7 +37,9 @@ from fi.alk.harness.compose_integration import validate_native
         (["return None", None], "without agent action"),
     ],
 )
-def test_live_native_no_action_gate(tmp_path, monkeypatch, native_api, body, error):
+def test_live_native_no_action_gate(
+    hosted_namespace, tmp_path, monkeypatch, native_api, body, error
+):
     from fi.alk.harness import (
         authoring_runtime_validation,
         compose_integration,
@@ -99,6 +101,9 @@ def test_live_native_no_action_gate(tmp_path, monkeypatch, native_api, body, err
 
         async def reset(self, *args, **kwargs):
             records.clear()
+
+        async def healthy(self, *args, **kwargs):
+            return True
 
         async def close(self, **kwargs):
             self.closed = True

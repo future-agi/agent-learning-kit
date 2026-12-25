@@ -266,3 +266,36 @@ def test_bare_custom_header_token_is_redacted(endpoint):
         ).call(AgentInput(thread_id="t", messages=[], new_message={}))
     )
     assert "custom-token-value" not in json.dumps(result.metadata)
+
+
+def test_http_wrapper_preserves_default_model_and_redacts_auth_model_and_api_key(endpoint):
+    url, state = endpoint
+    state.update(
+        status=500,
+        body=json.dumps(
+            {
+                "error": (
+                    'model "claude-3-opus-20240229" not found '
+                    "(api_key=sk-ant-secret1234567890 auth_model=secret-auth-model-v1)"
+                )
+            }
+        ).encode(),
+    )
+    wrapper = HTTPAgentWrapper(
+        endpoint=url,
+        secret_values={
+            "DEFAULT_MODEL": "claude-3-opus-20240229",
+            "ANTHROPIC_API_KEY": "sk-ant-secret1234567890",
+            "AUTH_MODEL": "secret-auth-model-v1",
+        },
+    )
+    # Wrapper keeps raw secret_values intact for _setup_secret_values.
+    assert wrapper.secret_values["DEFAULT_MODEL"] == "claude-3-opus-20240229"
+
+    response = asyncio.run(
+        wrapper.call(AgentInput(thread_id="t", messages=[], new_message={}))
+    )
+    evidence = json.dumps(response.metadata)
+    assert "claude-3-opus-20240229" in evidence
+    assert "sk-ant-secret1234567890" not in evidence
+    assert "secret-auth-model-v1" not in evidence

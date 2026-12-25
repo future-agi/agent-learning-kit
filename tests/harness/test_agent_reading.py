@@ -2887,6 +2887,7 @@ class _Opened(Exception):
                 "require_setup_contract": True,
                 "provider_owned_tools": False,
                 "max_turns": 140,
+                "declared_modality": None,
             },
         ),
         (
@@ -2897,6 +2898,7 @@ class _Opened(Exception):
                 "require_setup_contract": False,
                 "provider_owned_tools": False,
                 "max_turns": 70,
+                "declared_modality": None,
             },
         ),
         (
@@ -2907,6 +2909,7 @@ class _Opened(Exception):
                 "require_setup_contract": False,
                 "provider_owned_tools": False,
                 "max_turns": 70,
+                "declared_modality": None,
             },
         ),
         (
@@ -2918,6 +2921,7 @@ class _Opened(Exception):
                 "require_setup_contract": False,
                 "provider_owned_tools": False,
                 "max_turns": 70,
+                "declared_modality": None,
             },
         ),
     ],
@@ -2950,6 +2954,48 @@ def test_the_build_opens_its_reading_as_it_always_has(
         asyncio.run(cli._understand(args))
 
     assert {key: seen[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("agent", "declared"),
+    [
+        ({"connector": "http", "mode": "connect_only", "config": {}}, "chat"),
+        ({"connector": "chat_endpoint", "mode": "connect_only", "config": {}}, "chat"),
+        ({"connector": "HTTP", "mode": "connect_only", "config": {}}, "chat"),
+        (
+            {
+                "connector": "livekit",
+                "mode": "connect_only",
+                "config": {"agent_name": "desk", "target_system_prompt": "Help."},
+            },
+            None,
+        ),
+        (
+            {
+                "connector": "vapi",
+                "mode": "connect_only",
+                "config": {"assistant_id": "asst-1"},
+            },
+            None,
+        ),
+    ],
+    ids=["http", "chat_endpoint", "upper_case", "livekit", "vapi"],
+)
+def test_a_connect_only_chat_endpoint_is_read_as_a_chat_agent(agent, declared):
+    job = HarnessJob.model_validate(
+        {
+            **_job(source={"kind": "provider", "visibility": "public"}),
+            "agent": agent,
+        }
+    )
+
+    assert reading_settings(job)["declared_modality"] == declared
+
+
+def test_a_repository_http_agent_keeps_the_modality_its_reading_finds():
+    job = HarnessJob.model_validate({**_job(), "agent": {"connector": "http"}})
+
+    assert reading_settings(job)["declared_modality"] is None
 
 
 @pytest.mark.parametrize(("generic", "turns"), [(False, 70), (True, 140)])
@@ -3747,3 +3793,211 @@ export function createTools(backend: unknown, state: unknown) {
         contract_text, subfolder=None, framework=None, source=None
     )
     assert "tool_binding" not in without_source["agent"]["extension"]
+
+
+def test_reading_call_limit_lifts_max_turns_above_default_cap(
+    tmp_path, model, monkeypatch
+) -> None:
+    _repo(tmp_path)
+    fake = model(_submits(CHAT))
+    monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, "500")
+    assert _run(tmp_path, _job(subfolder=SUPPORT)) == 0
+    assert len(fake.created) == 1
+    assert fake.created[0].call_budget == 500
+    assert fake.created[0].max_turns >= 500
+
+
+def test_reading_without_call_limit_env_preserves_explicit_lower_max_turns(
+    tmp_path, model, monkeypatch
+) -> None:
+    _repo(tmp_path)
+    fake = model(_submits(CHAT))
+    monkeypatch.delenv(agent_reading.CALL_LIMIT_ENV, raising=False)
+    _few_turns(monkeypatch, 6)
+    assert _run(tmp_path, _job(subfolder=SUPPORT)) == 0
+    assert len(fake.created) == 1
+    assert fake.created[0].call_budget == agent_reading.DEFAULT_CALL_LIMIT
+    assert fake.created[0].max_turns == 6
+
+
+_VERTEX_TRAILING_ERR = (
+    'API Error: 400 Provider "vertex" returned HTTP 400: '
+    "Requests ending with a model turn are not supported."
+)
+
+
+def test_classify_marks_vertex_trailing_model_turn_400_retryable(
+    tmp_path, model
+) -> None:
+    _repo(tmp_path)
+    model(
+        _ends(
+            cost_usd=0.01,
+            is_error=True,
+            api_error_status=400,
+            errors=(_VERTEX_TRAILING_ERR,),
+        ),
+        _ends(
+            cost_usd=0.01,
+            is_error=True,
+            api_error_status=400,
+            errors=(_VERTEX_TRAILING_ERR,),
+        ),
+    )
+    output = tmp_path / "reading"
+    assert _run(tmp_path) == 1
+    failure = _failure_in(output)
+    assert failure["code"] == "agent_reading_model_error"
+    assert failure["retryable"] is True
+    assert failure["details"] == {"status": 400}
+
+    # Non-matching HTTP 400 stays permanently refused (retryable=False).
+    output_other = tmp_path / "reading_other"
+    model(
+        _ends(
+            cost_usd=0.01,
+            is_error=True,
+            api_error_status=400,
+            errors=("API Error: 400 invalid request schema",),
+        )
+    )
+    assert _run(tmp_path, output=output_other) == 78
+    failure_other = _failure_in(output_other)
+    assert failure_other["retryable"] is False
+
+    # Mixed errors (trailing-model-turn 400 followed by a real schema 400) stay non-retryable.
+    output_mixed = tmp_path / "reading_mixed"
+    model(
+        _ends(
+            cost_usd=0.01,
+            is_error=True,
+            api_error_status=400,
+            errors=(_VERTEX_TRAILING_ERR,),
+        ),
+        _ends(
+            cost_usd=0.01,
+            is_error=True,
+            api_error_status=400,
+            errors=("API Error: 400 invalid tool schema",),
+        ),
+    )
+    assert _run(tmp_path, output=output_mixed) == 78
+    failure_mixed = _failure_in(output_mixed)
+    assert failure_mixed["retryable"] is False
+
+
+def test_reading_retries_once_within_remaining_call_budget_on_trailing_model_turn_400(
+    tmp_path, model, monkeypatch
+) -> None:
+    _repo(tmp_path)
+    monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, "10")
+    fake = model(
+        _ends(
+            cost_usd=0.02,
+            calls=4,
+            is_error=True,
+            api_error_status=400,
+            errors=(_VERTEX_TRAILING_ERR,),
+        ),
+        _submits(CHAT, cost_usd=0.03, calls=2),
+    )
+    output = tmp_path / "reading"
+    assert _run(tmp_path, _job(subfolder=SUPPORT)) == 0
+    assert len(fake.created) == 2
+    assert fake.created[0].call_budget == 10
+    assert fake.created[1].call_budget == 6
+    cost = _cost_in(output)
+    assert cost["total_usd"] == pytest.approx(0.05)
+
+
+def test_reading_retries_once_when_call_budget_is_zero_unlimited(
+    tmp_path, model, monkeypatch
+) -> None:
+    _repo(tmp_path)
+    monkeypatch.setattr(agent_reading, "_explicit_call_limit", lambda: 0)
+    fake = model(
+        _ends(
+            cost_usd=0.01,
+            calls=3,
+            is_error=True,
+            api_error_status=400,
+            errors=(_VERTEX_TRAILING_ERR,),
+        ),
+        _submits(CHAT, cost_usd=0.02, calls=1),
+    )
+    assert _run(tmp_path, _job(subfolder=SUPPORT)) == 0
+    assert len(fake.created) == 2
+    assert fake.created[0].call_budget == 0
+    assert fake.created[1].call_budget == 0
+
+
+def test_reading_ignores_recovered_trailing_model_turn_400_when_retry_ends_without_saving(
+    tmp_path, model
+) -> None:
+    _repo(tmp_path)
+    model(
+        _ends(
+            cost_usd=0.01,
+            calls=2,
+            is_error=True,
+            api_error_status=400,
+            errors=(_VERTEX_TRAILING_ERR,),
+        ),
+        _ends(outcome="success", is_error=False, api_error_status=None, cost_usd=0.01, calls=1),
+        _ends(outcome="success", is_error=False, api_error_status=None, cost_usd=0.01, calls=1),
+    )
+    output = tmp_path / "reading"
+    assert _run(tmp_path) == 78
+    failure = _failure_in(output)
+    assert failure["code"] == "agent_reading_incomplete"
+
+
+def test_reading_skips_retry_when_call_budget_exhausted_and_caps_at_one_retry(
+    tmp_path, model, monkeypatch
+) -> None:
+    _repo(tmp_path)
+    monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, "5")
+    # Budget exhausted on turn 1 (calls=5 >= 5) -> no retry session created
+    fake_exhausted = model(
+        _ends(
+            cost_usd=0.01,
+            calls=5,
+            is_error=True,
+            api_error_status=400,
+            errors=(_VERTEX_TRAILING_ERR,),
+        )
+    )
+    assert _run(tmp_path, _job(subfolder=SUPPORT), output=tmp_path / "out_exh") == 1
+    assert len(fake_exhausted.created) == 1
+
+    # Even with ample budget, capped strictly at 1 retry (2 sessions total)
+    monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, "20")
+    fake_capped = model(
+        _ends(
+            cost_usd=0.01,
+            calls=1,
+            is_error=True,
+            api_error_status=400,
+            errors=(_VERTEX_TRAILING_ERR,),
+        ),
+        _ends(
+            cost_usd=0.01,
+            calls=1,
+            is_error=True,
+            api_error_status=400,
+            errors=(_VERTEX_TRAILING_ERR,),
+        ),
+        _submits(CHAT, cost_usd=0.01, calls=1),
+    )
+    assert _run(tmp_path, _job(subfolder=SUPPORT), output=tmp_path / "out_cap") == 1
+    assert len(fake_capped.created) == 2
+
+
+def test_reset_stateless_session_refuses_conversation_session() -> None:
+    from fi.alk.harness.backends.base import ConversationSession, SessionSpec
+    from fi.alk.harness.session import Stage
+
+    conv = ConversationSession(app_name="alk", user_id="u", session_id="s")
+    stage = Stage(SessionSpec(system_prompt="", conversation=conv), name="chat")
+    with pytest.raises(RuntimeError, match="ConversationSession"):
+        asyncio.run(stage.reset_stateless_session())

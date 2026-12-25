@@ -1036,6 +1036,7 @@ def open_for_composition(
     platform: ToolServer | None = None,
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
+    check_opening_health: bool = True,
     postgres_proof: Callable[[Any, Any], str] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> Stage:
@@ -1053,6 +1054,7 @@ def open_for_composition(
         hosted_prompt=hosted_prompt,
         brief=composition.brief(),
         sealed=False,
+        check_opening_health=check_opening_health,
         more_servers=(
             {"composition": trajectory_server(composition)} if composition.routed else None
         ),
@@ -1073,6 +1075,7 @@ def open_builder(
     hosted_prompt: str = "",
     brief: str = "",
     sealed: bool = True,
+    check_opening_health: bool = True,
     more_servers: dict[str, ToolServer] | None = None,
     files_note: str = "",
     without: frozenset[str] = frozenset(),
@@ -1087,7 +1090,10 @@ def open_builder(
     require_tool_entrypoints: bool = False,
 ) -> Stage:
     """The one session that owns an environment once it has a world: every tool, every skill.
-    ``sealed`` is False while the environment is still being built and has no sealed bundle yet.
+    ``sealed`` is False while the environment is still being built and has no sealed bundle yet,
+    or on a deferred-landing turn that never seals or publishes the environment bundle.
+    ``check_opening_health`` is False on deferred-landing turns so the builder is not instructed
+    to repair pre-existing suite or bundle issues instead of drafting the requested cases.
     ``without`` names tools this session must not have; ``files_note`` replaces the file listing;
     ``skill`` is the session's own method (a design's, in place of the builder's);
     ``postgres_proof`` proves scenarios that call attached servers' tools; ``catalogue`` is shared
@@ -1131,9 +1137,15 @@ def open_builder(
             name: replace(one, tools=[spec for spec in one.tools if spec.name not in without])
             for name, one in servers.items()
         }
-    health = suite_health(contract, out, kept, sealed=sealed) if kept else []
+    health = (
+        suite_health(contract, out, kept, sealed=sealed)
+        if kept and check_opening_health
+        else []
+    )
     health_note = (
-        "\n\n## Health when this conversation opened\n\n"
+        ""
+        if not check_opening_health
+        else "\n\n## Health when this conversation opened\n\n"
         + (
             "Nothing broken was found."
             if not health

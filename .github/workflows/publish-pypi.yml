@@ -540,7 +540,9 @@ jobs:
     needs: [sdk-check, sdk-publish, ready-environments-version]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.ready-environments-version.result == 'success' && (github.event_name == 'workflow_dispatch' || (needs.sdk-check.outputs.publish == 'true' && needs.sdk-publish.result == 'success')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # One world at a time, 21 worlds outgrew 90 minutes; four at a time they take a fraction of
+    # this, and the rest is margin.
+    timeout-minutes: 150
     permissions:
       contents: write
     concurrency:
@@ -575,12 +577,14 @@ jobs:
           # namespace is what the hosted image sets up, and this runner is not that image.
           ALK_HANDLER_ISOLATION: process
         shell: bash
+        # Four worlds at a time, one per vCPU of ubuntu-latest, each in its own process and
+        # databases; a few connections each, well under postgres:16's 100.
         run: |
           set -euo pipefail
           [[ "$(uv version --short)" == "$VERSION" ]] || { echo "::error::pyproject.toml is not at ${VERSION}"; exit 1; }
           uv run --frozen --python 3.12 --extra harness-stores \
             python -m fi.alk.environments.ready --out dist/ready-environments \
-            --version "$VERSION" --revision "$GITHUB_SHA"
+            --version "$VERSION" --revision "$GITHUB_SHA" --jobs 4
       - name: Attach them to the ready-environments release
         id: publish
         env:
@@ -604,8 +608,11 @@ jobs:
             fi
             echo "${tag} is already published with these archives"
             list="$published"
-          elif [[ "$GITHUB_EVENT_NAME" != push ]]; then
-            echo "::error::${tag} is not published. A release push publishes it once the pypi deployment is approved; a manual run only checks a published one."
+          elif [[ "$GITHUB_EVENT_NAME" != push ]] && ! curl -fsS --max-time 30 --retry 3 --retry-delay 2 \
+              "https://pypi.org/pypi/${PYPI_PROJECT}/${VERSION}/json" >/dev/null; then
+            # A manual run publishes only a version already on PyPI: one whose release push sealed
+            # nothing (cancelled, timed out) is finished here.
+            echo "::error::${tag} is not published and ${VERSION} is not on PyPI. A release push publishes it once the pypi deployment is approved."
             exit 1
           else
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \

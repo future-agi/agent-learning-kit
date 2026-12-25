@@ -394,7 +394,7 @@ def test_a_link_to_a_file_without_end_is_read_only_to_a_limit(
     # Past the limit a file is skipped, as one that doesn't parse is.
     (source / "big.py").write_text(_padded("import traceai_openai\n", LARGEST_PARSED_MODULE + 1))
 
-    assert detect_instrumentation(source) == "none"
+    assert detect_instrumentation(source) == "unknown"
 
 
 def _padded(line: str, size: int) -> str:
@@ -402,7 +402,7 @@ def _padded(line: str, size: int) -> str:
 
 
 @pytest.mark.parametrize(
-    "size, found", [(LARGEST_PARSED_MODULE, "traceai"), (LARGEST_PARSED_MODULE + 1, "none")]
+    "size, found", [(LARGEST_PARSED_MODULE, "traceai"), (LARGEST_PARSED_MODULE + 1, "unknown")]
 )
 def test_a_file_is_parsed_up_to_the_limit_and_skipped_past_it(
     tmp_path: Path, size: int, found: str
@@ -440,7 +440,7 @@ def test_only_files_naming_what_the_scan_looks_for_are_parsed(
     ]
 
 
-@pytest.mark.parametrize("total, found", [(22, "traceai"), (21, "none")])
+@pytest.mark.parametrize("total, found", [(22, "traceai"), (21, "unknown")])
 def test_the_scan_parses_only_up_to_its_total(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, total: int, found: str
 ) -> None:
@@ -459,7 +459,7 @@ def test_a_file_that_runs_the_parser_out_of_memory_counts_for_nothing(tmp_path: 
     with pytest.raises(MemoryError):
         ast.parse((source / "agent.py").read_text())
 
-    assert detect_instrumentation(source) == "none"
+    assert detect_instrumentation(source) == "unknown"
 
 
 @pytest.mark.parametrize("listed", [list, lambda names: list(reversed(names))])
@@ -589,8 +589,8 @@ def _package(dependencies: dict[str, str], field: str = "dependencies") -> str:
             "none",
         ),
         ({"package.json": _package({"openai": "^4.0.0"})}, "none"),
-        ({"package.json": "{not json"}, "none"),
-        ({"package.json": "[]"}, "none"),
+        ({"package.json": "{not json"}, "unknown"),
+        ({"package.json": "[]"}, "unknown"),
         ({"package.json": json.dumps({"dependencies": ["@traceai/fi-core"]})}, "none"),
         # Only the folder's own manifest counts, never an installed package's.
         (
@@ -643,7 +643,7 @@ def test_a_package_json_that_is_a_link_or_too_large_is_not_read(tmp_path: Path) 
     linked = tmp_path / "linked"
     linked.mkdir()
     (linked / "package.json").symlink_to(elsewhere)
-    assert detect_instrumentation(linked) == "none"
+    assert detect_instrumentation(linked) == "unknown"
 
     large = tmp_path / "large"
     large.mkdir()
@@ -651,7 +651,7 @@ def test_a_package_json_that_is_a_link_or_too_large_is_not_read(tmp_path: Path) 
     (large / "package.json").write_text(
         _package({"@traceai/fi-core": "1.0.0"}) + padding, encoding="utf-8"
     )
-    assert detect_instrumentation(large) == "none"
+    assert detect_instrumentation(large) == "unknown"
 
 
 def _saved_instrumentation(
@@ -1194,7 +1194,7 @@ def test_an_unread_manifest_ends_the_walk(tmp_path: Path) -> None:
 
     assert (
         instrumentation_evidence.detect_node_instrumentation(_repository(tmp_path, files), "agent/src")
-        == "none"
+        == "unknown"
     )
 
 
@@ -1239,6 +1239,136 @@ def test_an_explicit_python_runtime_never_reads_package_json(tmp_path: Path) -> 
     runtime = {"language": "python", "command": ["python", "-m", "agent"]}
 
     assert _saved_instrumentation(tmp_path, _PYTHON_WITHOUT_READABLE_SOURCE, runtime) == "none"
+
+
+_COMPOSE_SERVICE = "services:\n  agent:\n    build: .\n"
+_TRACED_AGENT = "from fi_instrumentation import register\n"
+_HOSTED_COMPOSE_PROFILE = "fi.alk.harness.hosted_compose_bootstrap._PROFILE_PATH"
+
+
+@pytest.mark.parametrize(
+    ("files", "runtime"),
+    [
+        (
+            {"compose.yml": _COMPOSE_SERVICE},
+            {"execution": "compose", "service": "agent"},
+        ),
+        ({"compose.yaml": _COMPOSE_SERVICE}, {"compose_file": ""}),
+    ],
+    ids=["selected", "found_at_the_root"],
+)
+def test_an_agent_run_as_a_managed_compose_service_is_saved_untraced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str],
+    runtime: dict,
+) -> None:
+    """No mark hook reaches a service of managed Compose, so its spans never carry the run's
+    mark. Without managed Compose the process lane runs the service, with the hook. On a
+    hosted machine with the Compose profile a save is untraced without the socket too: the
+    conversation's harness saves where only the build process was given it."""
+    files = {**files, "agent.py": _TRACED_AGENT}
+    monkeypatch.delenv("ALK_COMPOSE_BROKER_SOCKET", raising=False)
+    monkeypatch.delenv("ALK_TRUSTED_COMPOSE_SOCKET", raising=False)
+    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, tmp_path / "absent.json")
+
+    assert _saved_instrumentation(tmp_path / "process", files, runtime) == "traceai"
+
+    profile = tmp_path / "hosted-compose.json"
+    profile.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, profile)
+
+    assert _saved_instrumentation(tmp_path / "hosted", files, runtime) == "none"
+
+    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, tmp_path / "absent.json")
+    monkeypatch.setenv("ALK_COMPOSE_BROKER_SOCKET", "/private/alk/broker.sock")
+
+    assert _saved_instrumentation(tmp_path / "compose", files, runtime) == "none"
+
+
+@pytest.mark.parametrize(
+    ("files", "runtime", "subfolder"),
+    [
+        (
+            {"compose.yaml": _COMPOSE_SERVICE, "agent.py": _TRACED_AGENT},
+            {
+                "execution": "native",
+                "compose_file": "",
+                "dockerfile": "",
+                "command": ["python", "agent.py"],
+            },
+            None,
+        ),
+        (
+            {"compose.yaml": _COMPOSE_SERVICE, "agents/a/agent.py": _TRACED_AGENT},
+            {"compose_file": ""},
+            "agents/a",
+        ),
+    ],
+    ids=["native", "folder_without_its_own_compose_file"],
+)
+def test_an_agent_managed_compose_does_not_select_keeps_its_traced_label(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str],
+    runtime: dict,
+    subfolder: str | None,
+) -> None:
+    """Managed Compose runs only the agent it selects: never one saved as native, and for an
+    agent folder only through a Compose file in that folder, not one at the repository root.
+    The same files saved at the root, where the Compose file is found, are untraced."""
+    monkeypatch.setenv("ALK_COMPOSE_BROKER_SOCKET", "/private/alk/broker.sock")
+    at_the_root = {"compose_file": ""}
+
+    assert _saved_instrumentation(tmp_path / "root", files, at_the_root) == "none"
+
+    kept = _saved_instrumentation(
+        tmp_path / "kept", files, runtime, subfolder=subfolder
+    )
+
+    assert kept == "traceai"
+
+
+_TRACED = {"@traceai/fi-core": "^1.4.1"}
+_PACKAGES_ROOT = json.dumps({"name": "repo", "workspaces": ["packages/*"]})
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        (
+            {
+                "package.json": _PACKAGES_ROOT,
+                "packages/agent/package.json": _package(_TRACED),
+            },
+            "traceai",
+        ),
+        (
+            {
+                "package.json": _package(_TRACED),
+                "packages/agent/package.json": _package({}),
+            },
+            "none",
+        ),
+    ],
+    ids=["member_declares", "root_is_another_project"],
+)
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["bun", "--cwd", "packages/agent", "run", "start"],
+        ["bun", "run", "--cwd=packages/agent", "start"],
+    ],
+    ids=["cwd", "cwd_joined"],
+)
+def test_a_bun_member_picked_with_cwd_is_read_from_its_own_package_json(
+    tmp_path: Path, files: dict[str, str], expected: str, command: list[str]
+) -> None:
+    """The workdir is the repository root, and Bun starts in the folder --cwd names: that
+    member's package.json is the agent's, not the root's."""
+    runtime = {"language": "bun", "command": command, "workdir": ""}
+
+    assert _saved_instrumentation(tmp_path, files, runtime) == expected
 
 
 def _session_saved(tmp_path: Path, files: dict[str, str], runtime: dict, cached: str) -> str:
@@ -1454,4 +1584,371 @@ def test_detect_script_instrumentation_enforces_work_budget(
     assert instrumentation_evidence.detect_script_instrumentation(repo) == "traceai"
 
     monkeypatch.setattr(instrumentation_evidence, "_SCRIPT_INST_MAX_WORK", 2_000)
-    assert instrumentation_evidence.detect_script_instrumentation(repo) == "none"
+    assert instrumentation_evidence.detect_script_instrumentation(repo) == "unknown"
+
+
+def test_contract_saves_unknown_instrumentation_when_python_scan_leaves_code_unread(
+    tmp_path: Path,
+) -> None:
+    """When a Python file exceeds the parse size cap and no tracing is found in readable files,
+    the saved contract records instrumentation as ``unknown`` rather than a definite ``none``."""
+    files = {
+        "agent.py": _padded("import traceai_openai\n", LARGEST_PARSED_MODULE + 1),
+        "helper.py": "import os\n",
+    }
+    runtime = {"language": "python", "command": ["python", "agent.py"]}
+
+    assert _saved_instrumentation(tmp_path, files, runtime) == "unknown"
+
+
+def test_contract_saves_unknown_instrumentation_when_node_manifest_is_unread(
+    tmp_path: Path,
+) -> None:
+    """When a Node agent's package.json exceeds the manifest cap, the saved contract records
+    instrumentation as ``unknown`` rather than a definite ``none``."""
+    padding = " " * instrumentation_evidence._LARGEST_PACKAGE_JSON
+    files = {"package.json": _package({"@traceai/fi-core": "^1.4.1"}) + padding}
+
+    assert _saved_instrumentation(tmp_path, files, _NODE_RUNTIME) == "unknown"
+
+
+def test_contract_saves_none_when_all_python_code_is_read_and_untraced(
+    tmp_path: Path,
+) -> None:
+    """Positive control: when every file is read and no tracing is imported, instrumentation
+    is still saved as a definite ``none``."""
+    files = {"agent.py": "import json\n"}
+    runtime = {"language": "python", "command": ["python", "agent.py"]}
+
+    assert _saved_instrumentation(tmp_path, files, runtime) == "none"
+
+
+def test_detect_script_instrumentation_returns_unknown_when_file_cap_leaves_code_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the JS/TS file cap stops the scan before all files are read and no tracing was
+    found, detect_script_instrumentation reports ``unknown`` rather than ``none``."""
+    monkeypatch.setattr(instrumentation_evidence, "_SCRIPT_INST_MAX_FILES", 1)
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "a_plain.ts": "export const x = 1;\n",
+            "b_trace.ts": "import '@traceai/langchain';\n",
+        },
+    )
+    assert instrumentation_evidence.detect_script_instrumentation(repo) == "unknown"
+
+
+def _sample_authored_contract(
+    subfolder: str,
+    instrumentation: str = "none",
+    *,
+    compose_file: str | None = None,
+) -> str:
+    runtime: dict[str, object] = {"source_subfolder": subfolder}
+    if compose_file is not None:
+        runtime["compose_file"] = compose_file
+        runtime["compose_service"] = "agent"
+    return json.dumps(
+        {
+            "agent": "demo-agent",
+            "modality": "chat",
+            "purpose": "Answer questions.",
+            "instrumentation": instrumentation,
+            "runtime": runtime,
+            "tools": [],
+        }
+    )
+
+
+def test_authored_agent_document_rederives_subfolder_instrumentation_from_none(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.scenario_source import authored_agent_document
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "__init__.py").write_text("", encoding="utf-8")
+    (shared / "telemetry.py").write_text("import traceai_openai\n", encoding="utf-8")
+
+    agent_dir = tmp_path / "agents" / "a"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("import shared.telemetry\n", encoding="utf-8")
+
+    doc = authored_agent_document(
+        _sample_authored_contract("agents/a", instrumentation="none"),
+        subfolder="agents/a",
+        framework=None,
+        source=tmp_path,
+    )
+    assert doc["agent"]["instrumentation"] == "traceai"
+    assert "instrumentation_walk_cut" not in (
+        doc["agent"]["extension"].get("source") or {}
+    )
+
+
+def test_authored_agent_document_marks_instrumentation_walk_cut_when_wider_walk_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fi.alk.harness.agent_type_check as atc
+    from fi.alk.harness.scenario_source import authored_agent_document
+
+    agent_dir = tmp_path / "agents" / "a"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        atc, "code_the_agent_reaches_wide", lambda _root, _sub: ([], True)
+    )
+
+    doc = authored_agent_document(
+        _sample_authored_contract("agents/a", instrumentation="none"),
+        subfolder="agents/a",
+        framework=None,
+        source=tmp_path,
+    )
+    assert doc["agent"]["instrumentation"] == "none"
+    assert doc["agent"]["extension"]["source"]["instrumentation_walk_cut"] is True
+
+
+def test_authored_agent_document_skips_walk_cut_note_for_compose_services(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fi.alk.harness.agent_type_check as atc
+    from fi.alk.harness.scenario_source import authored_agent_document
+
+    agent_dir = tmp_path / "agents" / "a"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n  agent:\n    build: .\n", encoding="utf-8"
+    )
+
+    monkeypatch.setattr(
+        atc, "code_the_agent_reaches_wide", lambda _root, _sub: ([], True)
+    )
+
+    doc = authored_agent_document(
+        _sample_authored_contract(
+            "agents/a", instrumentation="none", compose_file="docker-compose.yml"
+        ),
+        subfolder="agents/a",
+        framework=None,
+        source=tmp_path,
+    )
+    assert doc["agent"]["instrumentation"] == "none"
+    assert "instrumentation_walk_cut" not in (
+        doc["agent"]["extension"].get("source") or {}
+    )
+
+
+def test_node_instrumentation_counts_workspace_root_only_when_in_build_context(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "package.json": json.dumps(
+            {
+                "name": "repo",
+                "private": True,
+                "workspaces": ["packages/*"],
+                "dependencies": {"@traceai/fi-core": "^1.4.1"},
+            }
+        ),
+        "packages/agent/package.json": _package({}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    repo = _repository(tmp_path, files)
+
+    # Native / full-repository build context includes workspace root -> hoisted package counts.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="."
+        )
+        == "traceai"
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context=repo
+        )
+        == "traceai"
+    )
+
+    # Component-scoped generated build context excludes workspace root -> hoisted package does not count.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+
+    # Outside build_context (including ancestors that contain repo and symlinks escaping repo)
+    # skips workspace-root hoisting rather than hoisting from repo root.
+    escape_link = repo / "escape_ctx"
+    escape_link.symlink_to(repo.parent)
+    for outside_ctx in ("..", repo.parent, "../outside", "escape_ctx"):
+        assert (
+            instrumentation_evidence.detect_node_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "none"
+        )
+        assert (
+            instrumentation_evidence.detect_script_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "none"
+        )
+
+
+def test_outside_build_context_still_reads_packages_own_manifest(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "package.json": json.dumps(
+            {
+                "name": "repo",
+                "private": True,
+                "workspaces": ["packages/*"],
+            }
+        ),
+        "packages/agent/package.json": _package({"@traceai/fi-core": "^1.4.1"}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    repo = _repository(tmp_path / "repo", files)
+    generated_ctx = tmp_path / "generated-runtime-ctx"
+    generated_ctx.mkdir()
+
+    for outside_ctx in (generated_ctx, "..", repo.parent):
+        assert (
+            instrumentation_evidence.detect_node_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "traceai"
+        )
+        assert (
+            instrumentation_evidence.detect_script_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "traceai"
+        )
+
+
+def test_saved_instrumentation_and_scan_folders_scope_workspace_hoisting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.harness.scan_folders import _answer
+
+    files = {
+        "package.json": json.dumps(
+            {
+                "name": "repo",
+                "private": True,
+                "workspaces": ["packages/*"],
+                "dependencies": {"@traceai/fi-core": "^1.4.1"},
+            }
+        ),
+        "packages/agent/package.json": _package({}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    native_runtime = {
+        **_NODE_RUNTIME,
+        "execution": "native",
+        "dockerfile": "",
+        "compose_file": "",
+        "workdir": "packages/agent",
+    }
+    auto_runtime = {
+        **_NODE_RUNTIME,
+        "execution": "auto",
+        "dockerfile": "",
+        "compose_file": "",
+        "workdir": "packages/agent",
+    }
+
+    profile = tmp_path / "hosted-compose.json"
+    profile.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, profile)
+
+    # Lane 1: simulation bundle/process lane (execution="auto", empty required_environment)
+    # installs from the workspace root -> hoisted workspace-root dep counts.
+    auto_empty_env_cfg = {
+        **auto_runtime,
+        "service": "",
+        "required_environment": {},
+    }
+    saved_auto_empty = _saved_instrumentation(
+        tmp_path / "auto_empty_env", files, auto_empty_env_cfg
+    )
+    assert saved_auto_empty == "traceai"
+
+    # Lane 2: execution="auto" with required_environment declared builds identically ->
+    # saved_instrumentation does not flip based on how required_environment is written.
+    auto_with_env_cfg = {
+        **auto_runtime,
+        "service": "",
+        "required_environment": {"agent": ["OPENAI_API_KEY"]},
+    }
+    saved_auto_with_env = _saved_instrumentation(
+        tmp_path / "auto_with_env", files, auto_with_env_cfg
+    )
+    assert saved_auto_with_env == saved_auto_empty == "traceai"
+
+    # Lane 3: native execution runs against the full repository even when managed Compose is active.
+    assert _saved_instrumentation(tmp_path / "native", files, native_runtime) == "traceai"
+
+    # Lane 4: explicit runtime.dockerfile builds with build_context=source_root -> hoisted dep counts.
+    explicit_df_files = {
+        **files,
+        "packages/agent/Dockerfile": "FROM node:20-alpine\nCMD [\"node\", \"index.js\"]\n",
+    }
+    explicit_df_runtime = {
+        **auto_empty_env_cfg,
+        "dockerfile": "packages/agent/Dockerfile",
+    }
+    assert _saved_instrumentation(tmp_path / "explicit_df", explicit_df_files, explicit_df_runtime) == "traceai"
+
+    # Lane 5: root Dockerfile builds with build_context=source_root -> hoisted dep counts.
+    root_df_files = {
+        **files,
+        "Dockerfile": "FROM node:20-alpine\nCMD [\"node\", \"packages/agent/index.js\"]\n",
+    }
+    assert _saved_instrumentation(tmp_path / "root_df", root_df_files, auto_empty_env_cfg) == "traceai"
+
+    # Subfolder scan agrees with saved_instrumentation on the same workspace files.
+    repo = _repository(tmp_path / "scan", files)
+    scan_result = _answer(repo, "packages/agent")
+    assert scan_result.get("node_instrumentation", "none") == saved_auto_empty == "traceai"
+
+    # Explicit component-scoped build_context still excludes hoisted root deps while
+    # recognizing the package's own manifest.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+    own_files = {
+        "package.json": json.dumps({"name": "repo", "private": True, "workspaces": ["packages/*"]}),
+        "packages/agent/package.json": _package({"@traceai/fi-core": "^1.4.1"}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    own_repo = _repository(tmp_path / "component_own", own_files)
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            own_repo, "packages/agent", build_context="packages/agent"
+        )
+        == "traceai"
+    )

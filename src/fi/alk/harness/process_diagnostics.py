@@ -10,9 +10,14 @@ from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
 from itertools import chain
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from fi._diagnostics import sanitize_diagnostic
+from fi._diagnostics import (
+    filter_diagnostic_redaction_values,
+    is_non_secret_model_config,
+    sanitize_diagnostic,
+)
 
 from .backends.files import _SKIP_DIRS, secret_text
 
@@ -29,6 +34,19 @@ _MAX_PUBLIC_FILE_BYTES = 16 * 1024 * 1024  # read to tell a large CA bundle from
 _PUBLIC_TOKENIZER_NAMES = frozenset(
     {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"}
 )
+# Claude Code documentation/skill subtrees inside repositories. Files here are still scanned
+# for private keys, secret-shaped settings, and inline tokens; secret-named files inside them
+# (e.g. `.claude/skills/foo/.env`) and `.claude/` settings/credentials remain masked whole.
+_PUBLIC_CLAUDE_SUBDIRS = frozenset({"skills", "commands", "agents", "docs", "rules"})
+_PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_INLINE_SECRET_TOKEN = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{30,})\b"
+    r"|(?i:\bBearer\s+(?P<bearer>[A-Za-z0-9._~+/=-]{16,}))"
+    r"|[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>`]+@[^\s\"'<>`]+"
+)
+_URL_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>`]+")
 _MAX_WALKED_ENTRIES = 50_000  # directory entries visited, so a huge tree cannot stall a run
 _ENV_LINE = re.compile(
     # The value runs to the end of the line and is stripped in code: a lazy value followed by
@@ -59,6 +77,21 @@ def _is_env_file(name: str) -> bool:
 def _secret_name(name: str) -> bool:
     upper = name.upper()
     return any(part in upper for part in _SECRET_NAME_PARTS)
+
+
+def filter_harness_diagnostic_redactions(
+    values: Mapping[str, str] | None,
+    *,
+    purposes: Mapping[str, Any] | None = None,
+    target_only: bool = False,
+) -> dict[str, str] | None:
+    """Filter diagnostic redaction maps with harness secret-name awareness."""
+    return filter_diagnostic_redaction_values(
+        values,
+        purposes=purposes,
+        target_only=target_only,
+        extra_sensitive_check=_secret_name,
+    )
 
 
 def _looks_like_secret(value: str) -> bool:
@@ -141,6 +174,7 @@ def _line_values(line: str, *, only_secrets: bool = False) -> set[str]:
         return set()
     raw = match.group("value").strip()
     values = {raw}
+    parsed_scalar: str | None = None
     if raw[:1] in {'"', "'"}:
         quote = raw[0]
         # The closing quote is the first one not escaped by a backslash: K="ab\"<v>" holds ab"<v>.
@@ -154,13 +188,29 @@ def _line_values(line: str, *, only_secrets: bool = False) -> set[str]:
         values.update(inner.split("\\" + quote))
         if raw.find(quote, 1) > 0:
             values.add(raw[1 : raw.find(quote, 1)])  # a backslash before a closing quote
+        trailing = raw[end + 1 :] if end < len(raw) else ""
+        if (
+            end < len(raw)
+            and ("\\" + quote) not in inner
+            and (not trailing or bool(re.fullmatch(r"[ \t]+#.*", trailing)))
+        ):
+            parsed_scalar = unescaped
     else:
         # A trailing comment starts at the first space or tab before a #; found in one pass.
         comment = re.search(r"[ \t]#", raw)
-        values.add((raw[: comment.start()] if comment else raw).strip())
+        parsed_scalar = (raw[: comment.start()] if comment else raw).strip()
+        values.add(parsed_scalar)
     values = {value.strip() for value in values}
+    name = match.group("name")
+    if (
+        only_secrets
+        and parsed_scalar is not None
+        and not _secret_name(name)
+        and is_non_secret_model_config(name, parsed_scalar)
+    ):
+        return set()
     if only_secrets and not (
-        _secret_name(match.group("name"))
+        _secret_name(name)
         or any(_looks_like_secret(value) for value in values)
     ):
         return set()
@@ -322,7 +372,8 @@ def source_secret_masks(root: Path) -> frozenset[str]:
                 resolved = Path(os.path.realpath(entry.path))
                 if not resolved.is_relative_to(root):
                     continue
-                if not (secret_text(own) or secret_text(resolved.relative_to(root).as_posix())):
+                resolved_rel = resolved.relative_to(root).as_posix()
+                if not (secret_text(own) or secret_text(resolved_rel)):
                     continue
             except ValueError:
                 continue
@@ -340,7 +391,14 @@ def source_secret_masks(root: Path) -> frozenset[str]:
                     stack.append(Path(entry.path))
                 continue  # a folder link, FIFO, or device
             with os.fdopen(fd, "rb") as stream:
-                rest = _public_listed_file(entry.name, resolved.name, stream, info.st_size)
+                rest = _public_listed_file(
+                    entry.name,
+                    resolved.name,
+                    stream,
+                    info.st_size,
+                    own=own,
+                    resolved_rel=resolved_rel,
+                )
                 if rest is not None:
                     # Only what isn't public is masked, and only it counts against the bounds.
                     size = len(rest.encode())
@@ -365,10 +423,135 @@ def source_secret_masks(root: Path) -> frozenset[str]:
     return frozenset(mask for mask in masks if len(mask) >= MIN_MASKED_LENGTH)
 
 
-def _public_listed_file(name: str, resolved_name: str, stream, size: int) -> str | None:
+def _claude_path_is_public(rel: str) -> tuple[bool, bool]:
+    """Return ``(has_claude, safe)`` for a POSIX path relative to the source root."""
+    parts = [part for part in rel.split("/") if part and part != "."]
+    indices = [idx for idx, part in enumerate(parts) if part.casefold() == ".claude"]
+    if not indices:
+        return False, not secret_text(rel)
+    for idx in indices:
+        if idx + 2 >= len(parts):
+            return True, False
+        if parts[idx + 1].casefold() not in _PUBLIC_CLAUDE_SUBDIRS:
+            return True, False
+    stripped = "/".join(part for part in parts if part.casefold() != ".claude")
+    return True, bool(stripped) and not secret_text(stripped)
+
+
+def _is_public_claude_file(own: str, resolved_rel: str) -> bool:
+    """Whether a file is listed only because it lives under a `.claude/` docs/skills subtree."""
+    if not own and not resolved_rel:
+        return False
+    own_has, own_safe = _claude_path_is_public(own)
+    res_has, res_safe = _claude_path_is_public(resolved_rel)
+    return (own_has or res_has) and own_safe and res_safe
+
+
+_MD_LINE_PREFIX = re.compile(r"^(?:\s*(?:[>*+-]|\d+[.)])\s+)+")
+_QUOTED_KV = re.compile(
+    r"""(?:"(?P<dname>[A-Za-z_][A-Za-z0-9_.-]*)"|'(?P<sname>[A-Za-z_][A-Za-z0-9_.-]*)')\s*[:=]\s*"""
+    r"""(?:"(?P<dval>(?:\\.|[^"\\\r\n])+)"|'(?P<sval>(?:\\.|[^'\\\r\n])+)')"""
+)
+
+
+def _unwrap_md_inline(text: str) -> str:
+    """Strip balanced inline Markdown code/emphasis delimiters (`` `...` ``, `` **...** ``)."""
+    s = text.strip()
+    while len(s) >= 2:
+        if s[0] == "`" and s[-1] == "`":
+            s = s[1:-1].strip()
+        elif s.startswith("**") and s.endswith("**") and len(s) >= 4:
+            s = s[2:-2].strip()
+        else:
+            break
+    return s
+
+
+def _claude_doc_secret_extract(stream, size: int) -> str | None:
+    """Extract secret-shaped lines/tokens from a `.claude/` docs/skills file.
+
+    Returns ``None`` (fail closed) if the file exceeds ``_MAX_PUBLIC_FILE_BYTES`` or contains a
+    PEM private key block; otherwise returns only the lines/tokens that need masking so large
+    public skill docs do not exhaust the byte budget while any embedded secret still gets masked.
+    """
+    if size > _MAX_PUBLIC_FILE_BYTES:
+        return None
+    text = stream.read(_MAX_PUBLIC_FILE_BYTES + 1).decode("utf-8", errors="replace")
+    stream.seek(0)
+    if len(text.encode("utf-8")) > _MAX_PUBLIC_FILE_BYTES:
+        return None
+    if _PRIVATE_KEY_HEADER.search(text):
+        return None
+    kept: list[str] = []
+    for line in text.splitlines():
+        candidate = _unwrap_md_inline(_MD_LINE_PREFIX.sub("", line))
+        candidates = [line]
+        if candidate != line:
+            candidates.append(candidate)
+        for item in candidates:
+            env_match = _ENV_LINE.match(item)
+            if not env_match:
+                continue
+            if _line_values(item, only_secrets=True):
+                kept.append(item)
+            raw_val = env_match.group("value").strip()
+            comment = re.search(r"[ \t]#", raw_val)
+            base_val = (raw_val[: comment.start()] if comment else raw_val).strip()
+            unwrapped_val = _unwrap_md_inline(base_val)
+            if unwrapped_val != raw_val:
+                normalized = f"{env_match.group('name')}={unwrapped_val}"
+                if _line_values(normalized, only_secrets=True):
+                    kept.append(normalized)
+        for kv_match in _QUOTED_KV.finditer(line):
+            kv_name = kv_match.group("dname") or kv_match.group("sname")
+            raw_kv_val = kv_match.group("dval")
+            quote_char = '"'
+            if raw_kv_val is None:
+                raw_kv_val = kv_match.group("sval")
+                quote_char = "'"
+            kv_val = raw_kv_val.strip()
+            unescaped_kv_val = (
+                kv_val.replace(f"\\{quote_char}", quote_char).replace("\\\\", "\\")
+            )
+            if kv_val and (
+                _secret_name(kv_name)
+                or _looks_like_secret(kv_val)
+                or _looks_like_secret(unescaped_kv_val)
+            ):
+                kept.append(f"{kv_name}={kv_val}")
+                if unescaped_kv_val != kv_val:
+                    kept.append(f"{kv_name}={unescaped_kv_val}")
+        for match in _INLINE_SECRET_TOKEN.finditer(line):
+            token = match.group("bearer") or match.group(0)
+            kept.append(token)
+        if "://" in line:
+            for url_match in _URL_TOKEN.finditer(line):
+                url = url_match.group(0).rstrip(".,);:]")
+                try:
+                    parts = urlsplit(url)
+                except ValueError:
+                    continue
+                if _webhook_tail(parts) is not None or "@" in parts.netloc:
+                    kept.extend(_url_masks(url, named=False))
+                    kept.append(url)
+    return "\n".join(kept)
+
+
+def _public_listed_file(
+    name: str,
+    resolved_name: str,
+    stream,
+    size: int,
+    *,
+    own: str = "",
+    resolved_rel: str = "",
+) -> str | None:
     """What of a listed file needs masks, when part of it is public: "" for a model's tokenizer
-    file, or the text outside the certificates of a PEM file of certificates only (a CA bundle,
+    file, secret-shaped extracts from a `.claude/{skills,commands,agents,docs,rules}` doc file,
+    or the text outside the certificates of a PEM file of certificates only (a CA bundle,
     whose comments stay masked). None for any other file, a PEM holding a key above all."""
+    if _is_public_claude_file(own, resolved_rel):
+        return _claude_doc_secret_extract(stream, size)
     names = {name.casefold(), resolved_name.casefold()}
     if names & _PUBLIC_TOKENIZER_NAMES:
         return ""

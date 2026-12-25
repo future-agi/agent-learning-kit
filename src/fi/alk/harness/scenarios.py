@@ -166,19 +166,33 @@ def _surface_brief_paragraph(contract: AgentContract) -> str:
             "headless shell-only tasks under `/tmp`, so the agent interacts visibly on screen and "
             "workspace `file` verifiers can inspect real artifacts."
         )
+    allows_browser_verifiers = has_browser or bool(
+        getattr(getattr(contract, "surface", None), "sites", None)
+    )
     if not _service_tools(contract):
-        check_rule = (
-            " This agent acts in-process; its browser/desktop actions are not tool calls. "
-            "Never read `calls` in `check(world, calls)` (including exact-shell-string checks on "
-            "in-process bash tools); verify with `world.state()`, `surface_task` `url` "
-            '(e.g. `{"kind": "url", "match": "visited", "url_contains": "..."}` for navigation), '
-            "`dom`, `db`, `file` verifiers, or a `judged` rubric."
-        )
-    else:
+        if allows_browser_verifiers:
+            check_rule = (
+                " This agent acts in-process; its browser/desktop actions are not tool calls. "
+                "Never read `calls` in `check(world, calls)` (including exact-shell-string checks on "
+                "in-process bash tools); verify with `world.state()`, `surface_task` `url` "
+                '(e.g. `{"kind": "url", "match": "visited", "url_contains": "..."}` for navigation), '
+                "`dom`, `db`, `file` verifiers, or a `judged` rubric."
+            )
+        else:
+            check_rule = (
+                " This agent acts in-process; its desktop actions are not tool calls. "
+                "Never read `calls` in `check(world, calls)` (including exact-shell-string checks on "
+                "in-process bash tools); verify with `world.state()`, `surface_task` `db` or `file` "
+                "verifiers, or a `judged` rubric (desktop-only contracts have no browser; do not use "
+                "`url`, `dom`, `download`, or `network` verifiers)."
+            )
+    elif allows_browser_verifiers:
         check_rule = (
             " For navigation checks, `surface_task` `url` verifiers support "
             '`{"kind": "url", "match": "visited", "url_contains": "..."}`.'
         )
+    else:
+        check_rule = ""
     grounding_rule = (
         " Seed every pre-existing file named in the scenario in `surface_task.input_files` and "
         "`setup_code`, and do not reference external URLs outside declared live sites unless "

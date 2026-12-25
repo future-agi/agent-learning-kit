@@ -196,7 +196,11 @@ def _provider():
             SpanProcessor,
             TracerProvider,
         )
-        from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+        from opentelemetry.sdk.trace.export import (
+            BatchSpanProcessor,
+            SpanExporter,
+            SpanExportResult,
+        )
         from opentelemetry.sdk.trace.sampling import ALWAYS_ON
         from opentelemetry.trace import Status
 
@@ -245,7 +249,16 @@ def _provider():
                 self._exporter = exporter
 
             def export(self, spans):
-                return self._exporter.export([_measured_only(span) for span in spans])
+                try:
+                    result = self._exporter.export(
+                        [_measured_only(span) for span in spans]
+                    )
+                except Exception:
+                    _note_export_gap("export raised an error")
+                    raise
+                if result is not SpanExportResult.SUCCESS:
+                    _note_export_gap("export failed")
+                return result
 
             def shutdown(self):
                 self._exporter.shutdown()
@@ -291,8 +304,41 @@ def _provider():
         )
         provider._disabled = False
         provider.add_span_processor(_Stamp())
+        class _TrackedBatchSpanProcessor(BatchSpanProcessor):
+            """Marks the measurement partial if the queue is full and drops a span."""
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                inner = getattr(self, "_batch_processor", None)
+                self._tracked_max_queue_size = kwargs.get(
+                    "max_queue_size",
+                    getattr(
+                        self,
+                        "max_queue_size",
+                        getattr(inner, "_max_queue_size", 2048),
+                    ),
+                )
+
+            def _span_queue(self):
+                queue = getattr(self, "queue", None)
+                if queue is not None:
+                    return queue
+                inner = getattr(self, "_batch_processor", None)
+                return getattr(inner, "_queue", None) if inner is not None else None
+
+            def on_end(self, span):
+                queue = self._span_queue()
+                max_size = self._tracked_max_queue_size
+                if (
+                    queue is not None
+                    and max_size is not None
+                    and len(queue) >= max_size
+                ):
+                    _note_export_gap("measurement span queue overflowed")
+                super().on_end(span)
+
         provider.add_span_processor(
-            BatchSpanProcessor(
+            _TrackedBatchSpanProcessor(
                 _MeasuredOnly(exporter), schedule_delay_millis=_BATCH_DELAY_MS
             )
         )
@@ -374,6 +420,8 @@ def _instrument_sdk(module, target) -> None:
     """Turn the SDK's instrumentor on into our provider, unless the process instruments it itself."""
     name, attribute = target
     if name in sys.modules:
+        _say("unmeasured " + module.__name__ + ", its instrumentor was already imported")
+        _mark_partial()
         return
     try:
         instrumentor = getattr(importlib.import_module(name), attribute)()
@@ -384,6 +432,8 @@ def _instrument_sdk(module, target) -> None:
         _mark_partial()
         return
     if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
+        _say("unmeasured " + module.__name__ + ", it is already instrumented")
+        _mark_partial()
         return
     try:
         instrumentor.instrument(tracer_provider=_provider(), config=config)
@@ -435,6 +485,15 @@ def _current_call():
             return handle.read().split("\n", 1)[0].strip() or None
     except OSError:
         return None
+
+
+def _note_export_gap(reason: str) -> None:
+    with _lock:
+        if _state["partial"]:
+            return
+        _state["partial"] = True
+    _say("unmeasured spans, " + reason)
+    _mark_partial()
 
 
 def _mark_partial() -> None:

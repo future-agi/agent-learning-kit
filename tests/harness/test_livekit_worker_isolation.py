@@ -339,6 +339,7 @@ class FakeAgentServerWithoutRun:
 
 def test_env_absent_leaves_run_unwrapped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FI_WORKER_HEALTH_PORT", raising=False)
+    monkeypatch.delenv("LIVEKIT_AGENT_NAME", raising=False)
     _install_fake_livekit(monkeypatch, FakeAgentServerFull)
     module = _load_bootstrap(monkeypatch)
 
@@ -362,6 +363,7 @@ def test_blank_env_value_is_noop_and_leaves_run_unwrapped(
     # install-time gate and the pure function must agree on this, not just on outright
     # absence, since an authored-but-unrendered template value could land here as "".
     monkeypatch.setenv("FI_WORKER_HEALTH_PORT", "")
+    monkeypatch.setenv("LIVEKIT_AGENT_NAME", "   ")
     _install_fake_livekit(monkeypatch, FakeAgentServerFull)
     module = _load_bootstrap(monkeypatch)
 
@@ -905,3 +907,239 @@ def test_apply_worker_isolation_does_not_log_on_noop(
         module._apply_worker_isolation(server, {})
 
     assert caplog.records == []
+
+
+# --- dispatch-name override (`LIVEKIT_AGENT_NAME` beats hardcoded `agent_name`) -------------
+
+
+class FakeAgentServerV18(FakeAgentServerFull):
+    """Models livekit-agents 1.8.x where `_agent_name` and `_agent_name_source` live on
+    `AgentServer` (and `_agent_name_is_env` does not exist)."""
+
+    def __init__(self, agent_name: str = "my-agent", source: str = "code") -> None:
+        super().__init__()
+        self._agent_name = agent_name
+        self._agent_name_source = source
+
+    async def run(self, *, devmode: bool = False, unregistered: bool = False) -> str:
+        self.entry_state = (
+            self._agent_name,
+            self._agent_name_source,
+            self._simulation,
+            self._num_idle_processes,
+            self._port,
+            devmode,
+            unregistered,
+        )
+        return "sentinel-return"
+
+
+class FakeAgentServerV15(FakeAgentServerFull):
+    """Models livekit-agents 1.5.x where `_agent_name` and `_agent_name_is_env` live on
+    `AgentServer` (and `_agent_name_source` does not exist)."""
+
+    def __init__(self, agent_name: str = "my-agent", is_env: bool = False) -> None:
+        super().__init__()
+        self._agent_name = agent_name
+        self._agent_name_is_env = is_env
+
+    async def run(self, *, devmode: bool = False, unregistered: bool = False) -> str:
+        self.entry_state = (
+            self._agent_name,
+            self._agent_name_is_env,
+            self._simulation,
+            self._num_idle_processes,
+            self._port,
+            devmode,
+            unregistered,
+        )
+        return "sentinel-return"
+
+
+class FakeAgentServerNameRejected:
+    """`_agent_name` exists as a property whose setter refuses writes."""
+
+    def __init__(self) -> None:
+        self._agent_name_source = "code"
+
+    @property
+    def _agent_name(self) -> str:
+        return "my-agent"
+
+    @_agent_name.setter
+    def _agent_name(self, value: str) -> None:
+        raise RuntimeError("wheel refuses agent_name assignment")
+
+
+def test_dispatch_name_overrides_v18_server_and_sets_source_override(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _install_fake_livekit(monkeypatch, FakeAgentServerV18)
+    module = _load_bootstrap(monkeypatch)
+
+    server = FakeAgentServerV18(agent_name="my-agent", source="code")
+    with caplog.at_level(logging.INFO, logger="fi.alk.harness.worker_isolation"):
+        result = module._apply_dispatch_name(
+            server, {"LIVEKIT_AGENT_NAME": "  world-agent-0  "}
+        )
+
+    assert result == "override"
+    assert server._agent_name == "world-agent-0"
+    assert server._agent_name_source == "override"
+    assert "_agent_name_is_env" not in vars(server)
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("mode=override" in m for m in messages)
+    assert not any("world-agent-0" in m for m in messages)
+    assert not any("my-agent" in m for m in messages)
+
+
+def test_dispatch_name_overrides_v15_server_and_sets_is_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_livekit(monkeypatch, FakeAgentServerV15)
+    module = _load_bootstrap(monkeypatch)
+
+    server = FakeAgentServerV15(agent_name="my-agent", is_env=False)
+    result = module._apply_dispatch_name(
+        server, {"LIVEKIT_AGENT_NAME": "world-agent-1"}
+    )
+
+    assert result == "override"
+    assert server._agent_name == "world-agent-1"
+    assert server._agent_name_is_env is True
+    assert "_agent_name_source" not in vars(server)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"LIVEKIT_AGENT_NAME": ""},
+        {"LIVEKIT_AGENT_NAME": "   "},
+        {"LIVEKIT_AGENT_NAME": "my-agent"},
+    ],
+)
+def test_dispatch_name_unset_blank_or_already_equal_is_noop(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env: dict[str, str],
+) -> None:
+    _install_fake_livekit(monkeypatch, FakeAgentServerV18)
+    module = _load_bootstrap(monkeypatch)
+
+    server = FakeAgentServerV18(agent_name="my-agent", source="code")
+    with caplog.at_level(logging.INFO, logger="fi.alk.harness.worker_isolation"):
+        result = module._apply_dispatch_name(server, env)
+
+    assert result == "noop"
+    assert server._agent_name == "my-agent"
+    assert server._agent_name_source == "code"
+    assert caplog.records == []
+
+
+def test_dispatch_name_server_without_agent_name_attr_creates_nothing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _install_fake_livekit(monkeypatch, FakeAgentServerNoKnobs)
+    module = _load_bootstrap(monkeypatch)
+
+    server = FakeAgentServerNoKnobs()
+    before = dict(vars(server))
+    with caplog.at_level(logging.WARNING, logger="fi.alk.harness.worker_isolation"):
+        result = module._apply_dispatch_name(
+            server, {"LIVEKIT_AGENT_NAME": "world-agent-0"}
+        )
+
+    assert result == "unsupported"
+    assert dict(vars(server)) == before
+    assert not hasattr(server, "_agent_name")
+    assert not hasattr(server, "_agent_name_source")
+    assert not hasattr(server, "_agent_name_is_env")
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_dispatch_name_rejected_setter_returns_unsupported_without_mutating_source(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _install_fake_livekit(monkeypatch, FakeAgentServerFull)
+    module = _load_bootstrap(monkeypatch)
+
+    server = FakeAgentServerNameRejected()
+    with caplog.at_level(logging.WARNING, logger="fi.alk.harness.worker_isolation"):
+        result = module._apply_dispatch_name(
+            server, {"LIVEKIT_AGENT_NAME": "world-agent-0"}
+        )
+
+    assert result == "unsupported"
+    assert server._agent_name == "my-agent"
+    assert server._agent_name_source == "code"
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_dispatch_name_only_installs_wrapper_awaits_run_and_leaves_isolation_noop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FI_WORKER_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("LIVEKIT_AGENT_NAME", "world-agent-0")
+    _install_fake_livekit(monkeypatch, FakeAgentServerV18)
+    _load_bootstrap(monkeypatch)
+
+    from livekit.agents.worker import AgentServer
+
+    assert getattr(AgentServer.run, "__alk_worker_isolation__", None) is True
+
+    server = AgentServer(agent_name="my-agent", source="code")
+    result = asyncio.run(server.run(devmode=True, unregistered=False))
+
+    assert result == "sentinel-return"
+    # Verified on entry to original `run`: `_agent_name` and `_agent_name_source` were
+    # overridden before `run()` started, while worker isolation stayed a no-op.
+    assert server.entry_state == (
+        "world-agent-0",
+        "override",
+        False,
+        0,
+        8081,
+        True,
+        False,
+    )
+    assert server._simulation is False
+    assert server._port == 8081
+    assert server._num_idle_processes == 0
+
+
+def test_livekit_dispatch_name_real_wheel_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("livekit.agents")
+    from livekit.agents.worker import AgentServer, ServerOptions
+
+    monkeypatch.delenv("FI_WORKER_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("LIVEKIT_AGENT_NAME", "alk-world-0")
+    module = _load_bootstrap(monkeypatch)
+
+    async def _entrypoint(_ctx: Any) -> None:
+        return None
+
+    # 1. Decorator form: `@server.rtc_session(agent_name="my-agent")`
+    decorated_server = AgentServer()
+    decorated_server.rtc_session(agent_name="my-agent")(_entrypoint)
+    assert decorated_server._agent_name == "my-agent"
+    assert module._apply_dispatch_name(decorated_server, dict(os.environ)) == "override"
+    assert decorated_server._agent_name == "alk-world-0"
+    if hasattr(decorated_server, "_agent_name_source"):
+        assert decorated_server._agent_name_source == "override"
+    if hasattr(decorated_server, "_agent_name_is_env"):
+        assert decorated_server._agent_name_is_env is True
+
+    # 2. ServerOptions form: `AgentServer.from_server_options(ServerOptions(...))`
+    options_server = AgentServer.from_server_options(
+        ServerOptions(entrypoint_fnc=_entrypoint, agent_name="my-agent")
+    )
+    assert options_server._agent_name == "my-agent"
+    assert module._apply_dispatch_name(options_server, dict(os.environ)) == "override"
+    assert options_server._agent_name == "alk-world-0"
+    if hasattr(options_server, "_agent_name_source"):
+        assert options_server._agent_name_source == "override"
+    if hasattr(options_server, "_agent_name_is_env"):
+        assert options_server._agent_name_is_env is True

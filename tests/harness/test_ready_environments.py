@@ -211,6 +211,176 @@ def test_a_release_with_every_world_held_back_fails(tmp_path, monkeypatch):
     assert error.value.code == "ready_environment_none"
 
 
+def _threads(monkeypatch):
+    """Seal in threads, so a test's fake `seal` is the one that runs."""
+    import concurrent.futures
+
+    monkeypatch.setattr(
+        ready, "_executor", lambda jobs: concurrent.futures.ThreadPoolExecutor(jobs)
+    )
+
+
+def _slow_seal(world, out, *, postgres_dsn):
+    """Later worlds finish first, so completion order is never the list's order."""
+    import time
+
+    time.sleep({"banking": 0.3, "hr": 0.2, "retail": 0.1}.get(world, 0))
+    if world == "hr":
+        raise ReleaseError("ready_environment_splits_invalid", "broken ledger")
+    (out / ready.archive_name(world)).write_bytes(world.encode())
+    return {"name": world, "archive": ready.archive_name(world)}
+
+
+def test_sealing_in_parallel_lists_what_sealing_in_turn_does(tmp_path, monkeypatch):
+    _threads(monkeypatch)
+    monkeypatch.setattr(ready, "seal", _slow_seal)
+    worlds = ("banking", "hr", "retail", "utilities")
+    lists = {
+        jobs: ready.publish(
+            tmp_path / str(jobs),
+            postgres_dsn="postgresql://unused",
+            version="1.2.3",
+            revision="abc",
+            worlds=worlds,
+            jobs=jobs,
+        )
+        for jobs in (1, 4)
+    }
+    assert lists[4] == lists[1]
+    assert [entry["name"] for entry in lists[4]["environments"]] == [
+        "banking",
+        "retail",
+        "utilities",
+    ]
+    assert lists[4]["held_back"] == {
+        "hr": "ready_environment_splits_invalid: broken ledger"
+    }
+    assert (tmp_path / "4" / ready.MANIFEST).read_bytes() == (
+        tmp_path / "1" / ready.MANIFEST
+    ).read_bytes()
+
+
+@pytest.mark.parametrize("jobs", [1, 3])
+def test_a_world_that_breaks_aborts_the_release(tmp_path, monkeypatch, jobs):
+    _threads(monkeypatch)
+    started = []
+
+    def seal(world, out, *, postgres_dsn):
+        started.append(world)
+        if world == "hr":
+            raise RuntimeError("the server went away")
+        return {"name": world}
+
+    monkeypatch.setattr(ready, "seal", seal)
+    with pytest.raises(RuntimeError, match="the server went away"):
+        ready.publish(
+            tmp_path / "out",
+            postgres_dsn="postgresql://unused",
+            version="1.2.3",
+            revision="abc",
+            worlds=("banking", "hr", "retail"),
+            jobs=jobs,
+        )
+    assert not (tmp_path / "out" / ready.MANIFEST).exists()
+    if jobs == 1:
+        assert started == ["banking", "hr"]
+
+
+def test_each_world_says_when_it_starts_and_how_long_it_took(
+    tmp_path, monkeypatch, capsys
+):
+    _threads(monkeypatch)
+    monkeypatch.setattr(ready, "seal", _slow_seal)
+    manifest = ready.publish(
+        tmp_path / "out",
+        postgres_dsn="postgresql://unused",
+        version="1.2.3",
+        revision="abc",
+        worlds=("banking", "hr", "retail"),
+        jobs=3,
+    )
+    captured = capsys.readouterr()
+    lines = captured.err.splitlines()
+    assert lines[0] == "sealing 3 ready environments, 3 at a time"
+    assert {line for line in lines if line.startswith("sealing ") and "ready" not in line} == {
+        "sealing banking",
+        "sealing hr",
+        "sealing retail",
+    }
+    finished = [line for line in lines if re.match(r"(sealed|held back) [a-z_]+ in ", line)]
+    assert [re.search(r"\((\d)/3\)", line).group(1) for line in finished] == ["1", "2", "3"]
+    assert re.fullmatch(r"sealed retail in 0m00s \(1/3\)", finished[0])
+    assert re.fullmatch(
+        r"held back hr in 0m00s \(2/3\): ready_environment_splits_invalid: broken ledger",
+        finished[1],
+    )
+    assert re.fullmatch(r"sealed 2 of 3 ready environments in \d+m\d\ds", lines[-1])
+    assert captured.out == ""
+    assert len(manifest["environments"]) == 2
+
+
+def test_worlds_held_back_in_worker_processes_are_named(tmp_path):
+    """The real pool: each world in a spawned process, its reason carried back to the list."""
+    with pytest.raises(ReleaseError) as error:
+        ready.publish(
+            tmp_path / "out",
+            postgres_dsn="postgresql://unused",
+            version="1.2.3",
+            revision="abc",
+            worlds=("nowhere", "elsewhere"),
+            jobs=2,
+        )
+    assert error.value.code == "ready_environment_none"
+    assert json.loads(error.value.detail.split(": ", 1)[1]) == {
+        "elsewhere": "ready_environment_unknown: elsewhere is not a ready environment",
+        "nowhere": "ready_environment_unknown: nowhere is not a ready environment",
+    }
+
+
+@pytest.mark.parametrize(
+    ("argv", "env"), [(["--jobs", "0"], {}), ([], {"ALK_READY_JOBS": "many"})]
+)
+def test_the_command_line_refuses_a_bad_number_of_jobs(tmp_path, monkeypatch, argv, env):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit):
+        ready.main(["--out", str(tmp_path), "--postgres-dsn", "postgresql://x", *argv])
+
+
+def test_the_command_line_seals_with_the_jobs_it_is_given(tmp_path, monkeypatch):
+    seen = {}
+
+    def publish(out, **kwargs):
+        seen.update(kwargs)
+        return {"environments": [], "held_back": {}}
+
+    monkeypatch.setattr(ready, "publish", publish)
+    monkeypatch.setenv("ALK_READY_JOBS", "3")
+    assert ready.main(["--out", str(tmp_path), "--postgres-dsn", "postgresql://x"]) == 0
+    assert seen["jobs"] == 3
+    assert ready.main(["--out", str(tmp_path), "--postgres-dsn", "x", "--jobs", "2"]) == 0
+    assert seen["jobs"] == 2
+
+
+@pytest.mark.skipif(not DSN, reason="set ALK_RELEASE_POSTGRES_DSN")
+def test_postgres_proofs_require_namespaces_by_default(tmp_path, monkeypatch):
+    from fi.alk.harness.releases import PolicyProfile, PostgresProof
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.world import handler_host
+
+    def unavailable(command, **kwargs):
+        raise handler_host.HandlerHostError("namespace unavailable")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "namespace_command", unavailable)
+    here = HERE / "retail"
+    environment = tmp_path / "environment"
+    ready.build_environment(here, environment)
+    with PostgresProof(here / "suite", environment, PolicyProfile(), DSN) as proof:
+        with pytest.raises(handler_host.HandlerHostError, match="namespace unavailable"):
+            proof.attempt(Scenario(name="default"), [])
+
+
 @pytest.mark.skipif(not DSN, reason="set ALK_RELEASE_POSTGRES_DSN")
 def test_a_published_world_is_what_the_list_names(tmp_path):
     out = tmp_path / "out"
@@ -253,15 +423,20 @@ def test_a_published_world_is_what_the_list_names(tmp_path):
     assert list(splits["splits"].values()).count("test") >= 4
     assert any(file["path"] == "splits.json" for file in suite["files"])
 
-    # The same source packs to the same archive, so an unchanged world is not registered again.
+    # The same source packs to the same archive, so an unchanged world is not registered again;
+    # sealed beside another world, each in its own process and databases, it is the same still.
     again = ready.publish(
         tmp_path / "again",
         postgres_dsn=DSN,
         version="1.2.3",
         revision="abc",
-        worlds=("retail",),
+        worlds=("retail", "taskly_site"),
+        jobs=2,
     )
-    assert again == manifest
+    assert again["held_back"] == {}
+    assert [entry["name"] for entry in again["environments"]] == ["retail", "taskly_site"]
+    assert again["environments"][0] == manifest["environments"][0]
+    assert {**again, "environments": again["environments"][:1]} == manifest
 
 
 def test_postgres_proof_restores_snapshot_and_batches_untouched_grades(tmp_path, monkeypatch):

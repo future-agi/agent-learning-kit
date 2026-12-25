@@ -11,10 +11,12 @@ name rather than implemented here.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import warnings
@@ -73,6 +75,8 @@ DEFAULT_MODEL = "gemini-3.7-flash"
 
 # The SDK reports its worker tool under either name depending on version, so both are granted.
 DELEGATION_TOOLS = ("Agent", "Task")
+_DISCONNECT_TIMEOUT_SECONDS = 30.0
+
 
 def _can_reach_its_workers(spec: SessionSpec, allowed: list[str]) -> None:
     """Refuse a session whose workers it has no way to call."""
@@ -138,6 +142,19 @@ def _sdk_server(server: ToolServer, *, gateway_compatible: bool = False) -> Any:
     )
 
 
+def _worker_effort(worker: WorkerSpec, parent: SessionSpec) -> str | None:
+    if not parent.effort:
+        return None
+    from ..config import reading_effort_for_model
+
+    effective_model = (
+        parent.model
+        if not worker.model or worker.model.strip().lower() == "inherit"
+        else worker.model
+    )
+    return reading_effort_for_model(effective_model)
+
+
 def _definition(worker: WorkerSpec, parent: SessionSpec) -> AgentDefinition:
     """A ``WorkerSpec`` as this SDK's own sub-agent definition."""
     tools = [name for name in worker.granted(parent) if name != DELEGATE_TOOL]
@@ -152,6 +169,7 @@ def _definition(worker: WorkerSpec, parent: SessionSpec) -> AgentDefinition:
         model=worker.model or "inherit",
         maxTurns=worker.max_turns,
         background=False,
+        effort=_worker_effort(worker, parent),
     )
 
 
@@ -177,6 +195,7 @@ def _child_of(parent: SessionSpec, worker: WorkerSpec) -> SessionSpec:
         ask=parent.ask,
         gated=parent.gated,
         thinking=parent.thinking,
+        effort=_worker_effort(worker, parent),
         permission_override=parent.permission_override,
         idle_timeout_seconds=parent.idle_timeout_seconds,
         read_root=worker.read_root or parent.read_root,
@@ -435,8 +454,10 @@ class ClaudeSession:
         stopped_by_hook: list[bool] | None = None,
         calls: _CallCount | None = None,
         rereads: Rereads | None = None,
+        owned_config_dir: str | None = None,
     ) -> None:
         self._options = options
+        self._owned_config_dir = owned_config_dir
         self._calls = calls or _CallCount(0)
         self._rereads = rereads
         self._reported_model = reported_model
@@ -482,9 +503,24 @@ class ClaudeSession:
         await self._client.connect()
 
     async def stop(self) -> None:
-        if self._client is not None:
-            await self._client.disconnect()
-            self._client = None
+        try:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                try:
+                    await asyncio.wait_for(
+                        client.disconnect(), timeout=_DISCONNECT_TIMEOUT_SECONDS
+                    )
+                except (TimeoutError, asyncio.TimeoutError):
+                    logger.warning(
+                        "Claude SDK client disconnect timed out after %.1fs; continuing teardown",
+                        _DISCONNECT_TIMEOUT_SECONDS,
+                    )
+        finally:
+            if self._owned_config_dir is not None:
+                owned_dir = self._owned_config_dir
+                self._owned_config_dir = None
+                shutil.rmtree(owned_dir, ignore_errors=True)
 
     async def send(self, message: str) -> None:
         if self._client is None:
@@ -887,7 +923,7 @@ class ClaudeBackend:
         named = (model or "").lower()
         if "claude" in named:
             return True
-        gateway_ready = agentcc.gateway() is not None or bool(
+        gateway_ready = agentcc.authoring_gateway() is not None or bool(
             os.environ.get("ALK_CLAUDE_GATEWAY_URL", "").strip()
             and os.environ.get("ALK_CLAUDE_GATEWAY_API_KEY", "").strip()
         )
@@ -900,6 +936,13 @@ class ClaudeBackend:
         reported = spec.model if gateway_wire_model(spec.model) != spec.model else None
         context = spec.conversation
         options = self._options(spec)
+        owned_config_dir: str | None = None
+        if not (
+            options.env.get("CLAUDE_CONFIG_DIR")
+            or os.environ.get("CLAUDE_CONFIG_DIR")
+        ):
+            owned_config_dir = tempfile.mkdtemp(prefix="alk-claude-config-")
+            options.env["CLAUDE_CONFIG_DIR"] = owned_config_dir
         calls = _CallCount(spec.call_budget)
         rereads = guard_rereads(options, call_of=calls.call_of)
         if spec.call_budget > 0:
@@ -919,6 +962,7 @@ class ClaudeBackend:
             stopped_by_hook=stopped_by_hook,
             calls=calls,
             rereads=rereads,
+            owned_config_dir=owned_config_dir,
         )
 
     def _options(self, spec: SessionSpec) -> ClaudeAgentOptions:
@@ -972,7 +1016,7 @@ class ClaudeBackend:
         # A whole skill with its references is one tool result; the default cap refuses it.
         environment.setdefault("MAX_MCP_OUTPUT_TOKENS", "60000")
         environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-        environment.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        environment["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
         environment.setdefault("CLAUDE_CODE_ENABLE_TELEMETRY", "0")
         environment.setdefault("DISABLE_TELEMETRY", "1")
         environment.setdefault("DISABLE_ERROR_REPORTING", "1")
@@ -1057,6 +1101,9 @@ class ClaudeBackend:
         ]
         if spec.thinking:
             options.thinking = thinking_config()
+        # Applied outside `if spec.thinking:` so scan sessions (thinking=False) still carry effort.
+        if spec.effort:
+            options.effort = spec.effort
         return options
 
 

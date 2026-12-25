@@ -1132,3 +1132,36 @@ def plan_node_workspace_compile(
         ["python3", "-I", "-c", _NODE_WORKSPACE_DIST_PROBE, *expected_dist_paths]
     )
     return steps, required_files
+
+
+def plan_node_package_compile(
+    pkg_dir: Path,
+    pkg_manifest: dict[str, Any],
+    missing_targets: list[str],
+    *,
+    node_workspace_bin: tuple[str, ...],
+) -> tuple[list[list[str]], list[str]]:
+    """Plan a safe compile step for a single-package TypeScript project.
+
+    Keeps the ``--ignore-scripts`` install invariant intact by admitting only
+    lockfile-installed ``tsc`` / ``tsc-multi`` builds with data-validated config.
+    """
+    if not missing_targets:
+        return [], []
+    pkg_root = pkg_dir.resolve()
+    pkg_name = str(pkg_manifest.get("name") or pkg_root.name)
+    required_files: list[str] = []
+    compiler_bin, admitted_args = _node_admitted_compile(
+        pkg_root,
+        pkg_root,
+        pkg_manifest,
+        pkg_name=pkg_name,
+        missing_sample=missing_targets[0],
+        required_files=required_files,
+        workspace_by_name=None,
+    )
+    steps: list[list[str]] = [
+        [*node_workspace_bin, ".", compiler_bin, *admitted_args],
+        ["python3", "-I", "-c", _NODE_WORKSPACE_DIST_PROBE, *missing_targets],
+    ]
+    return steps, required_files

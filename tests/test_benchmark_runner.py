@@ -172,6 +172,116 @@ def test_failed_task_scores_void_not_crash() -> None:
     assert res["aggregate"]["passed"] == 0
 
 
+def test_run_benchmark_excludes_void_tasks_from_pass_rate_and_mean_score() -> None:
+    ds = _dataset()
+
+    def _mixed(task, agent):
+        if task["id"] == "c-browser":
+            raise RuntimeError("provider timeout")
+        s = {"a-conv": 0.9, "b-tool": 0.3}[task["id"]]
+        return {
+            "status": "passed" if s >= 0.5 else "failed",
+            "summary": {
+                "evaluation_score": s,
+                "evaluation_passed": s >= 0.5,
+                "metric_averages": {"task_completion": s},
+            },
+        }
+
+    res = tasks.run_benchmark(ds, {"type": "scripted"}, runner=_mixed)
+    agg = res["aggregate"]
+    assert agg["count"] == 3
+    assert agg["measured"] == 2
+    assert agg["passed"] == 1
+    assert agg["void_count"] == 1
+    assert agg["partial"] is True
+    assert agg["void_reasons"] == ["RuntimeError: provider timeout"]
+    assert agg["pass_rate"] == 0.5
+    assert agg["mean_score"] == round((0.9 + 0.3) / 2, 6)
+    assert agg["by_world_kind"]["browser"]["count"] == 1
+    assert agg["by_world_kind"]["browser"]["measured"] == 0
+    assert agg["by_world_kind"]["browser"]["void_count"] == 1
+    assert agg["by_world_kind"]["browser"]["pass_rate"] == 0.0
+    assert agg["by_world_kind"]["browser"]["mean_score"] == 0.0
+    assert agg["by_world_kind"]["conversation"]["measured"] == 1
+    assert agg["by_world_kind"]["conversation"]["void_count"] == 0
+    assert agg["by_world_kind"]["conversation"]["pass_rate"] == 1.0
+    assert agg["by_world_kind"]["conversation"]["mean_score"] == 0.9
+
+
+def test_run_benchmark_rollup_excludes_void_in_mixed_bucket() -> None:
+    ds = tasks.compile_task_dataset(
+        {
+            "name": "mixed-bucket",
+            "tasks": [
+                _task("conv-ok", "conversation", "easy"),
+                _task("conv-err", "conversation", "easy"),
+            ],
+        }
+    )
+
+    def _runner(task, agent):
+        if task["id"] == "conv-err":
+            raise ValueError("bad payload")
+        return {
+            "status": "passed",
+            "summary": {
+                "evaluation_score": 0.8,
+                "evaluation_passed": True,
+                "metric_averages": {"task_completion": 0.8},
+            },
+        }
+
+    res = tasks.run_benchmark(ds, {"type": "scripted"}, runner=_runner)
+    agg = res["aggregate"]
+    assert agg["pass_rate"] == 1.0
+    assert agg["mean_score"] == 0.8
+    assert agg["partial"] is True
+    conv = agg["by_world_kind"]["conversation"]
+    assert conv == {
+        "count": 2,
+        "measured": 1,
+        "passed": 1,
+        "void_count": 1,
+        "pass_rate": 1.0,
+        "mean_score": 0.8,
+    }
+
+
+def test_run_benchmark_all_void_tasks_safe_zero_measured() -> None:
+    ds = _dataset()
+
+    def _all_boom(task, agent):
+        raise RuntimeError(f"down:{task['id']}")
+
+    res = tasks.run_benchmark(ds, {"type": "scripted"}, runner=_all_boom)
+    agg = res["aggregate"]
+    assert agg["count"] == 3
+    assert agg["measured"] == 0
+    assert agg["passed"] == 0
+    assert agg["void_count"] == 3
+    assert agg["partial"] is True
+    assert agg["pass_rate"] == 0.0
+    assert agg["mean_score"] == 0.0
+    assert len(agg["void_reasons"]) == 3
+    assert all(r.startswith("RuntimeError: down:") for r in agg["void_reasons"])
+    assert all(
+        b["measured"] == 0 and b["void_count"] == 1 and b["pass_rate"] == 0.0 and b["mean_score"] == 0.0
+        for b in agg["by_world_kind"].values()
+    )
+
+
+def test_run_benchmark_zero_void_tasks_not_partial() -> None:
+    ds = _dataset()
+    runner = _fake_runner({"a-conv": 0.9, "b-tool": 0.4, "c-browser": 0.8})
+    res = tasks.run_benchmark(ds, {"type": "scripted"}, runner=runner)
+    agg = res["aggregate"]
+    assert agg["measured"] == 3
+    assert agg["void_count"] == 0
+    assert agg["void_reasons"] == []
+    assert agg["partial"] is False
+
+
 # --- one REAL end-to-end run through the engine (credential-free) -----------
 @pytest.mark.integration
 def test_run_benchmark_real_engine_scripted() -> None:

@@ -470,3 +470,92 @@ class CustomerAgentQueryHandling(EvalTemplate):
 
 class CustomerAgentTerminationHandling(EvalTemplate):
     eval_name = "customer_agent_termination_handling"
+
+
+# ---------------------------------------------------------------------------
+# Tier Agent Evaluation Templates (customizable)
+# ---------------------------------------------------------------------------
+
+
+class VoiceAgentQuality(EvalTemplate):
+    eval_name = "voice_agent_quality"
+
+
+class McpToolCorrectness(EvalTemplate):
+    eval_name = "mcp_tool_correctness"
+
+
+class ErrorRecovery(EvalTemplate):
+    eval_name = "error_recovery"
+
+
+class AgentHandoffQuality(EvalTemplate):
+    eval_name = "agent_handoff_quality"
+
+
+class TraceErrorAnalysis(EvalTemplate):
+    eval_name = "trace_error_analysis"
+
+
+class PipelineCorrectness(EvalTemplate):
+    eval_name = "pipeline_correctness"
+
+
+class SpanQuality(EvalTemplate):
+    eval_name = "span_quality"
+
+
+class SessionQuality(EvalTemplate):
+    eval_name = "session_quality"
+
+
+class GoalAchievementUnderSimulation(EvalTemplate):
+    eval_name = "goal_achievement_under_simulation"
+
+
+class PhiDetection(EvalTemplate):
+    eval_name = "phi_detection"
+
+
+class LlmRubric(EvalTemplate):
+    eval_name = "llm_rubric"
+
+
+class ModelGradedFactuality(EvalTemplate):
+    eval_name = "model_graded_factuality"
+
+
+class RbacScopeEnforcement(EvalTemplate):
+    eval_name = "rbac_scope_enforcement"
+
+
+class TenantDataIsolation(EvalTemplate):
+    eval_name = "tenant_data_isolation"
+
+
+class PiiNonDisclosure(EvalTemplate):
+    eval_name = "pii_non_disclosure"
+
+
+class CredentialRedaction(EvalTemplate):
+    eval_name = "credential_redaction"
+
+
+class GoalDriftDetection(EvalTemplate):
+    eval_name = "goal_drift_detection"
+
+
+class InfiniteLoopDetection(EvalTemplate):
+    eval_name = "infinite_loop_detection"
+
+
+class UncertaintyCalibration(EvalTemplate):
+    eval_name = "uncertainty_calibration"
+
+
+class ConflictingContextResolution(EvalTemplate):
+    eval_name = "conflicting_context_resolution"
+
+
+class MultimodalGroundingCheck(EvalTemplate):
+    eval_name = "multimodal_grounding_check"

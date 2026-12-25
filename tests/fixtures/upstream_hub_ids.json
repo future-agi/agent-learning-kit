@@ -1,0 +1,54 @@
+{
+  "schema_version": "futureagi.upstream-hub-ids.v1",
+  "description": "Verified Hugging Face dataset Hub IDs cited from fineenvs-upstream manifests and sources (P2-0.1).",
+  "hub_ids": {
+    "huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train": {
+      "source_file": "04-smoldataenvs/project.yaml",
+      "line": 12,
+      "excerpt": "- FineEnvs/SmolDataEnvs-harbor-train",
+      "consumers": ["public_benchmarks:smoldataenvs", "harbor_suite:smoldataenvs"]
+    },
+    "huggingface.co/datasets/LiteFold/RetroEnv": {
+      "source_file": "09-retroenv/project.yaml",
+      "line": 27,
+      "excerpt": "- LiteFold/RetroEnv              # the full release: tasks, known routes, stock, reaction library",
+      "consumers": ["public_benchmarks:retro-env"]
+    },
+    "huggingface.co/datasets/FineEnvs/PortSimEnv": {
+      "source_file": "07-simulation-environments/portsim-v1/project.yaml",
+      "line": 18,
+      "excerpt": "- FineEnvs/PortSimEnv",
+      "consumers": ["public_benchmarks:portsim"]
+    },
+    "huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv": {
+      "source_file": "07-simulation-environments/airopsenv/project.yaml",
+      "line": 16,
+      "excerpt": "- earakely-scale/AirOpsEnv-AgentEnv",
+      "consumers": ["public_benchmarks:airops"]
+    },
+    "huggingface.co/datasets/FineEnvs/openai-math": {
+      "source_file": "08-math-environments/openai-math/project.yaml",
+      "line": 14,
+      "excerpt": "- FineEnvs/openai-math",
+      "consumers": ["harbor_suite:openai-math"]
+    },
+    "huggingface.co/datasets/FineEnvs/fineproof-envs-train": {
+      "source_file": "08-math-environments/fineproof/project.yaml",
+      "line": 16,
+      "excerpt": "- FineEnvs/fineproof-envs-train",
+      "consumers": ["harbor_suite:fineproof-envs"]
+    },
+    "huggingface.co/datasets/XiaomiMiMo/MiMo-V2.6-RL-oss": {
+      "source_file": "tooling/mimo-rl-explorer/mimo_harbor/source.py",
+      "line": 9,
+      "excerpt": "DATASET = \"XiaomiMiMo/MiMo-V2.6-RL-oss\"",
+      "consumers": ["harbor_suite:mimo-v2-6-rl"]
+    },
+    "huggingface.co/datasets/sarvamai/indic-ocr-bench": {
+      "source_file": "06-multilingual/project.yaml",
+      "line": 17,
+      "excerpt": "- sarvamai/indic-ocr-bench",
+      "consumers": ["public_benchmarks:sarvam_indic_ocr"]
+    }
+  }
+}

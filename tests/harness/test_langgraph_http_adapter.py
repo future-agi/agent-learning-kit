@@ -1339,3 +1339,271 @@ graph = builder.compile()
 
     assert status == 500
     assert "user_id" in body["error"]
+
+
+RECORDING_GRAPH = """
+SEEN = []
+
+
+class Graph:
+    async def ainvoke(self, state):
+        SEEN.append(state["messages"])
+        return {"final_report": "ok"}
+
+
+graph = Graph()
+"""
+
+
+@pytest.mark.parametrize(
+    "blank_entry",
+    [
+        {"role": "user"},
+        {"role": "user", "content": None},
+        {"role": "user", "content": ""},
+        {"role": "user", "content": "   \t\n"},
+        {"content": "   "},
+        {"role": "assistant"},
+        {"role": "assistant", "content": None},
+        {"role": "assistant", "content": ""},
+        {"role": "assistant", "content": " \n "},
+        {"role": "ASSISTANT", "content": "  "},
+        {"role": "assistant", "content": "", "tool_calls": []},
+        {"role": "assistant", "content": None, "tool_calls": None},
+    ],
+    ids=[
+        "user-missing",
+        "user-none",
+        "user-empty",
+        "user-whitespace",
+        "default-role-whitespace",
+        "assistant-missing",
+        "assistant-none",
+        "assistant-empty",
+        "assistant-whitespace",
+        "assistant-uppercase-whitespace",
+        "assistant-empty-tool-calls",
+        "assistant-none-tool-calls",
+    ],
+)
+def test_invoke_drops_blank_user_and_assistant_history_entries(
+    load, blank_entry
+) -> None:
+    adapter = load(RECORDING_GRAPH, "history_blank_graph")
+    kept = {"role": "user", "content": "Hello"}
+
+    assert adapter._invoke({"messages": [blank_entry, kept], "new_message": kept}) == {
+        "content": "ok"
+    }
+    assert sys.modules["history_blank_graph.graph"].SEEN == [[kept]]
+
+
+def test_invoke_keeps_tool_calls_tool_results_system_and_normal_turns(load) -> None:
+    adapter = load(RECORDING_GRAPH, "history_keep_graph")
+    tool_calls = [{"id": "call_1", "name": "lookup", "args": {"order": "42"}}]
+    history = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "system", "content": ""},
+        {"role": "system", "content": None},
+        {"role": "user", "content": None},
+        {"role": "user", "content": "  Check order 42  "},
+        {"role": "assistant", "content": ""},
+        {"role": "assistant", "content": "", "tool_calls": tool_calls},
+        {"role": "assistant", "content": None, "tool_calls": tool_calls},
+        {"role": "tool", "tool_call_id": "call_1", "name": "lookup", "content": ""},
+        {
+            "role": "tool",
+            "tool_call_id": "call_2",
+            "name": "lookup",
+            "content": "shipped",
+        },
+        {"role": "assistant", "content": "   "},
+        {"role": "assistant", "content": "Order 42 shipped."},
+        {"role": "user", "content": "Thanks"},
+    ]
+
+    assert adapter._invoke(
+        {"messages": history, "new_message": {"role": "user", "content": "Thanks"}}
+    ) == {"content": "ok"}
+    assert sys.modules["history_keep_graph.graph"].SEEN == [
+        [
+            {"role": "system", "content": "Be concise."},
+            {"role": "system", "content": ""},
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "  Check order 42  "},
+            {"role": "assistant", "content": "", "tool_calls": tool_calls},
+            {"role": "assistant", "content": "", "tool_calls": tool_calls},
+            {
+                "role": "tool",
+                "content": "",
+                "tool_call_id": "call_1",
+                "name": "lookup",
+            },
+            {
+                "role": "tool",
+                "content": "shipped",
+                "tool_call_id": "call_2",
+                "name": "lookup",
+            },
+            {"role": "assistant", "content": "Order 42 shipped."},
+            {"role": "user", "content": "Thanks"},
+        ]
+    ]
+
+
+def test_invoke_skips_blank_new_message_and_deduplicates_tool_result(load) -> None:
+    adapter = load(RECORDING_GRAPH, "history_new_message_graph")
+    kept = {"role": "user", "content": "Hello"}
+    for blank_new_message in (
+        {},
+        {"content": None},
+        {"content": ""},
+        {"role": "user", "content": "   "},
+        {"role": "assistant", "content": "\n"},
+    ):
+        assert adapter._invoke(
+            {"messages": [kept], "new_message": blank_new_message}
+        ) == {"content": "ok"}
+
+    tool_result = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "name": "lookup",
+        "content": "shipped",
+    }
+    assert adapter._invoke(
+        {"messages": [kept, tool_result], "new_message": dict(tool_result)}
+    ) == {"content": "ok"}
+    assert sys.modules["history_new_message_graph.graph"].SEEN == [
+        [kept],
+        [kept],
+        [kept],
+        [kept],
+        [kept],
+        [kept, tool_result],
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "messages": [
+                {"role": "user", "content": ""},
+                {"role": "assistant", "content": None},
+            ]
+        },
+        {
+            "messages": [{"role": "user", "content": "   "}],
+            "new_message": {"content": "   "},
+        },
+        {"new_message": {"content": None}},
+        {"new_message": {"content": ""}},
+        {"new_message": {}},
+    ],
+    ids=[
+        "only-blank-history",
+        "blank-history-and-new-message",
+        "none-new-message",
+        "empty-new-message",
+        "missing-new-message-content",
+    ],
+)
+def test_invoke_rejects_requests_with_only_blank_messages(load, payload) -> None:
+    adapter = load(RECORDING_GRAPH, "history_empty_graph")
+
+    with pytest.raises(ValueError, match="chat request contains no messages"):
+        adapter._invoke(payload)
+    assert sys.modules["history_empty_graph.graph"].SEEN == []
+
+
+def test_invoke_decodes_fi_alk_json_string_tool_calls(load) -> None:
+    from fi.simulate.agent.wrappers.http import _messages_for_protocol
+
+    adapter = load(RECORDING_GRAPH, "history_alk_protocol_graph")
+    first_call = [{"id": "c1", "name": "lookup", "args": {"order": "42"}}]
+    second_call = [
+        {
+            "id": "c2",
+            "type": "function",
+            "function": {"name": "status", "arguments": '{"order":"42"}'},
+        }
+    ]
+    history = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "tool_calls": first_call},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {
+            "role": "assistant",
+            "content": "Checking status.",
+            "tool_calls": second_call,
+        },
+        {"role": "tool", "tool_call_id": "c2", "content": "shipped"},
+    ]
+    encoded = _messages_for_protocol(history, "fi.alk")
+    assert isinstance(encoded[1]["tool_calls"], str)
+    assert isinstance(encoded[3]["tool_calls"], str)
+
+    assert adapter._invoke(
+        {"messages": encoded, "new_message": dict(history[-1])}
+    ) == {"content": "ok"}
+
+    assistant_turn = {"role": "assistant", "content": None, "tool_calls": first_call}
+    assert adapter._invoke(
+        {
+            "messages": _messages_for_protocol([history[0], assistant_turn], "fi.alk"),
+            "new_message": dict(assistant_turn),
+        }
+    ) == {"content": "ok"}
+
+    assert sys.modules["history_alk_protocol_graph.graph"].SEEN == [
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": first_call},
+            {"role": "tool", "content": "ok", "tool_call_id": "c1"},
+            {
+                "role": "assistant",
+                "content": "Checking status.",
+                "tool_calls": second_call,
+            },
+            {"role": "tool", "content": "shipped", "tool_call_id": "c2"},
+        ],
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": first_call},
+        ],
+    ]
+
+
+@pytest.mark.parametrize(
+    "raw_tool_calls",
+    ["", "   ", "{not json", "[]", "{}", "null", "123", '"[]"'],
+    ids=[
+        "empty-string",
+        "whitespace-string",
+        "invalid-json",
+        "empty-json-list",
+        "json-object",
+        "json-null",
+        "json-number",
+        "double-encoded-list",
+    ],
+)
+def test_invoke_ignores_empty_or_invalid_tool_calls_strings(
+    load, raw_tool_calls: str
+) -> None:
+    adapter = load(RECORDING_GRAPH, "history_bad_tool_calls_graph")
+    kept = {"role": "user", "content": "Hello"}
+    with_text = {
+        "role": "assistant",
+        "content": "Still answering.",
+        "tool_calls": raw_tool_calls,
+    }
+    blank = {"role": "assistant", "content": "", "tool_calls": raw_tool_calls}
+
+    assert adapter._invoke(
+        {"messages": [blank, with_text, kept], "new_message": kept}
+    ) == {"content": "ok"}
+    assert sys.modules["history_bad_tool_calls_graph.graph"].SEEN == [
+        [{"role": "assistant", "content": "Still answering."}, kept]
+    ]

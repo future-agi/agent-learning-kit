@@ -145,6 +145,14 @@ from .backends import (
     TaskStatus,
     ThreadPoolBackend,
     ThreadPoolConfig,
+    ProviderBatchBackend,
+    ProviderBatchConfig,
+    ProviderBatchError,
+    ProviderBatchJob,
+    ProviderBatchResult,
+    ProviderBatchRowRequest,
+    ProviderBatchRowResult,
+    UnsupportedBatchProviderError,
 )
 
 # Resilience
@@ -244,6 +252,14 @@ __all__ = [
     "TaskStatus",
     "ThreadPoolBackend",
     "ThreadPoolConfig",
+    "ProviderBatchBackend",
+    "ProviderBatchConfig",
+    "ProviderBatchError",
+    "ProviderBatchJob",
+    "ProviderBatchResult",
+    "ProviderBatchRowRequest",
+    "ProviderBatchRowResult",
+    "UnsupportedBatchProviderError",
     # Resilience
     "ResilientBackend",
     "ResilienceConfig",

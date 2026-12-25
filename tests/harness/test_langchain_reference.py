@@ -225,8 +225,7 @@ def test_build_runs_the_agent_with_the_langgraph_adapter_and_binds_the_tool_trac
 
     command = json.dumps(agent.run_command)
     assert "ThreadingHTTPServer" in command
-    # The adapter's own loader, and not the callback bridge, whose loop per request would
-    # strand a client built once.
+    # A declared graph uses the LangGraph adapter rather than the callback bridge.
     assert "_load_graph" in command
     assert "ALK_CALLBACK_ENTRYPOINT" not in agent.environment
     assert agent.environment["ALK_LANGGRAPH_ENTRYPOINT"] == "agent.py:agent"

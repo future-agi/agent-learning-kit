@@ -838,7 +838,9 @@ def test_the_cloud_eval_registry_without_a_redirect_still_loads(monkeypatch):
 
     assert [host for host, _ in seen] == [_COLLECTOR]
     assert list(loaded) == ["toxicity"]
-    assert cloud_registry._CACHE == {("http://" + _COLLECTOR, "fake-api-key"): loaded}
+    assert cloud_registry._CACHE == {
+        ("http://" + _COLLECTOR, "fake-api-key", "fake-secret-key"): loaded
+    }
 
 
 @pytest.mark.parametrize("status", _STATUSES)

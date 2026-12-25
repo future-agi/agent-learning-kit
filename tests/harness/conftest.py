@@ -140,3 +140,18 @@ def share_refused(monkeypatch):
         return "actor_share" in counted
 
     return check
+
+
+@pytest.fixture
+def hosted_namespace():
+    if os.environ.get("ALK_HANDLER_ISOLATION") != "namespace":
+        pytest.skip("requires the hosted image's user, mount, and network namespaces")
+
+
+@pytest.fixture
+def scenario_launcher(monkeypatch):
+    """Run trusted fixtures in a real interpreter on test hosts without namespaces."""
+    if os.environ.get("ALK_HANDLER_ISOLATION") != "namespace":
+        from fi.alk.harness.world import handler_host
+
+        monkeypatch.setattr(handler_host, "namespace_command", lambda command, **kwargs: command)

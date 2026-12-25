@@ -360,3 +360,9 @@ def _register_builtin_metrics(registry: LocalMetricRegistry) -> None:
     registry.register_lazy("json_syntax", _structured("JSONSyntaxOnly"))
     registry.register_lazy("structured_output_score", _structured("StructuredOutputScore"))
     registry.register_lazy("quick_structured_check", _structured("QuickStructuredCheck"))
+
+    # Register local tier Code evaluations
+    from ..metrics.tiers import TIER_EVAL_CLASSES
+
+    for _tier_name, _tier_cls in TIER_EVAL_CLASSES.items():
+        registry.register(_tier_name, _tier_cls)

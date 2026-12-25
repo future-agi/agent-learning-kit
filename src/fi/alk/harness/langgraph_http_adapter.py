@@ -673,7 +673,7 @@ _CONTEXTUAL = _takes_context(GRAPH) and _default_context_available(GRAPH)
 
 
 async def _run_graph(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     timeout: float,
     abandoned: threading.Event,
     config: dict[str, Any] | None = None,
@@ -711,7 +711,7 @@ async def _run_graph(
 
 
 def _submit(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     timeout: float,
     abandoned: threading.Event,
     config: dict[str, Any] | None = None,
@@ -762,19 +762,57 @@ def close() -> None:
             loop.close()
 
 
+_DEFAULT_ROLE = "user"
+_TOOL_ROLE = "tool"
+_BLANK_DROPPABLE_ROLES = frozenset((_DEFAULT_ROLE, "assistant"))
+_TOOL_MESSAGE_FIELDS = ("tool_call_id", "name")
+
+
+def _decode_tool_calls(raw_tool_calls: Any) -> list[Any] | None:
+    if isinstance(raw_tool_calls, str):
+        try:
+            raw_tool_calls = json.loads(raw_tool_calls)
+        except ValueError:
+            return None
+    if isinstance(raw_tool_calls, list) and raw_tool_calls:
+        return raw_tool_calls
+    return None
+
+
+def _history_message(message: Any) -> dict[str, Any] | None:
+    if not isinstance(message, dict):
+        return None
+    role = str(message.get("role") or _DEFAULT_ROLE).strip() or _DEFAULT_ROLE
+    role_lower = role.lower()
+    content = str(message.get("content") or "")
+    tool_calls = _decode_tool_calls(message.get("tool_calls"))
+    if (
+        role_lower in _BLANK_DROPPABLE_ROLES
+        and not content.strip()
+        and tool_calls is None
+    ):
+        return None
+    entry: dict[str, Any] = {"role": role, "content": content}
+    if tool_calls is not None:
+        entry["tool_calls"] = tool_calls
+    if role_lower == _TOOL_ROLE:
+        for field in _TOOL_MESSAGE_FIELDS:
+            if message.get(field) is not None:
+                entry[field] = message[field]
+    return entry
+
+
 def _invoke(payload: dict[str, Any]) -> dict[str, str]:
     raw_messages = payload.get("messages")
     raw_messages = raw_messages if isinstance(raw_messages, list) else []
     messages = [
-        {"role": str(message.get("role") or "user"), "content": str(message.get("content") or "")}
+        entry
         for message in raw_messages
-        if isinstance(message, dict)
+        if (entry := _history_message(message)) is not None
     ]
-    new_message = payload.get("new_message")
-    if isinstance(new_message, dict):
-        current = {"role": "user", "content": str(new_message.get("content") or "")}
-        if not messages or messages[-1] != current:
-            messages.append(current)
+    current = _history_message(payload.get("new_message"))
+    if current is not None and (not messages or messages[-1] != current):
+        messages.append(current)
     if not messages:
         raise ValueError("chat request contains no messages")
     timeout = float(os.environ.get("ALK_LANGGRAPH_TIMEOUT_SECONDS", "110"))

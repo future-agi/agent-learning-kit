@@ -95,7 +95,9 @@ def _answer(source: Path, subfolder: str) -> dict[str, Any]:
     if instrumentation in _INSTRUMENTATIONS:
         result["instrumentation"] = instrumentation
     node_instrumentation = _safe_instrumentation(
-        detect_script_instrumentation, source, subfolder
+        detect_script_instrumentation,
+        source,
+        subfolder,
     )
     if node_instrumentation in _INSTRUMENTATIONS:
         result["node_instrumentation"] = node_instrumentation

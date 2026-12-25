@@ -14,12 +14,14 @@ import asyncio
 import base64
 import ipaddress
 import json
+import logging
 import re
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -37,7 +39,11 @@ from .call_runner import (
     _upload_tool_trace,
 )
 from .chat_call_runner import _duration_ms
-from .cua_rl_lane import _snapshot_from_state
+from .cua_rl_lane import (
+    DEFAULT_MAX_REFERENCE_IMAGE_BYTES,
+    _snapshot_from_state,
+    load_surface_reference_png,
+)
 from .episode_driver import PublicTool
 from .hosted_agent import (
     AgentSpec,
@@ -58,6 +64,8 @@ from .run.conversation import Exchange, Transcript
 from .usage import simulator_funding
 from .world.runtime import Call
 from .world_door import BROWSER_CUA_TOOLS, DESKTOP_CUA_TOOLS, SurfaceExecutor
+
+logger = logging.getLogger(__name__)
 
 CUA_TURN_PROTOCOL = "alk.cua-turn.v1"
 MAX_ACTIONS_PER_TURN = 10
@@ -98,7 +106,7 @@ class SurfacePolicy(Protocol):
 class SurfaceEpisodeResult:
     """Outcome of running one harness-driven surface episode."""
 
-    status: str  # "completed" | "step_budget_exhausted" | "deadline_exceeded"
+    status: str  # "completed" | "step_budget_exhausted" | "turn_budget_exhausted" | "deadline_exceeded" | "observe_timeout"
     steps: int
     turns: int
     tokens: int
@@ -114,7 +122,9 @@ async def run_surface_episode(
     task: dict[str, Any],
     tools: Sequence[PublicTool],
     max_steps: int = DEFAULT_MAX_STEPS,
+    max_turns: int | None = None,
     deadline_s: float = DEFAULT_DEADLINE_SECONDS,
+    observe_timeout_s: float | None = None,
 ) -> SurfaceEpisodeResult:
     """Run one observe -> decide -> act loop against `SurfaceExecutor`.
 
@@ -141,23 +151,55 @@ async def run_surface_episode(
             int(getattr(policy, "tokens", 0) or 0),
             int(getattr(exc, "spent_tokens", 0) or 0),
         )
+        # What the call did before it failed, so the runner can still report the call.
+        if getattr(exc, "partial_episode", None) is None:
+            exc.partial_episode = SurfaceEpisodeResult(  # type: ignore[attr-defined]
+                status="aborted",
+                steps=steps_taken,
+                turns=turns_taken,
+                tokens=exc.spent_tokens,  # type: ignore[attr-defined]
+                messages=list(messages),
+                actions=list(actions_log),
+                calls=list(calls),
+            )
         return exc
 
     try:
         while steps_taken < max_steps:
+            if max_turns is not None and turns_taken >= max_turns:
+                status = "turn_budget_exhausted"
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 status = "deadline_exceeded"
                 break
 
+            observe_budget = (
+                min(remaining, float(observe_timeout_s))
+                if observe_timeout_s is not None
+                else remaining
+            )
             try:
                 obs = await asyncio.wait_for(
                     asyncio.to_thread(executor.observe),
-                    timeout=remaining,
+                    timeout=observe_budget,
                 )
             except (TimeoutError, asyncio.TimeoutError):
-                status = "deadline_exceeded"
+                status = (
+                    "observe_timeout"
+                    if turns_taken == 0 or observe_budget < remaining
+                    else "deadline_exceeded"
+                )
                 break
+            except CallAborted:
+                raise
+            except Exception as exc:  # noqa: BLE001 - sandbox observe failure is platform infra
+                raise _attach_spent(
+                    CallAborted(
+                        f"surface_observe_failed: {type(exc).__name__}: {exc}",
+                        code="call_failed",
+                    )
+                ) from exc
 
             turn_obs = {
                 **dict(obs),
@@ -167,7 +209,7 @@ async def run_surface_episode(
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                status = "deadline_exceeded"
+                status = "observe_timeout" if turns_taken == 0 else "deadline_exceeded"
                 break
 
             try:
@@ -179,7 +221,7 @@ async def run_surface_episode(
                 status = "deadline_exceeded"
                 break
             except CallAborted as exc:
-                raise _attach_spent(exc)
+                raise _attach_spent(exc) from exc
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -296,6 +338,9 @@ async def run_surface_episode(
             if turn.done:
                 status = "completed"
                 break
+            if max_turns is not None and turns_taken >= max_turns:
+                status = "turn_budget_exhausted"
+                break
     finally:
         await policy.close()
 
@@ -378,6 +423,7 @@ class ModelSurfacePolicy:
         self._max_history_screenshots = max(1, int(max_history_screenshots))
         self._timeout_seconds = float(timeout_seconds)
         self._messages: list[dict[str, Any]] = []
+        self._pinned_images: set[tuple[int, int]] = set()
         self._pending_tool_call_ids: list[str] = []
         self._initialized = False
         self.tokens = 0
@@ -401,13 +447,17 @@ class ModelSurfacePolicy:
         return "\n\n".join(p for p in parts if p)
 
     def _trim_screenshot_history(self) -> None:
-        """Retain only the most recent `self._max_history_screenshots` image parts in `self._messages`."""
+        """Retain only the most recent `self._max_history_screenshots` non-pinned image parts."""
         image_positions: list[tuple[int, int]] = []
         for msg_idx, msg in enumerate(self._messages):
             content = msg.get("content")
             if isinstance(content, list):
                 for part_idx, part in enumerate(content):
-                    if isinstance(part, Mapping) and part.get("type") == "image_url":
+                    if (
+                        isinstance(part, Mapping)
+                        and part.get("type") == "image_url"
+                        and (msg_idx, part_idx) not in self._pinned_images
+                    ):
                         image_positions.append((msg_idx, part_idx))
         excess = len(image_positions) - self._max_history_screenshots
         if excess <= 0:
@@ -424,7 +474,8 @@ class ModelSurfacePolicy:
         task: dict[str, Any],
         tools: Sequence[PublicTool],
     ) -> PolicyTurn:
-        if not self._initialized:
+        first_turn = not self._initialized
+        if first_turn:
             self._messages.append(
                 {"role": "system", "content": self._build_system_prompt(task)}
             )
@@ -444,14 +495,18 @@ class ModelSurfacePolicy:
                 )
             self._pending_tool_call_ids = []
 
+        screenshot_only = (
+            str(task.get("observation") or "full").strip().lower() == "screenshot"
+        )
         url = str(observation.get("url") or "")
         viewport = observation.get("viewport") or {}
-        a11y_tree = observation.get("a11y_tree") or []
+        a11y_tree = [] if screenshot_only else (observation.get("a11y_tree") or [])
         summary_lines = [
             f"Step: {observation.get('step', 0)}",
-            f"URL: {url or '(none)'}",
             f"Viewport: {viewport.get('width', '?')}x{viewport.get('height', '?')}",
         ]
+        if not screenshot_only:
+            summary_lines.insert(1, f"URL: {url or '(none)'}")
         if a11y_tree:
             summary_lines.append(
                 "Accessibility tree: " + json.dumps(a11y_tree[:100], default=str)[:4000]
@@ -459,6 +514,19 @@ class ModelSurfacePolicy:
         content_parts: list[dict[str, Any]] = [
             {"type": "text", "text": "\n".join(summary_lines)}
         ]
+        pinned_local_indices: list[int] = []
+        if first_turn:
+            ref_b64 = task.get("reference_png_b64")
+            if not ref_b64 and isinstance(task.get("reference_png"), (bytes, bytearray)):
+                ref_b64 = base64.b64encode(bytes(task["reference_png"])).decode("ascii")
+            if isinstance(ref_b64, str) and ref_b64:
+                pinned_local_indices.append(len(content_parts))
+                content_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{ref_b64}"},
+                    }
+                )
         png = observation.get("screenshot_png")
         if isinstance(png, (bytes, bytearray)) and png:
             b64 = base64.b64encode(bytes(png)).decode("ascii")
@@ -468,6 +536,9 @@ class ModelSurfacePolicy:
                     "image_url": {"url": f"data:image/png;base64,{b64}"},
                 }
             )
+        msg_idx = len(self._messages)
+        for part_idx in pinned_local_indices:
+            self._pinned_images.add((msg_idx, part_idx))
         self._messages.append({"role": "user", "content": content_parts})
         self._trim_screenshot_history()
 
@@ -718,23 +789,40 @@ class EndpointSurfacePolicy:
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
 
+        step_num = int(observation.get("step", 0))
+        screenshot_only = (
+            str(task.get("observation") or "full").strip().lower() == "screenshot"
+        )
+        task_payload: dict[str, Any] = {
+            "instruction": str(task.get("instruction") or ""),
+            "start_url": task.get("start_url"),
+            "surface": str(task.get("surface") or "browser"),
+        }
+        if step_num == 0:
+            ref_b64 = task.get("reference_png_b64")
+            if not ref_b64 and isinstance(task.get("reference_png"), (bytes, bytearray)):
+                ref_b64 = base64.b64encode(bytes(task["reference_png"])).decode("ascii")
+            if isinstance(ref_b64, str) and ref_b64:
+                task_payload["reference_png_b64"] = ref_b64
+
+        obs_payload: dict[str, Any] = {
+            "screenshot_png_b64": png_b64,
+            "a11y_tree": []
+            if screenshot_only
+            else list(observation.get("a11y_tree") or []),
+            "viewport": dict(
+                observation.get("viewport") or {"width": 1280, "height": 800}
+            ),
+        }
+        if not screenshot_only:
+            obs_payload["url"] = str(observation.get("url") or "")
+
         payload = {
             "protocol": CUA_TURN_PROTOCOL,
             "episode_id": self._episode_id,
-            "step": int(observation.get("step", 0)),
-            "task": {
-                "instruction": str(task.get("instruction") or ""),
-                "start_url": task.get("start_url"),
-                "surface": str(task.get("surface") or "browser"),
-            },
-            "observation": {
-                "screenshot_png_b64": png_b64,
-                "url": str(observation.get("url") or ""),
-                "a11y_tree": list(observation.get("a11y_tree") or []),
-                "viewport": dict(
-                    observation.get("viewport") or {"width": 1280, "height": 800}
-                ),
-            },
+            "step": step_num,
+            "task": task_payload,
+            "observation": obs_payload,
             "last_results": list(observation.get("last_results") or []),
             "tools": [
                 {
@@ -862,15 +950,42 @@ def _surface_task_dict(
     *,
     conversation_scenario: Any = None,
     has_desktop: bool = False,
+    bundle_dir: Any = None,
 ) -> dict[str, Any]:
     raw_task = getattr(scenario, "surface_task", None)
     if raw_task is None and conversation_scenario is not None:
         raw_task = getattr(conversation_scenario, "surface_task", None)
-    start_url: str | None = None
-    if isinstance(raw_task, Mapping):
-        start_url = raw_task.get("start_url")
-    elif raw_task is not None:
-        start_url = getattr(raw_task, "start_url", None)
+
+    def _st_field(name: str, default: Any = None) -> Any:
+        if raw_task is None:
+            return default
+        val = (
+            raw_task.get(name, default)
+            if isinstance(raw_task, Mapping)
+            else getattr(raw_task, name, default)
+        )
+        return default if val is None else val
+
+    start_url: str | None = _st_field("start_url", None)
+    observation_mode = str(_st_field("observation", "full") or "full").strip().lower()
+    max_steps = _st_field("max_steps", None)
+    max_seconds = _st_field("max_seconds", None)
+    reference_image = _st_field("reference_image", None)
+    reference_png_b64: str | None = None
+    if bundle_dir is not None:
+        raw_ref = load_surface_reference_png(
+            Path(bundle_dir) / "scenarios",
+            reference_image,
+            (
+                getattr(scenario, "source_scenario_key", None),
+                getattr(scenario, "scenario_key", None),
+                getattr(scenario, "name", None),
+            ),
+            max_bytes=DEFAULT_MAX_REFERENCE_IMAGE_BYTES,
+            fail_open=True,
+        )
+        if raw_ref is not None:
+            reference_png_b64 = base64.b64encode(raw_ref).decode("ascii")
 
     presented_fields = getattr(scenario, "presented_fields", None)
     presented_instruction = (
@@ -905,11 +1020,116 @@ def _surface_task_dict(
             instruction = candidate.strip()
             break
 
-    return {
+    result: dict[str, Any] = {
         "instruction": instruction,
         "start_url": start_url,
         "surface": "desktop" if has_desktop else "browser",
+        "observation": observation_mode,
     }
+    if max_steps is not None:
+        result["max_steps"] = int(max_steps)
+    if max_seconds is not None:
+        result["max_seconds"] = int(max_seconds)
+    if reference_png_b64:
+        result["reference_png_b64"] = reference_png_b64
+    return result
+
+
+def surface_tools(browser: Any, desktop: Any) -> Sequence[PublicTool]:
+    """Return the public surface tools exposed for the attached browser/desktop surface(s)."""
+    if desktop is not None and browser is not None:
+        return DESKTOP_CUA_TOOLS + BROWSER_CUA_TOOLS
+    if desktop is not None:
+        return DESKTOP_CUA_TOOLS
+    return BROWSER_CUA_TOOLS
+
+
+def surface_task_for(
+    bundle_dir: Path,
+    scenario: Any,
+    job_metadata: Mapping[str, Any] | None,
+    *,
+    has_desktop: bool,
+) -> dict[str, Any]:
+    """Build the ``task`` payload for a surface episode from bundle scenario docs and job metadata."""
+    source_key = (
+        getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
+    )
+    conversation_scenario: Any = None
+    if (bundle_dir / "scenarios").is_dir():
+        try:
+            doc = _scenario_document(bundle_dir, source_key)
+            conversation_scenario = _conversation_scenario(
+                _with_scenario_edits(
+                    doc,
+                    job_metadata,
+                    source_key,
+                )
+            )
+        except Exception:  # noqa: BLE001 - unit tests may pass synthetic scenarios without disk docs
+            conversation_scenario = None
+    return _surface_task_dict(
+        scenario,
+        conversation_scenario=conversation_scenario,
+        has_desktop=has_desktop,
+        bundle_dir=bundle_dir,
+    )
+
+
+async def probe_endpoint(
+    job: Any,
+    bundle_dir: Path,
+    scenario: Scenario,
+    world: World,
+    *,
+    token: str | None,
+    deadline_s: float = 90.0,
+) -> SurfaceEpisodeResult:
+    """Run one ``alk.cua-turn.v1`` build-validation turn against a remote CUA endpoint."""
+    browser = getattr(world, "browser_session", None) if world is not None else None
+    desktop = getattr(world, "desktop_session", None) if world is not None else None
+    if browser is None and desktop is None:
+        raise CallAborted(
+            "surface_unavailable: no browser/desktop attached",
+            code="world_unavailable",
+        )
+    endpoint = str(getattr(getattr(job, "source", None), "endpoint", "") or "").strip()
+    if not endpoint:
+        raise CallAborted(
+            "cua_endpoint_missing: source.endpoint is required for cua_endpoint",
+            code="target_protocol_error",
+        )
+    policy = EndpointSurfacePolicy(
+        endpoint,
+        token=token,
+        episode_id=f"validate-{uuid.uuid4().hex[:8]}",
+    )
+    executor = SurfaceExecutor(browser=browser, desktop=desktop, world=world)
+    tools = surface_tools(browser, desktop)
+    task = surface_task_for(
+        bundle_dir,
+        scenario,
+        getattr(job, "metadata", None),
+        has_desktop=desktop is not None,
+    )
+    # Reserve the full per-turn timeout for the endpoint when deadline_s permits (e.g. 30 s
+    # observe + 60 s act for the default 90 s deadline) so a slow sandbox screenshot can never
+    # starve the endpoint or be misattributed as a customer timeout.
+    observe_timeout_s = (
+        deadline_s - DEFAULT_TURN_TIMEOUT_SECONDS
+        if deadline_s > DEFAULT_TURN_TIMEOUT_SECONDS
+        else deadline_s * 0.5
+    )
+    return await run_surface_episode(
+        policy,
+        executor,
+        task=task,
+        tools=tools,
+        max_steps=10,
+        max_turns=1,
+        deadline_s=deadline_s,
+        observe_timeout_s=observe_timeout_s,
+    )
 
 
 def _episode_transcript(
@@ -978,33 +1198,23 @@ class SurfaceAgentCallRunner:
                 code="world_unavailable",
             )
 
-        source_key = (
-            getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
-        )
-        conversation_scenario: Any = None
-        if (self._context.bundle_dir / "scenarios").is_dir():
-            try:
-                doc = _scenario_document(self._context.bundle_dir, source_key)
-                conversation_scenario = _conversation_scenario(
-                    _with_scenario_edits(
-                        doc,
-                        getattr(self._context.job, "metadata", None),
-                        source_key,
-                    )
-                )
-            except Exception:  # noqa: BLE001 - unit tests may pass synthetic scenarios without disk docs
-                conversation_scenario = None
-
         has_desktop = desktop is not None
-        tools: Sequence[PublicTool] = (
-            DESKTOP_CUA_TOOLS + BROWSER_CUA_TOOLS
-            if (desktop is not None and browser is not None)
-            else (DESKTOP_CUA_TOOLS if desktop is not None else BROWSER_CUA_TOOLS)
-        )
-        task = _surface_task_dict(
+        tools = surface_tools(browser, desktop)
+        task = surface_task_for(
+            self._context.bundle_dir,
             scenario,
-            conversation_scenario=conversation_scenario,
+            getattr(self._context.job, "metadata", None),
             has_desktop=has_desktop,
+        )
+        effective_max_steps = (
+            int(task["max_steps"])
+            if task.get("max_steps") is not None
+            else self._max_steps
+        )
+        effective_deadline_s = (
+            float(task["max_seconds"])
+            if task.get("max_seconds") is not None
+            else self._deadline_s
         )
         executor = SurfaceExecutor(browser=browser, desktop=desktop, world=world)
         policy = self._policy_factory(scenario)
@@ -1040,13 +1250,14 @@ class SurfaceAgentCallRunner:
                 executor,
                 task=task,
                 tools=tools,
-                max_steps=self._max_steps,
-                deadline_s=self._deadline_s,
+                max_steps=effective_max_steps,
+                deadline_s=effective_deadline_s,
             )
             transcript = _episode_transcript(task, episode)
         except CallAborted as exc:
+            # The call started: report what it kept (below), then raise.
             failure = exc
-            raise
+            episode = getattr(exc, "partial_episode", None)
         except asyncio.CancelledError as exc:
             if not self._context.stop_requested():
                 raise
@@ -1056,8 +1267,8 @@ class SurfaceAgentCallRunner:
                 f"surface_agent_failed: {type(exc).__name__}: {exc}",
                 code="target_agent_failed",
             )
+            wrapped.__cause__ = exc
             failure = wrapped
-            raise wrapped from exc
         finally:
             sealing.set()
             spent_tokens = (
@@ -1107,22 +1318,30 @@ class SurfaceAgentCallRunner:
         if transcript is not None:
             transcript.calls = list(all_calls)
             if callable(getattr(self._adapter, "upload_artifact", None)):
-                transcript_id = await self._adapter.upload_artifact(
-                    transcript.artifact(),
-                    kind=ArtifactKind.TRANSCRIPT,
-                    scenario_key=scenario.scenario_key,
-                )
-                await _upload_tool_trace(
-                    self._adapter,
-                    all_calls,
-                    scenario_key=scenario.scenario_key,
-                    binding=None,
-                    **(
-                        {"call_execution_id": call_execution_id}
-                        if call_execution_id
-                        else {}
-                    ),
-                )
+                try:
+                    transcript_id = await self._adapter.upload_artifact(
+                        transcript.artifact(),
+                        kind=ArtifactKind.TRANSCRIPT,
+                        scenario_key=scenario.scenario_key,
+                    )
+                    await _upload_tool_trace(
+                        self._adapter,
+                        all_calls,
+                        scenario_key=scenario.scenario_key,
+                        binding=None,
+                        **(
+                            {"call_execution_id": call_execution_id}
+                            if call_execution_id
+                            else {}
+                        ),
+                    )
+                except Exception:  # noqa: BLE001 - never mask the original call failure
+                    if failure is None:
+                        raise
+                    logger.warning(
+                        "surface failure artifact upload failed; keeping original failure",
+                        exc_info=True,
+                    )
 
         canonical_messages: tuple[Any, ...] = (
             tuple(episode.messages)
@@ -1138,7 +1357,9 @@ class SurfaceAgentCallRunner:
             ended_at=format_rfc3339_millis(ended),
             duration_ms=_duration_ms(started, ended),
             transcript_artifact=transcript_id,
-            stop_reason=episode.status if episode is not None else None,
+            stop_reason=(
+                episode.status if episode is not None and failure is None else None
+            ),
             messages=canonical_messages,
             evidence_collected=trace is not None,
             tool_capture_failed=trace is None,
@@ -1146,6 +1367,10 @@ class SurfaceAgentCallRunner:
         )
         if isinstance(failure, CallCancelled):
             failure.partial = replace(outcome, stop_reason="user_canceled")
+            raise failure
+        if failure is not None:
+            if failure.partial is None and failure.code != "world_unavailable":
+                failure.partial = outcome
             raise failure
         return outcome
 

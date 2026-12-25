@@ -110,7 +110,7 @@ describe('R4 enclosing response states', () => {
     ])('R4-R07 failed nested envelope %p cannot be erased by a child', async fields => {
         const batch = parse([{ eval_status: 'completed', result: { ...fields, evaluations: [pass()] } }]);
         request.mockResolvedValue(batch);
-        const result = await evaluator.evaluate('fixture', { output: 'answer' });
+        const result = await evaluator.evaluate('fixture', { output: 'answer' }, { isAsync: false });
         expect(batchStatus(result)).toBe('failed');
         expect(result.eval_results).toHaveLength(1);
         expect(result.eval_results[0]).toMatchObject({ output: 1, failure: true });
@@ -123,7 +123,7 @@ describe('R4 enclosing response states', () => {
         { passed: 'yes' }, { error_message: {} },
     ])('R4-R08 incomplete nested envelope %p invalidates every child', async fields => {
         request.mockResolvedValue(parse([{ eval_status: 'completed', result: { ...fields, evaluations: [pass(), pass()] } }]));
-        const result = await evaluator.evaluate('fixture', { output: 'answer' });
+        const result = await evaluator.evaluate('fixture', { output: 'answer' }, { isAsync: false });
         expect(batchStatus(result)).toBe('incomplete');
         expect(result.eval_results).toHaveLength(2);
         expect(result.eval_results.every(row => row?.failure === true && row.output === null)).toBe(true);
@@ -134,7 +134,7 @@ describe('R4 enclosing response states', () => {
         ['mixed children', [pass(), null], 2],
     ])('R4-R09 %s retains invalid slots inside a failed envelope', async (_name, children, count) => {
         request.mockResolvedValue(parse([{ eval_status: 'completed', result: { failure: true, evaluations: children } }]));
-        const result = await evaluator.evaluate('fixture', { output: 'answer' });
+        const result = await evaluator.evaluate('fixture', { output: 'answer' }, { isAsync: false });
         expect(batchStatus(result)).toBe('incomplete');
         expect(result.eval_results).toHaveLength(count as number);
         expect(result.eval_results.every(row => row?.failure === true)).toBe(true);
@@ -142,14 +142,14 @@ describe('R4 enclosing response states', () => {
 
     test('R4-R10 direct grouping envelopes also retain failure', async () => {
         request.mockResolvedValue(parse([{ failure: true, evaluations: [pass()] }]));
-        const result = await evaluator.evaluate('fixture', { output: 'answer' });
+        const result = await evaluator.evaluate('fixture', { output: 'answer' }, { isAsync: false });
         expect(batchStatus(result)).toBe('failed');
         expect(result.eval_results[0]).toMatchObject({ output: 1, failure: true });
     });
 
     test('R4-R11 explicit null output cannot fall back to an unrelated value', async () => {
         request.mockResolvedValue(parse([{ evaluations: [{ ...pass(), output: null, value: 1 }] }]));
-        expect(batchStatus(await evaluator.evaluate('fixture', { output: 'answer' }))).toBe('incomplete');
+        expect(batchStatus(await evaluator.evaluate('fixture', { output: 'answer' }, { isAsync: false }))).toBe('incomplete');
     });
 
     test('R4-R12 pending acknowledgement retains its ID but never completes', async () => {
@@ -157,7 +157,7 @@ describe('R4 enclosing response states', () => {
         expect(batchStatus(batch)).toBe('incomplete');
         expect(batch.eval_results[0]).toMatchObject({ output: 'Pending', eval_id: 'fixture-id' });
         request.mockResolvedValue(batch);
-        expect(batchStatus(await evaluator.evaluate('fixture', { output: 'answer' }))).toBe('incomplete');
+        expect(batchStatus(await evaluator.evaluate('fixture', { output: 'answer' }, { isAsync: false }))).toBe('incomplete');
     });
 });
 
@@ -184,7 +184,7 @@ describe('R4 declared text completion', () => {
 
     test.each([{}, [], 1, true, null, undefined])('R4-R13 sync non-text %p stays incomplete', async output => {
         request.mockResolvedValue(parse([{ evaluations: [{ output, output_type: 'text', runtime: 0 }] }]));
-        const result = await evaluator.evaluate('fixture', { output: 'answer' });
+        const result = await evaluator.evaluate('fixture', { output: 'answer' }, { isAsync: false });
         expect(batchStatus(result)).toBe('incomplete');
         expect(result.eval_results[0]?.failure).toBe(true);
     });
@@ -207,7 +207,7 @@ describe('R4 declared text completion', () => {
     ])('R4-R15 genuine declared/legacy/structured output %p is preserved', async row => {
         const payload = { ...row, runtime: 0, data: ['PAYLOAD_DATA'], error_localizer: { text: 'PAYLOAD_LOCALIZER' } };
         request.mockResolvedValue(parse([{ eval_status: 'completed', result: { evaluations: [payload] } }]));
-        const sync = await evaluator.evaluate('fixture', { output: 'answer' });
+        const sync = await evaluator.evaluate('fixture', { output: 'answer' }, { isAsync: false });
         expect(batchStatus(sync)).toBe('completed');
         expect(sync.eval_results).toHaveLength(1);
         expect(sync.eval_results[0]).toMatchObject({ ...payload, failure: false });
@@ -223,7 +223,7 @@ describe('R4 declared text completion', () => {
         const row = pass();
         Object.defineProperty(row, 'eval_status', { get: status, enumerable: false });
         request.mockResolvedValue(parse([{ evaluations: [row] }]));
-        expect(batchStatus(await evaluator.evaluate('fixture', { output: 'answer' }))).toBe('incomplete');
+        expect(batchStatus(await evaluator.evaluate('fixture', { output: 'answer' }, { isAsync: false }))).toBe('incomplete');
         expect(status).toHaveBeenCalledTimes(1);
     });
 });

@@ -92,9 +92,7 @@ def _build_provider(project_name: str, headers: Mapping[str, str]) -> tuple[Any,
     # exporter (endpoint resolved from FI_BASE_URL/BASE_URL). We then swap its
     # exporter for the recording wrapper — reusing fi's construction, observing
     # the result (the HTTPSpanExporter ctor itself does not accept transport).
-    processor = SimpleSpanProcessor(
-        headers=dict(headers), transport=Transport.HTTP
-    )
+    processor = SimpleSpanProcessor(headers=dict(headers), transport=Transport.HTTP)
     recorder = _recording_exporter(processor.span_exporter)
     processor.span_exporter = recorder
 
@@ -193,7 +191,7 @@ def keyed_emit(
                         )
         provider.force_flush()
         provider.shutdown()
-    except BaseException as exc:  # noqa: BLE001 — degrade-to-local (R§3.5)
+    except Exception as exc:  # noqa: BLE001 — degrade-to-local (R§3.5)
         return {
             "status": "deferred",
             "trace_id": None,

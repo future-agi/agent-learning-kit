@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import http.cookiejar
 import http.cookies
@@ -27,7 +28,11 @@ from .http_stream import (
     _select,
 )
 
-from fi._diagnostics import safe_endpoint, sanitize_diagnostic
+from fi._diagnostics import (
+    filter_diagnostic_redaction_values,
+    safe_endpoint,
+    sanitize_diagnostic,
+)
 
 from fi.simulate.agent.wrapper import (
     AgentInput,
@@ -36,6 +41,11 @@ from fi.simulate.agent.wrapper import (
     SimulationEvent,
 )
 from fi.simulate.agent.wrapper import AgentWrapper
+
+
+def _event_fingerprint(*values: Any) -> bytes:
+    encoded = json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).digest()
 
 
 def validate_http_headers(values: Mapping[str, str]) -> dict[str, str]:
@@ -170,6 +180,7 @@ class HTTPAgentWrapper(AgentWrapper):
         metadata: Optional[Mapping[str, Any]] = None,
         request_template: Any = None,
         response_path: str = "",
+        refusal_path: str = "",
         setup_requests: Optional[Sequence[Mapping[str, Any]]] = None,
         failure_rule: Optional[Mapping[str, Any]] = None,
         secret_values: Optional[Mapping[str, str]] = None,
@@ -205,9 +216,12 @@ class HTTPAgentWrapper(AgentWrapper):
         self.metadata = dict(metadata or {})
         self.request_template = request_template
         self.response_path = str(response_path or "").strip()
+        self.refusal_path = str(refusal_path or "").strip()
         self.sse = HTTPStreamSpec.model_validate(sse) if sse is not None else None
         if self.sse is not None and self.protocol != "json_template":
             raise ValueError("SSE transport requires a JSON template interface")
+        if self.refusal_path and self.sse is not None:
+            raise ValueError("runtime_refusal_path_unsupported_with_sse")
         self.setup_requests = [dict(item) for item in (setup_requests or [])]
         self.failure_rule = dict(failure_rule) if failure_rule else None
         self.secret_values = dict(secret_values) if secret_values is not None else None
@@ -278,7 +292,7 @@ class HTTPAgentWrapper(AgentWrapper):
                 raise ValueError("HTTP request variable declaration invalid")
             self.request_variables[name] = str(default)
         self._correlation_id: str | None = None
-        self._observed_event_ids: set[tuple[str, str]] = set()
+        self._observed_events: set[tuple[str, str, bytes]] = set()
         self._response_text = ""
         self._response_status = 0
         self._setup_complete = False
@@ -379,7 +393,10 @@ class HTTPAgentWrapper(AgentWrapper):
                     endpoint, status_code
                 )
                 if self._is_async_job_launch(
-                    status_code, response_payload, location_url=location_url
+                    status_code,
+                    response_payload,
+                    location_url=location_url,
+                    endpoint=endpoint,
                 ):
                     (
                         response_payload,
@@ -454,11 +471,17 @@ class HTTPAgentWrapper(AgentWrapper):
                 )
             )
             if self.secret_values is not None:
+                filtered_secret_values = (
+                    filter_diagnostic_redaction_values(
+                        self.secret_values, target_only=True
+                    )
+                    or {}
+                )
                 secrets = {
                     str(index): value
                     for index, value in enumerate(
                         (
-                            *(self.secret_values or {}).values(),
+                            *filtered_secret_values.values(),
                             *self._auth_values,
                             self._resolved_api_key(),
                             *self.headers.values(),
@@ -732,10 +755,12 @@ class HTTPAgentWrapper(AgentWrapper):
             if not isinstance(captures, Mapping):
                 raise ValueError("HTTP setup capture must be an object")
             allow_non_json = (
-                bool(captures)
-                and all(
-                    isinstance(raw_path, str) and raw_path.startswith("cookie:")
-                    for raw_path in captures.values()
+                (
+                    not captures
+                    or all(
+                        isinstance(raw_path, str) and raw_path.startswith("cookie:")
+                        for raw_path in captures.values()
+                    )
                 )
                 and not item.get("failure_rule")
             )
@@ -938,7 +963,10 @@ class HTTPAgentWrapper(AgentWrapper):
                                     endpoint, status
                                 )
                                 if isinstance(parsed, Mapping) and self._is_async_job_launch(
-                                    status, parsed, location_url=location_url
+                                    status,
+                                    parsed,
+                                    location_url=location_url,
+                                    endpoint=endpoint,
                                 ):
                                     for cookie in response.cookies.jar:
                                         self._cookies.set_cookie(cookie)
@@ -978,6 +1006,15 @@ class HTTPAgentWrapper(AgentWrapper):
                             self._record_stream_trace(complete, state="complete")
                             self._response_text = ""
                             return status, list(complete.payloads), complete
+                    stream_error = _streamed_error_text(
+                        _StreamedEvents(reducer.payloads[-1:])
+                    )
+                    if stream_error:
+                        self._response_text = reducer.text[:4096]
+                        self._record_incomplete_stream(
+                            decoder, reducer, reason="sse_application"
+                        )
+                        raise _streamed_error_failure(status, stream_error)
                     raise reducer.incomplete(bytes_received=decoder.bytes_received)
         except asyncio.CancelledError:
             self._response_text = reducer.text[:4096]
@@ -1068,9 +1105,22 @@ class HTTPAgentWrapper(AgentWrapper):
         payload: Any,
         *,
         location_url: str | None = None,
+        endpoint: str = "",
     ) -> bool:
         if not isinstance(payload, Mapping):
             return False
+        gradio_event_id = _gradio_call_event_id(endpoint, payload)
+        if (
+            gradio_event_id
+            and status_code in (200, 202)
+            and _launch_response_needs_completion(
+                payload,
+                self.response_path,
+                run_id=gradio_event_id,
+                refusal_path=self.refusal_path,
+            )
+        ):
+            return True
         stream_url = _extract_async_url(payload, _ASYNC_STREAM_URL_KEYS)
         poll_url = _extract_async_url(payload, _ASYNC_POLL_URL_KEYS)
         run_id = _extract_async_run_id(payload)
@@ -1081,14 +1131,20 @@ class HTTPAgentWrapper(AgentWrapper):
                 or (
                     location_url
                     and _launch_response_needs_completion(
-                        payload, self.response_path, run_id=run_id
+                        payload,
+                        self.response_path,
+                        run_id=run_id,
+                        refusal_path=self.refusal_path,
                     )
                 )
                 or run_id
                 or _async_status_value(payload) in _ASYNC_IN_PROGRESS_STATUSES
             )
         if stream_url and _launch_response_needs_completion(
-            payload, self.response_path, run_id=run_id
+            payload,
+            self.response_path,
+            run_id=run_id,
+            refusal_path=self.refusal_path,
         ):
             return True
         return False
@@ -1191,6 +1247,14 @@ class HTTPAgentWrapper(AgentWrapper):
         poll_url = _extract_async_url(launch_payload, _ASYNC_POLL_URL_KEYS)
         replay_url = _extract_async_url(launch_payload, _ASYNC_REPLAY_URL_KEYS)
         run_id = _extract_async_run_id(launch_payload)
+        gradio_event_id = (
+            None if stream_url else _gradio_call_event_id(endpoint, launch_payload)
+        )
+        gradio_mode = False
+        if gradio_event_id is not None:
+            stream_url = _child_resource_url(endpoint, gradio_event_id)
+            run_id = run_id or gradio_event_id
+            gradio_mode = True
         derived_urls = [
             _child_resource_url(endpoint, candidate_id)
             for candidate_id in _async_resource_ids(launch_payload, endpoint)
@@ -1216,6 +1280,7 @@ class HTTPAgentWrapper(AgentWrapper):
                         headers=headers,
                         launch_status=status_code,
                         run_id=run_id,
+                        gradio_mode=gradio_mode,
                     ),
                     timeout=self._remaining_timeout(),
                 )
@@ -1230,6 +1295,20 @@ class HTTPAgentWrapper(AgentWrapper):
                     self._response_status or status_code,
                     "Async event stream deadline exceeded",
                 ) from exc
+
+            if gradio_mode:
+                if terminal_state != "completed":
+                    raise _ResponseFailure(
+                        "stream",
+                        self._response_status or status_code,
+                        "Gradio event stream ended before completion",
+                    )
+                if not final_text:
+                    raise _ResponseFailure(
+                        "extract",
+                        self._response_status or status_code,
+                        "Gradio completion event yielded no text at response_path",
+                    )
 
             detail_payload: Mapping[str, Any] | None = None
             if not final_text:
@@ -1276,11 +1355,13 @@ class HTTPAgentWrapper(AgentWrapper):
                         extracted = _extract_async_text(
                             fetched,
                             response_path=self.response_path,
+                            refusal_path=self.refusal_path,
                             run_id=run_id,
                         )
                         if candidate == location_url and not _async_payload_has_signal(
                             fetched,
                             response_path=self.response_path,
+                            refusal_path=self.refusal_path,
                             run_id=run_id,
                         ):
                             continue
@@ -1348,6 +1429,7 @@ class HTTPAgentWrapper(AgentWrapper):
                 _extract_async_text(
                     launch_payload,
                     response_path=self.response_path,
+                    refusal_path=self.refusal_path,
                     run_id=run_id,
                 )
                 or ""
@@ -1359,6 +1441,7 @@ class HTTPAgentWrapper(AgentWrapper):
             launch_text = _extract_async_text(
                 launch_payload,
                 response_path=self.response_path,
+                refusal_path=self.refusal_path,
                 run_id=run_id,
             )
             if launch_text:
@@ -1388,6 +1471,7 @@ class HTTPAgentWrapper(AgentWrapper):
         headers: Mapping[str, str],
         launch_status: int,
         run_id: str | None = None,
+        gradio_mode: bool = False,
     ) -> tuple[str | None, str, list[Any], Mapping[str, Any] | None]:
         req_headers = self._safe_async_get_headers(headers, accept_sse=True)
         decoder = SSEDecoder()
@@ -1419,9 +1503,17 @@ class HTTPAgentWrapper(AgentWrapper):
             if data == "[DONE]":
                 return True
             collected_events.append(data)
-            state = _async_frame_terminal_state(frame.event, data)
+            state = (
+                "completed"
+                if (gradio_mode and frame.event == "complete")
+                else _async_frame_terminal_state(frame.event, data)
+            )
             if state == "failed":
-                error_msg = _extract_async_error(data)
+                error_msg = (
+                    "Gradio event stream reported an error"
+                    if gradio_mode
+                    else _extract_async_error(data)
+                )
                 raise _ResponseFailure(
                     "application",
                     self._response_status or launch_status,
@@ -1433,6 +1525,39 @@ class HTTPAgentWrapper(AgentWrapper):
                     self._response_status or launch_status,
                     "Async run was cancelled",
                 )
+            if gradio_mode and isinstance(data, list):
+                if state == "completed":
+                    envelope: Mapping[str, Any] = {"data": data}
+                    if self.response_path:
+                        selected: Any = None
+                        try:
+                            selected = _select_response_value(
+                                envelope, self.response_path, text=True
+                            )
+                        except ValueError:
+                            normalized_path = self.response_path.lstrip("$.")
+                            if (
+                                normalized_path != "data"
+                                and not normalized_path.startswith("data.")
+                            ):
+                                try:
+                                    selected = _select_response_value(
+                                        data, self.response_path, text=True
+                                    )
+                                except ValueError:
+                                    selected = None
+                        extracted = (
+                            _content_text(selected).strip()
+                            if selected is not None
+                            else ""
+                        )
+                    else:
+                        extracted = _text_from_async_value(data)
+                    terminal_state = "completed"
+                    terminal_payload = envelope
+                    final_text = extracted
+                    return True
+                return False
             if isinstance(data, Mapping):
                 extracted_final = _extract_async_text(
                     data,
@@ -1446,6 +1571,7 @@ class HTTPAgentWrapper(AgentWrapper):
                     terminal_msg = _extract_async_text(
                         data,
                         response_path=self.response_path,
+                        refusal_path=self.refusal_path,
                         run_id=run_id,
                     )
                     if terminal_msg:
@@ -1470,6 +1596,7 @@ class HTTPAgentWrapper(AgentWrapper):
                         extracted_any = _extract_async_text(
                             data,
                             response_path=self.response_path,
+                            refusal_path=self.refusal_path,
                             run_id=run_id,
                         )
                         if extracted_any and not (
@@ -1548,7 +1675,9 @@ class HTTPAgentWrapper(AgentWrapper):
                                 raise _ResponseFailure(
                                     "application",
                                     status,
-                                    _extract_async_error(payload),
+                                    "Gradio event stream reported an error"
+                                    if gradio_mode
+                                    else _extract_async_error(payload),
                                 )
                             if state == "cancelled":
                                 raise _ResponseFailure(
@@ -1561,6 +1690,7 @@ class HTTPAgentWrapper(AgentWrapper):
                             final_text = _extract_async_text(
                                 payload,
                                 response_path=self.response_path,
+                                refusal_path=self.refusal_path,
                                 run_id=run_id,
                             )
                             collected_events.append(payload)
@@ -1589,8 +1719,12 @@ class HTTPAgentWrapper(AgentWrapper):
                     self._response_text = ""
                     resolved_text = (
                         final_text
-                        or latest_text
-                        or ("".join(delta_parts).strip() if delta_parts else "")
+                        if gradio_mode
+                        else (
+                            final_text
+                            or latest_text
+                            or ("".join(delta_parts).strip() if delta_parts else "")
+                        )
                     )
                     return terminal_state, resolved_text, collected_events, terminal_payload
         except httpx.TimeoutException as exc:
@@ -1730,7 +1864,10 @@ class HTTPAgentWrapper(AgentWrapper):
                     "Async status URL returned non-JSON response",
                 )
             has_signal = _async_payload_has_signal(
-                payload, response_path=self.response_path, run_id=run_id
+                payload,
+                response_path=self.response_path,
+                refusal_path=self.refusal_path,
+                run_id=run_id,
             )
             if status == 202 and not has_signal:
                 fallbacks = []
@@ -1761,7 +1898,10 @@ class HTTPAgentWrapper(AgentWrapper):
                     delay = min(delay * 2.0, max_delay)
                     continue
                 extracted = _extract_async_text(
-                    payload, response_path=self.response_path, run_id=run_id
+                    payload,
+                    response_path=self.response_path,
+                    refusal_path=self.refusal_path,
+                    run_id=run_id,
                 )
                 if not extracted and terminal == "completed":
                     extracted = (
@@ -1891,6 +2031,7 @@ class HTTPAgentWrapper(AgentWrapper):
             raise ValueError("completed tool rows must be a bounded array")
         completed = []
         identities = set()
+        observed = set()
         for item in items:
             if not isinstance(item, Mapping):
                 raise ValueError("completed tool row must be an object")
@@ -1907,11 +2048,8 @@ class HTTPAgentWrapper(AgentWrapper):
                 or key in identities
             ):
                 raise ValueError("invalid or duplicate tool event identity")
-            identity = ("response:" + str(thread_id), key)
             if spec.id_path:
                 identities.add(key)
-            if spec.id_path and identity in self._observed_event_ids:
-                continue
             error = _select_optional_error_value(
                 item,
                 spec.error_path,
@@ -1926,8 +2064,18 @@ class HTTPAgentWrapper(AgentWrapper):
             ):
                 raise ValueError("invalid completed tool row")
             result_error = _tool_result_error_value(result, spec.result_error_path)
-            json.dumps([arguments, result], allow_nan=False)
             error_text = _error_text(error, result_error)
+            if spec.id_path:
+                identity = (
+                    "response:" + str(thread_id),
+                    key,
+                    _event_fingerprint(name, arguments, result, error),
+                )
+                if identity in self._observed_events:
+                    continue
+                observed.add(identity)
+            else:
+                json.dumps([arguments, result], allow_nan=False)
             completed.append(
                 {
                     "name": name,
@@ -1940,10 +2088,9 @@ class HTTPAgentWrapper(AgentWrapper):
                 }
             )
         if spec.id_path:
-            observed = {("response:" + str(thread_id), key) for key in identities}
-            if len(self._observed_event_ids) + len(observed) > 10000:
+            if len(self._observed_events) + len(observed) > 10000:
                 raise ValueError("completed tool evidence exceeds call limit")
-            self._observed_event_ids.update(observed)
+            self._observed_events.update(observed)
         return completed
 
     def _accumulate_tool_events(self, items, actions, observations):
@@ -2073,9 +2220,6 @@ class HTTPAgentWrapper(AgentWrapper):
         completed = []
         identities = set()
         for key, action in actions.items():
-            identity = (correlation, key)
-            if correlation is not None and identity in self._observed_event_ids:
-                continue
             name = _select_response_value(action, spec.name_path)
             arguments = _select_response_value(action, spec.arguments_path)
             if isinstance(arguments, str):
@@ -2114,8 +2258,18 @@ class HTTPAgentWrapper(AgentWrapper):
             result_error: bool | str = (
                 False if failure else _tool_result_error_value(result, spec.result_error_path)
             )
-            json.dumps([arguments, result], allow_nan=False)
             error_text = _error_text(error, result_error)
+            if correlation is not None:
+                identity = (
+                    correlation,
+                    key,
+                    _event_fingerprint(name, arguments, result, error),
+                )
+                if identity in self._observed_events:
+                    continue
+                identities.add(identity)
+            else:
+                json.dumps([arguments, result], allow_nan=False)
             completed.append(
                 {
                     "name": name,
@@ -2127,15 +2281,13 @@ class HTTPAgentWrapper(AgentWrapper):
                     **({"id": str(key)} if key not in (None, "") else {}),
                 }
             )
-            if correlation is not None:
-                identities.add(identity)
-        if len(self._observed_event_ids) + len(identities) > 10000:
+        if len(self._observed_events) + len(identities) > 10000:
             raise _ResponseFailure(
                 "tool_events",
                 self._response_status,
                 "completed tool evidence exceeds call limit",
             )
-        self._observed_event_ids.update(identities)
+        self._observed_events.update(identities)
         self._response_text = ""
         return completed
 
@@ -2168,15 +2320,37 @@ class HTTPAgentWrapper(AgentWrapper):
         evidence_payload: Any = None,
     ) -> AgentResponse:
         if self.protocol == "json_template":
-            selected = (
-                content_override
-                if content_override is not None
-                else _select_response_value(payload, self.response_path, text=True)
-            )
+            if content_override is not None:
+                selected = content_override
+            else:
+                try:
+                    selected = _select_response_value(
+                        payload, self.response_path, text=True
+                    )
+                except ValueError as exc:
+                    refusal = _select_refusal_text(
+                        evidence_payload if evidence_payload is not None else payload,
+                        self.refusal_path,
+                    )
+                    if not refusal:
+                        stream_error = _streamed_error_text(payload)
+                        if stream_error:
+                            raise _streamed_error_failure(
+                                self._response_status, stream_error
+                            ) from exc
+                        raise
+                    selected = refusal
             if isinstance(selected, Mapping):
                 raise ValueError(
                     "response_path must select chat content, not a JSON object"
                 )
+            if not _content_text(selected).strip() and self.refusal_path:
+                refusal = _select_refusal_text(
+                    evidence_payload if evidence_payload is not None else payload,
+                    self.refusal_path,
+                )
+                if refusal:
+                    selected = refusal
             if self.completed_tools or (
                 self.completed_tool_events
                 and self.completed_tool_events.source == "response"
@@ -2395,6 +2569,32 @@ def _streamed_text(pieces: list[str]) -> str:
     return "".join(pieces)
 
 
+def _streamed_error_text(payload: Any) -> str:
+    if not isinstance(payload, _StreamedEvents):
+        return ""
+    for event in reversed(payload):
+        if not isinstance(event, Mapping):
+            continue
+        if event.get("error"):
+            return _response_error_text(event)
+        text = ": ".join(
+            _content_text(event[key])
+            for key in ("errorCode", "errorMessage")
+            if event.get(key)
+        )
+        if text:
+            return text
+    return ""
+
+
+def _streamed_error_failure(status: int, stream_error: str) -> _ResponseFailure:
+    return _ResponseFailure(
+        "application",
+        status,
+        f"agent streamed an error instead of a reply: {stream_error}",
+    )
+
+
 def _decode_json_or_sse(text: str) -> Any:
     try:
         return json.loads(text)
@@ -2529,6 +2729,8 @@ def _select_response_value(payload: Any, path: str, *, text: bool = False) -> An
                 if text and isinstance(current, _StreamedEvents):
                     pieces = []
                     for item in current:
+                        if isinstance(item, Mapping) and item.get("thought") is True:
+                            continue
                         try:
                             piece = select(item, offset)
                         except ValueError:
@@ -2539,12 +2741,31 @@ def _select_response_value(payload: Any, path: str, *, text: bool = False) -> An
                         return _streamed_text(pieces)
                 last_error: ValueError | None = None
                 for item in reversed(current):
+                    if text and isinstance(item, Mapping) and item.get("thought") is True:
+                        continue
                     try:
                         return select(item, offset)
                     except ValueError as exc:
                         last_error = exc
+                if text and isinstance(current, _StreamedEvents) and any(
+                    isinstance(item, Mapping)
+                    and any(
+                        item.get(err_key) not in (None, "", False)
+                        for err_key in ("error", "error_message", "errorMessage")
+                    )
+                    for item in current
+                ):
+                    raise ValueError(
+                        "response event list contained an error event and no matching response_path content"
+                    ) from last_error
+                default_msg = f"response_path segment not found: {raw}"
+                suffix = (
+                    f" ({last_error})"
+                    if last_error is not None and str(last_error) != default_msg
+                    else ""
+                )
                 raise ValueError(
-                    f"response_path segment not found in list elements: {raw}"
+                    f"response_path segment not found in list elements: {raw}{suffix}"
                 ) from last_error
             try:
                 return select(current[index], offset + 1)
@@ -2553,6 +2774,19 @@ def _select_response_value(payload: Any, path: str, *, text: bool = False) -> An
         raise ValueError(f"response_path cannot traverse segment: {raw}")
 
     return select(payload, 0)
+
+
+def _select_refusal_text(payload: Any, refusal_path: str) -> str:
+    """Select a non-empty refusal string from ``refusal_path`` (ignoring non-strings)."""
+    if not refusal_path:
+        return ""
+    try:
+        value = _select_response_value(payload, refusal_path, text=True)
+    except ValueError:
+        return ""
+    if isinstance(value, str) and value.strip():
+        return value
+    return ""
 
 
 # How a stream marks a tool call as an unfinished copy of a call it is still sending. These are
@@ -3154,7 +3388,11 @@ def _async_resource_ids(payload: Mapping[str, Any], endpoint: str) -> list[str]:
 
 
 def _async_payload_has_signal(
-    payload: Any, *, response_path: str, run_id: str | None
+    payload: Any,
+    *,
+    response_path: str,
+    run_id: str | None,
+    refusal_path: str = "",
 ) -> bool:
     if not isinstance(payload, Mapping):
         return False
@@ -3162,9 +3400,33 @@ def _async_payload_has_signal(
         _async_terminal_state(payload) is not None
         or _async_status_value(payload) in _ASYNC_IN_PROGRESS_STATUSES
         or _extract_async_text(
-            payload, response_path=response_path, run_id=run_id
+            payload,
+            response_path=response_path,
+            refusal_path=refusal_path,
+            run_id=run_id,
         )
     )
+
+
+_GRADIO_CALL_PATH_RE = re.compile(r"(?:^|/)gradio_api/call/[^/]+/?$")
+_GRADIO_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,256}$")
+
+
+def _gradio_call_event_id(endpoint: str, payload: Any) -> str | None:
+    """Return the Gradio 5 ``event_id`` when ``endpoint`` is ``/gradio_api/call/<fn>``
+    and ``payload`` is strictly ``{"event_id": "<safe_single_segment>"}``."""
+    if not isinstance(payload, Mapping) or set(payload.keys()) != {"event_id"}:
+        return None
+    event_id = payload["event_id"]
+    if (
+        not isinstance(event_id, str)
+        or event_id in {".", ".."}
+        or not _GRADIO_EVENT_ID_RE.fullmatch(event_id)
+    ):
+        return None
+    if not _GRADIO_CALL_PATH_RE.search(urlsplit(endpoint).path):
+        return None
+    return event_id
 
 
 def _child_resource_url(endpoint: str, resource_id: str) -> str:
@@ -3241,20 +3503,35 @@ def _async_frame_terminal_state(event_name: str, data: Any) -> str | None:
 
 
 def _launch_response_needs_completion(
-    payload: Mapping[str, Any], response_path: str, *, run_id: str | None
+    payload: Mapping[str, Any],
+    response_path: str,
+    *,
+    run_id: str | None,
+    refusal_path: str = "",
 ) -> bool:
     if not response_path:
         return True
     try:
         selected = _select_response_value(payload, response_path, text=True)
     except ValueError:
+        selected = None
+    if isinstance(selected, Mapping):
         return True
-    if selected is None or isinstance(selected, Mapping):
+    if selected is None or (isinstance(selected, str) and not selected.strip()):
+        if (
+            refusal_path
+            and _async_status_value(payload) not in _ASYNC_IN_PROGRESS_STATUSES
+        ):
+            refusal = _select_refusal_text(payload, refusal_path).strip()
+            if (
+                refusal
+                and refusal.lower() not in _ASYNC_IN_PROGRESS_STATUSES
+                and (not run_id or refusal != run_id)
+            ):
+                return False
         return True
     if isinstance(selected, str):
         normalized = selected.strip()
-        if not normalized:
-            return True
         if normalized.lower() in _ASYNC_IN_PROGRESS_STATUSES:
             return True
         if run_id and normalized == run_id:
@@ -3293,6 +3570,7 @@ def _extract_async_text(
     payload: Any,
     *,
     response_path: str = "",
+    refusal_path: str = "",
     run_id: str | None = None,
     final_only: bool = False,
     search_events: bool = True,
@@ -3327,6 +3605,17 @@ def _extract_async_text(
                     return text
     if final_only:
         return ""
+    if (
+        refusal_path
+        and _async_status_value(payload) not in _ASYNC_IN_PROGRESS_STATUSES
+    ):
+        refusal = _select_refusal_text(payload, refusal_path).strip()
+        if (
+            refusal
+            and refusal.lower() not in _ASYNC_IN_PROGRESS_STATUSES
+            and (not run_id or refusal != run_id)
+        ):
+            return refusal
     for container in containers:
         if str(container.get("role") or "").lower() == "user":
             continue

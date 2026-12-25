@@ -1859,6 +1859,64 @@ def test_a_caller_left_on_hold_checks_in_once_when_nothing_follows(monkeypatch) 
     asyncio.run(answered())
     assert replies == []
 
+def test_a_failed_model_reply_is_asked_for_again_instead_of_leaving_the_caller_silent(
+    monkeypatch,
+) -> None:
+    # TH-15430: the caller's model ran out of LiveKit's retries on one turn, the session went
+    # back to listening and nothing asked the caller to speak again, so the call sat silent until
+    # the backstop ended it as stalled.
+    from livekit.agents import APIConnectionError
+    from livekit.agents.llm import ChatContext
+
+    replies: list[dict] = []
+
+    class FakeSession:
+        history = SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    type="message",
+                    role="user",
+                    text_content="Do you have an email address I can use to look you up?",
+                )
+            ]
+        )
+        agent_state = "listening"
+        user_state = "listening"
+
+        def generate_reply(self, **kwargs):
+            replies.append(kwargs)
+
+    async def failing_llm_node(self, chat_ctx, tools, model_settings):
+        raise APIConnectionError("failed to generate LLM completion after 4 attempts")
+        yield  # pragma: no cover - makes this an async generator like the real node
+
+    monkeypatch.setattr(livekit.Agent, "llm_node", failing_llm_node)
+    monkeypatch.setattr(livekit, "_FAILED_REPLY_BACKOFF_SECONDS", 0.01)
+    agent = livekit._TestRunnerAgent(
+        persona=_scenario().dataset[0], instructions="Be a customer."
+    )
+    agent._session = FakeSession()
+
+    async def failed_turn() -> None:
+        chat_ctx = ChatContext.empty()
+        chat_ctx.add_message(role="user", content="Do you have an email address?")
+        with pytest.raises(APIConnectionError):
+            async for _chunk in agent.llm_node(chat_ctx, [], None):
+                pass
+        if agent._answer_again is not None:
+            await agent._answer_again
+
+    async def scenario() -> None:
+        await failed_turn()
+        assert len(replies) == 1  # asked again, not left silent
+        # Bounded: a provider that stays down still ends in the silence backstop.
+        await failed_turn()
+        await failed_turn()
+
+    asyncio.run(scenario())
+    assert replies == [{}, {}]
+
+
 def test_terminal_listening_cancels_pending_caller_replies(monkeypatch) -> None:
     replies: list[str] = []
 
@@ -3145,6 +3203,76 @@ def test_sip_inbound_timeout_yields_typed_no_participant(monkeypatch) -> None:
     assert result.metadata["failure"]["code"] == "sip_inbound_no_participant"
     assert result.metadata["sip_dispatch_rule_id"] == "SD_reused"
     assert result.metadata["sip_dispatch_rule_created"] is False
+
+
+def test_sip_inbound_named_rule_with_pinned_trunk_is_reused() -> None:
+    created = []
+
+    class _Sip:
+        async def list_sip_dispatch_rule(self, _request):
+            return SimpleNamespace(
+                items=[
+                    SimpleNamespace(
+                        name="telnyx-rule",
+                        sip_dispatch_rule_id="SD_telnyx",
+                        trunk_ids=["ST_telnyx"],
+                        rule=SimpleNamespace(
+                            dispatch_rule_direct=SimpleNamespace(room_name="room-1")
+                        ),
+                    )
+                ]
+            )
+
+        async def create_sip_dispatch_rule(self, _request):
+            created.append(True)
+            raise AssertionError("a matching pinned rule must be reused")
+
+    transport = livekit.TelephonyTransport(
+        kind="sip_inbound",
+        dispatch_rule_name="telnyx-rule",
+        sip_inbound_trunk_id="ST_telnyx",
+    )
+    result = asyncio.run(
+        livekit._ensure_sip_inbound_dispatch(
+            SimpleNamespace(sip=_Sip()),
+            transport=transport,
+            room_name="room-1",
+        )
+    )
+
+    assert result == ("SD_telnyx", False)
+    assert created == []
+
+
+def test_sip_inbound_named_rule_rejects_mismatched_pinned_trunk() -> None:
+    class _Sip:
+        async def list_sip_dispatch_rule(self, _request):
+            return SimpleNamespace(
+                items=[
+                    SimpleNamespace(
+                        name="telnyx-rule",
+                        sip_dispatch_rule_id="SD_twilio",
+                        trunk_ids=["ST_twilio"],
+                        rule=SimpleNamespace(
+                            dispatch_rule_direct=SimpleNamespace(room_name="room-1")
+                        ),
+                    )
+                ]
+            )
+
+    transport = livekit.TelephonyTransport(
+        kind="sip_inbound",
+        dispatch_rule_name="telnyx-rule",
+        sip_inbound_trunk_id="ST_telnyx",
+    )
+    with pytest.raises(RuntimeError, match="sip_inbound_rule_trunk_mismatch"):
+        asyncio.run(
+            livekit._ensure_sip_inbound_dispatch(
+                SimpleNamespace(sip=_Sip()),
+                transport=transport,
+                room_name="room-1",
+            )
+        )
 
 
 def test_cleanup_logging_redacts_exception_details(caplog) -> None:
@@ -7672,3 +7800,137 @@ def test_a_turn_is_taken_back_only_when_no_text_was_heard() -> None:
         )
     )
     assert len(heard) == 1 and errors == ["target_transcription:ValueError"]
+
+
+def test_vapi_web_call_error_reads_body_and_surfaces_billing_refusal(monkeypatch) -> None:
+    import asyncio
+
+    from fi.simulate.simulation.bridge import vapi as vapi_mod
+    from fi.simulate.simulation.bridge.connector import ConnectorConfig
+    from fi.simulate.simulation.bridge.vapi import (
+        VapiWebCallError,
+        VapiWebSocketConnector,
+    )
+    from fi.simulate.simulation.engines.livekit import _web_bridge_start_failure
+
+    class _FakeResp:
+        def __init__(self, status: int, body: str) -> None:
+            self.status = status
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def text(self) -> str:
+            return self._body
+
+    class _FakeSession:
+        closed = False
+
+        def __init__(self, resp: _FakeResp) -> None:
+            self._resp = resp
+
+        def post(self, *args, **kwargs):
+            return self._resp
+
+        async def close(self) -> None:
+            return None
+
+    async def _run_status(status: int, body: str) -> VapiWebCallError:
+        monkeypatch.setattr(
+            vapi_mod.aiohttp,
+            "ClientSession",
+            lambda: _FakeSession(_FakeResp(status, body)),
+        )
+        conn = VapiWebSocketConnector(
+            ConnectorConfig(
+                api_key="test-key",
+                assistant_id="asst-1",
+                api_url="https://api.vapi.ai/call",
+            )
+        )
+        try:
+            await conn.connect()
+        except VapiWebCallError as exc:
+            return exc
+        raise AssertionError("Expected VapiWebCallError")
+
+    err_400 = asyncio.run(
+        _run_status(
+            400,
+            '{"message": "Your Wallet Balance is 0. Please Purchase More Credits."}',
+        )
+    )
+    assert err_400.status == 400
+    assert err_400.retryable is False
+    assert "Wallet Balance is 0" in (err_400.provider_message or "")
+
+    outcome_400 = _web_bridge_start_failure(err_400)
+    assert outcome_400.failure is not None
+    assert outcome_400.failure.code == "target_billing_refused"
+    assert outcome_400.failure.retryable is False
+    assert "Wallet Balance is 0" in outcome_400.failure.message
+    assert "HTTP 400" in outcome_400.failure.message
+
+    err_401 = asyncio.run(
+        _run_status(401, '{"message": "Invalid API key for Bearer sk-secret-123"}')
+    )
+    assert "sk-secret-123" not in (err_401.provider_message or "")
+    assert "[REDACTED]" in (err_401.provider_message or "")
+    assert err_401.retryable is False
+    outcome_401 = _web_bridge_start_failure(err_401)
+    assert outcome_401.failure is not None
+    assert outcome_401.failure.code == "target_auth_failed"
+    assert "Invalid API key" in outcome_401.failure.message
+
+    err_429 = asyncio.run(_run_status(429, '{"message": "Rate limit exceeded"}'))
+    assert err_429.retryable is True
+    outcome_429 = _web_bridge_start_failure(err_429)
+    assert outcome_429.failure is not None
+    assert outcome_429.failure.code == "web_bridge_start_failed"
+    assert outcome_429.failure.retryable is True
+    assert "Rate limit exceeded" in outcome_429.failure.message
+
+
+
+def test_vapi_non_billing_4xx_does_not_trigger_target_billing_refused() -> None:
+    from fi.simulate.simulation.bridge.vapi import (
+        VapiWebCallError,
+        _extract_vapi_error_message,
+    )
+    from fi.simulate.simulation.engines.livekit import _web_bridge_start_failure
+
+    for status, msg in (
+        (400, "insufficient context provided for assistant"),
+        (400, "quota field invalid in request payload"),
+        (422, "wallet balance field is not accepted here"),
+    ):
+        err = VapiWebCallError(
+            "vapi_websocket_call_create_failed",
+            status=status,
+            provider_message=msg,
+        )
+        outcome = _web_bridge_start_failure(err)
+        assert outcome.failure is not None
+        assert outcome.failure.code == "web_bridge_start_failed"
+        assert outcome.failure.retryable is False
+
+    err_402 = VapiWebCallError(
+        "vapi_websocket_call_create_failed",
+        status=402,
+        provider_message="Account requires payment",
+    )
+    outcome_402 = _web_bridge_start_failure(err_402)
+    assert outcome_402.failure is not None
+    assert outcome_402.failure.code == "target_billing_refused"
+
+    scrubbed_basic = _extract_vapi_error_message(
+        '{"message": "Auth failed for Basic dXNlcjpzZWNyZXQ= with api key: \"sk-quoted-secret-99\""}'
+    )
+    assert scrubbed_basic is not None
+    assert "dXNlcjpzZWNyZXQ=" not in scrubbed_basic
+    assert "sk-quoted-secret-99" not in scrubbed_basic
+    assert scrubbed_basic.count("[REDACTED]") == 2

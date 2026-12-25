@@ -72,14 +72,16 @@ def test_poll_runtime_health_stops_early_when_control_service_exits_mid_poll() -
         path="/health",
     )
     manifest = _dummy_manifest(readiness=(probe,))
+    alive = [True]
     handle = MagicMock()
-    handle.is_running.side_effect = [True, False]
+    handle.is_running.side_effect = lambda: alive[0]
     now = [0.0]
     slept: list[float] = []
 
     def fake_sleep(seconds: float) -> None:
         slept.append(seconds)
         now[0] += seconds
+        alive[0] = False
 
     healthy = _poll_runtime_health(
         manifest,  # type: ignore[arg-type]

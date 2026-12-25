@@ -133,7 +133,14 @@ def test_a_given_image_is_published_without_the_checkouts_commit(
         lambda **kwargs: pytest.fail("no image is built"),
     )
 
-    _run(script, monkeypatch, "--image-reference", "example/alk@sha256:" + "a" * 64)
+    _run(
+        script,
+        monkeypatch,
+        "--image-reference",
+        "example/alk@sha256:" + "a" * 64,
+        "--expected-build-id",
+        "a" * 40,
+    )
 
     assert template_envs == [dict(script.HOSTED_RUNTIME_ENV)]
 
@@ -494,3 +501,250 @@ def test_every_template_profile_certifies_the_build_id_file(script, compose_prof
     assert "test -f /opt/alk/build-id" in command
     assert "444:root" in command
     assert "/opt/alk/build-id" in (ROOT / "Dockerfile.hosted").read_text()
+
+
+# ---------------------------------------------------------------------------
+# A-D8 FineEnvs port template checks: expected-build-id, disk-free,
+# port-python-imports, cli-harnesses (OQ-L1), page-render, inkscape, dry-run
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "flag_and_value",
+    [
+        ("--image-reference", "example/alk@sha256:" + "a" * 64),
+        (
+            "--template-reference",
+            "alk-hosted-fineenvs:12345678-1234-1234-1234-1234567890ab",
+        ),
+    ],
+    ids=["image-reference", "template-reference"],
+)
+def test_expected_build_id_is_required_for_external_image_or_template(
+    script, monkeypatch, flag_and_value
+):
+    monkeypatch.setattr(
+        script, "_git", lambda repo, *args: CLEAN if args[0] == "rev-parse" else ""
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["e2b-template.py", *flag_and_value, "--dry-run"]
+    )
+    with pytest.raises(SystemExit, match="--expected-build-id is required"):
+        script.main()
+
+
+def test_expected_build_id_defaults_to_image_revision_when_building_from_checkout(
+    script,
+):
+    assert (
+        script._resolve_expected_build_id(
+            expected_build_id=None,
+            image_reference=None,
+            template_reference=None,
+            default_build_id=CLEAN,
+        )
+        == CLEAN
+    )
+    assert (
+        script._resolve_expected_build_id(
+            expected_build_id="deadbeef" * 5,
+            image_reference=None,
+            template_reference=None,
+            default_build_id=CLEAN,
+        )
+        == "deadbeef" * 5
+    )
+
+
+class _FakeSandbox:
+    def __init__(
+        self,
+        *,
+        files: dict[str, bytes | str] | None = None,
+        failing_substrings: tuple[str, ...] = (),
+        stdout_by_substring: dict[str, str] | None = None,
+    ) -> None:
+        self._files = dict(files or {})
+        self._failing_substrings = failing_substrings
+        self._stdout_by_substring = dict(stdout_by_substring or {})
+        self.ran: list[tuple[str, str]] = []
+        self.commands = SimpleNamespace(run=self._run_cmd)
+        self.files = SimpleNamespace(read=self._read_file)
+
+    def _run_cmd(self, command: str, *, user: str = "svc-control", timeout: int = 120):
+        del timeout
+        self.ran.append((user, command))
+        for bad in self._failing_substrings:
+            if bad in command:
+                return SimpleNamespace(exit_code=1, stdout="", stderr=f"failed: {bad}")
+        for needle, out in self._stdout_by_substring.items():
+            if needle in command:
+                return SimpleNamespace(exit_code=0, stdout=out, stderr="")
+        return SimpleNamespace(exit_code=0, stdout="ok\n", stderr="")
+
+    def _read_file(self, path: str, *, user: str = "svc-control", format: str = "text"):
+        del user, format
+        return self._files[path]
+
+
+def test_build_id_matches_passes_exact_and_rejects_mismatch_or_overlay(script):
+    good = _FakeSandbox(files={"/opt/alk/build-id": f"{CLEAN}\n"})
+    script._verify_build_id_matches(good, CLEAN)
+    assert any(
+        "ALK_HOSTED_SOURCE_OVERLAY" in cmd and "fi.alk" in cmd and "/opt/alk-venv/" in cmd
+        for _, cmd in good.ran
+    )
+
+    stale = _FakeSandbox(files={"/opt/alk/build-id": "f" * 40 + "\n"})
+    with pytest.raises(RuntimeError, match="build-id-matches"):
+        script._verify_build_id_matches(stale, CLEAN)
+
+    overlaid = _FakeSandbox(
+        files={"/opt/alk/build-id": f"{CLEAN}\n"},
+        failing_substrings=("/opt/alk-venv/",),
+    )
+    with pytest.raises(RuntimeError, match="build-id-matches-no-overlay"):
+        script._verify_build_id_matches(overlaid, CLEAN)
+
+
+def test_disk_free_checks_available_kib_not_total_capacity(script):
+    # Even when total capacity >= 10 GiB, < 4 GiB available MUST fail.
+    low_free = _FakeSandbox(
+        files={
+            "/tmp/futureagi-certification-disk-capacity-kib": str(12 * 1024 * 1024),
+            "/tmp/futureagi-certification-disk-free-kib": str(3 * 1024 * 1024),
+        }
+    )
+    with pytest.raises(RuntimeError, match="disk-free"):
+        script._verify_disk_free(low_free, required_free_disk_gb=4)
+    assert any("print $4" in cmd and "df -Pk /work" in cmd for _, cmd in low_free.ran)
+
+    exact_free = _FakeSandbox(
+        files={"/tmp/futureagi-certification-disk-free-kib": str(4 * 1024 * 1024)}
+    )
+    assert script._verify_disk_free(exact_free, required_free_disk_gb=4) == 4 * 1024 * 1024
+
+
+def test_cli_harness_cert_checks_open_source_and_skips_opt_in_claude_code(script):
+    default_manifest = {
+        "codex": {"version": "0.154.0", "binary": "/opt/cli-harnesses/codex/bin/codex"},
+        "opencode": {"version": "1.18.31", "binary": "/opt/cli-harnesses/opencode/bin/opencode"},
+        "mini-swe-agent": {
+            "version": "2.4.6",
+            "binary": "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent",
+        },
+    }
+    sb = _FakeSandbox(
+        files={script.CLI_HARNESSES_MANIFEST_PATH: json.dumps(default_manifest)},
+        stdout_by_substring={
+            "/opt/cli-harnesses/codex/bin/codex": "codex-cli 0.154.0\n",
+            "/opt/cli-harnesses/opencode/bin/opencode": "opencode 1.18.31\n",
+            "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent": "2.4.6\n",
+            "find /opt/cli-harnesses -type f -name 'claude'": "",
+        },
+    )
+    labels = script._verify_cli_harnesses(sb)
+    assert "cli-harness-codex" in labels
+    assert "cli-harness-opencode" in labels
+    assert "cli-harness-mini-swe-agent" in labels
+    assert "cli-harness-claude-code" not in labels
+    # Every harness version/help probe runs as svc-agent and captures version output (not /dev/null)
+    version_runs = [
+        (u, c) for u, c in sb.ran if ("--version" in c or "--help" in c)
+    ]
+    assert len(version_runs) == 3
+    assert all(u == "svc-agent" for u, _ in version_runs)
+    assert all("--version >/dev/null" not in c for _, c in version_runs)
+
+    # Mismatched CLI version output must fail certification loudly (R2-P2-T2).
+    wrong_ver = _FakeSandbox(
+        files={script.CLI_HARNESSES_MANIFEST_PATH: json.dumps(default_manifest)},
+        stdout_by_substring={
+            "/opt/cli-harnesses/codex/bin/codex": "codex-cli 0.999.0\n",
+            "/opt/cli-harnesses/opencode/bin/opencode": "opencode 1.18.31\n",
+            "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent": "2.4.6\n",
+            "find /opt/cli-harnesses -type f -name 'claude'": "",
+        },
+    )
+    with pytest.raises(RuntimeError, match="expected version '0.154.0'"):
+        script._verify_cli_harnesses(wrong_ver)
+
+    # Missing required open-source harness must fail loudly.
+    broken = _FakeSandbox(
+        files={
+            script.CLI_HARNESSES_MANIFEST_PATH: json.dumps(
+                {"codex": default_manifest["codex"]}
+            )
+        }
+    )
+    with pytest.raises(RuntimeError, match="missing required open-source"):
+        script._verify_cli_harnesses(broken)
+
+
+def test_fineenvs_port_base_and_desktop_checks_present(script):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog))
+    assert "port-python-imports" in checks
+    port_cmd = checks["port-python-imports"]
+    for token in ("rdkit", "pyarrow", "PIL", "numpy", "Chem.MolFromSmiles"):
+        assert token in port_cmd
+    for forbidden in ("ortools", "soundfile"):
+        assert forbidden not in port_cmd
+
+    assert "page-render" in checks
+    assert "fi.alk.harness.page_render" in checks["page-render"]
+    assert "--webgl" in checks["page-render"]
+
+    assert "inkscape-roundtrip" in checks
+    assert "parse_svg" in checks["inkscape-roundtrip"]
+    assert "DesktopSession" in checks["inkscape-roundtrip"]
+
+    assert "inkscape" in catalog["binaries"]
+    assert "binary-inkscape" in checks
+    assert "claude-agent-sdk-bundled-cli" in checks
+    assert "_bundled" in checks["claude-agent-sdk-bundled-cli"]
+
+
+def test_dockerfile_hosted_fineenvs_port_and_legal_compliance():
+    text = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
+    lower = text.lower()
+    assert "inkscape" in text
+    assert "fontconfig" in text
+    assert "--extra port-envs" in text
+    assert "ARG ALK_HOSTED_SOURCE_REVISION=20261216-fineenvs-port" in text
+    assert "ARG ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0" in text
+
+    for forbidden in ("ortools", "libsndfile1", "soundfile", "nayana", "vistacreate"):
+        assert forbidden not in lower, f"forbidden token {forbidden!r} in Dockerfile.hosted"
+
+    # Proprietary Claude Code MUST NOT be enabled by default or present in default npm lockfiles.
+    pkg = json.loads((ROOT / "cli-harnesses" / "package.json").read_text(encoding="utf-8"))
+    deps = pkg.get("dependencies", {})
+    assert "@openai/codex" in deps
+    assert "opencode-ai" in deps
+    assert "@anthropic-ai/claude-code" not in deps
+    lock_text = (ROOT / "cli-harnesses" / "package-lock.json").read_text(encoding="utf-8")
+    assert "@anthropic-ai/claude-code" not in lock_text
+    # In Dockerfile.hosted, any mention of @anthropic-ai/claude-code must stay inside the opt-in guard.
+    if "@anthropic-ai/claude-code" in text:
+        guard_pos = text.index('if [ "${ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE}" = "1" ]')
+        pkg_pos = text.index("@anthropic-ai/claude-code")
+        assert pkg_pos > guard_pos
+
+
+def test_desktop_apps_promotes_inkscape_app():
+    from fi.alk.harness.desktop_apps import DESKTOP_APPS, INKSCAPE_APP
+
+    assert INKSCAPE_APP in DESKTOP_APPS
+
+
+def test_e2b_template_script_dry_run_exits_zero():
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "e2b-template.py"), "--dry-run", "--allow-dirty"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "DRY_RUN ok" in proc.stdout

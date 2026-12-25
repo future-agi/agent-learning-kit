@@ -14,12 +14,15 @@ import builtins
 import functools
 import importlib.abc
 import importlib.machinery
+import importlib.util
 import inspect
 import json
 import os
+import runpy
 import sys
 import threading
 import time
+import types
 import typing
 from pathlib import Path
 from typing import Any
@@ -40,6 +43,53 @@ _TIMEOUT_SECONDS = 35.0
 # Longest a worker's run is given to end once cancelled; one still running is not stopped.
 _CANCEL_SECONDS = 5.0
 _CALL_EXECUTION_ID_HEADER = "X-ALK-Call-Execution-Id"
+_SCRIPT_FILES_ENV = "ALK_WORLD_DOOR_SCRIPT_FILES"
+
+
+def _load_script_files_env() -> dict[Path, dict[str, str]]:
+    """Script files registered by a parent launcher process (for reload/worker children)."""
+    raw = os.environ.get(_SCRIPT_FILES_ENV, "")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    result: dict[Path, dict[str, str]] = {}
+    for file_str, targets in parsed.items():
+        if not isinstance(file_str, str) or not isinstance(targets, dict):
+            continue
+        clean_targets = {
+            k: v
+            for k, v in targets.items()
+            if isinstance(k, str) and isinstance(v, str) and k and v
+        }
+        if not clean_targets:
+            continue
+        try:
+            result[Path(file_str).resolve()] = clean_targets
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return result
+
+
+def _persist_script_file_env(file_path: Path, targets: dict[str, str]) -> None:
+    """Propagate a bound script's file->targets map to child processes (e.g. uvicorn reload/workers)."""
+    existing: dict[str, dict[str, str]] = {}
+    raw = os.environ.get(_SCRIPT_FILES_ENV, "")
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if isinstance(k, str) and isinstance(v, dict):
+                        existing[k] = dict(v)
+        except ValueError:
+            pass
+    existing[str(file_path)] = dict(targets)
+    os.environ[_SCRIPT_FILES_ENV] = json.dumps(existing)
 
 
 def _current_call_execution_id() -> str | None:
@@ -524,6 +574,18 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
         self.tails: dict[str, list[str]] = {}
         for module in modules:
             self.tails.setdefault(module.rpartition(".")[2], []).append(module)
+        self.script_files: dict[Path, dict[str, str]] = _load_script_files_env()
+        for script_file in self.script_files:
+            self.tails.setdefault(script_file.stem, [])
+
+    def register_script_file(self, file_path: Path, targets: dict[str, str]) -> None:
+        try:
+            resolved = file_path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return
+        self.script_files[resolved] = dict(targets)
+        self.tails.setdefault(resolved.stem, [])
+        _persist_script_file_env(resolved, targets)
 
     def _bound_by_file(self, fullname: str, spec: Any) -> dict[str, str] | None:
         """The targets of the bound module whose file `spec` loads as `fullname`, a
@@ -545,11 +607,22 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
         targets = self.modules.get(fullname)
         if targets:
             spec = importlib.machinery.PathFinder.find_spec(fullname, path)
-        elif ROUTE == "mcp" and fullname.rpartition(".")[2] in self.tails:
+        elif (
+            (ROUTE == "mcp" or self.script_files)
+            and fullname.rpartition(".")[2] in self.tails
+        ):
             # Loaded as it is, the bound module's file would run its tools' own
             # bodies against the agent's backend: it gets the door on them too.
             spec = importlib.machinery.PathFinder.find_spec(fullname, path)
-            targets = self._bound_by_file(fullname, spec)
+            if ROUTE == "mcp":
+                targets = self._bound_by_file(fullname, spec)
+            if not targets and self.script_files and spec is not None:
+                origin = getattr(spec, "origin", None)
+                if isinstance(origin, str) and origin:
+                    try:
+                        targets = self.script_files.get(Path(origin).resolve())
+                    except (OSError, RuntimeError, ValueError):
+                        targets = None
             if not targets:
                 return None
         else:
@@ -827,7 +900,7 @@ def _announce() -> None:
         pass
 
 
-def install() -> bool:
+def install(*, check_main_script: bool = True) -> bool:
     """Put the door in front of the bound tools; False when there is no door or nothing to bind."""
     if not URL:
         return False
@@ -842,7 +915,7 @@ def install() -> bool:
     # The folders above the working directory, for a module named from one; each is
     # read only for a name no nearer folder finds (`_names_file`).
     above = _working_parents()
-    if ROUTE == "mcp":
+    if ROUTE == "mcp" and check_main_script:
         started = module_started_from_file(
             modules, script, *_naming_tiers(roots, sys.path, above)
         )
@@ -864,8 +937,96 @@ def install() -> bool:
                     f"the world's door cannot reach {', '.join(sorted(missed))}",
                     name=name,
                 )
-    sys.meta_path.insert(0, _DoorFinder(modules, roots, above))
+    if not any(isinstance(finder, _DoorFinder) for finder in sys.meta_path):
+        sys.meta_path.insert(0, _DoorFinder(modules, roots, above))
     stop_workers(workers())
     if ROUTE == "mcp":
         _announce()
     return True
+
+
+def _targets_for_script(
+    script_path: Path, modules: dict[str, dict[str, str]]
+) -> dict[str, str]:
+    """The bound tool targets for a script executed directly by file path."""
+    if not modules:
+        return {}
+    try:
+        resolved = script_path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    roots = list(dict.fromkeys((_absolute(""), _absolute(str(resolved.parent)))))
+    above = _working_parents()
+    tiers = _naming_tiers(roots, sys.path, above)
+    targets: dict[str, str] = {}
+    for module, mod_targets in modules.items():
+        if _names_file(module, resolved, tiers):
+            targets.update(mod_targets)
+    return targets
+
+
+def run_script(argv: list[str] | None = None) -> None:
+    """Run a Python script as ``__main__`` with the world door installed in front of it.
+
+    Invoked via ``python -m in_process_door_bootstrap <script.py> [args...]``.
+    Preserves ``__main__`` semantics, ``sys.argv``, and script-directory ``sys.path[0]``
+    while AST-decorating bound tools before execution so framework decorators capture
+    the door-wrapped callables.
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        sys.stderr.write(
+            "usage: python -m in_process_door_bootstrap <script.py> [args...]\n"
+        )
+        sys.stderr.flush()
+        raise SystemExit(2)
+    script = args[0]
+    script_abs = os.path.abspath(script)
+    script_path = Path(script).resolve()
+    script_dir = str(script_path.parent)
+    sys.argv = [script, *args[1:]]
+    if not getattr(sys.flags, "safe_path", 0):
+        # `-m` places the working directory at sys.path[0]; replace it with the
+        # script directory (matching plain `python script.py`) so cwd cannot
+        # shadow installed packages on sys.path[1].
+        if sys.path:
+            sys.path[0] = script_dir
+        else:
+            sys.path.insert(0, script_dir)
+    install(check_main_script=False)
+    modules = bindings()
+    targets = _targets_for_script(script_path, modules)
+    if not targets:
+        runpy.run_path(script, run_name="__main__")
+        return
+    for finder in sys.meta_path:
+        if isinstance(finder, _DoorFinder):
+            finder.register_script_file(script_path, targets)
+    source = importlib.util.decode_source(script_path.read_bytes())
+    tree, decorated = _decorate(source, targets)
+    if ROUTE == "mcp" and decorated != set(targets):
+        missed = ", ".join(sorted(set(targets) - decorated))
+        raise ImportError(f"the world's door cannot reach {missed}", name="__main__")
+    if tree is None:
+        runpy.run_path(script, run_name="__main__")
+        return
+    main_mod = types.ModuleType("__main__")
+    main_mod.__file__ = script_abs
+    main_mod.__package__ = None
+    main_mod.__loader__ = None
+    main_mod.__spec__ = None
+    main_mod.__builtins__ = builtins
+    main_mod.__dict__[DECORATOR] = door
+    sys.modules["__main__"] = main_mod
+    code = compile(tree, script_abs, "exec", dont_inherit=True)
+    # Run the script's own AST with the world door decorator applied.
+    exec(code, main_mod.__dict__)  # noqa: S102
+    remaining = {
+        path: tool for path, tool in targets.items() if path not in decorated
+    }
+    if remaining:
+        _patch_attributes(main_mod, remaining)
+
+
+if __name__ == "__main__":
+    run_script()

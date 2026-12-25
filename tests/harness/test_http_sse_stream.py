@@ -40,6 +40,20 @@ SPEC = {
 }
 
 
+_ERROR_STREAMS = {
+    "agent_error": [
+        {"type": "TEXT_MESSAGE_CONTENT", "delta": "partial"},
+        {"error": "PermissionDeniedError: Error code: 403"},
+    ],
+    "blocked_reply": [{"errorCode": "SAFETY", "errorMessage": "Blocked."}],
+    "declared_error": [{"type": "RUN_ERROR", "error": {"message": "model refused"}}],
+    "error_then_text": [
+        {"error": "lookup failed once"},
+        {"type": "TEXT_MESSAGE_CONTENT", "delta": "partial"},
+    ],
+}
+
+
 def _event(payload, *, event_id=None, event=None):
     lines = []
     if event:
@@ -305,6 +319,12 @@ def sse_server():
                 )
                 self.wfile.flush()
                 return
+            if case in _ERROR_STREAMS:
+                for payload in _ERROR_STREAMS[case]:
+                    self.wfile.write(_event(payload))
+                self.wfile.flush()
+                self.close_connection = True
+                return
             if case == "eof":
                 self.wfile.write(
                     _event({"type": "TEXT_MESSAGE_CONTENT", "delta": "partial"})
@@ -521,6 +541,40 @@ def test_live_stream_requires_success_terminal(case, reason, completion_path_see
             assert trace["stream_completion_path_seen"] is completion_path_seen
         assert response.content == ""
         assert not response.tool_calls
+
+
+@pytest.mark.parametrize(
+    ("case", "stage", "reason", "error"),
+    [
+        (
+            "agent_error",
+            "application",
+            "sse_application",
+            "agent streamed an error instead of a reply: PermissionDeniedError: Error code: 403",
+        ),
+        (
+            "blocked_reply",
+            "application",
+            "sse_application",
+            "agent streamed an error instead of a reply: SAFETY: Blocked.",
+        ),
+        ("declared_error", "stream", "sse_application", "model refused"),
+        (
+            "error_then_text",
+            "stream",
+            "sse_incomplete",
+            "SSE response ended before declared completion",
+        ),
+    ],
+)
+def test_live_stream_reports_the_error_it_ends_on(case, stage, reason, error):
+    with sse_server() as (endpoint, _state):
+        response = asyncio.run(_wrapper(endpoint, secret_values={}).call(_input(case)))
+        trace = response.metadata["external_agent"]
+        assert response.content == ""
+        assert trace["success"] is False
+        assert (trace["failure_stage"], trace["stream_reason"]) == (stage, reason)
+        assert trace["error"] == error
 
 
 def test_cancellation_closes_stream_and_next_call_succeeds():

@@ -57,7 +57,6 @@ Every command in this document is run from the **root of the repo**, not from th
 ```bash
 git clone https://github.com/future-agi/agent-learning-kit
 cd agent-learning-kit
-git checkout feat/environment-generation      # until this branch is merged
 ```
 
 Wherever you cloned it, that directory is the one containing `pyproject.toml`. Check you are in
@@ -154,7 +153,9 @@ export ALK_HARNESS_MODEL=gemini-3.7-flash
 
 - `set -a; . ./file; set +a` means "read this file and export everything in it". The leading
   `. ` (dot space) is what runs it in your *current* shell, so the variables stick around.
-- `ALK_HARNESS_MODEL` picks the Gemini model (**default: `gemini-3.7-flash`**). The packaged
+- `ALK_HARNESS_MODEL` picks the Gemini model (**default: `gemini-3.7-flash`**). If your
+  AgentCC key does not have `gemini-3.7-flash` enabled, set `ALK_HARNESS_MODEL` to another
+  Gemini model enabled on that key (for example `gemini-2.5-flash`). The packaged
   harness enforces Gemini-only spend (`BILLABLE=("gemini",)`), so pair a Gemini model with either
   `AGENTCC_API_KEY` (default backend) or `ALK_HARNESS=vertex-gemini` + `ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER=1`.
 - `ALK_HARNESS_DEAL_ABOVE` (optional, default 9): with more scenarios than this left to write, the suite
@@ -250,6 +251,12 @@ stays open for corrections until you type `q`; add `--once` to run it unattended
 
 # write the test scenarios, each proved before it is kept
 .venv/bin/python -m fi.alk.harness scenarios --name my_agent --count 10
+
+# run end-to-end on the certified local lane (supports HTTP, WebSocket, callable, and command agents)
+.venv/bin/python -m fi.alk.harness auto --name my_agent --path ../my-agent-repo
+
+# or pass --certified explicitly; set ALK_LEGACY_LANE=1 to force the legacy V1 stage lane
+.venv/bin/python -m fi.alk.harness auto --certified --name my_agent --path ../my-agent-repo
 
 # run them against the world here, and grade
 .venv/bin/python -m fi.alk.harness run --name my_agent

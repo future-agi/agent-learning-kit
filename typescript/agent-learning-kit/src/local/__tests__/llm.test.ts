@@ -393,7 +393,7 @@ describe('AnthropicLLM', () => {
             const llm = new AnthropicLLM({ apiKey: 'test-key' });
             expect(llm).toBeDefined();
             expect(llm.provider).toBe('anthropic');
-            expect(llm.model).toBe('claude-3-5-sonnet-20241022');
+            expect(llm.model).toBe('claude-sonnet-5-5');
         });
 
         it('should accept custom configuration', () => {
@@ -415,6 +415,84 @@ describe('AnthropicLLM', () => {
 
         // Note: Tests that require the actual anthropic package are skipped
         // They would need the package installed as a dev dependency
+    });
+
+    describe('chat and judge request payload', () => {
+        function withMockClient(llm: AnthropicLLM, create: jest.Mock): void {
+            Reflect.set(llm, '_client', { messages: { create } });
+        }
+
+        it('should send claude-sonnet-5-5, max_tokens 4096, and omit temperature by default', async () => {
+            const create = jest.fn().mockResolvedValue({
+                content: [
+                    { type: 'thinking', thinking: 'Checking factual accuracy.' },
+                    {
+                        type: 'text',
+                        text: '{"score": 1.0, "passed": true, "reason": "Factually correct."}'
+                    }
+                ]
+            });
+            const llm = new AnthropicLLM({ apiKey: 'test-key' });
+            withMockClient(llm, create);
+
+            const result = await llm.judge(
+                'What is the capital of France?',
+                'The capital of France is Paris.',
+                'Verify factual accuracy.'
+            );
+
+            expect(create).toHaveBeenCalledTimes(1);
+            const payload = create.mock.calls[0][0];
+            expect(payload.model).toBe('claude-sonnet-5-5');
+            expect(payload.max_tokens).toBe(4096);
+            expect(payload).not.toHaveProperty('temperature');
+            expect(result.passed).toBe(true);
+            expect(result.score).toBe(1.0);
+        });
+
+        it('should forward explicit constructor temperature and maxTokens', async () => {
+            const create = jest.fn().mockResolvedValue({
+                content: [{ type: 'text', text: 'ok' }]
+            });
+            const llm = new AnthropicLLM({
+                apiKey: 'test-key',
+                model: 'claude-3-opus-20240229',
+                temperature: 0,
+                maxTokens: 256
+            });
+            withMockClient(llm, create);
+
+            const reply = await llm.chat([{ role: 'user', content: 'Hello' }]);
+
+            expect(reply).toBe('ok');
+            expect(create).toHaveBeenCalledTimes(1);
+            expect(create.mock.calls[0][0]).toMatchObject({
+                model: 'claude-3-opus-20240229',
+                temperature: 0,
+                max_tokens: 256
+            });
+        });
+
+        it('should forward per-call temperature and maxTokens overrides', async () => {
+            const create = jest.fn().mockResolvedValue({
+                content: [{ type: 'text', text: 'custom' }]
+            });
+            const llm = new AnthropicLLM({ apiKey: 'test-key' });
+            withMockClient(llm, create);
+
+            const reply = await llm.chat(
+                [{ role: 'user', content: 'Hello' }],
+                { temperature: 0.3, maxTokens: 512 }
+            );
+
+            expect(reply).toBe('custom');
+            expect(create).toHaveBeenCalledTimes(1);
+            expect(create.mock.calls[0][0]).toMatchObject({
+                model: 'claude-sonnet-5-5',
+                temperature: 0.3,
+                max_tokens: 512
+            });
+        });
     });
 });
 
@@ -439,9 +517,9 @@ describe('LLMFactory', () => {
         });
 
         it('should create AnthropicLLM from anthropic/model format', () => {
-            const llm = LLMFactory.fromString('anthropic/claude-3-5-sonnet-20241022');
+            const llm = LLMFactory.fromString('anthropic/claude-sonnet-5-5');
             expect(llm).toBeInstanceOf(AnthropicLLM);
-            expect(llm.model).toBe('claude-3-5-sonnet-20241022');
+            expect(llm.model).toBe('claude-sonnet-5-5');
         });
 
         it('should throw for unsupported provider', () => {

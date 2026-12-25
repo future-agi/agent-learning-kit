@@ -27,7 +27,7 @@ from urllib.parse import urljoin
 from ..backends import SessionSpec, resolve as resolve_backend, tool, tool_server
 
 from ..config import chosen_model
-from ..contract import AgentContract
+from ..contract import AgentContract, RuntimeInterface
 from ..session import Stage
 from ..world.runtime import GeneratedWorld
 
@@ -223,6 +223,10 @@ class LocalAgent:
         return self._stage.spent_usd
 
 
+class UnsupportedInterfaceError(RuntimeError):
+    """Raised when an agent's declared interface is not supported by this execution lane."""
+
+
 class RepositoryChatTarget:
     """The submitted chat runtime, reached over its existing turn ingress.
 
@@ -244,6 +248,24 @@ class RepositoryChatTarget:
         scenario_name: str = "scenario",
         scenario_variables: dict[str, Any] | None = None,
     ) -> None:
+        self.interface = self.require_interface(contract)
+        self.contract = contract
+        self.world = world
+        self.world_root = Path(world_root)
+        self.trace_path = Path(trace_path) if trace_path is not None else None
+        from ..chat_transport import filter_request_variables
+
+        self.scenario_name = scenario_name
+        self._scenario_variables = filter_request_variables(
+            self.interface, dict(scenario_variables or {})
+        )
+        self._webhook: Any | None = None
+        self._wrapper: Any | None = None
+        self._messages: list[dict[str, Any]] = []
+        self._turn = 0
+
+    @staticmethod
+    def require_interface(contract: AgentContract) -> RuntimeInterface:
         runtime = contract.runtime
         interface = runtime.interface if runtime is not None else None
         if interface is None:
@@ -255,27 +277,14 @@ class RepositoryChatTarget:
         if interface.local_auth:
             raise ValueError("runtime_local_auth_requires_native_process")
         if interface.kind not in {"http", "websocket"}:
-            raise RuntimeError(
-                f"submitted chat interface {interface.kind!r} is not wired for hosted repository "
-                "execution yet; supported now: HTTP and WebSocket"
+            raise UnsupportedInterfaceError(
+                f"submitted chat interface {interface.kind!r} is not supported by this repository "
+                "execution lane yet; supported here: HTTP and WebSocket "
+                "(use `auto` to run callable or command agents on the certified local lane)"
             )
         if interface.port is None:
             raise RuntimeError("submitted HTTP chat interface has no container port")
-        self.contract = contract
-        self.world = world
-        self.world_root = Path(world_root)
-        self.trace_path = Path(trace_path) if trace_path is not None else None
-        from ..chat_transport import filter_request_variables
-
-        self.scenario_name = scenario_name
-        self._scenario_variables = filter_request_variables(
-            interface, dict(scenario_variables or {})
-        )
-        self.interface = interface
-        self._webhook: Any | None = None
-        self._wrapper: Any | None = None
-        self._messages: list[dict[str, Any]] = []
-        self._turn = 0
+        return interface
 
     async def open(self) -> None:
         from ..provision import (

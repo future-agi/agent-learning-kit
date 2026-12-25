@@ -7,6 +7,7 @@ import json
 import keyword
 import logging
 import os
+import sys
 import time
 import unicodedata
 from pathlib import Path
@@ -17,6 +18,18 @@ _CALL_EXECUTION_HEADER_BYTES = b"x-alk-call-execution-id"
 _CALL_EXECUTION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "mcp_toolbox_call_execution_id", default=None
 )
+
+
+def _sign_hook_record(record: dict[str, Any]) -> dict[str, Any]:
+    hook = sys.modules.get("simulation_mark_bootstrap")
+    signer = getattr(hook, "sign_hook_record", None) if hook is not None else None
+    if signer is None:
+        return record
+    try:
+        normalized = json.loads(json.dumps(record, default=str, sort_keys=True))
+        return signer(normalized)
+    except Exception:  # noqa: BLE001 - signing failure must not break tool execution
+        return record
 
 
 def _read_call_file(trace_path: Path | None = None) -> str | None:
@@ -208,10 +221,11 @@ def _execute(
         }
         if active_call_id:
             record["call_execution_id"] = active_call_id
+        signed = _sign_hook_record(record)
         with trace_path.open("a", encoding="utf-8") as trace:
             trace.write(
                 json.dumps(
-                    record,
+                    signed,
                     default=str,
                     sort_keys=True,
                 )

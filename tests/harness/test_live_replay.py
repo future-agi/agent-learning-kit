@@ -84,7 +84,7 @@ def test_a_sub_goal_an_unchanged_case_names_proves_every_case_again(tmp_path):
     assert validation.cases_to_replay(before, validation.proof_inputs(root)) is None
 
 
-def _play(root: Path, monkeypatch) -> dict[str, Any]:
+def _play(root: Path, monkeypatch, *, allowed_keys: set[str] | None = None) -> dict[str, Any]:
     seen: dict[str, Any] = {}
 
     async def prove_live(**kwargs):
@@ -94,7 +94,8 @@ def _play(root: Path, monkeypatch) -> dict[str, Any]:
     monkeypatch.setattr(live_proof, "prove_live", prove_live)
     asyncio.run(
         validation.play_this_attempt(
-            authoring=root, contract=None, runtime=None, provider=None, factory=None, work=root, seed=0
+            authoring=root, contract=None, runtime=None, provider=None, factory=None, work=root, seed=0,
+            allowed_keys=allowed_keys,
         )
     )
     return seen
@@ -114,6 +115,19 @@ def test_the_next_live_pass_plays_only_the_changed_cases_and_keeps_the_others(tm
     assert not (root / validation.REPLAY_FILE).exists()
     # With no round before it, the next pass proves every case and keeps no earlier result.
     assert _play(root, monkeypatch)["keys"] is None and live_proof.load_live(root) == {}
+
+
+def test_incremental_replay_forgets_an_unchanged_held_case(tmp_path, monkeypatch):
+    root = _authoring(tmp_path)
+    live_proof.write_live(root, {k: {"assumed": []} for k in ("k-lookup", "k-refund", "k-other")})
+    before = validation.proof_inputs(root)
+    _edit(root, "refund", "Refund the payment.")
+    validation.mark_replay(root, before)
+
+    seen = _play(root, monkeypatch, allowed_keys={"k-refund", "k-other"})
+
+    assert seen["keys"] == {"k-refund"}
+    assert set(live_proof.load_live(root)) == {"k-other"}
 
 
 def test_a_shared_change_after_the_round_proves_every_case(tmp_path, monkeypatch):

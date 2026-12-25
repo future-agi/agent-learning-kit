@@ -11,6 +11,7 @@ import inspect
 import json as _json
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Any, Dict, Optional
 
 from .result import EvalResult
@@ -81,6 +82,28 @@ def _extract_result(
         for k in ("eval_id", "output_type", "status_code", "refusal_code")
         if getattr(r, k, None) is not None
     }
+    raw_usage = getattr(r, "usage", None)
+    usage = dict(raw_usage) if isinstance(raw_usage, Mapping) else None
+    if getattr(r, "poll_failure", None) is not None:
+        reason = r.reason or ""
+        meta["reason"] = reason
+        base_err = reason or "Evaluation did not complete"
+        error_text = (
+            f"Evaluation failed at {endpoint}: {base_err}"
+            if (endpoint and endpoint not in base_err)
+            else base_err
+        )
+        return EvalResult(
+            eval_name=eval_name,
+            score=None,
+            passed=None,
+            status="failed",
+            error=error_text,
+            reason=reason,
+            latency_ms=latency_ms,
+            metadata=meta,
+            usage=usage,
+        )
     err = getattr(r, "error", None)
     st = getattr(r, "status", None)
     status_code = getattr(r, "status_code", None)
@@ -102,10 +125,11 @@ def _extract_result(
             reason=r.reason or base_err,
             latency_ms=latency_ms,
             metadata=meta,
+            usage=usage,
         )
 
     score = _normalise_score(r.output)
-    if score is None:
+    if score is None and not (getattr(r, "eval_id", None) and r.output in (None, "")):
         cause = (r.reason or "").strip()
         if endpoint and endpoint not in cause:
             error_msg = (
@@ -124,6 +148,7 @@ def _extract_result(
             status="failed",
             error=error_msg,
             metadata=meta,
+            usage=usage,
         )
 
     return EvalResult(
@@ -133,6 +158,7 @@ def _extract_result(
         latency_ms=latency_ms,
         status="completed",
         metadata=meta,
+        usage=usage,
     )
 
 

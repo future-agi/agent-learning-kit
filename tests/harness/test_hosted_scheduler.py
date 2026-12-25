@@ -1730,6 +1730,64 @@ def test_two_scenarios_pass_over_two_worlds() -> None:
     asyncio.run(scenario())
 
 
+def test_invariant_hold_emits_a_receipt_without_setup_and_runs_the_next_case() -> None:
+    from types import SimpleNamespace
+
+    async def scenario():
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        pool._bundle = SimpleNamespace(
+            metadata={"scenario_invariant_failures": {"original": ["no_overlap"]}}
+        )
+        await pool.start()
+        runner = FakeCallRunner({"good": _call_outcome()})
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+        )
+        setups = []
+        held = FakeScenario(
+            "expanded",
+            "id-held",
+            sub_goals=[FakeSubGoal("goal", lambda w, c: None)],
+            setup_fn=lambda _: setups.append("held"),
+        )
+        held.source_scenario_key = "original"
+        good = FakeScenario(
+            "good",
+            "id-good",
+            sub_goals=[FakeSubGoal("goal", lambda w, c: None)],
+            setup_fn=lambda _: setups.append("good"),
+            requires_tool_evidence=False,
+        )
+        try:
+            result = await scheduler.run([held, good])
+            assert result.aborted is None
+            assert setups == ["good"]
+            assert runner.calls == [("good", 0)]
+            receipts = {one.scenario_id: one for one in result.receipts}
+            assert (
+                receipts["id-held"].failure.message
+                == "Source data invariants failed: no_overlap"
+            )
+            assert receipts["id-held"].status == "errored"
+            assert receipts["id-held"].call is None
+            assert [(g.name, g.held) for g in receipts["id-held"].sub_goals] == [
+                ("goal", None)
+            ]
+            assert receipts["id-good"].status == "passed"
+            assert [(g.name, g.held) for g in receipts["id-good"].sub_goals] == [
+                ("goal", True)
+            ]
+        finally:
+            await pool.close()
+
+    asyncio.run(scenario())
+
+
 def test_a_not_held_check_is_failed_not_errored() -> None:
     async def scenario() -> None:
         outbound = FakeOutbound()
@@ -4301,7 +4359,8 @@ def test_judged_sub_goals_are_decided_together_not_one_after_another(
 
 
 def test_parallel_scenarios_serialize_judge_batches(monkeypatch) -> None:
-    """Parallel calls must not overlap provider-backed judge sessions."""
+    """When judge_max_concurrency=1 is configured, parallel calls serialize judge batches."""
+    monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "1")
     active = 0
     max_active = 0
 
@@ -5914,6 +5973,9 @@ def test_a_world_state_check_with_no_world_state_is_unmeasured_with_that_reason(
     [result] = receipt.sub_goals
     assert result.held is None and result.reason == f"{hs.UNMEASURED}The world's records could not be read."
     assert receipt.status == "errored" and receipt.failure.code == "evidence_unmeasured"
+    assert receipt.failure.message == (
+        "a sub-goal's evidence could not be read: recorded: The world's records could not be read."
+    )
     # The receipt carries the verdict itself, so the platform never reads it from the reason's wording.
     from fi.alk.harness.hosted_entrypoint import sub_goal_wire
 
@@ -7017,10 +7079,12 @@ def test_judge_max_concurrency_defaults_to_one_and_honors_env_override(monkeypat
             job_seed=1,
         )
         monkeypatch.delenv(hs.JUDGE_MAX_CONCURRENCY_ENV, raising=False)
-        assert scheduler._resolve_judge_max_concurrency() == 1
+        assert scheduler._resolve_judge_max_concurrency() == 2
         monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "not-a-number")
-        assert scheduler._resolve_judge_max_concurrency() == 1
+        assert scheduler._resolve_judge_max_concurrency() == 2
         monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "0")
+        assert scheduler._resolve_judge_max_concurrency() == 2
+        monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "1")
         assert scheduler._resolve_judge_max_concurrency() == 1
         monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "2")
         assert scheduler._resolve_judge_max_concurrency() == 2
@@ -7217,7 +7281,7 @@ def test_off_slot_judge_finishes_on_user_stop_and_runs_cleanup_on_external_cance
                 sub_goals=[FakeSubGoal("g", lambda w, c: None, judged="judge")],
                 requires_tool_evidence=False,
             )
-            for i in range(3)
+            for i in range(4)
         ]
         result = await scheduler.run(scenarios)
         await pool.close()
@@ -8218,3 +8282,236 @@ def test_a_job_without_skills_sends_no_skill_usage() -> None:
     receipt = _skills_run(instrumentation="traceai")
     assert receipt.status == "passed"
     assert receipt.call.skill_usage is None
+
+
+def test_default_judge_concurrency_scales_with_parallelism_and_caps_at_eight(
+    monkeypatch,
+) -> None:
+    """Unset or invalid ALK_JUDGE_MAX_CONCURRENCY scales with world parallelism up to 8."""
+    monkeypatch.delenv(hs.JUDGE_MAX_CONCURRENCY_ENV, raising=False)
+
+    async def check() -> None:
+        for worlds, expected in ((1, 1), (3, 3), (8, 8), (12, 8)):
+            out = FakeOutbound()
+            pool, _ = _pool(worlds, outbound=out)
+            await pool.start()
+            try:
+                sched = hs.HostedScheduler(
+                    pool=pool,
+                    world_factory=FakeWorldFactory(),
+                    call_runner=FakeCallRunner({}),
+                    outbound=out,
+                    job_seed=1,
+                )
+                assert sched._resolve_judge_max_concurrency() == expected
+            finally:
+                await pool.close()
+
+        out4 = FakeOutbound()
+        pool4, _ = _pool(4, outbound=out4)
+        await pool4.start()
+        try:
+            sched4 = hs.HostedScheduler(
+                pool=pool4,
+                world_factory=FakeWorldFactory(),
+                call_runner=FakeCallRunner({}),
+                outbound=out4,
+                job_seed=1,
+            )
+            monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "2")
+            assert sched4._resolve_judge_max_concurrency() == 2
+            monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "10")
+            assert sched4._resolve_judge_max_concurrency() == 10
+            monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "bad")
+            assert sched4._resolve_judge_max_concurrency() == 4
+            monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "0")
+            assert sched4._resolve_judge_max_concurrency() == 4
+        finally:
+            await pool4.close()
+
+    asyncio.run(check())
+
+
+def test_concurrent_judging_scales_to_parallelism_without_env_override(
+    monkeypatch,
+) -> None:
+    """A run with parallelism W judges multiple scenarios concurrently without env override."""
+    monkeypatch.delenv(hs.JUDGE_MAX_CONCURRENCY_ENV, raising=False)
+
+    async def run_case() -> None:
+        active = 0
+        max_active = 0
+
+        async def _joint(goals, world, calls, *, messages=()):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.08)
+            active -= 1
+            return {goal.name: (True, "ok") for goal in goals}
+
+        class ObsFactory:
+            async def create(
+                self, runtime: EnvironmentRuntime, *, rng: random.Random
+            ) -> ObservationWorld:
+                return ObservationWorld(
+                    runtime.world_index, rng, endpoints={"crm": "http://127.0.0.1:9"}
+                )
+
+        class FastRunner:
+            async def run(self, sc, runtime):
+                await asyncio.sleep(0.005)
+                return _call_outcome(turns=2, calls=())
+
+        out = FakeOutbound()
+        pool, _ = _pool(3, outbound=out)
+        await pool.start()
+        try:
+            sched = hs.HostedScheduler(
+                pool=pool,
+                world_factory=ObsFactory(),
+                call_runner=FastRunner(),
+                outbound=out,
+                job_seed=7,
+                joint_judge=_joint,
+            )
+            scenarios = [
+                FakeScenario(
+                    f"s{i}",
+                    f"id-{i}",
+                    sub_goals=[FakeSubGoal("g", lambda w, c: None, judged="judge")],
+                    requires_tool_evidence=False,
+                )
+                for i in range(4)
+            ]
+            result = await sched.run(scenarios)
+        finally:
+            await pool.close()
+
+        assert [r.status for r in result.receipts] == ["passed"] * 4
+        assert max_active >= 2
+        assert max_active <= 3
+
+    asyncio.run(run_case())
+
+
+def test_evidence_only_observation_world_releases_before_waiting_on_busy_judge(
+    monkeypatch,
+) -> None:
+    """ObservationWorld releases its leased world before waiting on a saturated judge semaphore."""
+    monkeypatch.delenv(hs.JUDGE_MAX_CONCURRENCY_ENV, raising=False)
+
+    async def run_case() -> None:
+        first_judge_active = False
+        third_call_started_during_first_judge = False
+        calls_started = 0
+        judges_started = 0
+
+        class ObsFactory:
+            async def create(
+                self, runtime: EnvironmentRuntime, *, rng: random.Random
+            ) -> ObservationWorld:
+                return ObservationWorld(
+                    runtime.world_index, rng, endpoints={"crm": "http://127.0.0.1:9"}
+                )
+
+        class TrackingRunner:
+            async def run(self, sc, runtime):
+                nonlocal calls_started, third_call_started_during_first_judge
+                calls_started += 1
+                if calls_started == 4 and first_judge_active:
+                    third_call_started_during_first_judge = True
+                await asyncio.sleep(0.01)
+                return _call_outcome(turns=2, calls=())
+
+        async def _joint(goals, world, calls, *, messages=()):
+            nonlocal judges_started, first_judge_active
+            judges_started += 1
+            is_first = judges_started == 1
+            if is_first:
+                first_judge_active = True
+            try:
+                await asyncio.sleep(0.10 if is_first else 0.01)
+            finally:
+                if is_first:
+                    first_judge_active = False
+            return {goal.name: (True, "ok") for goal in goals}
+
+        out = FakeOutbound()
+        pool, _ = _pool(2, outbound=out)
+        await pool.start()
+        try:
+            sched = hs.HostedScheduler(
+                pool=pool,
+                world_factory=ObsFactory(),
+                call_runner=TrackingRunner(),
+                outbound=out,
+                job_seed=11,
+                joint_judge=_joint,
+                judge_max_concurrency=1,
+            )
+            scenarios = [
+                FakeScenario(
+                    f"voice-{i}",
+                    f"vid-{i}",
+                    sub_goals=[FakeSubGoal("tone", lambda w, c: None, judged="judge")],
+                    requires_tool_evidence=False,
+                )
+                for i in range(4)
+            ]
+            result = await sched.run(scenarios)
+        finally:
+            await pool.close()
+
+        assert [r.status for r in result.receipts] == ["passed"] * 4
+        assert third_call_started_during_first_judge is True
+
+    asyncio.run(run_case())
+
+
+def test_scheduler_aborts_run_without_retry_on_target_billing_refused() -> None:
+    from fi.alk.harness.job import FailureDomain
+
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+        started: list[str] = []
+
+        class Runner:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                started.append(scenario.scenario_key)
+                raise hs.CallAborted(
+                    "Provider refused the call (HTTP 400): Your Wallet Balance is 0.",
+                    partial=None,
+                    code="target_billing_refused",
+                )
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenarios = [
+            FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)]),
+            FakeScenario("s2", "id-2", sub_goals=[FakeSubGoal("g", lambda w, c: None)]),
+        ]
+        result = await scheduler.run(scenarios)
+        assert started == ["s1"]
+        assert result.aborted is not None
+        assert result.aborted.code == "target_billing_refused"
+        assert result.aborted.domain == FailureDomain.AGENT.value
+        s1_receipt = next(r for r in result.receipts if r.scenario_key == "s1")
+        assert s1_receipt.status == "errored"
+        assert s1_receipt.scenario_attempt == 1
+        assert s1_receipt.failure is not None
+        assert s1_receipt.failure.code == "target_billing_refused"
+        assert s1_receipt.failure.domain == FailureDomain.AGENT.value
+        assert "Wallet Balance is 0" in s1_receipt.failure.message
+        await pool.close()
+
+    asyncio.run(scenario())

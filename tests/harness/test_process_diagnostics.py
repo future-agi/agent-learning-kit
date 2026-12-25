@@ -1340,3 +1340,1304 @@ def test_a_long_chain_of_tracebacks_is_split_in_linear_work():
 
     assert len(_records(lines)) == 1
     assert calls < 5 * len(lines)
+
+
+def test_large_committed_claude_skills_docs_and_symlinks_do_not_withhold_evidence(
+    tmp_path: Path,
+) -> None:
+    """Committed `.claude/skills/` docs (including symlinked `.agents/skills/` trees) are public
+    repo docs and must not trip the secret-mask byte cap, while real secrets remain masked."""
+    source = _source(
+        tmp_path,
+        {
+            ".env": "API_KEY=canary-claude-skills-0301\n",
+            "examples/demo/.claude/skills/reskin/templates.md": "# Template\n" + ("x" * 95_000),
+            "examples/demo/.claude/docs/architecture.md": "# Arch\n" + ("y" * 70_000),
+            ".agents/skills/ui-ux/data/styles.csv": "name,value\n" + ("row,val\n" * 15_000),
+        },
+    )
+    (source / ".claude" / "skills").mkdir(parents=True)
+    os.symlink(
+        source / ".agents" / "skills" / "ui-ux",
+        source / ".claude" / "skills" / "ui-ux",
+    )
+
+    masks = source_secret_masks(source)
+    assert "canary-claude-skills-0301" in masks
+
+
+def test_claude_settings_and_secret_files_inside_claude_skills_still_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """`.claude/settings.json`, secret-named files inside `.claude/skills/`, and symlinks from
+    `.claude/skills/` to secret paths must still be masked and fail closed when oversized."""
+    for name in ("case1", "case2", "case3", "case4"):
+        (tmp_path / name).mkdir()
+    s1 = _source(
+        tmp_path / "case1",
+        {
+            ".claude/settings.json": '{"token": "canary-claude-settings-0302"}',
+            ".claude/skills/demo/.env": "SECRET_KEY=canary-claude-nested-env-0303\n",
+        },
+    )
+    masks = source_secret_masks(s1)
+    assert "canary-claude-settings-0302" in masks
+    assert "canary-claude-nested-env-0303" in masks
+
+    s2 = _source(
+        tmp_path / "case2",
+        {".claude/settings.json": '{"pad": "' + ("z" * 70_000) + '"}'},
+    )
+    with pytest.raises(OSError):
+        source_secret_masks(s2)
+
+    s3 = _source(
+        tmp_path / "case3",
+        {".claude/skills/demo/.env": "SECRET_KEY=" + ("a" * 70_000) + "\n"},
+    )
+    with pytest.raises(OSError):
+        source_secret_masks(s3)
+
+    s4 = _source(
+        tmp_path / "case4",
+        {".aws/credentials": "aws_secret_access_key=canary-aws-link-0304\n"},
+    )
+    (s4 / ".claude" / "skills").mkdir(parents=True)
+    os.symlink(s4 / ".aws" / "credentials", s4 / ".claude" / "skills" / "readme.md")
+    assert "canary-aws-link-0304" in source_secret_masks(s4)
+
+    # Secrets embedded inside a large `.claude/skills/` doc are still extracted and masked.
+    (tmp_path / "case5").mkdir()
+    s5 = _source(
+        tmp_path / "case5",
+        {
+            ".claude/skills/README.md": (
+                "# Docs\n"
+                + ("plain documentation line\n" * 4000)
+                + "API_TOKEN=canary-doc-secret-0305\n"
+                + "- API_KEY=canary-md-list-secret-0308\n"
+                + "> - API_KEY=canary-nested-md-0309\n"
+                + "- API_KEY: `canary-backtick-0310`\n"
+                + "- API_KEY: `canary-comment-secret-0312` # production key\n"
+                + '{"API_KEY": "canary-json-doc-secret-0313"}\n'
+                + '{"API_KEY": "canary\'s-quote-secret-0314"}\n'
+                + '{"API_KEY": "canary\\"escaped-secret-0315"}\n'
+                + "Authorization: Bearer canary-bearer-token-0306\n"
+                + "Webhook: https://hooks.slack.com/services/T12345678/B12345678/SecretHook0307\n"
+            )
+        },
+    )
+    s5_masks = source_secret_masks(s5)
+    assert "canary-doc-secret-0305" in s5_masks
+    assert "canary-md-list-secret-0308" in s5_masks
+    assert "canary-nested-md-0309" in s5_masks
+    assert "canary-backtick-0310" in s5_masks
+    assert "canary-comment-secret-0312" in s5_masks
+    assert "canary-json-doc-secret-0313" in s5_masks
+    assert "canary's-quote-secret-0314" in s5_masks
+    assert 'canary"escaped-secret-0315' in s5_masks
+    assert "canary-bearer-token-0306" in s5_masks
+    assert "services/T12345678/B12345678/SecretHook0307" in s5_masks
+
+    # A large `.claude/skills/` file containing a PEM private key still fails closed.
+    (tmp_path / "case6").mkdir()
+    s6 = _source(
+        tmp_path / "case6",
+        {
+            ".claude/skills/leak.md": ("x" * 70_000)
+            + "\n-----BEGIN PRIVATE KEY-----\nCANARY\n-----END PRIVATE KEY-----\n"
+        },
+    )
+    with pytest.raises(OSError):
+        source_secret_masks(s6)
+def test_node_native_addon_refused_from_unlocked_manifest(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import BundleAuthorError, _plan_node_process
+
+    src = tmp_path / "node_unlocked"
+    src.mkdir()
+    (src / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (src / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "native-demo",
+                "dependencies": {"sqlite3": "^5.1.7"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_native_addon_unsupported"
+    ) as exc:
+        _plan_node_process(
+            src,
+            name="agent",
+            root=src,
+            run_override=["node", "server.js"],
+            control=True,
+            needs_secrets=False,
+        )
+    assert "sqlite3" in str(exc.value)
+
+
+def test_node_native_addon_refused_from_package_lock_with_custom_and_known(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import BundleAuthorError, _plan_node_process
+
+    src = tmp_path / "node_npm_lock"
+    src.mkdir()
+    (src / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (src / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "dependencies": {
+                    "bcrypt": "^5.1.1",
+                    "better-sqlite3": "^12.10.0",
+                    "isolated-vm": "^6.1.0",
+                    "custom-native-ext": "^1.0.0",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (src / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {
+                        "name": "demo",
+                        "dependencies": {
+                            "bcrypt": "^5.1.1",
+                            "better-sqlite3": "^12.10.0",
+                            "isolated-vm": "^6.1.0",
+                            "custom-native-ext": "^1.0.0",
+                        },
+                    },
+                    "node_modules/bcrypt": {
+                        "version": "5.1.1",
+                        "hasInstallScript": True,
+                    },
+                    "node_modules/better-sqlite3": {
+                        "version": "12.10.0",
+                        "hasInstallScript": True,
+                    },
+                    "node_modules/isolated-vm": {
+                        "version": "6.1.0",
+                        "hasInstallScript": True,
+                    },
+                    "node_modules/custom-native-ext": {
+                        "version": "1.0.0",
+                        "hasInstallScript": True,
+                        "dependencies": {"prebuild-install": "^7.1.2"},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_native_addon_unsupported"
+    ) as exc:
+        _plan_node_process(
+            src,
+            name="agent",
+            root=src,
+            run_override=["node", "server.js"],
+            control=True,
+            needs_secrets=False,
+        )
+    msg = str(exc.value)
+    assert "bcrypt" in msg
+    assert "better-sqlite3" in msg
+    assert "isolated-vm" in msg
+    assert "custom-native-ext" in msg
+
+
+def test_node_native_addon_allows_prebuilt_versions_optional_dev_and_non_native(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_node_process
+
+    src = tmp_path / "node_clean"
+    src.mkdir()
+    (src / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (src / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "clean-demo",
+                "dependencies": {
+                    "protobufjs": "^7.2.0",
+                    "bcrypt": "^6.0.0",
+                    "argon2": "^0.44.0",
+                    "zeromq": "^6.1.2",
+                    "better-sqlite3": "^13.0.0",
+                    "isolated-vm": "^6.1.2",
+                    "onnxruntime-node": "^1.21.0",
+                    "keccak": "^3.0.4",
+                    "dockerode": "^4.0.2",
+                },
+                "devDependencies": {"sqlite3": "^5.1.7"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (src / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "clean-demo",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {
+                        "name": "clean-demo",
+                        "dependencies": {
+                            "protobufjs": "^7.2.0",
+                            "bcrypt": "^6.0.0",
+                            "argon2": "^0.44.0",
+                            "zeromq": "^6.1.2",
+                            "better-sqlite3": "^13.0.0",
+                            "isolated-vm": "^6.1.2",
+                            "onnxruntime-node": "^1.21.0",
+                            "keccak": "^3.0.4",
+                            "dockerode": "^4.0.2",
+                        },
+                    },
+                    "node_modules/protobufjs": {
+                        "version": "7.2.0",
+                        "hasInstallScript": True,
+                        "dependencies": {"long": "^5.0.0"},
+                    },
+                    "node_modules/bcrypt": {
+                        "version": "6.0.0",
+                        "hasInstallScript": True,
+                        "dependencies": {"node-addon-api": "^8.3.0"},
+                    },
+                    "node_modules/argon2": {
+                        "version": "0.44.0",
+                        "hasInstallScript": True,
+                        "dependencies": {"node-gyp-build": "^4.8.4"},
+                    },
+                    "node_modules/zeromq": {
+                        "version": "6.1.2",
+                        "hasInstallScript": True,
+                        "dependencies": {"node-gyp-build": "^4.8.4"},
+                    },
+                    "node_modules/better-sqlite3": {
+                        "version": "13.2.0",
+                        "hasInstallScript": True,
+                        "dependencies": {"bindings": "^1.5.0"},
+                    },
+                    "node_modules/isolated-vm": {
+                        "version": "6.2.0",
+                        "hasInstallScript": True,
+                        "dependencies": {"node-addon-api": "^8.3.0"},
+                    },
+                    "node_modules/onnxruntime-node": {
+                        "version": "1.21.0",
+                    },
+                    "node_modules/keccak": {
+                        "version": "3.0.4",
+                        "hasInstallScript": True,
+                        "dependencies": {"node-gyp-build": "^4.8.0"},
+                    },
+                    "node_modules/dockerode": {
+                        "version": "4.0.2",
+                        "optionalDependencies": {"cpu-features": "^0.0.10"},
+                    },
+                    "node_modules/cpu-features": {
+                        "version": "0.0.10",
+                        "optional": True,
+                        "hasInstallScript": True,
+                        "dependencies": {"node-gyp": "^9.0.0"},
+                    },
+                    "node_modules/fsevents": {
+                        "version": "2.3.3",
+                        "optional": True,
+                        "hasInstallScript": True,
+                        "dependencies": {"node-gyp": "^9.0.0"},
+                    },
+                    "node_modules/sqlite3": {
+                        "version": "5.1.7",
+                        "dev": True,
+                        "hasInstallScript": True,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    planned = _plan_node_process(
+        src,
+        name="agent",
+        root=src,
+        run_override=["node", "server.js"],
+        control=True,
+        needs_secrets=False,
+    )
+    assert any("--ignore-scripts" in cmd for cmd in planned.build_commands)
+
+
+def test_node_native_addon_refused_in_pnpm_and_yarn_lockfiles(tmp_path: Path) -> None:
+    from fi.alk.harness.node_native_addons import (
+        NodeNativeAddonError,
+        ensure_no_node_native_addons,
+    )
+
+    pnpm_lock = tmp_path / "pnpm-lock.yaml"
+    pnpm_lock.write_text(
+        "lockfileVersion: '9.0'\n"
+        "importers:\n"
+        "  .:\n"
+        "    dependencies:\n"
+        "      custom-addon:\n"
+        "        specifier: ^1.0.0\n"
+        "        version: 1.0.0\n"
+        "packages:\n"
+        "  custom-addon@1.0.0:\n"
+        "    requiresBuild: true\n"
+        "snapshots:\n"
+        "  custom-addon@1.0.0:\n"
+        "    dependencies:\n"
+        "      prebuild-install: 7.1.2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(NodeNativeAddonError, match="custom-addon"):
+        ensure_no_node_native_addons(
+            [{"dependencies": {"custom-addon": "^1.0.0"}}],
+            lock_path=pnpm_lock,
+            lock_manager="pnpm",
+            source=tmp_path,
+        )
+
+    yarn_lock = tmp_path / "yarn.lock"
+    yarn_lock.write_text(
+        '"wrapper@^1.0.0":\n'
+        '  version "1.0.0"\n'
+        '  dependencies:\n'
+        '    sqlite3 "^5.1.7"\n\n'
+        '"sqlite3@^5.1.7":\n'
+        '  version "5.1.7"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(NodeNativeAddonError, match="sqlite3"):
+        ensure_no_node_native_addons(
+            [{"dependencies": {"wrapper": "^1.0.0"}}],
+            lock_path=yarn_lock,
+            lock_manager="yarn",
+            source=tmp_path,
+        )
+
+
+def test_node_native_addon_scopes_pnpm_and_yarn_to_launched_runtime_deps(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_node_process
+
+    # 1. pnpm workspace: agents/a uses ms, sibling apps/web uses better-sqlite3 11.7.0.
+    pnpm_ws = tmp_path / "pnpm_ws"
+    (pnpm_ws / "agents" / "a").mkdir(parents=True)
+    (pnpm_ws / "apps" / "web").mkdir(parents=True)
+    (pnpm_ws / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - agents/*\n  - apps/*\n", encoding="utf-8"
+    )
+    (pnpm_ws / "package.json").write_text(
+        json.dumps({"name": "ws-root", "private": True}), encoding="utf-8"
+    )
+    (pnpm_ws / "agents" / "a" / "package.json").write_text(
+        json.dumps({"name": "agent-a", "dependencies": {"ms": "^2.1.3"}}),
+        encoding="utf-8",
+    )
+    (pnpm_ws / "agents" / "a" / "index.js").write_text("console.log(1);\n")
+    (pnpm_ws / "apps" / "web" / "package.json").write_text(
+        json.dumps({"name": "web", "dependencies": {"better-sqlite3": "11.7.0"}}),
+        encoding="utf-8",
+    )
+    (pnpm_ws / "pnpm-lock.yaml").write_text(
+        "lockfileVersion: '9.0'\n"
+        "importers:\n"
+        "  .: {}\n"
+        "  agents/a:\n"
+        "    dependencies:\n"
+        "      ms:\n"
+        "        specifier: ^2.1.3\n"
+        "        version: 2.1.3\n"
+        "  apps/web:\n"
+        "    dependencies:\n"
+        "      better-sqlite3:\n"
+        "        specifier: 11.7.0\n"
+        "        version: 11.7.0\n"
+        "packages:\n"
+        "  ms@2.1.3: {}\n"
+        "  better-sqlite3@11.7.0:\n"
+        "    requiresBuild: true\n"
+        "snapshots:\n"
+        "  ms@2.1.3: {}\n"
+        "  better-sqlite3@11.7.0: {}\n",
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        pnpm_ws,
+        name="agent",
+        root=pnpm_ws / "agents" / "a",
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 2. pnpm single package: devDependency @vscode/vsce pulls optional keytar.
+    pnpm_dev = tmp_path / "pnpm_dev"
+    pnpm_dev.mkdir()
+    (pnpm_dev / "index.js").write_text("console.log(1);\n")
+    (pnpm_dev / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "dev-tool-pkg",
+                "dependencies": {"ms": "^2.1.3"},
+                "devDependencies": {"@vscode/vsce": "^3.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pnpm_dev / "pnpm-lock.yaml").write_text(
+        "lockfileVersion: '9.0'\n"
+        "importers:\n"
+        "  .:\n"
+        "    dependencies:\n"
+        "      ms:\n"
+        "        specifier: ^2.1.3\n"
+        "        version: 2.1.3\n"
+        "    devDependencies:\n"
+        "      '@vscode/vsce':\n"
+        "        specifier: ^3.0.0\n"
+        "        version: 3.0.0\n"
+        "packages:\n"
+        "  ms@2.1.3: {}\n"
+        "  '@vscode/vsce@3.0.0': {}\n"
+        "  keytar@7.9.0:\n"
+        "    requiresBuild: true\n"
+        "snapshots:\n"
+        "  ms@2.1.3: {}\n"
+        "  '@vscode/vsce@3.0.0':\n"
+        "    optionalDependencies:\n"
+        "      keytar: 7.9.0\n"
+        "  keytar@7.9.0: {}\n",
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        pnpm_dev,
+        name="agent",
+        root=pnpm_dev,
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 3. yarn workspace: agents/a uses ms, sibling apps/web uses better-sqlite3 11.7.0.
+    yarn_ws = tmp_path / "yarn_ws"
+    (yarn_ws / "agents" / "a").mkdir(parents=True)
+    (yarn_ws / "apps" / "web").mkdir(parents=True)
+    (yarn_ws / "package.json").write_text(
+        json.dumps({"name": "ws-root", "private": True, "workspaces": ["agents/*", "apps/*"]}),
+        encoding="utf-8",
+    )
+    (yarn_ws / "agents" / "a" / "package.json").write_text(
+        json.dumps({"name": "agent-a", "dependencies": {"ms": "^2.1.3"}}),
+        encoding="utf-8",
+    )
+    (yarn_ws / "agents" / "a" / "index.js").write_text("console.log(1);\n")
+    (yarn_ws / "apps" / "web" / "package.json").write_text(
+        json.dumps({"name": "web", "dependencies": {"better-sqlite3": "11.7.0"}}),
+        encoding="utf-8",
+    )
+    (yarn_ws / "yarn.lock").write_text(
+        '"ms@^2.1.3":\n'
+        '  version "2.1.3"\n\n'
+        '"better-sqlite3@11.7.0":\n'
+        '  version "11.7.0"\n',
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        yarn_ws,
+        name="agent",
+        root=yarn_ws / "agents" / "a",
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 4. yarn single package: devDependency @vscode/vsce pulls optional keytar.
+    yarn_dev = tmp_path / "yarn_dev"
+    yarn_dev.mkdir()
+    (yarn_dev / "index.js").write_text("console.log(1);\n")
+    (yarn_dev / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "yarn-dev-tool",
+                "dependencies": {"ms": "^2.1.3"},
+                "devDependencies": {"@vscode/vsce": "^3.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (yarn_dev / "yarn.lock").write_text(
+        '"ms@^2.1.3":\n'
+        '  version "2.1.3"\n\n'
+        '"@vscode/vsce@^3.0.0":\n'
+        '  version "3.0.0"\n'
+        '  optionalDependencies:\n'
+        '    keytar "^7.9.0"\n\n'
+        '"keytar@^7.9.0":\n'
+        '  version "7.9.0"\n',
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        yarn_dev,
+        name="agent",
+        root=yarn_dev,
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+
+def test_node_plan_yarn_berry_refuses_native_addons_and_respects_optional_meta_and_workspaces(
+    tmp_path: Path,
+) -> None:
+    """Yarn 2+ lockfiles parse @npm: headers, skip dependenciesMeta optional deps, and scope workspaces."""
+    from fi.alk.harness.bundle_author_v2 import BundleAuthorError, _plan_node_process
+
+    # 1. Yarn 4 lockfile with old bcrypt / better-sqlite3 / isolated-vm / transitive checkpoint is refused.
+    for case_name, deps, lock_body, expected_pkg in [
+        (
+            "bcrypt-old",
+            {"bcrypt": "5.1.1"},
+            '__metadata:\n  version: 8\n\n'
+            '"bcrypt@npm:5.1.1":\n'
+            '  version: 5.1.1\n'
+            '  resolution: "bcrypt@npm:5.1.1"\n',
+            "bcrypt",
+        ),
+        (
+            "better-sqlite3-11",
+            {"better-sqlite3": "^11.10.0"},
+            '__metadata:\n  version: 8\n\n'
+            '"better-sqlite3@npm:^11.10.0":\n'
+            '  version: 11.10.0\n'
+            '  resolution: "better-sqlite3@npm:11.10.0"\n',
+            "better-sqlite3",
+        ),
+        (
+            "isolated-vm-old",
+            {"isolated-vm": "6.1.0"},
+            '__metadata:\n  version: 8\n\n'
+            '"isolated-vm@npm:6.1.0":\n'
+            '  version: 6.1.0\n'
+            '  resolution: "isolated-vm@npm:6.1.0"\n',
+            "isolated-vm",
+        ),
+        (
+            "transitive-checkpoint",
+            {"@langchain/langgraph-checkpoint-sqlite": "^0.1.5"},
+            '__metadata:\n  version: 8\n\n'
+            '"@langchain/langgraph-checkpoint-sqlite@npm:^0.1.5":\n'
+            '  version: 0.1.5\n'
+            '  resolution: "@langchain/langgraph-checkpoint-sqlite@npm:0.1.5"\n'
+            '  dependencies:\n'
+            '    better-sqlite3: "npm:^11.10.0"\n\n'
+            '"better-sqlite3@npm:^11.10.0":\n'
+            '  version: 11.10.0\n'
+            '  resolution: "better-sqlite3@npm:11.10.0"\n',
+            "better-sqlite3",
+        ),
+    ]:
+        proj = tmp_path / f"yarn4_{case_name}"
+        proj.mkdir()
+        (proj / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+        (proj / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": case_name,
+                    "packageManager": "yarn@4.5.3",
+                    "dependencies": deps,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (proj / "yarn.lock").write_text(lock_body, encoding="utf-8")
+        with pytest.raises(BundleAuthorError, match="runtime_node_native_addon_unsupported") as exc:
+            _plan_node_process(
+                proj,
+                name="agent",
+                root=proj,
+                run_override=["node", "index.js"],
+                control=True,
+                needs_secrets=False,
+            )
+        assert expected_pkg in str(exc.value)
+
+    # 2. Yarn 4 runtime dep on @vscode/vsce 3.2.1 with keytar marked optional in dependenciesMeta plans cleanly.
+    vsce_proj = tmp_path / "yarn4_vsce_optional_meta"
+    vsce_proj.mkdir()
+    (vsce_proj / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (vsce_proj / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "vsce-agent",
+                "packageManager": "yarn@4.5.3",
+                "dependencies": {"@vscode/vsce": "^3.2.1"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (vsce_proj / "yarn.lock").write_text(
+        '__metadata:\n'
+        '  version: 8\n\n'
+        '"@vscode/vsce@npm:^3.2.1":\n'
+        '  version: 3.2.1\n'
+        '  resolution: "@vscode/vsce@npm:3.2.1"\n'
+        '  dependencies:\n'
+        '    keytar: "npm:^7.9.0"\n'
+        '    ms: "npm:^2.1.3"\n'
+        '  dependenciesMeta:\n'
+        '    keytar:\n'
+        '      optional: true\n\n'
+        '"keytar@npm:^7.9.0":\n'
+        '  version: 7.9.0\n'
+        '  resolution: "keytar@npm:7.9.0"\n\n'
+        '"ms@npm:^2.1.3":\n'
+        '  version: 2.1.3\n'
+        '  resolution: "ms@npm:2.1.3"\n',
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        vsce_proj,
+        name="agent",
+        root=vsce_proj,
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 3. Yarn 4 workspace: sibling lib has sqlite3 ONLY in devDependencies (included in its yarn.lock entry) -> plans cleanly.
+    y4_ws = tmp_path / "yarn4_ws_sibling_devdep"
+    (y4_ws / "packages" / "agent").mkdir(parents=True)
+    (y4_ws / "packages" / "lib").mkdir(parents=True)
+    (y4_ws / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "mono",
+                "private": True,
+                "packageManager": "yarn@4.5.3",
+                "workspaces": ["packages/*"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (y4_ws / "packages" / "agent" / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@mono/agent",
+                "dependencies": {"@mono/lib": "workspace:^"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (y4_ws / "packages" / "agent" / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (y4_ws / "packages" / "lib" / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@mono/lib",
+                "dependencies": {"ms": "^2.1.3"},
+                "devDependencies": {"sqlite3": "^5.1.7"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (y4_ws / "yarn.lock").write_text(
+        '__metadata:\n'
+        '  version: 8\n\n'
+        '"@mono/agent@workspace:packages/agent":\n'
+        '  version: 0.0.0-use.local\n'
+        '  resolution: "@mono/agent@workspace:packages/agent"\n'
+        '  dependencies:\n'
+        '    "@mono/lib": "workspace:^"\n\n'
+        '"@mono/lib@workspace:packages/lib":\n'
+        '  version: 0.0.0-use.local\n'
+        '  resolution: "@mono/lib@workspace:packages/lib"\n'
+        '  dependencies:\n'
+        '    ms: "npm:^2.1.3"\n'
+        '    sqlite3: "npm:^5.1.7"\n\n'
+        '"ms@npm:^2.1.3":\n'
+        '  version: 2.1.3\n'
+        '  resolution: "ms@npm:2.1.3"\n\n'
+        '"sqlite3@npm:^5.1.7":\n'
+        '  version: 5.1.7\n'
+        '  resolution: "sqlite3@npm:5.1.7"\n',
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        y4_ws,
+        name="agent",
+        root=y4_ws / "packages" / "agent",
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 4. Yarn 1 workspace: sibling lib with runtime sqlite3 dependency is refused via sibling package.json.
+    y1_ws = tmp_path / "yarn1_ws_sibling_runtime"
+    (y1_ws / "packages" / "agent").mkdir(parents=True)
+    (y1_ws / "packages" / "lib").mkdir(parents=True)
+    (y1_ws / "package.json").write_text(
+        json.dumps({"name": "mono-v1", "private": True, "workspaces": ["packages/*"]}),
+        encoding="utf-8",
+    )
+    (y1_ws / "packages" / "agent" / "package.json").write_text(
+        json.dumps({"name": "@mono/agent", "dependencies": {"@mono/lib": "1.0.0"}}),
+        encoding="utf-8",
+    )
+    (y1_ws / "packages" / "agent" / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (y1_ws / "packages" / "lib" / "package.json").write_text(
+        json.dumps({"name": "@mono/lib", "version": "1.0.0", "dependencies": {"sqlite3": "^5.1.7"}}),
+        encoding="utf-8",
+    )
+    (y1_ws / "yarn.lock").write_text(
+        '"sqlite3@^5.1.7":\n  version "5.1.7"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_native_addon_unsupported") as exc:
+        _plan_node_process(
+            y1_ws,
+            name="agent",
+            root=y1_ws / "packages" / "agent",
+            run_override=["node", "index.js"],
+            control=True,
+            needs_secrets=False,
+        )
+    assert "sqlite3" in str(exc.value)
+
+    # 5. npm: alias ("db": "npm:sqlite3@5.1.7") is refused under Yarn 4 and Yarn 1.
+    alias_proj = tmp_path / "yarn4_npm_alias"
+    alias_proj.mkdir()
+    (alias_proj / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (alias_proj / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "alias-agent",
+                "packageManager": "yarn@4.5.3",
+                "dependencies": {"db": "npm:sqlite3@5.1.7"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (alias_proj / "yarn.lock").write_text(
+        '__metadata:\n  version: 8\n\n'
+        '"db@npm:sqlite3@5.1.7":\n'
+        '  version: 5.1.7\n'
+        '  resolution: "sqlite3@npm:5.1.7"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_native_addon_unsupported") as exc:
+        _plan_node_process(
+            alias_proj,
+            name="agent",
+            root=alias_proj,
+            run_override=["node", "index.js"],
+            control=True,
+            needs_secrets=False,
+        )
+    assert "sqlite3" in str(exc.value)
+
+
+def test_working_npm_aliases_and_yarn_resolutions_are_not_refused(tmp_path):
+    """Working aliases to safe packages must be checked by resolved target, not alias name."""
+    from fi.alk.harness.bundle_author_v2 import _plan_node_process
+    from fi.alk.harness.node_native_addons import detect_node_native_addons
+
+    # 1. Yarn 1 aliases: bcrypt -> bcryptjs, bcrypt -> @node-rs/bcrypt, canvas -> @napi-rs/canvas, node-sass -> sass
+    y1 = tmp_path / "yarn1_safe_aliases"
+    y1.mkdir()
+    (y1 / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (y1 / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "y1-aliases",
+                "dependencies": {
+                    "bcrypt": "npm:bcryptjs@2.4.3",
+                    "hasher": "npm:@node-rs/bcrypt@1.10.7",
+                    "canvas": "npm:@napi-rs/canvas@0.1.65",
+                    "node-sass": "npm:sass@1.77.8",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (y1 / "yarn.lock").write_text(
+        '"bcrypt@npm:bcryptjs@2.4.3":\n  version "2.4.3"\n\n'
+        '"hasher@npm:@node-rs/bcrypt@1.10.7":\n  version "1.10.7"\n\n'
+        '"canvas@npm:@napi-rs/canvas@0.1.65":\n  version "0.1.65"\n\n'
+        '"node-sass@npm:sass@1.77.8":\n  version "1.77.8"\n',
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        y1,
+        name="agent",
+        root=y1,
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 2. Yarn 4 alias + resolutions override ("bcrypt": "npm:bcryptjs@2.4.3")
+    y4 = tmp_path / "yarn4_resolutions_safe"
+    y4.mkdir()
+    (y4 / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (y4 / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "y4-resolutions",
+                "packageManager": "yarn@4.5.3",
+                "dependencies": {
+                    "bcrypt": "^5.1.1",
+                    "canvas": "npm:@napi-rs/canvas@0.1.65",
+                    "node-sass": "npm:sass@1.77.8",
+                },
+                "resolutions": {"bcrypt": "npm:bcryptjs@2.4.3"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (y4 / "yarn.lock").write_text(
+        '__metadata:\n  version: 8\n\n'
+        '"bcrypt@npm:^5.1.1":\n'
+        '  version: 2.4.3\n'
+        '  resolution: "bcryptjs@npm:2.4.3"\n\n'
+        '"canvas@npm:@napi-rs/canvas@0.1.65":\n'
+        '  version: 0.1.65\n'
+        '  resolution: "@napi-rs/canvas@npm:0.1.65"\n\n'
+        '"node-sass@npm:sass@1.77.8":\n'
+        '  version: 1.77.8\n'
+        '  resolution: "sass@npm:1.77.8"\n',
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        y4,
+        name="agent",
+        root=y4,
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 3. npm + pnpm aliases for KNOWN_NATIVE_ADDON_PACKAGES (canvas, node-sass) are not refused.
+    npm_proj = tmp_path / "npm_safe_aliases"
+    npm_proj.mkdir()
+    npm_manifest = {
+        "name": "npm-safe-aliases",
+        "dependencies": {
+            "canvas": "npm:@napi-rs/canvas@0.1.65",
+            "node-sass": "npm:sass@1.77.8",
+        },
+    }
+    npm_lock = npm_proj / "package-lock.json"
+    npm_lock.write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": npm_manifest,
+                    "node_modules/canvas": {
+                        "name": "@napi-rs/canvas",
+                        "version": "0.1.65",
+                    },
+                    "node_modules/node-sass": {
+                        "name": "sass",
+                        "version": "1.77.8",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        detect_node_native_addons(
+            [npm_manifest], lock_path=npm_lock, lock_manager="npm", source=npm_proj
+        )
+        == []
+    )
+
+    pnpm_lock = npm_proj / "pnpm-lock.yaml"
+    pnpm_lock.write_text(
+        "lockfileVersion: '9.0'\n"
+        "importers:\n"
+        "  .:\n"
+        "    dependencies:\n"
+        "      canvas:\n"
+        "        specifier: npm:@napi-rs/canvas@0.1.65\n"
+        "        version: '@napi-rs/canvas@0.1.65'\n"
+        "      node-sass:\n"
+        "        specifier: npm:sass@1.77.8\n"
+        "        version: sass@1.77.8\n"
+        "packages:\n"
+        "  '@napi-rs/canvas@0.1.65': {}\n"
+        "  sass@1.77.8: {}\n",
+        encoding="utf-8",
+    )
+    assert (
+        detect_node_native_addons(
+            [npm_manifest], lock_path=pnpm_lock, lock_manager="pnpm", source=npm_proj
+        )
+        == []
+    )
+
+
+def test_yarn_workspaces_outside_root_and_leading_slash_do_not_crash(tmp_path):
+    """Workspaces pointing to ../shared/* or /packages/* must not raise ValueError/NotImplementedError."""
+    from fi.alk.harness.bundle_author_v2 import _plan_node_process
+    (tmp_path / "shared" / "util").mkdir(parents=True)
+    (tmp_path / "shared" / "util" / "package.json").write_text(
+        json.dumps({"name": "@acme/shared", "version": "1.0.0"}),
+        encoding="utf-8",
+    )
+    app = tmp_path / "app"
+    (app / "packages" / "a").mkdir(parents=True)
+    (app / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "app-root",
+                "private": True,
+                "workspaces": ["packages/*", "../shared/*", "/packages/*"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app / "packages" / "a" / "package.json").write_text(
+        json.dumps({"name": "@acme/a", "dependencies": {"ms": "^2.1.3"}}),
+        encoding="utf-8",
+    )
+    (app / "packages" / "a" / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (app / "yarn.lock").write_text('"ms@^2.1.3":\n  version "2.1.3"\n', encoding="utf-8")
+    _plan_node_process(
+        tmp_path,
+        name="agent",
+        root=app / "packages" / "a",
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+
+def test_crafted_and_malformed_lockfiles_do_not_stall_or_crash(tmp_path):
+    """Adversarial or malformed lockfiles must complete quickly without unhandled exceptions."""
+    import time
+
+    from fi.alk.harness.node_native_addons import detect_node_native_addons
+
+    # 1. Yarn dependency/resolution lines with 78 KB of spaces do not backtrack quadratically.
+    spaces = " " * 78_000
+    yarn_spaces = tmp_path / "yarn_spaces.lock"
+    yarn_spaces.write_text(
+        '__metadata:\n  version: 8\n\n'
+        '"a@npm:1.0.0":\n'
+        '  version: 1.0.0\n'
+        f'  resolution:{spaces}"   a@npm:1.0.0"\n'
+        '  dependencies:\n'
+        f'    dep:{spaces}"   ^1.0.0"\n'
+        f'    dep2{spaces}"   ^1.0.0"\n',
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"a": "1.0.0"}}],
+            lock_path=yarn_spaces,
+            lock_manager="yarn",
+            source=tmp_path,
+        )
+        == []
+    )
+    assert time.monotonic() - t0 < 1.0
+
+    # 2. Yarn 1 chain of 600 sibling workspaces does not hit RecursionError.
+    ws_chain = tmp_path / "ws_chain"
+    ws_chain.mkdir()
+    ws_manifest = {"name": "chain-root", "private": True, "workspaces": ["pkgs/*"]}
+    (ws_chain / "package.json").write_text(json.dumps(ws_manifest), encoding="utf-8")
+    for idx in range(600):
+        pkg_dir = ws_chain / "pkgs" / f"p{idx}"
+        pkg_dir.mkdir(parents=True)
+        deps = {f"p{idx + 1}": "1.0.0"} if idx + 1 < 600 else {"sqlite3": "^5.1.7"}
+        (pkg_dir / "package.json").write_text(
+            json.dumps({"name": f"p{idx}", "version": "1.0.0", "dependencies": deps}),
+            encoding="utf-8",
+        )
+    chain_lock = ws_chain / "yarn.lock"
+    chain_lock.write_text('"sqlite3@^5.1.7":\n  version "5.1.7"\n', encoding="utf-8")
+    assert detect_node_native_addons(
+        [ws_manifest, {"dependencies": {"p0": "1.0.0"}}],
+        lock_path=chain_lock,
+        lock_manager="yarn",
+        source=ws_chain,
+    ) == ["sqlite3"]
+
+    # 3. 16,000 yarn blocks for one package with non-matching ranges do not go quadratic.
+    many_blocks_lock = tmp_path / "yarn_many_blocks.lock"
+    block_lines = [
+        f'"pkg@npm:{i}.0.0":\n  version: {i}.0.0\n  dependencies:\n    pkg: "npm:^999999.0.0"\n'
+        for i in range(16_000)
+    ]
+    many_blocks_lock.write_text("\n".join(block_lines), encoding="utf-8")
+    t1 = time.monotonic()
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"pkg": "^999999.0.0"}}],
+            lock_path=many_blocks_lock,
+            lock_manager="yarn",
+            source=tmp_path,
+        )
+        == []
+    )
+    assert time.monotonic() - t1 < 2.0
+
+    # 4. Very long npm link target path completes quickly.
+    long_target = "/".join(["a"] * 5000)
+    npm_long = tmp_path / "npm_long_link.json"
+    npm_long.write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"dependencies": {"linked": "1.0.0"}},
+                    "node_modules/linked": {"link": True, "resolved": long_target},
+                    long_target: {
+                        "name": "linked",
+                        "version": "1.0.0",
+                        "dependencies": {f"d{i}": "1.0.0" for i in range(200)},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    t2 = time.monotonic()
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"linked": "1.0.0"}}],
+            lock_path=npm_long,
+            lock_manager="npm",
+            source=tmp_path,
+        )
+        == []
+    )
+    assert time.monotonic() - t2 < 1.0
+
+    # 5. Non-UTF-8, deeply nested JSON/YAML, and invalid YAML date fail safely as unreadable.
+    bad_utf8 = tmp_path / "bad_utf8.lock"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"ms": "^2.0.0"}}],
+            lock_path=bad_utf8,
+            lock_manager="yarn",
+            source=tmp_path,
+        )
+        == []
+    )
+
+    deep_json = tmp_path / "deep.json"
+    deep_json.write_text('{"a":' * 2000 + "1" + "}" * 2000, encoding="utf-8")
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"ms": "^2.0.0"}}],
+            lock_path=deep_json,
+            lock_manager="npm",
+            source=tmp_path,
+        )
+        == []
+    )
+
+    deep_yaml = tmp_path / "deep.yaml"
+    deep_yaml.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"ms": "^2.0.0"}}],
+            lock_path=deep_yaml,
+            lock_manager="pnpm",
+            source=tmp_path,
+        )
+        == []
+    )
+
+    bad_date_yaml = tmp_path / "bad_date.yaml"
+    bad_date_yaml.write_text("lockfileVersion: 9999-99-99\n", encoding="utf-8")
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"ms": "^2.0.0"}}],
+            lock_path=bad_date_yaml,
+            lock_manager="pnpm",
+            source=tmp_path,
+        )
+        == []
+    )
+
+    # 6. Multi-document pnpm lockfile is still scanned.
+    multi_pnpm = tmp_path / "multi-pnpm-lock.yaml"
+    multi_pnpm.write_text(
+        "lockfileVersion: '9.0'\n"
+        "importers:\n"
+        "  .:\n"
+        "    dependencies:\n"
+        "      sqlite3:\n"
+        "        specifier: ^5.1.7\n"
+        "        version: 5.1.7\n"
+        "packages:\n"
+        "  sqlite3@5.1.7: {}\n"
+        "---\n"
+        "settings:\n"
+        "  autoInstallPeers: true\n",
+        encoding="utf-8",
+    )
+    assert detect_node_native_addons(
+        [{"dependencies": {"sqlite3": "^5.1.7"}}],
+        lock_path=multi_pnpm,
+        lock_manager="pnpm",
+        source=tmp_path,
+    ) == ["sqlite3"]
+
+
+def test_filter_harness_diagnostic_redactions_allows_plain_model_ids_and_blocks_bypasses():
+    from fi._diagnostics import filter_diagnostic_redaction_values
+    from fi.alk.harness.process_diagnostics import filter_harness_diagnostic_redactions
+
+    assert filter_harness_diagnostic_redactions(None, target_only=True) is None
+    with pytest.raises(ValueError, match="requires purposes or target_only=True"):
+        filter_diagnostic_redaction_values({"DEFAULT_MODEL": "claude-3-opus-20240229"})
+
+    allowed_models = {
+        "DEFAULT_MODEL": "claude-3-opus-20240229",
+        "OPENAI_MODEL": "gpt-4o-mini-2024-07-18",
+        "ANTHROPIC_MODEL_ID": "anthropic/claude-3-5-sonnet-20241022",
+        "LLM_MODEL": "vertex_ai/gemini-3.7-flash",
+        "MODEL": "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+    }
+    purposes = {k: "target_provider" for k in allowed_models}
+    assert filter_harness_diagnostic_redactions(allowed_models, purposes=purposes) == {}
+
+    # All bypasses & sensitive entries MUST stay redacted.
+    must_keep = {
+        "SIM_MODEL": "claude-3-opus-20240229",  # simulator_provider purpose
+        "MISSING_PURPOSE_MODEL": "gpt-4o-mini",  # absent from purposes
+        "ALK_HARNESS_MODEL": "gemini-3.7-flash",  # platform-reserved prefix
+        "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+        "ENDPOINT": "https://api.example.com",
+        "HOST": "api.example.com",
+        "CUSTOM_ENDPOINT_TAG": "prod-us-east",
+        "ANTHROPIC_API_KEY": "sk-ant-fake1234567890abcdef",
+        "TINY_SECRET": "Q",
+        "AUTH_MODEL": "gpt-4o",
+        "KEY_MODEL": "gpt-4o",
+        "SECRET_MODEL": "gpt-4o",
+        "SPACE_MODEL": "claude-3-opus-20240229 ",  # trailing whitespace
+        "URL_MODEL": "https://api.example.com/v1/models/gpt-4o",
+        "CREDS_MODEL": "user:pass@host:5432",
+        "SK_MODEL": "sk-ant-fake1234567890",
+        "UUID_MODEL": "550e8400-e29b-41d4-a716-446655440000",
+        "LONG_TOKEN_MODEL": "AbCdEfGhIjKlMnOpQrSt",
+        "LONG_HEX_MODEL": "0123456789abcdef0123",
+    }
+    must_keep_purposes = {
+        k: ("simulator_provider" if k == "SIM_MODEL" else "target_provider")
+        for k in must_keep
+        if k != "MISSING_PURPOSE_MODEL"
+    }
+    filtered = filter_harness_diagnostic_redactions(
+        must_keep, purposes=must_keep_purposes
+    )
+    assert filtered == must_keep
+
+
+def test_env_file_default_model_unquoted_quoted_and_commented_stays_readable(tmp_path):
+    clean_env = (
+        "DEFAULT_MODEL=claude-3-opus-20240229\n"
+        'ALT_MODEL="claude-3-5-sonnet-20241022"\n'
+        "SINGLE_MODEL='gpt-4o-mini-2024-07-18'\n"
+        "COMMENTED_MODEL=vertex_ai/gemini-2.0-flash-001 # prod\n"
+        'QUOTED_COMMENT_MODEL="claude-sonnet-4-20250514" # prod\n'
+        "ANTHROPIC_API_KEY=sk-ant-fake1234567890abcdef\n"
+    )
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    source = _source(clean_dir, {".env": clean_env})
+    log = (
+        "Configured DSPy with models: claude-3-opus-20240229 "
+        "claude-3-5-sonnet-20241022 gpt-4o-mini-2024-07-18 "
+        "vertex_ai/gemini-2.0-flash-001 claude-sonnet-4-20250514\n"
+        "Error with key sk-ant-fake1234567890abcdef\n"
+    )
+    text = _evidence(clean_dir, source, log)
+    for model_id in (
+        "claude-3-opus-20240229",
+        "claude-3-5-sonnet-20241022",
+        "gpt-4o-mini-2024-07-18",
+        "vertex_ai/gemini-2.0-flash-001",
+        "claude-sonnet-4-20250514",
+    ):
+        assert model_id in text
+    assert "sk-ant-fake1234567890abcdef" not in text
+    assert "<redacted>" in text
+
+    # AUTH_MODEL in .env MUST still be masked!
+    auth_dir = tmp_path / "auth"
+    auth_dir.mkdir()
+    auth_src = _source(auth_dir, {".env": 'AUTH_MODEL="claude-3-opus-20240229"\n'})
+    auth_text = _evidence(auth_dir, auth_src, "model claude-3-opus-20240229\n")
+    assert "claude-3-opus-20240229" not in auth_text
+
+
+def test_call_runner_fatal_error_preserves_target_default_model_before_target_prefixing(
+    tmp_path,
+):
+    from fi.alk.harness import user_files
+    from fi.alk.harness.call_runner import _extract_call_fatal_agent_error
+    from fi.alk.harness.process_diagnostics import filter_harness_diagnostic_redactions
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+
+    log_path = tmp_path / "agent.log"
+    log_path.write_text("", encoding="utf-8")
+    mark = user_files.mark_file(log_path)
+    log_path.write_text(
+        "ERROR livekit.agents: AgentSession is closing due to unrecoverable error: "
+        'litellm.NotFoundError: [anthropic/claude-3-opus-20240229] model "claude-3-opus-20240229" not found '
+        "(key=sk-ant-secret1234567890, sim=sim-secret-model-token)\n",
+        encoding="utf-8",
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-0",
+        bundle_digest="sha256:test",
+        world_index=0,
+        state=RuntimeState.READY,
+        endpoints={},
+    )
+    runtime._agent_log_path = log_path
+
+    target_secrets = {
+        "DEFAULT_MODEL": "claude-3-opus-20240229",
+        "ANTHROPIC_API_KEY": "sk-ant-secret1234567890",
+    }
+    sim_secrets = {"ALK_HARNESS_MODEL": "sim-secret-model-token"}
+    filtered_target = (
+        filter_harness_diagnostic_redactions(target_secrets, target_only=True) or {}
+    )
+    secret_values = {
+        **{f"target:{k}": v for k, v in filtered_target.items()},
+        **{f"simulator:{k}": v for k, v in sim_secrets.items()},
+    }
+    err = _extract_call_fatal_agent_error(
+        runtime, mark, work_directory=tmp_path, secret_values=secret_values
+    )
+    assert err is not None
+    assert 'model "claude-3-opus-20240229" not found' in err.detail
+    assert "sk-ant-secret1234567890" not in err.detail
+    assert "sim-secret-model-token" not in err.detail

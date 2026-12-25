@@ -1,11 +1,13 @@
 """The structured record of why a hosted check or build failed, written beside its work.
 
 It records, from the error itself, whose failure the harness believes it was: ``domain`` is
-``harness`` (a bug or capacity limit of ours), ``world`` (a process the harness adds to the
-generated world failed for a reason of ours) or ``agent`` (anything else, the agent's code and
-services included). ``message`` is one redacted line of the harness's own text; the agent's
-output, which follows it in the error, is never copied. It adds detail for a reader; the
-platform still decides whose failure it was from the guest log's phase line.
+``harness`` (a bug or capacity limit of ours, including untyped ``phase="scenarios"`` failures
+with no ``ProcessRuntimeError``), ``world`` (a process the harness adds to the generated world
+failed for a reason of ours) or ``agent`` (anything else, including typed ``ProcessRuntimeError``s
+on the agent process during runtime or scenario reset). ``message`` is one redacted line of the
+harness's own text; the agent's output, which follows it in the error, is never copied. It adds
+detail for a reader; the platform still decides whose failure it was from the guest log's phase
+line.
 
 The file is diagnostic only. The tested agent runs under the same OS user and can write
 ``/work``, so nothing may treat ``domain`` as authoritative (for gating a run or deciding who
@@ -79,17 +81,17 @@ def _typed(exc: BaseException) -> tuple[str, str, str | None, str] | None:
     return found.groups() if found else None  # type: ignore[return-value]
 
 
-def _diagnostic_codes(exc: BaseException) -> set[str]:
-    """The codes of the structured diagnostics the failure carries, nearest first."""
+def _diagnostic_codes(exc: BaseException) -> tuple[str, ...]:
+    """The codes of the structured diagnostics the failure carries, nearest first, in order."""
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         diagnostics = getattr(current, "diagnostics", None) or ()
         if diagnostics:
-            return {str(getattr(item, "code", "")) for item in diagnostics}
+            return tuple(str(getattr(item, "code", "")) for item in diagnostics)
         current = current.__cause__ or current.__context__
-    return set()
+    return ()
 
 
 def _own_text(exc: BaseException) -> str:
@@ -100,6 +102,8 @@ def _domain(
     phase: str, typed: tuple[str, str, str | None, str] | None, codes: set[str]
 ) -> str:
     """Whose failure this is, decided here from the error itself: the one rule, which the platform reads as `domain`."""
+    if phase == "scenarios" and typed is None:
+        return "harness"
     if phase != "runtime" or typed is None:
         return "agent"
     _stage, code, process, _detail = typed
@@ -135,12 +139,26 @@ def record(
             }
         else:
             line = " ".join(redact_outbound_text(_own_text(exc)).split())
+            diag_codes = _diagnostic_codes(exc)
+            if typed:
+                code: str | None = typed[1]
+            else:
+                first_diag = next(
+                    (item.strip() for item in diag_codes if item.strip()), None
+                )
+                cause = getattr(exc, "cause", None)
+                cause_value = getattr(cause, "value", None)
+                code = first_diag or (
+                    cause_value
+                    if isinstance(cause_value, str) and cause_value
+                    else None
+                )
             body = {
                 "schema_version": SCHEMA_VERSION,
-                "domain": _domain(phase, typed, _diagnostic_codes(exc)),
+                "domain": _domain(phase, typed, set(diag_codes)),
                 "phase": phase,
                 "stage": typed[0] if typed else None,
-                "code": typed[1] if typed else None,
+                "code": code,
                 "process": typed[2] if typed else None,
                 "message": line[:_MESSAGE_CHARS],
             }

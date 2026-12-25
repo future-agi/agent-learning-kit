@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
 
 _SECRET_FIELD = re.compile(
@@ -12,6 +13,113 @@ _URL = re.compile(r'https?://[^\s<>"\\]+')
 _FIELD = re.compile(
     r"""(?i)((?:["']?)[\w-]*(?:authorization|cookie|password|passwd|secret|token|api[_-]?key|private[_-]?key|credential)[\w-]*["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n,;}]+)"""
 )
+_NON_SECRET_MODEL_NAME = re.compile(r"^(?:[A-Z0-9]+_)*MODEL(?:_NAME|_ID)?$")
+_MODEL_SECRET_NAME_PARTS = re.compile(
+    r"(?i)(?:^|_)(?:AUTH|KEY|TOKEN|SECRET|PASS|PASSWD|PWD|CREDENTIAL|DSN|WEBHOOK|PRIVATE|CERT|COOKIE|SIGNING)(?:_|$)"
+)
+_PLATFORM_RESERVED_PREFIXES = (
+    "ALK_",
+    "FI_",
+    "FUTUREAGI_",
+    "AGENTCC_",
+    "SIMULATOR_",
+    "E2B_",
+    "HARNESS_",
+)
+_PLAIN_MODEL_ID = re.compile(r"^[A-Za-z][A-Za-z0-9._:/-]{0,127}$")
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_SECRET_VALUE_PREFIXES = (
+    "sk-",
+    "pk-",
+    "rk-",
+    "ak-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glpat-",
+    "xox",
+    "akia",
+    "aiza",
+    "bearer",
+)
+
+
+def is_non_secret_model_config(name: str, value: Any) -> bool:
+    """Return True only when ``(name, value)`` is clearly a plain target model identifier.
+
+    Fail-closed: only ``MODEL`` / ``*_MODEL`` / ``*_MODEL_NAME`` / ``*_MODEL_ID`` settings
+    without secret name parts or reserved platform prefixes, whose value matches a strict
+    model-ID allowlist (no whitespace, URLs, UUIDs, secret prefixes, or 16+ char non-numeric
+    segments; contains at least two consecutive ASCII letters, so short bare IDs like ``o1``
+    stay redacted by design).
+    """
+    if not isinstance(name, str) or not isinstance(value, str):
+        return False
+    if not (1 <= len(value) <= 128):
+        return False
+    upper = name.strip().upper()
+    if (
+        _SECRET_FIELD.search(upper)
+        or _MODEL_SECRET_NAME_PARTS.search(upper)
+        or upper.startswith(_PLATFORM_RESERVED_PREFIXES)
+        or not _NON_SECRET_MODEL_NAME.fullmatch(upper)
+    ):
+        return False
+    if not _PLAIN_MODEL_ID.fullmatch(value):
+        return False
+    if "//" in value:
+        return False
+    if value.lower().startswith(_SECRET_VALUE_PREFIXES):
+        return False
+    if _UUID_RE.fullmatch(value):
+        return False
+    if any(
+        len(piece) >= 16 and not piece.isdigit()
+        for piece in re.split(r"[-_./:]", value)
+    ):
+        return False
+    if not re.search(r"[A-Za-z]{2,}", value):
+        return False
+    return True
+
+
+def filter_diagnostic_redaction_values(
+    values: Mapping[str, str] | None,
+    *,
+    purposes: Mapping[str, Any] | None = None,
+    target_only: bool = False,
+    extra_sensitive_check: Callable[[str], bool] | None = None,
+) -> dict[str, str] | None:
+    """Return a copy of ``values`` omitting safe ``target_provider`` model-ID config entries.
+
+    Callers MUST supply either ``purposes`` (so only entries explicitly mapped to
+    ``"target_provider"`` are eligible) or ``target_only=True`` when the mapping already
+    holds exclusively ``target_provider`` values.
+    """
+    if values is None:
+        return None
+    if purposes is None and not target_only:
+        raise ValueError(
+            "filter_diagnostic_redaction_values requires purposes or target_only=True"
+        )
+    filtered: dict[str, str] = {}
+    for key, value in values.items():
+        if purposes is not None:
+            purpose = purposes.get(key)
+            if getattr(purpose, "value", purpose) != "target_provider":
+                filtered[key] = value
+                continue
+        if extra_sensitive_check is not None and extra_sensitive_check(key):
+            filtered[key] = value
+            continue
+        if is_non_secret_model_config(key, value):
+            continue
+        filtered[key] = value
+    return filtered
 
 
 def safe_endpoint(value: str) -> str:

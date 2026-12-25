@@ -19,7 +19,7 @@ from fi.alk.harness.releases import ToolDefinition
 from fi.alk.harness.request_binding import REQUEST_BINDING_SQL
 from fi.alk.harness.world_tools import WorldTools
 
-pytestmark = pytest.mark.skipif(
+_needs_postgres = pytest.mark.skipif(
     not os.environ.get("ALK_TEST_POSTGRES_DSN"), reason="needs ALK_TEST_POSTGRES_DSN"
 )
 
@@ -87,6 +87,8 @@ _BINDING = SimpleNamespace(
 
 @pytest.fixture
 def dsn():
+    if not os.environ.get("ALK_TEST_POSTGRES_DSN"):
+        pytest.skip("needs ALK_TEST_POSTGRES_DSN")
     import psycopg
     from psycopg.conninfo import make_conninfo
 
@@ -306,6 +308,7 @@ def test_two_first_calls_start_the_attached_servers_once(monkeypatch):
     assert starts == [1] and seen == [["ready"]] * 4
 
 
+@_needs_postgres
 def test_a_release_s_world_is_seeded_and_served_without_the_superuser(
     tmp_path, monkeypatch
 ):
@@ -456,3 +459,202 @@ def test_read_tool_logs_effect_read_and_leaves_no_change_true(dsn) -> None:
     assert agent["committed"] == 0
     assert agent["committed_actions"] == []
     assert agent["no_change"] is True
+
+
+def test_db_public_api_parity_across_runtime_world_tools_and_handler_child() -> None:
+    import inspect
+
+    from fi.alk.harness.world.handler_child import DB_PUBLIC_METHODS, _Db
+    from fi.alk.harness.world.runtime import Db as RuntimeDb
+    from fi.alk.harness.world_tools import Db as WorldToolsDb
+
+    def _public_methods(cls: type) -> dict[str, list[tuple[str, inspect._ParameterKind]]]:
+        out: dict[str, list[tuple[str, inspect._ParameterKind]]] = {}
+        for name, fn in inspect.getmembers(cls, predicate=inspect.isfunction):
+            if name.startswith("_"):
+                continue
+            params = list(inspect.signature(fn).parameters.values())[1:]
+            out[name] = [(p.name, p.kind) for p in params]
+        return out
+
+    rt_methods = _public_methods(RuntimeDb)
+    wt_methods = _public_methods(WorldToolsDb)
+    hc_methods = _public_methods(_Db)
+
+    assert set(rt_methods) == set(DB_PUBLIC_METHODS)
+    assert set(wt_methods) == set(DB_PUBLIC_METHODS)
+    assert set(hc_methods) == set(DB_PUBLIC_METHODS)
+    for method in DB_PUBLIC_METHODS:
+        assert wt_methods[method] == rt_methods[method], method
+        assert hc_methods[method] == rt_methods[method], method
+
+    wt_inst = WorldToolsDb(SimpleNamespace())  # type: ignore[arg-type]
+    hc_inst = _Db()
+    rt_inst = RuntimeDb(store=SimpleNamespace())
+    for inst in (rt_inst, wt_inst, hc_inst):
+        assert hasattr(inst, "state")
+        assert hasattr(inst, "session")
+        assert isinstance(inst.session, dict)
+
+
+def test_world_tools_db_add_inserts_adapts_and_returns_row() -> None:
+    from psycopg.types.json import Jsonb
+
+    from fi.alk.harness.world_tools import Db
+
+    executed: list[tuple[str, object]] = []
+
+    class _FakeCursor:
+        def __init__(self, rows, desc=None):
+            self._rows = rows
+            self.description = desc
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+    class _FakeConn:
+        connection = None
+
+        def execute(self, statement, params=None):
+            text = statement.as_string(None) if hasattr(statement, "as_string") else str(statement)
+            executed.append((text, params))
+            if "information_schema.columns" in text:
+                return _FakeCursor(
+                    [
+                        (b"id", b"integer"),
+                        ("active", "boolean"),
+                        ("tags", "array"),
+                        ("meta", "jsonb"),
+                    ]
+                )
+            if "INSERT INTO" in text and "DEFAULT VALUES" in text:
+                return _FakeCursor([(99,)], [("id",)])
+            if "INSERT INTO" in text:
+                return _FakeCursor(
+                    [(7, True, ["a", "b"], {"k": 1})],
+                    [("id",), ("active",), ("tags",), ("meta",)],
+                )
+            if "pg_get_serial_sequence" in text:
+                return _FakeCursor([("id", "public.tasks_id_seq")])
+            if "setval" in text:
+                return _FakeCursor([(7,)])
+            return _FakeCursor([])
+
+    db = Db(_FakeConn())  # type: ignore[arg-type]
+    row = db.add(
+        "tasks",
+        {"id": 7, "active": 1, "tags": '["a", "b"]', "meta": {"k": 1}},
+    )
+    assert row == {"id": 7, "active": True, "tags": ["a", "b"], "meta": {"k": 1}}
+    insert_calls = [c for c in executed if "INSERT INTO" in c[0]]
+    assert len(insert_calls) == 1
+    sql_str, params = insert_calls[0]
+    assert '"tasks"' in sql_str and "RETURNING *" in sql_str
+    assert params[0] == 7
+    assert params[1] is True
+    assert params[2] == ["a", "b"]
+    assert isinstance(params[3], Jsonb)
+    assert any("setval" in c[0] for c in executed)
+
+    # Empty record uses DEFAULT VALUES and does not advance sequences.
+    executed.clear()
+    empty_row = db.add("tasks", {})
+    assert empty_row == {"id": 99}
+    assert any("DEFAULT VALUES RETURNING *" in c[0] for c in executed)
+    assert not any("pg_get_serial_sequence" in c[0] for c in executed)
+
+
+def test_world_tools_db_collections_excludes_harness_tables_and_decodes_bytes() -> None:
+    from fi.alk.harness.world.stores.postgres import PostgresStore
+    from fi.alk.harness.world_tools import Db
+
+    class _FakeCursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _FakeConn:
+        connection = None
+
+        def execute(self, statement, params=None):
+            return _FakeCursor(
+                [
+                    (b"_alk_tool_trace",),
+                    (b"bookings",),
+                    ("customers",),
+                ]
+            )
+
+    db = Db(_FakeConn())  # type: ignore[arg-type]
+    assert db.collections() == ["bookings", "customers"]
+
+    # PostgresStore._tables preserves _restore_as_role conditional filtering.
+    store = object.__new__(PostgresStore)
+    store._restore_as_role = False
+    assert store._tables(_FakeConn()) == ["_alk_tool_trace", "bookings", "customers"]
+    store._restore_as_role = True
+    assert store._tables(_FakeConn()) == ["bookings", "customers"]
+
+
+def test_world_tools_db_records_uses_identifier_quoting() -> None:
+    from psycopg import sql as pg_sql
+
+    from fi.alk.harness.world_tools import Db
+
+    seen = []
+
+    class _FakeCursor:
+        description = [("id",), ("name",)]
+
+        def fetchall(self):
+            return [(1, "ok")]
+
+    class _FakeConn:
+        connection = None
+
+        def execute(self, statement, params=None):
+            seen.append(statement)
+            return _FakeCursor()
+
+    db = Db(_FakeConn())  # type: ignore[arg-type]
+    rows = db.records('weird"table')
+    assert rows == [{"id": 1, "name": "ok"}]
+    assert len(seen) == 1
+    assert isinstance(seen[0], pg_sql.Composed)
+    assert seen[0].as_string(None) == 'SELECT * FROM "weird""table"'
+
+
+def test_world_tools_db_add_and_collections_against_real_postgres(dsn) -> None:
+    import psycopg
+
+    from fi.alk.harness.world_tools import Db
+
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(
+            "CREATE TABLE items ("
+            "id serial PRIMARY KEY, "
+            "name text NOT NULL DEFAULT 'unnamed', "
+            "active boolean NOT NULL DEFAULT false, "
+            "tags text[] NOT NULL DEFAULT '{}', "
+            "meta jsonb NOT NULL DEFAULT '{}'::jsonb)"
+        )
+        db = Db(conn)
+        assert "items" in db.collections()
+        assert "_alk_tool_trace" not in db.collections()
+        inserted = db.add(
+            "items",
+            {"id": 10, "name": "alpha", "active": 1, "tags": '["x","y"]', "meta": {"k": 1}},
+        )
+        assert inserted["id"] == 10
+        assert inserted["active"] is True
+        assert inserted["tags"] == ["x", "y"]
+        assert inserted["meta"] == {"k": 1}
+        # Sequence was advanced past 10 so the next default insert gets 11.
+        defaulted = db.add("items", {})
+        assert defaulted["id"] > 10
+        assert len(db.records("items")) == 2

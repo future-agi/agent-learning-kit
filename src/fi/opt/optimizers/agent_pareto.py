@@ -329,16 +329,12 @@ class AgentParetoOptimizer(BaseOptimizer):
         study: Optional[optuna.Study],
         n_trials: int,
     ) -> OptimizationResult:
-        evaluations = list(evaluated.values())
-        best = max(
-            evaluations,
-            key=lambda item: (item.score, -len(item.candidate.patch), item.candidate.id),
-        )
         pareto_front = _pareto_front(
-            evaluations,
+            list(evaluated.values()),
             objective_names=objective_names,
             objective_directions=objective_directions,
         )
+        best = pareto_front[0]
         completed_trials = (
             [
                 trial

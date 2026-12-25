@@ -200,12 +200,56 @@ class UnsupportedFileType(SDKException):
         return "UNSUPPORTED_FILE_TYPE"
 
 
-class EvaluationRefused(SDKException):
+class EvaluationHTTPError(SDKException):
+    """The server answered an evaluation request with an HTTP error status.
+
+    Carries the status, the response's content type and the server's error
+    code (the string ``code`` of a JSON error body); each is ``None`` when the
+    response does not provide it.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int,
+        content_type: Optional[str] = None,
+        code: Optional[str] = None,
+    ) -> None:
+        self.status_code = status_code
+        self.content_type = content_type
+        self.code = code
+        super().__init__(message=message)
+
+    def __reduce__(self):
+        # Rebuild from every constructor argument, so the error crosses a
+        # process boundary with its message, status, content type and code.
+        # Each subclass takes the same positional arguments.
+        return (
+            type(self),
+            (self.custom_message, self.status_code, self.content_type, self.code),
+            self.__dict__,
+        )
+
+
+class EvaluationRefused(EvaluationHTTPError):
     """The server refused or rejected an evaluation (a 4xx other than 408)."""
 
-    def __init__(self, message: str, status_code: int) -> None:
-        self.status_code = status_code
-        super().__init__(message=message)
+    def __init__(
+        self,
+        message: str,
+        status_code: int,
+        content_type: Optional[str] = None,
+        code: Optional[str] = None,
+        server_error_code: Optional[str] = None,
+    ) -> None:
+        # The typed failure code from the reply body, if the server sent one.
+        self.server_error_code = server_error_code
+        super().__init__(
+            message=message,
+            status_code=status_code,
+            content_type=content_type,
+            code=code,
+        )
 
 
 class EvaluationBatchDenied(SDKException):
@@ -223,11 +267,14 @@ class EvaluationBatchDenied(SDKException):
         code: str | None,
         completed_results: list[dict],
         failed_index: int | None,
+        server_error_code: str | None = None,
     ) -> None:
         self.status_code = status_code
         self.code = code
         self.completed_results = completed_results
         self.failed_index = failed_index
+        # The typed failure code from the reply body, if the server sent one.
+        self.server_error_code = server_error_code
         super().__init__(message=message)
 
     def get_error_code(self) -> str:
@@ -241,8 +288,21 @@ class EvaluationBadRequestError(EvaluationRefused):
     client must not retry this error.
     """
 
-    def __init__(self, message: str, status_code: int = 400) -> None:
-        super().__init__(message=message, status_code=status_code)
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        content_type: Optional[str] = None,
+        code: Optional[str] = None,
+        server_error_code: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            message=message,
+            status_code=status_code,
+            content_type=content_type,
+            code=code,
+            server_error_code=server_error_code,
+        )
 
     def get_error_code(self) -> str:
         return "EVALUATION_BAD_REQUEST"

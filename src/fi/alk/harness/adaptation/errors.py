@@ -13,6 +13,8 @@ class AdaptationFailure(RuntimeError):
 def turn_failure_code(outcome: str, detail: str = "") -> str:
     """Keep session limits distinct from a provider/model failure."""
     text = f"{outcome} {detail}".lower()
+    if "spend_limit_exceeded" in text or "used its model spend" in text:
+        return "spend_limit_exceeded"
     if "read_loop" in text or "read loop" in text:
         return "read_loop"
     if "call_budget_spent" in text or "call budget" in text:

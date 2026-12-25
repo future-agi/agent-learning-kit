@@ -2156,6 +2156,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     (
         "fi.alk.harness.authoring_runtime_validation",
         "validate_once",
+        "seal_provider_metadata",
+    ): (
+        2,
+        _READS
+        + " (reseals manifest.json with prior provider metadata before writing runtime evidence, not the contract)",
+    ),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "validate_once",
         "shutil.copyfile",
     ): (
         1,
@@ -2171,7 +2180,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "fi.alk.harness.authoring_runtime_validation",
         "validate_once",
         "_probe_runtime_readiness",
-    ): (1, _READS + " (the readiness record)"),
+    ): (2, _READS + " (the readiness record)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
         "validate_once",
@@ -2179,12 +2188,17 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ): (1, _READS + " (the invariants file)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
+        "_probe_runtime_readiness",
+    ): (1, _READS + " (the readiness record when no case has a valid setup)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "validate_once.check_chat",
         "probe_chat_ingress",
     ): (1, _READS + " (the ingress probe record)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
         "probe_chat_workflow",
     ): (1, _READS + " (the workflow probe record)"),
     # Added by dev's actors (2aed5a4d): pre_run.refresh_stale rewrites a scenario's pre_run session
@@ -2236,12 +2250,12 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ): (1, _READS + " (the live proofs file)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
         "record_tool_routing",
     ): (1, _READS + " (the tool routing observations)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
         "request_uncovered_tools",
     ): (1, _READS + " (the tool requests ledger and the routing observations)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "record"): (
@@ -2253,8 +2267,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         _READS + " (the agent reading's document, agent.json)",
     ),
     ("fi.alk.harness.authoring_runtime_validation", "validate_once", "write_text"): (
-        1,
-        _READS + " (validation records)",
+        2,
+        _READS + " (generic-harness/setup-checks-passed.json and the bundle's manifest.json)",
     ),
     ("fi.alk.harness.bundle_author_v2", "_reuse_certified_bundle", "Path.rename"): (
         3,
@@ -2300,8 +2314,25 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "checks contract.json is there; writes the job state",
     ),
     ("fi.alk.harness.source_data_invariants", "author_invariants", "write_text"): (
-        2,
+        1,
         _READS + " (the invariants file)",
+    ),
+    (
+        "fi.alk.harness.source_data_invariants",
+        "author_invariants",
+        "_record_not_applicable",
+    ): (
+        2,
+        _READS + " (writes the not-applicable invariants file)",
+    ),
+    (
+        "fi.alk.harness.source_data_invariants",
+        "author_invariants",
+        "_purge_world_batches",
+    ): (
+        1,
+        _READS
+        + " (deletes stale invariant batch JSON files under world/ before retrying review, not the contract)",
     ),
     # Copies: each carries the authoring contract.json, already cleaned, into a bundle.
     ("fi.alk.harness.bundle", "export_session_bundle", "Path.replace"): (1, _COPIES),
@@ -2480,6 +2511,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     # Two: the copied contract, and the reviewed-source pin a reseal carries forward.
     ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "write_text"): (2, _COPIES),
+    ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "seal_bundle"): (
+        1,
+        _COPIES,
+    ),
     ("fi.alk.harness.compose_integration", "compile_bundle", "Path.rename"): (
         1,
         _COPIES,

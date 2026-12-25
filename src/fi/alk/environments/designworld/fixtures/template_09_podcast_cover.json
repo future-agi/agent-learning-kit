@@ -1,0 +1,96 @@
+{
+  "license": "Apache-2.0",
+  "task_id": "template_09_podcast_cover",
+  "title": "Minimalist Technical Podcast Cover",
+  "split": "train",
+  "assets": [
+    {"id": "asset_mic_wave_09", "label": "Waveform Emblem", "width": 220, "height": 220}
+  ],
+  "document": {
+    "schema_version": "alk.design-document.v1",
+    "source": {"kind": "world_table", "app": "inkscape", "version": "1.0"},
+    "width": 1080,
+    "height": 1080,
+    "background": "#18181b",
+    "elements": [
+      {
+        "id": "e1",
+        "kind": "shape",
+        "shape": "circle",
+        "x": 580,
+        "y": 110,
+        "width": 380,
+        "height": 380,
+        "angle": 0,
+        "opacity": 0.9,
+        "fill": "#f43f5e",
+        "asset_id": "",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      },
+      {
+        "id": "e2",
+        "kind": "shape",
+        "shape": "rect",
+        "x": 96,
+        "y": 120,
+        "width": 220,
+        "height": 16,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#fda4af",
+        "asset_id": "",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      },
+      {
+        "id": "e3",
+        "kind": "text",
+        "x": 96,
+        "y": 540,
+        "width": 860,
+        "height": 170,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#fafafa",
+        "asset_id": "",
+        "text": "SIGNAL &\nSUBSTRATE",
+        "font_family": "Source Serif 4",
+        "font_size": 84
+      },
+      {
+        "id": "e4",
+        "kind": "text",
+        "x": 96,
+        "y": 780,
+        "width": 520,
+        "height": 54,
+        "angle": 0,
+        "opacity": 0.85,
+        "fill": "#d4d4d8",
+        "asset_id": "",
+        "text": "SEASON 03 · WEEKLY AUDIO",
+        "font_family": "JetBrains Mono",
+        "font_size": 30
+      },
+      {
+        "id": "e5",
+        "kind": "image",
+        "x": 760,
+        "y": 760,
+        "width": 220,
+        "height": 220,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "",
+        "asset_id": "asset_mic_wave_09",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      }
+    ],
+    "skipped": []
+  }
+}

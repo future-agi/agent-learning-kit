@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 
 from fi.simulate import cli
+from fi.simulate.agent.definition import AgentDefinition
 from fi.simulate.manifest import ManifestError, run_manifest_file
+from fi.simulate.simulation.matrix import MatrixLeg, _leg_manifest
 from fi.simulate.simulation.models import (
     Persona,
     TestCaseResult as CaseResult,
@@ -387,6 +389,65 @@ def test_livekit_manifest_accepts_sip_inbound_without_dispatch_rule(
     asyncio.run(cli._run_manifest(manifest, tmp_path / "m.json"))
     assert captured["agent_definition"].transport.kind == "sip_inbound"
     assert captured["agent_definition"].transport.dispatch_rule_name is None
+
+
+def test_matrix_webrtc_leg_strips_sip_fields_and_validates() -> None:
+    base = {
+        "agent_definition": {
+            "name": "phone-agent",
+            "url": "ws://127.0.0.1:7880",
+            "room_name": "sdk-{test_case_id}",
+            "system_prompt": "Help.",
+            "transport": {
+                "kind": "sip_inbound",
+                "sip_trunk_id": "ST_outbound",
+                "sip_number": "+12068956991",
+                "sip_call_to": "+14155551234",
+                "participant_identity": "sip-{test_case_id}",
+                "dispatch_rule_name": "inbound-rule",
+                "sip_inbound_trunk_id": "ST_telnyx",
+                "readiness_timeout_seconds": 30,
+                "answer_timeout_seconds": 30,
+                "inbound_call_originator": "retell",
+                "originator_agent_id": "agent_123",
+                "originator_from_number": "+14155550100",
+            },
+        }
+    }
+
+    manifest = _leg_manifest(
+        base,
+        MatrixLeg(provider="livekit", channel="webrtc"),
+    )
+    transport = manifest["agent_definition"]["transport"]
+
+    assert transport == {"kind": "webrtc"}
+    validated = AgentDefinition.model_validate(manifest["agent_definition"])
+    assert validated.transport.kind == "webrtc"
+
+
+@pytest.mark.parametrize("trunk_id", ["", "   "])
+def test_livekit_manifest_rejects_sip_inbound_blank_trunk_id(
+    tmp_path: Path, trunk_id: str
+) -> None:
+    manifest = {
+        "scenario": _scenario(),
+        "agent_definition": {
+            "name": "phone-agent",
+            "url": "ws://127.0.0.1:7880",
+            "room_name": "sdk-{test_case_id}",
+            "room_mode": "managed",
+            "system_prompt": "Help.",
+            "transport": {
+                "kind": "sip_inbound",
+                "dispatch_rule_name": "inbound-rule",
+                "sip_inbound_trunk_id": trunk_id,
+            },
+        },
+        "simulation": {"engine": "livekit"},
+    }
+    with pytest.raises(ManifestError, match="sip_inbound_trunk_id"):
+        asyncio.run(cli._run_manifest(manifest, tmp_path / "m.json"))
 
 
 def test_livekit_manifest_rejects_sip_inbound_empty_dispatch_rule(

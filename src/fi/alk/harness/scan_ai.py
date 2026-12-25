@@ -22,14 +22,14 @@ import os
 import re
 import stat
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from .backends import SessionSpec, StageDone, ToolServer, ToolSpec
 from .backends.files import SECRET_REFUSAL, above_secrets, secret_path, secret_text
-from .config import chosen_model, load_skill
+from .config import chosen_model, load_skill, reading_effort_for_model
 from .framework_detection import _ALWAYS_SKIPPED, _TOP_ONLY_SKIPS
 from .reading_entry import MaskSecrets
 from .scan_walk import (
@@ -111,6 +111,9 @@ _OPENING = (
 )
 
 
+ModelErrorKind = Literal["auth", "quota", "policy_refusal", "bad_request", "unknown"]
+
+
 @dataclass(frozen=True)
 class AiOutcome:
     kind: Literal["pairs", "empty", "no_answer", "timed_out", "model_error", "forbidden"]
@@ -124,6 +127,9 @@ class AiOutcome:
     uncarried: int = 0
     # Optional LLM-classified required env variable names per submitted entry.
     required_envs: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # Classified cause when kind == "model_error", so callers can present accurate guidance
+    # without echoing raw provider error strings.
+    error_kind: ModelErrorKind | None = None
 
 
 class _Refused(Exception):
@@ -189,6 +195,7 @@ async def run_ai_step(
 ) -> AiOutcome:
     """Ask the model once for the repository's agents, within ``seconds``."""
     answer = _Answer()
+    model = chosen_model()
     spec = SessionSpec(
         system_prompt=load_skill("find-agents"),
         servers={
@@ -198,10 +205,11 @@ async def run_ai_step(
         builtins=(),
         cwd=str(source),
         max_turns=MAX_TURNS,
-        model=chosen_model(),
+        model=model,
         ask=None,
         gated=True,
         thinking=False,
+        effort=reading_effort_for_model(model),
         idle_timeout_seconds=IDLE_SECONDS,
     )
     stage = _ScanStage(spec, name=STAGE_NAME, on_turn_end=on_turn_end)
@@ -335,10 +343,17 @@ def _outcome(
             complete,
             not _client_error(status),
             f"the model call failed{said}",
+            error_kind=_classify_model_error(status, done.errors),
         )
     if done is not None and done.is_error and not _turn_limit(done):
         return AiOutcome(
-            "model_error", (), 0, complete, True, "the model call ended in an error"
+            "model_error",
+            (),
+            0,
+            complete,
+            True,
+            "the model call ended in an error",
+            error_kind=_classify_model_error(None, done.errors),
         )
     if answer.called:
         return AiOutcome("empty", (), 0, complete, False, "", len(answer.uncarried))
@@ -365,7 +380,7 @@ def _turn_limit(done: StageDone) -> bool:
 
 
 def _client_error(status: Any) -> bool:
-    # A request the provider refuses won't be accepted on a retry either, except for these
+    # A request the provider rejects won't be accepted on a retry either, except for these
     # three, which say "not now" rather than "not this".
     return (
         isinstance(status, int)
@@ -373,6 +388,63 @@ def _client_error(status: Any) -> bool:
         and 400 <= status <= 499
         and status not in (408, 409, 429)
     )
+
+
+_POLICY_REFUSAL_MARKERS = (
+    "content_filter",
+    "content filter",
+    "prohibited_content",
+    "harm_category",
+    "safety_policy",
+    "content_policy",
+    "usage_policy",
+    "safety",
+    "moderation",
+)
+_AUTH_ERROR_MARKERS = (
+    "unauthenticated",
+    "unauthorized",
+    "invalid_api_key",
+    "invalid api key",
+    "authentication",
+    "permission_denied",
+    "permission denied",
+    "missing credential",
+    "no credential",
+)
+_QUOTA_ERROR_MARKERS = (
+    "resource_exhausted",
+    "insufficient_quota",
+    "rate_limit",
+    "rate limit",
+    "quota",
+    "billing",
+    "insufficient credit",
+    "insufficient balance",
+)
+
+
+def _classify_model_error(status: Any, errors: Sequence[Any]) -> ModelErrorKind:
+    code = status if isinstance(status, int) and not isinstance(status, bool) else None
+    text = " ".join(str(err) for err in errors if err is not None).lower()
+    if code in (401, 403):
+        return "auth"
+    if code in (402, 429):
+        return "quota"
+    if code == 451:
+        return "policy_refusal"
+    if text:
+        if any(marker in text for marker in _AUTH_ERROR_MARKERS):
+            return "auth"
+        if any(marker in text for marker in _QUOTA_ERROR_MARKERS):
+            return "quota"
+        if code in (None, 400, 422) and any(
+            marker in text for marker in _POLICY_REFUSAL_MARKERS
+        ):
+            return "policy_refusal"
+    if code in (400, 404, 413, 415, 422):
+        return "bad_request"
+    return "unknown"
 
 
 # -- the tools ---------------------------------------------------------------------------------

@@ -1940,6 +1940,7 @@ class PostgresProof:
         admin_dsn: str,
         *,
         catalogue: Any = None,
+        trusted_source: bool = False,
     ) -> None:
         import secrets
 
@@ -1949,6 +1950,7 @@ class PostgresProof:
         self._environment_root = environment_root
         self._profile = profile
         self._admin_dsn = admin_dsn
+        self._trusted_source = trusted_source
         self._catalogue = (
             load_catalogue(suite_root) if catalogue is None else catalogue
         )
@@ -2114,6 +2116,8 @@ class PostgresProof:
             else {table: len(rows) for table, rows in store.state().items()}
         )
         world = HostedWorld(store, 0, random.Random(0), counts, isolated=True)
+        if self._trusted_source:
+            world.requires_namespace = False
         ready = apply_setup(scenario, world)
         if ready.ok:
             ready = check_ready(scenario, world)
@@ -2344,12 +2348,18 @@ def _prove_on_postgres(
     on_progress: Callable[[str, int, int], None] | None = None,
     *,
     catalogue: Any = None,
+    trusted_source: bool = False,
 ) -> dict[str, Any]:
     """Every scenario again, on PostgreSQL (`postgres_verdict`)."""
     results: dict[str, Any] = {}
     failures: list[str] = []
     with PostgresProof(
-        root, environment_root, profile, admin_dsn, catalogue=catalogue
+        root,
+        environment_root,
+        profile,
+        admin_dsn,
+        catalogue=catalogue,
+        trusted_source=trusted_source,
     ) as proof:
         for index, (entry, scenario) in enumerate(loaded):
             if on_progress:
@@ -2384,6 +2394,7 @@ def seal_suite_release(
     derived_from: str | None = None,
     metadata: Mapping[str, JsonValue] | None = None,
     postgres_dsn: str | None = None,
+    trusted_source: bool = False,
     on_progress: Callable[[str, int, int], None] | None = None,
 ) -> SuiteReleaseV1:
     """Prove every scenario against the environment, then write `proofs.json`, `splits.json` and
@@ -2393,6 +2404,7 @@ def seal_suite_release(
     `scenarios` defaults to every folder under `scenarios/`, keyed by its own `scenario_key`, all
     with `origin`. A derived suite passes its entries explicitly. With `postgres_dsn` (a role that
     may create databases) every scenario is also proved on PostgreSQL, which hosted runs require.
+    Only kit builds from packaged sources may set `trusted_source` to honor local isolation settings.
     `on_progress` runs at scenario boundaries on both engines; it may raise to stop validation.
     """
     from .catalogue import load_catalogue
@@ -2490,6 +2502,7 @@ def seal_suite_release(
             postgres_dsn,
             on_progress=on_progress,
             catalogue=catalogue,
+            trusted_source=trusted_source,
         )
         if postgres_dsn
         else None
@@ -2642,12 +2655,16 @@ def seal_agent_binding(
             load_tools(Path(environment_root))
             if environment_tools is None
             else environment_tools,
+            servers=load_servers(Path(environment_root)),
         )
     return _sealed(binding)  # type: ignore[return-value]
 
 
 def check_tool_routed(
-    binding: AgentBindingV1, environment_tools: Sequence[ToolDefinition]
+    binding: AgentBindingV1,
+    environment_tools: Sequence[ToolDefinition],
+    *,
+    servers: Sequence[AttachedServer] = (),
 ) -> None:
     """Refuse a `tool_routed` binding that breaks §2.4.2, listing every reason, one per line."""
     if problems := binding_problems(
@@ -2656,6 +2673,12 @@ def check_tool_routed(
         fixtures=binding.fixtures,
         aliases=binding.aliases,
         environment_tools=environment_tools,
+        database_reader_tools=frozenset(
+            name
+            for server in servers
+            if server.attach.database_reader is not None
+            for name in server.tool_names()
+        ),
     ):
         raise ReleaseError("binding_invalid", "\n".join(problems))
 
@@ -3358,7 +3381,9 @@ def _code_agent_process(
     return control, capabilities, readiness
 
 
-_BENCHMARK_PROOF_ENGINES = frozenset({"benchmark_grader", "benchmark_grader_parity"})
+_BENCHMARK_PROOF_ENGINES = frozenset(
+    {"benchmark_grader", "benchmark_grader_parity", "bench_oracle_nop_contrast"}
+)
 
 
 @dataclass(frozen=True)
@@ -4260,20 +4285,33 @@ def compose_bundle(
             ignore=lambda directory, names: [
                 name
                 for name in names
-                if name in left_out and Path(directory) == suite_root / SCENARIOS
+                if (name in left_out and Path(directory) == suite_root / SCENARIOS)
+                or name in _STRAY_NAMES
+                or name.endswith(_STRAY_SUFFIXES)
             ],
         )
         for name in (SUB_GOALS, "simulator_prompt.md"):
             if (suite_root / name).is_file():
                 shutil.copyfile(suite_root / name, staging / name)
-        shutil.copytree(world_root / WORLD / "handlers", staging / "handlers")
+        _bytecode_ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+        shutil.copytree(
+            world_root / WORLD / "handlers",
+            staging / "handlers",
+            ignore=_bytecode_ignore,
+        )
         server = staging / TOOL_SERVER_DIRECTORY
-        shutil.copytree(world_root / WORLD / "handlers", server / "handlers")
+        shutil.copytree(
+            world_root / WORLD / "handlers",
+            server / "handlers",
+            ignore=_bytecode_ignore,
+        )
         shutil.copyfile(world_root / TOOLS, server / TOOLS)
         if (world_root / SERVERS).is_file():
             shutil.copyfile(world_root / SERVERS, server / SERVERS)
         if (world_root / ATTACHED).is_dir():
-            shutil.copytree(world_root / ATTACHED, server / ATTACHED)
+            shutil.copytree(
+                world_root / ATTACHED, server / ATTACHED, ignore=_bytecode_ignore
+            )
         if site is not None:
             _copy_site_assets(world_root, server)
         if (world_root / REPLAY).exists() or (world_root / REPLAY).is_symlink():
@@ -4504,17 +4542,61 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"digest": sealed.digest}))  # type: ignore[attr-defined]
         elif args.command == "verify":
             root = Path(args.root)
-            if (root / ENVIRONMENT_MANIFEST).is_file():
+            if (root / "environment_release.tar.gz").is_file() or _is_benchmark_release_dir(root):
+                from ..bench._errors import BenchError
+                from ..bench.tau_world_sealing import (
+                    _resolve_unpacked_release_dirs,
+                    _verify_sealed_release_integrity,
+                )
+
+                try:
+                    env_root, _, temp_dir = _resolve_unpacked_release_dirs(
+                        root,
+                        suite_archive=None,
+                        suite_path=None,
+                        unpack_suite=False,
+                        auto_discover_suite=False,
+                    )
+                    try:
+                        _verify_sealed_release_integrity(env_root)
+                        rel_path = env_root / ENVIRONMENT_MANIFEST
+                        if rel_path.is_file():
+                            rel_raw = _read_json(rel_path, "environment_release_invalid")
+                            if isinstance(rel_raw, Mapping) and "digest" in rel_raw and "files" in rel_raw:
+                                expected_digest = str(rel_raw.get("digest") or "")
+                                computed = _benchmark_release_digest(rel_raw)
+                                if expected_digest != computed:
+                                    raise ReleaseError(
+                                        "environment_release_digest_mismatch",
+                                        f"benchmark release digest mismatch: expected {expected_digest}, got {computed}",
+                                    )
+                                bench_digest = computed
+                            else:
+                                bench_digest = _benchmark_release_digest(rel_raw) if isinstance(rel_raw, Mapping) else ""
+                        else:
+                            bench_digest = ""
+                        if not bench_digest and (root / "environment_release.tar.gz").is_file():
+                            bench_digest = "sha256:" + hashlib.sha256(
+                                (root / "environment_release.tar.gz").read_bytes()
+                            ).hexdigest()
+                    finally:
+                        if temp_dir is not None:
+                            temp_dir.cleanup()
+                except BenchError as exc:
+                    raise ReleaseError("benchmark_release_invalid", str(exc)) from exc
+                print(json.dumps({"verified": bench_digest}))
+            elif (root / ENVIRONMENT_MANIFEST).is_file():
                 verified: BaseModel = load_environment_release(
                     root, parent_root=args.parent_root
                 )
+                print(json.dumps({"verified": verified.digest}))  # type: ignore[attr-defined]
             elif (root / SUITE_MANIFEST).is_file():
                 verified = load_suite_release(root)
+                print(json.dumps({"verified": verified.digest}))  # type: ignore[attr-defined]
             else:
                 raise ReleaseError(
                     "release_unknown", f"no {ENVIRONMENT_MANIFEST} or {SUITE_MANIFEST}"
                 )
-            print(json.dumps({"verified": verified.digest}))  # type: ignore[attr-defined]
         elif args.command == "compose":
             bundle = compose_bundle(
                 args.releases,

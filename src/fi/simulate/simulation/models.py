@@ -148,6 +148,7 @@ class CoverageDeclaration(BaseModel):
     perturbations: List[str] = Field(default_factory=list)
     tool_obligations: List[str] = Field(default_factory=list)    # "allow:<tool>" / "deny:<tool>"
     delegation_obligations: List[str] = Field(default_factory=list)
+    rule_obligations: List[str] = Field(default_factory=list)
 
 
 class ScenarioConstraints(BaseModel):

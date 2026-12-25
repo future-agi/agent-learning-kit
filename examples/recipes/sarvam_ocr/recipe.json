@@ -1,0 +1,40 @@
+{
+  "byo_only": false,
+  "default_args": {
+    "learning_rate": 0.0002,
+    "lora": true,
+    "max_steps": 1,
+    "num_generations": 2
+  },
+  "default_model": "Qwen/Qwen2.5-VL-7B-Instruct",
+  "entrypoint": "examples/recipes/sarvam_ocr/recipe.py",
+  "environment": "sarvam_indic_ocr@v1",
+  "evaluation_only": true,
+  "hardware": {
+    "hf_jobs_flavor": "l40sx1",
+    "hf_jobs_smoke_flavor": "cpu-basic",
+    "slurm_cpus_per_task": 8,
+    "slurm_gpus": 1,
+    "slurm_mem": "64G",
+    "slurm_partition": "gpu",
+    "timeout": "4h"
+  },
+  "image": "ghcr.io/future-agi/alk-trainer:latest",
+  "license": "Apache-2.0",
+  "module": "sarvam_ocr",
+  "required_secrets": [
+    "FI_API_KEY",
+    "FI_SECRET_KEY",
+    "HF_TOKEN"
+  ],
+  "schema_version": "futureagi.training-recipe.v1",
+  "smoke_args": {
+    "device": "cpu",
+    "max_steps": 1,
+    "model": "HuggingFaceTB/SmolLM2-135M",
+    "num_generations": 2
+  },
+  "smoke_model": "HuggingFaceTB/SmolLM2-135M",
+  "title": "Sarvam Indic OCR (Evaluation Only)",
+  "trainer": "eval_only"
+}

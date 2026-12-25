@@ -36,6 +36,14 @@ from . import Held, Snapshot, StoreError, WorldResetRefused
 from .catalog_digest import HARNESS_STATE_KINDS as _HARNESS_STATE_KINDS
 from .catalog_digest import catalog_digest, harness_state_digest
 from .container import ContainerStore, docker
+from .pg_ops import (
+    adapt_value,
+    advance_sequences,
+    catalogue_text as _catalogue_text,
+    column_types,
+    insert_record,
+    public_collections,
+)
 
 if TYPE_CHECKING:
     from psycopg import Connection
@@ -174,13 +182,9 @@ def _psycopg() -> Any:
     except ImportError as exc:  # pragma: no cover - depends on the install
         raise StoreError(
             "psycopg is not installed, so a Postgres store cannot be read. Install it with "
-            "`uv sync --extra harness-stores`."
+            "`pip install 'agent-learning-kit[harness-stores]'`."
         ) from exc
     return psycopg
-
-
-def _catalogue_text(value: Any) -> str:
-    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
 
 class PostgresStore(ContainerStore):
@@ -340,14 +344,9 @@ class PostgresStore(ContainerStore):
             return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
     def _tables(self, connection: Any) -> list[str]:
-        rows = connection.execute(
-            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
-        ).fetchall()
-        names = [_catalogue_text(row[0]) for row in rows]
-        if getattr(self, "_restore_as_role", False):
-            # The world's own tables: the harness's (its log, its marker) are no world role's to read or reset.
-            names = [name for name in names if not is_harness_table(name)]
-        return names
+        return public_collections(
+            connection, exclude_harness=bool(getattr(self, "_restore_as_role", False))
+        )
 
     def _reset_tables(self, connection: Connection[Any]) -> list[tuple[str, str]]:
         """Every table of the world's own, in every customer schema: (schema, table). The harness's own are left out
@@ -450,23 +449,7 @@ class PostgresStore(ContainerStore):
         return [_catalogue_text(row[0]) for row in rows]
 
     def _column_types(self, connection: Connection[Any], table: str, schema: str = "public") -> dict[str, str]:
-        """Return declared column types so writes use the source schema's representation.
-
-        New managed clusters are always UTF-8, but an externally attached or older SQL_ASCII
-        database can return even information-schema text as ``bytes``. Decode the catalogue
-        defensively: silently missing every lookup would disable all type adaptation and turn one
-        environment detail into a sequence of misleading per-column database failures.
-        """
-        rows = connection.execute(
-            """
-            SELECT column_name, data_type
-              FROM information_schema.columns
-             WHERE table_schema = %s AND table_name = %s
-            """,
-            (schema, table),
-        ).fetchall()
-
-        return {_catalogue_text(row[0]): _catalogue_text(row[1]) for row in rows}
+        return column_types(connection, table, schema)
 
     def _select_ordered(self, connection: Connection[Any], table: str, schema: str = "public") -> list[dict[str, Any]]:
         """Every row of one table, ordered by its primary key where it has one.
@@ -574,16 +557,29 @@ class PostgresStore(ContainerStore):
                 "not put back: the world is not reused"
             )
 
+    @staticmethod
+    def _snapshot_text(value: Any) -> str:
+        """Use PostgreSQL's bytea hex input form for binary values in store.json."""
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return "\\x" + value.hex()
+        return str(value)
+
+    def _saved_rows(self, rows: Sequence[Mapping[str, Any]]) -> list[str]:
+        return sorted(json.dumps(row, default=self._snapshot_text, sort_keys=True) for row in rows)
+
     def _verify_reset(self, connection: Connection[Any], snapshot: Snapshot, tables: list[tuple[str, str]]) -> None:
+        """Compare frozen rows in their native types and saved rows in their on-disk representation."""
         # Deferred checks of the world's fire now, before what they did is read, never at the commit after it.
         connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
-        """Before a reset commits: the world as its snapshot held it, every table's rows (their count, for rows read
-        from disk) and every definition, or nothing of the reset is kept and the world is refused. The world's own
-        code a reset runs (a check, an index expression) is what could leave it otherwise."""
         for schema, table in tables:
             held = snapshot.rows.get(_key(schema, table)) or []
             now = self._select_ordered(connection, table, schema)
-            same = _as_multiset(now) == _as_multiset(held) if snapshot.catalog else len(now) == len(held)
+            if snapshot.from_disk:
+                same = self._saved_rows(now) == self._saved_rows(held)
+            elif snapshot.catalog:
+                same = _as_multiset(now) == _as_multiset(held)
+            else:
+                same = len(now) == len(held)
             if not same:
                 raise WorldResetRefused(
                     f"the reset left {schema}.{table} other than its snapshot ({len(now)} rows, {len(held)} expected): "
@@ -1080,61 +1076,15 @@ class PostgresStore(ContainerStore):
     # -- what a scenario changes -----------------------------------------------------
 
     def add(self, collection: str, record: Any) -> dict[str, Any]:
-        """Insert one record and hand back exactly what Postgres stored.
-
-        ``RETURNING *`` rather than a second read: a caller after the row's generated key (an
-        identity column, a default, a trigger) would otherwise have to guess which column that
-        is, and a table with no natural way to re-select the row it just inserted could not be
-        read back at all.
-        """
-        columns = list(record)
-        sql = _psycopg().sql
-        statement = sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING *").format(
-            sql.Identifier(collection),
-            sql.SQL(", ").join(sql.Identifier(column) for column in columns),
-            sql.SQL(", ").join(sql.SQL("%s") for _ in columns),
-        )
+        """Insert one record and hand back exactly what Postgres stored."""
         with self._connect() as connection:
-            types = self._column_types(connection, collection)
-            cursor = connection.execute(
-                statement,
-                tuple(
-                    _adapt(record[column], types.get(column, "")) for column in columns
-                ),
-            )
-            stored = cursor.fetchone()
-            if stored is None:
-                raise StoreError(
-                    f"INSERT INTO {collection!r} ... RETURNING * came back with no row; a rule "
-                    "or a BEFORE INSERT trigger the agent's own migrations declared can turn an "
-                    "insert into a no-op, and put() cannot report a record that was never "
-                    "written."
-                )
-            out = [description[0] for description in cursor.description or []]
-            self._advance_sequences(connection, collection, columns)
-            return dict(zip(out, stored, strict=True))
+            return insert_record(connection, collection, record)
 
     @staticmethod
     def _advance_sequences(
         connection: Any, collection: str, columns: list[str]
     ) -> None:
-        """Move each sequence behind a column the record gave a value for past the table's highest value, so the
-        next record that takes its key from the sequence never draws one already stored. Never moves one back."""
-        sql = _psycopg().sql
-        table = sql.Identifier(collection).as_string(connection)
-        for column, sequence in connection.execute(
-            "SELECT name, pg_get_serial_sequence(%s, name) FROM unnest(%s::text[]) AS name",
-            (table, columns),
-        ).fetchall():
-            if sequence is None:
-                continue
-            connection.execute(
-                sql.SQL(
-                    "SELECT setval(%s::regclass, "
-                    "GREATEST(MAX({}), COALESCE(pg_sequence_last_value(%s::regclass), 1))) FROM {}"
-                ).format(sql.Identifier(column), sql.Identifier(collection)),
-                (sequence, sequence),
-            )
+        advance_sequences(connection, collection, columns)
 
     def amend(self, collection: str, key: str, changes: Any, *, by: str = "") -> int:
         if not by:
@@ -1237,57 +1187,4 @@ class AttachedPostgresStore(PostgresStore):
 
 
 def _adapt(value: Any, data_type: str = "") -> Any:
-    """Hand back a value in the form psycopg will write.
-
-    A list in a JSON column must be wrapped, while a list in an ARRAY column must remain a list
-    so psycopg emits a native Postgres array. The authored setup crosses JSON boundaries before
-    it reaches a store, and some producers consequently leave a structured array as the JSON
-    string ``"[]"``. PostgreSQL interprets a bound string as its own array-literal syntax, where
-    square brackets mean dimensions rather than values, and rejects it. Decode only an actual
-    JSON list for an ARRAY column; arbitrary strings remain arbitrary strings and PostgreSQL can
-    enforce the declared element type.
-
-    Scenario setup may likewise represent a boolean as ``0``/``1`` even though PostgreSQL
-    deliberately does not implicitly cast a bound smallint to boolean. Normalize only the
-    finite, unambiguous boolean vocabulary; using ``bool(value)`` here would silently turn values
-    such as ``2`` or ``"disabled"`` into true.
-    """
-    normalized_type = data_type.strip().lower()
-    if value is not None and normalized_type == "boolean":
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, int) and value in (0, 1):
-            return bool(value)
-        if isinstance(value, str):
-            normalized_value = value.strip().lower()
-            if normalized_value in {"true", "t", "1"}:
-                return True
-            if normalized_value in {"false", "f", "0"}:
-                return False
-        raise StoreError(
-            "a PostgreSQL boolean column received "
-            f"{value!r}; expected true/false or the equivalent 1/0"
-        )
-    if value is not None and normalized_type == "array":
-        if isinstance(value, list):
-            return value
-        if isinstance(value, tuple):
-            return list(value)
-        if isinstance(value, str) and value.strip().startswith("["):
-            try:
-                decoded = json.loads(value)
-            except json.JSONDecodeError as exc:
-                raise StoreError(
-                    "a PostgreSQL array column received malformed JSON array text "
-                    f"{value!r}"
-                ) from exc
-            if not isinstance(decoded, list):  # pragma: no cover - guarded by '['
-                raise StoreError(
-                    f"a PostgreSQL array column received {value!r}; expected a JSON list"
-                )
-            return decoded
-    if value is not None and normalized_type in ("json", "jsonb"):
-        from psycopg.types.json import Jsonb
-
-        return Jsonb(value)
-    return value
+    return adapt_value(value, data_type)

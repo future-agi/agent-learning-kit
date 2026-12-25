@@ -23,3 +23,9 @@ examples/*
 !examples/run_manifest.json
 !examples/optimization_manifest.json
 !examples/redteam_manifest.json
+!examples/bench_suites
+examples/bench_suites/*
+!examples/bench_suites/coding_starter.json
+!examples/bench_suites/coding_command_starter.json
+!examples/bench_suites/voice_starter.json
+!examples/bench_suites/pull_starter.json

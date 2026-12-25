@@ -1035,6 +1035,41 @@ def _walked(root: Path, subfolder: str) -> tuple[frozenset[Path], bool]:
     return found, bool(limit_cut and limit_cut[0])
 
 
+def code_the_agent_reaches_wide(
+    source_root: Path, subfolder: str
+) -> tuple[list[Path], bool]:
+    """Files outside the agent's folder reached using bundling's wider import walk defaults.
+
+    Returns ``(reached, walk_cut)`` where ``walk_cut`` is True when a walk limit left
+    code unread.
+    """
+    root = Path(source_root).resolve()
+    folder = agent_folder(root, subfolder)
+    above = [
+        path
+        for parent in folder.parents
+        if is_within(parent, root)
+        for path in _files_in(parent)
+        if not _not_the_agent_file(path.name)
+    ]
+    limit_cut: list[bool] = []
+    walked = sorted(
+        imported_by_agent(
+            root,
+            subfolder,
+            parse_limit=LARGEST_PARSED_MODULE,
+            parse_budget=ParseBudget(_WALKED_PARSED * 4),
+            script_budget=ParseBudget(_WALKED_SCRIPTS * 4),
+            import_limit=_WALKED_IMPORTS * 4,
+            lookup_limit=_WALKED_LOOKUPS * 4,
+            limit_cut=limit_cut,
+            search_total=_WALKED_SEARCHED * 2,
+            search_file_limit=_LARGEST_UNREAD_SEARCHED,
+        )
+    )
+    return [*above, *walked], bool(limit_cut and limit_cut[0])
+
+
 def code_the_agent_reaches(source_root: Path, subfolder: str) -> list[Path]:
     """The files outside the agent's folder that its code runs: the files directly above it,
     less test helpers, and everything its imports lead to, as the credential scan reads them

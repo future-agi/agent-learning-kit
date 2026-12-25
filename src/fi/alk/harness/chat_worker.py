@@ -22,15 +22,20 @@ from .chat_call_runner import _check_text_usage, handler_child_for
 from .handler_child import HandlerChannel
 from .hosted_scheduler import USER_CANCELED, CallAborted, CallCancelled, CallOutcome, Scenario, World, call_sealed
 from .isolated_process import IsolatedWorkerError, run_json_worker, run_worker, stop_requested
+from .job import actors_on, job_actors_switch
 from .outbound import ArtifactKind
 from .privilege import IsolationMode, isolation_mode
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
+from .scenario_clock import record_date_shift
 from .usage import simulator_funding
 from .world.runtime import Call
 
 logger = logging.getLogger(__name__)
 
 # Model configuration only: no platform callback capability or source-fetch credential.
+# ALK_AUTHORING_GATEWAY_API_KEY is deliberately absent: this worker plays the run phase's
+# simulated customer, which runs on the simulator key whether or not the call is isolated
+# (the run phase's own process drops the authoring key too, see hosted_entrypoint.main).
 _CHAT_ENV = frozenset(
     {
         # Platform-owned model gateway credentials are simulator configuration,
@@ -64,9 +69,35 @@ _CHAT_ENV = frozenset(
 )
 
 
+def _connector_runner(connector: str) -> type | None:
+    """Chat runners that read the scenario directly rather than through `as_played`."""
+    from .releases import HOSTED_AGENT
+
+    if connector == HOSTED_AGENT:
+        from .hosted_agent import HostedAgentCallRunner
+
+        return HostedAgentCallRunner
+    if connector == "retell_chat":
+        from .retell_chat_call_runner import RetellChatCallRunner
+
+        return RetellChatCallRunner
+    return None
+
+
 class IsolatedChatCallRunner:
+    sends_fixture = False
     # A stop reaches the worker, which seals the call it cut; the scheduler gives it the seal bound to do so.
     stops_at_turn_boundary = True
+
+    @property
+    def sends_starts_with(self) -> bool:
+        job = self._context.job
+        return _connector_runner(job.agent.connector) is not None or actors_on(job_actors_switch(job))
+
+    @property
+    def replays_pre_run(self) -> bool:
+        job = self._context.job
+        return _connector_runner(job.agent.connector) is None and actors_on(job_actors_switch(job))
 
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
         from .call_runner import TrialRecords, is_site_bundle, sealed_seed
@@ -92,6 +123,12 @@ class IsolatedChatCallRunner:
         return await record_before_setup(
             self._records, self._reset_ms, runtime, reset_ms=reset_ms
         )
+
+    def shift_dates(self, keys: Any, anchor: Any, days: int) -> None:
+        """The scheduler moved these trials' dates `days` (keys are execution keys): the
+        worker's job (sent with each call) carries it, and whichever runner the worker
+        builds moves the document it reads for that trial to match."""
+        record_date_shift(self._context.job.metadata, keys, anchor, days)
 
     async def run(
         self,
@@ -302,11 +339,8 @@ class _ArtifactCollector:
 
 async def main() -> None:
     from .chat_call_runner import HostedChatCallRunner
-    from .hosted_agent import CONNECTOR as HOSTED_AGENT
-    from .hosted_agent import HostedAgentCallRunner
     from .http_chat_call_runner import HttpChatCallRunner
     from .job import HarnessJob
-    from .retell_chat_call_runner import RetellChatCallRunner
 
     payload = json.load(sys.stdin)
     collector = _ArtifactCollector()
@@ -346,12 +380,11 @@ async def main() -> None:
             if handler_fd is not None
             else None,
         )
-        runner_type = {
-            "retell_chat": RetellChatCallRunner,
-            HOSTED_AGENT: HostedAgentCallRunner,
-            "http": HttpChatCallRunner,
-            "chat_endpoint": HttpChatCallRunner,
-        }.get(job.agent.connector.lower(), HostedChatCallRunner)
+        connector_name = job.agent.connector.lower()
+        if connector_name in {"http", "chat_endpoint"}:
+            runner_type = HttpChatCallRunner
+        else:
+            runner_type = _connector_runner(connector_name) or HostedChatCallRunner
         runtime = EnvironmentRuntime.model_validate(payload["runtime"])
         runtime._local_auth_values = dict(payload.get("local_auth_values", {}))
         runner = runner_type(collector, context)

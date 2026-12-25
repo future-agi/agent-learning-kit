@@ -1,0 +1,10 @@
+{
+  "name": "alk-cli-harnesses",
+  "private": true,
+  "description": "Pinned open-source coding CLI harnesses for Path B multi-harness RL (Codex, OpenCode). Proprietary Claude Code is excluded by default (OQ-L1).",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@openai/codex": "0.154.0",
+    "opencode-ai": "1.18.31"
+  }
+}

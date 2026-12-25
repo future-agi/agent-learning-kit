@@ -80,8 +80,16 @@ def _extract_headers(config: Mapping[str, Any]) -> dict[str, str]:
 def _sanitized_secrets(
     context: CallRunnerContext, runtime: EnvironmentRuntime
 ) -> dict[str, str]:
+    from .process_diagnostics import filter_harness_diagnostic_redactions
+
+    filtered_target = (
+        filter_harness_diagnostic_redactions(
+            context.target_provider_secret_values, target_only=True
+        )
+        or {}
+    )
     return {
-        **dict(context.target_provider_secret_values or {}),
+        **filtered_target,
         **dict(getattr(runtime, "_local_auth_values", {}) or {}),
     }
 

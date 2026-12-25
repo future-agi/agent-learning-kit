@@ -17,7 +17,12 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from .agent_type_check import EXIT_REFUSED
-from .backends import CALL_BUDGET_SPENT, READ_LOOP, StageDone
+from .backends import (
+    CALL_BUDGET_SPENT,
+    READ_LOOP,
+    StageDone,
+    is_trailing_model_turn_error,
+)
 from .contract import CONTRACT_FILE
 from .failure_file import FAILURE_FILE
 from .framework_detection import (
@@ -152,11 +157,27 @@ def classify(
     # A last turn out of turns spent a whole budget, so a retry would likely spend another and
     # stop the same way, whatever failed before it.
     ran_out = bool(stage.done) and out_of_turns(stage.done[-1])
+    recovered_trailing_indices = {
+        idx
+        for idx, done in enumerate(stage.done)
+        if bool(done.errors)
+        and all(
+            is_trailing_model_turn_error(err, done.api_error_status)
+            for err in done.errors
+        )
+        and any(
+            not later.is_error and later.api_error_status is None
+            for later in stage.done[idx + 1 :]
+        )
+    }
     failed = [
         done
-        for done in stage.done
-        if done.api_error_status is not None
-        or (done.is_error and not out_of_turns(done))
+        for idx, done in enumerate(stage.done)
+        if idx not in recovered_trailing_indices
+        and (
+            done.api_error_status is not None
+            or (done.is_error and not out_of_turns(done))
+        )
     ]
     if not ran_out and (failed or error is not None):
         status = next(
@@ -167,33 +188,60 @@ def classify(
         if error is not None:
             said.append(f"{type(error).__name__}: {error}")
         shown = f" (status {status})" if isinstance(status, int) else ""
+        trailing_model_turn = bool(said) and all(
+            is_trailing_model_turn_error(msg, status) for msg in said
+        )
         return model_error(
             output,
             f"The model provider failed while the agent was being read{shown}: "
             + ("; ".join(said) or "no detail was given."),
             status,
-            retryable=not _refusing(status),
+            retryable=trailing_model_turn or not _refusing(status),
         )
     last_outcome = stage.done[-1].outcome if stage.done else ""
     read_loop_done = next(
         (done for done in reversed(stage.done) if done.outcome == READ_LOOP), None
     )
+    turn_cap_hit = last_outcome in {"max_turns", "error_max_turns"}
+    raw_max_turns = getattr(getattr(stage, "spec", None), "max_turns", None)
+    max_turns_cap = (
+        int(raw_max_turns)
+        if isinstance(raw_max_turns, int)
+        and not isinstance(raw_max_turns, bool)
+        and raw_max_turns > 0
+        else None
+    )
     details: dict[str, Any] = {
         "outcome": last_outcome,
         "turns": sum(int(done.turns or 0) for done in stage.done),
     }
+    if turn_cap_hit and max_turns_cap is not None:
+        details["max_turns"] = max_turns_cap
     if read_loop_done is not None and read_loop_done.errors:
         details["reasons"] = list(read_loop_done.errors)
+    if read_loop_done is not None:
+        message = (
+            "We stopped reading this agent because the model kept re-reading the same file "
+            "lines without saving the agent's description."
+        )
+    elif turn_cap_hit:
+        if max_turns_cap is not None:
+            message = (
+                f"We stopped reading this agent because it reached the {max_turns_cap}-turn "
+                "limit without saving the agent's description."
+            )
+        else:
+            message = (
+                "We stopped reading this agent because it reached the turn limit "
+                "without saving the agent's description."
+            )
+    else:
+        message = "The model finished without saving the agent's description."
     write_reading_failure(
         reading_failure(
             FailureDomain.INFRASTRUCTURE,
             AGENT_READING_INCOMPLETE,
-            (
-                "We stopped reading this agent because the model kept re-reading the same file "
-                "lines without saving the agent's description."
-                if read_loop_done is not None
-                else "The model finished without saving the agent's description."
-            ),
+            message,
             retryable=False,
             details=details,
         ),

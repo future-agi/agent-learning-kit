@@ -8990,3 +8990,149 @@ def test_a_checker_that_keeps_losing_its_child_ends_the_stage_with_a_failure(
     assert failure["retryable"] is False
     assert failure["details"] == {"deaths": 3}
     assert not (destination / "contract.json").exists()
+
+
+def test_submit_contract_with_declared_chat_modality_saves_a_voice_guess_as_chat(
+    tmp_path, plain_repo
+):
+    output = tmp_path / "chat-endpoint-out"
+    tool = _submit_tool(
+        contract_tools(output, scan_root=plain_repo, declared_modality="chat")
+    )
+
+    answer = asyncio.run(tool.handler(_reading("voice")))
+
+    assert not answer.get("is_error"), _text(answer)
+    saved = load(output)
+    assert saved is not None
+    assert saved.modality == "chat"
+
+
+def test_submit_contract_with_declared_surface_browser_overrides_guess_and_checks_sites(
+    tmp_path,
+):
+    from fi.alk.harness.browser_environment import saved_contract_failure
+
+    output = tmp_path / "browser-out"
+    tool = _submit_tool(contract_tools(output, declared_surface="browser"))
+
+    # Even if the model claims computer_use + environment_needs=["desktop"],
+    # declared_surface="browser" skips second look and enforces browser + site rule.
+    no_sites = _reading("computer_use")
+    no_sites["tools"] = []
+    no_sites["environment_needs"] = ["desktop"]
+    no_sites["surface"] = {"sites": [], "desktop_apps": ["browser"]}
+    ans_zero = asyncio.run(tool.handler(no_sites))
+    assert ans_zero.get("is_error") is True
+    assert "site" in _text(ans_zero).lower()
+    assert not (output / "contract.json").exists()
+
+    # Omitting surface entirely on a browser job with no job.json sites is also rejected.
+    omitted_surface = _reading("computer_use")
+    omitted_surface["tools"] = []
+    omitted_surface["environment_needs"] = ["desktop"]
+    ans_omitted = asyncio.run(tool.handler(omitted_surface))
+    assert ans_omitted.get("is_error") is True
+    assert "site" in _text(ans_omitted).lower()
+
+    # Non-empty tools is rejected with actionable remote CUA guidance.
+    with_tools = _reading("computer_use")
+    with_tools["tools"] = [{"name": "click_button", "description": "clicks", "parameters": {}}]
+    with_tools["surface"] = {
+        "sites": [
+            {
+                "name": "Portal",
+                "host": "portal.acme.test",
+                "mode": "simulated",
+                "purpose": "Billing portal",
+            }
+        ]
+    }
+    ans_tools = asyncio.run(tool.handler(with_tools))
+    assert ans_tools.get("is_error") is True
+    assert "remote cua endpoint" in _text(ans_tools).lower()
+
+    # Valid .test simulated site saves as chat + environment_needs=["browser"] with no second look.
+    valid_browser = _reading("computer_use")
+    valid_browser["tools"] = []
+    valid_browser["environment_needs"] = ["desktop"]
+    valid_browser["surface"] = {
+        "sites": [
+            {
+                "name": "Portal",
+                "host": "portal.acme.test",
+                "mode": "simulated",
+                "purpose": "Billing portal",
+            }
+        ]
+    }
+    ans_ok = asyncio.run(tool.handler(valid_browser))
+    assert not ans_ok.get("is_error"), _text(ans_ok)
+    saved = load(output)
+    assert saved is not None
+    assert saved.modality == "chat"
+    assert saved.environment_needs == ["browser"]
+    assert [s.host for s in saved.surface.sites] == ["portal.acme.test"]
+    assert (
+        saved_contract_failure(
+            output, {"surface_works_by": "page", "browser_local_world": True}
+        )
+        is None
+    )
+
+
+def test_submit_contract_with_declared_surface_browser_merges_job_simulated_sites(
+    tmp_path,
+):
+    from fi.alk.harness.browser_environment import saved_contract_failure
+
+    job_meta = {
+        "surface_works_by": "page",
+        "browser_local_world": True,
+        "simulated_sites": [{"host": "billing.acme.test", "name": "Billing"}],
+    }
+    (tmp_path / "job.json").write_text(
+        json.dumps({"metadata": job_meta}), encoding="utf-8"
+    )
+    output = tmp_path / "out"
+    tool = _submit_tool(contract_tools(output, declared_surface="browser"))
+
+    reading = _reading("browser")
+    reading["tools"] = []
+    reading.pop("surface", None)
+    ans = asyncio.run(tool.handler(reading))
+    assert not ans.get("is_error"), _text(ans)
+    saved = load(output)
+    assert saved is not None
+    assert saved.environment_needs == ["browser"]
+    assert [s.host for s in saved.surface.sites] == ["billing.acme.test"]
+    assert saved_contract_failure(output, job_meta) is None
+
+
+def test_submit_contract_with_declared_surface_desktop_saves_empty_surface(tmp_path):
+    from fi.alk.harness.browser_environment import saved_contract_failure
+
+    output = tmp_path / "desktop-out"
+    tool = _submit_tool(contract_tools(output, declared_surface="desktop"))
+    reading = _reading("browser")
+    reading["tools"] = []
+    reading.pop("surface", None)
+    reading["environment_needs"] = ["browser"]
+    ans = asyncio.run(tool.handler(reading))
+    assert not ans.get("is_error"), _text(ans)
+    saved = load(output)
+    assert saved is not None
+    assert saved.modality == "chat"
+    assert saved.environment_needs == ["desktop"]
+    assert saved.surface is not None
+    assert saved.surface.sites == []
+    assert (
+        saved_contract_failure(
+            output,
+            {
+                "surface_works_by": "screen",
+                "desktop_environment": {"enabled": True, "width": 1280, "height": 800},
+            },
+        )
+        is None
+    )

@@ -637,3 +637,865 @@ def test_a_streamed_tool_call_starts_once(monkeypatch) -> None:
     monkeypatch.setattr(Runner, "run_async", events)
     started = [event for event in asyncio.run(run()) if event.kind == TOOL]
     assert [event.detail.get("call_id") for event in started] == ["fc-1"]
+
+
+def test_repeat_read_guard_denies_redundant_read_and_allows_pagination_or_change(
+    tmp_path,
+) -> None:
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "agent.py"
+    target.write_text(
+        "\n".join(f"line_{i} = {i}" for i in range(1, 21)), encoding="utf-8"
+    )
+
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Read once",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(t for t in session._tools() if t.name == "Read")
+
+    async def exercise():
+        session._calls = 1
+        first = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 10},
+            tool_context=None,
+        )
+        assert not first.get("is_error")
+
+        session._calls = 2
+        dup = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 10},
+            tool_context=None,
+        )
+        assert dup.get("is_error") is True
+        assert "already in your context" in dup["content"][0]["text"]
+        assert session._rereads.streak[""] == 1
+
+        session._calls = 3
+        page2 = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 11, "limit": 10},
+            tool_context=None,
+        )
+        assert not page2.get("is_error")
+        # Pagination on the same unchanged file does not reset the repeat-read streak.
+        assert session._rereads.streak[""] == 1
+
+        target.write_text(
+            "\n".join(f"updated_{i} = {i}" for i in range(1, 25)),
+            encoding="utf-8",
+        )
+        session._calls = 4
+        after_edit = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 10},
+            tool_context=None,
+        )
+        assert not after_edit.get("is_error")
+        assert session._rereads.streak[""] == 0
+
+    asyncio.run(exercise())
+
+
+def test_repeat_read_guard_trips_circuit_breaker_before_max_turns(
+    tmp_path, monkeypatch
+) -> None:
+    from google.adk.models.google_llm import Gemini
+    from google.adk.models.llm_response import LlmResponse
+    from google.genai import types
+
+    from fi.alk.harness.backends import READ_LOOP, SessionSpec, StageDone
+    from fi.alk.harness.backends.vertex_gemini import (
+        REREADS_BEFORE_STOP,
+        VertexGeminiSession,
+    )
+
+    target = tmp_path / "loop.py"
+    target.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    call_counter = {"n": 0}
+
+    async def looping_read(self, llm_request, stream=False):
+        call_counter["n"] += 1
+        yield LlmResponse(
+            content=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=f"fc-{call_counter['n']}",
+                            name="Read",
+                            args={"file_path": str(target)},
+                        )
+                    )
+                ],
+            )
+        )
+
+    monkeypatch.setattr(Gemini, "generate_content_async", looping_read)
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
+
+    async def run():
+        session = VertexGeminiSession(
+            SessionSpec(
+                system_prompt="Read loop",
+                builtins=("Read",),
+                cwd=str(tmp_path),
+                max_turns=140,
+            ),
+            model="gemini-3.7-flash",
+        )
+        await session.start()
+        try:
+            await session.send("Inspect loop.py")
+            return [event async for event in session.replies()][-1]
+        finally:
+            await session.stop()
+
+    done = asyncio.run(run())
+    assert isinstance(done, StageDone)
+    assert done.is_error is True
+    assert done.outcome == READ_LOOP
+    assert any("redundant re-reads" in err for err in done.errors)
+    assert call_counter["n"] == REREADS_BEFORE_STOP + 1
+
+
+def test_repeat_read_guard_resets_on_non_read_tool_and_history_pruning(
+    tmp_path,
+) -> None:
+    from fi.alk.harness.backends import SessionSpec, ToolServer, ToolSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "notes.py"
+    target.write_text("a = 1\nb = 2\n", encoding="utf-8")
+
+    async def save_handler(args: dict) -> dict:
+        return {"content": [{"type": "text", "text": "saved"}]}
+
+    server = ToolServer(
+        name="work",
+        tools=(
+            ToolSpec(
+                name="save_note",
+                description="Save a note",
+                input_schema={"type": "object", "properties": {}},
+                handler=save_handler,
+            ),
+        ),
+    )
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Use tools",
+            builtins=("Read",),
+            servers={"work": server},
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    tools = {t.name: t for t in session._tools()}
+
+    async def exercise():
+        session._calls = 1
+        first = await tools["Read"].run_async(
+            args={"file_path": str(target)}, tool_context=None
+        )
+        assert not first.get("is_error")
+
+        session._calls = 2
+        dup = await tools["Read"].run_async(
+            args={"file_path": str(target)}, tool_context=None
+        )
+        assert dup.get("is_error") is True
+        assert session._rereads.streak[""] == 1
+
+        await tools["mcp__work__save_note"].run_async(args={}, tool_context=None)
+        assert session._rereads.streak[""] == 0
+
+        session._rereads.on_history_pruned("")
+        session._calls = 3
+        reread = await tools["Read"].run_async(
+            args={"file_path": str(target)}, tool_context=None
+        )
+        assert not reread.get("is_error")
+
+    asyncio.run(exercise())
+
+
+def test_worker_read_guard_scopes_state_per_run_not_worker_name(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "shared.py"
+    target.write_text("line1 = 1\nline2 = 2\n", encoding="utf-8")
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Worker test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(
+        t for t in session._tools(agent_key="agent_reader") if t.name == "Read"
+    )
+    run1_ctx = SimpleNamespace(isolation_scope="run-1")
+    run2_ctx = SimpleNamespace(isolation_scope="run-2")
+
+    async def exercise():
+        session._calls = 1
+        first = await read_tool.run_async(
+            args={"file_path": str(target)}, tool_context=run1_ctx
+        )
+        assert not first.get("is_error")
+
+        # Same run re-reading is refused.
+        session._calls = 2
+        dup = await read_tool.run_async(
+            args={"file_path": str(target)}, tool_context=run1_ctx
+        )
+        assert dup.get("is_error") is True
+
+        # Fresh/parallel worker run of the same worker name is NOT refused.
+        session._calls = 3
+        fresh = await read_tool.run_async(
+            args={"file_path": str(target)}, tool_context=run2_ctx
+        )
+        assert not fresh.get("is_error")
+
+    asyncio.run(exercise())
+
+
+def test_forget_old_reads_invalidates_only_dropped_paths_once(tmp_path) -> None:
+    from types import SimpleNamespace
+    from google.genai import types
+
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import (
+        _READ_CHARS_BEFORE_FORGETTING,
+        VertexGeminiSession,
+    )
+
+    dropped_file = tmp_path / "old.py"
+    kept_file = tmp_path / "recent.py"
+    dropped_file.write_text("old = 1\n", encoding="utf-8")
+    kept_file.write_text("new = 2\n", encoding="utf-8")
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Prune test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(t for t in session._tools() if t.name == "Read")
+
+    async def exercise():
+        session._calls = 1
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(dropped_file)}, tool_context=None
+            )
+        ).get("is_error")
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(kept_file)}, tool_context=None
+            )
+        ).get("is_error")
+
+        big = "x" * (_READ_CHARS_BEFORE_FORGETTING // 2 + 5000)
+        contents = [
+            types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id="r1", name="Read", args={"file_path": str(dropped_file)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id="r2", name="Read", args={"file_path": str(kept_file)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id="r3", name="Read", args={"file_path": str(kept_file)}
+                        )
+                    ),
+                ],
+            ),
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id="r1", name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id="r2", name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id="r3", name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                ],
+            ),
+        ]
+        session._before_main_call(None, SimpleNamespace(contents=contents))
+
+        # Dropped file can now be re-read; kept file is STILL blocked.
+        session._calls = 2
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(dropped_file)}, tool_context=None
+            )
+        ).get("is_error")
+        still_blocked = await read_tool.run_async(
+            args={"file_path": str(kept_file)}, tool_context=None
+        )
+        assert still_blocked.get("is_error") is True
+
+        # Second call with same already-forgotten history does not re-invalidate.
+        session._before_main_call(None, SimpleNamespace(contents=contents))
+        session._calls = 3
+        still_blocked2 = await read_tool.run_async(
+            args={"file_path": str(kept_file)}, tool_context=None
+        )
+        assert still_blocked2.get("is_error") is True
+
+    asyncio.run(exercise())
+
+
+def test_user_turn_compaction_and_non_int_offset_normalization(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "norm.py"
+    target.write_text("\n".join(f"line_{i} = {i}" for i in range(1, 20)), encoding="utf-8")
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Norm test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(t for t in session._tools() if t.name == "Read")
+
+    async def exercise():
+        session._calls = 1
+        first = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1.0, "limit": "5"},
+            tool_context=None,
+        )
+        assert not first.get("is_error")
+
+        session._calls = 2
+        dup = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 5},
+            tool_context=None,
+        )
+        assert dup.get("is_error") is True
+
+        # Compaction / trim (shrinking contents) clears main agent seen reads.
+        session._last_main_contents_len = 10
+        session._before_main_call(None, SimpleNamespace(contents=["only-1"]))
+        session._calls = 3
+        after_compact = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 5},
+            tool_context=None,
+        )
+        assert not after_compact.get("is_error")
+
+        # Nudging after a read-loop stop keeps streak and seen so a repeat stops immediately.
+        session._rereads.streak[""] = 10
+        session._rereads.stopped = "stopped"
+        session._rereads.on_user_turn()
+        assert session._rereads.stopped == ""
+        assert session._rereads.streak[""] == 10
+        session._calls = 4
+        still_denied = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 5},
+            tool_context=None,
+        )
+        assert still_denied.get("is_error") is True
+        assert session._rereads.stopped != ""
+
+        # Normal user turn (when not stopped) clears streak and seen reads.
+        session._rereads.stopped = ""
+        session._rereads.on_user_turn()
+        assert session._rereads.streak == {}
+        session._calls = 5
+        after_turn = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 5},
+            tool_context=None,
+        )
+        assert not after_turn.get("is_error")
+
+    asyncio.run(exercise())
+
+
+def test_forget_old_reads_fresh_request_copies_and_idless_calls(tmp_path) -> None:
+    """Rebuilding fresh unmutated request copies (ADK 2.7.1 model_copy) never invalidates
+    a path that still has a surviving full Read in context, even when all call ids are None."""
+    from types import SimpleNamespace
+
+    from google.genai import types
+
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    file_a = tmp_path / "a.py"
+    file_b = tmp_path / "b.py"
+    file_c = tmp_path / "c.py"
+    for f in (file_a, file_b, file_c):
+        f.write_text("line\n" * 10, encoding="utf-8")
+
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Fresh copies + idless test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(t for t in session._tools() if t.name == "Read")
+    big = "x" * 100_000
+
+    def build_fresh_contents() -> list[Any]:
+        # Order: old Read(a), Read(b), newer Read(a) — all with id=None (plain Gemini).
+        # _READS_KEPT_WHOLE = 2 -> Read(b) and newer Read(a) survive; old Read(a) is dropped,
+        # while a still has a surviving full Read in context!
+        return [
+            types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(file_a)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(file_c)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(file_b)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(file_a)}
+                        )
+                    ),
+                ],
+            ),
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None, name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None, name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None, name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None, name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                ],
+            ),
+        ]
+
+    async def exercise():
+        session._calls = 1
+        for f in (file_a, file_b, file_c):
+            assert not (
+                await read_tool.run_async(args={"file_path": str(f)}, tool_context=None)
+            ).get("is_error")
+
+        # Simulate ADK rebuilding fresh unmutated contents on each model call.
+        for call_num in (2, 3):
+            session._before_main_call(
+                None, SimpleNamespace(contents=build_fresh_contents())
+            )
+            session._calls = call_num
+            # file_a STILL has a surviving Read in context -> re-read MUST be refused!
+            res_a = await read_tool.run_async(
+                args={"file_path": str(file_a)}, tool_context=None
+            )
+            assert res_a.get("is_error") is True
+
+        # file_c had ONLY its old Read dropped (no surviving Read, id=None) -> allowed!
+        session._calls = 4
+        res_c = await read_tool.run_async(
+            args={"file_path": str(file_c)}, tool_context=None
+        )
+        assert not res_c.get("is_error")
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("id_prefix", [None, "m-"])
+def test_forget_old_reads_pagination_invalidates_dropped_page_on_fresh_copies(
+    tmp_path,
+    id_prefix: str | None,
+) -> None:
+    """Dropping page 1 of a paginated file invalidates only page 1 while keeping pages 2-3
+    blocked for both id-less and id-bearing function calls."""
+    from types import SimpleNamespace
+
+    from google.genai import types
+
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "paginated.py"
+    target.write_text(
+        "\n".join(f"line_{i} = {i}" for i in range(1, 6001)) + "\n", encoding="utf-8"
+    )
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Paginated prune test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(t for t in session._tools() if t.name == "Read")
+    big = "x" * 100_000
+    pages = (
+        {"file_path": str(target), "offset": 1, "limit": 2000},
+        {"file_path": str(target), "offset": 2001, "limit": 2000},
+        {"file_path": str(target), "offset": 4001, "limit": 2000},
+    )
+
+    def build_contents(call_args_list: tuple[dict[str, Any], ...]) -> list[Any]:
+        return [
+            types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=f"{id_prefix}{idx}" if id_prefix is not None else None,
+                            name="Read",
+                            args=dict(call_args),
+                        )
+                    )
+                    for idx, call_args in enumerate(call_args_list, start=1)
+                ],
+            ),
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=f"{id_prefix}{idx}" if id_prefix is not None else None,
+                            name="Read",
+                            response={"content": [{"text": big}]},
+                        )
+                    )
+                    for idx, _ in enumerate(call_args_list, start=1)
+                ],
+            ),
+        ]
+
+    async def exercise():
+        session._calls = 1
+        for page_args in pages:
+            assert not (
+                await read_tool.run_async(args=page_args, tool_context=None)
+            ).get("is_error")
+
+        # Fresh request copy with p1, p2, p3: p2 & p3 survive, p1 is stubbed.
+        fresh_three = build_contents(pages)
+        session._before_main_call(None, SimpleNamespace(contents=fresh_three))
+        assert _flattened(
+            fresh_three[1].parts[0].function_response.response
+        ).startswith("[dropped")
+
+        session._calls = 2
+        # Surviving pages 2 and 3 remain blocked.
+        assert (
+            await read_tool.run_async(args=pages[1], tool_context=None)
+        ).get("is_error") is True
+        assert (
+            await read_tool.run_async(args=pages[2], tool_context=None)
+        ).get("is_error") is True
+
+        # Dropped page 1 can be re-read as instructed by the stub.
+        session._calls = 3
+        reread_p1 = await read_tool.run_async(args=pages[0], tool_context=None)
+        assert not reread_p1.get("is_error")
+
+        # Next fresh request copy has [p1_old, p2, p3, p1_new]: p1_new and p3 survive,
+        # p2 is dropped, so p1 and p3 stay blocked while p2 becomes re-readable.
+        session._before_main_call(
+            None, SimpleNamespace(contents=build_contents((*pages, pages[0])))
+        )
+        session._calls = 4
+        assert (
+            await read_tool.run_async(args=pages[0], tool_context=None)
+        ).get("is_error") is True
+        assert (
+            await read_tool.run_async(args=pages[2], tool_context=None)
+        ).get("is_error") is True
+        reread_p2 = await read_tool.run_async(args=pages[1], tool_context=None)
+        assert not reread_p2.get("is_error")
+
+    asyncio.run(exercise())
+
+
+def test_forget_old_reads_denial_only_surviving_read_still_invalidates_dropped_read(
+    tmp_path,
+) -> None:
+    """A surviving is_error denial for a file never blocks invalidation of its dropped Read."""
+    from types import SimpleNamespace
+
+    from google.genai import types
+
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "doc.py"
+    other = tmp_path / "other.py"
+    target.write_text("a = 1\nb = 2\n", encoding="utf-8")
+    other.write_text("c = 3\nd = 4\n", encoding="utf-8")
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Denial surviving prune test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(t for t in session._tools() if t.name == "Read")
+    big = "x" * 100_000
+
+    def build_fresh_contents() -> list[Any]:
+        # Order: successful Read(target) [dropped], successful Read(other) [kept],
+        # small is_error denial Read(target) [kept, must not count as a surviving Read].
+        return [
+            types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(target)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(other)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(target)}
+                        )
+                    ),
+                ],
+            ),
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None, name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None, name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None,
+                            name="Read",
+                            response={
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": "Lines 1-2 already in your context.",
+                                    }
+                                ],
+                                "is_error": True,
+                            },
+                        )
+                    ),
+                ],
+            ),
+        ]
+
+    async def exercise():
+        session._calls = 1
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(target)}, tool_context=None
+            )
+        ).get("is_error")
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(other)}, tool_context=None
+            )
+        ).get("is_error")
+
+        for call_num in (2, 3):
+            fresh = build_fresh_contents()
+            session._before_main_call(None, SimpleNamespace(contents=fresh))
+            assert _flattened(
+                fresh[1].parts[0].function_response.response
+            ).startswith("[dropped")
+            session._calls = call_num
+            # other still has a surviving successful Read -> stays blocked.
+            assert (
+                await read_tool.run_async(
+                    args={"file_path": str(other)}, tool_context=None
+                )
+            ).get("is_error") is True
+
+        # target's only surviving Read response is an is_error denial -> re-read allowed.
+        session._calls = 4
+        reread_target = await read_tool.run_async(
+            args={"file_path": str(target)}, tool_context=None
+        )
+        assert not reread_target.get("is_error")
+
+    asyncio.run(exercise())
+
+
+def test_worker_after_agent_callback_clears_per_run_seen_state(tmp_path) -> None:
+    """Completing a worker run frees its per-run seen/streak entries without affecting
+    other runs."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness.backends import SessionSpec, WorkerSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "worker_cleanup.py"
+    target.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Worker cleanup test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+            workers={
+                "agent_reader": WorkerSpec(
+                    description="Read files",
+                    instructions="Read files",
+                )
+            },
+        ),
+        model="gemini-3.7-flash",
+    )
+    worker_agent = session._workers()[0]
+    read_tool = next(t for t in worker_agent.tools if t.name == "Read")
+    main_read = next(t for t in session._tools() if t.name == "Read")
+    run1_ctx = SimpleNamespace(isolation_scope="run-1")
+    run2_ctx = SimpleNamespace(isolation_scope="run-2")
+    canonical = session._canonical_read_path({"file_path": str(target)})
+    assert canonical is not None
+
+    async def exercise():
+        session._calls = 1
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(target)}, tool_context=run1_ctx
+            )
+        ).get("is_error")
+        session._calls = 2
+        assert (
+            await read_tool.run_async(
+                args={"file_path": str(target)}, tool_context=run1_ctx
+            )
+        ).get("is_error") is True
+        session._calls = 3
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(target)}, tool_context=run2_ctx
+            )
+        ).get("is_error")
+
+        assert ("agent_reader:run-1", canonical) in session._rereads.seen
+        assert ("agent_reader:run-2", canonical) in session._rereads.seen
+        assert "agent_reader:run-1" in session._rereads.streak
+
+        worker_agent.after_agent_callback(callback_context=run1_ctx)
+
+        assert ("agent_reader:run-1", canonical) not in session._rereads.seen
+        assert "agent_reader:run-1" not in session._rereads.streak
+        assert "agent_reader:run-1" not in session._rereads.last_denied_call
+        assert ("agent_reader:run-2", canonical) in session._rereads.seen
+
+        # Normal user turn clears every agent's seen reads (main and workers).
+        session._calls = 4
+        assert not (
+            await main_read.run_async(
+                args={"file_path": str(target)}, tool_context=None
+            )
+        ).get("is_error")
+        assert ("", canonical) in session._rereads.seen
+        assert ("agent_reader:run-2", canonical) in session._rereads.seen
+        session._rereads.on_user_turn()
+        assert session._rereads.seen == {}
+        assert session._rereads.streak == {}
+        assert session._rereads.last_denied_call == {}
+
+        # Stopping the session clears seen, streak, and last_denied_call state.
+        session._calls = 5
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(target)}, tool_context=run2_ctx
+            )
+        ).get("is_error")
+        session._calls = 6
+        assert (
+            await read_tool.run_async(
+                args={"file_path": str(target)}, tool_context=run2_ctx
+            )
+        ).get("is_error") is True
+        assert ("agent_reader:run-2", canonical) in session._rereads.seen
+        assert "agent_reader:run-2" in session._rereads.streak
+        assert "agent_reader:run-2" in session._rereads.last_denied_call
+
+        await session.stop()
+        assert session._rereads.seen == {}
+        assert session._rereads.streak == {}
+        assert session._rereads.last_denied_call == {}
+
+    asyncio.run(exercise())

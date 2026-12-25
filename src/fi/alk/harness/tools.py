@@ -15,10 +15,10 @@ import secrets
 import sys
 import textwrap
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fi.simulate.agent.wrappers.http_events import (
     CompletedToolEvents,
@@ -66,6 +66,7 @@ from .contract import (
     RuntimeToolService,
     RuntimeConfigFile,
     HttpObservation,
+    HttpStateSnapshotContract,
     RuntimeHttpFailureRule,
     RuntimeHttpSetupRequest,
     LocalHttpAuth,
@@ -467,11 +468,17 @@ def _build_writes_the_interface(
 def _callable_entrypoint_problem(
     runtime: Runtime, source_root: Path, subfolder: str | None
 ) -> str | None:
-    """Verify a declared callable chat interface has a source callback or LangGraph entrypoint."""
+    """Verify a declared callable chat interface has a valid entrypoint, callback, or LangGraph graph."""
     from .bundle_author_v2 import (
         BundleAuthorError,
         _discover_callback_entrypoint,
         _langgraph_entrypoint,
+        verify_callable_entrypoint,
+    )
+    from .runtime_selection import (
+        NativeSelection,
+        RuntimeSelectionError,
+        select_runtime,
     )
 
     root = source_root.resolve()
@@ -480,6 +487,39 @@ def _callable_entrypoint_problem(
     )
     if not is_within(run_folder, root) or not run_folder.is_dir():
         return None
+
+    explicit_ep = (
+        (runtime.interface.entrypoint if runtime.interface is not None else "") or ""
+    ).strip()
+    if explicit_ep:
+        if runtime.execution == "compose" or bool((runtime.dockerfile or "").strip()):
+            return (
+                "callable-entrypoint-invalid: interface.kind='callable' requires native "
+                "execution, not Compose or Docker; declare the Compose HTTP service instead."
+            )
+        try:
+            with path_lookup_budget():
+                selected = select_runtime(root, runtime)
+        except (PathLookupsSpent, OSError):
+            return (
+                "callable-entrypoint-invalid: could not verify runtime selection for "
+                "interface.kind='callable' within lookup limits."
+            )
+        except RuntimeSelectionError:
+            return (
+                "callable-entrypoint-invalid: interface.kind='callable' requires native "
+                "execution, not Compose or Docker; declare the Compose HTTP service instead."
+            )
+        if not isinstance(selected, NativeSelection):
+            return (
+                "callable-entrypoint-invalid: interface.kind='callable' requires native "
+                "execution, not Compose or Docker; declare the Compose HTTP service instead."
+            )
+        _resolved, err = verify_callable_entrypoint(
+            run_folder, explicit_ep, root=root
+        )
+        return err
+
     try:
         callback_entrypoint = _discover_callback_entrypoint(run_folder)
     except BundleAuthorError as exc:
@@ -513,12 +553,13 @@ def _callable_entrypoint_problem(
         )
 
     return (
-        "callable-entrypoint-missing: interface.kind='callable' requires a module-level "
-        "agent_callback function or a valid single-graph langgraph.json (with empty "
-        "runtime.command), neither of which was found in the repository. Declare "
-        "runtime.interface.kind='http' for a web/API server or 'command' with command_input "
-        "(stdin_json, stdin_text, argv with {{new_message_content}}, or temp_file with "
-        "{{input_file}}) for a noninteractive CLI."
+        "callable-entrypoint-missing: interface.kind='callable' requires "
+        "interface.entrypoint='module:callable' (with execution='auto' and empty "
+        "runtime.command), a module-level agent_callback function, or a valid single-graph "
+        "langgraph.json (with empty runtime.command), none of which was found in the "
+        "repository. Declare runtime.interface.kind='http' for a web/API server or 'command' "
+        "with command_input (stdin_json, stdin_text, argv with {{new_message_content}}, or "
+        "temp_file with {{input_file}}) for a noninteractive CLI."
     )
 
 
@@ -596,8 +637,14 @@ def _checked_against_source(
             stage_ended("tool_evidence", "prompt_copy")
             as_text: list[str] = []
             part_texts: list[str] = []
+            rule_bindings: list[dict[str, Any]] = []
             copy_problems = _copy_prompt(
-                contract, source_root, as_text=as_text, part_texts=part_texts
+                contract,
+                source_root,
+                as_text=as_text,
+                part_texts=part_texts,
+                resolve_rules=False,
+                rule_bindings=rule_bindings,
             )
             problems.extend(copy_problems)
             if contract.system_prompt_from and not copy_problems:
@@ -682,19 +729,23 @@ def _checked_against_source(
                             "unconfirmed and keeps the quote, or saves no prompt if the quote has "
                             "fewer than 16 letters"
                         )
-                if not mismatch and as_text:
-                    # The lines hold the quote: the prompt is kept as the text they hold, and so
-                    # is each part that keeps its own copy.
-                    contract.system_prompt_excerpt = as_text[0]
-                    # Text read out of Python strings is whole; a file of another kind (a yaml
-                    # key, a block) is kept as its lines, so the agent document unwraps it.
-                    contract.system_prompt_is_text = all(
-                        Path(where.path).suffix == ".py"
-                        for where in contract.system_prompt_from
-                    )
-                    for where, text in zip(contract.system_prompt_from, part_texts):
-                        if where.text:
-                            where.text = text
+                if not mismatch:
+                    _apply_rule_bindings(contract, rule_bindings)
+                    if as_text:
+                        # The lines hold the quote: the prompt is kept as the text they hold, and so
+                        # is each part that keeps its own copy.
+                        contract.system_prompt_excerpt = as_text[0]
+                        # Text read out of Python strings is whole; a file of another kind (a yaml
+                        # key, a block) is kept as its lines, so the agent document unwraps it.
+                        contract.system_prompt_is_text = all(
+                            Path(where.path).suffix == ".py"
+                            for where in contract.system_prompt_from
+                        )
+                        for where, text in zip(contract.system_prompt_from, part_texts):
+                            if where.text:
+                                where.text = text
+            elif not copy_problems and rule_bindings:
+                _apply_rule_bindings(contract, rule_bindings)
             stage_ended("prompt_copy", "model")
             # Where the model's path resolved and its file's syntax tree, so the check made again
             # below costs no lookups and no parse.
@@ -829,6 +880,22 @@ def _checked_against_source(
                 runtime, source_root, subfolder
             ):
                 problems.append(callable_problem)
+        elif (
+            require_setup_contract
+            and not subfolder_failed
+            and contract.modality == "chat"
+            and runtime.interface is not None
+            and runtime.interface.kind == "command"
+            and runtime.command
+        ):
+            from .bundle_author_v2 import _is_streamlit_command
+            from .runtime_repair import command_entrypoint_not_cli_problem
+
+            if not _is_streamlit_command(runtime.command):
+                if cli_problem := command_entrypoint_not_cli_problem(
+                    runtime, source_root
+                ):
+                    problems.append(cli_problem)
     if (
         requires_tool_entrypoints(
             require_setup_contract=require_setup_contract,
@@ -931,13 +998,20 @@ def saved_instrumentation(
 
     A Node or Bun agent is read from the package.json of the component the planner builds,
     whatever Python helpers its folder holds; any other known runtime from its Python imports
-    only; an unknown one from its imports, else its folder's package.json.
+    only; an unknown one from its imports, else its folder's package.json. An agent run as a
+    service of its Compose file is ``none``, whatever it imports: no simulation mark hook
+    reaches a Compose service, so its spans never carry the run's mark.
     """
     if source_root is None:
         return found or "none"
+    if runtime is not None and _runs_as_a_compose_service(source_root, runtime):
+        return "none"
     reader, package = _instrumentation_reader(source_root, runtime, subfolder)
     if reader == "node":
-        return detect_node_instrumentation(source_root, package)
+        build_context = _node_build_context(source_root, runtime, package)
+        return detect_node_instrumentation(
+            source_root, package, build_context=build_context
+        )
     if not subfolder:
         if found is not None and reader == "other" and found != "none":
             # The session read package.json only where it found no Python file to read.
@@ -963,16 +1037,17 @@ def _instrumentation_reader(
     source_root: Path, runtime: Runtime | None, subfolder: str | None
 ) -> tuple[str, str]:
     """``("node", <workdir>)`` for a Node or Bun runtime, with the component folder the planner
-    builds; ``("other", "")`` for another runtime; ``("unknown", "")`` when the runtime names no
-    language or command and the planner cannot choose one."""
+    builds, from the folder ``bun --cwd`` names when it names one; ``("other", "")`` for another
+    runtime; ``("unknown", "")`` when the runtime names no language or command and the planner
+    cannot choose one."""
     if runtime is None:
         return "unknown", ""
-    javascript = runs_javascript(
-        runtime.language, _launch_command(source_root, runtime, subfolder)
-    )
+    command = _launch_command(source_root, runtime, subfolder)
+    javascript = runs_javascript(runtime.language, command)
     if javascript is False:
         return "other", ""
     root = source_root.resolve()
+    runtime = _bun_member(root, runtime, command)
     try:
         language, component = planned_component(root, runtime)
     except (GeneratedRuntimeError, OSError):
@@ -994,6 +1069,82 @@ def _instrumentation_reader(
         # The planner refuses this component; its workdir is read as written.
         return "node", runtime.workdir
     return "node", component.relative_to(root).as_posix()
+
+
+def _runs_as_a_compose_service(source_root: Path, runtime: Runtime) -> bool:
+    """Whether bundling runs the agent as a service of its Compose file. The runtime selects
+    Compose as ``select_runtime`` reads it: a Compose file it names, or, unless it is native,
+    one of the usual names in the agent folder (the repository root when there is no folder).
+    Only managed Compose runs it as a service; without it the process lane runs the file's
+    services, each with the mark hook.
+
+    Managed Compose is on where this process was given a Compose socket, or where the hosted
+    Compose profile is present: a build is given the socket only after it reads that profile,
+    so a save made without the socket, by the conversation's harness or by a reading with no
+    build, reads the profile instead."""
+    if runtime.execution == "native":
+        return False
+    if not (runtime.execution == "compose" or runtime.compose_file):
+        folder = source_root / runtime.source_subfolder
+        try:
+            if not any((folder / name).is_file() for name in COMPOSE_FILE_NAMES):
+                return False
+        except OSError:
+            # A folder the disk won't answer for selects nothing here; bundling meets it.
+            return False
+    return _managed_compose_available()
+
+
+def _managed_compose_available() -> bool:
+    from .compose_integration import enabled
+    from .hosted_compose_bootstrap import _PROFILE_PATH
+
+    if enabled():
+        return True
+    try:
+        return _PROFILE_PATH.exists()
+    except OSError:
+        # A profile the disk won't answer for turns nothing on here; the build meets it.
+        return False
+
+
+def _node_build_context(
+    source_root: Path, runtime: Runtime | None, package: str
+) -> str | None:
+    """The in-source build context that ``saved_instrumentation`` describes.
+
+    Simulation runs execute non-Compose Node/Bun agents on the workspace-root
+    bundle/process, native, or Dockerfile lanes, all of which install/build from
+    ``source_root`` regardless of how ``runtime.required_environment`` is written.
+    Returning ``None`` keeps ``saved_instrumentation`` consistent across identical
+    contracts and aligned with ``scan_folders``; callers with a component-scoped
+    container build context pass ``build_context=<package>`` explicitly to
+    ``detect_node_instrumentation`` / ``detect_script_instrumentation``.
+    """
+    del source_root, runtime, package
+    return None
+
+
+def _bun_member(root: Path, runtime: Runtime, command: list[str]) -> Runtime:
+    """The runtime with its workdir moved to the folder ``bun --cwd <folder>`` starts in, read
+    under the workdir as runtime repair reads it: that folder holds the package Bun runs. A
+    command that names no such folder, more than one, or one outside the repository keeps the
+    workdir as written."""
+    if not command or Path(command[0]).name.casefold() != "bun":
+        return runtime
+    from .runtime_repair import _bun_cwd
+
+    folders, _ = _bun_cwd(command[1:])
+    if len(folders) != 1 or not folders[0]:
+        return runtime
+    try:
+        start = (root / runtime.workdir).resolve() if runtime.workdir else root
+        member = (start / folders[0]).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return runtime
+    if not member.is_relative_to(root):
+        return runtime
+    return runtime.model_copy(update={"workdir": member.relative_to(root).as_posix()})
 
 
 def _modules_as_the_process_imports_them(
@@ -1286,13 +1437,17 @@ def _quote_matches(quote: str, contract: AgentContract, named: str) -> str | Non
 @dataclass
 class _PromptReader:
     root: Path
+    env_values: dict[str, str] | None = None
     lines_of: dict[Path, list[str]] = field(default_factory=dict)
     too_large: set[Path] = field(default_factory=set)
     found_at: dict[str, Path | None] = field(default_factory=dict)
-    # Each Python file's plain strings, walked once for all the parts it holds.
+    # Each Python file's AST, plain strings, and static bindings, walked once for all parts.
+    trees_of: dict[Path, Any] = field(default_factory=dict)
     strings_of: dict[Path, Any] = field(default_factory=dict)
+    bindings_of: dict[Path, dict[str, Any]] = field(default_factory=dict)
     read_bytes: int = 0
     copied_bytes: int = 0
+    resolved_bytes: int = 0
 
     def copy(
         self,
@@ -1364,14 +1519,21 @@ class _PromptReader:
                 break
             parts.append(excerpt)
             if texts is not None:
-                texts.append(self._text(path, lines, where, excerpt))
+                resolved_text = self._text(path, lines, where, excerpt)
+                if resolved_text is not None:
+                    resolved_size = utf8_size(resolved_text)
+                    if self.resolved_bytes + resolved_size > _LARGEST_PROMPT_FILE:
+                        resolved_text = None
+                    else:
+                        self.resolved_bytes += resolved_size
+                texts.append(resolved_text)
         return parts, problems
 
     def _text(
         self, path: Path, lines: list[str], where: Any, excerpt: str
     ) -> str | None:
         """The part's text, or None to keep it as written."""
-        from .prompt_text import plain_strings, prompt_text, python_tree
+        from .prompt_text import module_bindings, plain_strings, prompt_text, python_tree
 
         if path.suffix != ".py":
             # A prompt file that isn't Python is text already.
@@ -1379,16 +1541,156 @@ class _PromptReader:
         try:
             if path not in self.strings_of:
                 tree = python_tree(lines)
-                self.strings_of[path] = None if tree is None else plain_strings(tree)
+                self.trees_of[path] = tree
+                if tree is None:
+                    self.strings_of[path] = None
+                    self.bindings_of[path] = {}
+                else:
+                    bindings = module_bindings(tree, env_values=self.env_values)
+                    self.bindings_of[path] = bindings
+                    self.strings_of[path] = plain_strings(tree, bindings=bindings)
             strings = self.strings_of[path]
             if strings is None:
                 return None
             return prompt_text(lines, where.start_line, where.end_line, strings)
         except Exception as error:  # noqa: BLE001 - text is a nicety; the lines as written stand
             # Whatever reading the text fails on, the lines as written are saved, as before.
+            self.trees_of[path] = None
             self.strings_of[path] = None
+            self.bindings_of[path] = {}
             _LOG.warning("prompt copy: kept as written (%s)", type(error).__name__)
             return None
+
+    def collect_rule_bindings(
+        self, sources: list[Any], contract: AgentContract
+    ) -> list[dict[str, Any]]:
+        """Collect per-rule static/env bindings scoped to cited Python prompt parts.
+
+        When a rule has ``rule_sources`` entries, placeholders resolve only from
+        bindings resolved unshadowed in the rule's own cited ``.py`` source file(s).
+        Rules without ``rule_sources`` entries use bindings that are unshadowed and
+        unconflicted across all cited prompt parts."""
+        if not contract.hard_constraints:
+            return []
+        from .prompt_text import (
+            cited_fstring_names,
+            module_bindings,
+            placeholder_names,
+            python_tree,
+        )
+
+        merged: dict[str, Any] = {}
+        by_path: dict[Path, dict[str, Any]] = {}
+        excluded: set[str] = set()
+        ranges_by_path: dict[Path, list[tuple[int, int]]] = {}
+        for where in sources:
+            path = self.found_at.get(where.path)
+            if path is None or path not in self.lines_of:
+                continue
+            ranges_by_path.setdefault(path, []).append(
+                (where.start_line, where.end_line)
+            )
+
+        def _exclude_text_placeholders(
+            lines: list[str], ranges: list[tuple[int, int]]
+        ) -> None:
+            for start_line, end_line in ranges:
+                excluded.update(
+                    placeholder_names("\n".join(lines[start_line - 1 : end_line]))
+                )
+
+        for path, ranges in ranges_by_path.items():
+            lines = self.lines_of[path]
+            if path.suffix != ".py":
+                _exclude_text_placeholders(lines, ranges)
+                continue
+            if path not in self.trees_of:
+                try:
+                    self.trees_of[path] = python_tree(lines)
+                except Exception:  # noqa: BLE001 - keep rules as written on parse errors
+                    self.trees_of[path] = None
+            tree = self.trees_of[path]
+            if tree is None:
+                _exclude_text_placeholders(lines, ranges)
+                continue
+            if path not in self.bindings_of:
+                try:
+                    self.bindings_of[path] = module_bindings(
+                        tree, env_values=self.env_values
+                    )
+                except Exception:  # noqa: BLE001 - keep rules as written on parse errors
+                    self.bindings_of[path] = {}
+            file_bindings = self.bindings_of[path]
+            try:
+                resolved_names, excluded_names = cited_fstring_names(
+                    tree, ranges, file_bindings
+                )
+            except Exception:  # noqa: BLE001 - keep rules as written on AST walk errors
+                _exclude_text_placeholders(lines, ranges)
+                continue
+            file_resolved = {
+                name: file_bindings[name]
+                for name in resolved_names - excluded_names
+            }
+            if file_resolved:
+                by_path[path] = file_resolved
+            excluded.update(excluded_names)
+            for name in resolved_names:
+                binding = file_bindings[name]
+                if name in merged and merged[name] != binding:
+                    excluded.add(name)
+                else:
+                    merged[name] = binding
+        for name in excluded:
+            merged.pop(name, None)
+
+        if not by_path:
+            return [{} for _ in contract.hard_constraints]
+
+        sources_by_rule: dict[str, list[str]] = {}
+        sources_by_stripped: dict[str, list[str]] = {}
+        for source in contract.rule_sources:
+            sources_by_rule.setdefault(source.rule, []).append(source.file)
+            sources_by_stripped.setdefault(source.rule.strip(), []).append(source.file)
+
+        def _resolve_rule_file(raw_file: str) -> Path | None:
+            if not raw_file:
+                return None
+            if raw_file not in self.found_at:
+                self.found_at[raw_file] = resolved_in_source(self.root, raw_file)
+            return self.found_at[raw_file]
+
+        per_rule: list[dict[str, Any]] = []
+        for rule in contract.hard_constraints:
+            if not placeholder_names(rule):
+                per_rule.append({})
+                continue
+            rule_files = sources_by_rule.get(rule) or sources_by_stripped.get(
+                rule.strip()
+            )
+            if not rule_files:
+                per_rule.append(dict(merged))
+                continue
+            file_dicts: list[dict[str, Any]] = []
+            for raw_file in rule_files:
+                path = _resolve_rule_file(raw_file)
+                if path is None or path not in by_path:
+                    file_dicts = []
+                    break
+                file_dicts.append(by_path[path])
+            if not file_dicts:
+                per_rule.append({})
+            elif len(file_dicts) == 1:
+                per_rule.append(dict(file_dicts[0]))
+            else:
+                per_rule.append(
+                    {
+                        name: binding
+                        for name, binding in file_dicts[0].items()
+                        if all(other.get(name) == binding for other in file_dicts[1:])
+                    }
+                )
+        return per_rule
 
 
 def _clear_copied_text(contract: AgentContract) -> None:
@@ -1399,11 +1701,41 @@ def _clear_copied_text(contract: AgentContract) -> None:
         where.text = ""
 
 
+def _apply_rule_bindings(
+    contract: AgentContract,
+    bindings: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+) -> None:
+    """Resolve placeholders in ``contract.hard_constraints`` and keep ``rule_sources`` in sync."""
+    if not contract.hard_constraints or not bindings:
+        return
+    from .prompt_text import resolve_placeholders
+
+    original_rules = list(contract.hard_constraints)
+    resolved_rules = resolve_placeholders(original_rules, bindings)
+    if _redact(list(resolved_rules)) != list(resolved_rules):
+        return
+    contract.hard_constraints = resolved_rules
+    if contract.rule_sources:
+        mapping = {
+            old: new
+            for old, new in zip(original_rules, resolved_rules)
+            if old != new
+        }
+        if mapping:
+            for source in contract.rule_sources:
+                if source.rule in mapping:
+                    source.rule = mapping[source.rule]
+
+
 def _copy_prompt(
     contract: AgentContract,
     source_root: Path,
     as_text: list[str] | None = None,
     part_texts: list[str] | None = None,
+    env_values: dict[str, str] | None = None,
+    *,
+    resolve_rules: bool = True,
+    rule_bindings: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
     and copy each worker's `prompt_from` into `worker.instructions`.
@@ -1413,12 +1745,14 @@ def _copy_prompt(
     ``part_texts`` when that is given. The save checks the quote against the lines as written,
     then keeps the text, in the excerpt and in each part's own copy."""
     _clear_copied_text(contract)
-    reader = _PromptReader(source_root.resolve())
+    reader = _PromptReader(source_root.resolve(), env_values=env_values)
     texts: list[str | None] | None = None if as_text is None else []
     parts, problems = reader.copy(
         contract.system_prompt_from, "system_prompt_from", texts=texts
     )
+    copied_sources: list[Any] = []
     if parts and not problems:
+        copied_sources.extend(contract.system_prompt_from)
         contract.system_prompt_excerpt = "\n\n".join(parts)
         contract.system_prompt_copied = True
         keep_parts = len(parts) > 1 or any(
@@ -1428,8 +1762,9 @@ def _copy_prompt(
             for where, excerpt in zip(contract.system_prompt_from, parts):
                 where.text = excerpt
         # All parts or none: a prompt partly text and partly code would be neither. And none when
-        # the cleaner would change a part as written (a value masked beside its name): the lines
-        # are then kept as written, which the save masks as it does any lines, never as bare text.
+        # the cleaner would change a part as written or resolved (a value masked beside its name):
+        # the lines are then kept as written, which the save masks as it does any lines, never as
+        # bare text.
         if (
             as_text is not None
             and texts
@@ -1437,9 +1772,10 @@ def _copy_prompt(
             and _redact(list(parts)) == list(parts)
         ):
             plain = [text for text in texts if text is not None]
-            as_text.append("\n\n".join(plain))
-            if part_texts is not None:
-                part_texts.extend(plain)
+            if _redact(list(plain)) == list(plain):
+                as_text.append("\n\n".join(plain))
+                if part_texts is not None:
+                    part_texts.extend(plain)
 
     for w_index, worker in enumerate(contract.workers):
         if not worker.prompt_from:
@@ -1450,6 +1786,14 @@ def _copy_prompt(
         problems.extend(w_problems)
         if w_parts and not w_problems:
             worker.instructions = "\n\n".join(w_parts)
+            copied_sources.extend(worker.prompt_from)
+
+    if copied_sources and not problems and contract.hard_constraints:
+        per_rule = reader.collect_rule_bindings(copied_sources, contract)
+        if rule_bindings is not None:
+            rule_bindings.extend(per_rule)
+        if resolve_rules:
+            _apply_rule_bindings(contract, per_rule)
     return problems
 
 
@@ -1635,6 +1979,8 @@ def contract_tools(
     save_stand_in: str | None = None,
     provider_owned_state: bool = False,
     provider_profile: dict[str, Any] | None = None,
+    declared_surface: Literal["browser", "desktop"] | None = None,
+    declared_modality: Literal["chat"] | None = None,
 ) -> Any:
     """A server exposing ``submit_contract``, writing to ``destination`` on acceptance.
 
@@ -1683,6 +2029,12 @@ def contract_tools(
     observation_schema["properties"]["parameters"]["additionalProperties"] = (
         observation_schema.pop("$defs")["ObservationParameter"]
     )
+    observation_state_schema = HttpStateSnapshotContract.model_json_schema()
+    _obs_state_op = observation_state_schema.pop("$defs")[
+        "HttpStateSnapshotOperation"
+    ]
+    observation_state_schema["properties"]["snapshot"] = _obs_state_op
+    observation_state_schema["properties"]["restore"] = _obs_state_op
 
     # Name to modality, empty or "any" for all. Refused here too, where it is still free to fix.
     offered_modality = {
@@ -2357,6 +2709,12 @@ def contract_tools(
                             "maxProperties": 32,
                             "additionalProperties": observation_schema,
                         },
+                        "observation_state": {
+                            **observation_state_schema,
+                            "description": Runtime.model_fields[
+                                "observation_state"
+                            ].description,
+                        },
                         "workspaces": {
                             "type": "object",
                             "additionalProperties": {"type": "string"},
@@ -2569,6 +2927,12 @@ def contract_tools(
                                     "type": "string",
                                     "description": RuntimeInterface.model_fields[
                                         "response_path"
+                                    ].description,
+                                },
+                                "refusal_path": {
+                                    "type": "string",
+                                    "description": RuntimeInterface.model_fields[
+                                        "refusal_path"
                                     ].description,
                                 },
                                 "sse": {
@@ -2804,72 +3168,102 @@ def contract_tools(
             # A call running alongside this one may have refused while this one waited.
             if refused or (destination / FAILURE_FILE).is_file():
                 return _ok(_stop_message(destination))
-        claimed = modality_text(payload.get("modality"))
-        if claimed and not is_browser(claimed) and claimed not in known_modalities():
-            return _problems(
-                [
-                    f"{claimed!r} is not a modality. Use voice or chat; browser if its main job "
-                    "is work done by driving a web browser; computer_use if it acts through a "
-                    "screen; crawler if it fetches pages by rule."
-                ]
-            )
-        verdict = second_look.verdict(
-            claimed, receipt, found, given_before=looked_before, cut=cut
-        )
-        if verdict == "refuse":
-            # Set first: if the write fails, the model must not get a resubmission through.
-            refused = True
-            # First: an earlier reading in this folder would otherwise build the agent just
-            # refused, even if the write below fails.
-            try:
-                (destination / "contract.json").unlink(missing_ok=True)
-            finally:
-                write_failure_file(
-                    agent_type_failure(found, reading_kind(claimed)), destination
+        if declared_surface is not None:
+            # For remote CUA endpoints the job's surface metadata is authoritative: discard any
+            # model-guessed modality or environment_needs, skip the source-oriented second-look
+            # gate, and forbid customer-defined tools (actions come from the harness surface tools).
+            payload.pop("environment_needs", None)
+            if payload.get("tools"):
+                return _problems(
+                    [
+                        f"a remote CUA endpoint has no tools of its own; its actions are the "
+                        f"harness's {declared_surface} tools. Submit with an empty `tools` list."
+                    ]
                 )
-            return _ok(_stop_message(destination))
-        if verdict == "second_look":
-            return _problems(
-                [second_look.issue(claimed, found, _new_receipt(), cut=cut)]
-            )
-        # What the agent needs from its environment is set here, after the look, and nowhere
-        # else. A browser or computer-use agent is reached as a chat agent is, so every chat check below runs.
-        raw_requested_needs = payload.pop("environment_needs", None)
-        work_kind = reading_kind(claimed)
-        if work_kind in ENVIRONMENT_NEED_FOR_KIND:
             payload["modality"] = "chat"
-            needs_set: set[str] = {ENVIRONMENT_NEED_FOR_KIND[work_kind]}
-            valid_surface_needs = {BROWSER, DESKTOP}
-            requested_valid: set[str] = set()
-            if isinstance(raw_requested_needs, (list, tuple)):
-                requested_valid = {
-                    str(n).strip().lower()
-                    for n in raw_requested_needs
-                    if isinstance(n, str)
-                    and str(n).strip().lower() in valid_surface_needs
-                }
-            # Allow hybrid ["browser", "desktop"] when explicitly declared on a CUA reading or
-            # when the source scan detects both browser and computer-use tools.
-            if requested_valid == valid_surface_needs:
-                needs_set.update(valid_surface_needs)
-            elif tools_of(BROWSER, found) and tools_of(COMPUTER_USE, found):
-                raw_surface = payload.get("surface")
-                desktop_explicit_empty_sites = (
-                    work_kind == COMPUTER_USE
-                    and isinstance(raw_surface, dict)
-                    and "sites" in raw_surface
-                    and not raw_surface.get("sites")
-                )
-                if not desktop_explicit_empty_sites:
-                    needs_set.update(valid_surface_needs)
-            payload["environment_needs"] = [
-                need for need in (BROWSER, DESKTOP) if need in needs_set
-            ]
+            payload["environment_needs"] = [declared_surface]
             _merge_job_surface_defaults(
                 payload,
                 destination=destination,
                 env_needs=payload["environment_needs"],
             )
+            if declared_surface == BROWSER and not isinstance(
+                payload.get("surface"), dict
+            ):
+                payload["surface"] = {
+                    "sites": [],
+                    "desktop_apps": [],
+                    "collateral_kinds": [],
+                }
+        else:
+            if declared_modality is not None:
+                payload["modality"] = declared_modality
+            claimed = modality_text(payload.get("modality"))
+            if claimed and not is_browser(claimed) and claimed not in known_modalities():
+                return _problems(
+                    [
+                        f"{claimed!r} is not a modality. Use voice or chat; browser if its main job "
+                        "is work done by driving a web browser; computer_use if it acts through a "
+                        "screen; crawler if it fetches pages by rule."
+                    ]
+                )
+            verdict = second_look.verdict(
+                claimed, receipt, found, given_before=looked_before, cut=cut
+            )
+            if verdict == "refuse":
+                # Set first: if the write fails, the model must not get a resubmission through.
+                refused = True
+                # First: an earlier reading in this folder would otherwise build the agent just
+                # refused, even if the write below fails.
+                try:
+                    (destination / "contract.json").unlink(missing_ok=True)
+                finally:
+                    write_failure_file(
+                        agent_type_failure(found, reading_kind(claimed)), destination
+                    )
+                return _ok(_stop_message(destination))
+            if verdict == "second_look":
+                return _problems(
+                    [second_look.issue(claimed, found, _new_receipt(), cut=cut)]
+                )
+            # What the agent needs from its environment is set here, after the look, and nowhere
+            # else. A browser or computer-use agent is reached as a chat agent is, so every chat check below runs.
+            raw_requested_needs = payload.pop("environment_needs", None)
+            work_kind = reading_kind(claimed)
+            if work_kind in ENVIRONMENT_NEED_FOR_KIND:
+                payload["modality"] = "chat"
+                needs_set: set[str] = {ENVIRONMENT_NEED_FOR_KIND[work_kind]}
+                valid_surface_needs = {BROWSER, DESKTOP}
+                requested_valid: set[str] = set()
+                if isinstance(raw_requested_needs, (list, tuple)):
+                    requested_valid = {
+                        str(n).strip().lower()
+                        for n in raw_requested_needs
+                        if isinstance(n, str)
+                        and str(n).strip().lower() in valid_surface_needs
+                    }
+                # Allow hybrid ["browser", "desktop"] when explicitly declared on a CUA reading or
+                # when the source scan detects both browser and computer-use tools.
+                if requested_valid == valid_surface_needs:
+                    needs_set.update(valid_surface_needs)
+                elif tools_of(BROWSER, found) and tools_of(COMPUTER_USE, found):
+                    raw_surface = payload.get("surface")
+                    desktop_explicit_empty_sites = (
+                        work_kind == COMPUTER_USE
+                        and isinstance(raw_surface, dict)
+                        and "sites" in raw_surface
+                        and not raw_surface.get("sites")
+                    )
+                    if not desktop_explicit_empty_sites:
+                        needs_set.update(valid_surface_needs)
+                payload["environment_needs"] = [
+                    need for need in (BROWSER, DESKTOP) if need in needs_set
+                ]
+                _merge_job_surface_defaults(
+                    payload,
+                    destination=destination,
+                    env_needs=payload["environment_needs"],
+                )
         data_store = payload.get("data_store")
         if not isinstance(data_store, dict):
             data_store = {}
@@ -3056,7 +3450,9 @@ def contract_tools(
                 # Lines named are the prompt, found: copied whole, with no quote needed.
                 and not payload.get("system_prompt_from")
                 # A provider's whole prompt is copied at the save, so it is not missing.
-                and provider_prompt is None,
+                and provider_prompt is None
+                # A remote CUA endpoint has no source or prompt to inspect.
+                and declared_surface is None,
                 (
                     PROMPT_ASK_FROM_DEFINITION
                     if provider_profile

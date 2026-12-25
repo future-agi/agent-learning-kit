@@ -1,7 +1,6 @@
 """A phase worker's workspace files, served by the harness process that holds the world.
 
-Under per-user isolation a workspace belongs to its declared user, and a phase worker runs as the
-harness's user with no capabilities, so it cannot open one. The harness process can. The worker
+A phase worker cannot open a workspace directly. The harness process can. The worker
 asks it over the channel `run_json_worker` passes: read a file, write a file, or take or restore
 a snapshot of the world's workspaces. The harness answers from its own world, by workspace name,
 through the same descriptor-safe file code. Nothing the worker sends names a root, and a
@@ -15,7 +14,7 @@ import hashlib
 import json
 import socket
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from ..isolated_process import (
@@ -24,9 +23,12 @@ from ..isolated_process import (
     receive_message,
     send_message,
 )
+from ..world_door import EvidenceUnavailable
 from .errors import (
     WorldError,
+    WorldQueryRejected,
     WorldReadOnly,
+    WorldReservedName,
     WorldStateTooLarge,
     WorldUnavailable,
     WorldUsageError,
@@ -38,7 +40,10 @@ if TYPE_CHECKING:
 
 _ERRORS = {
     error.__name__: error
-    for error in (WorldReadOnly, WorldStateTooLarge, WorldUnavailable, WorldUsageError)
+    for error in (
+        EvidenceUnavailable, WorldQueryRejected, WorldReadOnly, WorldReservedName,
+        WorldStateTooLarge, WorldUnavailable, WorldUsageError, WorldError,
+    )
 }
 # An observation takes two snapshots and may restore the first.
 _SNAPSHOTS_KEPT = 2
@@ -107,7 +112,14 @@ class WorkspaceService:
             saved = self._snapshots.get(_text(request, "digest"))
             if saved is None:
                 raise WorldUsageError("revert names no snapshot this phase took")
-            self._world._workspace_restore(saved)
+            expected = None
+            if self._read_only or "expected" in request:
+                # Only the latest observation is a valid precondition for rollback.
+                latest = next(reversed(self._snapshots))
+                if "expected" in request and _text(request, "expected") != latest:
+                    raise WorldReadOnly("a newer workspace checkpoint was issued")
+                expected = self._snapshots[latest]
+            self._world._workspace_restore(saved, expected=expected)
             return {}
         # --- Browser & desktop surface RPCs over the same isolated channel ---
         if operation == "browser_state":
@@ -159,6 +171,28 @@ class WorkspaceService:
         raise WorldUsageError("unknown workspace request")
 
 
+def phase_service(world: Any) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Use the assigned handle, including its read-only restrictions, for every phase request."""
+    from .handler_host import _answer_world
+
+    workspace = world._workspace_service()
+
+    def serve(request: dict[str, Any]) -> dict[str, Any]:
+        if request.get("op") != "world":
+            if workspace is None:
+                return {"error": "WorldUsageError", "message": "unknown workspace request"}
+            return workspace(request)
+        reply = _answer_world(world, request)
+        if "error" in reply:
+            error = reply["error"]
+            if error["type"] in {"UnicodeDecodeError", "UnicodeEncodeError"}:
+                return {"error": "WorldUsageError", "message": "workspace text is not valid UTF-8"}
+            return {"error": error["type"], "message": error["message"]}
+        return reply
+
+    return serve
+
+
 class WorkspaceClient:
     """The phase worker's side: one request at a time over the channel it was given."""
 
@@ -177,5 +211,5 @@ class WorkspaceClient:
             except (OSError, EOFError, ValueError) as error:
                 raise WorldUnavailable("the workspace channel failed") from error
         if "error" in reply:
-            raise _ERRORS.get(reply["error"], WorldError)(str(reply.get("message", "")))
+            raise _ERRORS.get(reply["error"], RuntimeError)(str(reply.get("message", "")))
         return reply

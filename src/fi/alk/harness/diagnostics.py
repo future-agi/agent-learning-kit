@@ -109,6 +109,11 @@ _POLICIES = MappingProxyType(
             domain=FailureDomain.INFRASTRUCTURE,
             owner=RepairOwner.INFRASTRUCTURE,
         ),
+        "source_invariant_review_empty": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+            retryable=False,
+        ),
         "schema_type_mismatch": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.COMPILER,
@@ -307,9 +312,53 @@ _POLICIES = MappingProxyType(
             owner=RepairOwner.UNSUPPORTED,
             retryable=False,
         ),
+        # A world whose data the agent holds in its own state has code-checked scenarios no hosted
+        # run can grade yet. Nothing about the scenarios or the world data is wrong, so no repair applies.
+        "adopted_state_not_hosted": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.UNSUPPORTED,
+        ),
+        "adopted_state_check_unsupported": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.UNSUPPORTED,
+        ),
+        "adopted_state_invalid": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.UNSUPPORTED,
+        ),
+        # Scenario code wrote a collection carried from the agent's own state, which a hosted world holds read-only.
+        "adopted_state_write_unsupported": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.UNSUPPORTED,
+        ),
         "source_data_invariant_violated": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,
+        ),
+        "cua_endpoint_auth_failed": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_endpoint_timeout": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_endpoint_protocol_error": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_endpoint_unreachable": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_surface_unavailable": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+            retryable=False,
         ),
     }
 )

@@ -17,10 +17,11 @@ import re
 import stat
 import tokenize
 import warnings
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Literal
 
 from .instrumentation_evidence import _SKIPPED_DIRECTORIES, runs_javascript
 from .js_scan import (
@@ -30,6 +31,16 @@ from .js_scan import (
     scan_js_framework,
 )
 from .source_folder import agent_folder
+from .ts_ast import scan_ts_folder_frameworks
+
+tomllib: Any
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +100,7 @@ _SIDE_FOLDERS = frozenset(
         "experiments",
         "benchmarks",
         "archive",
+        "dev_ui",
     }
 )
 _OTHER_SOURCE_SUFFIXES = (
@@ -165,7 +177,9 @@ def _named(
     *,
     invokers: tuple[str, ...] = (),
 ) -> _Row:
-    return _Row(result, imports, frozenset(builders), packages, invokers=frozenset(invokers))
+    return _Row(
+        result, imports, frozenset(builders), packages, invokers=frozenset(invokers)
+    )
 
 
 def _other(
@@ -189,9 +203,9 @@ def _other(
 _ROWS = (
     _named(
         "deepagents",
-        ("deepagents",),
-        ("create_deep_agent",),
-        ("deepagents",),
+        ("deepagents", "managed_deepagents"),
+        ("create_deep_agent", "define_deep_agent"),
+        ("deepagents", "managed-deepagents"),
         invokers=("middleware",),
     ),
     _named(
@@ -217,8 +231,13 @@ _ROWS = (
             "create_openai_tools_agent",
             "create_openai_functions_agent",
             "create_structured_chat_agent",
+            "create_sql_agent",
+            "create_pandas_dataframe_agent",
+            "create_csv_agent",
             "AgentExecutor",
             "initialize_agent",
+            "PlanAndExecute",
+            "load_agent_executor",
         ),
         ("langchain", "langchain-core"),
     ),
@@ -239,21 +258,30 @@ _ROWS = (
     _named(
         "pipecat",
         ("pipecat", "pipecat_flows"),
-        ("Pipeline", "PipelineTask", "PipelineRunner", "FlowManager"),
-        ("pipecat-ai",),
+        (
+            "Pipeline",
+            "PipelineTask",
+            "PipelineRunner",
+            "FlowManager",
+            "DailyTransport",
+            "FastAPIWebsocketTransport",
+            "SmallWebRTCTransport",
+            "LiveKitTransport",
+        ),
+        ("pipecat-ai", "pipecat-ai-flows"),
     ),
     _named(
         "claude_agent_sdk",
         ("claude_agent_sdk", "claude_code_sdk"),
-        ("query", "ClaudeSDKClient", "AgentDefinition"),
+        ("query", "ClaudeSDKClient", "AgentDefinition", "ClaudeAgentOptions"),
         ("claude-agent-sdk", "claude-code-sdk"),
     ),
     _named(
         "openai_agents",
         ("agents",),
-        ("Agent", "RealtimeAgent"),
+        ("Agent", "RealtimeAgent", "Handoff", "handoff"),
         ("openai-agents",),
-        invokers=("Runner", "RealtimeRunner"),
+        invokers=("Runner", "RealtimeRunner", "function_tool"),
     ),
     _named(
         "pydantic_ai",
@@ -272,15 +300,21 @@ _ROWS = (
             "LoopAgent",
             "BaseAgent",
             "App",
+            "LiveRequestQueue",
         ),
         ("google-adk",),
         invokers=("Runner", "InMemoryRunner"),
     ),
-    _named("crewai", ("crewai",), ("Crew", "Agent", "CrewBase", "Flow"), ("crewai",)),
+    _named(
+        "crewai",
+        ("crewai",),
+        ("Crew", "Agent", "CrewBase", "Flow", "Task"),
+        ("crewai",),
+    ),
     _other(
         "llama_index",
-        ("llama_index", "workflows"),
-        ("llama-index-core", "llama-index", "llama-index-workflows"),
+        ("llama_index", "llama_agents", "workflows"),
+        ("llama-index-core", "llama-index", "llama-index-workflows", "llama-agents"),
         builders=(
             "ReActAgent",
             "FunctionAgent",
@@ -291,13 +325,26 @@ _ROWS = (
             "ReActAgentWorker",
             "AgentRunner",
             "Workflow",
+            "WorkflowServer",
+            "WorkflowClient",
+            "DBOSRuntime",
+            "AgentService",
+            "ControlPlaneServer",
+            "CondensePlusContextChatEngine",
+            "ContextChatEngine",
+            "SimpleChatEngine",
+            "OpenAIPydanticProgram",
+            "LLMTextCompletionProgram",
+            "CodeActAgent",
+            "as_chat_engine",
         ),
     ),
     _other(
         "autogen",
-        ("autogen", "autogen_agentchat", "autogen_core", "autogen_ext"),
-        ("autogen-agentchat", "pyautogen", "autogen"),
+        ("autogen", "autogen_agentchat", "autogen_core", "autogen_ext", "ag2"),
+        ("autogen-agentchat", "pyautogen", "autogen", "ag2"),
         builders=(
+            "Agent",
             "AssistantAgent",
             "ConversableAgent",
             "UserProxyAgent",
@@ -313,6 +360,19 @@ _ROWS = (
             "GraphFlow",
             "DiGraphBuilder",
             "MagenticOne",
+            "A2aAgentServer",
+            "A2UIAgent",
+            "ParallelWorkflowAdapter",
+            "ParallelAgentsTarget",
+            "AgentTarget",
+            "Hub",
+            "FastAgency",
+            "initiate_chat",
+            "initiate_chats",
+            "a_initiate_chat",
+            "run_swarm",
+            "a_run_swarm",
+            "register_function",
         ),
     ),
     _other(
@@ -341,9 +401,9 @@ _ROWS = (
     ),
     _other(
         "agno",
-        ("agno",),
-        ("agno",),
-        builders=("Agent", "Team", "Workflow"),
+        ("agno", "phi"),
+        ("agno", "phidata"),
+        builders=("Agent", "Team", "Workflow", "AgentOS"),
     ),
     _other(
         "beeai_framework",
@@ -387,7 +447,32 @@ _ROWS = (
         ("mcp-agent",),
         builders=("Agent", "MCPApp"),
     ),
+    _other(
+        "vapi",
+        ("vapi", "vapi_python"),
+        ("vapi-server-sdk", "vapi-python", "vapi"),
+        builders=("Vapi", "AsyncVapi"),
+    ),
+    _other(
+        "retell",
+        ("retell",),
+        ("retell-sdk", "retell"),
+        builders=("Retell", "AsyncRetell"),
+    ),
+    _other(
+        "lazyllm",
+        ("lazyllm",),
+        ("lazyllm",),
+        builders=("ReactAgent", "PlanAndSolveAgent", "ReWOOAgent", "FunctionCallAgent"),
+    ),
+    _other(
+        "swarm",
+        ("swarm",),
+        ("swarm",),
+        builders=("Swarm", "Agent"),
+    ),
 )
+_RUNNERS = frozenset({"InMemoryRunner", "RealtimeRunner", "Runner"})
 _NAMED_FRAMEWORKS = frozenset(row.result for row in _ROWS if row.label is None)
 _ROW_BY_FRAMEWORK = {row.framework: row for row in _ROWS}
 
@@ -598,6 +683,8 @@ class _FileScan:
         self.aliases: dict[str, set[tuple[str, ...]]] = {}
         self._alias_count = 0
         self.found: dict[tuple[str, str], int] = {}
+        # A runner identifies the framework but takes an agent someone else may have built.
+        self.has_non_runner_build = False
         self.has_row_import = False
         self.ignored_builders: frozenset[str] = frozenset()
         self.imports_outside = False
@@ -760,11 +847,18 @@ class _FileScan:
             self.found.setdefault((row.framework, "import"), line)
             if kind == "mention":
                 continue
-            if row.builders and any(
-                part in row.builders and part not in self.ignored_builders
-                for part in full[taken:]
-            ):
+            matched_builder = next(
+                (
+                    part
+                    for part in full[taken:]
+                    if part in row.builders and part not in self.ignored_builders
+                ),
+                None,
+            )
+            if matched_builder is not None:
                 self.found.setdefault((row.framework, "builds"), line)
+                if matched_builder not in _RUNNERS:
+                    self.has_non_runner_build = True
             elif row.invokers and any(
                 part in row.invokers and part not in self.ignored_builders
                 for part in full[taken:]
@@ -773,29 +867,68 @@ class _FileScan:
             elif row.label is not None and not row.builders and kind == "call":
                 # Fallback for an `other` row with no explicit builder list.
                 self.found.setdefault((row.framework, "builds"), line)
+                self.has_non_runner_build = True
             if (
                 row.result == "langchain"
                 and full[0] != "langchain_core"
                 and _is_chat_model(full[-1])
             ):
                 self.found.setdefault((row.framework, "model"), line)
+            if (
+                row.framework == "llama_index"
+                and len(full) >= 3
+                and full[1] == "llms"
+                and full[-1]
+                in (
+                    "OpenAI",
+                    "Anthropic",
+                    "Gemini",
+                    "Ollama",
+                    "LiteLLM",
+                    "AzureOpenAI",
+                    "Bedrock",
+                    "Groq",
+                )
+            ):
+                self.found.setdefault((row.framework, "model"), line)
 
 
-def _scan_file(data: bytes, scan: _FileScan, *, read_uses: bool) -> bool:
-    """Runs the reads; True when one failed. What was found before a failure stands."""
+def _scan_file(
+    data: bytes,
+    scan: _FileScan,
+    *,
+    read_uses: bool,
+    pre_tokens: list[tokenize.TokenInfo] | None = None,
+) -> bool:
     failed = False
+    has_tc = b"TYPE_CHECKING" in data
     with warnings.catch_warnings():
-        # On 3.12 `tokenize` warns once per line on a `\{`, which floods stderr.
         warnings.simplefilter("ignore")
+        tokens: list[tokenize.TokenInfo] | None = None
         try:
-            scan.read_imports(_outside_type_checking(_visible_tokens(data, scan.work)))
+            if pre_tokens is not None:
+                tokens = (
+                    list(_outside_type_checking(iter(pre_tokens)))
+                    if has_tc
+                    else pre_tokens
+                )
+                scan.read_imports(iter(tokens))
+            else:
+                scan.read_imports(
+                    _outside_type_checking(_visible_tokens(data, scan.work))
+                )
         except _OverBudget:
             raise
         except Exception:
             failed = True
         if read_uses and scan.aliases:
             try:
-                scan.read_uses(_outside_type_checking(_visible_tokens(data, scan.work)))
+                if tokens is not None:
+                    scan.read_uses(iter(tokens))
+                else:
+                    scan.read_uses(
+                        _outside_type_checking(_visible_tokens(data, scan.work))
+                    )
             except _OverBudget:
                 raise
             except Exception:
@@ -894,12 +1027,22 @@ def _own_modules(folder: Path, blockers: set[str]) -> frozenset[str]:
 
 
 def _is_side_part(part: str) -> bool:
-    return part in _SIDE_FOLDERS or part.startswith(".")
+    low = part.lower()
+    if low in _SIDE_FOLDERS or part.startswith("."):
+        return True
+    words = re.split(r"[\s_-]+", low)
+    return (
+        any(
+            w in ("example", "examples", "sample", "samples", "demo", "demos")
+            for w in words
+        )
+        and " " in low
+    )
 
 
 def _is_test_file(name: str) -> bool:
     return (
-        name == "conftest.py"
+        name in ("conftest.py", "test.py", "tests.py")
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
     )
@@ -1017,7 +1160,7 @@ class _FolderWalk:
             data = _read_file(
                 os.path.join(directory, name), _MAX_TOTAL_BYTES - self.bytes_read + 1
             )
-        except Exception:
+        except OSError:
             if counted:
                 self.blockers.add(_FILE_SKIPPED)
             return
@@ -1115,24 +1258,47 @@ _JS_SDK_SELF_PACKAGES = frozenset(
         "@langchain/core",
         "langchain",
         "@mastra/core",
+        "mastra",
         "@livekit/agents",
+        "@openai/agents-realtime",
         "@google/adk",
         "@google/genai",
         "@google/generative-ai",
         "ai",
         "@voltagent/core",
+        "@future-agi/omega-runtime",
     }
 )
 _JS_PACKAGE_FRAMEWORKS: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
     (("deepagents",), "deepagents", None),
-    (("@livekit/agents",), "livekit", None),
+    (("@livekit/agents", "livekit-server-sdk"), "livekit", None),
+    (
+        (
+            "@pipecat-ai/client-js",
+            "@pipecat-ai/realtime-client-js",
+            "@pipecat-ai/voice-ui-kit",
+        ),
+        "pipecat",
+        None,
+    ),
+    (
+        ("@vapi-ai/web", "@vapi-ai/server-sdk", "@vapi-ai/client-sdk-react"),
+        "other",
+        "vapi",
+    ),
+    (("retell-sdk", "retell-client-js-sdk"), "other", "retell"),
     (
         ("@anthropic-ai/claude-agent-sdk", "@anthropic-ai/claude-code"),
         "claude_agent_sdk",
         None,
     ),
-    (("@openai/agents", "@openai/agents-core"), "openai_agents", None),
+    (
+        ("@openai/agents", "@openai/agents-core", "@openai/agents-realtime"),
+        "openai_agents",
+        None,
+    ),
     (("@google/adk",), "google_adk", None),
+    (("@mastra/core", "mastra"), "other", "mastra"),
     (
         (
             "@langchain/langgraph",
@@ -1142,11 +1308,628 @@ _JS_PACKAGE_FRAMEWORKS: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
         "langgraph",
         None,
     ),
+    (
+        ("llamaindex", "@llamaindex/workflow", "@llamaindex/openai"),
+        "other",
+        "llama_index",
+    ),
+    (("@future-agi/omega-runtime",), "other", "omega"),
     (("langchain", "@langchain/core"), "langchain", None),
-    (("@mastra/core",), "other", "mastra"),
     (("@voltagent/core",), "other", "voltagent"),
+    (
+        (
+            "@earendil-works/pi-agent-core",
+            "@mariozechner/pi-agent-core",
+            "@mariozechner/pi-coding-agent",
+        ),
+        "other",
+        "pi_agent_core",
+    ),
     (("ai",), "other", "vercel_ai"),
 )
+
+_FRAMEWORK_PACKAGES: dict[str, tuple[str, ...]] = {
+    "langchain": ("langchain", "langchain-core", "@langchain/core"),
+    "langgraph": (
+        "langgraph",
+        "@langchain/langgraph",
+        "deepagents",
+        "managed-deepagents",
+    ),
+    "deepagents": ("deepagents", "managed-deepagents", "langgraph"),
+    "crewai": ("crewai",),
+    "autogen": ("autogen-agentchat", "ag2", "pyautogen", "autogen", "autogen-core"),
+    "openai_agents": (
+        "openai-agents",
+        "@openai/agents",
+        "@openai/agents-core",
+        "@openai/agents-realtime",
+    ),
+    "claude_agent_sdk": (
+        "claude-agent-sdk",
+        "claude-code-sdk",
+        "@anthropic-ai/claude-agent-sdk",
+        "@anthropic-ai/claude-code",
+        "anthropic",
+        "@anthropic-ai/sdk",
+    ),
+    "anthropic_sdk": (
+        "claude-agent-sdk",
+        "claude-code-sdk",
+        "@anthropic-ai/claude-agent-sdk",
+        "@anthropic-ai/claude-code",
+        "anthropic",
+        "@anthropic-ai/sdk",
+    ),
+    "llamaindex": (
+        "llama-index-core",
+        "llama-index",
+        "llama-agents",
+        "llama-index-workflows",
+        "llamaindex",
+        "@llamaindex/workflow",
+    ),
+    "llama_index": (
+        "llama-index-core",
+        "llama-index",
+        "llama-agents",
+        "llama-index-workflows",
+        "llamaindex",
+        "@llamaindex/workflow",
+    ),
+    "pydantic_ai": ("pydantic-ai", "pydantic-ai-slim", "pydantic-graph"),
+    "google_adk": ("google-adk", "@google/adk"),
+    "vercel_ai": ("ai",),
+    "mastra": ("@mastra/core", "mastra"),
+    "omega": ("@future-agi/omega-runtime",),
+    "livekit": ("livekit-agents", "@livekit/agents", "livekit-server-sdk", "livekit"),
+    "pipecat": (
+        "pipecat-ai",
+        "pipecat-ai-flows",
+        "@pipecat-ai/client-js",
+        "@pipecat-ai/realtime-client-js",
+    ),
+    "vapi": (
+        "vapi-server-sdk",
+        "vapi-python",
+        "vapi",
+        "@vapi-ai/web",
+        "@vapi-ai/server-sdk",
+        "@vapi-ai/client-sdk-react",
+    ),
+    "retell": ("retell-sdk", "retell", "retell-client-js-sdk"),
+    "agno": ("agno", "phidata"),
+    "strands": ("strands-agents",),
+    "smolagents": ("smolagents",),
+    "dspy": ("dspy", "dspy-ai"),
+    "haystack": ("haystack-ai",),
+    "semantic_kernel": ("semantic-kernel",),
+    "beeai_framework": ("beeai-framework",),
+    "browser_use": ("browser-use",),
+    "mcp_agent": ("mcp-agent",),
+    "lazyllm": ("lazyllm",),
+    "swarm": ("swarm",),
+    "voltagent": ("@voltagent/core",),
+    "pi_agent_core": (
+        "@earendil-works/pi-agent-core",
+        "@mariozechner/pi-agent-core",
+        "@mariozechner/pi-coding-agent",
+    ),
+    "custom_loop": (
+        "openai",
+        "anthropic",
+        "@anthropic-ai/sdk",
+        "google-genai",
+        "@google/genai",
+        "litellm",
+        "groq",
+        "mistralai",
+        "together",
+    ),
+}
+
+_SUPERCEDES: dict[str, frozenset[str]] = {
+    "livekit": frozenset(
+        {
+            "langgraph",
+            "langchain",
+            "deepagents",
+            "openai_agents",
+            "claude_agent_sdk",
+            "anthropic_sdk",
+            "vercel_ai",
+            "custom_loop",
+        }
+    ),
+    "pipecat": frozenset(
+        {
+            "langgraph",
+            "langchain",
+            "deepagents",
+            "openai_agents",
+            "claude_agent_sdk",
+            "anthropic_sdk",
+            "custom_loop",
+        }
+    ),
+    "vapi": frozenset({"langchain", "vercel_ai", "anthropic_sdk", "custom_loop"}),
+    "retell": frozenset({"langchain", "vercel_ai", "anthropic_sdk", "custom_loop"}),
+    "crewai": frozenset({"langgraph", "langchain", "openai_agents", "custom_loop"}),
+    "deepagents": frozenset({"langgraph", "langchain", "custom_loop"}),
+    "langgraph": frozenset({"langchain", "custom_loop"}),
+    "mastra": frozenset({"vercel_ai", "langchain", "custom_loop"}),
+    "omega": frozenset({"vercel_ai", "langchain", "custom_loop"}),
+    "llamaindex": frozenset({"vercel_ai", "langchain", "custom_loop"}),
+    "llama_index": frozenset({"vercel_ai", "langchain", "custom_loop"}),
+    "google_adk": frozenset({"langchain", "custom_loop"}),
+    "pydantic_ai": frozenset({"langchain", "custom_loop"}),
+    "openai_agents": frozenset({"langchain", "custom_loop"}),
+    "autogen": frozenset({"langchain", "custom_loop"}),
+    "claude_agent_sdk": frozenset({"langchain", "custom_loop"}),
+    "anthropic_sdk": frozenset({"custom_loop"}),
+    "vercel_ai": frozenset({"custom_loop"}),
+    "langchain": frozenset({"custom_loop"}),
+}
+
+_CANONICAL_16 = frozenset(
+    {
+        "langchain",
+        "langgraph",
+        "crewai",
+        "autogen",
+        "openai_agents",
+        "anthropic_sdk",
+        "llamaindex",
+        "pydantic_ai",
+        "google_adk",
+        "vercel_ai",
+        "mastra",
+        "livekit",
+        "pipecat",
+        "vapi",
+        "retell",
+        "custom_loop",
+    }
+)
+
+_SPECIFICITY_ORDER: tuple[str, ...] = (
+    "livekit",
+    "pipecat",
+    "vapi",
+    "retell",
+    "mastra",
+    "omega",
+    "crewai",
+    "google_adk",
+    "pydantic_ai",
+    "autogen",
+    "llamaindex",
+    "llama_index",
+    "openai_agents",
+    "deepagents",
+    "langgraph",
+    "claude_agent_sdk",
+    "anthropic_sdk",
+    "vercel_ai",
+    "langchain",
+    "agno",
+    "strands",
+    "smolagents",
+    "dspy",
+    "semantic_kernel",
+    "haystack",
+    "beeai_framework",
+    "browser_use",
+    "mcp_agent",
+    "lazyllm",
+    "swarm",
+    "voltagent",
+    "pi_agent_core",
+    "custom_loop",
+)
+
+_CLEAN_VERSION_RE = re.compile(
+    r"(\d+(?:\.\d+)*(?:(?:a|b|rc|\.post|\.dev|-[A-Za-z0-9.]+)\d*)?)"
+)
+_REQ_LINE_RE = re.compile(
+    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*([=<>!~^]+[^;#\s]+)?"
+)
+
+
+def _clean_version_str(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or text in ("*", "latest", "workspace:*", "workspace:^"):
+        return None
+    m = _CLEAN_VERSION_RE.search(text)
+    if not m:
+        return None
+    val = m.group(1)
+    return val if len(val) <= _VERSION_MAX else None
+
+
+def _norm_pkg_key(name: str) -> str:
+    s = name.strip().lower()
+    if s.startswith("@"):
+        return s
+    return _normalised(s)
+
+
+def _parse_pep508(spec: str) -> tuple[str, str | None] | None:
+    text = spec.strip()
+    if not text or text.startswith(("#", "-", "git+", "http://", "https://")):
+        return None
+    try:
+        from packaging.requirements import Requirement
+
+        req = Requirement(text)
+        ver = None
+        for sp in req.specifier:
+            if sp.operator in ("==", "===", "~=", ">=", ">"):
+                ver = _clean_version_str(sp.version)
+                if sp.operator in ("==", "==="):
+                    break
+        return _norm_pkg_key(req.name), ver
+    except (ImportError, ValueError):
+        m = _REQ_LINE_RE.match(text)
+        if not m:
+            return None
+        return _norm_pkg_key(m.group(1)), _clean_version_str(m.group(2))
+
+
+def _read_py_manifests(
+    base: Path, out: dict[str, str | None], self_names: set[str]
+) -> None:
+    uv_lock = base / "uv.lock"
+    if tomllib is not None and uv_lock.is_file() and not uv_lock.is_symlink():
+        try:
+            doc = tomllib.loads(
+                _read_file(os.fspath(uv_lock), 2 * 1024 * 1024).decode(
+                    "utf-8-sig", errors="ignore"
+                )
+            )
+            pkgs = doc.get("package") if isinstance(doc, dict) else None
+            if isinstance(pkgs, list):
+                for pkg in pkgs:
+                    if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+                        k = _norm_pkg_key(pkg["name"])
+                        v = _clean_version_str(pkg.get("version"))
+                        if v:
+                            out.setdefault(k, v)
+        except (OSError, ValueError, RecursionError):
+            pass
+
+    poetry_lock = base / "poetry.lock"
+    if tomllib is not None and poetry_lock.is_file() and not poetry_lock.is_symlink():
+        try:
+            doc = tomllib.loads(
+                _read_file(os.fspath(poetry_lock), 2 * 1024 * 1024).decode(
+                    "utf-8-sig", errors="ignore"
+                )
+            )
+            pkgs = doc.get("package") if isinstance(doc, dict) else None
+            if isinstance(pkgs, list):
+                for pkg in pkgs:
+                    if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+                        k = _norm_pkg_key(pkg["name"])
+                        v = _clean_version_str(pkg.get("version"))
+                        if v:
+                            out.setdefault(k, v)
+        except (OSError, ValueError, RecursionError):
+            pass
+
+    pyproject = base / "pyproject.toml"
+    if tomllib is not None and pyproject.is_file() and not pyproject.is_symlink():
+        try:
+            doc = tomllib.loads(
+                _read_file(os.fspath(pyproject), 262_144).decode(
+                    "utf-8-sig", errors="ignore"
+                )
+            )
+            proj = doc.get("project") if isinstance(doc, dict) else None
+            if isinstance(proj, dict):
+                if isinstance(proj.get("name"), str):
+                    self_names.add(_norm_pkg_key(proj["name"]))
+                dep_lists: list[Any] = [proj.get("dependencies") or []]
+                opt = proj.get("optional-dependencies")
+                if isinstance(opt, dict):
+                    dep_lists.extend(opt.values())
+                for dlist in dep_lists:
+                    if isinstance(dlist, list):
+                        for item in dlist:
+                            if isinstance(item, str):
+                                parsed = _parse_pep508(item)
+                                if parsed:
+                                    k, v = parsed
+                                    if k not in out or (
+                                        out[k] is None and v is not None
+                                    ):
+                                        out[k] = v
+            groups = doc.get("dependency-groups") if isinstance(doc, dict) else None
+            if isinstance(groups, dict):
+                for dlist in groups.values():
+                    if isinstance(dlist, list):
+                        for item in dlist:
+                            if isinstance(item, str):
+                                parsed = _parse_pep508(item)
+                                if parsed:
+                                    k, v = parsed
+                                    if k not in out or (
+                                        out[k] is None and v is not None
+                                    ):
+                                        out[k] = v
+            tool_tbl = doc.get("tool") if isinstance(doc, dict) else None
+            poetry = tool_tbl.get("poetry") if isinstance(tool_tbl, dict) else None
+            if isinstance(poetry, dict):
+                if isinstance(poetry.get("name"), str):
+                    self_names.add(_norm_pkg_key(poetry["name"]))
+                pdeps = poetry.get("dependencies")
+                if isinstance(pdeps, dict):
+                    for pk, pv in pdeps.items():
+                        k = _norm_pkg_key(str(pk))
+                        ver = _clean_version_str(
+                            pv
+                            if isinstance(pv, str)
+                            else (pv.get("version") if isinstance(pv, dict) else None)
+                        )
+                        if k not in out or (out[k] is None and ver is not None):
+                            out[k] = ver
+        except (OSError, ValueError, RecursionError):
+            pass
+
+    for req_name in (
+        "requirements.txt",
+        "requirements-prod.txt",
+        "requirements/base.txt",
+    ):
+        req_path = base / req_name
+        if not req_path.is_file() or req_path.is_symlink():
+            continue
+        try:
+            raw = _read_file(os.fspath(req_path), 262_144).decode(
+                "utf-8-sig", errors="ignore"
+            )
+        except OSError:
+            continue
+        for line in raw.splitlines():
+            parsed = _parse_pep508(line)
+            if parsed:
+                k, v = parsed
+                if k not in out or (out[k] is None and v is not None):
+                    out[k] = v
+
+
+def _read_js_manifests(
+    base: Path, out: dict[str, str | None], self_names: set[str]
+) -> None:
+    pkg_lock = base / "package-lock.json"
+    if pkg_lock.is_file() and not pkg_lock.is_symlink():
+        try:
+            doc = json.loads(
+                _read_file(os.fspath(pkg_lock), 2 * 1024 * 1024).decode(
+                    "utf-8", errors="ignore"
+                )
+            )
+            if isinstance(doc, dict):
+                packages = doc.get("packages")
+                if isinstance(packages, dict):
+                    for pkey, pval in packages.items():
+                        if not isinstance(pkey, str) or not isinstance(pval, dict):
+                            continue
+                        if "node_modules/" in pkey:
+                            pname = pkey.rsplit("node_modules/", 1)[-1].lower()
+                            v = _clean_version_str(pval.get("version"))
+                            if pname and v:
+                                out.setdefault(pname, v)
+                deps = doc.get("dependencies")
+                if isinstance(deps, dict):
+                    for pname, pval in deps.items():
+                        if isinstance(pval, dict):
+                            v = _clean_version_str(pval.get("version"))
+                            if v:
+                                out.setdefault(str(pname).lower(), v)
+        except (OSError, ValueError, RecursionError):
+            pass
+
+    pnpm_lock = base / "pnpm-lock.yaml"
+    if pnpm_lock.is_file() and not pnpm_lock.is_symlink():
+        try:
+            raw = _read_file(os.fspath(pnpm_lock), 2 * 1024 * 1024).decode(
+                "utf-8", errors="ignore"
+            )
+            for m in re.finditer(
+                r"^\s{2,4}['\"]?((?:@[a-z0-9._-]+/)?[a-z0-9._-]+)@(\d+\.\d+[^'\":\s(]*)",
+                raw,
+                re.MULTILINE,
+            ):
+                pname = m.group(1).lower()
+                v = _clean_version_str(m.group(2))
+                if v:
+                    out.setdefault(pname, v)
+        except OSError:
+            pass
+
+    yarn_lock = base / "yarn.lock"
+    if yarn_lock.is_file() and not yarn_lock.is_symlink():
+        try:
+            raw = _read_file(os.fspath(yarn_lock), 2 * 1024 * 1024).decode(
+                "utf-8", errors="ignore"
+            )
+            for m in re.finditer(
+                r"^['\"]?((?:@[a-z0-9._-]+/)?[a-z0-9._-]+)@[^:\n]+:\s*\n\s+version\s+['\"]?([^'\"\s]+)",
+                raw,
+                re.MULTILINE,
+            ):
+                pname = m.group(1).lower()
+                v = _clean_version_str(m.group(2))
+                if v:
+                    out.setdefault(pname, v)
+        except OSError:
+            pass
+
+    bun_lock = base / "bun.lock"
+    if bun_lock.is_file() and not bun_lock.is_symlink():
+        try:
+            raw = _read_file(os.fspath(bun_lock), 2 * 1024 * 1024).decode(
+                "utf-8", errors="ignore"
+            )
+            for m in re.finditer(
+                r'"((?:@[a-z0-9._-]+/)?[a-z0-9._-]+)@(\d+\.\d+[^"\s,)]*)"', raw
+            ):
+                pname = m.group(1).lower()
+                v = _clean_version_str(m.group(2))
+                if v:
+                    out.setdefault(pname, v)
+        except OSError:
+            pass
+
+    pkg_json = base / "package.json"
+    if pkg_json.is_file() and not pkg_json.is_symlink():
+        try:
+            doc = json.loads(
+                _read_file(os.fspath(pkg_json), 262_144).decode(
+                    "utf-8", errors="ignore"
+                )
+            )
+            if isinstance(doc, dict):
+                pname = str(doc.get("name") or "").strip().lower()
+                if pname:
+                    self_names.add(pname)
+                for sec in (
+                    "dependencies",
+                    "devDependencies",
+                    "peerDependencies",
+                    "optionalDependencies",
+                ):
+                    block = doc.get(sec)
+                    if isinstance(block, dict):
+                        for dk, dv in block.items():
+                            k = str(dk).strip().lower()
+                            v = _clean_version_str(dv if isinstance(dv, str) else None)
+                            if k not in out or (out[k] is None and v is not None):
+                                out[k] = v
+        except (OSError, ValueError, RecursionError):
+            pass
+
+
+def read_manifest_packages(
+    folder: Path, repo_root: Path | None = None
+) -> tuple[dict[str, str | None], set[str]]:
+    packages: dict[str, str | None] = {}
+    self_names: set[str] = set()
+    bases: list[Path] = []
+    cur = Path(folder)
+    top: Path | None = None
+    if repo_root is not None:
+        root_path = Path(repo_root)
+        if root_path.is_symlink():
+            return packages, self_names
+        try:
+            top = root_path.resolve()
+        except OSError:
+            return packages, self_names
+    if cur.is_symlink():
+        return packages, self_names
+    try:
+        folder_res = cur.resolve()
+    except OSError:
+        return packages, self_names
+    boundary = top if top is not None else folder_res
+    if not folder_res.is_relative_to(boundary):
+        return packages, self_names
+    seen_resolved: set[Path] = set()
+    while True:
+        if cur.is_symlink():
+            break
+        try:
+            cur_res = cur.resolve()
+        except OSError:
+            break
+        if not cur_res.is_relative_to(boundary):
+            break
+        if cur_res not in seen_resolved:
+            seen_resolved.add(cur_res)
+            bases.append(cur)
+        if top is None or cur_res == top or cur.parent == cur:
+            break
+        cur = cur.parent
+    if top is not None and top not in seen_resolved:
+        seen_resolved.add(top)
+        bases.append(top)
+    for child_name in (
+        "backend",
+        "server",
+        "agent",
+        "agents",
+        "app",
+        "api",
+        "python",
+        "requirements",
+        "apps",
+        "packages",
+    ):
+        sub = Path(folder) / child_name
+        if sub.is_symlink() or not sub.is_dir():
+            continue
+        try:
+            sub_res = sub.resolve()
+        except OSError:
+            continue
+        if not sub_res.is_relative_to(boundary):
+            continue
+        if child_name in ("apps", "packages"):
+            try:
+                with os.scandir(sub) as entries:
+                    children = sorted(entries, key=lambda e: e.name)[:8]
+                for entry in children:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    ep = Path(entry.path)
+                    try:
+                        ep_res = ep.resolve()
+                    except OSError:
+                        continue
+                    if ep_res.is_relative_to(boundary) and ep_res not in seen_resolved:
+                        seen_resolved.add(ep_res)
+                        bases.append(ep)
+            except OSError:
+                pass
+        elif sub_res not in seen_resolved:
+            seen_resolved.add(sub_res)
+            bases.append(sub)
+    for base in bases:
+        if base.is_dir() and not base.is_symlink():
+            _read_py_manifests(base, packages, self_names)
+            _read_js_manifests(base, packages, self_names)
+    return packages, self_names
+
+
+def extract_framework_version(
+    framework: str,
+    folder: Path | None,
+    repo_root: Path | None = None,
+    package_dir: Path | None = None,
+    manifest_packages: dict[str, str | None] | None = None,
+) -> str | None:
+    row = _ROW_BY_FRAMEWORK.get(framework)
+    if row is not None and package_dir is not None:
+        v = _read_version(row, package_dir)
+        if v:
+            return v
+    if manifest_packages is None and folder is not None:
+        manifest_packages, _ = read_manifest_packages(folder, repo_root)
+    if not manifest_packages:
+        return None
+    pkg_names = _FRAMEWORK_PACKAGES.get(framework, ())
+    if not pkg_names and row is not None:
+        pkg_names = row.packages
+    for pkg in pkg_names:
+        key = _norm_pkg_key(pkg)
+        ver = manifest_packages.get(key)
+        if ver:
+            return ver
+    return None
 
 
 def _package_folders(folder: Path, repo_root: Path | None) -> list[Path]:
@@ -1232,7 +2015,7 @@ def _declares_llama_index(bases: Iterable[Path | str | None]) -> bool:
 
 
 def _bare_workflows(roots: set[str]) -> bool:
-    return "workflows" in roots and "llama_index" not in roots
+    return "workflows" in roots and not ({"llama_index", "llama_agents"} & roots)
 
 
 def _workflows_rule(
@@ -1311,7 +2094,8 @@ def folder_findings(
             )
             here = "/".join(relative)
             listed += sum(
-                _folder_bytes(top, f"{here}/{name}" if here else name) for name in directories
+                _folder_bytes(top, f"{here}/{name}" if here else name)
+                for name in directories
             )
             if listed > _MAX_FOLDER_BYTES:
                 # Before this folder's files, so os.walk takes none of its folders on.
@@ -1358,6 +2142,91 @@ def folder_findings(
     )
 
 
+def _apply_supercedes(candidates: set[str]) -> set[str]:
+    remaining = set(candidates)
+    for winner in list(candidates):
+        norm = winner.removeprefix("other:")
+        dropped = _SUPERCEDES.get(winner) or _SUPERCEDES.get(norm)
+        if dropped:
+            remaining = {
+                cand
+                for cand in remaining
+                if cand == winner
+                or (
+                    cand not in dropped
+                    and cand.removeprefix("other:") not in dropped
+                )
+            }
+    return remaining if remaining else set(candidates)
+
+
+def _specificity_rank(fw: str) -> int:
+    norm = fw.removeprefix("other:")
+    try:
+        return _SPECIFICITY_ORDER.index(norm)
+    except ValueError:
+        return len(_SPECIFICITY_ORDER)
+
+
+def _rank_frameworks(
+    candidates: set[str],
+    counts: Counter[str],
+    entry_fws: set[str] | None = None,
+    manifest_fws: set[str] | None = None,
+) -> list[str]:
+    if not candidates:
+        return []
+    reduced = _apply_supercedes(candidates)
+    ef = entry_fws or set()
+    mf = manifest_fws or set()
+
+    def sort_key(fw: str) -> tuple[int, int, int, int, str]:
+        return (
+            0 if fw in ef else 1,
+            0 if fw in mf else 1,
+            -counts.get(fw, 0),
+            _specificity_rank(fw),
+            fw,
+        )
+
+    ordered = sorted(reduced, key=sort_key)
+    extras = sorted(candidates - reduced, key=sort_key)
+    return ordered + extras
+
+
+def canonicalize_framework(raw: str) -> tuple[str, str | None]:
+    if not raw or raw in ("none", "unknown"):
+        return raw or "none", None
+    if raw.startswith("other:"):
+        lbl = raw.split(":", 1)[1]
+        if lbl in _CANONICAL_16:
+            return lbl, None
+        return "other", lbl
+    if raw == "claude_agent_sdk":
+        return "anthropic_sdk", None
+    if raw == "llama_index":
+        return "llamaindex", None
+    if raw == "deepagents":
+        return "langgraph", None
+    if raw in _CANONICAL_16:
+        return raw, None
+    return "other", raw
+
+
+def _legacy_framework_pair(raw: str) -> tuple[str, str | None]:
+    if raw.startswith("other:"):
+        return "other", raw.split(":", 1)[1]
+    if raw == "anthropic_sdk":
+        return "claude_agent_sdk", None
+    if raw == "llamaindex":
+        return "other", "llama_index"
+    if raw in _NAMED_FRAMEWORKS:
+        return raw, None
+    if raw in ("none", "unknown"):
+        return raw, None
+    return "other", raw
+
+
 def _decide(found: FolderFindings) -> tuple[str, str | None, bool]:
     """The result word, the framework whose row it was read from, and whether multiple
     frameworks conflicted."""
@@ -1365,10 +2234,8 @@ def _decide(found: FolderFindings) -> tuple[str, str | None, bool]:
         return "unknown", None, False
     builds = {f.framework for f in found.findings if f.strength in ("builds", "invokes")}
     named = builds & _NAMED_FRAMEWORKS
-    # A voice agent often drives a LangChain graph inside: the voice side is the agent.
     if len(named & {"livekit", "pipecat"}) == 1:
         named -= {"langchain", "langgraph", "deepagents"}
-    # Each is built on the next, so the higher one is what was chosen.
     if "deepagents" in named:
         named -= {"langgraph", "langchain"}
     if "langgraph" in named:
@@ -1417,6 +2284,263 @@ def _decide_js(found: FolderFindings) -> tuple[str, str | None, bool]:
     if labels:
         return "unknown", None, True
     return "unknown", None, False
+
+
+def _declarative_frameworks(folder: Path) -> set[str]:
+    found: set[str] = set()
+    if (folder / "langgraph.json").is_file():
+        found.add("langgraph")
+    if (folder / "root_agent.yaml").is_file():
+        found.add("google_adk")
+    if (folder / "config" / "agents.yaml").is_file() and (
+        folder / "config" / "tasks.yaml"
+    ).is_file():
+        found.add("crewai")
+    return found
+
+
+def _manifest_frameworks(
+    manifest_packages: dict[str, str | None], self_names: set[str]
+) -> set[str]:
+    matched: set[str] = set()
+    for fw, pkgs in _FRAMEWORK_PACKAGES.items():
+        if fw == "custom_loop":
+            continue
+        for pkg in pkgs:
+            k = _norm_pkg_key(pkg)
+            if k in manifest_packages and k not in self_names:
+                matched.add(fw)
+                break
+    return matched
+
+
+def detect_framework_rich(
+    folder: Path | None,
+    *,
+    repo_root: Path | None = None,
+    package_dir: Path | None = None,
+    entrypoints: Iterable[str] = (),
+    entry_builds: Iterable[str] = (),
+    provider_hints: Iterable[str] = (),
+    agent_found: bool = True,
+    skip_ts_rescan: bool = False,
+    ts_builds: dict[str, list[tuple[str, int]]] | None = None,
+    skip_py_rescan: bool = False,
+    py_builds: dict[str, list[tuple[str, int]]] | None = None,
+    precomputed_findings: FolderFindings | None = None,
+    precomputed_manifests: tuple[dict[str, str | None], set[str]] | None = None,
+) -> dict[str, Any]:
+    if not agent_found or folder is None or not Path(folder).is_dir():
+        return {
+            "framework": "none",
+            "framework_version": None,
+            "framework_label": None,
+            "secondary_frameworks": [],
+            "legacy": {"name": "none", "version": None, "label": None},
+            "evidence": [],
+            "confidence": "high" if not agent_found else "low",
+        }
+    target = Path(folder)
+    if precomputed_manifests is not None:
+        manifest_packages, self_names = precomputed_manifests
+    else:
+        manifest_packages, self_names = read_manifest_packages(target, repo_root)
+    manifest_fws = _manifest_frameworks(manifest_packages, self_names)
+    if precomputed_findings is not None:
+        found = precomputed_findings
+    elif skip_py_rescan:
+        found = FolderFindings((), frozenset(), False)
+    else:
+        found = folder_findings(target, repo_root=repo_root, package_dir=package_dir)
+    resolved_ts_builds = (
+        ts_builds
+        if ts_builds is not None
+        else ({} if skip_ts_rescan else scan_ts_folder_frameworks(target))
+    )
+    resolved_py_builds = py_builds or {}
+    decl_fws = _declarative_frameworks(target)
+
+    ep_set = {str(e).strip().lstrip("./") for e in entrypoints if str(e).strip()}
+    counts: Counter[str] = Counter()
+    entry_fws: set[str] = set()
+    evidence: list[dict[str, Any]] = []
+
+    for b in entry_builds:
+        if b:
+            counts[b] += 2
+            entry_fws.add(b)
+
+    _helper_dirs = frozenset(
+        {
+            "llm_clients",
+            "providers",
+            "llm_providers",
+            "adapters",
+            "integrations",
+            "instrumentation",
+        }
+    )
+
+    def _is_helper_rel(rel_path: str) -> bool:
+        return any(part.lower() in _helper_dirs for part in rel_path.split("/")[:-1])
+
+    build_findings = [
+        f
+        for f in (*found.findings, *found.js_findings)
+        if f.strength in ("builds", "invokes")
+    ]
+    non_helper_builds = [f for f in build_findings if not _is_helper_rel(f.file)]
+    active_findings = non_helper_builds if non_helper_builds else build_findings
+
+    for f in active_findings:
+        counts[f.framework] += 1
+        if f.file in ep_set or any(
+            ep.endswith("/" + f.file) or f.file.endswith("/" + ep) for ep in ep_set
+        ):
+            entry_fws.add(f.framework)
+            counts[f.framework] += 2
+        if len(evidence) < 8:
+            evidence.append(
+                {
+                    "file": f.file,
+                    "line": f.line,
+                    "framework": f.framework,
+                    "strength": f.strength,
+                }
+            )
+
+    for fw, locs in resolved_py_builds.items():
+        for rel, line in locs:
+            if _is_helper_rel(rel):
+                continue
+            counts[fw] += 1
+            if rel in ep_set or any(
+                ep.endswith("/" + rel) or rel.endswith("/" + ep) for ep in ep_set
+            ):
+                entry_fws.add(fw)
+                counts[fw] += 2
+            if len(evidence) < 8:
+                evidence.append(
+                    {"file": rel, "line": line, "framework": fw, "strength": "builds"}
+                )
+
+    for fw, locs in resolved_ts_builds.items():
+        for rel, line in locs:
+            counts[fw] += 1
+            if rel in ep_set or any(
+                ep.endswith("/" + rel) or rel.endswith("/" + ep) for ep in ep_set
+            ):
+                entry_fws.add(fw)
+                counts[fw] += 2
+            if len(evidence) < 8:
+                evidence.append(
+                    {"file": rel, "line": line, "framework": fw, "strength": "builds"}
+                )
+
+    for dfw in decl_fws:
+        counts[dfw] += 1
+        entry_fws.add(dfw)
+
+    if not counts:
+        for f in found.findings:
+            if f.strength in ("model", "import"):
+                counts[f.framework] += 1
+                if f.file in ep_set:
+                    entry_fws.add(f.framework)
+
+    candidates = set(counts)
+    if not candidates:
+        manifest_non_generic = {
+            fw
+            for fw in manifest_fws
+            if fw not in ("langchain", "claude_agent_sdk", "anthropic_sdk")
+        }
+        if manifest_non_generic:
+            candidates = manifest_non_generic
+            for fw in candidates:
+                counts[fw] = 1
+
+    if not candidates:
+        provs = {p.lower() for p in provider_hints if p}
+        has_anthropic_pkg = any(
+            k in manifest_packages and k not in self_names
+            for k in (
+                "anthropic",
+                "@anthropic-ai/sdk",
+                "claude-agent-sdk",
+                "@anthropic-ai/claude-agent-sdk",
+            )
+        )
+        has_other_llm_pkg = any(
+            k in manifest_packages and k not in self_names
+            for k in (
+                "openai",
+                "google-genai",
+                "@google/genai",
+                "google-generativeai",
+                "groq",
+                "mistralai",
+                "litellm",
+                "together",
+            )
+        )
+        if ("anthropic" in provs and len(provs - {"anthropic"}) == 0) or (
+            not provs and has_anthropic_pkg and not has_other_llm_pkg
+        ):
+            primary_raw = "anthropic_sdk"
+            confidence = "medium"
+        else:
+            primary_raw = "custom_loop"
+            confidence = (
+                "medium" if provs or has_other_llm_pkg or has_anthropic_pkg else "low"
+            )
+        canon, lbl = canonicalize_framework(primary_raw)
+        version = extract_framework_version(
+            canon, target, repo_root, package_dir, manifest_packages
+        )
+        leg_name, leg_lbl = _legacy_framework_pair(primary_raw)
+        return {
+            "framework": canon,
+            "framework_version": version,
+            "framework_label": lbl,
+            "secondary_frameworks": [],
+            "legacy": {"name": leg_name, "version": version, "label": leg_lbl},
+            "evidence": evidence,
+            "confidence": confidence,
+        }
+
+    ranked = _rank_frameworks(candidates, counts, entry_fws, manifest_fws)
+    primary_raw = ranked[0]
+    canon, lbl = canonicalize_framework(primary_raw)
+    secondary: list[str] = []
+    for raw_sec in ranked[1:]:
+        sec_c, sec_lbl = canonicalize_framework(raw_sec)
+        sec_tag = sec_lbl if sec_c == "other" and sec_lbl else sec_c
+        if sec_tag != canon and sec_tag not in secondary:
+            secondary.append(sec_tag)
+    if primary_raw == "deepagents" and "deepagents" not in secondary:
+        secondary.insert(0, "deepagents")
+
+    version = extract_framework_version(
+        lbl if canon == "other" and lbl else canon,
+        target,
+        repo_root,
+        package_dir,
+        manifest_packages,
+    )
+    leg_name, leg_lbl = _legacy_framework_pair(primary_raw)
+    confidence = (
+        "high" if primary_raw in entry_fws or counts[primary_raw] >= 2 else "medium"
+    )
+    return {
+        "framework": canon,
+        "framework_version": version,
+        "framework_label": lbl,
+        "secondary_frameworks": secondary,
+        "legacy": {"name": leg_name, "version": version, "label": leg_lbl},
+        "evidence": evidence,
+        "confidence": confidence,
+    }
 
 
 def _version_from_metadata(dist_info: str) -> str | None:
@@ -1614,7 +2738,11 @@ def _contract_workdir(
 
 
 def named_framework_folder(
-    source: Path, bundle_dir: Path, subfolder: str | None, *, contract_text: str | None = None
+    source: Path,
+    bundle_dir: Path,
+    subfolder: str | None,
+    *,
+    contract_text: str | None = None,
 ) -> Path | None:
     """The folder the job names, else the sealed contract's own; ``None`` when neither does.
 

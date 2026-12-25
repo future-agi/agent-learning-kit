@@ -18,9 +18,11 @@ import copy
 import json
 import logging
 import random
+import shutil
+import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -49,12 +51,14 @@ from .run.grade import (
 )
 from .scenario import Scenario
 from .scenario_source import _CompiledScenario
+from .surface_artifacts import SurfaceArtifacts, capture_document
 from .terminal_verdict import Decision, Status, decide, reward_for
 from .visual_evidence import (
     RLDS_SCHEMA_VERSION,
     ContentAddressedTrajectoryWriter,
     export_rlds_jsonl,  # noqa: F401
     export_rlds_parquet,  # noqa: F401
+    hamming_distance,
     perceptually_changed,
 )
 from .world_door import (
@@ -64,6 +68,109 @@ from .world_door import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+def load_surface_reference_png(
+    scenarios_roots: Path | Sequence[Path],
+    reference_image: str | None,
+    candidate_keys: Sequence[str | None],
+    *,
+    max_bytes: int | None = None,
+    fail_open: bool = False,
+) -> bytes | None:
+    """Read an optional plain-filename ``surface_task.reference_image`` from a scenario folder.
+
+    Tries direct folder matches first, then scans ``*/scenario.json`` for slugged scenario
+    folders whose ``scenario_key`` or ``task_id`` matches ``candidate_keys``.
+
+    Distinguishes "not declared / not found" (returns ``None``) from "declared file exists
+    but cannot be read or exceeds ``max_bytes``": when ``fail_open=True``, logs a warning
+    and returns ``None``; when ``fail_open=False``, raises ``OSError``.
+    """
+    if not isinstance(reference_image, str):
+        return None
+    cleaned = reference_image.strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or any(ch in cleaned for ch in ("/", "\\", "\0"))
+    ):
+        return None
+
+    roots = (
+        (scenarios_roots,)
+        if isinstance(scenarios_roots, Path)
+        else tuple(scenarios_roots)
+    )
+    keys = [k.strip() for k in candidate_keys if isinstance(k, str) and k.strip()]
+    key_set = set(keys)
+
+    def _try_read_from_folder(base_resolved: Path, folder: Path) -> tuple[bool, bytes | None]:
+        folder_resolved = folder.resolve()
+        try:
+            folder_resolved.relative_to(base_resolved)
+        except ValueError:
+            return False, None
+        target = (folder_resolved / cleaned).resolve()
+        try:
+            target.relative_to(folder_resolved)
+        except ValueError:
+            return False, None
+        if not target.is_file():
+            return False, None
+        try:
+            if max_bytes is not None:
+                with target.open("rb") as fh:
+                    data = fh.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    msg = (
+                        f"reference_image {cleaned!r} exceeds max_bytes "
+                        f"(>{max_bytes})"
+                    )
+                    if fail_open:
+                        logger.warning("%s; skipping", msg)
+                        return True, None
+                    raise OSError(msg)
+                return True, data
+            return True, target.read_bytes()
+        except OSError:
+            if fail_open:
+                logger.warning(
+                    "failed reading reference_image %s; skipping",
+                    target,
+                    exc_info=True,
+                )
+                return True, None
+            raise
+
+    for raw_base in roots:
+        base = Path(raw_base)
+        if not base.is_dir():
+            continue
+        base_resolved = base.resolve()
+        for key in keys:
+            found, data = _try_read_from_folder(base_resolved, base / key)
+            if found:
+                return data
+        if key_set:
+            for doc_path in sorted(base.glob("*/scenario.json")):
+                try:
+                    body = json.loads(doc_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(body, dict):
+                    continue
+                doc_key = body.get("scenario_key")
+                doc_task_id = body.get("task_id")
+                if (isinstance(doc_key, str) and doc_key.strip() in key_set) or (
+                    isinstance(doc_task_id, str) and doc_task_id.strip() in key_set
+                ):
+                    found, data = _try_read_from_folder(base_resolved, doc_path.parent)
+                    if found:
+                        return data
+    return None
 
 
 def _run_coro(coro: Coroutine[Any, Any, Any]) -> Any:
@@ -136,17 +243,23 @@ def _scenario_prompt_of(scenario: _CompiledScenario | Scenario, task_id: str) ->
     )
 
 
+def _surface_task_attr(st: Any, name: str, default: Any = None) -> Any:
+    if st is None:
+        return default
+    if isinstance(st, Mapping):
+        val = st.get(name, default)
+    else:
+        val = getattr(st, name, default)
+    return default if val is None else val
+
+
 def _scenario_max_steps(scenario: _CompiledScenario | Scenario, default: int) -> int:
     st = getattr(scenario, "surface_task", None)
     if st is not None:
-        raw = (
-            st.get("max_steps")
-            if isinstance(st, Mapping)
-            else getattr(st, "max_steps", None)
-        )
+        raw = _surface_task_attr(st, "max_steps", None)
         if raw is not None:
-            return max(1, int(raw))
-    return max(1, int(default))
+            return max(1, min(1000, int(raw)))
+    return max(1, min(1000, int(default)))
 
 
 class CuaEpisode:
@@ -170,6 +283,7 @@ class CuaEpisode:
         max_steps: int = 30,
         seed: int | None = None,
         run_setup: bool = True,
+        reference_png: bytes | None = None,
     ) -> None:
         if mode not in ("browser", "desktop"):
             raise ValueError(f"mode must be 'browser' or 'desktop', got {mode!r}")
@@ -208,6 +322,22 @@ class CuaEpisode:
         self._max_steps = _scenario_max_steps(scenario, max_steps)
         self._seed = seed
         self._run_setup = bool(run_setup)
+        self._reference_png: bytes | None = (
+            bytes(reference_png) if reference_png else None
+        )
+        self._observation_mode: str = (
+            str(_surface_task_attr(self.surface_task, "observation", "full") or "full")
+            .strip()
+            .lower()
+        )
+        raw_doc_spec = _surface_task_attr(self.surface_task, "document", None)
+        self._document_spec: dict[str, Any] | None = (
+            dict(raw_doc_spec) if isinstance(raw_doc_spec, Mapping) else None
+        )
+        self._trajectory_dir: Path | None = (
+            Path(trajectory_dir) if trajectory_dir is not None else None
+        )
+        self._captured_artifacts: Any = None
         self.customer = None
         self.transcript = None
         self.tools: tuple[PublicTool, ...] = (
@@ -328,9 +458,15 @@ class CuaEpisode:
     ) -> tuple[
         tuple[dict[str, Any], ...], dict[str, Any], str | None, str | None, str | None
     ]:
+        screenshot_only = self._observation_mode == "screenshot"
         obs: dict[str, Any] = {}
         try:
-            obs = self._executor().observe()
+            obs = self._executor().observe(a11y_nodes=0 if screenshot_only else 250)
+        except TypeError:
+            try:
+                obs = self._executor().observe()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("CUA episode observe failed: %s", exc)
         except Exception as exc:  # noqa: BLE001
             logger.warning("CUA episode observe failed: %s", exc)
         png = bytes(obs.get("screenshot_png") or b"")
@@ -346,39 +482,42 @@ class CuaEpisode:
                 "height": int(viewport.get("height", 800)),
             },
         }
-        if obs.get("url"):
-            summary["url"] = str(obs["url"])
-        if obs.get("a11y_tree"):
-            a11y = list(obs["a11y_tree"])
-            summary["a11y_tree"] = a11y
-            summary["a11y_count"] = len(a11y)
-
-        browser = self._browser_session()
-        if browser is not None:
-            if "url" not in summary and callable(getattr(browser, "current_url", None)):
-                summary["url"] = str(browser.current_url() or "")
-            if callable(getattr(browser, "page_title", None)):
-                summary["title"] = browser.page_title()
-            if callable(getattr(browser, "dom_text", None)):
-                summary["dom_text"] = browser.dom_text(max_chars=4000)
-            if callable(getattr(browser, "interactive_elements", None)):
-                elements = browser.interactive_elements(max_elements=80)
-                summary["elements"] = elements
-                summary["elements_count"] = len(elements)
-        desktop = self._desktop_session()
-        if self.mode == "desktop" and desktop is not None:
-            if callable(getattr(desktop, "active_window", None)):
-                summary["active_window"] = desktop.active_window()
-            if callable(getattr(desktop, "windows", None)):
-                summary["windows"] = desktop.windows()
-            if "a11y_tree" not in summary and callable(
-                getattr(desktop, "accessibility_tree", None)
-            ):
-                a11y = list(desktop.accessibility_tree(max_nodes=80) or ())
+        if not screenshot_only:
+            if obs.get("url"):
+                summary["url"] = str(obs["url"])
+            if obs.get("a11y_tree"):
+                a11y = list(obs["a11y_tree"])
                 summary["a11y_tree"] = a11y
                 summary["a11y_count"] = len(a11y)
-            if callable(getattr(desktop, "workspace_files", None)):
-                summary["workspace_files"] = desktop.workspace_files()
+
+            browser = self._browser_session()
+            if browser is not None:
+                if "url" not in summary and callable(
+                    getattr(browser, "current_url", None)
+                ):
+                    summary["url"] = str(browser.current_url() or "")
+                if callable(getattr(browser, "page_title", None)):
+                    summary["title"] = browser.page_title()
+                if callable(getattr(browser, "dom_text", None)):
+                    summary["dom_text"] = browser.dom_text(max_chars=4000)
+                if callable(getattr(browser, "interactive_elements", None)):
+                    elements = browser.interactive_elements(max_elements=80)
+                    summary["elements"] = elements
+                    summary["elements_count"] = len(elements)
+            desktop = self._desktop_session()
+            if self.mode == "desktop" and desktop is not None:
+                if callable(getattr(desktop, "active_window", None)):
+                    summary["active_window"] = desktop.active_window()
+                if callable(getattr(desktop, "windows", None)):
+                    summary["windows"] = desktop.windows()
+                if "a11y_tree" not in summary and callable(
+                    getattr(desktop, "accessibility_tree", None)
+                ):
+                    a11y = list(desktop.accessibility_tree(max_nodes=80) or ())
+                    summary["a11y_tree"] = a11y
+                    summary["a11y_count"] = len(a11y)
+                if callable(getattr(desktop, "workspace_files", None)):
+                    summary["workspace_files"] = desktop.workspace_files()
 
         blocks: list[dict[str, Any]] = []
         if self._include_screenshot and png:
@@ -392,13 +531,22 @@ class CuaEpisode:
                 }
             )
         compact_obs = {k: v for k, v in summary.items() if k != "dom_text"}
-        if "dom_text" in summary:
+        if not screenshot_only and "dom_text" in summary:
             compact_obs["dom_text_excerpt"] = str(summary["dom_text"])[:1500]
         blocks.append({"type": "text", "text": json.dumps(compact_obs, default=str)})
         return tuple(blocks), summary, frame_ref, frame_sha, dhash
 
     def observe(self) -> PublicObservation:
         with self._lock:
+            blocks = self._last_blocks
+            if self._sequence == 0 and self._reference_png:
+                ref_block = {
+                    "type": "image",
+                    "mime_type": "image/png",
+                    "data": base64.b64encode(self._reference_png).decode("ascii"),
+                    "role": "reference",
+                }
+                blocks = (ref_block, *blocks)
             return PublicObservation(
                 episode_id=self.episode_id,
                 prompt=self.prompt,
@@ -407,7 +555,7 @@ class CuaEpisode:
                 sequence=self._sequence,
                 closed=self._closed,
                 end_reason=self._end_reason,
-                blocks=self._last_blocks,
+                blocks=blocks,
             )
 
     def _world_diff(
@@ -471,6 +619,10 @@ class CuaEpisode:
                     f"tool {tool!r} is not published by this CUA environment"
                 )
             args = dict(arguments or {})
+            if self._observation_mode == "screenshot" and args.get("selector"):
+                raise ToolNotPermitted(
+                    "selector arguments are not permitted in screenshot-only observation mode"
+                )
             if problem := argument_problem(self._tool_map[tool], args):
                 raise ToolNotPermitted(problem)
             if self._sequence >= self._max_steps:
@@ -514,9 +666,17 @@ class CuaEpisode:
             blocks, summary, frame_ref, frame_sha, dhash = (
                 self._capture_multimodal_observation()
             )
-            changed, vis_dist = perceptually_changed(
-                before_dhash, dhash, before_frame=before_ref, after_frame=frame_ref
-            )
+            if self._document_spec is not None:
+                changed = (
+                    before_ref != frame_ref
+                    if before_ref is not None and frame_ref is not None
+                    else None
+                )
+                vis_dist = hamming_distance(before_dhash, dhash)
+            else:
+                changed, vis_dist = perceptually_changed(
+                    before_dhash, dhash, before_frame=before_ref, after_frame=frame_ref
+                )
             self._timeline_steps.append(
                 {
                     "step": seq,
@@ -747,6 +907,27 @@ class CuaEpisode:
                 )
         return sub_goals
 
+    def _extract_reference_document(self) -> Mapping[str, Any] | None:
+        """Extract the server-side reference document from ``scenario.solution`` (never sent to trainers)."""
+        sol = getattr(self.scenario, "solution", None) or ()
+        for step in sol:
+            args = (
+                step.get("arguments")
+                if isinstance(step, Mapping)
+                else getattr(step, "arguments", None)
+            )
+            if isinstance(args, Mapping):
+                doc = args.get("document")
+                if isinstance(doc, Mapping):
+                    return doc
+        return None
+
+    @property
+    def captured_artifacts(self) -> SurfaceArtifacts | None:
+        """Server-side captured ``SurfaceArtifacts`` from ``grade()`` (never exposed on ``/trajectory``)."""
+        with self._lock:
+            return self._captured_artifacts
+
     def grade(self) -> Decision:
         """Compute authoritative terminal verdict via shared ``grade_surface`` + ``decide``."""
         with self._lock:
@@ -755,27 +936,56 @@ class CuaEpisode:
             world_diff = self._world_diff(world_state)
             sub_goals = self._run_scenario_sub_goals()
 
-            egress_log = (
-                self._egress_proxy.requests_log()
-                if self._egress_proxy is not None
-                and hasattr(self._egress_proxy, "requests_log")
-                else None
-            )
-            surface_grade = grade_surface(
-                self.surface_task,
-                browser=self._browser_session(),
-                desktop=self._desktop_session() if self.mode == "desktop" else None,
-                world=self.world,
-                world_diff=world_diff,
-                world_state=world_state,
-                egress_log=egress_log,
-                claimed_done=False,
-                state_passed=bool(sub_goals) and all(g.held is True for g in sub_goals),
-                timeline_steps=self._timeline_steps,
-                transcript="",
-                visual_evaluator=self._visual_evaluator,
-                pre_browser_snap=self._pre_dom_snap,
-            )
+            surface_artifacts: SurfaceArtifacts | None = None
+            reference_document: Mapping[str, Any] | None = None
+            ephemeral_artifacts_dir: Path | None = None
+            try:
+                if self._document_spec is not None:
+                    if self._trajectory_dir is not None:
+                        artifacts_dir = self._trajectory_dir / "artifacts"
+                    else:
+                        ephemeral_artifacts_dir = Path(
+                            tempfile.mkdtemp(prefix="alk-cua-artifacts-")
+                        )
+                        artifacts_dir = ephemeral_artifacts_dir
+                    surface_artifacts = capture_document(
+                        self._document_spec,
+                        world=self.world,
+                        browser=self._browser_session(),
+                        desktop=self._desktop_session()
+                        if self.mode == "desktop"
+                        else None,
+                        output=artifacts_dir,
+                    )
+                    self._captured_artifacts = surface_artifacts
+                    reference_document = self._extract_reference_document()
+
+                egress_log = (
+                    self._egress_proxy.requests_log()
+                    if self._egress_proxy is not None
+                    and hasattr(self._egress_proxy, "requests_log")
+                    else None
+                )
+                surface_grade = grade_surface(
+                    self.surface_task,
+                    browser=self._browser_session(),
+                    desktop=self._desktop_session() if self.mode == "desktop" else None,
+                    world=self.world,
+                    world_diff=world_diff,
+                    world_state=world_state,
+                    egress_log=egress_log,
+                    claimed_done=False,
+                    state_passed=bool(sub_goals) and all(g.held is True for g in sub_goals),
+                    timeline_steps=self._timeline_steps,
+                    transcript="",
+                    visual_evaluator=self._visual_evaluator,
+                    pre_browser_snap=self._pre_dom_snap,
+                    surface_artifacts=surface_artifacts,
+                    reference_document=reference_document,
+                )
+            finally:
+                if ephemeral_artifacts_dir is not None:
+                    shutil.rmtree(ephemeral_artifacts_dir, ignore_errors=True)
             self._last_guards = dict(surface_grade.guards)
 
             for ver in surface_grade.report.get("verifiers") or ():

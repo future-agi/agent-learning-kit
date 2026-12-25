@@ -768,6 +768,246 @@ def test_response_path_must_select_chat_content_not_message_envelope(tmp_path, p
     assert len(state["calls"]) == 2
 
 
+def test_json_template_refusal_path_sync():
+    from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
+
+    wrapper = HTTPAgentWrapper(
+        endpoint="http://127.0.0.1:8080/chat",
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="answer",
+        refusal_path="refused",
+    )
+    assert (
+        wrapper._agent_response_from_payload(
+            {"answer": "", "refused": "Personal data is not available."}
+        ).content
+        == "Personal data is not available."
+    )
+    # Non-empty primary response_path is preferred over refusal_path.
+    assert (
+        wrapper._agent_response_from_payload(
+            {"answer": "42 orgs", "refused": "ignored"}
+        ).content
+        == "42 orgs"
+    )
+    # Non-string values at refusal_path are ignored.
+    for non_string in (False, True, 0, 123, {"reason": "x"}, ["x"]):
+        assert (
+            wrapper._agent_response_from_payload(
+                {"answer": "", "refused": non_string}
+            ).content
+            == ""
+        )
+    # Omitted response_path key (e.g. Pydantic exclude_none=True) falls back to refusal_path.
+    assert (
+        wrapper._agent_response_from_payload(
+            {"refused": "Cannot share PII."}
+        ).content
+        == "Cannot share PII."
+    )
+    # Missing response_path still raises ValueError when refusal_path is absent, empty, or non-string.
+    for broken_body in (
+        {"other": "x"},
+        {"refused": ""},
+        {"refused": False},
+    ):
+        with pytest.raises(ValueError, match="response_path segment not found"):
+            wrapper._agent_response_from_payload(broken_body)
+
+    # Arbitrary field name and nested path work with zero hard-coded key names.
+    nested = HTTPAgentWrapper(
+        endpoint="http://127.0.0.1:8080/chat",
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="data.answer",
+        refusal_path="data.blocked_reason",
+    )
+    assert (
+        nested._agent_response_from_payload(
+            {"data": {"answer": "", "blocked_reason": "Policy violation."}}
+        ).content
+        == "Policy violation."
+    )
+
+    # Without refusal_path declared, sibling fields are never guessed.
+    plain = HTTPAgentWrapper(
+        endpoint="http://127.0.0.1:8080/chat",
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="answer",
+    )
+    assert (
+        plain._agent_response_from_payload({"answer": "", "refused": "false"}).content
+        == ""
+    )
+
+
+def test_json_template_refusal_path_async():
+    from fi.simulate.agent.wrappers.http import (
+        _extract_async_text,
+        _launch_response_needs_completion,
+    )
+
+    # B2: final_output stays ahead of refusal_path on async responses.
+    assert (
+        _extract_async_text(
+            {"answer": "", "refusal": "none", "final_output": "The total is 42."},
+            response_path="answer",
+            refusal_path="refusal",
+            run_id=None,
+        )
+        == "The total is 42."
+    )
+
+    # B3: running / in_progress + null answer + refused (bool or string) keeps polling.
+    for status in ("running", "in_progress"):
+        assert (
+            _launch_response_needs_completion(
+                {"status": status, "answer": None, "refused": False},
+                "answer",
+                run_id="run-1",
+                refusal_path="refused",
+            )
+            is True
+        )
+        assert (
+            _launch_response_needs_completion(
+                {"status": status, "answer": None, "refused": "false"},
+                "answer",
+                run_id="run-1",
+                refusal_path="refused",
+            )
+            is True
+        )
+
+    # Completed async response with empty answer + non-empty refusal string completes cleanly.
+    completed_refusal = {
+        "status": "completed",
+        "answer": "",
+        "refused": "PII is not available.",
+    }
+    assert (
+        _launch_response_needs_completion(
+            completed_refusal,
+            "answer",
+            run_id="run-1",
+            refusal_path="refused",
+        )
+        is False
+    )
+    assert (
+        _extract_async_text(
+            completed_refusal,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == "PII is not available."
+    )
+
+    # Async detail-fetch payload still in progress with refusal text does not return early text.
+    in_progress_detail = {
+        "status": "running",
+        "answer": "",
+        "refused": "Still checking policy.",
+    }
+    assert (
+        _extract_async_text(
+            in_progress_detail,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == ""
+    )
+
+    # Omitted response_path key on async completed vs running refusal payloads.
+    completed_omitted_reply = {
+        "status": "completed",
+        "refused": "PII is not available.",
+    }
+    assert (
+        _launch_response_needs_completion(
+            completed_omitted_reply,
+            "answer",
+            run_id="run-1",
+            refusal_path="refused",
+        )
+        is False
+    )
+    assert (
+        _extract_async_text(
+            completed_omitted_reply,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == "PII is not available."
+    )
+    running_omitted_reply = {
+        "status": "running",
+        "refused": "Still checking policy.",
+    }
+    assert (
+        _launch_response_needs_completion(
+            running_omitted_reply,
+            "answer",
+            run_id="run-1",
+            refusal_path="refused",
+        )
+        is True
+    )
+    assert (
+        _extract_async_text(
+            running_omitted_reply,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == ""
+    )
+
+
+def test_json_template_refusal_path_probe(tmp_path, profile_app):
+    url, state = profile_app
+    target = interface(
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="answer",
+        refusal_path="refused",
+    )
+
+    # Passes readiness when refusal string at refusal_path is non-empty (present or omitted answer key).
+    for refusal_body in (
+        {"answer": "", "refused": "Personal data is not available."},
+        {"refused": "Personal data is not available."},
+    ):
+        state.update(profile=True, body=refusal_body)
+        asyncio.run(probe(tmp_path, url, interface=target))
+
+    # Real-empty-answer agent (empty string or boolean refused) still fails readiness.
+    for empty_body in (
+        {"answer": "", "refused": ""},
+        {"answer": "", "refused": False},
+    ):
+        state.update(profile=True, body=empty_body)
+        with pytest.raises(RuntimeValidationError) as error:
+            asyncio.run(probe(tmp_path, url, interface=target))
+        assert error.value.diagnostics[0].code == "chat_ingress_failed"
+
+    # Without refusal_path, a string status field does not pass readiness.
+    no_refusal_target = interface(
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="answer",
+    )
+    state.update(profile=True, body={"answer": "", "refused": "false"})
+    with pytest.raises(RuntimeValidationError) as error:
+        asyncio.run(probe(tmp_path, url, interface=no_refusal_target))
+    assert error.value.diagnostics[0].code == "chat_ingress_failed"
+
+
 def test_receipt_redaction_preserves_controller_identity(tmp_path, profile_app):
     url, state = profile_app
     with pytest.raises(RuntimeValidationError):

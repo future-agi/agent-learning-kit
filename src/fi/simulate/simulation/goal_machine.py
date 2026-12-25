@@ -68,8 +68,7 @@ def _eval_predicate(check: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
 
 def _world_status_pass(world_status: Mapping[str, Any], name: str, *, condition_type: str) -> Optional[bool]:
     """Bind a world_invariant/world_success_condition check BY NAME against the
-    WorldContractEnvironment status the engine already holds in
-    ``environment_state['world_contract']`` (invariant_results/success_results).
+    WorldContractEnvironment's invariant_results/success_results.
     Returns the pass bool, or None if no such named condition is present."""
     key = "invariant_results" if condition_type == "world_invariant" else "success_results"
     results = world_status.get(key) or []
@@ -98,25 +97,29 @@ def _evaluate_rung(
     verification: Optional[VerificationSpec],
     rung: str,
     *,
-    environment_state: Mapping[str, Any],
-    world_status: Mapping[str, Any],
+    environment_state: Optional[Mapping[str, Any]],
+    world_status: Optional[Mapping[str, Any]],
     messages: Sequence[Mapping[str, Any]],
 ) -> Dict[str, Any]:
     """Evaluate all checks at ``rung``; resolve state_predicate / world_* checks.
     eval_template / keyword_fallback are rung-run/legacy and skipped here."""
+    if world_status is None:
+        world_status = (environment_state or {}).get("world_contract")
+    if not isinstance(world_status, Mapping):
+        world_status = {}
     states_reached: List[str] = []
     check_records: List[Dict[str, Any]] = []
     for raw in sorted(_checks_at_rung(verification, rung), key=lambda c: str(c.get("name") or "")):
         name = str(raw.get("name") or "")
         kind = str(raw.get("kind") or "state_predicate")
         if kind == "state_predicate":
-            passed: Optional[bool] = _eval_predicate(raw, environment_state)
+            passed = _eval_predicate(raw, environment_state) if environment_state is not None else None
         elif kind in ("world_invariant", "world_success_condition"):
             passed = _world_status_pass(world_status, name, condition_type=kind)
         else:
             # eval_template / keyword_fallback are not evaluated at turn/settle.
             continue
-        record = {"name": name, "kind": kind, "rung": rung, "passed": bool(passed)}
+        record = {"name": name, "kind": kind, "rung": rung, "passed": passed}
         check_records.append(record)
         if passed and name and name in (goal.states or []):
             states_reached.append(name)
@@ -125,10 +128,12 @@ def _evaluate_rung(
     success_state = goal.success_state
     failure_states = set(goal.failure_states or [])
     passed_names = {r["name"] for r in check_records if r["passed"]}
-    if success_state and success_state in passed_names:
-        stop = "goal_success"
-    elif failure_states & passed_names:
+    success = success_state and success_state in passed_names
+    failure = bool(failure_states & passed_names)
+    if failure and (rung == "settle" or not success):
         stop = "goal_failure"
+    elif success:
+        stop = "goal_success"
     return {"states_reached": states_reached, "stop": stop, "checks": check_records}
 
 
@@ -144,7 +149,7 @@ def evaluate_turn(
     return _evaluate_rung(
         goal, verification, "turn",
         environment_state=environment_state,
-        world_status=world_status or environment_state.get("world_contract") or {},
+        world_status=world_status,
         messages=messages or [],
     )
 
@@ -153,15 +158,15 @@ def evaluate_settle(
     goal: ScenarioGoal,
     verification: Optional[VerificationSpec],
     *,
-    environment_state: Mapping[str, Any],
+    environment_state: Optional[Mapping[str, Any]],
     world_status: Optional[Mapping[str, Any]] = None,
     messages: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Same shape over rung-``settle`` checks at episode end."""
+    """Evaluate settle checks at episode end; None means state was not measured."""
     return _evaluate_rung(
         goal, verification, "settle",
         environment_state=environment_state,
-        world_status=world_status or environment_state.get("world_contract") or {},
+        world_status=world_status,
         messages=messages or [],
     )
 

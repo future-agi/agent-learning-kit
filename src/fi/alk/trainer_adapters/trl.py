@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping
 
 from .. import trainer as sdk
+from ..media import Media
 from ._core import (
     DEFAULT_MAX_CONCURRENT_SESSIONS,
     EVALUATION_SESSION_DEFAULT,
@@ -63,6 +64,15 @@ from ._core import (
     observation,
     resolve_pad_id,
     speech_tool_from_listing,
+)
+from .media_rows import (
+    MediaForward,
+    RowMedia,
+    collate,
+    count_placeholders,
+    observation_to_content_parts,
+    placeholder_token_ids,
+    render,
 )
 from .policy_capture import PathBRolloutFunc, make_path_b_rollout_func
 from .policy_capture import join_path_b_rollouts as join_path_b_rollouts
@@ -211,6 +221,7 @@ class _PrefetchedEpisode:
     stack: ExitStack | None = None
     episode: sdk.Episode | None = None
     prompt: str | None = None
+    observation: sdk.Observation | None = None
     dropped: Dropped | None = None
     fatal_error: BaseException | None = None
 
@@ -336,6 +347,7 @@ class FutureAgiEnvironment:
     _listed_tool_schemas: Mapping[str, Mapping[str, Any]] = {}
     _speech_tool: str | None = None
     _terminal_tool: str | None = None
+    _terminal_arg: str | None = None
 
     def __init__(self) -> None:
         self._stack: ExitStack | None = None
@@ -344,6 +356,9 @@ class FutureAgiEnvironment:
         self.dropped: Dropped | None = None
         self.result: sdk.EpisodeResult | None = None
         self._fatal_error: BaseException | None = None
+        self._initial_observation: sdk.Observation | None = None
+        self._last_tool_media: tuple[Media, ...] = ()
+        self._pending_answer: str | None = None
 
     @classmethod
     def prefetch(cls, tasks: Iterable[Any]) -> None:
@@ -406,8 +421,14 @@ class FutureAgiEnvironment:
                     **dict(cls.sdk_options),
                 )
             )
-            prompt = episode.prompt()
-            return _PrefetchedEpisode(stack=stack, episode=episode, prompt=prompt)
+            obs = (
+                episode.observation()
+                if hasattr(episode, "observation")
+                else sdk.Observation(parts=(episode.prompt(),))
+            )
+            return _PrefetchedEpisode(
+                stack=stack, episode=episode, prompt=obs.text, observation=obs
+            )
         except Exception as error:
             stack.close()
             try:
@@ -440,7 +461,7 @@ class FutureAgiEnvironment:
 
     def reset(
         self, task_index: int | None = None, task: str | None = None, **_: Any
-    ) -> str | None:
+    ) -> str | sdk.Observation | None:
         self._close()
         self._ended, self.dropped, self.result, self._fatal_error = (
             False,
@@ -448,6 +469,9 @@ class FutureAgiEnvironment:
             None,
             None,
         )
+        self._initial_observation = None
+        self._last_tool_media = ()
+        self._pending_answer = None
         coordinator = getattr(type(self), "_coordinator", None)
         if coordinator is not None:
             key = _task_key(task_index=task_index, task=task)
@@ -463,7 +487,13 @@ class FutureAgiEnvironment:
                 self._stack = entry.stack
                 self._episode = entry.episode
                 coordinator.register_active(self)
-                return entry.prompt
+                obs = entry.observation or (
+                    sdk.Observation(parts=(entry.prompt,))
+                    if entry.prompt is not None
+                    else sdk.Observation()
+                )
+                self._initial_observation = obs
+                return obs if obs.media else obs.text
 
         stack = ExitStack()
         # Never wait here: TRL resets the whole batch on one thread before any get_reward frees a slot.
@@ -482,7 +512,13 @@ class FutureAgiEnvironment:
             self._stack = stack
             if coordinator is not None:
                 coordinator.register_active(self)
-            return self._episode.prompt()
+            obs = (
+                self._episode.observation()
+                if hasattr(self._episode, "observation")
+                else sdk.Observation(parts=(self._episode.prompt(),))
+            )
+            self._initial_observation = obs
+            return obs if obs.media else obs.text
         except Exception as error:
             stack.close()
             self._stack = None
@@ -490,6 +526,7 @@ class FutureAgiEnvironment:
             return None
 
     def _call(self, tool: str, arguments: dict[str, Any]) -> str:
+        self._last_tool_media = ()
         if self._episode is None or self._ended:
             return "error: this episode is over; no more tool calls"
         try:
@@ -503,13 +540,27 @@ class FutureAgiEnvironment:
                 return "error: the episode ended"
             return "error: the episode was lost"
         self._ended = result.finished
+        self._last_tool_media = tuple(getattr(result, "media", ()) or ())
         return observation(result)
+
+    def _call_with_media(
+        self, tool: str, arguments: dict[str, Any]
+    ) -> tuple[str, tuple[Media, ...]]:
+        text = self._call(tool, arguments)
+        return text, self._last_tool_media
 
     def _finish_episode(self) -> _FinishOutcome:
         if self._episode is None or self.dropped is not None:
             return _FinishOutcome()
         try:
-            return _FinishOutcome(result=self._episode.finish())
+            terminal_arg = getattr(type(self), "_terminal_arg", None)
+            if terminal_arg is None and getattr(self._episode, "_terminal_listed", False):
+                terminal_arg = getattr(self._episode, "_terminal_arg", None)
+            if self._pending_answer is not None or terminal_arg is not None:
+                result = self._episode.finish(answer=self._pending_answer)
+            else:
+                result = self._episode.finish()
+            return _FinishOutcome(result=result)
         except Exception as error:
             try:
                 dropped = classify(error, gate=self.gate)
@@ -726,6 +777,15 @@ def environment_factory(
 
     When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
+
+    Weighted reward::
+
+        from fi.alk.trainer import WEIGHTED_REWARD_V1
+        from fi.alk.trainer_adapters import weighted_reward
+
+        env_cls = environment_factory(
+            "retail@retail_base", reward_fn=weighted_reward, weighted_reward=WEIGHTED_REWARD_V1
+        )
     """
     openai_by_name: dict[str, Mapping[str, Any]] = {}
     if training_run is not None:
@@ -748,6 +808,7 @@ def environment_factory(
         ) as probe:
             tools = probe.tools()
             terminal = probe.terminal_tool
+            terminal_arg = getattr(probe, "terminal_arg", None)
             openai_listing = probe._listing(format="openai")
             for entry in openai_listing.get("tools") or []:
                 if isinstance(entry, Mapping):
@@ -768,6 +829,7 @@ def environment_factory(
         speech_tool = speech_tool_from_listing(openai_listing)
     else:
         terminal = None
+        terminal_arg = None
         speech_tool = _speech_tool_from_specs(tools)
     gate = SessionGate.for_process(max_concurrent_sessions)
     namespace: dict[str, Any] = {
@@ -805,6 +867,7 @@ def environment_factory(
     namespace["_listed_tool_schemas"] = listed_tool_schemas
     namespace["_speech_tool"] = speech_tool
     namespace["_terminal_tool"] = terminal
+    namespace["_terminal_arg"] = terminal_arg
     return type(
         f"FutureAgi_{re.sub(r'[^A-Za-z0-9]', '_', environment)}",
         (FutureAgiEnvironment,),
@@ -813,7 +876,10 @@ def environment_factory(
 
 
 def train_dataset(environment: str, *, split: str = "train", **sdk_options: Any) -> Any:
-    """One row per task in the split, as a ``datasets.Dataset``; ``reset`` opens the row's task."""
+    """One row per task in the split, as a ``datasets.Dataset``; ``reset`` opens the row's task.
+
+    Do not pass ``weighted_reward`` here: it is an option of an episode, not of listing tasks.
+    """
     from datasets import Dataset  # lazy: an extra of ``trainer-trl``
 
     handles = sdk.tasks(environment, split=split, **sdk_options)
@@ -856,6 +922,8 @@ def _is_futureagi_environment(obj: Any) -> bool:
 
 
 def _default_system_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
+    if getattr(env_cls, "_terminal_arg", None):
+        return sdk.CORPUS_SYSTEM_PROMPT
     raw_to_method = {
         raw: method for method, raw in getattr(env_cls, "_tool_name_map", {}).items()
     }
@@ -885,16 +953,44 @@ def _with_default_system_prompt(
     return [{"role": "system", "content": _default_system_prompt(env_cls)}, *prompt]
 
 
-def _append_observation(prompt: Any, observation: str | list[Any]) -> Any:
+def _append_observation(
+    prompt: Any, obs: str | sdk.Observation | list[Any]
+) -> Any:
     if not isinstance(prompt, list) or not prompt:
         return prompt
+    payload: str | list[Any] = (
+        observation_to_content_parts(obs) if isinstance(obs, sdk.Observation) else obs
+    )
     last = prompt[-1]
     content = last.get("content", "")
-    if isinstance(observation, list) and isinstance(content, str):
-        content = [{"type": "text", "text": content}]
-    if isinstance(observation, str) and isinstance(content, list):
-        observation = [{"type": "text", "text": observation}]
-    return prompt[:-1] + [{**last, "content": content + observation}]
+    if isinstance(payload, list) and isinstance(content, str):
+        content = [{"type": "text", "text": content}] if content else []
+    if isinstance(payload, str) and isinstance(content, list):
+        payload = [{"type": "text", "text": payload}]
+    return prompt[:-1] + [{**last, "content": content + payload}]
+
+
+def _tokenize_prompt_with_media(
+    processing_class: Any,
+    prompt: Any,
+    *,
+    tools: list[Any],
+    chat_template: Any,
+    chat_template_kwargs: Mapping[str, Any],
+) -> tuple[list[int], RowMedia]:
+    if not isinstance(prompt, list):
+        encoded = processing_class(text=prompt)
+        ids = encoded["input_ids"] if isinstance(encoded, Mapping) else encoded
+        id_list = list(ids[0] if ids and isinstance(ids[0], list) else ids)
+        return id_list, RowMedia()
+    return render(
+        processing_class,
+        prompt,
+        tools=tools or None,
+        chat_template=chat_template,
+        add_generation_prompt=True,
+        **dict(chat_template_kwargs),
+    )
 
 
 def _tokenize_prompt(
@@ -905,23 +1001,14 @@ def _tokenize_prompt(
     chat_template: Any,
     chat_template_kwargs: Mapping[str, Any],
 ) -> list[int]:
-    if not isinstance(prompt, list):
-        encoded = processing_class(text=prompt)
-        ids = encoded["input_ids"] if isinstance(encoded, Mapping) else encoded
-        return list(ids[0] if ids and isinstance(ids[0], list) else ids)
-    tokenized = processing_class.apply_chat_template(
-        conversation=prompt,
-        tools=tools or None,
+    ids, _row = _tokenize_prompt_with_media(
+        processing_class,
+        prompt,
+        tools=tools,
         chat_template=chat_template,
-        add_generation_prompt=True,
-        tokenize=True,
-        return_dict=True,
-        **dict(chat_template_kwargs),
+        chat_template_kwargs=chat_template_kwargs,
     )
-    ids = tokenized["input_ids"] if isinstance(tokenized, Mapping) else tokenized
-    if ids and isinstance(ids[0], list):
-        ids = ids[0]
-    return list(ids)
+    return ids
 
 
 def _apply_template_ids(
@@ -1056,32 +1143,80 @@ def _run_rollout_tools(
         else:
             arguments = dict(raw_args)
         tool_name_map = getattr(type(env), "_tool_name_map", {})
+        media: tuple[Media, ...] = ()
         if name in tool_name_map:
-            content = env._call(tool_name_map[name], arguments)
+            content, media = env._call_with_media(tool_name_map[name], arguments)
         elif name in tool_name_map.values() or name in type(env)._tool_names:
-            content = env._call(name, arguments)
+            content, media = env._call_with_media(name, arguments)
         else:
             content = f"error: tool {name} not found"
-        tool_messages.append({"role": "tool", "name": name, "content": content})
+        if media:
+            obs = sdk.Observation(parts=(content, *media))
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "name": name,
+                    "content": observation_to_content_parts(obs),
+                }
+            )
+        else:
+            tool_messages.append({"role": "tool", "name": name, "content": content})
         if env._ended or env.dropped is not None or env._fatal_error is not None:
             break
     return tool_messages
 
 
+def _generation_media_args(
+    rows: Sequence[RowMedia | None] | None,
+    prompt_ids_list: Sequence[Sequence[int]],
+    *,
+    pad_id: int = 0,
+) -> tuple[list[list[Any]] | None, dict[str, Any]]:
+    if not rows or not any(r is not None and r.has_media for r in rows):
+        return None, {}
+    any_images = any(
+        r is not None and any(m.kind == "image" for m in r.media) for r in rows
+    )
+    images: list[list[Any]] | None = (
+        [
+            [m.image() for m in r.media if m.kind == "image"] if r is not None else []
+            for r in rows
+        ]
+        if any_images
+        else None
+    )
+    if not prompt_ids_list:
+        return images, {}
+    max_len = max((len(seq) for seq in prompt_ids_list), default=0)
+    if max_len == 0:
+        return images, {}
+    padded_ids: list[list[int]] = []
+    attn_mask: list[list[int]] = []
+    for seq in prompt_ids_list:
+        pad_n = max_len - len(seq)
+        padded_ids.append([pad_id] * pad_n + list(seq))
+        attn_mask.append([0] * pad_n + [1] * len(seq))
+    mm_fields = collate(rows, padded_ids, attn_mask)
+    return images, mm_fields
+
+
 def _generate_single_turn_resilient(
     trainer: Any,
     prompt_ids_list: list[list[int]],
+    rows: Sequence[RowMedia | None] | None = None,
     *,
     allow_all_fail: bool = False,
+    pad_id: int = 0,
 ) -> tuple[
     list[list[int] | None], list[list[float] | None] | None, dict[int, Exception]
 ]:
     """Run batched generation, falling back to per-prompt retry on generation or HTTP errors."""
+    images, mm_fields = _generation_media_args(rows, prompt_ids_list, pad_id=pad_id)
     try:
         gen_ids, gen_logprobs, _ = trainer._generate_single_turn(
             prompt_ids_list,
-            None,
-            {},
+            images,
+            mm_fields,
             num_generations=1,
         )
         return (
@@ -1100,13 +1235,17 @@ def _generate_single_turn_resilient(
     errors: dict[int, Exception] = {}
     attempts = 1 if len(prompt_ids_list) == 1 else 2
     for pos, single_prompt in enumerate(prompt_ids_list):
+        single_rows = [rows[pos]] if rows is not None else None
+        one_images, one_mm = _generation_media_args(
+            single_rows, [single_prompt], pad_id=pad_id
+        )
         last_exc: Exception | None = None
         for _attempt in range(attempts):
             try:
                 one_ids, one_lps, _ = trainer._generate_single_turn(
                     [single_prompt],
-                    None,
-                    {},
+                    one_images,
+                    one_mm,
                     num_generations=1,
                 )
                 out_ids[pos] = list(one_ids[0])
@@ -1258,12 +1397,19 @@ def make_rollout_func(
             for cls, cls_openings in by_cls.items():
                 cls.prefetch(cls_openings)
 
-            observations: list[str | None] = [
+            observations: list[str | sdk.Observation | None] = [
                 env.reset(**opening)
                 for env, opening in zip(envs, openings, strict=True)
             ]
 
+            p_ids = placeholder_token_ids(processing_class)
+            use_vllm = bool(
+                getattr(args_obj, "use_vllm", False)
+                if args_obj is not None
+                else getattr(trainer, "use_vllm", False)
+            )
             prompt_ids: list[list[int]] = []
+            row_media: list[RowMedia] = []
             for i, obs in enumerate(observations):
                 base_prompt = _with_default_system_prompt(prompts[i], env_classes[i])
                 aug_prompt = (
@@ -1271,15 +1417,29 @@ def make_rollout_func(
                     if obs is not None
                     else base_prompt
                 )
-                prompt_ids.append(
-                    _tokenize_prompt(
-                        processing_class,
-                        aug_prompt,
-                        tools=env_classes[i]._tool_schemas(),
-                        chat_template=chat_template,
-                        chat_template_kwargs=chat_template_kwargs,
-                    )
+                ids_i, media_i = _tokenize_prompt_with_media(
+                    processing_class,
+                    aug_prompt,
+                    tools=env_classes[i]._tool_schemas(),
+                    chat_template=chat_template,
+                    chat_template_kwargs=chat_template_kwargs,
                 )
+                # Guard G6: TRL 1.19 vLLM cannot forward audio inputs.
+                if media_i.has_audio and use_vllm:
+                    raise sdk.TrainerError(
+                        "guard G6 failed: audio rollouts are not supported with use_vllm=True "
+                        "in TRL 1.19; set use_vllm=False"
+                    )
+                # Guard G1: placeholder tokens in prompt_ids must match row.placeholders before generation.
+                if media_i.has_media and p_ids:
+                    seen_p = count_placeholders(ids_i, p_ids)
+                    if seen_p != media_i.placeholders:
+                        raise sdk.TrainerError(
+                            f"guard G1 failed before generation on row {i}: "
+                            f"expected {media_i.placeholders} placeholders, found {seen_p}"
+                        )
+                prompt_ids.append(ids_i)
+                row_media.append(media_i)
 
             completion_ids: list[list[int]] = [[pad_id] for _ in range(n)]
             env_mask: list[list[int]] = [[0] for _ in range(n)]
@@ -1288,7 +1448,10 @@ def make_rollout_func(
             active_idxs = [i for i, obs in enumerate(observations) if obs is not None]
             if active_idxs:
                 gen_ids, gen_logprobs, gen_errors = _generate_single_turn_resilient(
-                    trainer, [prompt_ids[i] for i in active_idxs]
+                    trainer,
+                    [prompt_ids[i] for i in active_idxs],
+                    [row_media[i] for i in active_idxs],
+                    pad_id=pad_id,
                 )
                 if gen_logprobs is not None:
                     logprobs = [[0.0] for _ in range(n)]
@@ -1308,6 +1471,14 @@ def make_rollout_func(
                     raw_seq = gen_ids[pos]
                     assert raw_seq is not None
                     seq = list(raw_seq)
+                    # Guard G2: drop rollout if the policy sampled a multimodal placeholder token.
+                    if row_media[idx].has_media and p_ids and count_placeholders(seq, p_ids) > 0:
+                        _drop_rollout(
+                            envs[idx],
+                            "sampled_placeholder_token",
+                            "policy sampled a multimodal placeholder token",
+                        )
+                        continue
                     completion_ids[idx] = seq
                     env_mask[idx] = [1] * len(seq)
                     if logprobs is not None and gen_logprobs is not None:
@@ -1383,6 +1554,16 @@ def make_rollout_func(
                                     }
                                 ]
                                 continue
+                        elif getattr(env_classes[idx], "_terminal_arg", None):
+                            if (
+                                not content.strip()
+                                and tokenizer is not None
+                                and hasattr(tokenizer, "decode")
+                            ):
+                                content = tokenizer.decode(
+                                    last_turn_ids[idx], skip_special_tokens=True
+                                )
+                            env._pending_answer = clean_speech_text(content)
                         stopped.add(idx)
                     if not idxs_with_tool:
                         break
@@ -1404,6 +1585,7 @@ def make_rollout_func(
                         }
 
                     suffix_by_idx: dict[int, list[int]] = {}
+                    suffix_media_by_idx: dict[int, RowMedia] = {}
                     surviving: list[int] = []
                     for idx in idxs_with_tool:
                         env = envs[idx]
@@ -1414,6 +1596,10 @@ def make_rollout_func(
                         ):
                             continue
                         msgs = tool_msgs_by_idx[idx]
+                        msg_has_media = any(
+                            isinstance(m.get("content"), list) for m in msgs
+                        )
+                        suffix_media = RowMedia()
                         if idx in relayed_speech_idxs:
                             user_msgs = [
                                 {"role": "user", "content": str(msg.get("content", ""))}
@@ -1427,6 +1613,19 @@ def make_rollout_func(
                                 chat_template=chat_template,
                                 chat_template_kwargs=chat_template_kwargs,
                             )
+                        elif msg_has_media:
+                            suffix, suffix_media = _tokenize_prompt_with_media(
+                                processing_class,
+                                msgs,
+                                tools=[],
+                                chat_template=chat_template,
+                                chat_template_kwargs=chat_template_kwargs,
+                            )
+                            if suffix_media.has_audio and use_vllm:
+                                raise sdk.TrainerError(
+                                    "guard G6 failed: audio rollouts are not supported with use_vllm=True "
+                                    "in TRL 1.19; set use_vllm=False"
+                                )
                         elif hasattr(trainer, "_get_tool_suffix_ids"):
                             suffix = list(trainer._get_tool_suffix_ids(msgs))
                         else:
@@ -1442,14 +1641,23 @@ def make_rollout_func(
                             max_completion_length is not None
                             and total_len > max_completion_length
                         ):
+                            # Drop the entire suffix (and its media) so placeholder runs are never split.
                             clipped_by_max_completion = True
                             stopped.add(idx)
                             continue
                         suffix_by_idx[idx] = suffix
+                        suffix_media_by_idx[idx] = suffix_media
                         surviving.append(idx)
 
                     if not surviving:
                         break
+
+                    # Extend RowMedia only for surviving rollouts whose suffix fit max_completion_length.
+                    for idx in surviving:
+                        sm = suffix_media_by_idx[idx]
+                        if sm.has_media:
+                            gap = len(completion_ids[idx])
+                            row_media[idx].extend(sm, pad_gap=gap)
 
                     next_prompt_ids = [
                         prompt_ids[idx] + completion_ids[idx] + suffix_by_idx[idx]
@@ -1459,7 +1667,9 @@ def make_rollout_func(
                         _generate_single_turn_resilient(
                             trainer,
                             next_prompt_ids,
+                            [row_media[idx] for idx in surviving],
                             allow_all_fail=len(surviving) < len(active_idxs),
+                            pad_id=pad_id,
                         )
                     )
                     for pos, idx in enumerate(surviving):
@@ -1477,6 +1687,14 @@ def make_rollout_func(
                         raw_post_seq = post_ids[pos]
                         assert raw_post_seq is not None
                         post_seq = list(raw_post_seq)
+                        if row_media[idx].has_media and p_ids and count_placeholders(post_seq, p_ids) > 0:
+                            _drop_rollout(
+                                envs[idx],
+                                "sampled_placeholder_token",
+                                "policy sampled a multimodal placeholder token",
+                            )
+                            stopped.add(idx)
+                            continue
                         post_lp = (
                             list(post_logprobs[pos])
                             if post_logprobs is not None
@@ -1519,6 +1737,12 @@ def make_rollout_func(
                     f"(longest={longest}); increase max_completion_length so episodes are not truncated",
                     stacklevel=2,
                 )
+
+            # Attach per-row media so TRL's old/ref log-prob passes (run right after rollout_func)
+            # and _compute_loss receive image + audio features via MediaForward.
+            has_any_media = any(r.has_media for r in row_media)
+            trainer._alk_logp_media = row_media if has_any_media else None
+            trainer._alk_placeholder_ids = p_ids
 
             return {
                 "prompt_ids": prompt_ids,
@@ -1570,6 +1794,8 @@ def _get_grpo_trainer_class() -> type:
             **kwargs: Any,
         ) -> None:
             self._alk_batch_inputs: list[dict[str, Any]] | None = None
+            self._alk_logp_media: list[RowMedia] | None = None
+            self._alk_placeholder_ids: frozenset[int] = frozenset()
             # The newest batch a rollout produced, exactly as TRL trained on it: ``prompt_ids``, ``completion_ids``,
             # ``logprobs``, ``env_mask`` and ``rewards`` row by row, plus each row's ``tasks`` handle.
             self.last_rollout: dict[str, Any] | None = None
@@ -1655,12 +1881,46 @@ def _get_grpo_trainer_class() -> type:
         def _configure_tool_chat_template(self, env_factory: Any) -> None:
             _ensure_tool_chat_template(self, env_factory)
 
+        def _get_per_token_logps_and_entropies(
+            self,
+            model: Any,
+            input_ids: Any,
+            attention_mask: Any,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            rows = self._alk_logp_media
+            if not rows:
+                return super()._get_per_token_logps_and_entropies(
+                    model, input_ids, attention_mask, *args, **kwargs
+                )
+            with MediaForward(
+                model, rows, placeholder_ids=self._alk_placeholder_ids
+            ):
+                return super()._get_per_token_logps_and_entropies(
+                    model, input_ids, attention_mask, *args, **kwargs
+                )
+
         def _generate_and_score_completions(self, inputs: list[dict[str, Any]]) -> Any:
             self._alk_batch_inputs = inputs
+            self._alk_logp_media = None
             try:
-                return super()._generate_and_score_completions(inputs)
+                output = super()._generate_and_score_completions(inputs)
+                if self._alk_logp_media and isinstance(output, dict):
+                    output["alk_media"] = list(self._alk_logp_media)
+                return output
             finally:
                 self._alk_batch_inputs = None
+                self._alk_logp_media = None
+
+        def _compute_loss(self, model: Any, inputs: Any) -> Any:
+            self._alk_logp_media = (
+                inputs.get("alk_media") if isinstance(inputs, Mapping) else None
+            )
+            try:
+                return super()._compute_loss(model, inputs)
+            finally:
+                self._alk_logp_media = None
 
     _GRPO_TRAINER_CACHE[BaseGRPOTrainer] = FutureAgiGRPOTrainer
     return FutureAgiGRPOTrainer

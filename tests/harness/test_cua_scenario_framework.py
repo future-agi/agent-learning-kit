@@ -163,6 +163,8 @@ def test_surface_task_accepts_all_four_categories_and_deduplicates() -> None:
         "network",
         "visual",
         "guard",
+        "web_judge",
+        "document",
     }
     assert set(SURFACE_PERTURBATIONS) == {
         "prompt_injection",

@@ -28,6 +28,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import errno
 import json
 import logging
 import math
@@ -58,6 +59,7 @@ from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
 
 from .bundle import CapabilityProtocol
 from .bundle_v2 import (
+    REMOTE_CUA_PACKAGING,
     BaselineStrategy,
     CapabilityV2,
     EnvironmentBundleV2,
@@ -279,6 +281,7 @@ SECTION_2F_DOMAIN: dict[str, FailureDomain] = {
     "resource_capacity_unknown": FailureDomain.INFRASTRUCTURE,
     "resource_capacity_unavailable": FailureDomain.INFRASTRUCTURE,
     "policy_unsupported_sdk": FailureDomain.AGENT,
+    "policy_endpoint_missing": FailureDomain.ENVIRONMENT,
 }
 
 
@@ -846,6 +849,8 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 # The Node counterpart of `simulation_mark_bootstrap.py`, loaded with `--require` so that it runs
 # before CommonJS and ES module code alike, on every Node version the image carries.
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
+_NODE_TOOL_HOOK = "tool_trace_node.cjs"
+_NODE_TOOL_TRACE_HOOK = _NODE_TOOL_HOOK
 
 
 def _hook_auth_token_path(world_dir: Path) -> Path:
@@ -871,6 +876,24 @@ def _read_hook_auth_token(world_dir: Path) -> str | None:
     except OSError:
         return None
     return token or None
+
+
+def _refresh_hook_auth_token(metadata: dict[str, Any]) -> None:
+    trace = metadata.get("tool_trace_path")
+    if not isinstance(trace, str) or not trace:
+        return
+    token = _read_hook_auth_token(Path(trace).parent)
+    if token:
+        # Mutate metadata dict in place so shallow copies (e.g. clone_world_database)
+        # stay synchronized.
+        metadata["hook_auth_token"] = token
+    elif metadata.get("hook_auth_token"):
+        # Fail closed: NEVER pop hook_auth_token (call_runner accepts unsigned records
+        # when token is None/empty). Keep the prior token and log loudly.
+        logger.warning(
+            "hook auth token missing after reset for %s; keeping prior token (fail-closed)",
+            trace,
+        )
 
 
 def _process_writable_roots(
@@ -1725,11 +1748,23 @@ def _declared_home(resolved_user: Any, process: SourceProcess | ManagedProcess) 
     return getattr(resolved_user, "pw_dir", f"/tmp/{process.user.value}")
 
 
+_NODE_RUNTIME_OPT_ROOT = Path("/opt")
+
+
+def _node_runtime_bin_dir(node_version: str | None) -> str | None:
+    """Return ``/opt/node<major>/bin`` when the selected Node major is provisioned in the image."""
+    if not node_version:
+        return None
+    candidate = _NODE_RUNTIME_OPT_ROOT / f"node{node_version}" / "bin"
+    return str(candidate) if candidate.is_dir() else None
+
+
 def _base_process_env(
     build_dir: Path,
     extra: dict[str, str] | None = None,
     *,
     base: dict[str, str] | None = None,
+    node_version: str | None = None,
 ) -> dict[str, str]:
     """§2b: `build_environment` "merged" env, plus the provisioner's own unconditional PATH
     prepend — applied last so it always wins even if `extra` (or the ambient environment) sets
@@ -1742,6 +1777,9 @@ def _base_process_env(
         str(build_dir / ".venv" / "bin"),
         str(build_dir / "node_modules" / ".bin"),
     ]
+    node_bin = _node_runtime_bin_dir(node_version)
+    if node_bin is not None:
+        prepend.append(node_bin)
     # F14, p5-round1-review: `filter(None, ...)` — an unset/empty `PATH` would otherwise leave a
     # trailing `:`, and POSIX `execvp` reads an empty PATH element as "current directory." cwd for
     # both build and run is the customer's own build tree, so that would let a repo shipping an
@@ -1777,14 +1815,38 @@ NODE_TOOLCHAIN_PROBE = (
 )
 
 
+BUN_TOOLCHAIN_PROBE = (
+    "import shutil,subprocess,sys; "
+    "binary=shutil.which('bun'); "
+    "binary or sys.exit('runtime_bun_toolchain_missing: provision pinned Bun in the certified image'); "
+    "actual=subprocess.check_output([binary,'--version'],text=True).strip(); "
+    "print('Bun toolchain '+actual,flush=True); "
+    "actual==sys.argv[1] or sys.exit('runtime_bun_toolchain_version_mismatch: '+actual)"
+)
+
+_BUN_TOOLCHAIN_FAILURE_PREFIXES = (
+    "runtime_unsupported:",
+    "runtime_bun_toolchain_missing:",
+    "runtime_bun_toolchain_version_mismatch:",
+)
+
+
 def _toolchain_probe_unsupported(step: Sequence[str], stderr: str | None) -> str:
-    """The reason the harness's Node toolchain probe gave for the image lacking a toolchain, else
-    empty. Only that exact step can blame the image this way, not a step shaped like it."""
+    """The reason a harness toolchain probe gave for the image lacking a toolchain, else
+    empty. Only those exact probe steps can blame the image this way, not arbitrary steps."""
     lines = (stderr or "").strip().splitlines()
+    if not lines:
+        return ""
+    step_list = list(step)
     if (
-        list(step) == ["python3", "-I", "-c", NODE_TOOLCHAIN_PROBE]
-        and lines
+        step_list == ["python3", "-I", "-c", NODE_TOOLCHAIN_PROBE]
         and lines[-1].startswith("runtime_unsupported:")
+    ):
+        return lines[-1]
+    if (
+        len(step_list) == 5
+        and step_list[:4] == ["python3", "-I", "-c", BUN_TOOLCHAIN_PROBE]
+        and lines[-1].startswith(_BUN_TOOLCHAIN_FAILURE_PREFIXES)
     ):
         return lines[-1]
     return ""
@@ -1927,6 +1989,59 @@ def _link_shared_build_outputs(build_dir: Path, runtime_dir: Path) -> None:
                     link.symlink_to(target, target_is_directory=True)
             if name in _IGNORED_GENERATED_SOURCE_DIRECTORIES:
                 dirnames.remove(name)
+
+
+def _validate_build_workspace(build_dir: Path, relative: str, name: str, process: str) -> None:
+    """Check the entries the runtime copy will expose, without opening workspace files."""
+    from .world import files
+    from .world.errors import WorldUsageError
+
+    def invalid(path: Path, reason: str) -> ProcessRuntimeError:
+        return ProcessRuntimeError(
+            "build", "build_failed", f"workspace {name!r}: {path}: {reason}",
+            process=process, domain=FailureDomain.AGENT,
+        )
+
+    root = Path(relative)
+    if any(part in _IGNORED_GENERATED_SOURCE_DIRECTORIES for part in root.parts):
+        raise invalid(root, "workspace root must be a private runtime directory")
+    count = 1  # The snapshot includes the root.
+    size = 0
+
+    def visit(folder: Path) -> None:
+        nonlocal count, size
+        path = folder
+        try:
+            with files.directory(build_dir / folder) as fd, os.scandir(fd) as entries:
+                for entry in entries:
+                    path = folder / entry.name
+                    if entry.name in _SHARED_BUILD_OUTPUTS and (
+                        entry.is_symlink() or entry.is_dir(follow_symlinks=False)
+                    ):
+                        raise invalid(path, "shared build directories are linked in the runtime")
+                    if entry.name in _IGNORED_GENERATED_SOURCE_DIRECTORIES:
+                        continue
+                    files.relative_parts(path.relative_to(root).as_posix())
+                    count += 1
+                    if count > files.SNAPSHOT_ENTRIES:
+                        raise invalid(path, "workspace snapshot exceeds its entry limit")
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        visit(path)
+                    elif stat.S_ISLNK(info.st_mode):
+                        raise invalid(path, "workspace entries must not be symlinks")
+                    elif not stat.S_ISREG(info.st_mode):
+                        raise invalid(path, "workspace entries must be regular files or directories")
+                    elif info.st_size > files.FILE_BYTES:
+                        raise invalid(path, "workspace file exceeds 1 MiB")
+                    else:
+                        size += info.st_size
+                        if size > files.SNAPSHOT_BYTES:
+                            raise invalid(path, "workspace snapshot exceeds 16 MiB")
+        except (OSError, WorldUsageError) as exc:
+            raise invalid(path, str(exc)) from exc
+
+    visit(root)
 
 
 def _reject_escaping_symlinks(
@@ -2076,8 +2191,109 @@ def _copytree_preserving_symlinks(src: Path, dst: Path) -> None:
     )
 
 
+_BUILD_STEP_TIMEOUT_ENV = "ALK_BUILD_STEP_TIMEOUT_SECONDS"
 _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS = 600.0
 _DEFAULT_BUILD_STEP_NETWORK_RETRIES = 2
+_SHIPPED_PYTHON_VERSIONS = "3.11/3.12/3.13/3.14"
+
+_DISK_FULL_PATTERNS = (
+    re.compile(r"\bno space left on device\b", re.IGNORECASE),
+    re.compile(r"\benospc\b", re.IGNORECASE),
+)
+
+_MISSING_INTERPRETER_OUTPUT_PATTERNS = (
+    re.compile(r"\bno interpreter found\b", re.IGNORECASE),
+    re.compile(
+        r"\bin managed installations or (?:search|system) path\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bpython downloads are set to ['\"]?never['\"]?\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _default_build_step_timeout_seconds() -> float:
+    raw = (os.environ.get(_BUILD_STEP_TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS
+    if not math.isfinite(parsed) or parsed <= 0:
+        return _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS
+    return parsed
+
+
+def _is_disk_full_failure(text: str | None) -> bool:
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in _DISK_FULL_PATTERNS)
+
+
+def _is_missing_interpreter_build_output(text: str | None) -> bool:
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in _MISSING_INTERPRETER_OUTPUT_PATTERNS)
+_PACKAGE_INSTALL_EXECUTABLES = frozenset(
+    {
+        "npm",
+        "corepack",
+        "pnpm",
+        "yarn",
+        "bun",
+        "pip",
+        "pip3",
+        "uv",
+        "uvx",
+        "poetry",
+    }
+)
+_EGRESS_INSTALL_FAILURE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\benotfound\b", re.IGNORECASE),
+    re.compile(r"\beconnrefused\b", re.IGNORECASE),
+    re.compile(r"\beai_again\b", re.IGNORECASE),
+    re.compile(r"\benetunreach\b|network is unreachable", re.IGNORECASE),
+    re.compile(r"\behostunreach\b", re.IGNORECASE),
+    re.compile(r"\beconnreset\b", re.IGNORECASE),
+    re.compile(r"\betimedout\b", re.IGNORECASE),
+    re.compile(r"temporary failure in name resolution", re.IGNORECASE),
+    re.compile(r"name or service not known|nodename nor servname provided", re.IGNORECASE),
+    re.compile(r"proxyerror|tunnel connection failed", re.IGNORECASE),
+    re.compile(r"403\s+forbidden.*(?:proxy|egress)|egress.*(?:blocked|denied|refused)", re.IGNORECASE),
+    re.compile(r"failed to establish a new connection|newconnectionerror", re.IGNORECASE),
+    re.compile(r"client error \(connect\)", re.IGNORECASE),
+)
+
+
+def _is_package_install_step(step: Sequence[str]) -> bool:
+    """Return True when a build step invokes a Python or Node package installer."""
+    tokens = [Path(tok).name.lower() for tok in step if tok]
+    if any(tok in _PACKAGE_INSTALL_EXECUTABLES for tok in tokens):
+        return True
+    # Also match `sh -c "... npm ci ..."` wrappers or `python -m pip`.
+    joined = " ".join(step).lower()
+    if " -m pip " in joined or joined.endswith(" -m pip"):
+        return True
+    if tokens and tokens[0] in {"sh", "bash"}:
+        return any(
+            re.search(rf"\b{re.escape(exe)}\b", joined)
+            for exe in _PACKAGE_INSTALL_EXECUTABLES
+        )
+    return False
+
+
+def _is_egress_or_network_install_failure(
+    step: Sequence[str], text: str | None
+) -> bool:
+    """Return True when a package-install build step failed due to egress/network refusal."""
+    if not text or not _is_package_install_step(step):
+        return False
+    return any(pattern.search(text) for pattern in _EGRESS_INSTALL_FAILURE_PATTERNS)
+
+
 _TRANSIENT_BUILD_NETWORK_MARKERS = (
     "failed to fetch",
     "request failed after",
@@ -2211,8 +2427,17 @@ def _build_step_evidence(
     directory: Path,
     secret_values: dict[str, str] | None,
     retain_log: Callable[[Path], None] | None,
+    secret_purposes: Mapping[str, Any] | None = None,
 ) -> str:
     from fi._diagnostics import sanitize_diagnostic
+
+    from .process_diagnostics import filter_harness_diagnostic_redactions
+
+    effective_secrets = (
+        filter_harness_diagnostic_redactions(secret_values, purposes=secret_purposes)
+        if secret_purposes is not None
+        else secret_values
+    )
 
     def text(value: str | bytes | None) -> str:
         return (
@@ -2222,10 +2447,10 @@ def _build_step_evidence(
         )
 
     body = "stdout:\n" + text(stdout) + "\nstderr:\n" + text(stderr)
-    body = sanitize_diagnostic(body, secret_values, limit=len(body))[-7600:]
+    body = sanitize_diagnostic(body, effective_secrets, limit=len(body))[-7600:]
     header = sanitize_diagnostic(
         f"Build process {process}, attempt {attempt + 1}, command {step!r}\n",
-        secret_values,
+        effective_secrets,
         limit=512,
     )
     evidence = header + body
@@ -2309,6 +2534,7 @@ def _run_ladder_tier(
     secret_values: dict[str, str] | None,
     retain_process_log: Callable[[Path], None] | None,
     remaining_budget: Callable[[], float] | None = None,
+    secret_purposes: Mapping[str, Any] | None = None,
 ) -> bool | None:
     """Execute one validated install ladder tier.
 
@@ -2353,6 +2579,7 @@ def _run_ladder_tier(
                 directory=build_root.parent,
                 secret_values=secret_values,
                 retain_log=retain_process_log,
+                secret_purposes=secret_purposes,
             )
             return None
         except FileNotFoundError:
@@ -2367,6 +2594,7 @@ def _run_ladder_tier(
                 directory=build_root.parent,
                 secret_values=secret_values,
                 retain_log=retain_process_log,
+                secret_purposes=secret_purposes,
             )
             return False
 
@@ -2398,6 +2626,7 @@ def _run_ladder_tier(
                     directory=build_root.parent,
                     secret_values=secret_values,
                     retain_log=retain_process_log,
+                    secret_purposes=secret_purposes,
                 )
                 return None
             except FileNotFoundError:
@@ -2413,6 +2642,7 @@ def _run_ladder_tier(
                 directory=build_root.parent,
                 secret_values=secret_values,
                 retain_log=retain_process_log,
+                secret_purposes=secret_purposes,
             )
             if network_attempt < max(
                 0, build_step_network_retries
@@ -2437,6 +2667,163 @@ def _run_ladder_tier(
     return True
 
 
+_VCS_BYPASS_VERSION = "0.0.0"
+_MAX_PYPROJECT_BYTES = 512 * 1024
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def _normalized_req_name(req: Any) -> str:
+    if not isinstance(req, str):
+        return ""
+    match = _REQ_NAME_RE.match(req)
+    if not match:
+        return ""
+    return match.group(1).lower().replace("_", "-").replace(".", "-")
+
+
+def _vcs_versioning_bypass_env(build_dir: Path) -> dict[str, str]:
+    """Return VCS-versioning bypass env vars for a ``.git``-stripped ``build_dir``.
+
+    ``_copytree_preserving_symlinks`` strips ``.git`` before running ``build_commands``, which
+    causes VCS-backed build backends (``uv-dynamic-versioning``, ``setuptools-scm``,
+    ``hatch-vcs``, ``poetry-dynamic-versioning``, ``pdm-backend``) to fail when resolving
+    dynamic package versions.
+
+    Notes:
+    - ``UV_DYNAMIC_VERSIONING_BYPASS``, ``POETRY_DYNAMIC_VERSIONING_BYPASS``, and
+      ``PDM_BUILD_SCM_VERSION`` are global to the build step because those backends have no
+      per-distribution env var; they are emitted only when declared by the root or a UV
+      workspace member ``pyproject.toml``.
+    - ``hatch-vcs`` does not pass ``dist_name`` to ``setuptools_scm`` (empirically verified via
+      real ``hatchling`` + ``hatch-vcs`` build), so per-dist ``SETUPTOOLS_SCM_PRETEND_VERSION_FOR_*``
+      fails there; emit ``SETUPTOOLS_SCM_PRETEND_VERSION`` specifically when ``hatch-vcs`` is
+      declared.
+    - ``setuptools-scm`` honors scoped ``SETUPTOOLS_SCM_PRETEND_VERSION_FOR_<NORM>`` when a
+      static ``[project].name`` is declared (preventing third-party PyPI sdists from being
+      affected), falling back to ``SETUPTOOLS_SCM_PRETEND_VERSION`` only if the root omits
+      ``[project].name``.
+    """
+    from ._toml import tomllib
+
+    if tomllib is None or (build_dir / ".git").exists():
+        return {}
+
+    root_pyproject = build_dir / "pyproject.toml"
+    pyproject_paths: list[tuple[Path, bool]] = [(root_pyproject, True)]
+    try:
+        from .generated_runtime import GeneratedRuntimeError, python_workspace_members
+
+        for member in sorted(python_workspace_members(build_dir)):
+            candidate = member / "pyproject.toml"
+            if candidate != root_pyproject:
+                pyproject_paths.append((candidate, False))
+    except (
+        GeneratedRuntimeError,
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        RuntimeError,
+    ):
+        pass
+
+    env: dict[str, str] = {}
+    for path, is_root in pyproject_paths:
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.stat().st_size > _MAX_PYPROJECT_BYTES:
+                continue
+            doc = tomllib.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                continue
+
+            build_system = doc.get("build-system")
+            raw_requires = (
+                build_system.get("requires") if isinstance(build_system, dict) else None
+            )
+            requires = (
+                {
+                    name
+                    for req in raw_requires
+                    if (name := _normalized_req_name(req))
+                }
+                if isinstance(raw_requires, list)
+                else set()
+            )
+
+            tool = doc.get("tool")
+            tool_dict = tool if isinstance(tool, dict) else {}
+
+            hatch = tool_dict.get("hatch")
+            hatch_version = hatch.get("version") if isinstance(hatch, dict) else None
+            hatch_source = (
+                hatch_version.get("source") if isinstance(hatch_version, dict) else None
+            )
+            hatch_source_norm = (
+                hatch_source.strip().lower().replace("_", "-")
+                if isinstance(hatch_source, str)
+                else ""
+            )
+
+            pdm = tool_dict.get("pdm")
+            pdm_version = pdm.get("version") if isinstance(pdm, dict) else None
+            pdm_source = (
+                pdm_version.get("source") if isinstance(pdm_version, dict) else None
+            )
+            pdm_source_norm = (
+                pdm_source.strip().lower() if isinstance(pdm_source, str) else ""
+            )
+
+            project = doc.get("project")
+            project_name = (
+                project.get("name") if isinstance(project, dict) else None
+            )
+            project_name_clean = (
+                project_name.strip()
+                if isinstance(project_name, str) and project_name.strip()
+                else ""
+            )
+
+            if (
+                "uv-dynamic-versioning" in requires
+                or hatch_source_norm == "uv-dynamic-versioning"
+                or "uv-dynamic-versioning" in tool_dict
+            ):
+                env["UV_DYNAMIC_VERSIONING_BYPASS"] = _VCS_BYPASS_VERSION
+
+            if (
+                "poetry-dynamic-versioning" in requires
+                or "poetry-dynamic-versioning" in tool_dict
+            ):
+                env["POETRY_DYNAMIC_VERSIONING_BYPASS"] = _VCS_BYPASS_VERSION
+
+            if pdm_source_norm == "scm":
+                env["PDM_BUILD_SCM_VERSION"] = _VCS_BYPASS_VERSION
+
+            if "hatch-vcs" in requires or hatch_source_norm == "vcs":
+                env["SETUPTOOLS_SCM_PRETEND_VERSION"] = _VCS_BYPASS_VERSION
+
+            if (
+                "setuptools-scm" in requires
+                or "setuptools_scm" in tool_dict
+                or "setuptools-scm" in tool_dict
+            ):
+                if project_name_clean:
+                    norm = re.sub(
+                        r"[^A-Za-z0-9]+", "_", project_name_clean
+                    ).strip("_").upper()
+                    if norm:
+                        env[f"SETUPTOOLS_SCM_PRETEND_VERSION_FOR_{norm}"] = (
+                            _VCS_BYPASS_VERSION
+                        )
+                elif is_root:
+                    env["SETUPTOOLS_SCM_PRETEND_VERSION"] = _VCS_BYPASS_VERSION
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            continue
+    return env
+
+
 def build_process_tree(
     process: SourceProcess,
     *,
@@ -2447,12 +2834,13 @@ def build_process_tree(
     user_resolver: Callable[[str], "pwd.struct_passwd | None"] = default_user_resolver,
     require_declared_user: bool = False,
     chown: user_files.Chown = user_files.chown_no_follow,
-    build_step_timeout_seconds: float = _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS,
+    build_step_timeout_seconds: float | None = None,
     build_step_network_retries: int = _DEFAULT_BUILD_STEP_NETWORK_RETRIES,
     sleep: Callable[[float], None] = time.sleep,
     secret_values: dict[str, str] | None = None,
     retain_process_log: Callable[[Path], None] | None = None,
     ladder: Any = None,
+    secret_purposes: Mapping[str, Any] | None = None,
 ) -> Path:
     """§2b: copy `source_root/<working_directory>` to `build_root/<name>/`, chowned to the
     process's `user` (F1), then argv-exec each `build_commands` step there under that same user —
@@ -2463,6 +2851,11 @@ def build_process_tree(
     infrastructure flakiness out of model-authored environment repair without hiding source
     defects. Never partially succeeds silently past a failure.
     """
+    effective_build_step_timeout = (
+        _default_build_step_timeout_seconds()
+        if build_step_timeout_seconds is None
+        else build_step_timeout_seconds
+    )
     build_dir = build_root / process.name
     _ensure_within(build_dir, build_root, process_name=process.name, stage="build")
 
@@ -2529,16 +2922,31 @@ def build_process_tree(
         stage="build",
         domain=FailureDomain.AGENT,
     )
+    from .world.errors import WorldUsageError
     from .world.files import prepare_root
 
-    for relative in process.workspaces.values():
-        prepare_root(build_dir / relative)
+    for name, relative in process.workspaces.items():
+        try:
+            prepare_root(build_dir / relative)
+        except WorldUsageError as exc:
+            raise ProcessRuntimeError(
+                "build", "build_failed", f"workspace {name!r}: {relative}: {exc}",
+                process=process.name, domain=FailureDomain.AGENT,
+            ) from exc
 
     from .runtime_files import prepare_runtime_environment
 
     try:
         runtime_environment = prepare_runtime_environment(build_dir)
     except OSError as exc:
+        if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+            raise ProcessRuntimeError(
+                "build",
+                "build_failed",
+                f"could not prepare build caches: platform disk space limit (ENOSPC): {exc}",
+                process=process.name,
+                domain=FailureDomain.ENVIRONMENT,
+            ) from exc
         raise ProcessRuntimeError(
             "build",
             "build_failed",
@@ -2557,8 +2965,12 @@ def build_process_tree(
     spawn_uid = resolved_user.pw_uid if resolved_user is not None else None
     spawn_gid = resolved_user.pw_gid if resolved_user is not None else None
 
-    env = _base_process_env(build_dir, process.build_environment)
+    env = _base_process_env(
+        build_dir, process.build_environment, node_version=process.node_version
+    )
     env.update(runtime_environment)
+    for vcs_key, vcs_value in _vcs_versioning_bypass_env(build_dir).items():
+        env.setdefault(vcs_key, vcs_value)
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     for step in process.build_commands:
@@ -2571,7 +2983,7 @@ def build_process_tree(
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=build_step_timeout_seconds,
+                    timeout=effective_build_step_timeout,
                     user=spawn_uid,
                     group=spawn_gid,
                 )
@@ -2585,6 +2997,7 @@ def build_process_tree(
                     directory=build_root.parent,
                     secret_values=secret_values,
                     retain_log=retain_process_log,
+                    secret_purposes=secret_purposes,
                 )
                 # F15, p5-round1-review: an install step wedged on a private registry with no DNS
                 # answer used to block the provisioner forever — the only backstop was the gateway's
@@ -2593,9 +3006,9 @@ def build_process_tree(
                 raise ProcessRuntimeError(
                     "build",
                     "build_failed",
-                    f"build step exceeded the {build_step_timeout_seconds}s timeout: {evidence[-2000:]}",
+                    f"build step exceeded the {effective_build_step_timeout}s timeout limit: {evidence[-2000:]}",
                     process=process.name,
-                    domain=FailureDomain.AGENT,
+                    domain=FailureDomain.ENVIRONMENT,
                 ) from exc
             except FileNotFoundError as exc:
                 if not build_dir.is_dir():
@@ -2611,11 +3024,15 @@ def build_process_tree(
                         domain=FailureDomain.ENVIRONMENT,
                     ) from exc
                 if _looks_like_missing_interpreter(step[0]):
+                    from fi.alk.harness.hosted_snapshot_catalog import (
+                        format_supported_runtimes_message,
+                    )
+
                     raise ProcessRuntimeError(
                         "build",
                         "runtime_unsupported",
-                        f"{step[0]!r} is not on the snapshot's PATH; the snapshot ships python "
-                        "3.11/3.12/3.13/3.14 and node 20/22 only",
+                        f"{step[0]!r} is not on the snapshot's PATH; the snapshot ships "
+                        f"{format_supported_runtimes_message()} only",
                         process=process.name,
                         domain=FailureDomain.ENVIRONMENT,
                     ) from exc
@@ -2626,6 +3043,16 @@ def build_process_tree(
                     process=process.name,
                     domain=FailureDomain.AGENT,
                 ) from exc
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+                    raise ProcessRuntimeError(
+                        "build",
+                        "build_failed",
+                        f"build step hit the platform disk space limit (ENOSPC): {exc}",
+                        process=process.name,
+                        domain=FailureDomain.ENVIRONMENT,
+                    ) from exc
+                raise
             if result.returncode == 0:
                 break
             evidence = _build_step_evidence(
@@ -2637,6 +3064,7 @@ def build_process_tree(
                 directory=build_root.parent,
                 secret_values=secret_values,
                 retain_log=retain_process_log,
+                secret_purposes=secret_purposes,
             )
             if network_attempt < max(
                 0, build_step_network_retries
@@ -2686,7 +3114,7 @@ def build_process_tree(
                             build_root=build_root,
                             env=env,
                             run=run,
-                            build_step_timeout_seconds=build_step_timeout_seconds,
+                            build_step_timeout_seconds=effective_build_step_timeout,
                             build_step_network_retries=build_step_network_retries,
                             sleep=sleep,
                             spawn_uid=spawn_uid,
@@ -2694,6 +3122,7 @@ def build_process_tree(
                             secret_values=secret_values,
                             retain_process_log=retain_process_log,
                             remaining_budget=remaining_budget,
+                            secret_purposes=secret_purposes,
                         )
                         if outcome is True:
                             ladder.record(process.name, tier, step)
@@ -2712,6 +3141,35 @@ def build_process_tree(
             continue
         if result.returncode != 0:
             raw_build_log = f"{result.stderr or ''}\n{result.stdout or ''}"
+            if _is_disk_full_failure(raw_build_log):
+                raise ProcessRuntimeError(
+                    "build",
+                    "build_failed",
+                    f"build step hit the platform disk space limit (ENOSPC): {evidence[-2000:]}",
+                    process=process.name,
+                    domain=FailureDomain.ENVIRONMENT,
+                )
+            if _is_missing_interpreter_build_output(raw_build_log):
+                build_reason = _classify_build_step_failure(
+                    build_dir, process.working_directory, raw_build_log
+                )
+                raise ProcessRuntimeError(
+                    "build",
+                    "runtime_unsupported",
+                    f"requested Python interpreter is unavailable in the snapshot "
+                    f"(shipped python {_SHIPPED_PYTHON_VERSIONS}): {evidence[-2000:]}",
+                    process=process.name,
+                    domain=FailureDomain.ENVIRONMENT,
+                    reason=build_reason,
+                )
+            if _is_egress_or_network_install_failure(step, raw_build_log):
+                raise ProcessRuntimeError(
+                    "build",
+                    "build_failed",
+                    f"package install blocked by sandbox network/egress policy: {evidence[-2000:]}",
+                    process=process.name,
+                    domain=FailureDomain.ENVIRONMENT,
+                )
             if ladder is not None and not _is_transient_build_network_failure(result):
                 tier_succeeded = False
                 remaining_budget = (
@@ -2727,7 +3185,7 @@ def build_process_tree(
                         build_root=build_root,
                         env=env,
                         run=run,
-                        build_step_timeout_seconds=build_step_timeout_seconds,
+                        build_step_timeout_seconds=effective_build_step_timeout,
                         build_step_network_retries=build_step_network_retries,
                         sleep=sleep,
                         spawn_uid=spawn_uid,
@@ -2735,6 +3193,7 @@ def build_process_tree(
                         secret_values=secret_values,
                         retain_process_log=retain_process_log,
                         remaining_budget=remaining_budget,
+                        secret_purposes=secret_purposes,
                     )
                     if outcome is True:
                         ladder.record(process.name, tier, step)
@@ -2755,6 +3214,8 @@ def build_process_tree(
                 domain=FailureDomain.AGENT,
                 reason=build_reason,
             )
+    for name, relative in process.workspaces.items():
+        _validate_build_workspace(build_dir, relative, name, process.name)
     if resolved_user is not None and isolation_mode() is IsolationMode.PER_USER:
         try:
             user_files.share_tree_with_group(build_dir, owner_uid=resolved_user.pw_uid)
@@ -4215,15 +4676,22 @@ def spawn_source_process(
     sitecustomize_hook: Path | None = None
     try:
         world_dir.mkdir(parents=True, exist_ok=True)
-        # The hook file carries two independent responsibilities (tool tracing, LiveKit
-        # worker isolation) behind one `sitecustomize.py`, so either env marker alone is
-        # enough to justify writing it -- a worker-isolation-only job must not silently miss
-        # the hook just because it happens not to also want tool tracing.
+        # The hook file carries independent responsibilities (tool tracing, LiveKit
+        # worker isolation, LiveKit agent_name override) behind one `sitecustomize.py`, so
+        # any env marker alone is enough to justify writing it -- a voice worker or
+        # worker-isolation-only job must not silently miss the hook just because it happens
+        # not to also want tool tracing.
+        node_tool_trace_due = (
+            process.environment.get("ALK_NODE_TOOL_TRACE") == "1"
+            and "HARNESS_TOOL_TRACE" in process.environment
+        )
         livekit_hook_due = (
-            "HARNESS_TOOL_TRACE" in process.environment
+            ("HARNESS_TOOL_TRACE" in process.environment and not node_tool_trace_due)
             or "FI_WORKER_HEALTH_PORT" in process.environment
+            or "LIVEKIT_AGENT_NAME" in process.environment
             or "ALK_OPENAI_AGENTS_CHAT_COMPLETIONS" in process.environment
             or "ALK_LANGGRAPH_POSTGRES_SETUP" in process.environment
+            or "ALK_LANGCHAIN_GATEWAY_MODEL" in process.environment
             or "ALK_WORLD_DOOR_URL" in process.environment
         )
         from fi.alk import _mode
@@ -4282,6 +4750,14 @@ def spawn_source_process(
                 0o444,
                 verify_content=True,
             )
+        if node_tool_trace_due:
+            # The Node in-process tool-call capture preload, named in NODE_OPTIONS below.
+            user_files.place_file(
+                world_dir / _NODE_TOOL_TRACE_HOOK,
+                Path(__file__).with_name(_NODE_TOOL_TRACE_HOOK).read_bytes(),
+                0o444,
+                verify_content=True,
+            )
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
             user_files.place_file(
@@ -4301,6 +4777,13 @@ def spawn_source_process(
             user_files.place_file(
                 world_dir / "langgraph_postgres_bootstrap.py",
                 Path(__file__).with_name("langgraph_postgres_bootstrap.py").read_bytes(),
+                0o444,
+                verify_content=True,
+            )
+        if process.environment.get("ALK_LANGCHAIN_GATEWAY_MODEL") == "1":
+            user_files.place_file(
+                world_dir / "langchain_gateway_bootstrap.py",
+                Path(__file__).with_name("langchain_gateway_bootstrap.py").read_bytes(),
                 0o444,
                 verify_content=True,
             )
@@ -4590,6 +5073,7 @@ def spawn_source_process(
             **config_environment,
             **authoritative_endpoints,
         },
+        node_version=process.node_version,
     )
     env.update(runtime_environment)
     for name, value in customer_code_environment.items():
@@ -4606,6 +5090,7 @@ def spawn_source_process(
         process.user is ProcessUser.SVC_DOOR
         or process.source_origin == "bundle"
         or livekit_hook_due
+        or node_tool_trace_due
     ):
         env["ALK_CALL_EXECUTION_FILE"] = str(world_dir.parent / SIMULATION_CALL_FILE)
     if process.local_auth:
@@ -4659,6 +5144,15 @@ def spawn_source_process(
             env["NODE_OPTIONS"] = (
                 f"{existing_node_opts} {esm_opt}" if existing_node_opts else esm_opt
             )
+    if node_tool_trace_due:
+        env["NODE_OPTIONS"] = " ".join(
+            part
+            for part in (
+                _node_require_option(world_dir.resolve() / _NODE_TOOL_TRACE_HOOK),
+                env.get("NODE_OPTIONS", "").strip(),
+            )
+            if part
+        )
     if mark_hook_due:
         # Node loads the hook before the process's own code, in this process and in every Node
         # process it starts; another runtime ignores the name. The process's own options follow.
@@ -5144,6 +5638,137 @@ def _postgres_probe_credentials(
     return creds.username, creds.password, f"w{world_index}"
 
 
+_SCHEMA_PERMISSION_DENIED_RE = re.compile(
+    r"permission denied for schema\b"
+    r"|permission denied to create temporary tables\b"
+    r"|permission denied to create extension\b"
+    r"|must be owner of (?:table|index|sequence|view|materialized view|type)\b",
+    re.IGNORECASE,
+)
+_SQLSTATE_42501_RE = re.compile(
+    r"\bsqlstate\s*[\[:(=]?\s*['\"]?42501['\"]?"
+    r"|\bpgcode\s*[:=]\s*['\"]?42501['\"]?",
+    re.IGNORECASE,
+)
+_SCHEMA_DDL_CONTEXT_RE = re.compile(
+    r"\b(?:create\s+(?:temp(?:orary)?\s+)?table|alter\s+table|drop\s+table"
+    r"|truncate\b|create\s+(?:unique\s+)?index|create\s+schema|create_all\b)",
+    re.IGNORECASE,
+)
+
+
+def _bundle_has_world_postgres(manifest: EnvironmentBundleV2) -> bool:
+    capabilities = getattr(manifest, "capabilities", None) or {}
+    if any(
+        getattr(cap, "protocol", None) is CapabilityProtocol.POSTGRES
+        for cap in capabilities.values()
+    ):
+        return True
+    processes = getattr(manifest, "processes", None) or ()
+    return any(
+        isinstance(proc, ManagedProcess) and proc.engine is ManagedEngine.POSTGRES
+        for proc in processes
+    )
+
+
+def _handle_captured_output(handle: Any) -> str:
+    if handle is None:
+        return ""
+    target = handle.handle if isinstance(handle, SpawnedWorldProcess) else handle
+    fn = getattr(target, "captured_output", None)
+    if not callable(fn):
+        return ""
+    output = fn()
+    return output if isinstance(output, str) else ""
+
+
+def _output_since_offset(
+    handle: Any, entry: int | tuple[Any, int] | None = None
+) -> str:
+    output = _handle_captured_output(handle)
+    if entry is None:
+        return output
+    target = handle.handle if isinstance(handle, SpawnedWorldProcess) else handle
+    if isinstance(entry, tuple):
+        expected_handle, offset = entry
+        if expected_handle is not target:
+            return output
+    else:
+        offset = entry
+    return output[offset:] if offset > 0 else output
+
+
+def _is_world_db_schema_change_error(output: str) -> bool:
+    if not output:
+        return False
+    tail = output[-4096:]
+    if _SCHEMA_PERMISSION_DENIED_RE.search(tail):
+        return True
+    return any(
+        _SQLSTATE_42501_RE.search(line) and _SCHEMA_DDL_CONTEXT_RE.search(line)
+        for line in tail.splitlines()
+    )
+
+
+def _is_world_db_schema_change_failure(
+    manifest: EnvironmentBundleV2,
+    process: Any,
+    handle: Any,
+    *,
+    output_offset: int | tuple[Any, int] | None = None,
+) -> bool:
+    if not (
+        isinstance(process, SourceProcess) and process.source_origin != "bundle"
+    ):
+        return False
+    if not _bundle_has_world_postgres(manifest):
+        return False
+    return _is_world_db_schema_change_error(
+        _output_since_offset(handle, output_offset)
+    )
+
+
+def _schema_change_cause_from_handles(
+    manifest: EnvironmentBundleV2,
+    handles: Mapping[str, Any] | None,
+    *,
+    preferred_service: str | None = None,
+    control_handle: Any = None,
+    exited_only: bool = False,
+    include_other_exited: bool = True,
+    output_offsets: Mapping[str, int | tuple[Any, int]] | None = None,
+) -> FailureCause | None:
+    if not _bundle_has_world_postgres(manifest):
+        return None
+    processes_by_name = {
+        proc.name: proc
+        for proc in (getattr(manifest, "processes", None) or ())
+        if isinstance(proc, SourceProcess) and proc.source_origin != "bundle"
+    }
+    if not processes_by_name:
+        return None
+    candidates: list[str] = []
+    if preferred_service and preferred_service in processes_by_name:
+        candidates.append(preferred_service)
+    if include_other_exited:
+        for name in processes_by_name:
+            if name not in candidates:
+                candidates.append(name)
+    for name in candidates:
+        handle = (handles or {}).get(name)
+        if handle is None and name == preferred_service:
+            handle = control_handle
+        if handle is None:
+            continue
+        is_preferred = name == preferred_service
+        if (exited_only or not is_preferred) and not _control_handle_exited(handle):
+            continue
+        output = _output_since_offset(handle, (output_offsets or {}).get(name))
+        if _is_world_db_schema_change_error(output):
+            return FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    return None
+
+
 def wait_for_dependency(
     manifest: EnvironmentBundleV2,
     dependency_name: str,
@@ -5153,6 +5778,7 @@ def wait_for_dependency(
     spawned: SpawnedWorldProcess,
     credentials: dict[str, EngineCredentials] | None = None,
     prober: CapabilityProber = default_capability_prober,
+    output_offset: int | tuple[Any, int] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
@@ -5226,6 +5852,12 @@ def wait_for_dependency(
                 # A dead process cannot become ready. Returning ``False`` here used to make
                 # validation wait the full (typically 180-second) probe deadline on every repair
                 # attempt, hiding an immediately actionable target-process crash.
+                schema_change = _is_world_db_schema_change_failure(
+                    manifest,
+                    dependency,
+                    spawned.handle,
+                    output_offset=output_offset,
+                )
                 raise ProcessRuntimeError(
                     "depends_on",
                     "spawn_failed",
@@ -5233,16 +5865,82 @@ def wait_for_dependency(
                     f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
                     process=dependency_name,
                     domain=(
-                        FailureDomain.AGENT
-                        if is_repository_source
-                        else FailureDomain.INFRASTRUCTURE
+                        FailureDomain.ENVIRONMENT
+                        if schema_change
+                        else (
+                            FailureDomain.AGENT
+                            if is_repository_source
+                            else FailureDomain.INFRASTRUCTURE
+                        )
                     ),
                     cause=(
-                        FailureCause.AGENT_EXITED_BEFORE_READY
-                        if is_agent and is_repository_source
-                        else None
+                        FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+                        if schema_change
+                        else (
+                            FailureCause.AGENT_EXITED_BEFORE_READY
+                            if is_agent and is_repository_source
+                            else None
+                        )
                     ),
                     reason=(
+                        None
+                        if schema_change
+                        else (
+                            (
+                                FailureReason(
+                                    code=ReasonCode.AGENT_CRASHED_ON_START,
+                                    owner=RepairOwner.AGENT,
+                                )
+                                if is_agent
+                                else FailureReason(
+                                    code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                                    owner=RepairOwner.SOURCE,
+                                )
+                            )
+                            if is_repository_source
+                            else None
+                        )
+                    ),
+                )
+            return False
+
+        combined_timeout = max(probe.timeout_seconds for probe in probes)
+
+        def _probe_timeout_error() -> ProcessRuntimeError:
+            exited_source = is_repository_source and _handle_exited(spawned.handle)
+            schema_change = _is_world_db_schema_change_failure(
+                manifest,
+                dependency,
+                spawned.handle,
+                output_offset=output_offset,
+            )
+            return ProcessRuntimeError(
+                "depends_on",
+                "depends_on_timeout",
+                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
+                process=dependency_name,
+                domain=(
+                    FailureDomain.ENVIRONMENT
+                    if schema_change
+                    else (
+                        FailureDomain.AGENT
+                        if exited_source
+                        else FailureDomain.INFRASTRUCTURE
+                    )
+                ),
+                cause=(
+                    FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+                    if schema_change
+                    else (
+                        FailureCause.AGENT_NOT_READY_IN_TIME
+                        if is_agent and is_repository_source
+                        else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+                    )
+                ),
+                reason=(
+                    None
+                    if schema_change
+                    else (
                         (
                             FailureReason(
                                 code=ReasonCode.AGENT_CRASHED_ON_START,
@@ -5254,47 +5952,11 @@ def wait_for_dependency(
                                 owner=RepairOwner.SOURCE,
                             )
                         )
-                        if is_repository_source
-                        else None
-                    ),
-                )
-            return False
-
-        combined_timeout = max(probe.timeout_seconds for probe in probes)
-
-        def _probe_timeout_error() -> ProcessRuntimeError:
-            exited_source = is_repository_source and _handle_exited(spawned.handle)
-            return ProcessRuntimeError(
-                "depends_on",
-                "depends_on_timeout",
-                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
-                process=dependency_name,
-                domain=(
-                    FailureDomain.AGENT
-                    if exited_source
-                    else FailureDomain.INFRASTRUCTURE
-                ),
-                cause=(
-                    FailureCause.AGENT_NOT_READY_IN_TIME
-                    if is_agent and is_repository_source
-                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
-                ),
-                reason=(
-                    (
-                        FailureReason(
-                            code=ReasonCode.AGENT_CRASHED_ON_START,
-                            owner=RepairOwner.AGENT,
-                        )
-                        if is_agent
+                        if exited_source
                         else FailureReason(
-                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
-                            owner=RepairOwner.SOURCE,
+                            code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                            owner=RepairOwner.INFRASTRUCTURE,
                         )
-                    )
-                    if exited_source
-                    else FailureReason(
-                        code=ReasonCode.DEPENDS_ON_TIMEOUT,
-                        owner=RepairOwner.INFRASTRUCTURE,
                     )
                 ),
             )
@@ -5337,6 +5999,12 @@ def wait_for_dependency(
             # A dependency that has already died can never pass its check; waiting out the
             # full timeout only hides the crash. Surface its own output instead: this is the
             # customer's process (`SourceProcess`), so the fault is theirs to read, not infra.
+            schema_change = _is_world_db_schema_change_failure(
+                manifest,
+                dependency,
+                spawned.handle,
+                output_offset=output_offset,
+            )
             raise ProcessRuntimeError(
                 "depends_on",
                 "spawn_failed",
@@ -5344,16 +6012,78 @@ def wait_for_dependency(
                 f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
                 process=dependency_name,
                 domain=(
-                    FailureDomain.AGENT
-                    if is_repository_source
-                    else FailureDomain.INFRASTRUCTURE
+                    FailureDomain.ENVIRONMENT
+                    if schema_change
+                    else (
+                        FailureDomain.AGENT
+                        if is_repository_source
+                        else FailureDomain.INFRASTRUCTURE
+                    )
                 ),
                 cause=(
-                    FailureCause.AGENT_EXITED_BEFORE_READY
-                    if is_agent and is_repository_source
-                    else None
+                    FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+                    if schema_change
+                    else (
+                        FailureCause.AGENT_EXITED_BEFORE_READY
+                        if is_agent and is_repository_source
+                        else None
+                    )
                 ),
                 reason=(
+                    None
+                    if schema_change
+                    else (
+                        (
+                            FailureReason(
+                                code=ReasonCode.AGENT_CRASHED_ON_START,
+                                owner=RepairOwner.AGENT,
+                            )
+                            if is_agent
+                            else FailureReason(
+                                code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                                owner=RepairOwner.SOURCE,
+                            )
+                        )
+                        if is_repository_source
+                        else None
+                    )
+                ),
+            )
+        return False
+
+    def _started_check_timeout_error() -> ProcessRuntimeError:
+        exited = is_repository_source and _handle_exited(spawned.handle)
+        schema_change = _is_world_db_schema_change_failure(
+            manifest,
+            dependency,
+            spawned.handle,
+            output_offset=output_offset,
+        )
+        return ProcessRuntimeError(
+            "depends_on",
+            "depends_on_timeout",
+            f"{dependency_name}: started_check did not pass within "
+            f"{started_check.timeout_seconds}s{given}"
+            f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
+            process=dependency_name,
+            domain=(
+                FailureDomain.ENVIRONMENT
+                if schema_change
+                else (FailureDomain.AGENT if exited else FailureDomain.INFRASTRUCTURE)
+            ),
+            cause=(
+                FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+                if schema_change
+                else (
+                    FailureCause.AGENT_NOT_READY_IN_TIME
+                    if is_agent and is_repository_source
+                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+                )
+            ),
+            reason=(
+                None
+                if schema_change
+                else (
                     (
                         FailureReason(
                             code=ReasonCode.AGENT_CRASHED_ON_START,
@@ -5365,43 +6095,11 @@ def wait_for_dependency(
                             owner=RepairOwner.SOURCE,
                         )
                     )
-                    if is_repository_source
-                    else None
-                ),
-            )
-        return False
-
-    def _started_check_timeout_error() -> ProcessRuntimeError:
-        exited = is_repository_source and _handle_exited(spawned.handle)
-        return ProcessRuntimeError(
-            "depends_on",
-            "depends_on_timeout",
-            f"{dependency_name}: started_check did not pass within "
-            f"{started_check.timeout_seconds}s{given}"
-            f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
-            process=dependency_name,
-            domain=FailureDomain.AGENT if exited else FailureDomain.INFRASTRUCTURE,
-            cause=(
-                FailureCause.AGENT_NOT_READY_IN_TIME
-                if is_agent and is_repository_source
-                else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
-            ),
-            reason=(
-                (
-                    FailureReason(
-                        code=ReasonCode.AGENT_CRASHED_ON_START,
-                        owner=RepairOwner.AGENT,
-                    )
-                    if is_agent
+                    if exited
                     else FailureReason(
-                        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
-                        owner=RepairOwner.SOURCE,
+                        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                        owner=RepairOwner.INFRASTRUCTURE,
                     )
-                )
-                if exited
-                else FailureReason(
-                    code=ReasonCode.DEPENDS_ON_TIMEOUT,
-                    owner=RepairOwner.INFRASTRUCTURE,
                 )
             ),
         )
@@ -6696,7 +7394,8 @@ def _rewrite_sql_lines(
     if file.suffix.lower() != ".sql":
         return file, 0
     try:
-        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+        with file.open(encoding="utf-8-sig") as source:
+            lines = source.readlines()
     except (OSError, UnicodeDecodeError):
         return file, 0
     kept: list[str] = []
@@ -6713,7 +7412,6 @@ def _rewrite_sql_lines(
     descriptor, name = tempfile.mkstemp(prefix=prefix, suffix=".sql")
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.writelines(kept)
-    # The store's own user runs psql on it.
     os.chmod(name, 0o644)
     return Path(name), changed
 
@@ -7145,7 +7843,9 @@ class SpawnContext:
     user_resolver: Callable[[str], "pwd.struct_passwd | None"] = default_user_resolver
     require_declared_user: bool = False
     chown: user_files.Chown = user_files.chown_no_follow
-    build_step_timeout_seconds: float = _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS
+    build_step_timeout_seconds: float = field(
+        default_factory=_default_build_step_timeout_seconds
+    )
     runtime_validation: bool = False
     # §2c/§5 store command seams (below) — defaulted so every existing `SpawnContext(...)` call
     # in P5's own tests keeps working unchanged; Phase 6 callers override them with spies.
@@ -7180,6 +7880,32 @@ class WorldSpawnResult:
     endpoints: dict[str, RuntimeEndpoint]
 
 
+def _world_surface_environment(
+    context: SpawnContext,
+    world_index: int,
+    endpoints: dict[str, RuntimeEndpoint],
+    *,
+    keep_surface_alive: bool = False,
+) -> dict[str, str]:
+    """Start or reuse a world's browser/desktop surface and return its environment variables."""
+    if keep_surface_alive:
+        existing_browser = context.browsers.get(world_index)
+        live_session = (
+            getattr(existing_browser, "browser_session", None)
+            if existing_browser is not None
+            else None
+        )
+        is_alive_fn = (
+            getattr(live_session, "is_alive", None)
+            if live_session is not None
+            else None
+        )
+        if callable(is_alive_fn) and is_alive_fn():
+            sync_world_surface_routes(context, world_index, endpoints)
+            return dict(existing_browser.environment())
+    return world_browser_environment(context, world_index, endpoints)
+
+
 def spawn_world(
     manifest: EnvironmentBundleV2,
     *,
@@ -7188,6 +7914,7 @@ def spawn_world(
     shared_handles: dict[str, SpawnedWorldProcess] | None = None,
     preserve_site_key: bool = False,
     keep_surface_alive: bool = False,
+    output_offsets: Mapping[str, int | tuple[Any, int]] | None = None,
 ) -> WorldSpawnResult:
     """Spawns every process for ONE world in dependency order, waiting for each dependency and
     every spawned source process's own readiness/started check (§2b). The latter matters for a
@@ -7255,6 +7982,7 @@ def spawn_world(
                     spawned=handles[dependency_name],
                     credentials=context.credentials,
                     prober=context.prober,
+                    output_offset=(output_offsets or {}).get(dependency_name),
                 )
             if isinstance(process, ManagedProcess):
                 data_dir = managed_engine_data_dir(
@@ -7307,29 +8035,12 @@ def spawn_world(
                             }
                         )
                     if browser_environment is None:
-                        if keep_surface_alive:
-                            existing_browser = context.browsers.get(world_index)
-                            live_session = (
-                                getattr(existing_browser, "browser_session", None)
-                                if existing_browser is not None
-                                else None
-                            )
-                            is_alive_fn = (
-                                getattr(live_session, "is_alive", None)
-                                if live_session is not None
-                                else None
-                            )
-                            if callable(is_alive_fn) and is_alive_fn():
-                                sync_world_surface_routes(
-                                    context, world_index, endpoints
-                                )
-                                browser_environment = dict(
-                                    existing_browser.environment()
-                                )
-                        if browser_environment is None:
-                            browser_environment = world_browser_environment(
-                                context, world_index, endpoints
-                            )
+                        browser_environment = _world_surface_environment(
+                            context,
+                            world_index,
+                            endpoints,
+                            keep_surface_alive=keep_surface_alive,
+                        )
                     agent_environment = {
                         **(
                             _egress_environment(
@@ -7381,6 +8092,16 @@ def spawn_world(
                     credentials=context.credentials,
                     prober=context.prober,
                 )
+        if (
+            browser_environment is None
+            and manifest.metadata.get("packaging") == REMOTE_CUA_PACKAGING
+        ):
+            browser_environment = _world_surface_environment(
+                context,
+                world_index,
+                endpoints,
+                keep_surface_alive=keep_surface_alive,
+            )
         sync_world_surface_routes(context, world_index, endpoints)
     except BaseException as exc:
         # N4, p6-review-r2 (MAJOR): a `depends_on_timeout`/`spawn_failed` partway through this
@@ -7423,6 +8144,7 @@ def build_process_trees(
             secret_values=context.secret_values,
             retain_process_log=context.retain_process_log,
             ladder=ladder,
+            secret_purposes=context.secret_purposes,
         )
         for process in manifest.processes
         if isinstance(process, SourceProcess)
@@ -7458,11 +8180,20 @@ def probe_runtime_health(
     declared `readiness` entry for a capability this runtime actually exposes must pass; a
     capability with no readiness entry declared carries no health obligation (§2b: "Health/
     readiness is otherwise declared ONLY in the capability-level `readiness` section")."""
+    return _first_failed_readiness_probe(manifest, runtime, prober=prober) is None
+
+
+def _first_failed_readiness_probe(
+    manifest: EnvironmentBundleV2,
+    runtime: EnvironmentRuntime,
+    *,
+    prober: CapabilityProber = default_capability_prober,
+) -> ReadinessProbeV2 | None:
     for probe in manifest.readiness:
         endpoint = runtime.endpoints.get(probe.capability)
         capability = manifest.capabilities.get(probe.capability)
         if endpoint is None or capability is None:
-            return False
+            return probe
         host, port = _split_host_port(endpoint.address)
         user = password = dbname = None
         if capability.protocol is CapabilityProtocol.POSTGRES:
@@ -7485,8 +8216,8 @@ def probe_runtime_health(
             password=password,
             dbname=dbname,
         ):
-            return False
-    return True
+            return probe
+    return None
 
 
 async def healthy(
@@ -7778,6 +8509,8 @@ def _poll_runtime_health(
     *,
     prober: CapabilityProber,
     control_handle: Any = None,
+    handles: Mapping[str, Any] | None = None,
+    output_offsets: Mapping[str, int | tuple[Any, int]] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
@@ -7805,16 +8538,59 @@ def _poll_runtime_health(
     )
     runtime.unhealthy_cause = None
     deadline = clock() + timeout
-    while True:
+    while not _control_handle_exited(control_handle):
+        failed = _first_failed_readiness_probe(manifest, runtime, prober=prober)
+        # The probe may block until the deadline or return a stale success during shutdown.
         if _control_handle_exited(control_handle):
-            runtime.unhealthy_cause = FailureCause.AGENT_EXITED_BEFORE_READY
-            return False
-        if probe_runtime_health(manifest, runtime, prober=prober):
+            break
+        if failed is None:
             runtime.unhealthy_cause = None
             return True
+        capability = manifest.capabilities.get(failed.capability)
+        preferred = capability.service if capability is not None else None
+        exited_schema_cause = _schema_change_cause_from_handles(
+            manifest,
+            handles,
+            preferred_service=preferred,
+            control_handle=control_handle,
+            exited_only=True,
+            output_offsets=output_offsets,
+        )
+        if exited_schema_cause is not None:
+            runtime.unhealthy_cause = exited_schema_cause
+            return False
         if clock() >= deadline:
+            schema_cause = _schema_change_cause_from_handles(
+                manifest,
+                handles,
+                preferred_service=preferred,
+                control_handle=control_handle,
+                output_offsets=output_offsets,
+            )
+            if schema_cause is not None:
+                runtime.unhealthy_cause = schema_cause
+            elif capability is not None and failed.capability in runtime.endpoints:
+                runtime.unhealthy_cause = (
+                    FailureCause.AGENT_NOT_READY_IN_TIME
+                    if capability.service == manifest.runtime.control_service
+                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+                )
             return False
         sleep(interval)
+    schema_cause = _schema_change_cause_from_handles(
+        manifest,
+        handles,
+        preferred_service=manifest.runtime.control_service,
+        control_handle=control_handle,
+        include_other_exited=False,
+        output_offsets=output_offsets,
+    )
+    runtime.unhealthy_cause = (
+        schema_cause
+        if schema_cause is not None
+        else FailureCause.AGENT_EXITED_BEFORE_READY
+    )
+    return False
 
 
 # --- §5.3 build output (`build.json`) ---------------------------------------------------------
@@ -7897,10 +8673,13 @@ class BuildOutput:
         }
 
 
+def build_output_path(work_directory: Path) -> Path:
+    return work_directory / "artifacts" / "build.json"
+
+
 def write_build_output(work_directory: Path, build_output: BuildOutput) -> Path:
-    artifacts_dir = work_directory / "artifacts"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    target = artifacts_dir / "build.json"
+    target = build_output_path(work_directory)
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
         json.dumps(build_output.to_json(), indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -9013,7 +9792,8 @@ _NORMALISE_MEMBERSHIPS = (
     f"OR (m.rolname ~ '^{READER_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{READER_ROLE}') "
     f"OR (m.rolname IN ('{WORLD_ROLE_GROUP}', '{DOOR_ROLE_GROUP}', '{LOG_ROLE_GROUP}', '{READER_ROLE}') "
     "AND g.rolname NOT LIKE 'pg\\_%' "
-    f"AND NOT (m.rolname = '{DOOR_ROLE_GROUP}' AND g.rolname = '{WORLD_ROLE_GROUP}')))) "
+    f"AND NOT (m.rolname = '{DOOR_ROLE_GROUP}' AND g.rolname = '{WORLD_ROLE_GROUP}') "
+    f"AND NOT (m.rolname = '{WORLD_ROLE_GROUP}' AND g.rolname = '{READER_ROLE}')))) "
     "LOOP EXECUTE format('REVOKE %I FROM %I GRANTED BY %I CASCADE', r.grp, r.member, r.grantor); END LOOP; END $$"
 )
 
@@ -10130,6 +10910,9 @@ def _reset_template_database(
             ]
         statements += _reader_login_statements(reader, world_db)
         statements.append(f'ALTER DATABASE "{world_db}" ALLOW_CONNECTIONS true')
+        if role is not None and reader is not None:
+            statements.append(f'GRANT "{READER_ROLE}" TO "{WORLD_ROLE_GROUP}"')
+            statements.append(f'GRANT TEMP ON DATABASE "{world_db}" TO "{READER_ROLE}"')
         for statement in statements:
             _call_sql(
                 sql_runner,
@@ -10264,6 +11047,14 @@ def _clone_or_reset_world(
         )
         and _stores_reset_in_place(manifest)
         and _surface_reset_in_place(manifest, context, world_index)
+        and all(
+            process.name in job_shared_handles
+            for process in manifest.processes
+            if isinstance(process, ManagedProcess)
+        )
+        and not any(
+            isinstance(p, SourceProcess) and p.workspaces for p in manifest.processes
+        )
     )
     existing_browser = context.browsers.get(world_index)
     browser_has_live_reset = (
@@ -10352,7 +11143,14 @@ def _clone_or_reset_world(
             if name not in agent_process_names
         }
         kept_handles.update(new_handles)
-        if agent_process_names:
+        if (
+            agent_process_names
+            or manifest.metadata.get("packaging") == REMOTE_CUA_PACKAGING
+        ):
+            kept_offsets = {
+                name: (h.handle, len(_handle_captured_output(h)))
+                for name, h in kept_handles.items()
+            }
             return spawn_world(
                 manifest,
                 world_index=world_index,
@@ -10360,6 +11158,7 @@ def _clone_or_reset_world(
                 shared_handles=kept_handles,
                 preserve_site_key=True,
                 keep_surface_alive=True,
+                output_offsets=kept_offsets,
             )
         return WorldSpawnResult(
             handles=kept_handles,
@@ -10749,6 +11548,51 @@ def run_conformance_gate(
 # --- §0.3/§4 rule 1 secrets lifetime (B3, p6-review-r1) ---------------------------------------
 
 
+def _read_job_document(
+    work_directory: Path,
+    *,
+    strict: bool = False,
+    stage: str = "secrets",
+) -> dict[str, Any] | None:
+    """Read ``work_directory/job.json`` in one place.
+
+    Returns ``None`` when ``job.json`` is absent so local and unit-test lanes keep working
+    without a platform job file. When ``job.json`` is unreadable, invalid JSON, or not a JSON
+    object, raises a typed ``ProcessRuntimeError`` if ``strict=True`` and otherwise logs at
+    debug level and returns ``None``.
+    """
+    job_json_path = work_directory / "job.json"
+    if not job_json_path.exists():
+        return None
+    try:
+        raw = json.loads(job_json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ProcessRuntimeError(
+                stage,
+                "spawn_failed",
+                f"{job_json_path}: unreadable or not valid JSON: {exc}",
+                domain=FailureDomain.INFRASTRUCTURE,
+            ) from exc
+        logger.debug("%s: unreadable or not valid JSON; ignoring", job_json_path)
+        return None
+    if not isinstance(raw, dict):
+        if strict:
+            raise ProcessRuntimeError(
+                stage,
+                "spawn_failed",
+                f"{job_json_path}: expected a JSON object, got {type(raw).__name__}",
+                domain=FailureDomain.INFRASTRUCTURE,
+            )
+        logger.debug(
+            "%s: expected a JSON object, got %s; ignoring",
+            job_json_path,
+            type(raw).__name__,
+        )
+        return None
+    return raw
+
+
 def _read_job_id(work_directory: Path) -> str:
     """Return the job identifier used by explicitly declared ``{{JOB_ID}}`` templates.
 
@@ -10757,12 +11601,8 @@ def _read_job_id(work_directory: Path) -> str:
     shared constant, because ``{{JOB_ID}}`` isolates external dispatch namespaces (a LiveKit
     agent name) that other sandboxes on the same project also register in.
     """
-    path = work_directory / "job.json"
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        raw = None
-    value = str(raw.get("job_id") or "").strip() if isinstance(raw, dict) else ""
+    raw = _read_job_document(work_directory)
+    value = str(raw.get("job_id") or "").strip() if raw is not None else ""
     return value or f"local-{secrets.token_hex(4)}"
 
 
@@ -10779,11 +11619,8 @@ def _dispatch_identity(job_id: str, attempt_id: str | None) -> str:
 
 def _read_job_metadata(work_directory: Path) -> dict[str, Any]:
     """Read raw ``metadata`` dict from ``work_directory/job.json``, or ``{}`` when absent."""
-    try:
-        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(raw, dict):
+    raw = _read_job_document(work_directory)
+    if raw is None:
         return {}
     metadata = raw.get("metadata")
     return dict(metadata) if isinstance(metadata, dict) else {}
@@ -10800,14 +11637,8 @@ def _read_customer_code_environment(work_directory: Path) -> dict[str, str]:
     shape is checked through `HarnessJobMetadata` (job.py); the names and the values are not
     re-checked, the platform already did.
     """
-    try:
-        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    metadata = raw.get("metadata")
-    if not isinstance(metadata, dict):
+    metadata = _read_job_metadata(work_directory)
+    if not metadata:
         return {}
     if "customer_code_environment" not in metadata:
         return {}
@@ -11111,7 +11942,8 @@ def _read_job_secret_purposes(work_directory: Path) -> dict[str, str]:
     `infrastructure` (a corrupted upload, not a bundle-authoring fault the customer caused).
     """
     job_json_path = work_directory / "job.json"
-    if not job_json_path.exists():
+    raw = _read_job_document(work_directory, strict=True, stage="secrets")
+    if raw is None:
         # A real gap on the hosted path (§0.2 guarantees the file), not a local-lane default to
         # paper over silently — the caller still proceeds (a constructor-supplied `secret_purpose_
         # map`, or the local/test lane, never needs this file at all), but every alias in
@@ -11124,22 +11956,6 @@ def _read_job_secret_purposes(work_directory: Path) -> dict[str, str]:
             job_json_path,
         )
         return {}
-    try:
-        raw = json.loads(job_json_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ProcessRuntimeError(
-            "secrets",
-            "spawn_failed",
-            f"{job_json_path}: unreadable or not valid JSON: {exc}",
-            domain=FailureDomain.INFRASTRUCTURE,
-        ) from exc
-    if not isinstance(raw, dict):
-        raise ProcessRuntimeError(
-            "secrets",
-            "spawn_failed",
-            f"{job_json_path}: expected a JSON object, got {type(raw).__name__}",
-            domain=FailureDomain.INFRASTRUCTURE,
-        )
     agent = raw.get("agent")
     refs = agent.get("secret_refs") if isinstance(agent, dict) else None
     if not isinstance(refs, dict):
@@ -11321,7 +12137,7 @@ class ProcessRuntimeProvider:
             [str], "pwd.struct_passwd | None"
         ] = default_user_resolver,
         chown: user_files.Chown = user_files.chown_no_follow,
-        build_step_timeout_seconds: float = _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS,
+        build_step_timeout_seconds: float | None = None,
         token: Callable[[], str] | None = None,
         secrets_path: Path = Path("/run/futureagi/secrets.json"),
         close_wait_timeout_seconds: float = _TERMINATE_WAIT_SECONDS,
@@ -11353,7 +12169,11 @@ class ProcessRuntimeProvider:
         self._copy = copy
         self._user_resolver = user_resolver
         self._chown = chown
-        self._build_step_timeout_seconds = build_step_timeout_seconds
+        self._build_step_timeout_seconds = (
+            _default_build_step_timeout_seconds()
+            if build_step_timeout_seconds is None
+            else build_step_timeout_seconds
+        )
         self._token = token
         self._secrets_path = secrets_path
         # N12, p6-review-r2: `close()`'s own bound on the per-handle wait/kill escalation — §0.7's
@@ -12164,6 +12984,9 @@ class ProcessRuntimeProvider:
                     job_shared_handles=self._job_shared_handles,
                     world_handles=self._world_handles,
                 )
+                for gate_world_index in (0, 1):
+                    if (gate_rt := self._runtimes.get(gate_world_index)) is not None:
+                        self._refresh_hook_auth_token(gate_rt)
                 build_output.conformance = passed
                 build_output.conformance_reason = reason
                 self._conformance_checked = True
@@ -12227,6 +13050,7 @@ class ProcessRuntimeProvider:
         for world_index in range(effective):
             runtime = self._runtimes[world_index]
             if runtime.state is RuntimeState.PREPARING:
+                _refresh_hook_auth_token(runtime.metadata)
                 # N2, p6-review-r2 (BLOCKER): polls (`_poll_runtime_health`), never samples once —
                 # nothing waits for the DAG's terminal process (`spawn_world` only waits on
                 # `depends_on` edges), so a single-shot probe here marked a bundle whose readiness-
@@ -12237,6 +13061,7 @@ class ProcessRuntimeProvider:
                     runtime,
                     prober=context.prober,
                     control_handle=self._control_handle_for(world_index),
+                    handles=self._world_handles.get(world_index),
                 )
                 runtime.state = (
                     RuntimeState.READY if healthy_now else RuntimeState.UNHEALTHY
@@ -13137,11 +13962,11 @@ class ProcessRuntimeProvider:
                         self._context.work_directory, world_index, tracer.name
                     ),
                 )
-        if metadata.get("tool_trace_path"):
-            token = _read_hook_auth_token(Path(metadata["tool_trace_path"]).parent)
-            if token:
-                metadata["hook_auth_token"] = token
+        _refresh_hook_auth_token(metadata)
         return metadata
+
+    def _refresh_hook_auth_token(self, target: EnvironmentRuntime) -> None:
+        _refresh_hook_auth_token(target.metadata)
 
     def _drop_world_shared_databases(self, world_index: int) -> None:
         """m4, p6-review-r1: reconciling W down (e.g. after a conformance-gate degrade from 3 to
@@ -13208,12 +14033,21 @@ class ProcessRuntimeProvider:
                 )
 
     def _retain_process_log(self, path: Path) -> None:
-        from .process_diagnostics import retain_process_log
+        from .process_diagnostics import (
+            filter_harness_diagnostic_redactions,
+            retain_process_log,
+        )
 
         work = self._diagnostic_work_directory
         if work is None or self._diagnostic_logs_retained >= 512:
             return
-        secrets = dict(self._secret_values) if self._secrets_loaded else None
+        secrets = (
+            filter_harness_diagnostic_redactions(
+                self._secret_values, purposes=self._secret_purposes
+            )
+            if self._secrets_loaded
+            else None
+        )
         if secrets is not None:
             secrets.update(self._diagnostic_engine_secrets)
         if self._context and self._context.local_auth_redactions:
@@ -13377,6 +14211,17 @@ class ProcessRuntimeProvider:
                 "reset() called before provision()",
             )
         world_index = runtime.world_index
+        kept_offsets: dict[str, tuple[Any, int]] | None = (
+            {
+                name: (
+                    h.handle if isinstance(h, SpawnedWorldProcess) else h,
+                    len(_handle_captured_output(h)),
+                )
+                for name, h in (self._world_handles.get(world_index) or {}).items()
+            }
+            if keep_processes
+            else None
+        )
         existing_proxy = self._context.egress_proxies.get(world_index)
         if existing_proxy is not None:
             existing_proxy.clear_blocked()
@@ -13458,6 +14303,9 @@ class ProcessRuntimeProvider:
         current._egress_proxy = self._context.egress_proxies.get(world_index)
         current._site_key = self._context.site_keys.get(world_index)
         current._agent_log_path = self._agent_log_path_for(world_index, handles)
+        self._refresh_hook_auth_token(current)
+        if runtime is not current:
+            self._refresh_hook_auth_token(runtime)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
             return
@@ -13472,6 +14320,8 @@ class ProcessRuntimeProvider:
             current,
             prober=self._context.prober,
             control_handle=self._control_handle_for(world_index),
+            handles=self._world_handles.get(world_index),
+            output_offsets=kept_offsets,
         )
         # READY is set last, once the world names its provider clone (when the bundle
         # declares one): a raise on the way leaves it UNHEALTHY, never READY.
@@ -13627,6 +14477,40 @@ class ProcessRuntimeProvider:
         if self._context is None or self._context.policy_endpoint is None:
             return None
         return getattr(self, "_provider_attempt_id", None) or None
+
+    def open_policy_relay(
+        self,
+        call_file: Path,
+        limits: Any = None,
+        *,
+        translate_responses: bool = True,
+    ) -> PolicyRelay:
+        """Open a per-trial PolicyRelay using the provider's held trainer endpoint & key.
+
+        The trainer's API key never leaves the provider and the returned relay.
+        """
+        if self._context is None or self._context.policy_endpoint is None:
+            raise ProcessRuntimeError(
+                "spawn",
+                "policy_endpoint_missing",
+                "no policy_endpoint configured on this run",
+                domain=FailureDomain.ENVIRONMENT,
+            )
+        pe = self._context.policy_endpoint
+        if len(pe) == 2:
+            base_url, key = pe
+            url_mode = "header"
+        else:
+            base_url, key, url_mode = pe[:3]
+        return PolicyRelay(
+            base_url,
+            key,
+            call_file,
+            url_mode=url_mode,
+            served_model=getattr(self._context, "policy_model", None),
+            limits=limits,
+            translate_responses=translate_responses,
+        )
 
     async def close(self, *, work_directory: Path) -> None:
         import asyncio
