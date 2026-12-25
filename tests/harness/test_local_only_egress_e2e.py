@@ -77,6 +77,7 @@ def _env(tmp_path, sink, artifacts):
     env = {name: os.environ[name] for name in ('PATH', 'SYSTEMROOT') if name in os.environ}
     env.update(HOME=str(tmp_path), FI_API_KEY='shell-test', FI_SECRET_KEY='shell-test',
                FI_BASE_URL=sink.url, HARNESS_PLATFORM_URL=sink.url,
+               HARNESS_PLATFORM_API_KEY='shell-test', HARNESS_PLATFORM_SECRET_KEY='shell-test',
                OTEL_EXPORTER_OTLP_ENDPOINT=sink.url,
                AGENT_LEARNING_LEDGER_PATH=str(artifacts / 'ledger'),
                NO_PROXY='*', PYTHONPATH=str(Path(__file__).resolve().parents[2] / 'src'))
@@ -104,8 +105,9 @@ def run_author(tmp_path, sink, flags):
     source = tmp_path / 'agent'
     source.mkdir()
     (source / 'agent.py').write_text('print("hello")\n')
+    env = {**_env(tmp_path, sink, out), 'AGENTCC_API_KEY': 'scripted-model-key'}
     result = subprocess.run([sys.executable, '-c', _AUTHOR_SCRIPT, 'author', '--path', str(source),
-                             '--out', str(out), *flags], env=_env(tmp_path, sink, out),
+                             '--out', str(out), *flags], env=env,
                             capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stderr + result.stdout
     return result

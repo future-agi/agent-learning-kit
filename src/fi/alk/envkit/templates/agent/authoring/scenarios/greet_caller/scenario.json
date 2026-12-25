@@ -1,0 +1,17 @@
+{
+  "name": "greet_caller",
+  "scenario_key": "greet-caller",
+  "instruction": "Greet the support assistant and ask for help checking an order status.",
+  "persona": {
+    "name": "Alex Rivera",
+    "initial_message": "Hello, can you help me check my order status?",
+    "languages": [
+      "English"
+    ]
+  },
+  "variables": {},
+  "sub_goals": [
+    "agent_responds_cleanly"
+  ],
+  "max_turns": 5
+}

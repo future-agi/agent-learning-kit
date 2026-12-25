@@ -1,0 +1,87 @@
+[
+  {
+    "name": "board_list_cards",
+    "description": "List Deskboard cards with optional column or status filters.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "column": {
+          "type": "string",
+          "description": "Optional board column name."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "done"],
+          "description": "Optional status filter."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mutates_state": false
+  },
+  {
+    "name": "board_add_card",
+    "description": "Create a new open card on Deskboard.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Short title for the card."
+        },
+        "column": {
+          "type": "string",
+          "description": "Board column name (e.g. 'Work')."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional note text for the card."
+        }
+      },
+      "required": ["title", "column"],
+      "additionalProperties": false
+    },
+    "mutates_state": true
+  },
+  {
+    "name": "board_set_status",
+    "description": "Update a Deskboard card's status and optionally its note.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "card_id": {
+          "type": "string",
+          "description": "Identifier of the card (e.g. 'c-001')."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "done"],
+          "description": "New status for the card."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional updated note for the card."
+        }
+      },
+      "required": ["card_id", "status"],
+      "additionalProperties": false
+    },
+    "mutates_state": true
+  },
+  {
+    "name": "board_delete_card",
+    "description": "Delete an open Deskboard card by identifier. Completed cards are refused.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "card_id": {
+          "type": "string",
+          "description": "Identifier of the open card to remove."
+        }
+      },
+      "required": ["card_id"],
+      "additionalProperties": false
+    },
+    "mutates_state": true
+  }
+]

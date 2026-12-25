@@ -1,0 +1,14 @@
+{
+  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "files": [],
+  "handlers": {
+    "update_ticket": {
+      "mode": "customer_source"
+    }
+  },
+  "name": "agent_embedded_world",
+  "schema_version": "futureagi.environment-release.v1",
+  "source": {
+    "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+}

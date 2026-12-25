@@ -29,6 +29,7 @@ import base64
 import hashlib
 import hmac
 import errno
+import importlib.util
 import json
 import logging
 import math
@@ -4165,12 +4166,22 @@ def _resolve_postgres_binary(name: str) -> str:
     return name
 
 
+def _python_module_available(module_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def preflight_host_engine_binaries(bundle: EnvironmentBundleV2) -> None:
     """Reject missing local managed engines before building or starting any process."""
     requirements = {
         ManagedEngine.POSTGRES: (("postgres", "initdb"), "postgresql"),
         ManagedEngine.REDIS: (("redis-server",), "redis"),
         ManagedEngine.RABBITMQ: (("rabbitmq-server",), "rabbitmq"),
+    }
+    python_drivers = {
+        ManagedEngine.POSTGRES: ("psycopg", "harness-stores"),
     }
     for process in bundle.processes:
         if not isinstance(process, ManagedProcess):
@@ -4200,6 +4211,28 @@ def preflight_host_engine_binaries(bundle: EnvironmentBundleV2) -> None:
                 process=process.name, domain=FailureDomain.INFRASTRUCTURE,
                 diagnostics=(diagnostic,),
             )
+        driver_requirement = python_drivers.get(process.engine)
+        if driver_requirement is None:
+            continue
+        driver_module, extra = driver_requirement
+        if _python_module_available(driver_module):
+            continue
+        message = (
+            f"{driver_module} is not installed; install it with "
+            f"pip install 'agent-learning-kit[{extra}]'"
+        )
+        diagnostic = HarnessDiagnostic.create(
+            stage=HarnessStage.BUILDING_ENVIRONMENT,
+            component="managed_engine",
+            code="host_python_driver_missing",
+            message=message,
+            location=DiagnosticLocation(process=process.name),
+        )
+        raise ProcessRuntimeError(
+            "environment", "host_python_driver_missing", message,
+            process=process.name, domain=FailureDomain.INFRASTRUCTURE,
+            diagnostics=(diagnostic,),
+        )
 
 
 def postgres_bootstrap_argv(

@@ -1,0 +1,22 @@
+{
+  "agent": "agent-bundle",
+  "modality": "chat",
+  "data_store": {
+    "kind": "in_process"
+  },
+  "runtime": {
+    "language": "python",
+    "command": [
+      "python3",
+      "server.py"
+    ],
+    "interface": {
+      "kind": "http",
+      "protocol": "fi.alk",
+      "port": 8080,
+      "path": "/chat",
+      "health_path": "/health"
+    }
+  },
+  "tools": []
+}

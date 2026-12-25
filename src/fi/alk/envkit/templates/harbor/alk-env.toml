@@ -1,0 +1,28 @@
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/order-totals-harbor"
+version = "1.0.0"
+kind = "harbor"
+title = "Order totals repair"
+summary = "Fix a Python CLI script that summarizes paid orders from CSV."
+domain = "terminal_ops"
+modalities = ["shell", "text"]
+withheld = []
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+holder = "Acme Corp"
+notice = "NOTICE"
+
+[harbor]
+root = "tasks"
+
+[splits]
+train = 1
+test = 0
+
+[limits]
+max_turns = 15
+call_timeout_seconds = 30
+memory_mb = 1024

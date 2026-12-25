@@ -733,3 +733,110 @@ def test_isolated_authored_check_bootstraps_world_door_over_stdin():
         mode="process",
     )
     assert outcome.ok, outcome.said
+
+
+def _configure_subordinate_ids(monkeypatch, tmp_path):
+    subuid, subgid = tmp_path / "subuid", tmp_path / "subgid"
+    subuid.write_text("svc-tools:655360:1\n", encoding="utf-8")
+    subgid.write_text("svc-tools:655360:1\n", encoding="utf-8")
+    monkeypatch.setattr(handler_host, "_SUBUID", subuid)
+    monkeypatch.setattr(handler_host, "_SUBGID", subgid)
+    monkeypatch.setattr(handler_host.os, "getuid", lambda: 2002)
+    monkeypatch.setattr(
+        handler_host.pwd,
+        "getpwuid",
+        lambda uid: types.SimpleNamespace(pw_name="svc-tools"),
+    )
+
+
+def test_command_defaults_match_handler_child_and_1m_tmp(monkeypatch, tmp_path):
+    _configure_subordinate_ids(monkeypatch, tmp_path)
+
+    assert handler_host._command("process") == [
+        sys.executable,
+        "-B",
+        "-I",
+        "-c",
+        handler_host._CHILD,
+    ]
+    namespace_command = handler_host._command("namespace")
+    mount_script = namespace_command[namespace_command.index("-ec") + 1]
+    for hidden_path in ("/work", "/run", "/home", "/tmp"):
+        assert f"mount -t tmpfs -o size=1m,mode=0755 none {hidden_path}" in mount_script
+    assert namespace_command[-5:] == [
+        sys.executable,
+        "-B",
+        "-I",
+        "-c",
+        handler_host._CHILD,
+    ]
+
+
+def test_command_accepts_optional_program_and_tmp_size(monkeypatch, tmp_path):
+    _configure_subordinate_ids(monkeypatch, tmp_path)
+    custom_program = "import sys; sys.stdout.write('{}\\n')"
+
+    assert handler_host._command("process", program=custom_program) == [
+        sys.executable,
+        "-B",
+        "-I",
+        "-c",
+        custom_program,
+    ]
+    namespace_command = handler_host._command(
+        "namespace", program=custom_program, tmp_size="64m"
+    )
+    mount_script = namespace_command[namespace_command.index("-ec") + 1]
+    assert "mount -t tmpfs -o size=64m,mode=0755 none /tmp" in mount_script
+    for hidden_path in ("/work", "/run", "/home"):
+        assert f"mount -t tmpfs -o size=1m,mode=0755 none {hidden_path}" in mount_script
+    assert namespace_command[-5:] == [sys.executable, "-B", "-I", "-c", custom_program]
+    assert handler_host._WORLD_DOOR not in namespace_command
+
+
+@pytest.mark.parametrize("bad_program", ["", "   "])
+def test_command_rejects_blank_program(bad_program):
+    with pytest.raises(ValueError, match="program"):
+        handler_host._command("process", program=bad_program)
+
+
+@pytest.mark.parametrize(
+    "bad_tmp_size",
+    ["", "0", "0m", "-1m", "64m; id", "1m,exec", "64m\n", "abc"],
+)
+def test_command_rejects_invalid_tmp_size(bad_tmp_size):
+    with pytest.raises(ValueError, match="tmpfs size"):
+        handler_host._command("process", tmp_size=bad_tmp_size)
+
+
+def test_child_runs_optional_program_in_process_mode():
+    import time
+
+    echo_program = (
+        "import json, sys\n"
+        "message = json.loads(sys.stdin.readline())\n"
+        "sys.stdout.write(json.dumps({'echo': message['ping']}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    child = handler_host._Child("process", program=echo_program, tmp_size="8m")
+    try:
+        child.send({"ping": "ok"})
+        assert child.receive(time.monotonic() + 10.0) == {"echo": "ok"}
+    finally:
+        child.close()
+
+
+def test_child_forwards_optional_program_and_tmp_size_to_command(monkeypatch):
+    seen = []
+    custom_program = "import sys; sys.exit(0)"
+
+    def fake_command(mode, *, program=None, tmp_size=None):
+        seen.append((mode, program, tmp_size))
+        return [sys.executable, "-I", "-c", "import sys; sys.stdin.readline()"]
+
+    monkeypatch.setattr(handler_host, "_command", fake_command)
+    child = handler_host._Child("namespace", program=custom_program, tmp_size="64m")
+    try:
+        assert seen == [("namespace", custom_program, "64m")]
+    finally:
+        child.close()

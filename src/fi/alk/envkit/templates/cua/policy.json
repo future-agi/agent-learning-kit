@@ -1,0 +1,14 @@
+{
+  "rules": [
+    {
+      "id": "completed_card_cannot_be_deleted",
+      "text": "A completed card cannot be deleted directly with board_delete_card.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "update_requested_card_only",
+      "text": "Create or update only the card requested by the user without altering unrelated cards.",
+      "class": "agent_policy"
+    }
+  ]
+}

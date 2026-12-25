@@ -3382,7 +3382,12 @@ def _code_agent_process(
 
 
 _BENCHMARK_PROOF_ENGINES = frozenset(
-    {"benchmark_grader", "benchmark_grader_parity", "bench_oracle_nop_contrast"}
+    {
+        "benchmark_grader",
+        "benchmark_grader_parity",
+        "bench_oracle_nop_contrast",
+        "env_package_contrast",
+    }
 )
 
 

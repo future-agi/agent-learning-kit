@@ -1,0 +1,43 @@
+{
+  "name": "train_complete_card",
+  "scenario_key": "train-complete-card",
+  "scenario_id": "",
+  "use_case": "task_completion",
+  "branch": "Close open card c-001 on Deskboard.",
+  "tests": "Verifies board_set_status transitions c-001 to done.",
+  "instruction": "You are Sam Patel. You finished drafting the changelog and want c-001 closed on Deskboard (http://app.deskboard.test/).",
+  "keywords": [
+    "complete_card",
+    "work"
+  ],
+  "persona": {
+    "name": "Sam Patel",
+    "initial_message": "Please close item c-001 on Deskboard.",
+    "languages": [
+      "English"
+    ]
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "board_set_status",
+      "arguments": {
+        "card_id": "c-001",
+        "status": "done"
+      },
+      "environment_arguments": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "task_completion",
+    "interface": "browser_site"
+  },
+  "sub_goals": [
+    "card_marked_done"
+  ],
+  "max_turns": 8
+}

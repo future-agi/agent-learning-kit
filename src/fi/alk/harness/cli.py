@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..providers.agent import _redact
+from . import backends
 from . import spend
 from . import observability
 from .build import open_stage as build_stage
@@ -2869,6 +2870,45 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_MODEL_COMMANDS = frozenset({_auto, _understand, _build, _scenarios})
+
+
+def _agent_source(args: argparse.Namespace) -> Path | None:
+    explicit = (getattr(args, "path", None) or "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    out = getattr(args, "out", None)
+    name = getattr(args, "name", None)
+    if out or name:
+        destination = Path(out).expanduser() if out else artifact_dir(name)
+        recovered = _source_root(destination)
+        if recovered:
+            return Path(recovered).expanduser().resolve()
+    return None
+
+
+def _missing_model_key_message(args: argparse.Namespace) -> str:
+    source = _agent_source(args)
+    if source is not None and source.is_dir():
+        _load_connection_env(source)
+    try:
+        backend = backends.resolve()
+    except ValueError as exc:
+        return str(exc)
+    model = chosen_model(getattr(args, "model", None))
+    if backend.can_drive(model):
+        return ""
+    if backend.name == "claude":
+        return (
+            f"no model key: {model} runs through Agent Command Center, and AGENTCC_API_KEY is not set.\n"
+            "Run `export AGENTCC_API_KEY=...` and try again"
+        )
+    return (
+        f"harness backend {backend.name!r} cannot drive model {model!r}; "
+        f"try ALK_HARNESS_MODEL={backend.default_model!r} or select a compatible ALK_HARNESS backend"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -2904,11 +2944,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{_mode.KILL_SWITCH}=off is set, so nothing may be sent to Future AGI and --on platform cannot run; "
               f"unset it to submit", file=sys.stderr)
         return 2
-    if message := _mode.notice(mode):
-        print(message, file=sys.stderr)
     if mode.execution is _mode.Execution.PLATFORM and submits:
         from .submit import submit
 
+        if message := _mode.notice(mode):
+            print(message, file=sys.stderr)
         if mode.telemetry is _mode.Telemetry.OFF:
             print("a platform run is always recorded on the platform; --telemetry off only skips copying results back", file=sys.stderr)
         source = Path(args.path).expanduser().resolve()
@@ -2918,6 +2958,12 @@ def main(argv: list[str] | None = None) -> int:
                                   interactive=sys.stdin.isatty(),
                                   keep_platform_secrets=args.keep_platform_secrets, yes=args.yes,
                                   use_bundle=args.use_bundle, fresh_build=args.fresh_build))
+    if args.run in _MODEL_COMMANDS:
+        if error := _missing_model_key_message(args):
+            print(error, file=sys.stderr)
+            return 2
+    if message := _mode.notice(mode):
+        print(message, file=sys.stderr)
     return asyncio.run(args.run(args))
 
 

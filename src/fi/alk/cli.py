@@ -81,6 +81,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from fi.alk.rl_cli import main as rl_main
 
         return int(rl_main(args[1:]))
+    if command == "env":
+        from fi.alk.envkit.cli import main as env_main
+
+        return int(env_main(args[1:]))
     if command in {"bench", "benchmark"}:
         return _bench(args[1:])
     if command in {"inspect-model", "model-inspect", "scan-model"}:
@@ -3396,99 +3400,9 @@ def _suite_schedule(args: Sequence[str]) -> int:
 
 
 def _release_registry(args: Sequence[str]) -> int:
-    from fi.alk import release_registry
+    from fi.alk.envkit.cli import release_registry_cli
 
-    parser = argparse.ArgumentParser(
-        prog="agent-learn release",
-        description=(
-            "Publish immutable private/team/org/public environment releases and "
-            "install exact versions side by side (owner/name@version)."
-        ),
-    )
-    sub = parser.add_subparsers(dest="subcommand", required=True)
-
-    pub = sub.add_parser("publish", help="Publish an immutable versioned environment archive (private by default).")
-    pub.add_argument("source_dir", help="Directory containing the environment files to archive.")
-    pub.add_argument("--owner", required=True, help="Owner or org namespace slug.")
-    pub.add_argument("--name", required=True, help="Environment slug.")
-    pub.add_argument("--version", required=True, help="Semantic version (MAJOR.MINOR.PATCH).")
-    pub.add_argument(
-        "--visibility",
-        choices=release_registry.ALLOWED_VISIBILITIES,
-        default="private",
-        help="Visibility scope (default: private).",
-    )
-    pub.add_argument("--org", default=None, help="Organization slug (defaults to --owner).")
-    pub.add_argument("--team", default=None, help="Team slug (required when --visibility team).")
-    pub.add_argument("--registry", required=True, help="Path to release registry root directory.")
-
-    ver = sub.add_parser("versions", help="List all published versions visible to the caller.")
-    ver.add_argument("target", help="Environment target in 'owner/name' format.")
-    ver.add_argument("--registry", required=True, help="Path to release registry root directory.")
-    ver.add_argument("--viewer-owner", default=None, help="Caller owner slug.")
-    ver.add_argument("--org", default=None, help="Caller organization slug.")
-    ver.add_argument("--team", default=None, help="Caller team slug.")
-
-    inst = sub.add_parser("install", help="Install a specific 'owner/name@version' side by side.")
-    inst.add_argument("spec", help="Versioned release reference 'owner/name@version'.")
-    inst.add_argument("--registry", required=True, help="Path to release registry root directory.")
-    inst.add_argument("--install-dir", required=True, help="Root directory for side-by-side version installs.")
-    inst.add_argument("--viewer-owner", default=None, help="Caller owner slug.")
-    inst.add_argument("--org", default=None, help="Caller organization slug.")
-    inst.add_argument("--team", default=None, help="Caller team slug.")
-
-    ls_inst = sub.add_parser("installed", help="List installed environment versions.")
-    ls_inst.add_argument("--install-dir", required=True, help="Root directory for version installs.")
-
-    parsed = parser.parse_args(list(args))
-    try:
-        if parsed.subcommand == "publish":
-            payload: Any = release_registry.publish_environment_release(
-                parsed.source_dir,
-                owner=parsed.owner,
-                name=parsed.name,
-                version=parsed.version,
-                registry_dir=parsed.registry,
-                visibility=parsed.visibility,
-                org=parsed.org,
-                team=parsed.team,
-            )
-        elif parsed.subcommand == "versions":
-            if "/" not in parsed.target:
-                raise ValueError("target must be in 'owner/name' format.")
-            owner, name = parsed.target.split("/", 1)
-            payload = {
-                "target": f"{owner}/{name}",
-                "versions": release_registry.list_environment_versions(
-                    owner,
-                    name,
-                    registry_dir=parsed.registry,
-                    viewer_owner=parsed.viewer_owner,
-                    viewer_org=parsed.org,
-                    viewer_team=parsed.team,
-                ),
-            }
-        elif parsed.subcommand == "install":
-            payload = release_registry.install_environment_version(
-                parsed.spec,
-                registry_dir=parsed.registry,
-                install_root=parsed.install_dir,
-                viewer_owner=parsed.viewer_owner,
-                viewer_org=parsed.org,
-                viewer_team=parsed.team,
-            )
-        elif parsed.subcommand == "installed":
-            payload = {
-                "installed": release_registry.list_installed_environments(parsed.install_dir),
-            }
-        else:
-            return 2
-    except Exception as exc:
-        print(f"agent-learn release: {exc}", file=sys.stderr)
-        return 1
-
-    print(json.dumps(payload, indent=2, sort_keys=True, default=str))
-    return 0
+    return release_registry_cli(args)
 
 
 def _trust(args: Sequence[str]) -> int:
@@ -5495,240 +5409,25 @@ def _run_async(awaitable: Any) -> Any:
     return asyncio.run(awaitable)
 
 
-_HOST_STORE_BINARIES: tuple[tuple[str, str], ...] = (
-    (
-        "postgres",
-        "Install PostgreSQL (`brew install postgresql` or `apt install postgresql`).",
-    ),
-    (
-        "initdb",
-        "Ensure PostgreSQL server binaries (including `initdb`) are on PATH.",
-    ),
-    (
-        "redis-server",
-        "Install Redis (e.g. `brew install redis` or `apt-get install redis-server`).",
-    ),
-)
-
-
-def _check_host_store_binaries() -> dict[str, dict[str, Any]]:
-    checks: dict[str, dict[str, Any]] = {}
-    for binary, hint in _HOST_STORE_BINARIES:
-        resolved = shutil.which(binary)
-        entry: dict[str, Any] = {
-            "available": resolved is not None,
-            "path": resolved,
-        }
-        if resolved is None:
-            entry["install_hint"] = hint
-        checks[binary] = entry
-    return checks
-
-
-def _check_docker_bind_mount(agent_path: Path | None) -> dict[str, Any]:
-    docker_bin = shutil.which("docker")
-    if agent_path is None:
-        return {
-            "status": "skipped",
-            "docker_available": docker_bin is not None,
-            "reason": "pass --agent-path to verify Docker bind-mount access",
-        }
-    target = agent_path.expanduser().resolve()
-    if not target.exists():
-        return {
-            "status": "failed",
-            "docker_available": docker_bin is not None,
-            "path": str(target),
-            "error": f"agent path does not exist: {target}",
-        }
-    if docker_bin is None:
-        return {
-            "status": "failed",
-            "docker_available": False,
-            "path": str(target),
-            "error": "docker is not on PATH",
-        }
-    try:
-        probe = subprocess.run(
-            [
-                docker_bin,
-                "run",
-                "--rm",
-                "--mount",
-                f"type=bind,source={target},target=/alk-check,readonly",
-                "alpine:3.20",
-                "test",
-                "-r",
-                "/alk-check",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {
-            "status": "failed",
-            "docker_available": True,
-            "path": str(target),
-            "error": str(exc),
-        }
-    if probe.returncode == 0:
-        return {
-            "status": "passed",
-            "docker_available": True,
-            "path": str(target),
-        }
-    detail = (probe.stderr or probe.stdout or "").strip() or f"exit {probe.returncode}"
-    return {
-        "status": "failed",
-        "docker_available": True,
-        "path": str(target),
-        "error": f"Docker could not bind-mount {target}: {detail}",
-    }
-
-
-def _check_stray_containers(
-    *, probe: bool = False, cleanup: bool = False
-) -> dict[str, Any]:
-    if not probe and not cleanup:
-        return {
-            "status": "skipped",
-            "running": [],
-            "removed": [],
-            "reason": (
-                "pass --strict-local, --agent-path, or --cleanup-strays to "
-                "inspect stray alk-store-* containers"
-            ),
-        }
-    if shutil.which("docker") is None:
-        return {"status": "skipped", "running": [], "removed": []}
-    from fi.alk.harness.world.stores import container as store_containers
-
-    try:
-        found = store_containers.strays()
-        if cleanup and found:
-            removed = store_containers.cleanup_strays(found)
-            return {
-                "status": "cleaned",
-                "running": [],
-                "removed": removed,
-            }
-        result: dict[str, Any] = {
-            "status": "warning" if found else "clean",
-            "running": found,
-            "removed": [],
-        }
-        if found:
-            result["hint"] = (
-                "Run `agent-learn doctor --cleanup-strays` to remove stray "
-                "alk-store-* containers."
-            )
-        return result
-    except Exception as exc:  # noqa: BLE001 - doctor reports diagnostics only
-        return {
-            "status": "unavailable",
-            "running": [],
-            "removed": [],
-            "error": str(exc),
-        }
-
-
-def _local_runtime_checks(
+def inspect_path_requirements(
+    path: Optional[Path] = None,
     *,
-    agent_path: Path | None = None,
-    cleanup_strays: bool = False,
-    probe_strays: bool = False,
-) -> dict[str, Any]:
-    host_binaries = _check_host_store_binaries()
-    docker_bind = _check_docker_bind_mount(agent_path)
-    stray_info = _check_stray_containers(
-        probe=probe_strays or agent_path is not None,
-        cleanup=cleanup_strays,
+    on_platform: bool = False,
+    commands: Sequence[str] = (),
+) -> Dict[str, Any]:
+    from fi.alk.envkit.doctor import inspect_path_requirements as _inspect_path_requirements
+
+    return _inspect_path_requirements(
+        path,
+        on_platform=on_platform,
+        commands=commands,
     )
-    missing_binaries = [
-        name for name, info in host_binaries.items() if not info["available"]
-    ]
-    local_ok = not missing_binaries and docker_bind.get("status") != "failed"
-    return {
-        "status": "passed" if local_ok else "warning",
-        "host_binaries": host_binaries,
-        "missing_host_binaries": missing_binaries,
-        "docker_bind_mount": docker_bind,
-        "stray_containers": stray_info,
-    }
 
 
 def _doctor(args: Sequence[str] = ()) -> int:
-    parser = argparse.ArgumentParser(
-        prog="agent-learn doctor",
-        description="Verify the Agent Learning Kit trinity consolidation boundary.",
-    )
-    parser.add_argument(
-        "-o",
-        "--output",
-        default=None,
-        help="Write the doctor status JSON payload to this path.",
-    )
-    parser.add_argument(
-        "--quiet",
-        action="store_true",
-        help="Do not print the status payload to stdout.",
-    )
-    parser.add_argument(
-        "--agent-path",
-        default=None,
-        help="Optional agent folder to verify Docker bind-mount access.",
-    )
-    parser.add_argument(
-        "--cleanup-strays",
-        action="store_true",
-        help="Force-remove any stray alk-store-* containers left by prior runs.",
-    )
-    parser.add_argument(
-        "--strict-local",
-        action="store_true",
-        help=(
-            "Return non-zero if local runtime checks (host postgres/initdb/"
-            "redis-server or --agent-path Docker bind-mount) fail."
-        ),
-    )
-    parsed = parser.parse_args(list(args))
+    from fi.alk.envkit.doctor import doctor_cli
 
-    from fi.alk import trinity
-
-    payload = trinity.trinity_status()
-    local_runtime = _local_runtime_checks(
-        agent_path=Path(parsed.agent_path) if parsed.agent_path else None,
-        cleanup_strays=bool(parsed.cleanup_strays),
-        probe_strays=bool(parsed.strict_local),
-    )
-    payload["local_runtime"] = local_runtime
-    if parsed.output:
-        output_path = Path(parsed.output).expanduser().resolve()
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        payload.setdefault("outputs_written", []).append(str(output_path))
-        output_path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-    if not parsed.quiet:
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    summary = payload.get("summary") or {}
-    status = str(payload.get("status", "unknown"))
-    missing_public = len(summary.get("missing_public_modules") or [])
-    missing_engine = len(summary.get("missing_engine_modules") or [])
-    print(
-        f"doctor: {status} — "
-        f"missing public modules: {missing_public}, "
-        f"missing engine modules: {missing_engine}",
-        file=sys.stderr,
-    )
-    if status != "passed":
-        return int(payload.get("exit_code") or 1)
-    if parsed.strict_local and local_runtime["status"] != "passed":
-        return 1
-    return 0
+    return doctor_cli(args)
 
 
 def _release_check(args: Sequence[str] = ()) -> int:
@@ -7958,7 +7657,7 @@ def _help(error: Optional[str] = None) -> int:
             "replay, report, compare, baseline, promote-to-regression, shrink, "
             "optimize-eval, optimize-suite, suite, capabilities, actions, "
             "action-run, action-optimize, trust, redteam-corpus, release-proof, "
-            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, inspect-model, harness, rl, release"
+            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, inspect-model, harness, rl, env, release"
         ),
     )
     parser.print_help(sys.stderr if error else sys.stdout)

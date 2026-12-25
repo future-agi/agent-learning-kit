@@ -11201,6 +11201,13 @@ def _author_bundle_v2_impl(
         provided_environment.update(
             str(name).upper() for name in (getattr(process, "environment", None) or {})
         )
+    excluded_output = (
+        authoring_root
+        if authoring_root != source_root and authoring_root.is_relative_to(source_root)
+        else output_root
+        if output_root != source_root and output_root.is_relative_to(source_root)
+        else None
+    )
     credential_manifest = discover_credentials(
         source_root,
         secret_refs=job.agent.secret_refs,
@@ -11229,6 +11236,8 @@ def _author_bundle_v2_impl(
         template_secrets_required=job.metadata.get("generic_harness_v1") is not True,
         agent_subfolder=subfolder or None,
         agent_compose_file=str(runtime.get("compose_file") or "") or None,
+        shipped_only=True,
+        exclude=excluded_output,
     )
     output_root.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(

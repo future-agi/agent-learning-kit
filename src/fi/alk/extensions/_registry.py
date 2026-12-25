@@ -1,19 +1,24 @@
-"""Unit 4 (BBG U4 / ARCH §2e) — the four 13D-4 registries + extension_admission.
-
-Explicit in-process registration (AD-J: no entry-points, no import-time
-discovery — local-first, gate-scannable). One uniform record shape across four
-points; ONE choke point (``extension_admission``) enforces 13D-D5 (extension ≠
-exemption) in gated contexts. The facade pushes world-kind/role registrations
-DOWN into ``fi.simulate.simulation.contract`` setters (Appendix C-1); the engine
-never imports up.
-"""
+"""Extension registries and admission choke point for in-process and packaged extensions."""
 from __future__ import annotations
 
+import hmac
 from typing import Any, Dict, Mapping, Optional
 
-from .live._contract import EVIDENCE_CLASSES, RELEASE_ADMISSIBLE_EVIDENCE_CLASSES
+from ..live._contract import EVIDENCE_CLASSES, RELEASE_ADMISSIBLE_EVIDENCE_CLASSES
 
-EXTENSION_POINTS = ("environment", "loss", "optimizer", "generator")
+EXTENSION_POINTS = (
+    "environment",
+    "loss",
+    "optimizer",
+    "generator",
+    "world",
+    "tools",
+    "tasks",
+    "events",
+    "persona",
+    "verifier",
+    "agent",
+)
 
 # point -> name -> record
 _REGISTRY: Dict[str, Dict[str, dict]] = {point: {} for point in EXTENSION_POINTS}
@@ -95,6 +100,34 @@ def register_generator(record: Mapping[str, Any]) -> dict:
     return register_extension("generator", record)
 
 
+def register_world(record: Mapping[str, Any]) -> dict:
+    return register_extension("world", record)
+
+
+def register_tools(record: Mapping[str, Any]) -> dict:
+    return register_extension("tools", record)
+
+
+def register_tasks(record: Mapping[str, Any]) -> dict:
+    return register_extension("tasks", record)
+
+
+def register_events(record: Mapping[str, Any]) -> dict:
+    return register_extension("events", record)
+
+
+def register_persona(record: Mapping[str, Any]) -> dict:
+    return register_extension("persona", record)
+
+
+def register_verifier(record: Mapping[str, Any]) -> dict:
+    return register_extension("verifier", record)
+
+
+def register_agent(record: Mapping[str, Any]) -> dict:
+    return register_extension("agent", record)
+
+
 def register_role(record: Mapping[str, Any]) -> dict:
     """Register a namespaced cast role (pushes into the engine contract)."""
     stored = _validate_record("environment", {**record, "name": record["name"]})
@@ -113,6 +146,62 @@ def resolve(point: str, token: str) -> Optional[dict]:
 
 def registered(point: str) -> tuple[str, ...]:
     return tuple(sorted(_REGISTRY.get(point, {})))
+
+
+def _packaged_admission_check(
+    record: Mapping[str, Any], context: Mapping[str, Any]
+) -> tuple[bool, bool, str | None]:
+    """Validate certificate digest parity for packaged extensions (fail-closed)."""
+    is_packaged = (
+        bool(record.get("packaged"))
+        or any(
+            record.get(key) is not None
+            for key in ("package_digest", "certificate", "certificate_digest")
+        )
+        or any(context.get(key) is not None for key in ("loaded_digest", "package_digest"))
+    )
+    if not is_packaged:
+        return False, False, None
+
+    context_digest = context.get("loaded_digest")
+    if context_digest is None:
+        context_digest = context.get("package_digest")
+    record_digest = record.get("package_digest")
+
+    if context_digest is not None and record_digest is not None:
+        if (
+            not isinstance(context_digest, str)
+            or not isinstance(record_digest, str)
+            or not hmac.compare_digest(context_digest, record_digest)
+        ):
+            return True, False, "packaged extension record digest does not match loaded digest"
+
+    loaded_digest = context_digest if context_digest is not None else record_digest
+    if not isinstance(loaded_digest, str) or not loaded_digest:
+        return True, False, "packaged extension missing loaded digest"
+
+    certificate = record.get("certificate")
+    certificate_is_green = False
+    if certificate is not None:
+        if not isinstance(certificate, Mapping):
+            return True, False, "packaged extension certificate is malformed"
+        if certificate.get("status") != "certified":
+            return True, False, "packaged extension certificate is not certified"
+        package_info = certificate.get("package")
+        if isinstance(package_info, Mapping):
+            certified_digest = package_info.get("digest")
+        else:
+            certified_digest = certificate.get("digest")
+        certificate_is_green = True
+    else:
+        certified_digest = record.get("certificate_digest")
+
+    if not isinstance(certified_digest, str) or not certified_digest:
+        return True, False, "packaged extension lacks a certified digest"
+    if not hmac.compare_digest(certified_digest, loaded_digest):
+        return True, False, "packaged extension certificate digest does not match loaded digest"
+
+    return True, certificate_is_green, None
 
 
 def extension_admission(record: Mapping[str, Any], context: Mapping[str, Any]) -> dict:
@@ -141,6 +230,14 @@ def extension_admission(record: Mapping[str, Any], context: Mapping[str, Any]) -
                 f"{RELEASE_ADMISSIBLE_EVIDENCE_CLASSES} before any gated use"
             ),
         }
+
+    is_packaged, certificate_is_green, packaged_problem = _packaged_admission_check(
+        record, context
+    )
+    if packaged_problem is not None:
+        return refuse(packaged_problem)
+    if is_packaged and certificate_is_green and record.get("conformance_green") is not False:
+        conformance_green = True
 
     # (i) conformance manifest ran green with release-admissible evidence
     if not conformance_green or not admissible_caps:

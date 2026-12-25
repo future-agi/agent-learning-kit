@@ -1,0 +1,4 @@
+{
+  "symlink_path": "escape_link.txt",
+  "symlink_target": "/etc/passwd"
+}

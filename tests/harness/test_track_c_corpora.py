@@ -948,6 +948,7 @@ def test_license_allowlist_and_nayana_byo_only_compliance(tmp_path: Path) -> Non
     # Scan all shipped JSON/YAML/TOML/MD/SQL/Parquet manifests & fixtures for CC-BY-NC corpus data.
     # (Code files implementing the license allowlist itself are excluded.)
     allowed_nc_files = {
+        "env_license_vectors.json",  # envkit license-policy test vectors, not corpus data
         "manifest.py",
         "nayana_ocr.py",
         "nayana.py",

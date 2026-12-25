@@ -66,6 +66,7 @@ WORLD_RUNTIME_DISCRETE_EVENT_OPS = "discrete_event_ops_world"
 WORLD_RUNTIME_STATEFUL_GAME = "stateful_game_world"
 WORLD_RUNTIME_CARD_ARITHMETIC = "card_arithmetic_world"
 WORLD_RUNTIME_NOTEBOOK_CELLS = "notebook_cells_world"
+WORLD_RUNTIME_ENV_PACKAGE = "env_package_world"
 
 RUNNER_KIND_STATEFUL_TOOL = "stateful_tool_world"
 RUNNER_KIND_FUNCTION_CALLING = "function_calling"
@@ -78,6 +79,7 @@ RUNNER_KIND_DISCRETE_EVENT_OPS = "discrete_event_ops"
 RUNNER_KIND_STATEFUL_GAME = "stateful_game"
 RUNNER_KIND_CARD_ARITHMETIC = "card_arithmetic"
 RUNNER_KIND_NOTEBOOK_CELLS = "notebook_cells"
+RUNNER_KIND_ENV_PACKAGE = "env_package"
 
 _VALID_GRADING_STATUSES: frozenset[str] = frozenset({"graded", "partial", "ungraded"})
 _ALLOWED_VERDICT_EXTRA_FIELDS: frozenset[str] = frozenset(
@@ -444,6 +446,16 @@ def ensure_default_runners_registered() -> None:
                     RUNNER_KIND_NOTEBOOK_CELLS,
                     world_runtime=WORLD_RUNTIME_NOTEBOOK_CELLS,
                     runner_cls=mod.NotebookCellsRunner,
+                )
+
+        # Runner 12: Packaged Python Environments (`python_wheel`)
+        if RUNNER_KIND_ENV_PACKAGE not in BENCHMARK_RUNNER_REGISTRY:
+            mod = _import_if_module_exists("fi.alk.envkit.runner")
+            if mod is not None and hasattr(mod, "PackageTaskRunner"):
+                register_benchmark_runner(
+                    RUNNER_KIND_ENV_PACKAGE,
+                    world_runtime=WORLD_RUNTIME_ENV_PACKAGE,
+                    runner_cls=mod.PackageTaskRunner,
                 )
 
 
@@ -818,6 +830,7 @@ __all__ = [
     "RUNNER_KIND_CARD_ARITHMETIC",
     "RUNNER_KIND_CONTAINER_SHELL",
     "RUNNER_KIND_DISCRETE_EVENT_OPS",
+    "RUNNER_KIND_ENV_PACKAGE",
     "RUNNER_KIND_FUNCTION_CALLING",
     "RUNNER_KIND_HARBOR_BUNDLE",
     "RUNNER_KIND_NOTEBOOK_CELLS",
@@ -833,6 +846,7 @@ __all__ = [
     "WORLD_RUNTIME_CARD_ARITHMETIC",
     "WORLD_RUNTIME_CONTAINER_SHELL",
     "WORLD_RUNTIME_DISCRETE_EVENT_OPS",
+    "WORLD_RUNTIME_ENV_PACKAGE",
     "WORLD_RUNTIME_FUNCTION_CALLING",
     "WORLD_RUNTIME_HARBOR_BUNDLE",
     "WORLD_RUNTIME_NOTEBOOK_CELLS",

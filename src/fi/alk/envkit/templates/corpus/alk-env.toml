@@ -1,0 +1,34 @@
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/math-ocr-corpus"
+version = "1.0.0"
+kind = "corpus"
+title = "Synthetic math OCR corpus"
+summary = "20-row sealed LaTeX OCR corpus template verified with Track C corpora tools."
+domain = "document_processing"
+modalities = ["image", "text"]
+withheld = ["data/**", "index/shards/**", "release/suite/blind.json"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+holder = "Acme Corp"
+notice = "NOTICE"
+
+[[license.data]]
+spdx = "CC0-1.0"
+holder = "Future AGI"
+source_url = "https://creativecommons.org/publicdomain/zero/1.0/"
+attribution = "Future AGI synthetic LaTeX-OCR fixture pack (CC0-1.0)"
+
+[corpus]
+release = "release"
+
+[splits]
+train = 16
+test = 4
+
+[limits]
+max_turns = 4
+call_timeout_seconds = 30
+memory_mb = 1024

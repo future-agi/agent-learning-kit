@@ -27,6 +27,20 @@ EXPLICIT_OPT_IN_BENCHMARK_TESTS: dict[str, str] = {
         "Opt-in live Docker Hub container lane (python:3.11-slim); "
         "Docker argv hardening is covered offline in tests/test_bench_artifact_in.py."
     ),
+    **{
+        f"tests/envkit/{name}": (
+            "envkit suite; runs in publish-pypi.yml ready-environments-check (envkit)."
+        )
+        for name in (
+            "test_folder_registry.py",
+            "test_fork.py",
+            "test_harbor.py",
+            "test_package.py",
+            "test_persona_events.py",
+            "test_pull.py",
+            "test_runner.py",
+        )
+    },
 }
 
 EXPLICIT_OPT_IN_DESELECTED_TESTS: dict[str, str] = {

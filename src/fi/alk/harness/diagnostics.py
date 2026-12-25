@@ -109,6 +109,10 @@ _POLICIES = MappingProxyType(
             domain=FailureDomain.INFRASTRUCTURE,
             owner=RepairOwner.INFRASTRUCTURE,
         ),
+        "host_python_driver_missing": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+        ),
         "source_invariant_review_empty": DiagnosticPolicy(
             domain=FailureDomain.INFRASTRUCTURE,
             owner=RepairOwner.INFRASTRUCTURE,

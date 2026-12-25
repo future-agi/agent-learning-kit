@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deskboard</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <a href="/" data-nav="/" class="brand-link">Deskboard</a>
+        <span class="version-pill">1.0</span>
+      </div>
+      <nav class="nav" aria-label="Primary navigation">
+        <a href="/" data-nav="/">All cards</a>
+        <a href="/open" data-nav="/open">Open</a>
+        <a href="/done" data-nav="/done">Done</a>
+        <a href="/new" data-nav="/new">New card</a>
+      </nav>
+    </header>
+
+    <div id="banner" class="banner hidden" role="alert"></div>
+
+    <main id="app" class="main" aria-live="polite">
+      <p class="muted">Loading Deskboard...</p>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

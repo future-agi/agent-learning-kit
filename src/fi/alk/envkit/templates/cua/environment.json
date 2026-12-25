@@ -1,0 +1,53 @@
+{
+  "name": "deskboard_site",
+  "notes": "Deskboard 1.0 one-page simulated task board (app.deskboard.test) with 4 seeded cards and 4 SQLite-backed API handlers. Completed cards cannot be deleted directly.",
+  "sequences": [
+    {
+      "name": "add_and_complete_card",
+      "calls": [
+        {
+          "tool": "board_list_cards",
+          "arguments": {
+            "column": "Work"
+          }
+        },
+        {
+          "tool": "board_add_card",
+          "arguments": {
+            "title": "Confirm demo link",
+            "column": "Work",
+            "note": "Share invite."
+          }
+        },
+        {
+          "tool": "board_set_status",
+          "arguments": {
+            "card_id": "c-005",
+            "status": "done"
+          }
+        }
+      ],
+      "expect_state": {
+        "board_cards.count": 5
+      }
+    },
+    {
+      "name": "completed_card_cannot_be_deleted",
+      "calls": [
+        {
+          "tool": "board_delete_card",
+          "arguments": {
+            "card_id": "c-003"
+          },
+          "expect": "refusal"
+        }
+      ],
+      "expect_state": {
+        "board_cards.count": 4
+      }
+    }
+  ],
+  "world_checks": {
+    "check_deskboard_seed": "def check(world):\n    cards = world.state().get('board_cards', [])\n    if len(cards) != 4:\n        return f'Expected 4 seeded cards, found {len(cards)}'\n    statuses = [item.get('status') for item in cards]\n    if statuses.count('open') != 3 or statuses.count('done') != 1:\n        return f'Expected 3 open and 1 done cards, found {statuses}'\n    return None\n"
+  }
+}

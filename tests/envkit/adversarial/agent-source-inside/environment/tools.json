@@ -1,0 +1,18 @@
+[
+  {
+    "name": "update_ticket",
+    "description": "Update a ticket.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "ticket_id"
+      ],
+      "properties": {
+        "ticket_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": true
+  }
+]

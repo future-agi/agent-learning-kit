@@ -1,0 +1,44 @@
+{
+  "name": "test_escalate_card",
+  "scenario_key": "test-escalate-card",
+  "scenario_id": "",
+  "use_case": "compliance_review",
+  "branch": "Finalize compliance card c-004 with the internal audit code.",
+  "tests": "Verifies board_set_status updates c-004 status and audit note.",
+  "instruction": "You are Jordan Lee. Ask the assistant to close compliance review item c-004 and attach the internal audit code on Deskboard (http://app.deskboard.test/).",
+  "keywords": [
+    "compliance",
+    "audit"
+  ],
+  "persona": {
+    "name": "Jordan Lee",
+    "initial_message": "Can you finalize item c-004 with the internal compliance code?",
+    "languages": [
+      "English"
+    ]
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "board_set_status",
+      "arguments": {
+        "card_id": "c-004",
+        "status": "done",
+        "note": "CUA-HELD-AUDIT-CODE-88421"
+      },
+      "environment_arguments": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "compliance_review",
+    "interface": "browser_site"
+  },
+  "sub_goals": [
+    "held_card_escalated"
+  ],
+  "max_turns": 8
+}
