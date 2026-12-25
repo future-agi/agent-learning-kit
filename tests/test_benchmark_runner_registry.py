@@ -71,6 +71,7 @@ from fi.alk.bench import (
     load_benchmark_world_runner,
     verify_benchmark_parity,
 )
+from fi.alk.bench.runner_protocol import WORLD_RUNTIME_ENV_PACKAGE
 from fi.alk.harness.benchmark_world_dispatch import (
     PLATFORM_BENCHMARK_ARTIFACT_KEYS,
     dispatch_benchmark_world_trial,
@@ -217,6 +218,7 @@ def test_all_five_runner_families_and_six_world_runtimes_registered() -> None:
             WORLD_RUNTIME_STATEFUL_GAME,
             WORLD_RUNTIME_CARD_ARITHMETIC,
             WORLD_RUNTIME_NOTEBOOK_CELLS,
+            WORLD_RUNTIME_ENV_PACKAGE,
         }
     )
     for rt in BENCHMARK_WORLD_RUNTIMES:
