@@ -2176,6 +2176,7 @@ def start_evaluation(
     harness: Mapping[str, Any] | None = None,
     harnesses: Sequence[str | Mapping[str, Any]] | None = None,
     agent_prompt: str | None = None,
+    training_run: str | None = None,
     idempotency_key: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
@@ -2188,7 +2189,11 @@ def start_evaluation(
     ``policy_model``), or ``"hosted_agent"`` when it was trained through ``start_run``. Returns the
     evaluation (``evaluation_id``, ``state``); pass its id to ``wait_for_evaluation``. You get counts
     and a pass rate back, never a test task. Keep the model endpoint up until the state is
-    ``completed``."""
+    ``completed``. ``training_run`` names the labelled run this checkpoint came from, in either mode,
+    so the result shows on that run. A name the environment has no run for is refused
+    (``training_run_not_found``), and so is a run the mode does not fit
+    (``training_run_kind_mismatch``): ``policy_only`` fits a run of sessions, ``hosted_agent`` a run
+    started with ``start_run``."""
     if harness is not None and harnesses is not None:
         raise ValueError("pass either harness or harnesses, not both")
     policy: dict[str, Any] = {"base_url": policy_base_url, "api_key": policy_api_key}
@@ -2207,6 +2212,8 @@ def start_evaluation(
         body["harness"] = _normalize_legacy_harnesses(harnesses)
     if agent_prompt is not None:
         body["agent_prompt"] = agent_prompt
+    if training_run is not None:
+        body["training_run"] = _validate_label_str("training_run", training_run)
     answer = _ask(
         "POST",
         "/evaluations",

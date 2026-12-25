@@ -13,6 +13,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   stage. Before, the error was dropped and the call failed with `response_path segment not found`. A reply or a
   refusal in the same stream is still used first. ADK's `errorCode` and `errorMessage` (a blocked reply) are read
   too, and so is an error that a declared `sse` stream ends on, which used to read as an incomplete stream.
+- A held-out evaluation can name its training run (`fi.alk.trainer`, `fi.alk.rl_cli`, TH-16453):
+  `start_evaluation(..., training_run=None)` and `alk rl eval-start --training-run <name>` send the labelled
+  run's name, so the result shows on that run; left out, the request is unchanged.
 - Preserve `python -m <module>` start commands during upload scan (`fi.alk.harness.scan_entry`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
   `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`

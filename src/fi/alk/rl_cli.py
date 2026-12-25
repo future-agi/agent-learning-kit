@@ -111,6 +111,7 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="CLI harness to evaluate (repeat or comma-separate, or pass JSON {names, max_calls, timeout_seconds, context_tokens}).",
     )
+    p.add_argument("--training-run", default=None, help="The labelled run this checkpoint came from.")
     p.add_argument("--idempotency-key", default=None)
 
     p = sub.add_parser("eval", parents=[common], help="One held-out evaluation's counts and pass rate.")
@@ -286,6 +287,7 @@ def _dispatch(args: argparse.Namespace, sdk: dict[str, Any]) -> Any:
             policy_model=_need_policy_model(args) if args.mode == "policy_only" else args.policy_model,
             trials=args.trials,
             harness=_parse_harness_args(args.harnesses) if args.harnesses else None,
+            training_run=args.training_run,
             idempotency_key=args.idempotency_key,
             **sdk,
         )
