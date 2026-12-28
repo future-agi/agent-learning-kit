@@ -1967,9 +1967,13 @@ def test_trl_each_episode_gets_the_clock_line_of_its_own_brief() -> None:
     class _ClockSvc(Service):
         """Serves each session a brief closed with its own clock, and names the session in its observation."""
 
+        refuse_brief = ""  # the session whose own listing is refused
+
         def request(self, method, url, *, headers, json_body=None):
             status, body = super().request(method, url, headers=headers, json_body=json_body)
             sid = headers.get("X-Session-ID", "")
+            if sid == self.refuse_brief and "/task_tools?format=openai" in url:
+                return 410, {"error": "session_expired", "message": "idle"}
             if url.endswith("/prompt"):
                 return status, [{"type": "text", "text": f"session {sid}"}]
             if "/task_tools" in url and "?format=openai" in url and isinstance(body, dict):
@@ -2022,6 +2026,17 @@ def test_trl_each_episode_gets_the_clock_line_of_its_own_brief() -> None:
     alone.reset(task_index=0)
     assert _default_system_prompt(alone) == brief("sid-4") + "\n\n" + how
     alone.get_reward()
+
+    # An episode whose own listing cannot be read is dropped like any episode that fails to open; the rest go on.
+    lost_svc = _ClockSvc()
+    lost = environment_factory(ENV, transport=lost_svc, keepalive_seconds=None, **KEYS)
+    lost_svc.refuse_brief = "sid-2"
+    seen.clear()
+    out = make_rollout_func(lost)([[{"role": "user", "content": ""}] for _ in range(2)], _Trainer())
+    assert sorted(out["rewards"], key=str) == [1.0, None]
+    kept = [rows[0]["content"] for rows in seen if rows[-1]["content"] == "session sid-3"]
+    assert kept == [brief("sid-3") + "\n\n" + how]
+    assert lost.gate.active == 0
 
     # No brief: the prompt is the generic line and no episode asks for the listing that carries one.
     plain_svc = Service()

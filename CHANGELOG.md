@@ -7,8 +7,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 - TRL trainer follow-ups (`fi.alk.trainer_adapters.trl`, TH-16696): each episode's default system prompt opens
   with the brief from its own listing, so its clock line is that episode's world's and not the probe episode's
   (one more listing read per episode, only when the environment serves a brief; a brief passed as `agent_brief=`
-  is used as given). The two cut-off warnings are said once per run for each kind, not once per batch;
-  `alk_truncated` still marks every batch's rows.
+  is used as given; an episode whose listing cannot be read is dropped like one that fails to open). The two
+  cut-off warnings are said once per run for each kind, not once per batch; `alk_truncated` still marks every
+  batch's rows.
 - Mark rollouts cut off by the episode budget (`fi.alk.trainer_adapters.trl`): a rollout batch from
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward

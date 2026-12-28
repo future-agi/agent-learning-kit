@@ -455,11 +455,8 @@ class FutureAgiEnvironment:
         """This episode's own brief, from its own listing; None when the class reads none per episode."""
         if not cls._brief_per_episode:
             return None
-        # Read without noting the listing on the episode, so its terminal tool keeps the name it was opened with.
-        listing = episode._get_once(
-            f"{episode._base}/{episode._environment}/task_tools{episode._tools_query('openai')}"
-        )
-        return (str(listing.get("agent_brief") or "") or None) if isinstance(listing, Mapping) else None
+        # Not noted on the episode, so its terminal tool keeps the name it was opened with.
+        return str(episode._listing(format="openai", note=False).get("agent_brief") or "") or None
 
     def _close(self) -> None:
         coordinator = getattr(type(self), "_coordinator", None)
