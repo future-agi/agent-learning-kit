@@ -3570,14 +3570,17 @@ class MaterializedSuiteRunner:
 
         played_media_artifact_id: str | None = None
         try:
-            played_png = await asyncio.to_thread(
-                render_procedural_post_run_board,
-                scenario_doc,
-                ground_truth,
-                answer=final_answer,
-                procedural_state=procedural_state,
-                calls=calls,
-                grade=grade,
+            played_png = await asyncio.wait_for(
+                asyncio.to_thread(
+                    render_procedural_post_run_board,
+                    scenario_doc,
+                    ground_truth,
+                    answer=final_answer,
+                    procedural_state=procedural_state,
+                    calls=calls,
+                    grade=grade,
+                ),
+                timeout=5.0,
             )
             if played_png:
                 uploaded_id = await self._adapter.upload_artifact(

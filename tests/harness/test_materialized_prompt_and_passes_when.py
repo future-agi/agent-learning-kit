@@ -626,7 +626,7 @@ def test_f3_promoted_prompt_frames_without_destroying_task_defining_prompts() ->
     assert "Finance audit pass:" in table_tasks[0].prompt
     assert '{"row", "col", "value"}' in table_tasks[0].prompt
 
-    # F10: Even if custom prompt contains fake "A) ... B) ...", real verified MCQ options remain intact.
+    # R2-F8: Builder-invented A)-D) options are stripped so ONLY ONE verified option set appears.
     mcq_tasks = build_ui_tasks(
         screen,
         image_width=1280,
@@ -634,12 +634,39 @@ def test_f3_promoted_prompt_frames_without_destroying_task_defining_prompts() ->
         layout_regions=[],
         seed=42,
         task_types=("mcq",),
-        custom_prompt="Note: A) check header and B) verify footer before answering.",
+        custom_prompt="Audit the toolbar carefully:\nA) Fake1\nB) Fake2\nC) Help\nD) Fake4",
     )
-    assert "Note: A) check header" in mcq_tasks[0].prompt
+    assert "Audit the toolbar carefully:" in mcq_tasks[0].prompt
+    assert "Fake1" not in mcq_tasks[0].prompt
+    assert "Fake4" not in mcq_tasks[0].prompt
     opts = mcq_tasks[0].metadata["options"]
+    opt_prefixes = [
+        line.strip()[:2]
+        for line in mcq_tasks[0].prompt.splitlines()
+        if line.strip().startswith(("A) ", "B) ", "C) ", "D) "))
+    ]
+    assert opt_prefixes == ["A)", "B)", "C)", "D)"]
     for letter in ("A", "B", "C", "D"):
         assert f"{letter}) {opts[letter]}" in mcq_tasks[0].prompt
+
+    # Inline A) ... B) ... fake options are also stripped cleanly.
+    mcq_inline = build_ui_tasks(
+        screen,
+        image_width=1280,
+        image_height=840,
+        layout_regions=[],
+        seed=42,
+        task_types=("mcq",),
+        custom_prompt="Select the right control: A) Foo B) Bar C) Baz D) Qux",
+    )
+    assert "Select the right control:" in mcq_inline[0].prompt
+    assert "Foo" not in mcq_inline[0].prompt
+    inline_prefixes = [
+        line.strip()[:2]
+        for line in mcq_inline[0].prompt.splitlines()
+        if line.strip().startswith(("A) ", "B) ", "C) ", "D) "))
+    ]
+    assert inline_prefixes == ["A)", "B)", "C)", "D)"]
 
     # compose_framed_prompt does not duplicate when generated prompt is already embedded.
     assert (
@@ -906,3 +933,290 @@ def test_f8_punctuation_normalization_gt_leak_scan_and_incremental_diversity(
     assert is_err_3 is True
     assert payload_3["error"] == "prompt_diversity_failed"
     assert not (ws_inc / "scenarios" / "invoice_2").exists()
+
+
+def test_r2_f2_f9_prompt_source_legacy_seal_page_ocr_and_builder_boilerplate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.synth.speech.factory import DEFAULT_ASR_PROMPT
+
+    # 1. R2-F2: Legacy OCR workspace (4 identical scenarios with NO prompt_source in metadata)
+    #    always reseals cleanly without breaking pre-existing workspaces!
+    legacy_ws = tmp_path / "legacy_ocr_ws"
+    monkeypatch.setattr(
+        mat_mod,
+        "_materialize_many",
+        lambda directives, **_kw: [
+            _stub_result(
+                prompt=str(
+                    (d.get("spec") or {}).get("prompt")
+                    or "Extract the following fields from this invoice."
+                ),
+                verifier_id="document_fields.v1",
+            )
+            for d in directives
+        ],
+    )
+    distinct_items = [
+        {
+            "name": f"Invoice Legacy {i}",
+            "scenario_key": f"invoice_legacy_{i}",
+            "brief": f"Legacy invoice {i}.",
+            "prompt": f"Custom distinct prompt #{i}.",
+            "use_case": "Extraction",
+            "split": "train" if i < 3 else "test",
+            "sub_goals": ["field:grand_total"],
+            "materialization": {"type": "document", "spec": {"family": "invoice"}},
+        }
+        for i in range(4)
+    ]
+    ok_p, ok_e = mat_mod.materialize_batch_in_workspace(
+        legacy_ws,
+        design_name="legacy_ocr",
+        modality="ocr_document",
+        args={"scenarios": distinct_items},
+    )
+    assert ok_e is False, ok_p
+    # Simulate pre-existing legacy workspace: strip `prompt_source` and set identical default prompts.
+    for i in range(4):
+        sc_path = legacy_ws / "scenarios" / f"invoice_legacy_{i}" / "scenario.json"
+        sc_doc = json.loads(sc_path.read_text(encoding="utf-8"))
+        sc_doc["instruction"] = "Extract the following fields from this invoice."
+        sc_doc["metadata"].pop("prompt_source", None)
+        sc_path.write_text(json.dumps(sc_doc), encoding="utf-8")
+    summary = mat_mod.finalize_materialized_workspace(
+        legacy_ws, modality="ocr_document"
+    )
+    assert summary["materialized_count"] == 4
+
+    # 2. R2-F2: Pure latex default-prompt OCR batch & page_ocr with allow_shared_prompt=True pass & seal.
+    monkeypatch.setattr(
+        mat_mod,
+        "_materialize_many",
+        lambda directives, **_kw: [
+            _stub_result(
+                prompt="Transcribe all visible text on this invoice document page in reading order.",
+                verifier_id="ocr_cer.v1",
+            )
+            for _d in directives
+        ],
+    )
+    page_ocr_ws = tmp_path / "page_ocr_ws"
+    page_ocr_items = [
+        {
+            "name": f"Page OCR {i}",
+            "scenario_key": f"page_ocr_{i}",
+            "brief": f"Full-page OCR scan {i}.",
+            "use_case": "Page OCR",
+            "split": "train" if i < 3 else "test",
+            "sub_goals": ["page_ocr"],
+            "materialization": {
+                "type": "document",
+                "spec": {"family": "invoice", "task_family": "page_ocr"},
+            },
+        }
+        for i in range(4)
+    ]
+    p_ocr_res, p_ocr_err = mat_mod.materialize_batch_in_workspace(
+        page_ocr_ws,
+        design_name="page_ocr_env",
+        modality="ocr_document",
+        args={"scenarios": page_ocr_items, "allow_shared_prompt": True},
+    )
+    assert p_ocr_err is False, p_ocr_res
+    assert p_ocr_res["succeeded_count"] == 4
+    assert (
+        mat_mod.finalize_materialized_workspace(page_ocr_ws, modality="ocr_document")[
+            "materialized_count"
+        ]
+        == 4
+    )
+
+    # 3. R2-F9: Builder-supplied identical boilerplate on speech_asr, procedural_sim, & hybrid IS REJECTED,
+    #    while system default prompts on speech_asr remain allowed.
+    assert (
+        mat_mod.prompt_diversity_problem(
+            [DEFAULT_ASR_PROMPT] * 4,
+            modality="speech_asr",
+            prompt_sources=["default"] * 4,
+        )
+        is None
+    )
+    assert (
+        mat_mod.prompt_diversity_problem(
+            ["Same builder boilerplate ASR prompt."] * 4,
+            modality="speech_asr",
+            prompt_sources=["builder"] * 4,
+        )
+        is not None
+    )
+    assert (
+        mat_mod.prompt_diversity_problem(
+            ["Same builder boilerplate Wordle prompt."] * 4,
+            modality="procedural_sim",
+            prompt_sources=["builder"] * 4,
+        )
+        is not None
+    )
+    assert (
+        mat_mod.prompt_diversity_problem(
+            ["Same builder boilerplate hybrid prompt."] * 4,
+            modality="hybrid",
+            prompt_sources=["builder"] * 4,
+        )
+        is not None
+    )
+
+    # 4. Quality-failed items keep error="quality_gate_failed" even when remaining items trigger diversity.
+    def _mixed_qual(
+        directives: list[dict[str, Any]], **_kw: Any
+    ) -> list[MaterializationResult]:
+        out: list[MaterializationResult] = []
+        for idx, _d in enumerate(directives):
+            res = _stub_result(prompt="Identical boilerplate.")
+            if idx == 0:
+                res = res.model_copy(
+                    update={"quality": {"passed": False, "gate_results": []}}
+                )
+            out.append(res)
+        return out
+
+    monkeypatch.setattr(mat_mod, "_materialize_many", _mixed_qual)
+    mix_payload, mix_err = mat_mod.materialize_batch_in_workspace(
+        tmp_path / "mix_ws",
+        design_name="mix_env",
+        modality="ocr_document",
+        args={
+            "scenarios": [
+                {
+                    "name": f"Mix {i}",
+                    "scenario_key": f"mix_{i}",
+                    "brief": f"Brief {i}",
+                    "prompt": "Identical boilerplate.",
+                    "use_case": "Extraction",
+                    "split": "train",
+                    "sub_goals": ["field:grand_total"],
+                    "materialization": {
+                        "type": "document",
+                        "spec": {"family": "invoice"},
+                    },
+                }
+                for i in range(4)
+            ]
+        },
+    )
+    assert mix_err is True
+    by_key = {f["scenario_key"]: f["error"] for f in mix_payload["failed"]}
+    assert by_key["mix_0"] == "quality_gate_failed"
+    assert by_key["mix_1"] == "prompt_diversity_failed"
+
+
+def test_r2_f3_document_layout_custom_prompt_preserves_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    from PIL import Image, ImageDraw
+
+    from fi.alk.synth.document import factory as doc_factory
+    from fi.alk.synth.document.render import DomGtElement, RenderedDocument
+
+    img = Image.new("RGB", (860, 1120), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((40, 40, 820, 200), fill=(20, 30, 50))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    fake_rendered = RenderedDocument(
+        png_bytes=png_bytes,
+        image_width=860,
+        image_height=1120,
+        viewport={"width": 860, "height": 1120},
+        gt_elements=(
+            DomGtElement(
+                key="invoice_number",
+                role="field",
+                field_type="string",
+                inner_text="INV-1",
+                text_content="INV-1",
+                bbox=(40.0, 40.0, 240.0, 80.0),
+                overflow=False,
+                visible=True,
+                font_family="Inter",
+            ),
+        ),
+        errors=(),
+        template_family="invoice",
+    )
+    monkeypatch.setattr(
+        doc_factory,
+        "render_document_html",
+        lambda *_a, **_kw: fake_rendered,
+    )
+    monkeypatch.setattr(
+        doc_factory,
+        "extract_layout_regions_from_gt",
+        lambda *_a, **_kw: [{"label": "title", "bbox": [10, 10, 200, 40]}],
+    )
+    monkeypatch.setattr(
+        doc_factory,
+        "extract_page_text_from_gt",
+        lambda *_a, **_kw: "Invoice INV-1",
+    )
+    monkeypatch.setattr(
+        doc_factory,
+        "critique_document",
+        lambda *_a, **_kw: SimpleNamespace(
+            passed=True,
+            reason=None,
+            to_dict=lambda: {"gate": "critic", "passed": True},
+        ),
+    )
+
+    res = doc_factory.materialize_document(
+        {
+            "family": "invoice",
+            "task_family": "layout",
+            "prompt": "Audit the invoice page structure for compliance.",
+        },
+        seed=42,
+        split="train",
+    )
+    assert "Audit the invoice page structure for compliance." in res.prompt
+    assert "860x1120" in res.prompt
+    assert '"label"' in res.prompt and '"bbox"' in res.prompt
+
+
+def test_r2_f4_persona_of_redacts_held_out_outcome() -> None:
+    from fi.alk.harness.platform import persona_of
+
+    for held_out in (
+        "test",
+        "blind",
+        "held_out",
+        "held-out",
+        "heldout",
+        "holdout",
+        "TEST",
+    ):
+        sc = SimpleNamespace(
+            name="Heldout Case",
+            scenario_key="heldout_case",
+            split=held_out,
+            instruction="Inspect the invoice.",
+            tests="Secret held-out pass criterion.",
+            persona={"name": "Auditor", "role": "Reviewer"},
+        )
+        rec = persona_of(sc)
+        assert rec["outcome"] == "", f"expected empty outcome for split={held_out!r}"
+
+    train_sc = SimpleNamespace(
+        name="Train Case",
+        scenario_key="train_case",
+        split="train",
+        instruction="Inspect the invoice.",
+        tests="Extracts invoice total accurately.",
+        persona={"name": "Auditor", "role": "Reviewer"},
+    )
+    assert persona_of(train_sc)["outcome"] == "Extracts invoice total accurately."

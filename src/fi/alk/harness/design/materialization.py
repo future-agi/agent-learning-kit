@@ -2623,36 +2623,106 @@ def _find_leaked_prose_gt_key(
     return None
 
 
+def _extract_task_family_for_diversity(
+    directive: Mapping[str, Any] | None,
+    *,
+    verifier_id: str | None = None,
+) -> str:
+    spec = (
+        directive.get("spec")
+        if isinstance(directive, Mapping) and isinstance(directive.get("spec"), Mapping)
+        else {}
+    )
+    tf = str(spec.get("task_family") or "").strip().lower()
+    if tf:
+        return tf
+    vid = str(verifier_id or "").strip().lower()
+    if vid == "latex_ocr_cer.v1":
+        return "latex"
+    if vid in ("ocr_cer.v1", "multilingual_ocr.v1", "sarvam_ocr.v1"):
+        return "page_ocr"
+    if vid in ("layout_detection.v1", "layout_detection_f1.v1"):
+        return "layout"
+    if vid in ("document_fields.v1", "document_fields_with_damage.v1"):
+        return "fields"
+    return ""
+
+
 def prompt_diversity_problem(
     prompts: Sequence[str],
     *,
     modality: str | None = None,
+    prompt_sources: Sequence[str] | None = None,
+    task_families: Sequence[str] | None = None,
+    allow_shared_prompt: bool = False,
+    is_seal: bool = False,
 ) -> str | None:
     """Return an actionable error message when a materialized suite repeats boilerplate prompts.
 
-    Scoped to visual/document extraction modalities (``ocr_document`` and ``multimodal_vqa``)
-    where identical boilerplate prompts across a suite are a product defect. Audio ASR suites
-    (``speech_asr``) and procedural simulation suites (``procedural_sim``) legitimately share
-    canonical task instructions and are exempt.
+    Rules (R2-F2 & R2-F9):
+    - On ``ocr_document`` and ``multimodal_vqa``, checks all newly authored scenarios
+      (``prompt_source in {"builder", "default"}``), exempting canonical ``latex`` defaults
+      and ``page_ocr`` defaults (at seal time or when ``allow_shared_prompt=True``).
+    - On ``speech_asr``, ``procedural_sim``, and hybrid suites, checks builder-supplied
+      custom prompts (``prompt_source == "builder"``) while exempting canonical system
+      defaults (``prompt_source == "default"``).
+    - At seal time (``is_seal=True``), legacy pre-existing scenarios without ``prompt_source``
+      metadata (``"legacy"``) are skipped so pre-existing workspaces always reseal cleanly.
 
     Triggers when:
-    - ``len(prompts) >= 3`` and 100% of scenarios share the exact same normalized prompt, OR
-    - ``len(prompts) >= 4`` and strictly more than half (``> n / 2``) share the exact same
+    - ``len(checked) >= 3`` and 100% share the exact same normalized prompt, OR
+    - ``len(checked) >= 4`` and strictly more than half (``> n / 2``) share the exact same
       normalized prompt.
-
-    Suites with 1–2 scenarios are exempt so small synthetic fixtures and single-scenario edits
-    are never rejected.
     """
     eff_modality = str(modality or "").strip().lower() or None
-    if eff_modality is not None and eff_modality not in _PROMPT_DIVERSITY_ENFORCED_MODALITIES:
-        return None
-    normalized = [_normalize_compare_text(p) for p in prompts]
+    if prompt_sources is None:
+        if (
+            eff_modality is not None
+            and eff_modality not in _PROMPT_DIVERSITY_ENFORCED_MODALITIES
+        ):
+            return None
+        checked_prompts = list(prompts)
+    else:
+        if len(prompt_sources) != len(prompts):
+            raise ValueError("prompt_sources length must match prompts length")
+        eff_families = (
+            list(task_families)
+            if task_families is not None and len(task_families) == len(prompts)
+            else [""] * len(prompts)
+        )
+        checked_prompts = []
+        is_visual_doc = (
+            eff_modality is None or eff_modality in _PROMPT_DIVERSITY_ENFORCED_MODALITIES
+        )
+        for p, raw_src, raw_tf in zip(prompts, prompt_sources, eff_families, strict=True):
+            src = str(raw_src or "legacy").strip().lower() or "legacy"
+            tf = str(raw_tf or "").strip().lower()
+            if is_seal and src == "legacy":
+                continue
+            if is_visual_doc:
+                if src == "default":
+                    if tf == "latex":
+                        continue
+                    if tf == "page_ocr" and (is_seal or allow_shared_prompt):
+                        continue
+                checked_prompts.append(p)
+            else:
+                # Non-visual modalities (speech_asr, procedural_sim, hybrid): enforce only on
+                # builder-supplied custom prompts so system defaults remain valid.
+                if src == "builder":
+                    checked_prompts.append(p)
+
+    normalized = [_normalize_compare_text(p) for p in checked_prompts]
     total = len(normalized)
     if total < 3:
         return None
     counts = Counter(normalized)
     top_prompt, top_count = counts.most_common(1)[0]
-    if eff_modality is None and _is_exempt_system_default_prompt(top_prompt):
+    if (
+        prompt_sources is None
+        and eff_modality is None
+        and _is_exempt_system_default_prompt(top_prompt)
+    ):
         return None
     preview = (top_prompt[:90] + "...") if len(top_prompt) > 90 else top_prompt
     if total == 3 and top_count == 3:
@@ -2823,6 +2893,7 @@ def _write_single_materialized_scenario(
     seed: int,
     result: Any,
     passes_when: str | None = None,
+    prompt_source: str = "default",
     world_bindings: Mapping[str, Any] | None = None,
     scenario_facts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -3013,8 +3084,14 @@ def _write_single_materialized_scenario(
     sample_rate = _extract_attr_or_key(result, "sample_rate", None)
     if sample_rate is not None:
         public_metadata["sample_rate"] = sample_rate
-    # INV-2: Never expose raw deterministic seed on held-out `test` split or Wordle tasks.
-    if split != "test" and str(public_metadata.get("domain") or "").lower() != "wordle":
+    public_metadata["prompt_source"] = (
+        "builder" if str(prompt_source or "").strip().lower() == "builder" else "default"
+    )
+    # INV-2: Never expose raw deterministic seed on held-out `test` split, Wordle, or AirOps tasks.
+    if split != "test" and str(public_metadata.get("domain") or "").lower() not in (
+        "wordle",
+        "airops",
+    ):
         public_metadata["seed"] = seed
 
     cleaned_passes_when = str(passes_when or "").strip()
@@ -3383,6 +3460,7 @@ def configure_materialization_workspace(
         "voices",
         "tts_backend",
         "allow_training_with_cloud_tts",
+        "allow_shared_prompt",
         "solver",
         "default_scan_profile",
         "default_acoustic_profile",
@@ -3575,12 +3653,15 @@ def _parse_scenario_request(
     if not isinstance(sub_goals, Sequence) or isinstance(sub_goals, (str, bytes)):
         raise ValueError(f"scenario {name!r}: 'sub_goals' must be a list")
     directive = _normalize_directive(modality, args.get("materialization"))
-    if top_prompt:
-        spec_mut = dict(directive.get("spec") or {})
-        existing_spec_prompt = spec_mut.get("prompt")
-        if not (isinstance(existing_spec_prompt, str) and existing_spec_prompt.strip()):
-            spec_mut["prompt"] = top_prompt
-            directive = {"type": str(directive.get("type") or ""), "spec": spec_mut}
+    spec_mut_initial = dict(directive.get("spec") or {})
+    existing_spec_prompt = spec_mut_initial.get("prompt")
+    has_spec_prompt = isinstance(existing_spec_prompt, str) and bool(
+        existing_spec_prompt.strip()
+    )
+    prompt_source = "builder" if (top_prompt or has_spec_prompt) else "default"
+    if top_prompt and not has_spec_prompt:
+        spec_mut_initial["prompt"] = top_prompt
+        directive = {"type": str(directive.get("type") or ""), "spec": spec_mut_initial}
     raw_facts = args.get("scenario_facts")
     if raw_facts is not None and not isinstance(raw_facts, Mapping):
         raise ValueError(f"scenario {name!r}: 'scenario_facts' must be a JSON object")
@@ -3624,7 +3705,9 @@ def _parse_scenario_request(
         "name": name,
         "brief": brief,
         "prompt": top_prompt or None,
+        "prompt_source": prompt_source,
         "passes_when": passes_when or None,
+        "allow_shared_prompt": bool(args.get("allow_shared_prompt", False)),
         "use_case": use_case,
         "tags": tags,
         "split": split,
@@ -3692,7 +3775,13 @@ def materialize_scenario_in_workspace(
     # Incremental prompt diversity guard so repeated single-scenario calls cannot silently
     # accumulate boilerplate duplicates until seal_design.
     new_prompt = str(_extract_attr_or_key(result, "prompt", "") or "").strip() or parsed["brief"]
+    new_verifier_id = str(_extract_attr_or_key(result, "verifier_id", "") or "").strip()
+    new_task_family = _extract_task_family_for_diversity(
+        parsed["directive"], verifier_id=new_verifier_id
+    )
     existing_prompts: list[str] = []
+    existing_sources: list[str] = []
+    existing_families: list[str] = []
     scenarios_dir = workspace / SCENARIOS
     if scenarios_dir.is_dir():
         for sc_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
@@ -3711,9 +3800,30 @@ def materialize_scenario_in_workspace(
                         or ""
                     )
                 )
+                sc_meta = (
+                    sc_doc.get("metadata")
+                    if isinstance(sc_doc.get("metadata"), Mapping)
+                    else {}
+                )
+                existing_sources.append(str(sc_meta.get("prompt_source") or "legacy"))
+                existing_families.append(
+                    _extract_task_family_for_diversity(
+                        sc_doc.get("materialization_spec")
+                        if isinstance(sc_doc.get("materialization_spec"), Mapping)
+                        else None,
+                        verifier_id=str(sc_doc.get("verifier_id") or ""),
+                    )
+                )
+    allow_shared = bool(
+        parsed.get("allow_shared_prompt") or config.get("allow_shared_prompt")
+    )
     if diversity_err := prompt_diversity_problem(
         [*existing_prompts, new_prompt],
         modality=modality,
+        prompt_sources=[*existing_sources, parsed["prompt_source"]],
+        task_families=[*existing_families, new_task_family],
+        allow_shared_prompt=allow_shared,
+        is_seal=False,
     ):
         return (
             {
@@ -3732,6 +3842,7 @@ def materialize_scenario_in_workspace(
         name=parsed["name"],
         brief=parsed["brief"],
         passes_when=parsed["passes_when"],
+        prompt_source=parsed["prompt_source"],
         use_case=parsed["use_case"],
         tags=parsed["tags"],
         split=parsed["split"],
@@ -3803,22 +3914,59 @@ def materialize_batch_in_workspace(
             f"materialize_batch returned {len(results)} results for {len(parsed_items)} directives"
         )
 
-    passed_prompts = [
-        str(_extract_attr_or_key(res, "prompt", "") or "").strip() or parsed["brief"]
-        for parsed, res in zip(parsed_items, results, strict=True)
-        if dict(_extract_attr_or_key(res, "quality", {}) or {}).get("passed") is True
-    ]
-    if diversity_err := prompt_diversity_problem(passed_prompts, modality=modality):
-        failed_entries = [
-            {
-                "scenario_key": item["key"],
-                "name": item["name"],
-                "split": item["split"],
-                "error": "prompt_diversity_failed",
-                "reason": diversity_err,
-            }
-            for item in parsed_items
-        ]
+    passed_prompts: list[str] = []
+    passed_sources: list[str] = []
+    passed_families: list[str] = []
+    for parsed, res in zip(parsed_items, results, strict=True):
+        if dict(_extract_attr_or_key(res, "quality", {}) or {}).get("passed") is True:
+            passed_prompts.append(
+                str(_extract_attr_or_key(res, "prompt", "") or "").strip()
+                or parsed["brief"]
+            )
+            passed_sources.append(parsed["prompt_source"])
+            passed_families.append(
+                _extract_task_family_for_diversity(
+                    parsed["directive"],
+                    verifier_id=str(_extract_attr_or_key(res, "verifier_id", "") or ""),
+                )
+            )
+    batch_allow_shared = bool(
+        args.get("allow_shared_prompt")
+        or config.get("allow_shared_prompt")
+        or any(item.get("allow_shared_prompt") for item in parsed_items)
+    )
+    if diversity_err := prompt_diversity_problem(
+        passed_prompts,
+        modality=modality,
+        prompt_sources=passed_sources,
+        task_families=passed_families,
+        allow_shared_prompt=batch_allow_shared,
+        is_seal=False,
+    ):
+        failed_entries: list[dict[str, Any]] = []
+        for item, res in zip(parsed_items, results, strict=True):
+            qual = dict(_extract_attr_or_key(res, "quality", {}) or {})
+            if qual.get("passed") is not True:
+                failed_entries.append(
+                    {
+                        "scenario_key": item["key"],
+                        "name": item["name"],
+                        "split": item["split"],
+                        "error": "quality_gate_failed",
+                        "quality": _sanitize_public_quality(qual, split=item["split"]),
+                        "occluded_fields": _extract_occluded_fields(res),
+                    }
+                )
+            else:
+                failed_entries.append(
+                    {
+                        "scenario_key": item["key"],
+                        "name": item["name"],
+                        "split": item["split"],
+                        "error": "prompt_diversity_failed",
+                        "reason": diversity_err,
+                    }
+                )
         return (
             {
                 "ok": False,
@@ -3860,6 +4008,7 @@ def materialize_batch_in_workspace(
             name=parsed["name"],
             brief=parsed["brief"],
             passes_when=parsed["passes_when"],
+            prompt_source=parsed["prompt_source"],
             use_case=parsed["use_case"],
             tags=parsed["tags"],
             split=parsed["split"],
@@ -4106,6 +4255,8 @@ def verify_and_package_materialized_suite(
     private_specs_root = suite_root / PRIVATE_SPECS_DIR
     materialized_splits: dict[str, str] = {}
     materialized_prompts: list[str] = []
+    materialized_prompt_sources: list[str] = []
+    materialized_task_families: list[str] = []
     materialized_directive_types: list[str] = []
     materialized_count = 0
 
@@ -4383,6 +4534,20 @@ def verify_and_package_materialized_suite(
                 or ""
             )
         )
+        sanitized_meta = (
+            sanitized_doc.get("metadata")
+            if isinstance(sanitized_doc.get("metadata"), Mapping)
+            else {}
+        )
+        materialized_prompt_sources.append(
+            str(sanitized_meta.get("prompt_source") or "legacy")
+        )
+        materialized_task_families.append(
+            _extract_task_family_for_diversity(
+                full_mat_spec,
+                verifier_id=str(sanitized_doc.get("verifier_id") or ""),
+            )
+        )
         materialized_directive_types.append(str(full_mat_spec.get("type") or ""))
         materialized_splits[key] = split
 
@@ -4392,8 +4557,14 @@ def verify_and_package_materialized_suite(
             modality=modality,
             directive_types=materialized_directive_types,
         )
+        cfg_for_seal = _load_materialization_config(suite_root)
         if diversity_err := prompt_diversity_problem(
-            materialized_prompts, modality=eff_modality
+            materialized_prompts,
+            modality=eff_modality,
+            prompt_sources=materialized_prompt_sources,
+            task_families=materialized_task_families,
+            allow_shared_prompt=bool(cfg_for_seal.get("allow_shared_prompt", False)),
+            is_seal=True,
         ):
             raise ReleaseError("design_prompt_diversity_failed", diversity_err)
         # INV-2 final sweep: guarantee zero ground_truth.json or staged private specs remain under scenarios/.

@@ -2042,8 +2042,27 @@ def build_ui_tasks(
         )
         if mcq_task is not None:
             if cleaned_custom_prompt and primary_task_kind == "mcq":
-                # Always preserve the generated verified question + A/B/C/D options intact.
-                mcq_prompt = compose_framed_prompt(cleaned_custom_prompt, mcq_task.prompt)
+                # R2-F8: Strip any builder-invented A)-D) option lines or inline option
+                # blocks before framing so two conflicting option lists can never appear.
+                kept_lines: list[str] = []
+                for raw_line in cleaned_custom_prompt.splitlines():
+                    if re.match(r"^\s*\(?[A-Da-d]\s*[\).:\-]\s+", raw_line):
+                        continue
+                    if re.match(
+                        r"^\s*answer\s+with\s+a\s+single\s+uppercase\s+letter",
+                        raw_line,
+                        re.IGNORECASE,
+                    ):
+                        continue
+                    kept_lines.append(raw_line)
+                stripped_custom = "\n".join(kept_lines).strip()
+                if re.search(r"(?:^|\s)[A-Da-d]\)\s+", stripped_custom) and re.search(
+                    r"(?:^|\s)[B-Db-d]\)\s+", stripped_custom
+                ):
+                    inline_match = re.search(r"(?:^|\s)[A-Da-d]\)\s+", stripped_custom)
+                    if inline_match is not None:
+                        stripped_custom = stripped_custom[: inline_match.start()].strip()
+                mcq_prompt = compose_framed_prompt(stripped_custom, mcq_task.prompt)
                 mcq_task = replace(mcq_task, prompt=mcq_prompt)
             tasks.append(mcq_task)
 

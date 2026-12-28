@@ -21,6 +21,7 @@ from ...harness.terminal_verdict import Status
 from ..materialize import (
     DocumentMaterializationSpec,
     MaterializationResult,
+    compose_framed_prompt,
     compute_materialization_digest,
 )
 from ..quality import QualityGateResult, QualityStats, run_with_rejection_sampling
@@ -1012,6 +1013,8 @@ def materialize_document(
                     sorted(fields_gt.keys()),
                     has_occluded=bool(degraded.occluded_fields),
                 )
+            elif task_family == "layout":
+                prompt = compose_framed_prompt(parsed.prompt, default_prompt)
             else:
                 prompt = parsed.prompt
         else:

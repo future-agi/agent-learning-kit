@@ -120,7 +120,7 @@ def _safe_int(
                     parsed = float(cleaned)
                     if math.isfinite(parsed):
                         result = int(round(parsed))
-                except ValueError:
+                except (TypeError, ValueError, OverflowError):
                     pass
     if lo is not None and result < lo:
         result = lo
@@ -143,7 +143,7 @@ def _safe_float(
             parsed = float(value)
             if math.isfinite(parsed):
                 result = parsed
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
     if lo is not None and result < lo:
         result = lo
@@ -231,6 +231,14 @@ def _draw_pill(
     return x + w
 
 
+_MAX_RENDER_TEXT_CHARS = 4000
+_MAX_TRUNCATE_INPUT_CHARS = 512
+_MAX_CARD_EXPR_CHARS = 240
+_MAX_SQL_DDL_CHARS = 16000
+_MAX_SQL_CODE_CHARS = 4000
+_MAX_SQL_LINE_CHARS = 240
+
+
 def _wrap_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -238,30 +246,44 @@ def _wrap_text(
     max_width: int,
     *,
     max_lines: int = 4,
+    max_chars: int = _MAX_RENDER_TEXT_CHARS,
 ) -> list[str]:
-    """Word-wrap ``text`` cleanly to fit inside ``max_width`` pixels."""
-    words = str(text or "").split()
+    """Word-wrap ``text`` cleanly in O(N) time with bounded input length and line count."""
+    if max_width <= 8 or max_lines <= 0:
+        return []
+    bounded = str(text or "")[:max_chars]
+    words = bounded.split()
     if not words:
         return []
     lines: list[str] = []
-    cur = words[0]
+    cur = _truncate_text(draw, words[0], font, max_width)
+    overflowed = False
     for word in words[1:]:
-        candidate = f"{cur} {word}"
+        safe_word = (
+            word if len(word) <= 48 else _truncate_text(draw, word, font, max_width)
+        )
+        candidate = f"{cur} {safe_word}"
         w, _ = _text_size(draw, candidate, font)
         if w <= max_width:
             cur = candidate
         else:
             lines.append(cur)
-            cur = word
             if len(lines) >= max_lines:
+                overflowed = True
                 break
-    if len(lines) < max_lines:
-        lines.append(cur)
-    elif words:
-        last = lines[-1]
-        while last and _text_size(draw, last + "...", font)[0] > max_width:
-            last = last[:-1].rstrip()
-        lines[-1] = (last + "...") if last else "..."
+            cur = (
+                safe_word
+                if _text_size(draw, safe_word, font)[0] <= max_width
+                else _truncate_text(draw, safe_word, font, max_width)
+            )
+    if not overflowed and len(lines) < max_lines:
+        lines.append(
+            cur
+            if _text_size(draw, cur, font)[0] <= max_width
+            else _truncate_text(draw, cur, font, max_width)
+        )
+    elif overflowed and lines:
+        lines[-1] = _truncate_text(draw, lines[-1] + "...", font, max_width)
     return lines
 
 
@@ -270,11 +292,15 @@ def _truncate_text(
     text: str,
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
     max_width: int,
+    *,
+    max_chars: int = _MAX_TRUNCATE_INPUT_CHARS,
 ) -> str:
-    s = str(text or "")
+    raw = str(text or "")
     if max_width <= 8:
         return ""
-    if _text_size(draw, s, font)[0] <= max_width:
+    clipped = len(raw) > max_chars
+    s = raw[:max_chars]
+    if not clipped and _text_size(draw, s, font)[0] <= max_width:
         return s
     lo, hi = 0, len(s)
     while lo < hi:
@@ -414,9 +440,12 @@ def render_wordle_board(
     img = Image.new("RGB", (BOARD_WIDTH, BOARD_HEIGHT), "#0f172a")
     draw = ImageDraw.Draw(img)
 
-    played = [dict(g) for g in (guesses or ()) if isinstance(g, Mapping)][
-        :eff_max_guesses
-    ]
+    raw_guesses = (
+        guesses
+        if isinstance(guesses, Sequence) and not isinstance(guesses, (str, bytes))
+        else ()
+    )
+    played = [dict(g) for g in raw_guesses if isinstance(g, Mapping)][:eff_max_guesses]
     attempts_used = len(played)
 
     t_bg, t_fg, t_border = _tier_colors(difficulty_tier)
@@ -1021,9 +1050,11 @@ def render_cards_board(
         status_txt = (
             "PASS" if passed is True else ("FAIL" if passed is False else "SUBMITTED")
         )
-        suffix = f"  [{error}]" if (error and passed is False) else ""
+        bounded_expr = str(expression).strip()[:_MAX_CARD_EXPR_CHARS]
+        bounded_err = str(error).strip()[:120] if (error and passed is False) else ""
+        suffix = f"  [{bounded_err}]" if bounded_err else ""
         shown = _truncate_text(
-            draw, f"{status_txt}: {str(expression).strip()}{suffix}", expr_font, 980
+            draw, f"{status_txt}: {bounded_expr}{suffix}", expr_font, 980
         )
         _draw_centered_text(draw, expr_box, shown, font=expr_font, fill="#f8fafc")
 
@@ -2268,7 +2299,7 @@ def render_sqlfix_board(
         (52, 124), "DATABASE SCHEMA (SQLite)", font=panel_hdr_font, fill="#8b949e"
     )
 
-    tables = _parse_ddl_tables(ddl_sql)
+    tables = _parse_ddl_tables(str(ddl_sql or "")[:_MAX_SQL_DDL_CHARS])
     ty = 154
     tbl_title_font = _load_font(14, bold=True, mono=True)
     col_font = _load_font(13, bold=False, mono=True)
@@ -2339,8 +2370,10 @@ def render_sqlfix_board(
     draw.rounded_rectangle(
         code_box, radius=10, fill="#0d1117", outline="#30363d", width=1
     )
-    code_text = str(submitted_sql if showing_submitted else buggy_sql).strip()
-    code_lines = code_text.splitlines()[:13]
+    code_text = str(submitted_sql if showing_submitted else buggy_sql)[
+        :_MAX_SQL_CODE_CHARS
+    ].strip()
+    code_lines = [line[:_MAX_SQL_LINE_CHARS] for line in code_text.splitlines()[:13]]
     code_font = _load_font(14, bold=False, mono=True)
     ln_font = _load_font(13, bold=False, mono=True)
     ly = 166

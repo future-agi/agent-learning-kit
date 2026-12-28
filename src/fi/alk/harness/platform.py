@@ -327,17 +327,29 @@ class Platform:
             ) from unreachable
 
 
+_HELD_OUT_SPLITS: frozenset[str] = frozenset(
+    {"test", "blind", "held_out", "held-out", "heldout", "holdout"}
+)
+
+
 def persona_of(scenario: Any) -> dict[str, Any]:
     """One scenario as the platform's persona record.
 
     ``persona`` is carried whole so the simulator prompt's placeholder resolves against the same
     person the scenario was written for, rather than a name reconstructed from it.
+    Held-out scenarios blank ``outcome`` (``scenario.tests``) to preserve INV-2 isolation.
     """
     persona = getattr(scenario, "persona", None) or {}
     if hasattr(persona, "model_dump"):
         persona = persona.model_dump()
     elif not isinstance(persona, dict):
         persona = {}
+    raw_split = str(getattr(scenario, "split", "") or "").strip().lower()
+    outcome = (
+        ""
+        if raw_split in _HELD_OUT_SPLITS
+        else str(getattr(scenario, "tests", "") or "")
+    )
     return {
         "name": str(persona.get("name") or getattr(scenario, "name", "") or "caller")[
             :255
@@ -350,7 +362,7 @@ def persona_of(scenario: Any) -> dict[str, Any]:
         "scenario_name": display_scenario_name(scenario),
         "role": str(persona.get("role") or persona.get("occupation") or "")[:255],
         "situation": str(getattr(scenario, "instruction", "") or ""),
-        "outcome": str(getattr(scenario, "tests", "") or ""),
+        "outcome": outcome,
         "persona": persona,
     }
 

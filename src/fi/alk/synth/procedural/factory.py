@@ -16,6 +16,7 @@ from typing import Any
 from ...bench.tau_world_sealing import unpack_executable_benchmark_release
 from ...harness.corpora.manifest import canonical_json_bytes
 from ..materialize import (
+    _ACTIVE_SEAL_SECRET,
     MaterializationResult,
     ProceduralTaskMaterializationSpec,
     compose_framed_prompt,
@@ -25,6 +26,20 @@ from ..quality import QualityStats
 from ..rows import VALID_SPLITS, plan_doc_splits
 from ..seal import seal_procedural_bundle
 from ..spec import SynthDifficulty, SynthSpec
+
+# Process-lifetime CSPRNG fallback secret used when direct callers omit `seal_secret`.
+# Ensures direct API calls stay deterministic within a process while preventing external
+# reconstruction of Wordle targets, AirOps hidden future disruptions, or raw seeds from task_id.
+_PROCESS_SEAL_SECRET: bytes = secrets.token_bytes(32)
+
+
+def _resolve_materialization_seal_secret(seal_secret: bytes | str | None) -> bytes:
+    if seal_secret is not None:
+        return resolve_seal_secret(seal_secret)
+    active = _ACTIVE_SEAL_SECRET.get()
+    if active:
+        return resolve_seal_secret(active)
+    return _PROCESS_SEAL_SECRET
 
 DIFFICULTY_TIERS: tuple[str, ...] = ("easy", "medium", "hard")
 VALID_DIFFICULTIES: frozenset[str] = frozenset({"easy", "medium", "hard", "mixed"})
@@ -660,7 +675,13 @@ def materialize_task(
             f"unknown procedural_sim parameter(s) for domain {domain!r}: "
             f"{', '.join(unknown_params)} (allowed: {', '.join(sorted(allowed_params))})"
         )
-    task_id = parsed_task_id or f"{domain}-{tier}-{int(seed) & 0xFFFFFFFF:08x}"
+    eff_mat_secret = _resolve_materialization_seal_secret(seal_secret)
+    opaque_tag = hmac.new(
+        eff_mat_secret,
+        f"task_id:{domain}:{tier}:{eff_split}:{int(seed)}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:12]
+    task_id = parsed_task_id or f"{domain}-{tier}-{opaque_tag}"
 
     if domain == "portsim":
         from ...bench.runners.discrete_event import portsim_pack_entry_to_task_pair  # noqa: PLC0415
@@ -798,12 +819,32 @@ def materialize_task(
         time_limit = float(params.get("time_limit", 30.0))
         raw_step = params.get("step")
         step = int(raw_step) if raw_step is not None else (5 if tier == "hard" else 1)
+        # INV-2 (R2-F1): Derive AirOps task_seed and day_index via HMAC-SHA256 with a
+        # seal secret so agent-visible task_id / public inputs can never reconstruct hidden
+        # future S-15 disruption events.
+        airops_task_seed = derive_seed(
+            int(seed),
+            "airops",
+            tier,
+            task_id,
+            seal_secret=eff_mat_secret,
+        )
+        airops_day_index = (
+            derive_seed(
+                int(seed),
+                "airops-day",
+                tier,
+                task_id,
+                seal_secret=eff_mat_secret,
+            )
+            % 365
+        )
         task = build_procedural_airops_task(
             task_id,
             split=eff_split,
             tier=tier,
-            task_seed=int(seed),
-            day_index=int(seed) % 365,
+            task_seed=airops_task_seed,
+            day_index=airops_day_index,
             capacity_drop=cap_drop,
             delay_scale=float(delay_scale) if delay_scale is not None else None,
             crew_timeout=crew_timeout,
@@ -878,8 +919,6 @@ def materialize_task(
             "tails": len(task["tails"]),
             "crew_timeout_count": len(task.get("crew_timeout_metadata") or ()),
         }
-        if eff_split != "test":
-            meta["seed"] = int(seed)
 
     elif domain == "wordle":
         import random as _random  # noqa: PLC0415
@@ -901,16 +940,15 @@ def materialize_task(
         adversarial = bool(params.get("adversarial", tier == "hard"))
         vocab = load_wordle_answer_words() if adversarial else load_enable5_words()
         buckets = partition_wordle_tiers()
-        # INV-2: Derive Wordle target RNG seed with HMAC-SHA256 when a seal_secret is
-        # supplied (and domain-separated SHA-256 otherwise) so public task_id / seed values
-        # cannot reconstruct target_word.
-        eff_wordle_secret = resolve_seal_secret(seal_secret) if seal_secret is not None else None
+        # INV-2 (F2 / R2-F6): Always derive Wordle target RNG seed via HMAC-SHA256 with
+        # eff_mat_secret (workspace CSPRNG secret, caller-supplied secret, or process CSPRNG
+        # fallback) so public task_id / seed values can never reconstruct target_word.
         wordle_rng_seed = derive_seed(
             int(seed),
             "wordle",
             tier,
             task_id,
-            seal_secret=eff_wordle_secret,
+            seal_secret=eff_mat_secret,
         )
         explicit_word = params.get("target_word")
         if explicit_word is not None and str(explicit_word).strip():

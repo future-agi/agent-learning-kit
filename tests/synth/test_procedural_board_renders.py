@@ -1065,3 +1065,154 @@ def test_f10_portsim_vessel_berth_labels_cards_wrapping_and_wordle_max_guesses(
         render_cards_board(cards=list(range(1, 13)), target=197, difficulty_tier="hard")
     )
     assert "12" in drawn
+
+
+def test_r2_f1_f6_opaque_task_id_and_airops_wordle_secret_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import random
+
+    from fi.alk.synth.procedural import airops as airops_mod
+    from fi.alk.synth.procedural.factory import derive_seed
+    from fi.alk.synth.procedural.wordle import partition_wordle_tiers
+
+    # 1. R2-F6: Wordle direct API (seal_secret=None) produces an opaque task_id (no raw seed hex)
+    #    and cannot be reconstructed from secret-less derive_seed.
+    pool = partition_wordle_tiers()["medium"]
+    unkeyed_diverged = False
+    for s in range(100, 114):
+        res = materialize_task(
+            {
+                "domain": "wordle",
+                "difficulty_tier": "medium",
+                "parameters": {"adversarial": False},
+            },
+            seed=s,
+            split="test",
+        )
+        raw_hex = f"{s & 0xFFFFFFFF:08x}"
+        assert raw_hex not in res.metadata["task_id"]
+        assert "seed" not in res.metadata
+        unkeyed_seed = derive_seed(s, "wordle", "medium", res.metadata["task_id"])
+        if res.ground_truth["target_word"] != random.Random(unkeyed_seed).choice(pool):
+            unkeyed_diverged = True
+    assert unkeyed_diverged
+
+    # 2. R2-F1: AirOps derives task_seed & day_index via HMAC seal_secret, emits opaque task_id,
+    #    omits raw seed from metadata, and cannot be rebuilt from raw seed.
+    captured_calls: list[dict[str, Any]] = []
+    orig_build = airops_mod.build_procedural_airops_task
+
+    def _spy_build(task_id: str, **kwargs: Any) -> dict[str, Any]:
+        captured_calls.append({"task_id": task_id, **kwargs})
+        return orig_build(task_id, **kwargs)
+
+    class _FakeSol:
+        def __init__(self) -> None:
+            self.objective = 120.0
+            self.bound = 120.0
+            self.proven = True
+            self.status = "optimal"
+            self.deps: dict[str, int] = {}
+
+    monkeypatch.setattr(airops_mod, "build_procedural_airops_task", _spy_build)
+    monkeypatch.setattr(
+        airops_mod,
+        "_solve_airops_task",
+        lambda _task, **_kw: (_FakeSol(), _FakeSol()),
+    )
+    monkeypatch.setattr(
+        airops_mod,
+        "_deterministic_mip_solution_dict",
+        lambda _sol: {"objective": 120.0, "proven": True},
+    )
+
+    air_a1 = materialize_task(
+        {"domain": "airops", "difficulty_tier": "medium"},
+        seed=42,
+        split="test",
+        seal_secret=b"airops-secret-alpha-000000000001",
+    )
+    air_a2 = materialize_task(
+        {"domain": "airops", "difficulty_tier": "medium"},
+        seed=42,
+        split="test",
+        seal_secret=b"airops-secret-alpha-000000000001",
+    )
+    air_b = materialize_task(
+        {"domain": "airops", "difficulty_tier": "medium"},
+        seed=42,
+        split="test",
+        seal_secret=b"airops-secret-beta-0000000000002",
+    )
+
+    assert "0000002a" not in air_a1.metadata["task_id"]
+    assert "seed" not in air_a1.metadata
+    assert air_a1.metadata["task_id"] == air_a2.metadata["task_id"]
+    assert air_a1.metadata["task_id"] != air_b.metadata["task_id"]
+    assert captured_calls[0]["task_seed"] != 42
+    assert captured_calls[0]["task_seed"] == captured_calls[1]["task_seed"]
+    assert captured_calls[0]["task_seed"] != captured_calls[2]["task_seed"]
+
+    # Naive reconstruction using raw seed=42 does NOT match sealed world_digest.
+    naive_task = orig_build(
+        air_a1.metadata["task_id"],
+        split="test",
+        tier="medium",
+        task_seed=42,
+        day_index=42 % 365,
+    )
+    assert (
+        airops_mod.airops_world_digest(naive_task)
+        != air_a1.ground_truth["world_digest"]
+    )
+
+
+def test_r2_f7_overflow_non_iterable_guesses_and_200k_text_fast() -> None:
+    import time
+
+    started = time.monotonic()
+
+    # 1. OverflowError on float(10**400) and non-iterable guesses=5 never crash.
+    w_png = render_wordle_board(
+        guesses=5,  # type: ignore[arg-type]
+        score=10**400,  # type: ignore[arg-type]
+        solved=True,
+    )
+    _assert_valid_non_blank_png(w_png)
+
+    p_png = render_portsim_board(
+        task_public={
+            **_sample_portsim_public(),
+            "ships": [
+                {
+                    "id": 0,
+                    "arrival": 1,
+                    "handling": 4,
+                    "weight": 10**400,
+                }
+            ],
+        },
+        score=10**400,  # type: ignore[arg-type]
+    )
+    _assert_valid_non_blank_png(p_png)
+
+    # 2. 200,000-char unbroken token in business_spec & 200,000-char Cards expression finish fast.
+    huge_token = "A" * 200_000
+    s_png = render_sqlfix_board(
+        **_sample_sqlfix_public() | {"business_spec": huge_token},
+        submitted_sql="SELECT " + huge_token,
+    )
+    _assert_valid_non_blank_png(s_png)
+
+    c_png = render_cards_board(
+        cards=[3, 3, 8, 8],
+        target=24,
+        expression="(" + "1+" * 100_000 + "1)",
+        passed=False,
+        error=huge_token,
+    )
+    _assert_valid_non_blank_png(c_png)
+
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.5, f"R2-F7 adversarial text/overflow renders took {elapsed:.2f}s"

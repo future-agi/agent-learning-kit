@@ -5989,14 +5989,19 @@ class HostedScheduler:
                 fenced = getattr(pool, "fenced", None) if pool is not None else None
                 if upload_fn is not None and fenced is None:
                     try:
-                        played_png = await asyncio.to_thread(
-                            render_procedural_post_run_board,
-                            scenario_doc,
-                            ground_truth,
-                            answer=mapped_answer,
-                            procedural_state=getattr(call_outcome, "procedural_state", None),
-                            calls=calls,
-                            grade=oracle_grade,
+                        played_png = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                render_procedural_post_run_board,
+                                scenario_doc,
+                                ground_truth,
+                                answer=mapped_answer,
+                                procedural_state=getattr(
+                                    call_outcome, "procedural_state", None
+                                ),
+                                calls=calls,
+                                grade=oracle_grade,
+                            ),
+                            timeout=5.0,
                         )
                         if played_png:
                             from .outbound import ArtifactKind  # noqa: PLC0415
