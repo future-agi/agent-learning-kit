@@ -20,7 +20,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 - A Node agent's simulation traces reach the simulation project (`fi.alk.harness.simulation_mark_node`,
   `fi.alk.harness.simulation_mark_bootstrap`, TH-16369). The Node trace hook also covers the undici `Agent`, which
   `@traceai/fi-core` 1.4.2 sends through, and a Node process that the command adapter starts now gets the ingest
-  key when it loads that hook. Before, such an agent's traces went out with its own keys, or not at all.
+  key when it loads that hook. The hook takes the key out of the environment before the agent's own code runs, and
+  hands it on only to Node processes and workers that load the hook too. Before, such an agent's traces went out
+  with its own keys, or not at all.
 - Mark rollouts cut off by the episode budget (`fi.alk.trainer_adapters.trl`): a rollout batch from
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward

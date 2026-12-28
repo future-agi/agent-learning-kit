@@ -45,9 +45,10 @@ function stub() {
   });
 }
 
-function run(script, env) {
+function run(script, env, name = "agent.mjs") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alk-mark-"));
-  const file = path.join(dir, "agent.mjs");
+  const file = path.join(dir, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, script);
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [file], {
@@ -1360,4 +1361,123 @@ test("an undici export the hook cannot read goes out without the customer's key"
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(collector.seen.map(keysOf), [["", ""], OURS]);
   assert.equal(result.stderr, "simulation mark hook: applied\nsimulation mark hook: failed\n");
+});
+
+// A child that exports once, naming itself in a header, and prints whether it can read the pair.
+function childScript(collector) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "alk-child-")), "child.cjs");
+  fs.writeFileSync(
+    file,
+    `console.log(JSON.stringify(process.env).includes("ingest-") ? "reads the pair" : "clean");
+     fetch("http://127.0.0.1:${collector.port}/v1/traces", { method: "POST", body: "{}", headers: {
+       "content-type": "application/json", "x-api-key": "customer-key", "x-child": process.argv[2] } });`,
+  );
+  return file;
+}
+
+test("the ingest pair leaves the environment, and only children that load the hook export with it", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const child = childScript(collector);
+  const script = `
+    import { execFile, execFileSync, execSync, fork, spawn, spawnSync } from "node:child_process";
+    import { promisify } from "node:util";
+    import { Worker } from "node:worker_threads";
+    const child = ${JSON.stringify(child)};
+    const node = process.execPath;
+    const read = (text) => (String(text).includes("ingest-") ? "reads the pair" : "clean");
+    const ended = (one) => new Promise((resolve) => one.on("exit", resolve));
+    const { NODE_OPTIONS, ...unhooked } = process.env;
+    const print = "console.log(JSON.stringify(process.env))";
+    const seen = {
+      agent: read(JSON.stringify(process.env)),
+      shell: read(execSync("env")),
+      program: read(spawnSync("env").stdout),
+      "node without the hook": read(execFileSync(node, ["-e", print], { env: unhooked })),
+      "node with the hook": read(execFileSync(node, ["-e", print])),
+    };
+    await ended(fork(child, ["fork"]));
+    await ended(fork(child, undefined, { env: { ...process.env }, execArgv: [], stdio: "ignore" }));
+    await ended(spawn(node, [child, "spawn"], { stdio: "ignore" }));
+    await ended(execFile(node, [child, "execFile"], () => {}));
+    const { stdout } = await promisify(execFile)(node, [child, "promisified"]);
+    seen["promisified child"] = stdout.trim();
+    spawnSync(node, [child, "spawnSync"]);
+    spawnSync(node, [child, "unhooked"], { env: unhooked });
+    execSync(JSON.stringify(node) + " " + JSON.stringify(child) + " shell");
+    await ended(new Worker(child, { argv: ["worker"], stdout: true }));
+    console.log(JSON.stringify(seen));
+  `;
+  const result = await run(script, envFor(collector));
+  assert.equal(result.code, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /failed/);
+  assert.deepEqual(new Set(Object.values(JSON.parse(result.stdout.trim().split("\n").pop()))), new Set(["clean"]));
+  assert.deepEqual(
+    Object.fromEntries(collector.seen.map((sent) => [sent.headers["x-child"], sent.headers["x-api-key"]])),
+    {
+      fork: "ingest-key",
+      undefined: "ingest-key",
+      spawn: "ingest-key",
+      execFile: "ingest-key",
+      promisified: "ingest-key",
+      spawnSync: "ingest-key",
+      worker: "ingest-key",
+      unhooked: "customer-key",
+      shell: "customer-key",
+    },
+  );
+});
+
+test("only a package manager hands the pair on through a shell", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const child = childScript(collector);
+  const script = (name) => `
+    import { spawnSync } from "node:child_process";
+    spawnSync("/bin/sh", ["-c", ${JSON.stringify(`"${process.execPath}" "${child}" ${name}`)}]);
+  `;
+  for (const [name, file] of [["agent", "agent.mjs"], ["manager", "lib/npm/cli.mjs"]]) {
+    const result = await run(script(name), envFor(collector), file);
+    assert.equal(result.code, 0, result.stderr);
+  }
+  assert.deepEqual(
+    collector.seen.map((sent) => [sent.headers["x-child"], sent.headers["x-api-key"]]),
+    [["agent", "customer-key"], ["manager", "ingest-key"]],
+  );
+});
+
+test("the ingest pair leaves the environment when the hook does not act", async () => {
+  const full = envFor({ port: 9 });
+  const cases = [
+    { ...full, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "" },
+    { ...full, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "not a url" },
+    { ...full, FI_SIMULATION_INGEST_API_KEY: "ingest-key\u00e9" },
+    { ...full, FI_SIMULATION_INGEST_API_KEY: "" },
+    { ...full, FI_SIMULATION_INSTRUMENT: "traceai" },
+    { ...full, FI_SIMULATION_INSTRUMENT: "traceai", FI_SIMULATION_TRACES_ENDPOINT: "not a url" },
+  ];
+  for (const env of cases) {
+    const result = await run(
+      `import { execSync } from "node:child_process";
+       console.log(Object.keys(process.env).filter((name) => name.includes("INGEST")).join(), execSync("env").includes("ingest-"));`,
+      env,
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "false");
+  }
+});
+
+test("the program lists match the tool-call hook's", () => {
+  const list = (file, name) => {
+    const source = fs.readFileSync(path.join(path.dirname(HOOK), file), "utf8");
+    const [, body] = source.match(new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`));
+    return body.match(/"[^"]+"/g).map((one) => JSON.parse(one)).sort();
+  };
+  const [ours, tools] = [HOOK, "tool_trace_node.cjs"].map((file) => path.basename(file));
+  assert.deepEqual(list(ours, "PACKAGE_MANAGER_FILES"), list(tools, "PKG_MANAGER_FILES"));
+  assert.deepEqual(list(ours, "SYSTEM_SHELLS"), list(tools, "SYSTEM_SHELLS"));
+  assert.deepEqual(
+    [...list(ours, "NODE_PROGRAMS"), ...list(ours, "PACKAGE_MANAGER_PROGRAMS"), "bun"].sort(),
+    list(tools, "TOOLCHAIN_NAMES"),
+  );
 });

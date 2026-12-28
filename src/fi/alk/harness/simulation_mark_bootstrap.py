@@ -947,8 +947,9 @@ def _python_argv_loads_sitecustomize(argv: object) -> bool:
 def _uv_run_python_argv(argv: object, cwd: object = None) -> list[str]:
     """The Python command in ``uv run <flags> <python> ...``, or an empty list.
 
-    A bare name is accepted by its form; a path must lead to the interpreter running
-    this process. Without ``--no-sync``, uv syncs before it starts Python and whatever
+    A bare name is accepted by its form alone, so a project whose ``.venv/bin/python`` is
+    another program passes it the token when uv resolves the name; a path must lead to the
+    interpreter running this process. Without ``--no-sync``, uv syncs before it starts Python and whatever
     that sync runs inherits the token; the subprocess adapter always passes ``--no-sync``.
     """
     items = [
@@ -1068,18 +1069,23 @@ def _node_options_has_hook(node_options: str, hook: str) -> bool:
 
 def _node_child_pairs(executables: object, node_options: str) -> list:
     """What the hooks a Node child loads need: the token for the tool-call hook, and the ingest
-    key for the mark hook. A child that loads neither, or is not Node, is given nothing."""
-    if not _is_node_launch(executables):
-        return []
+    key for the mark hook, which takes it out of the child's environment. bun does not load the
+    mark hook, so it is not given the key."""
     pairs = []
-    if _HOOK_AUTH_TOKEN and _node_options_has_hook(node_options, _NODE_TOOL_HOOK):
+    if (
+        _HOOK_AUTH_TOKEN
+        and _node_options_has_hook(node_options, _NODE_TOOL_HOOK)
+        and _is_node_launch(executables, _HOOKED_NODE_LAUNCHERS)
+    ):
         pairs.append((_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN))
-    if _node_options_has_hook(node_options, _NODE_MARK_HOOK):
+    if _node_options_has_hook(node_options, _NODE_MARK_HOOK) and _is_node_launch(
+        executables, _HOOKED_NODE_LAUNCHERS - {"bun"}
+    ):
         pairs += _ingest_pairs()
     return pairs
 
 
-def _is_node_launch(executables: object) -> bool:
+def _is_node_launch(executables: object, names: frozenset[str]) -> bool:
     if isinstance(executables, (str, bytes, bytearray)):
         candidates = [executables]
     else:
@@ -1094,7 +1100,7 @@ def _is_node_launch(executables: object) -> bool:
     if not existing:
         return False
     return all(
-        _is_launcher_outside_cwd(cand, _HOOKED_NODE_LAUNCHERS) for cand in existing
+        _is_launcher_outside_cwd(cand, names) for cand in existing
     )
 
 

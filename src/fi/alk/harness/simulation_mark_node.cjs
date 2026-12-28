@@ -33,8 +33,10 @@
  * own tracing and global OpenTelemetry provider untouched) and marks calls partial on
  * uncovered SDKs or uninstrumented model-host requests. Without `FI_SIMULATION_INSTRUMENT`,
  * nothing runs without the ingest key and collector endpoint. As in the Python hook, the ingest
- * key stays under its own names: the process's FI_* variables are never read, set or changed,
- * so an SDK that reads FI_API_KEY finds only the customer's own key, or none. A failure of this
+ * key stays under its own names, and leaves the environment before the process's own code runs.
+ * Only a Node process or worker that loads this hook is handed it again (see
+ * `passToNodeChildren`). The process's FI_* variables are never read, set or changed, so an SDK
+ * that reads FI_API_KEY finds only the customer's own key, or none. A failure of this
  * hook never fails the request: the body goes out as the caller wrote it, except that a request
  * to our collector never carries the customer's key, and one fixed line goes to stderr.
  */
@@ -48,6 +50,8 @@ const https = require("node:https");
 const nodeModule = require("node:module");
 const nodeUrl = require("node:url");
 const path = require("node:path");
+const util = require("node:util");
+const workerThreads = require("node:worker_threads");
 const zlib = require("node:zlib");
 
 const CALL_FILE = "FI_SIMULATION_CALL_FILE";
@@ -485,9 +489,7 @@ function nowUnixNanoString() {
  * to FI_SIMULATION_TRACES_ENDPOINT, marks calls partial on unseen SDKs or raw model-host requests,
  * and leaves the process's own tracing untouched.
  */
-function installMeasure(env) {
-  const apiKey = env[INGEST_API_KEY];
-  const secretKey = env[INGEST_SECRET_KEY];
+function installMeasure(env, { apiKey, secretKey }) {
   const pairs = readPairs(env.OTEL_RESOURCE_ATTRIBUTES);
   let endpointUrl;
   try {
@@ -1683,16 +1685,176 @@ function installMeasure(env) {
   process.on("SIGTERM", onSigterm);
 }
 
-function install() {
+/** The ingest pair, taken out of the environment before any of the process's own code runs. */
+function takeIngestPair(env) {
+  const pair = { apiKey: env[INGEST_API_KEY], secretKey: env[INGEST_SECRET_KEY] };
+  delete env[INGEST_API_KEY];
+  delete env[INGEST_SECRET_KEY];
+  return pair;
+}
+
+// The program lists of `tool_trace_node.cjs`, which hands on its own token by the same rules. A
+// test keeps them equal. bun is left out: it does not load this hook, so it would keep the key.
+const NODE_PROGRAMS = new Set(["node", "nodejs", "tsx", "ts-node"]);
+const PACKAGE_MANAGER_PROGRAMS = new Set(["npm", "npx", "pnpm", "yarn"]);
+const PACKAGE_MANAGER_FILES = new Set([
+  "pnpm",
+  "pnpm.cjs",
+  "pnpm.js",
+  "npm",
+  "npm-cli.js",
+  "yarn",
+  "yarn.js",
+  "yarn.cjs",
+  "npx",
+  "npx-cli.js",
+  "corepack",
+  "corepack.js",
+]);
+const SYSTEM_SHELLS = new Set([
+  "/bin/sh",
+  "/usr/bin/sh",
+  "/bin/bash",
+  "/usr/bin/bash",
+  "/bin/dash",
+  "/usr/bin/dash",
+]);
+
+/**
+ * Hand the ingest pair to the Node processes and workers this one starts, whose own copy of the
+ * hook takes it out of their environment in turn. The child must name this file in NODE_OPTIONS
+ * and run a Node program from outside the project. A shell or a package manager gets it only from
+ * a package manager, which is how `npm start` reaches the agent. Any other child is started as
+ * the caller asked, without the pair.
+ */
+function passToNodeChildren({ apiKey, secretKey }) {
+  const { accessSync, realpathSync } = fs;
+  const pair = { [INGEST_API_KEY]: apiKey, [INGEST_SECRET_KEY]: secretKey };
+  const real = (target) => {
+    try {
+      return realpathSync(target);
+    } catch (_) {
+      return null;
+    }
+  };
+  const inside = (target, dir) => target === dir || target.startsWith(dir + path.sep);
+  const hookFile = real(__filename);
+  const nodeFile = real(process.execPath);
+  const project = real(process.cwd());
+  const mainFile = real(process.argv[1] || "");
+  const isPackageManager =
+    mainFile !== null &&
+    !inside(mainFile, project) &&
+    (PACKAGE_MANAGER_FILES.has(path.basename(mainFile).toLowerCase()) ||
+      /[\\/](?:pnpm|npm|yarn|corepack)[\\/]/i.test(mainFile));
+
+  function loadsThisHook(nodeOptions) {
+    const words = String(nodeOptions || "").match(/(?:[^\s"]|"(?:\\.|[^"\\])*")+/g) || [];
+    const plain = words.map((word) =>
+      word.replace(/"((?:\\.|[^"\\])*)"/g, (_, quoted) => quoted.replace(/\\(.)/g, "$1")),
+    );
+    return plain.some((word, i) => {
+      const [option, value] = word.split(/=(.*)/s);
+      if (option === "--require" && value) return real(value) === hookFile;
+      return ["--require", "-r"].includes(plain[i - 1]) && real(word) === hookFile;
+    });
+  }
+
+  /** The program the child runs, or null when it is missing or lies in the project. */
+  function programOf(file, options, env) {
+    const cwd = path.resolve(options.cwd instanceof URL ? nodeUrl.fileURLToPath(options.cwd) : options.cwd || ".");
+    const dirs = file.includes("/") ? ["."] : String(env.PATH || "").split(path.delimiter).filter(Boolean);
+    for (const dir of dirs) {
+      const named = path.resolve(cwd, dir, file);
+      try {
+        accessSync(named, fs.constants.X_OK);
+      } catch (_) {
+        continue;
+      }
+      const program = real(named);
+      const own = [project, cwd, real(cwd)].some(
+        (one) => one !== null && (inside(named, one) || (program !== null && inside(program, one))),
+      );
+      return own ? null : program;
+    }
+    return null;
+  }
+
+  function mayHold(file, options, env, forked) {
+    if (!loadsThisHook(env.NODE_OPTIONS)) return false;
+    if (forked && !options.execPath) return true;
+    if (options.shell && !forked) {
+      if (!isPackageManager) return false;
+      return options.shell === true || SYSTEM_SHELLS.has(programOf(String(options.shell), options, env));
+    }
+    const asked = String(forked ? options.execPath : file);
+    const program = programOf(asked, options, env);
+    if (program === null) return false;
+    const names = [asked, program].map((one) => path.basename(one).toLowerCase());
+    if (program === nodeFile || names.some((name) => NODE_PROGRAMS.has(name))) return true;
+    return isPackageManager && (SYSTEM_SHELLS.has(program) || names.some((name) => PACKAGE_MANAGER_PROGRAMS.has(name)));
+  }
+
+  function withPair(env) {
+    const copy = {};
+    // Node itself passes on the values an env object inherits.
+    for (const name in env) copy[name] = env[name];
+    return Object.assign(copy, pair);
+  }
+
+  /** The caller's arguments, `(file[, args][, options][, callback])`, with the pair in `env`. */
+  function handed(args, forked) {
+    try {
+      const second = args[1];
+      const at = typeof second === "function" || (second && typeof second === "object" && !Array.isArray(second)) ? 1 : 2;
+      const options = args[at] && typeof args[at] === "object" ? args[at] : {};
+      const env = options.env || process.env;
+      if (!mayHold(args[0], options, env, forked)) return args;
+      const next = [...args];
+      next.splice(at, typeof args[at] === "function" ? 0 : 1);
+      while (next.length < at) next.push(undefined);
+      next.splice(at, 0, { ...options, env: withPair(env) });
+      return next;
+    } catch (_) {
+      write("failed");
+      return args;
+    }
+  }
+
+  for (const name of ["spawn", "spawnSync", "execFile", "execFileSync", "fork"]) {
+    const original = childProcess[name];
+    if (typeof original !== "function" || original[PATCHED]) continue;
+    const passing = (run) =>
+      function (...args) {
+        return run.apply(this, handed(args, name === "fork"));
+      };
+    const own = Object.getOwnPropertyDescriptors(original);
+    const promised = own[util.promisify.custom];
+    if (promised) promised.value = passing(promised.value);
+    childProcess[name] = Object.defineProperties(passing(original), { ...own, [PATCHED]: { value: true } });
+  }
+
+  const { SHARE_ENV, Worker: OriginalWorker } = workerThreads;
+  workerThreads.Worker = class Worker extends OriginalWorker {
+    constructor(file, options) {
+      const env = (options && options.env) || process.env;
+      const passes = env !== SHARE_ENV && loadsThisHook(env.NODE_OPTIONS);
+      super(file, passes ? { ...options, env: withPair(env) } : options);
+    }
+  };
+  nodeModule.syncBuiltinESMExports();
+}
+
+function install(ingest) {
   const env = process.env;
+  const { apiKey, secretKey } = ingest;
   if (env[MEASURE]) {
     if (env[MEASURE] === "traceai" && env[MEASURED_ENDPOINT]) {
-      installMeasure(env);
+      installMeasure(env, ingest);
+      if (apiKey && secretKey) passToNodeChildren(ingest);
     }
     return;
   }
-  const apiKey = env[INGEST_API_KEY];
-  const secretKey = env[INGEST_SECRET_KEY];
   const collector = destinations(env[TRACES_ENDPOINT]);
   if (!apiKey || !secretKey || collector === null) return;
   if (!HEADER_VALUE.test(apiKey) || !HEADER_VALUE.test(secretKey)) {
@@ -2080,10 +2242,12 @@ function install() {
   // `import("http")` and `import { request } from "node:http"` read the ESM view of the module.
   nodeModule.syncBuiltinESMExports();
   write("applied");
+  passToNodeChildren(ingest);
 }
 
+const ingestPair = takeIngestPair(process.env);
 try {
-  install();
+  install(ingestPair);
 } catch (_) {
   write("failed");
 }

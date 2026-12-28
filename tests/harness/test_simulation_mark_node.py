@@ -71,6 +71,7 @@ def test_a_node_child_of_a_hooked_python_process_exports_with_our_key(
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}/v1/traces"
         agent = f"""
+if (JSON.stringify(process.env).includes("ingest-")) process.exit(9);
 await fetch({url!r}, {{ method: "POST", body: "{{}}",
   headers: {{ "content-type": "application/json", "x-api-key": "customer-key" }} }});
 """
@@ -80,9 +81,20 @@ await fetch({url!r}, {{ method: "POST", body: "{{}}",
             "assert 'FI_SIMULATION_INGEST_API_KEY' not in os.environ\n"
             "subprocess.run(json.loads(sys.argv[1]), check=True)\n"
         )
-        for options in (mark, f"{mark} {tool}", tool):
+        project = tmp_path / "project"
+        project.mkdir()
+        bun = tmp_path / "bin" / "bun"
+        bun.parent.mkdir()
+        bun.write_text('#!/bin/sh\ntest -z "$FI_SIMULATION_INGEST_API_KEY"\n')
+        bun.chmod(0o755)
+        for command, options in (
+            (node, mark),
+            (node, f"{mark} {tool}"),
+            (node, tool),
+            ([str(bun)], mark),
+        ):
             result = subprocess.run(
-                [sys.executable, "-c", spawn, json.dumps(node)],
+                [sys.executable, "-c", spawn, json.dumps(command)],
                 env={
                     "PATH": os.environ.get("PATH", ""),
                     "PYTHONPATH": str(world),
@@ -92,7 +104,7 @@ await fetch({url!r}, {{ method: "POST", body: "{{}}",
                     "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
                     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": url,
                 },
-                cwd=tmp_path,
+                cwd=project,
                 check=False,
                 capture_output=True,
                 text=True,
