@@ -480,3 +480,35 @@ def test_license_ack_hints_always_use_accept_license_flag(
     assert exc_imp.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
     assert "--accept-license CC-BY-NC-4.0" in exc_imp.value.next_step
     assert "--license-ack" not in exc_imp.value.next_step
+
+
+def test_fetch_handles_platform_http_409_byo_only_structured_hint(
+    tmp_path: Path,
+) -> None:
+    """N-P2-2: alk env fetch maps Platform HTTP 409 BYO_ONLY to LICENSE_ACK_REQUIRED."""
+    import httpx
+
+    from fi.alk.envkit.importers.cli import fetch_hub_environment
+    from fi.alk.envkit.importers.contracts import ImportErrorCode, UpstreamImportError
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            409,
+            json={
+                "code": "BYO_ONLY",
+                "message": "Tier 3 BYO only",
+                "cli_command": "alk env import hf://datasets/nvidia/nc-demo@" + ("a" * 40),
+                "license_spdx": "CC-BY-NC-4.0",
+            },
+        )
+
+    with pytest.raises(UpstreamImportError) as exc_info:
+        fetch_hub_environment(
+            "@upstream/nemo-gym-nc-demo",
+            base_url="https://api.futureagi.com",
+            dest=tmp_path / "out",
+            client=httpx.Client(transport=httpx.MockTransport(_handler)),
+        )
+    assert exc_info.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+    assert "--accept-license CC-BY-NC-4.0" in exc_info.value.next_step
+    assert "alk env import hf://datasets/nvidia/nc-demo@" in exc_info.value.next_step

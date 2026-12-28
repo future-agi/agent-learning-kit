@@ -350,6 +350,29 @@ def fetch_hub_environment(
                 sleep(min(_parse_retry_after(response, body_obj), remaining))
                 continue
 
+            if response.status_code == 409 and isinstance(body_obj, Mapping):
+                err_code = str(body_obj.get("code") or "").strip().upper()
+                if err_code in ("BYO_ONLY", "LICENSE_BYO_ONLY"):
+                    cli_cmd = str(body_obj.get("cli_command") or "").strip()
+                    lic_spdx = str(body_obj.get("license_spdx") or "<SPDX>").strip() or "<SPDX>"
+                    upstream_hint = str(
+                        body_obj.get("canonical_ref")
+                        or body_obj.get("upstream_ref")
+                        or body_obj.get("upstream_url")
+                        or "<upstream_ref>"
+                    )
+                    next_step = (
+                        f"Import locally with '{cli_cmd} --accept-license {lic_spdx}'."
+                        if cli_cmd
+                        else f"Import locally with 'alk env import {upstream_hint} --accept-license {lic_spdx}'."
+                    )
+                    raise UpstreamImportError(
+                        ImportErrorCode.LICENSE_ACK_REQUIRED,
+                        f"Environment {parsed_ref.canonical} is a Tier 3 (BYO) pointer and cannot be hosted on Future AGI.",
+                        next_step,
+                        exit_code=2,
+                    )
+
             if response.status_code not in (200, 202):
                 detail = ""
                 if isinstance(body_obj, Mapping):

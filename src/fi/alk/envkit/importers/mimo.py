@@ -1925,7 +1925,20 @@ class MiMoImporter:
 
         dest_path = Path(dest)
         if dest_path.exists():
-            shutil.rmtree(dest_path)
+            if not dest_path.is_dir():
+                raise UpstreamImportError(
+                    ImportErrorCode.PATH_UNSAFE,
+                    f"Destination path {str(dest_path)!r} exists and is not a directory.",
+                    "Pass a new or empty directory to --dest.",
+                    exit_code=2,
+                )
+            if any(dest_path.iterdir()):
+                raise UpstreamImportError(
+                    ImportErrorCode.PATH_UNSAFE,
+                    f"Destination directory {str(dest_path)!r} is not empty.",
+                    "Pass a new or empty directory to --dest so existing files are not overwritten.",
+                    exit_code=2,
+                )
         dest_path.mkdir(parents=True, exist_ok=True)
 
         (dest_path / MANIFEST_FILENAME).write_text(manifest_toml, encoding="utf-8")

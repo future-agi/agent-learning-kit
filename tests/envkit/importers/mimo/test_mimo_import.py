@@ -777,3 +777,28 @@ def test_mimo_tolerates_split_not_found_and_enforces_task_cap(
     assert any("truncated" in note.lower() for note in res.notes)
 
 
+
+
+def test_mimo_refuses_non_empty_dest_without_deleting_existing_files(
+    tmp_path: Path,
+) -> None:
+    """N-P1-1: MiMo must never rmtree a non-empty user-supplied --dest directory."""
+    existing_dir = tmp_path / "user_project"
+    existing_dir.mkdir()
+    precious = existing_dir / "README.txt"
+    precious.write_text("DO_NOT_DELETE", encoding="utf-8")
+
+    ref = _make_ref(subpath="code")
+    rows = [_code_row("safe-dest-task-000001", f"{CODE_TAG_1}:latest")]
+    fetcher = FakeFetcher(rows_by_split={"train": rows})
+
+    with pytest.raises(UpstreamImportError) as exc_info:
+        MiMoImporter().materialize(
+            ref,
+            existing_dir,
+            fetcher=fetcher,
+            probe=UpstreamProbe(ref=ref, card_license="MIT"),
+        )
+    assert exc_info.value.code is ImportErrorCode.PATH_UNSAFE
+    assert precious.is_file()
+    assert precious.read_text(encoding="utf-8") == "DO_NOT_DELETE"
