@@ -2597,7 +2597,7 @@ def seal_suite_release(
     `on_progress` runs at scenario boundaries on both engines; it may raise to stop validation.
     With `reuse_parent_proofs`, a scenario whose proof inputs are the parent's keeps the parent's
     proof instead of being proved again (`_parent_proofs`). Only a derived suite's `proofs.json`
-    names the kit that proved it, so only a derived parent's proofs are reused.
+    names the prover, kit and actors switch that made it, so only a derived parent's proofs are reused.
     """
     from .catalogue import load_catalogue
     from .folder import check_file_drift, read_folder
@@ -2718,15 +2718,19 @@ def seal_suite_release(
     )
     from . import prove as prove_module  # prove imports this module on its way in
 
+    # What made the proofs, which reuse is gated on (`_parent_proofs`). Only a derived suite records it,
+    # so a suite sealed from source has one digest whatever kit, prover or actors switch sealed it.
+    made_by = {
+        "prover_version": prove_module.PROVER_VERSION,
+        "kit_version": kit_version(),
+        "actors": job_module.actors_on(job_module.current_actors_switch()),
+    }
     (root / PROOFS).write_text(
         json.dumps(
             {
                 "environment": environment.digest,
                 "policy_profile": profile.model_dump(mode="json"),
-                "prover_version": prove_module.PROVER_VERSION,
-                # Only a derived suite, so one sealed from source keeps its digest across kit releases.
-                **({"kit_version": kit_version()} if parent else {}),
-                "actors": job_module.actors_on(job_module.current_actors_switch()),
+                **(made_by if parent else {}),
                 "scenarios": proofs,
                 "runtime": runtime,
             },

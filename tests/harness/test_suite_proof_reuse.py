@@ -228,17 +228,24 @@ def _run_check_health(comp: Composition) -> str:
     return _check(_tool(comp, "check_health")[1])
 
 
-def test_a_suite_sealed_from_source_has_one_digest_across_kit_versions(built, tmp_path, monkeypatch):
+@pytest.mark.parametrize("sealed_under", ["kit_version", "prover_version", "actors"])
+def test_a_suite_sealed_from_source_has_one_digest_whatever_seals_it(built, tmp_path, monkeypatch, sealed_under):
     root = load_suite_release(built / "root")
-    monkeypatch.setattr(fi.alk, "__version__", "1.2.4")
+    if sealed_under == "kit_version":
+        monkeypatch.setattr(fi.alk, "__version__", "1.2.4")
+    elif sealed_under == "prover_version":
+        monkeypatch.setattr(prove_module, "PROVER_VERSION", prove_module.PROVER_VERSION + 1)
+    else:
+        was_on = job_module.actors_on(job_module.current_actors_switch())
+        monkeypatch.setattr(job_module, "current_actors_switch", lambda: SimpleNamespace(enabled=not was_on))
     shutil.copytree(built / "root", tmp_path / "again", ignore=_SEALED)
     resealed = seal_suite_release(
         tmp_path / "again", name=root.name, environment_root=built / "environment", policy_profile=root.policy_profile
     )
     assert resealed.digest == root.digest
-    # Only the derived suite names its kit, which is what lets its proofs be reused.
-    assert "kit_version" not in json.loads((built / "root" / "proofs.json").read_text())
-    assert json.loads((built / "suite" / "proofs.json").read_text())["kit_version"] == "1.2.3"
+    # Only the derived suite names what made its proofs, which is what lets them be reused.
+    assert sealed_under not in json.loads((built / "root" / "proofs.json").read_text())
+    assert sealed_under in json.loads((built / "suite" / "proofs.json").read_text())
 
 
 def test_seal_reuses_unchanged_and_proves_added_changed_or_sub_goal_edited(built, tmp_path, proved):
@@ -270,9 +277,9 @@ def test_seal_reuses_unchanged_and_proves_added_changed_or_sub_goal_edited(built
         "prover_version",
         "kit_version",
         "kit_unversioned",
-        "sealed_from_source",
+        "no_kit_version",
         "actors",
-        "base_era",
+        "no_prover_version_or_actors",
         "missing_proofs",
     ],
 )
@@ -295,12 +302,12 @@ def test_suite_wide_invalidation_gates_reprove_all(built, tmp_path, gate, monkey
     elif gate == "kit_unversioned":
         monkeypatch.setattr(fi.alk, "__version__", "0.0.0+unknown")
         _edit_json(parent / "proofs.json", lambda p: p.update(kit_version=None))
-    elif gate == "sealed_from_source":
+    elif gate == "no_kit_version":
         _edit_json(parent / "proofs.json", lambda p: p.pop("kit_version"))
     elif gate == "actors":
         was_on = job_module.actors_on(job_module.current_actors_switch())
         monkeypatch.setattr(job_module, "current_actors_switch", lambda: SimpleNamespace(enabled=not was_on))
-    elif gate == "base_era":
+    elif gate == "no_prover_version_or_actors":
         _edit_json(parent / "proofs.json", lambda p: (p.pop("prover_version"), p.pop("actors")))
     elif gate == "missing_proofs":
         (parent / "proofs.json").unlink()
