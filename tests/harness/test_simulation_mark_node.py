@@ -87,16 +87,36 @@ await fetch({url!r}, {{ method: "POST", body: "{{}}",
         bun.parent.mkdir()
         bun.write_text('#!/bin/sh\ntest -z "$FI_SIMULATION_INGEST_API_KEY"\n')
         bun.chmod(0o755)
+        (project / "agent.mjs").write_text(agent)
+        tools = project / "node_modules" / ".bin"
+        tools.mkdir(parents=True)
+        for name, text in {
+            "npm-tool": f'#!/usr/bin/env node\nimport("{project}/agent.mjs");\n',
+            "pnpm-tool": f'#!/bin/sh\n  exec node  "{project}/agent.mjs" "$@"\n',
+            "shell-tool": f'#!/bin/sh\nnode "{project}/agent.mjs"\n',
+        }.items():
+            (tools / name).write_text(text)
+            (tools / name).chmod(0o755)
         for command, options in (
             (node, mark),
             (node, f"{mark} {tool}"),
             (node, tool),
             ([str(bun)], mark),
+            (["npm-tool"], mark),
+            (["node_modules/.bin/npm-tool"], mark),
+            (["pnpm-tool"], mark),
+            (["shell-tool"], mark),
         ):
             result = subprocess.run(
                 [sys.executable, "-c", spawn, json.dumps(command)],
                 env={
-                    "PATH": os.environ.get("PATH", ""),
+                    "PATH": os.pathsep.join(
+                        [
+                            str(tools),
+                            str(Path(_NODE).parent),
+                            os.environ.get("PATH", ""),
+                        ]
+                    ),
                     "PYTHONPATH": str(world),
                     "NODE_OPTIONS": options,
                     "ALK_HOOK_AUTH_TOKEN": "token",
@@ -115,10 +135,52 @@ await fetch({url!r}, {{ method: "POST", body: "{{}}",
             "ingest-key",
             "ingest-key",
             "customer-key",
+            "ingest-key",
+            "ingest-key",
+            "ingest-key",
+            "customer-key",
         ]
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_a_projects_own_node_tool_gets_the_ingest_key_and_never_the_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import simulation_mark_bootstrap as bootstrap
+
+    monkeypatch.setattr(bootstrap, "_HOOK_AUTH_TOKEN", "token")
+    monkeypatch.setattr(bootstrap, "_CACHED_INGEST", ("ingest-key", "ingest-secret"))
+    monkeypatch.chdir(tmp_path)
+    tool = tmp_path / "tool"
+    tool.write_text("#!/usr/bin/env node\n")
+    hooks = " ".join(
+        pr._node_require_option(_HOOK.with_name(name))
+        for name in (_HOOK.name, "tool_trace_node.cjs")
+    )
+    search_path = str(Path(_NODE).parent)
+
+    given = dict(bootstrap._node_child_pairs([str(tool)], hooks, search_path))
+    assert set(given) == {
+        "FI_SIMULATION_INGEST_API_KEY",
+        "FI_SIMULATION_INGEST_SECRET_KEY",
+    }
+    assert "ALK_HOOK_AUTH_TOKEN" in dict(
+        bootstrap._node_child_pairs([_NODE], hooks, search_path)
+    )
+
+
+def test_the_script_rules_of_both_mark_hooks_match() -> None:
+    import re
+
+    from fi.alk.harness import simulation_mark_bootstrap as bootstrap
+
+    source = _HOOK.read_text(encoding="utf-8")
+    shells = re.search(r"const SYSTEM_SHELLS = new Set\(\[([^\]]*)\]\)", source)
+    start = re.search(r"const SCRIPT_START_BYTES = (\d+);", source)
+    assert set(re.findall(r'"([^"]+)"', shells[1])) == bootstrap._SYSTEM_SHELLS
+    assert int(start[1]) == bootstrap._SCRIPT_START_BYTES
 
 
 def test_node_reads_only_first_line_of_two_line_call_file(tmp_path: Path) -> None:
@@ -191,7 +253,9 @@ req.end(body);
         assert len(received) == 1
         span_attrs = {
             a["key"]: a["value"]["stringValue"]
-            for a in received[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+            for a in received[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0][
+                "attributes"
+            ]
         }
         assert span_attrs["fi.simulator.call_execution_id"] == "ep-2line"
     finally:
@@ -311,7 +375,9 @@ def _write_fake_anthropic_and_traceai(
 ) -> None:
     anth_dir = node_modules / "@anthropic-ai" / "sdk"
     anth_dir.mkdir(parents=True, exist_ok=True)
-    (anth_dir / "package.json").write_text('{"name":"@anthropic-ai/sdk","main":"index.js"}')
+    (anth_dir / "package.json").write_text(
+        '{"name":"@anthropic-ai/sdk","main":"index.js"}'
+    )
     (anth_dir / "index.js").write_text(
         "class Anthropic {\n"
         "  constructor(opts) { this.baseURL = opts && opts.baseURL; }\n"
@@ -522,7 +588,9 @@ def test_node_measure_uncovered_sdk_and_raw_model_host_mark_call_partial(
     node_modules = tmp_path / "node_modules"
     genai_dir = node_modules / "@google" / "genai"
     genai_dir.mkdir(parents=True)
-    (genai_dir / "package.json").write_text('{"name":"@google/genai","main":"index.js"}')
+    (genai_dir / "package.json").write_text(
+        '{"name":"@google/genai","main":"index.js"}'
+    )
     (genai_dir / "index.js").write_text("module.exports = { GoogleGenAI: class {} };\n")
     undici_dir = node_modules / "undici"
     undici_dir.mkdir(parents=True)
@@ -799,8 +867,10 @@ def test_node_measure_concurrent_raw_fetch_and_unended_stream_still_mark_partial
                 for span in ss["spans"]
             ]
             assert any(
-                _attr_map(s["attributes"]).get("fi.simulation.instrumentation") == "partial"
-                and _attr_map(s["attributes"]).get("fi.simulator.call_execution_id") == call_id
+                _attr_map(s["attributes"]).get("fi.simulation.instrumentation")
+                == "partial"
+                and _attr_map(s["attributes"]).get("fi.simulator.call_execution_id")
+                == call_id
                 for s in all_spans
             ), f"{label} expected partial marker, got {all_spans}"
         finally:
@@ -932,7 +1002,9 @@ def test_node_measure_esm_agent_instruments_esm_sdk_and_flags_esm_unseen_sdk(
     )
     inst_dir = node_modules / "@traceai" / "openai"
     inst_dir.mkdir(parents=True)
-    (inst_dir / "package.json").write_text('{"name":"@traceai/openai","main":"index.js"}')
+    (inst_dir / "package.json").write_text(
+        '{"name":"@traceai/openai","main":"index.js"}'
+    )
     (inst_dir / "index.js").write_text(
         "class OpenAIInstrumentation {\n"
         "  constructor() { this.enabled = false; this.provider = null; }\n"
@@ -959,7 +1031,9 @@ def test_node_measure_esm_agent_instruments_esm_sdk_and_flags_esm_unseen_sdk(
     (genai_dir / "package.json").write_text(
         '{"name":"@google/genai","type":"module","main":"index.mjs"}'
     )
-    (genai_dir / "index.mjs").write_text("export class GoogleGenAI {}\n", encoding="utf-8")
+    (genai_dir / "index.mjs").write_text(
+        "export class GoogleGenAI {}\n", encoding="utf-8"
+    )
 
     # 1. ESM OpenAI agent -> measured cleanly without partial.
     call_ok = tmp_path / "call_esm_ok"
@@ -1054,7 +1128,9 @@ def test_node_measure_esm_agent_instruments_esm_sdk_and_flags_esm_unseen_sdk(
         server2.server_close()
 
 
-def test_node_measure_exit_resends_unacknowledged_inflight_flush(tmp_path: Path) -> None:
+def test_node_measure_exit_resends_unacknowledged_inflight_flush(
+    tmp_path: Path,
+) -> None:
     import http.server
     import json
     import os
@@ -1250,7 +1326,9 @@ def test_node_measure_preserves_api_promise_and_wraps_getter_reexports(
     # `Anthropic.Messages.prototype.create` returning a Promise subclass.
     anth_dir = node_modules / "@anthropic-ai" / "sdk"
     anth_dir.mkdir(parents=True)
-    (anth_dir / "package.json").write_text('{"name":"@anthropic-ai/sdk","main":"index.js"}')
+    (anth_dir / "package.json").write_text(
+        '{"name":"@anthropic-ai/sdk","main":"index.js"}'
+    )
     (anth_dir / "index.js").write_text(
         "class AnthAPIPromise extends Promise {\n"
         "  static get [Symbol.species]() {\n"
@@ -1430,7 +1508,9 @@ def test_node_measure_marks_partial_when_instrumentor_wraps_nothing(
     )
     inst_dir = node_modules / "@traceai" / "openai"
     inst_dir.mkdir(parents=True)
-    (inst_dir / "package.json").write_text('{"name":"@traceai/openai","main":"index.js"}')
+    (inst_dir / "package.json").write_text(
+        '{"name":"@traceai/openai","main":"index.js"}'
+    )
     (inst_dir / "index.js").write_text(
         "class OpenAIInstrumentation {\n"
         "  constructor() { this.enabled = false; }\n"
@@ -1581,7 +1661,9 @@ def test_node_measure_self_traced_construct_then_require_yields_without_stealing
     # re-export from index.js -> ./instrumentation.js.
     inst_dir = node_modules / "@traceai" / "openai"
     inst_dir.mkdir(parents=True)
-    (inst_dir / "package.json").write_text('{"name":"@traceai/openai","main":"index.js"}')
+    (inst_dir / "package.json").write_text(
+        '{"name":"@traceai/openai","main":"index.js"}'
+    )
     (inst_dir / "instrumentation.js").write_text(
         "const patchRegistry = new Map();\n"
         "class OpenAIInstrumentation {\n"
@@ -1686,7 +1768,9 @@ def test_node_measure_self_traced_construct_then_require_yields_without_stealing
         assert "unmeasured openai, the agent instruments it itself" in result.stderr
         assert len(customer_received) == 1
         assert customer_received[0][1] == {
-            "spans": [{"name": "openai.chat", "attrs": {"llm.model_name": "gpt-4o-mini"}}]
+            "spans": [
+                {"name": "openai.chat", "attrs": {"llm.model_name": "gpt-4o-mini"}}
+            ]
         }
         measure_spans = [
             span
@@ -1842,7 +1926,9 @@ def test_node_measure_esm_self_traced_yields_without_stealing_spans(
         assert "unmeasured openai, the agent instruments it itself" in result.stderr
         assert len(customer_received) == 1
         assert customer_received[0][1] == {
-            "spans": [{"name": "openai.chat", "attrs": {"llm.model_name": "gpt-4o-mini"}}]
+            "spans": [
+                {"name": "openai.chat", "attrs": {"llm.model_name": "gpt-4o-mini"}}
+            ]
         }
         measure_spans = [
             span

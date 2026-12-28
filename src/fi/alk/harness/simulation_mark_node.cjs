@@ -1711,6 +1711,8 @@ const PACKAGE_MANAGER_FILES = new Set([
   "corepack",
   "corepack.js",
 ]);
+// Enough of a script to hold its first line and the whole of pnpm's shell form.
+const SCRIPT_START_BYTES = 16384;
 const SYSTEM_SHELLS = new Set([
   "/bin/sh",
   "/usr/bin/sh",
@@ -1723,12 +1725,13 @@ const SYSTEM_SHELLS = new Set([
 /**
  * Hand the ingest pair to the Node processes and workers this one starts, whose own copy of the
  * hook takes it out of their environment in turn. The child must name this file in NODE_OPTIONS
- * and run a Node program from outside the project. A shell or a package manager gets it only from
- * a package manager, which is how `npm start` reaches the agent. Any other child is started as
- * the caller asked, without the pair.
+ * and run a Node program from outside the project, or a script that such a program runs, as
+ * `node_modules/.bin/tsx` is. A shell or a package manager gets it only from a package manager,
+ * which is how `npm start` reaches the agent. Any other child is started as the caller asked,
+ * without the pair.
  */
 function passToNodeChildren({ apiKey, secretKey }) {
-  const { accessSync, realpathSync } = fs;
+  const { accessSync, closeSync, existsSync, openSync, readSync, realpathSync } = fs;
   const pair = { [INGEST_API_KEY]: apiKey, [INGEST_SECRET_KEY]: secretKey };
   const real = (target) => {
     try {
@@ -1742,11 +1745,10 @@ function passToNodeChildren({ apiKey, secretKey }) {
   const nodeFile = real(process.execPath);
   const project = real(process.cwd());
   const mainFile = real(process.argv[1] || "");
-  const isPackageManager =
-    mainFile !== null &&
-    !inside(mainFile, project) &&
-    (PACKAGE_MANAGER_FILES.has(path.basename(mainFile).toLowerCase()) ||
-      /[\\/](?:pnpm|npm|yarn|corepack)[\\/]/i.test(mainFile));
+  const ofPackageManager = (file) =>
+    PACKAGE_MANAGER_FILES.has(path.basename(file).toLowerCase()) ||
+    /[\\/](?:pnpm|npm|yarn|corepack)[\\/]/i.test(file);
+  const isPackageManager = mainFile !== null && !inside(mainFile, project) && ofPackageManager(mainFile);
 
   function loadsThisHook(nodeOptions) {
     const words = String(nodeOptions || "").match(/(?:[^\s"]|"(?:\\.|[^"\\])*")+/g) || [];
@@ -1760,8 +1762,8 @@ function passToNodeChildren({ apiKey, secretKey }) {
     });
   }
 
-  /** The program the child runs, or null when it is missing or lies in the project. */
-  function programOf(file, options, env) {
+  /** The file the child runs and whether it lies in the project, or null when it is missing. */
+  function fileOf(file, options, env) {
     const cwd = path.resolve(options.cwd instanceof URL ? nodeUrl.fileURLToPath(options.cwd) : options.cwd || ".");
     const dirs = file.includes("/") ? ["."] : String(env.PATH || "").split(path.delimiter).filter(Boolean);
     for (const dir of dirs) {
@@ -1772,12 +1774,60 @@ function passToNodeChildren({ apiKey, secretKey }) {
         continue;
       }
       const program = real(named);
+      if (program === null) return null;
       const own = [project, cwd, real(cwd)].some(
-        (one) => one !== null && (inside(named, one) || (program !== null && inside(program, one))),
+        (one) => one !== null && (inside(named, one) || inside(program, one)),
       );
-      return own ? null : program;
+      return { program, own };
     }
     return null;
+  }
+
+  /** The program the child runs, or null when it is missing or lies in the project. */
+  function programOf(file, options, env) {
+    const found = fileOf(file, options, env);
+    return found === null || found.own ? null : found.program;
+  }
+
+  const namesOf = (asked, program) => [asked, program].map((one) => path.basename(one).toLowerCase());
+  const isNode = (asked, program) =>
+    program === nodeFile || namesOf(asked, program).some((name) => NODE_PROGRAMS.has(name));
+
+  /** The start of the file as text, or nothing when it cannot be read. */
+  function startOf(file) {
+    let opened;
+    try {
+      opened = openSync(file, "r");
+      const start = Buffer.alloc(SCRIPT_START_BYTES);
+      return start.toString("utf8", 0, readSync(opened, start, 0, start.length, 0));
+    } catch (_) {
+      return "";
+    } finally {
+      if (opened !== undefined) closeSync(opened);
+    }
+  }
+
+  /**
+   * Whether the file is a script that a Node program from outside the project runs, by its first
+   * line. pnpm writes a package's command as a shell script that ends in `exec node`. A package
+   * manager is such a script too, but it runs other programs, so it is never one here. The
+   * Python hook's `_is_node_script` reads a script by the same rule.
+   */
+  function isNodeScript(file, options, env) {
+    if (ofPackageManager(file)) return false;
+    const text = startOf(file);
+    const [, line = ""] = /^#!(.*)/.exec(text) || [];
+    let [interpreter = "", ...rest] = line.trim().split(/\s+/);
+    if (path.basename(interpreter) === "env") {
+      interpreter = rest.find((word) => !word.startsWith("-") && !word.includes("=")) || "";
+    } else if (SYSTEM_SHELLS.has(interpreter)) {
+      const dir = path.dirname(file);
+      const ofPnpm = path.basename(dir) === ".bin" && !existsSync(path.join(dir, "node"));
+      interpreter = ofPnpm && /^\s*exec node\s/m.test(text) ? "node" : "";
+    }
+    if (!interpreter) return false;
+    const program = programOf(interpreter, options, env);
+    return program !== null && isNode(interpreter, program);
   }
 
   function mayHold(file, options, env, forked) {
@@ -1788,11 +1838,15 @@ function passToNodeChildren({ apiKey, secretKey }) {
       return options.shell === true || SYSTEM_SHELLS.has(programOf(String(options.shell), options, env));
     }
     const asked = String(forked ? options.execPath : file);
-    const program = programOf(asked, options, env);
-    if (program === null) return false;
-    const names = [asked, program].map((one) => path.basename(one).toLowerCase());
-    if (program === nodeFile || names.some((name) => NODE_PROGRAMS.has(name))) return true;
-    return isPackageManager && (SYSTEM_SHELLS.has(program) || names.some((name) => PACKAGE_MANAGER_PROGRAMS.has(name)));
+    const found = fileOf(asked, options, env);
+    if (found === null) return false;
+    const { program, own } = found;
+    if (!own && isNode(asked, program)) return true;
+    if (!own && isPackageManager) {
+      const names = namesOf(asked, program);
+      if (SYSTEM_SHELLS.has(program) || names.some((name) => PACKAGE_MANAGER_PROGRAMS.has(name))) return true;
+    }
+    return isNodeScript(program, options, env);
   }
 
   function withPair(env) {
@@ -1837,9 +1891,22 @@ function passToNodeChildren({ apiKey, secretKey }) {
   const { SHARE_ENV, Worker: OriginalWorker } = workerThreads;
   workerThreads.Worker = class Worker extends OriginalWorker {
     constructor(file, options) {
-      const env = (options && options.env) || process.env;
-      const passes = env !== SHARE_ENV && loadsThisHook(env.NODE_OPTIONS);
-      super(file, passes ? { ...options, env: withPair(env) } : options);
+      const own = options && options.env;
+      const env = own || process.env;
+      if (env === SHARE_ENV || !loadsThisHook(env.NODE_OPTIONS)) {
+        super(file, options);
+      } else if (own) {
+        super(file, { ...options, env: withPair(env) });
+      } else {
+        // The worker copies this environment as it is made. Naming one in the options instead
+        // would drop the process's own command-line options from the worker on Node 18.
+        Object.assign(process.env, pair);
+        try {
+          super(file, options);
+        } finally {
+          for (const name of Object.keys(pair)) delete process.env[name];
+        }
+      }
     }
   };
   nodeModule.syncBuiltinESMExports();
@@ -2173,6 +2240,14 @@ function install(ingest) {
     );
   }
 
+  /** A streamed body, which is what undici's own `fetch` sends for any body: read whole, then marked. */
+  async function* markedStream(body, markOf) {
+    const chunks = [];
+    for await (const chunk of body) chunks.push(Buffer.from(chunk));
+    const bytes = Buffer.concat(chunks);
+    yield markOf(bytes) ?? bytes;
+  }
+
   /** The dispatch options with our key and marks. A request `fetch` already gave our key is kept. */
   function markedDispatch(opts) {
     const iterable = opts.headers && !Array.isArray(opts.headers) && opts.headers[Symbol.iterator];
@@ -2182,9 +2257,11 @@ function install(ingest) {
     if (String(valueOf(AUTH_HEADERS[0])) === apiKey) return opts;
     const { body } = opts;
     try {
-      if (typeof body !== "string" && !(body instanceof Uint8Array)) throw new TypeError("not a whole body");
+      const whole = typeof body === "string" || body instanceof Uint8Array;
+      if (!whole && typeof body?.[Symbol.asyncIterator] !== "function") throw new TypeError("not a readable body");
       const swapped = withOurKey(headers);
-      const marked = mark(Buffer.from(body), valueOf("content-type"), valueOf("content-encoding"));
+      const markOf = (bytes) => mark(bytes, valueOf("content-type"), valueOf("content-encoding"));
+      const marked = whole ? markOf(Buffer.from(body)) : markedStream(body, markOf);
       if (marked === null) return { ...opts, headers: swapped };
       const kept = Object.entries(swapped).filter(([name]) => name.toLowerCase() !== "content-length");
       return { ...opts, headers: Object.fromEntries(kept), body: marked };

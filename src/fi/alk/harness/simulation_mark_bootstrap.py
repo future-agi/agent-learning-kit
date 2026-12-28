@@ -56,6 +56,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import urllib.parse
 
@@ -1067,10 +1068,13 @@ def _node_options_has_hook(node_options: str, hook: str) -> bool:
     return False
 
 
-def _node_child_pairs(executables: object, node_options: str) -> list:
+def _node_child_pairs(
+    executables: object, node_options: str, search_path: str = "", cwd: object = None
+) -> list:
     """What the hooks a Node child loads need: the token for the tool-call hook, and the ingest
     key for the mark hook, which takes it out of the child's environment. bun does not load the
-    mark hook, so it is not given the key."""
+    mark hook, so it is not given the key. A script that Node runs, such as the project's own
+    ``node_modules/.bin/tsx``, is given the key and never the token."""
     pairs = []
     if (
         _HOOK_AUTH_TOKEN
@@ -1079,13 +1083,59 @@ def _node_child_pairs(executables: object, node_options: str) -> list:
     ):
         pairs.append((_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN))
     if _node_options_has_hook(node_options, _NODE_MARK_HOOK) and _is_node_launch(
-        executables, _HOOKED_NODE_LAUNCHERS - {"bun"}
+        executables, _HOOKED_NODE_LAUNCHERS - {"bun"}, search_path, cwd
     ):
         pairs += _ingest_pairs()
     return pairs
 
 
-def _is_node_launch(executables: object, names: frozenset[str]) -> bool:
+# The mark hook's copies are SYSTEM_SHELLS and SCRIPT_START_BYTES: change them together.
+_SYSTEM_SHELLS = frozenset(
+    {
+        "/bin/sh",
+        "/usr/bin/sh",
+        "/bin/bash",
+        "/usr/bin/bash",
+        "/bin/dash",
+        "/usr/bin/dash",
+    }
+)
+_SCRIPT_START_BYTES = 16384
+
+
+def _is_node_script(exe: str, search_path: str) -> bool:
+    """Whether the file is a script that a Node program from outside the project runs, by its
+    first line. pnpm writes a package's command as a shell script that ends in ``exec node``."""
+    real = os.path.realpath(exe)
+    try:
+        with open(real, "rb") as script:
+            text = script.read(_SCRIPT_START_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return False
+    if not text.startswith("#!"):
+        return False
+    words = text.partition("\n")[0][2:].split() or [""]
+    interpreter = words[0]
+    if os.path.basename(interpreter) == "env":
+        named = [w for w in words[1:] if not w.startswith("-") and "=" not in w]
+        interpreter = named[0] if named else ""
+    elif interpreter in _SYSTEM_SHELLS:
+        folder = os.path.dirname(real)
+        of_pnpm = os.path.basename(folder) == ".bin" and not os.path.exists(
+            os.path.join(folder, "node")
+        )
+        runs_node = re.search(r"^\s*exec node\s", text, re.MULTILINE)
+        interpreter = "node" if of_pnpm and runs_node else ""
+    program = shutil.which(interpreter, path=search_path) if interpreter else None
+    return _is_launcher_outside_cwd(program, _HOOKED_NODE_LAUNCHERS - {"bun"})
+
+
+def _is_node_launch(
+    executables: object,
+    names: frozenset[str],
+    search_path: str = "",
+    cwd: object = None,
+) -> bool:
     if isinstance(executables, (str, bytes, bytearray)):
         candidates = [executables]
     else:
@@ -1095,12 +1145,14 @@ def _is_node_launch(executables: object, names: frozenset[str]) -> bool:
     existing = []
     for cand in candidates:
         text = os.fsdecode(cand) if isinstance(cand, (bytes, bytearray)) else str(cand)
-        if text and os.path.exists(text):
+        if text and os.path.exists(_path_in(text, cwd)):
             existing.append(text)
     if not existing:
         return False
     return all(
-        _is_launcher_outside_cwd(cand, names) for cand in existing
+        _is_launcher_outside_cwd(cand, names)
+        or (bool(search_path) and _is_node_script(_path_in(cand, cwd), search_path))
+        for cand in existing
     )
 
 
@@ -1188,6 +1240,8 @@ def _install_child_env_hooks() -> None:
                         pairs = _node_child_pairs(
                             executable_list,
                             _extract_from_env_list(env_list, "NODE_OPTIONS"),
+                            _extract_from_env_list(env_list, "PATH"),
+                            args_list[4],
                         )
                     if pairs:
                         args_list[5] = _inject_env_list(env_list, pairs)
@@ -1214,7 +1268,9 @@ def _install_child_env_hooks() -> None:
                     if _should_propagate_to_child(path, argv, pypath):
                         pairs = _hook_propagation_pairs()
                     else:
-                        pairs = _node_child_pairs(path, _env_text(env, "NODE_OPTIONS"))
+                        pairs = _node_child_pairs(
+                            path, _env_text(env, "NODE_OPTIONS"), _env_text(env, "PATH")
+                        )
                     if pairs:
                         env = _inject_env_mapping(env, pairs)
                     return fn(path, argv, env, *rest, **kw)  # type: ignore[operator]

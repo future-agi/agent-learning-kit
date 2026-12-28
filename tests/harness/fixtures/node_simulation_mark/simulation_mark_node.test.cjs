@@ -1245,8 +1245,20 @@ const UNDICI_AGENT = `
   const kFactory = Symbol("factory");
   const kMaxRedirections = Symbol("maxRedirections");
   function defaultFactory() {}
+  async function readWhole(body) {
+    const chunks = [];
+    for await (const chunk of body) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  }
   class DispatcherBase {
     dispatch(opts, handler) {
+      if (opts.body?.[Symbol.asyncIterator]) {
+        readWhole(opts.body).then((body) => this.send({ ...opts, body }, handler));
+        return true;
+      }
+      return this.send(opts, handler);
+    }
+    send(opts, handler) {
       const url = new URL(opts.origin);
       const pairs = Array.isArray(opts.headers)
         ? opts.headers.flatMap((one, i, all) => (i % 2 ? [] : [[one, all[i + 1]]]))
@@ -1308,14 +1320,16 @@ test("an export through a package's own undici Agent is marked", async (t) => {
       `const body = Buffer.from(${JSON.stringify(body)});
        await send(new Agent({ connect: { rejectUnauthorized: true } }), { path: "/tracer/v1/traces", body });
        await send(new Agent(), { headers: new Map([["content-type", "application/json"], ["x-api-key", "customer-key"]]), body });
-       await send(new Agent({ maxRedirections: 3 }), { body });`,
+       await send(new Agent({ maxRedirections: 3 }), { body });
+       const streamed = async function* () { yield body.subarray(0, 9); yield body.subarray(9); };
+       await send(new Agent(), { body: streamed(), headers: [...auth, "content-length", String(body.length)] });`,
     ),
     envFor(collector, callFile),
   );
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stderr, "simulation mark hook: applied\n");
-  assert.deepEqual(collector.seen.map(keysOf), [OURS, OURS, OURS]);
-  assert.deepEqual(collector.seen.map((sent) => sent.headers["x-redirections"]), ["0", "0", "0"]);
+  assert.deepEqual(collector.seen.map(keysOf), Array(4).fill(OURS));
+  assert.deepEqual(collector.seen.map((sent) => sent.headers["x-redirections"]), Array(4).fill("0"));
   for (const sent of collector.seen) {
     const [resourceSpan] = JSON.parse(sent.body).resourceSpans;
     assert.equal(attributes(resourceSpan.resource.attributes).project_name, "Our Agent");
@@ -1352,7 +1366,7 @@ test("an undici export the hook cannot read goes out without the customer's key"
   const result = await run(
     undiciScript(
       collector,
-      `const body = (async function* () { yield "{}"; })();
+      `const body = new FormData();
        await send(new Agent(), { body });
        await send(new Agent(), { body, headers: { "x-api-key": "ingest-key", "x-secret-key": "ingest-secret" } });`,
     ),
@@ -1382,7 +1396,7 @@ test("the ingest pair leaves the environment, and only children that load the ho
   const script = `
     import { execFile, execFileSync, execSync, fork, spawn, spawnSync } from "node:child_process";
     import { promisify } from "node:util";
-    import { Worker } from "node:worker_threads";
+    import { SHARE_ENV, Worker } from "node:worker_threads";
     const child = ${JSON.stringify(child)};
     const node = process.execPath;
     const read = (text) => (String(text).includes("ingest-") ? "reads the pair" : "clean");
@@ -1406,6 +1420,9 @@ test("the ingest pair leaves the environment, and only children that load the ho
     spawnSync(node, [child, "unhooked"], { env: unhooked });
     execSync(JSON.stringify(node) + " " + JSON.stringify(child) + " shell");
     await ended(new Worker(child, { argv: ["worker"], stdout: true }));
+    await ended(new Worker(child, { argv: ["worker with its own env"], env: { ...process.env }, stdout: true }));
+    await ended(new Worker(child, { argv: ["worker sharing env"], env: SHARE_ENV, stdout: true }));
+    seen["after the workers"] = read(JSON.stringify(process.env));
     console.log(JSON.stringify(seen));
   `;
   const result = await run(script, envFor(collector));
@@ -1422,6 +1439,8 @@ test("the ingest pair leaves the environment, and only children that load the ho
       promisified: "ingest-key",
       spawnSync: "ingest-key",
       worker: "ingest-key",
+      "worker with its own env": "ingest-key",
+      "worker sharing env": "customer-key",
       unhooked: "customer-key",
       shell: "customer-key",
     },
@@ -1444,6 +1463,88 @@ test("only a package manager hands the pair on through a shell", async (t) => {
     collector.seen.map((sent) => [sent.headers["x-child"], sent.headers["x-api-key"]]),
     [["agent", "customer-key"], ["manager", "ingest-key"]],
   );
+});
+
+// The scripts a project keeps its tools in, by name: npm links to the tool, pnpm writes a shell one.
+function projectWith(scripts) {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "alk-project-"));
+  for (const [name, text] of Object.entries(scripts)) {
+    const file = path.join(project, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, { mode: 0o755 });
+  }
+  return project;
+}
+
+test("a project's own tool gets the pair only when Node runs it", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const child = childScript(collector);
+  const js = `require(${JSON.stringify(child)});`;
+  const pnpm = `#!/bin/sh\nif [ -x "$0-none" ]; then\n  exit 1\nelse\n  exec node  "${child}" "$@"\nfi\n`;
+  const bin = "node_modules/.bin";
+  const project = projectWith({
+    [`${bin}/npm-tool`]: `#!/usr/bin/env node\n${js}`,
+    [`${bin}/flags-tool`]: `#!/usr/bin/env -S node --no-warnings\n${js}`,
+    [`${bin}/pnpm-tool`]: pnpm,
+    [`${bin}/shell-tool`]: `#!/bin/sh\nnode "${child}" "$@"\n`,
+    "tools/pnpm-copy": pnpm,
+    "node_modules/npm/bin/npm-cli.js": `#!/usr/bin/env node\n${js}`,
+    "own/node": `#!/bin/sh\nexec "${process.execPath}" "$@"\n`,
+    "own/bin/tool": `#!/usr/bin/env node\n${js}`,
+  });
+  const PATH = [path.join(project, bin), path.dirname(process.execPath), process.env.PATH].join(path.delimiter);
+  const script = `
+    import { spawnSync } from "node:child_process";
+    const start = (file, label, PATH = process.env.PATH) =>
+      spawnSync(file, [label], { cwd: ${JSON.stringify(project)}, env: { ...process.env, PATH } });
+    for (const file of ["npm-tool", "./${bin}/npm-tool", "flags-tool", "pnpm-tool", "shell-tool",
+      "./tools/pnpm-copy", "./node_modules/npm/bin/npm-cli.js"]) start(file, file);
+    start("./own/bin/tool", "a node of the project's", ${JSON.stringify(path.join(project, "own"))} + ":" + process.env.PATH);
+  `;
+  const result = await run(script, { ...envFor(collector), PATH });
+  assert.equal(result.code, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /failed/);
+  assert.deepEqual(
+    Object.fromEntries(collector.seen.map((sent) => [sent.headers["x-child"], sent.headers["x-api-key"]])),
+    {
+      "npm-tool": "ingest-key",
+      [`./${bin}/npm-tool`]: "ingest-key",
+      "flags-tool": "ingest-key",
+      "pnpm-tool": "ingest-key",
+      "shell-tool": "customer-key",
+      "./tools/pnpm-copy": "customer-key",
+      "./node_modules/npm/bin/npm-cli.js": "customer-key",
+      "a node of the project's": "customer-key",
+    },
+  );
+});
+
+test("a worker is made with the caller's own options", async () => {
+  // Node 18 drops the process's command-line options from a worker whose options name an env.
+  const project = projectWith({
+    "recorder.cjs": `
+      const threads = require("node:worker_threads");
+      const Original = threads.Worker;
+      threads.Worker = class Worker extends Original {
+        constructor(file, options) {
+          super(file, options);
+          globalThis.made = [options, process.env.FI_SIMULATION_INGEST_API_KEY];
+        }
+      };`,
+  });
+  const result = await run(
+    `import { Worker } from "node:worker_threads";
+     const options = { eval: true };
+     new Worker("", options);
+     console.log(globalThis.made[0] === options, globalThis.made[1], process.env.FI_SIMULATION_INGEST_API_KEY);`,
+    {
+      ...envFor({ port: 9 }),
+      NODE_OPTIONS: `--require="${path.join(project, "recorder.cjs")}" --require="${HOOK}"`,
+    },
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "true ingest-key undefined");
 });
 
 test("the ingest pair leaves the environment when the hook does not act", async () => {
