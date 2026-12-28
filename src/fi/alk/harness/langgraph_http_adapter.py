@@ -49,7 +49,10 @@ graph keeps of a thread would see it twice. So:
   leaving ``runtime.context`` as ``None``); other schemas (such as ``TypedDict`` or non-class
   annotations like ``Optional[dict]``) are called without ``context=`` as before; a dataclass or
   Pydantic schema with required fields that have no defaults fails the turn with LangGraph's own
-  validation error.
+  validation error;
+- a compiled LangGraph graph whose ``store`` is ``None`` receives an in-memory ``BaseStore``
+  (``langgraph.store.memory.InMemoryStore`` when installed), matching ``langgraph dev`` /
+  LangGraph Platform; a store explicitly compiled onto the graph is preserved.
 """
 
 from __future__ import annotations
@@ -532,7 +535,20 @@ def _load_graph() -> Any:
             "without one: the kit sends the whole conversation every turn, so a checkpointer "
             "would keep each turn and the graph would see the history twice"
         )
+    _attach_default_store(compiled)
     return graph
+
+
+def _attach_default_store(compiled: Any) -> None:
+    """Attach an ``InMemoryStore`` when a compiled LangGraph graph has no store,
+    matching ``langgraph dev`` / LangGraph Platform."""
+    if compiled is None or not hasattr(compiled, "store") or compiled.store is not None:
+        return
+    try:
+        from langgraph.store.memory import InMemoryStore
+    except ImportError:
+        return
+    compiled.store = InMemoryStore()
 
 
 def _compiled_graph(graph: Any) -> Any:

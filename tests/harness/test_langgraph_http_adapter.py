@@ -1607,3 +1607,80 @@ def test_invoke_ignores_empty_or_invalid_tool_calls_strings(
     assert sys.modules["history_bad_tool_calls_graph.graph"].SEEN == [
         [{"role": "assistant", "content": "Still answering."}, kept]
     ]
+
+
+REAL_STORE_GRAPH = '''
+from dataclasses import dataclass
+from langchain_core.messages import AIMessage
+from langgraph.graph import StateGraph, MessagesState, START, END
+from langgraph.runtime import Runtime
+
+
+@dataclass
+class Context:
+    user_id: str = "u1"
+
+
+async def call_model(state: MessagesState, runtime: Runtime[Context]):
+    user_id = runtime.context.user_id
+    last = state["messages"][-1]
+    query = last.content if hasattr(last, "content") else last["content"]
+    memories = await runtime.store.asearch(("memories", user_id), query=query, limit=10)
+    await runtime.store.aput(
+        ("memories", user_id),
+        f"mem-{len(memories)}",
+        {"content": query},
+    )
+    return {
+        "messages": [
+            AIMessage(content=f"user={user_id} count={len(memories)} last={query}")
+        ]
+    }
+
+
+builder = StateGraph(MessagesState, context_schema=Context)
+builder.add_node("call_model", call_model)
+builder.add_edge(START, "call_model")
+builder.add_edge("call_model", END)
+graph = builder.compile()
+'''
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["", "\ngraph = graph.with_retry()\n", "\ngraph = graph.with_config(tags=['source'])\n"],
+    ids=["plain", "with-retry", "with-config"],
+)
+def test_real_langgraph_without_store_receives_default_in_memory_store(
+    load, request, suffix: str
+) -> None:
+    pytest.importorskip("langgraph.store.memory")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    pkg = f"store_default_graph_{request.node.callspec.id.replace('-', '_')}"
+    adapter = load(REAL_STORE_GRAPH + suffix, pkg)
+
+    assert _turn(adapter, "likes hiking") == "user=u1 count=0 last=likes hiking"
+    assert _turn(adapter, "moved to Seattle") == "user=u1 count=1 last=moved to Seattle"
+
+
+def test_real_langgraph_with_explicit_store_preserves_source_store(load) -> None:
+    pytest.importorskip("langgraph.store.memory")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    source = REAL_STORE_GRAPH.replace(
+        "graph = builder.compile()",
+        "from langgraph.store.memory import InMemoryStore\n"
+        "explicit_store = InMemoryStore()\n"
+        "explicit_store.put(('memories', 'u1'), 'seed-1', {'content': 'vegan'})\n"
+        "graph = builder.compile(store=explicit_store)",
+    )
+    adapter = load(source, "store_explicit_graph")
+
+    assert _turn(adapter, "dinner?") == "user=u1 count=1 last=dinner?"
+    assert _turn(adapter, "dessert?") == "user=u1 count=2 last=dessert?"
+
