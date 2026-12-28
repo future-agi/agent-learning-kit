@@ -1475,9 +1475,10 @@ class Runtime(BaseModel):
         "lockfiles are refused); packageManager "
         "is optional except for Yarn 2+ (unpinned installs use the image's bundled package "
         "manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
-        "whatever version the source asks for, and supports node (including node --import tsx), "
-        "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
-        "and pnpm exec tsx).",
+        "whatever version the source asks for, and supports node (including --import/--require "
+        "preloads declared in package.json, such as node --import tsx only when tsx is in "
+        "package.json), a package.json script via npm/pnpm/yarn, or an installed local package "
+        "binary (such as tsx or ts-node only when declared in package.json).",
     )
     version: str = Field(
         default="",

@@ -3082,6 +3082,132 @@ _NODE_DEPENDENCY_SECTIONS = (
     "optionalDependencies",
     "peerDependencies",
 )
+_NODE_TS_RUNNER_BIN_PACKAGES: dict[str, str] = {
+    "tsx": "tsx",
+    "ts-node": "ts-node",
+    "ts-node-esm": "ts-node",
+}
+_NODE_PRELOAD_OPTIONS = frozenset(
+    {"-r", "--require", "--import", "--loader", "--experimental-loader"}
+)
+
+
+def _node_package_name(specifier: str) -> str:
+    """Extract the npm package name from a bare module specifier (e.g. 'ts-node/register' -> 'ts-node')."""
+    if specifier.startswith("@"):
+        parts = specifier.split("/", 2)
+        return "/".join(parts[:2]) if len(parts) >= 2 else specifier
+    return specifier.split("/", 1)[0]
+
+
+def _node_preload_packages(command: Sequence[str]) -> list[str]:
+    """Return bare npm package names passed to Node preload options before the entry script."""
+    if not command or Path(command[0]).name.casefold() != "node":
+        return []
+    packages: list[str] = []
+    index = 1
+    while index < len(command):
+        token = command[index]
+        if token == "--" or token == "-" or not token.startswith("-"):
+            break
+        name, joined, value = (
+            token.partition("=") if token.startswith("--") else (token, "", "")
+        )
+        normalized = (
+            "--" + name[2:].replace("_", "-") if name.startswith("--") else name
+        )
+        arity = _NODE_OPTIONS.get(normalized)
+        if normalized in _NODE_PRELOAD_OPTIONS:
+            if not joined:
+                if index + 1 >= len(command):
+                    break
+                index += 1
+                value = command[index]
+            if (
+                value
+                and value not in (".", "..")
+                and not value.startswith(("./", "../", "/", "file:", "node:", "data:"))
+            ):
+                pkg = _node_package_name(value)
+                if pkg and pkg not in packages:
+                    packages.append(pkg)
+        elif arity in ("value", "preload") and not joined:
+            index += 1
+        index += 1
+    return packages
+
+
+def _node_declared_packages(*manifests: Mapping[str, Any]) -> set[str]:
+    """Return all package names declared in dependency sections across the given manifests."""
+    declared: set[str] = set()
+    for manifest in manifests:
+        for section in _NODE_DEPENDENCY_SECTIONS:
+            mapping = manifest.get(section)
+            if isinstance(mapping, dict):
+                declared.update(
+                    name for name in mapping if isinstance(name, str) and name
+                )
+    return declared
+
+
+def _node_ts_runner_packages(
+    command: Sequence[str], run_command: Sequence[str]
+) -> list[str]:
+    """Return known TypeScript runner packages (tsx, ts-node) required by command/run_command."""
+    required: list[str] = []
+    for pkg in _node_preload_packages(command):
+        if pkg in _NODE_TS_RUNNER_BIN_PACKAGES.values() and pkg not in required:
+            required.append(pkg)
+    bin_name: str | None = None
+    if run_command:
+        if run_command[0].startswith(_NODE_BIN_PREFIX):
+            bin_name = run_command[0].removeprefix(_NODE_BIN_PREFIX)
+        elif (
+            len(run_command) >= len(_NODE_WORKSPACE_BIN) + 2
+            and tuple(run_command[: len(_NODE_WORKSPACE_BIN)]) == _NODE_WORKSPACE_BIN
+        ):
+            bin_name = run_command[len(_NODE_WORKSPACE_BIN) + 1]
+    if bin_name is None and command:
+        head = Path(command[0]).name.casefold()
+        if head in _NODE_TS_RUNNER_BIN_PACKAGES:
+            bin_name = head
+        elif head == "npx":
+            for token in command[1:]:
+                if not token.startswith("-"):
+                    bin_name = Path(token).name.casefold()
+                    break
+        elif head in {"npm", "pnpm", "yarn"} and len(command) >= 3 and command[1] == "exec":
+            rest = command[2:]
+            if rest[:1] == ["--"]:
+                rest = rest[1:]
+            if rest and not rest[0].startswith("-"):
+                bin_name = Path(rest[0]).name.casefold()
+    if bin_name and bin_name in _NODE_TS_RUNNER_BIN_PACKAGES:
+        pkg = _NODE_TS_RUNNER_BIN_PACKAGES[bin_name]
+        if pkg not in required:
+            required.append(pkg)
+    return required
+
+
+def _node_uses_ts_node(
+    command: Sequence[str],
+    run_command: Sequence[str],
+    member_manifest: Mapping[str, Any],
+    ws_manifest: Mapping[str, Any],
+) -> bool:
+    """Whether the Node process runs through ts-node (directly, via preload, or via package.json)."""
+    if "ts-node" in _node_ts_runner_packages(command, run_command):
+        return True
+    if "ts-node" in _node_declared_packages(member_manifest, ws_manifest):
+        return True
+    script_name = _node_script_launch_name(command)
+    scripts = member_manifest.get("scripts")
+    if script_name and isinstance(scripts, dict):
+        for key in (script_name, f"pre{script_name}"):
+            body = scripts.get(key)
+            if isinstance(body, str) and re.search(r"\bts-node\b", body):
+                return True
+    return False
 
 
 def _manifest_uses_workspace_protocol(manifest: dict[str, Any]) -> bool:
@@ -3970,6 +4096,21 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             *run_command[1:],
         ]
 
+    declared_packages = _node_declared_packages(member_manifest, ws_manifest)
+    if declared_packages:
+        for runner_pkg in _node_ts_runner_packages(command, run_command):
+            if runner_pkg not in declared_packages:
+                hint = (
+                    "; package.json declares 'ts-node' — run the package.json script or "
+                    "['ts-node', '--transpile-only', '<entry>.ts'] instead"
+                    if runner_pkg == "tsx" and "ts-node" in declared_packages
+                    else ""
+                )
+                raise BundleAuthorError(
+                    f"runtime_node_runner_not_declared: command uses {runner_pkg!r}, "
+                    f"which is not declared in package.json dependencies{hint}"
+                )
+
     if lock_manager == "npm":
         if lock_path is not None and not ignore_npm_lockfile:
             install_cmd = list(_NPM_INSTALL if pinned else _NPM_INSTALL_UNPINNED)
@@ -3985,6 +4126,8 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     node_env = dict(kwargs.get("environment") or {})
     if command and Path(command[0]).name == "npx":
         node_env.setdefault("npm_config_offline", "true")
+    if _node_uses_ts_node(command, run_command, member_manifest, ws_manifest):
+        node_env.setdefault("TS_NODE_TRANSPILE_ONLY", "1")
     if lock_manager == "pnpm":
         node_env.setdefault("npm_config_manage_package_manager_versions", "false")
         node_env.setdefault("pnpm_config_manage_package_manager_versions", "false")

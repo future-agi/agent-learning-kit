@@ -18062,3 +18062,87 @@ def test_adk_bundle_preserves_repaired_selectors_on_matching_path_and_replaces_s
     assert sealed2["path"] == "/run_sse"
     assert sealed2["response_path"] == "content.parts.text"
     assert sealed2.get("refusal_path") in ("", None)
+
+
+@pytest.mark.parametrize(
+    "bad_command",
+    [
+        ["node", "--import", "tsx", "src/index.ts"],
+        ["node", "--import=tsx", "src/index.ts"],
+        ["node", "--loader", "tsx", "src/index.ts"],
+        ["npx", "tsx", "src/index.ts"],
+        ["tsx", "src/index.ts"],
+        ["./node_modules/.bin/tsx", "src/index.ts"],
+    ],
+)
+def test_native_node_plan_rejects_undeclared_ts_runner_when_deps_declared(
+    tmp_path: Path, bad_command: list[str]
+) -> None:
+    """When package.json declares dependencies without tsx, planning a tsx command fails fast."""
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "index.ts").write_text("console.log('ready');\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "express-ts-agent",
+                "scripts": {"start": "ts-node src/index.ts"},
+                "dependencies": {"express": "^4.21.0"},
+                "devDependencies": {"ts-node": "^10.9.2", "typescript": "^5.7.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_runner_not_declared") as exc:
+        _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path, run_override=bad_command))
+    assert "ts-node" in str(exc.value)
+
+
+def test_native_node_plan_sets_ts_node_transpile_only_for_ts_node_repos(
+    tmp_path: Path,
+) -> None:
+    """ts-node repos default to TS_NODE_TRANSPILE_ONLY=1 so missing @types/* do not crash startup."""
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "index.ts").write_text("console.log('ready');\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "express-ts-agent",
+                "scripts": {"start": "ts-node src/index.ts"},
+                "dependencies": {"express": "^4.21.0"},
+                "devDependencies": {"ts-node": "^10.9.2", "typescript": "^5.7.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = _plan_source_process(
+        tmp_path, **_node_plan_kwargs(tmp_path, run_override=["npm", "start"])
+    )
+    assert proc.environment.get("TS_NODE_TRANSPILE_ONLY") == "1"
+
+    # Explicit override is respected.
+    explicit = _plan_source_process(
+        tmp_path,
+        **_node_plan_kwargs(
+            tmp_path,
+            run_override=["npm", "start"],
+            environment={"TS_NODE_TRANSPILE_ONLY": "0"},
+        ),
+    )
+    assert explicit.environment.get("TS_NODE_TRANSPILE_ONLY") == "0"
+
+    # Plain Node repos without ts-node do not get TS_NODE_TRANSPILE_ONLY.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (plain / "package.json").write_text(
+        json.dumps({"name": "plain", "dependencies": {"express": "^4.21.0"}}),
+        encoding="utf-8",
+    )
+    plain_proc = _plan_source_process(
+        plain, **_node_plan_kwargs(plain, run_override=["node", "server.js"])
+    )
+    assert "TS_NODE_TRANSPILE_ONLY" not in plain_proc.environment

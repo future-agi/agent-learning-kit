@@ -4372,16 +4372,91 @@ def validate_runtime_plan_patch(
     if not workdir.is_dir():
         raise ValueError("runtime_repair_workdir_missing")
     if runtime.command:
+        from .bundle_author_v2 import (
+            _NODE_DEPENDENCY_SECTIONS,
+            _NODE_TS_RUNNER_BIN_PACKAGES,
+            _node_preload_packages,
+        )
+
         command_changed = (
             contract.runtime is None or runtime.command != contract.runtime.command
         )
         launcher = Path(runtime.command[0]).name.casefold()
         if launcher in _SHELL_LAUNCHERS or _runs_inline_code(runtime.command):
             raise ValueError("runtime_repair_inline_or_shell_command_forbidden")
+        has_node_manifest = False
+        declared_node_packages: set[str] = set()
+        if command_changed:
+            for folder in (workdir, *workdir.parents):
+                if not folder.is_relative_to(root):
+                    break
+                pkg_path = folder / "package.json"
+                if (
+                    pkg_path.is_symlink()
+                    or not pkg_path.is_file()
+                    or not pkg_path.resolve().is_relative_to(root)
+                ):
+                    continue
+                try:
+                    if pkg_path.stat().st_size > 1_000_000:
+                        continue
+                    pkg_doc = json.loads(pkg_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, UnicodeError):
+                    continue
+                if not isinstance(pkg_doc, dict):
+                    continue
+                has_node_manifest = True
+                for section in _NODE_DEPENDENCY_SECTIONS:
+                    mapping = pkg_doc.get(section)
+                    if isinstance(mapping, dict):
+                        declared_node_packages.update(
+                            name for name in mapping if isinstance(name, str) and name
+                        )
+        if command_changed and has_node_manifest:
+            missing_node_pkgs: list[str] = []
+            if launcher == "node":
+                missing_node_pkgs.extend(
+                    pkg
+                    for pkg in _node_preload_packages(runtime.command)
+                    if pkg not in declared_node_packages
+                )
+            runner_pkg = _NODE_TS_RUNNER_BIN_PACKAGES.get(launcher)
+            if (
+                runner_pkg
+                and runner_pkg not in declared_node_packages
+                and runner_pkg not in missing_node_pkgs
+            ):
+                missing_node_pkgs.append(runner_pkg)
+            if missing_node_pkgs:
+                missing_pkg = missing_node_pkgs[0]
+                hint = (
+                    "; package.json declares 'ts-node' — run the package.json script or "
+                    "['ts-node', '--transpile-only', '<entry>.ts'] instead"
+                    if missing_pkg == "tsx" and "ts-node" in declared_node_packages
+                    else ""
+                )
+                raise ValueError(
+                    f"runtime_repair_node_package_not_declared: {missing_pkg!r} is not "
+                    f"declared in package.json dependencies{hint}"
+                )
+        elif command_changed and launcher == "node":
+            for pkg in _node_preload_packages(runtime.command):
+                if not _whole_word(pkg, declared):
+                    raise ValueError("runtime_repair_launcher_not_source_evidenced")
+        local_node_bin_declared = (
+            runtime.command[0].startswith("./node_modules/.bin/")
+            and has_node_manifest
+            and (
+                launcher in declared_node_packages
+                or _NODE_TS_RUNNER_BIN_PACKAGES.get(launcher) in declared_node_packages
+                or _whole_word(launcher, declared)
+            )
+        )
         if (
             command_changed
             and not observed_command_grounded
             and launcher not in _SAFE_RUNTIME_LAUNCHERS
+            and not local_node_bin_declared
             and not adk_server_evidenced(root, list(runtime.command), runtime.workdir, declared)
             and not _whole_word(runtime.command[0], declared)
         ):
@@ -5485,6 +5560,12 @@ Entrypoint capabilities supported natively by ALK:
   "{{new_message_content}}" in request_template (never "{{messages}}", which renders a list).
 - Native Python runs on the sandbox's preinstalled 3.11–3.14; CPython downloads are blocked, so set
   runtime.version empty or to one of those that requires-python admits, never a version outside them.
+- Native Node/TypeScript commands may only use runners and --import/--require/--loader preloads
+  declared in package.json (never switch to tsx or node --import tsx when tsx is not in
+  package.json). When a repo declares ts-node and fails with TypeScript type-check errors
+  (TSError, e.g. TS7016/TS7006), keep using ts-node with transpile-only
+  (["ts-node", "--transpile-only", "<entry>.ts"] or ["node", "-r",
+  "ts-node/register/transpile-only", "<entry>.ts"]) rather than switching to an uninstalled runner.
 Call the tool once the smallest complete correction is known, then stop."""
     if allowed == {"generated_runtime_plan_invalid"}:
         from .compose_integration import runtime_capability_briefing

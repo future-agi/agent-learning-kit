@@ -573,9 +573,13 @@ def test_process_runtime_stages_node_tool_trace_hook_and_node_options(
     )
 
     hook_file = world_dir / "tool_trace_node.cjs"
+    esm_hook_file = world_dir / "tool_trace_node_esm.mjs"
     assert hook_file.is_file()
     assert stat.S_IMODE(hook_file.stat().st_mode) == 0o444
     assert hook_file.read_bytes() == _HOOK.read_bytes()
+    assert esm_hook_file.is_file()
+    assert stat.S_IMODE(esm_hook_file.stat().st_mode) == 0o444
+    assert esm_hook_file.read_bytes() == Path(pr.__file__).with_name("tool_trace_node_esm.mjs").read_bytes()
     assert not (world_dir / "sitecustomize.py").exists()
     env = captured["env"]
     assert f'--require="{hook_file.resolve()}"' in env.get("NODE_OPTIONS", "")
@@ -847,3 +851,65 @@ def test_nested_same_name_sync_error_runs_once_and_layered_frameworks_record_onc
     assert calls[0].ok is False
     assert calls[1].ok is True and calls[1].arguments == {"q": "docs"}
     assert calls[2].ok is True
+
+
+def test_esm_missing_module_error_uses_file_loader_not_inline_base64(tmp_path: Path) -> None:
+    """When Node hits ERR_MODULE_NOT_FOUND through the tool-trace ESM hook, the stack frame
+    must reference the short file path (never a multi-KB data:text/javascript;base64,... URL)
+    so _output_tail preserves the actual missing-package error message."""
+    entry = tmp_path / "index.mjs"
+    entry.write_text("console.log('never reached');\n", encoding="utf-8")
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "NODE_OPTIONS": f'--require="{_HOOK}"',
+        "HARNESS_TOOL_TRACE": str(tmp_path / "trace.jsonl"),
+        "ALK_HOOK_AUTH_TOKEN": secrets.token_hex(16),
+    }
+    proc = subprocess.run(
+        [_NODE_BIN, "--import", "nonexistent-alk-tsx-pkg", str(entry)],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "data:text/javascript;base64," not in proc.stderr
+    assert "Cannot find package 'nonexistent-alk-tsx-pkg'" in proc.stderr
+    assert "tool_trace_node_esm.mjs" in proc.stderr
+
+    class _FakeHandle:
+        def captured_output(self) -> str:
+            return proc.stderr
+
+    tail = pr._output_tail(_FakeHandle())  # type: ignore[arg-type]
+    assert "Cannot find package 'nonexistent-alk-tsx-pkg'" in tail
+
+
+def test_output_tail_compacts_large_inline_base64_data_urls() -> None:
+    """Defense in depth: even if another loader emits a multi-KB data:...;base64,... stack
+    frame, _output_tail compacts the base64 blob before tail-slicing so the real error survives."""
+    huge_b64 = "A" * 2800
+    raw = (
+        "node:internal/modules/run_main:123\n"
+        "    triggerUncaughtException(\n"
+        "    ^\n"
+        "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'tsx' imported from /work/runtime/\n"
+        "    at defaultResolve (node:internal/modules/esm/resolve:989:11)\n"
+        f"    at resolve (data:text/javascript;base64,{huge_b64}:32:26)\n"
+        "    at nextResolve (node:internal/modules/esm/hooks:748:28)\n"
+        "    at Hooks.resolve (node:internal/modules/esm/hooks:240:30) {\n"
+        "  code: 'ERR_MODULE_NOT_FOUND'\n"
+        "}\n"
+        "Node.js v22.24.0\n"
+    )
+
+    class _FakeHandle:
+        def captured_output(self) -> str:
+            return raw
+
+    tail = pr._output_tail(_FakeHandle())  # type: ignore[arg-type]
+    assert "Cannot find package 'tsx'" in tail
+    assert huge_b64 not in tail
+    assert "data:text/javascript;base64,<omitted 2800 base64 chars>:32:26)" in tail

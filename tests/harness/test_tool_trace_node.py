@@ -193,4 +193,5 @@ def test_the_hook_is_placed_only_for_a_node_agent(tmp_path: Path) -> None:
         _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl"}),
     )
     assert not (captured["world_dir"] / "tool_trace_node.cjs").exists()
+    assert not (captured["world_dir"] / "tool_trace_node_esm.mjs").exists()
     assert "NODE_OPTIONS" not in captured["env"]

@@ -851,6 +851,7 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
 _NODE_TOOL_HOOK = "tool_trace_node.cjs"
 _NODE_TOOL_TRACE_HOOK = _NODE_TOOL_HOOK
+_NODE_TOOL_TRACE_ESM_HOOK = "tool_trace_node_esm.mjs"
 
 
 def _hook_auth_token_path(world_dir: Path) -> Path:
@@ -4751,13 +4752,15 @@ def spawn_source_process(
                 verify_content=True,
             )
         if node_tool_trace_due:
-            # The Node in-process tool-call capture preload, named in NODE_OPTIONS below.
-            user_files.place_file(
-                world_dir / _NODE_TOOL_TRACE_HOOK,
-                Path(__file__).with_name(_NODE_TOOL_TRACE_HOOK).read_bytes(),
-                0o444,
-                verify_content=True,
-            )
+            # The Node in-process tool-call capture preload, named in NODE_OPTIONS below,
+            # plus its companion ESM loader module registered by file:// URL.
+            for hook_name in (_NODE_TOOL_TRACE_HOOK, _NODE_TOOL_TRACE_ESM_HOOK):
+                user_files.place_file(
+                    world_dir / hook_name,
+                    Path(__file__).with_name(hook_name).read_bytes(),
+                    0o444,
+                    verify_content=True,
+                )
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
             user_files.place_file(
@@ -6116,6 +6119,17 @@ def wait_for_dependency(
 
 _OUTPUT_TAIL_LINES = 40
 _OUTPUT_TAIL_CHARS = 1500
+_INLINE_BASE64_DATA_URL_RE = re.compile(
+    r"(data:[A-Za-z0-9.+/-]+(?:;[A-Za-z0-9.=+-]+)*;base64,)([A-Za-z0-9+/=_-]{120,})"
+)
+
+
+def _compact_inline_data_urls(text: str) -> str:
+    """Replace large base64 data: URLs in stack frames so real error messages survive tail slicing."""
+    return _INLINE_BASE64_DATA_URL_RE.sub(
+        lambda match: f"{match.group(1)}<omitted {len(match.group(2))} base64 chars>",
+        text,
+    )
 
 
 def _output_tail(handle: SpawnedProcess, secret_values=None) -> str:
@@ -6128,7 +6142,9 @@ def _output_tail(handle: SpawnedProcess, secret_values=None) -> str:
         if secret_values
         else output
     ).splitlines()[-_OUTPUT_TAIL_LINES:]
-    tail = "\n".join(line.rstrip() for line in lines if line.strip())
+    tail = "\n".join(
+        _compact_inline_data_urls(line.rstrip()) for line in lines if line.strip()
+    )
     if not tail:
         return "; process wrote no output"
     if len(tail) > _OUTPUT_TAIL_CHARS:
