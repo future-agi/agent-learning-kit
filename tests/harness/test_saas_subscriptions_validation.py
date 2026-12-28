@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -1227,3 +1228,20 @@ def test_a_slack_post_replays_with_its_key_and_posts_once(built: Path) -> None:
         assert len(desk) == 1
     finally:
         world.close()
+
+
+def test_no_tool_description_names_a_seeded_id():
+    """No tool description names an id the seeded world holds: a model copies it and the desk refuses the call."""
+    seeded = set(re.findall(r"'([^'\s]+)'", (HERE / "world.sql").read_text(encoding="utf-8")))
+
+    def descriptions(node):
+        if isinstance(node, dict):
+            yield from (value for key, value in node.items() if key == "description" and isinstance(value, str))
+            node = list(node.values())
+        for one in node if isinstance(node, list) else ():
+            yield from descriptions(one)
+
+    tools = json.loads((HERE / "tools.json").read_text(encoding="utf-8"))
+    words = [word.strip(".") for text in descriptions(tools) for word in re.findall(r"[\w@.-]+", text)]
+    # An id holds a digit; plain words ("user", "active") are seeded values too and are fine to say.
+    assert [word for word in words if word in seeded and any(c.isdigit() for c in word)] == []
