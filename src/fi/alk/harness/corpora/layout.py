@@ -32,18 +32,60 @@ MAX_LAYOUT_REGIONS = 512
 IOU_THRESHOLDS: tuple[float, ...] = tuple((50 + 5 * i) / 100.0 for i in range(10))
 
 
+def _normalize_page_dimensions(
+    page_dimensions: Mapping[int | str, Sequence[int | float]] | None,
+) -> dict[int, tuple[int, int]]:
+    if not isinstance(page_dimensions, Mapping):
+        return {}
+    out: dict[int, tuple[int, int]] = {}
+    for raw_k, raw_v in page_dimensions.items():
+        try:
+            pnum = int(raw_k)
+        except (TypeError, ValueError):
+            continue
+        if (
+            pnum >= 1
+            and isinstance(raw_v, Sequence)
+            and not isinstance(raw_v, (str, bytes))
+            and len(raw_v) == 2
+        ):
+            w, h = raw_v[0], raw_v[1]
+            if (
+                isinstance(w, (int, float))
+                and not isinstance(w, bool)
+                and isinstance(h, (int, float))
+                and not isinstance(h, bool)
+                and w > 0
+                and h > 0
+            ):
+                out[pnum] = (int(w), int(h))
+    return out
+
+
 def _validate_regions_list(
     value: Any,
     *,
     width: int | None = None,
     height: int | None = None,
+    allow_page_number: bool = False,
+    page_dimensions: Mapping[int | str, Sequence[int | float]] | None = None,
 ) -> list[dict[str, Any]]:
     if not isinstance(value, list) or len(value) > MAX_LAYOUT_REGIONS:
         raise ValueError(f"Expected a JSON list of at most {MAX_LAYOUT_REGIONS} regions")
+    page_dims = _normalize_page_dimensions(page_dimensions)
+    expected_keys = {"label", "bbox", "page_number"} if allow_page_number else {"label", "bbox"}
     out: list[dict[str, Any]] = []
     for region in value:
-        if not isinstance(region, dict) or set(region.keys()) != {"label", "bbox"}:
+        if not isinstance(region, dict) or set(region.keys()) != expected_keys:
+            if allow_page_number:
+                raise ValueError("Each multi-page region needs exactly 'page_number', 'label', and 'bbox'")
             raise ValueError("Each region needs exactly 'label' and 'bbox'")
+        page_num: int | None = None
+        if allow_page_number:
+            raw_pn = region["page_number"]
+            if type(raw_pn) is not int or not (1 <= raw_pn <= 20):
+                raise ValueError(f"Invalid page_number: {raw_pn!r} (expected integer 1..20)")
+            page_num = raw_pn
         label = region["label"]
         if not isinstance(label, str) or label not in LAYOUT_LABELS:
             raise ValueError(f"Unknown layout label: {label!r}")
@@ -57,11 +99,19 @@ def _validate_regions_list(
         x0, y0, x1, y1 = box
         if not (0 <= x0 < x1 and 0 <= y0 < y1):
             raise ValueError("Invalid box bounds")
-        if width is not None and x1 > width:
+        eff_w, eff_h = (
+            page_dims[page_num]
+            if (page_num is not None and page_num in page_dims)
+            else (width, height)
+        )
+        if eff_w is not None and x1 > eff_w:
             raise ValueError("Box exceeds image width")
-        if height is not None and y1 > height:
+        if eff_h is not None and y1 > eff_h:
             raise ValueError("Box exceeds image height")
-        out.append({"label": label, "bbox": [x0, y0, x1, y1]})
+        entry: dict[str, Any] = {"label": label, "bbox": [x0, y0, x1, y1]}
+        if page_num is not None:
+            entry["page_number"] = page_num
+        out.append(entry)
     return out
 
 
@@ -69,8 +119,11 @@ def parse_layout_regions(
     text: str,
     width: int | None = None,
     height: int | None = None,
+    *,
+    allow_page_number: bool = False,
+    page_dimensions: Mapping[int | str, Sequence[int | float]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Strictly parse a JSON array of ``{"label": ..., "bbox": [x0, y0, x1, y1]}`` regions."""
+    """Strictly parse a JSON array of ``{"label": ..., "bbox": [x0, y0, x1, y1]}`` (plus ``page_number`` for multi-page) regions."""
     if not isinstance(text, str):
         raise ValueError("Layout answer must be a string")
     if len(text) > MAX_LAYOUT_CHARS:
@@ -85,7 +138,13 @@ def parse_layout_regions(
         return result
 
     value = json.loads(text, object_pairs_hook=_unique_object)
-    return _validate_regions_list(value, width=width, height=height)
+    return _validate_regions_list(
+        value,
+        width=width,
+        height=height,
+        allow_page_number=allow_page_number,
+        page_dimensions=page_dimensions,
+    )
 
 
 def bbox_iou(a: Sequence[float], b: Sequence[float]) -> float:
@@ -124,19 +183,39 @@ def score_layout(
     *,
     width: int | None = None,
     height: int | None = None,
+    page_dimensions: Mapping[int | str, Sequence[int | float]] | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Score a layout detection prediction against a reference region set.
+
+    Supports both single-page ``{"label", "bbox"}`` and multi-page ``{"page_number", "label", "bbox"}``
+    references (requiring exact ``page_number`` match for IoU pairing on multi-page documents).
 
     Returns ``(mean_f1, metrics)``. Raises ``ValueError`` if ``reference`` is malformed or empty.
     Unparseable ``prediction`` returns ``(0.0, {"valid_format": False, "mean_f1": 0.0, "exact_match": False})``.
     """
     if isinstance(reference, str):
-        targets = parse_layout_regions(reference, width=width, height=height)
-    elif isinstance(reference, Sequence):
-        targets = _validate_regions_list(
-            [dict(r) if isinstance(r, Mapping) else r for r in reference],
+        parsed_ref = json.loads(reference)
+        is_multipage = isinstance(parsed_ref, list) and any(
+            isinstance(r, Mapping) and "page_number" in r for r in parsed_ref
+        )
+        targets = parse_layout_regions(
+            reference,
             width=width,
             height=height,
+            allow_page_number=is_multipage,
+            page_dimensions=page_dimensions,
+        )
+    elif isinstance(reference, Sequence):
+        ref_list = [dict(r) if isinstance(r, Mapping) else r for r in reference]
+        is_multipage = any(
+            isinstance(r, Mapping) and "page_number" in r for r in ref_list
+        )
+        targets = _validate_regions_list(
+            ref_list,
+            width=width,
+            height=height,
+            allow_page_number=is_multipage,
+            page_dimensions=page_dimensions,
         )
     else:
         raise ValueError("Layout reference must be a JSON string or list of region dicts")
@@ -144,13 +223,24 @@ def score_layout(
         raise ValueError("Layout reference is empty")
 
     try:
-        predicted = parse_layout_regions(prediction, width=width, height=height)
+        predicted = parse_layout_regions(
+            prediction,
+            width=width,
+            height=height,
+            allow_page_number=is_multipage,
+            page_dimensions=page_dimensions,
+        )
     except (ValueError, TypeError, RecursionError):
         return 0.0, {"valid_format": False, "mean_f1": 0.0, "exact_match": False}
 
     overlaps = [
         [
-            bbox_iou(p["bbox"], t["bbox"]) if p["label"] == t["label"] else 0.0
+            bbox_iou(p["bbox"], t["bbox"])
+            if (
+                p["label"] == t["label"]
+                and (not is_multipage or p.get("page_number") == t.get("page_number"))
+            )
+            else 0.0
             for t in targets
         ]
         for p in predicted
@@ -158,9 +248,14 @@ def score_layout(
     matches = [matched_count(overlaps, threshold) for threshold in IOU_THRESHOLDS]
     denominator = len(predicted) + len(targets)
     reward = sum(2.0 * count / denominator for count in matches) / len(IOU_THRESHOLDS)
-    exact = sorted((r["label"], *r["bbox"]) for r in predicted) == sorted(
-        (r["label"], *r["bbox"]) for r in targets
-    )
+    if is_multipage:
+        exact = sorted(
+            (r["page_number"], r["label"], *r["bbox"]) for r in predicted
+        ) == sorted((r["page_number"], r["label"], *r["bbox"]) for r in targets)
+    else:
+        exact = sorted((r["label"], *r["bbox"]) for r in predicted) == sorted(
+            (r["label"], *r["bbox"]) for r in targets
+        )
     return reward, {
         "valid_format": True,
         "exact_match": exact,

@@ -455,11 +455,12 @@ def _extract_text_from_content(content: Any) -> str:
     return ""
 
 
-def _resolve_media_from_entries(
+def _resolve_all_media_from_entries(
     media_entries: Sequence[Mapping[str, Any]],
     *,
     allowed_roots: Sequence[Path] | None = None,
-) -> _ResolvedMedia | None:
+) -> list[_ResolvedMedia]:
+    resolved_list: list[_ResolvedMedia] = []
     for entry in media_entries:
         raw_path = entry.get("path")
         mime = str(entry.get("mime") or entry.get("mime_type") or "").strip()
@@ -472,28 +473,46 @@ def _resolve_media_from_entries(
                     or mimetypes.guess_type(p.name)[0]
                     or "application/octet-stream"
                 )
-                return _ResolvedMedia(
-                    filename=p.name,
-                    data=data,
-                    mime_type=resolved_mime,
+                resolved_list.append(
+                    _ResolvedMedia(
+                        filename=p.name,
+                        data=data,
+                        mime_type=resolved_mime,
+                    )
                 )
+                continue
         raw_bytes = entry.get("data")
         if isinstance(raw_bytes, (bytes, bytearray)):
             resolved_mime = mime or "application/octet-stream"
             filename = str(
                 entry.get("filename") or f"media{_guess_extension(resolved_mime)}"
             )
-            return _ResolvedMedia(
-                filename=filename,
-                data=bytes(raw_bytes),
-                mime_type=resolved_mime,
+            resolved_list.append(
+                _ResolvedMedia(
+                    filename=filename,
+                    data=bytes(raw_bytes),
+                    mime_type=resolved_mime,
+                )
             )
-    return None
+    return resolved_list
 
 
-def _resolve_media_from_content_parts(content: Any) -> _ResolvedMedia | None:
+def _resolve_media_from_entries(
+    media_entries: Sequence[Mapping[str, Any]],
+    *,
+    allowed_roots: Sequence[Path] | None = None,
+) -> _ResolvedMedia | None:
+    items = _resolve_all_media_from_entries(
+        media_entries, allowed_roots=allowed_roots
+    )
+    return items[0] if items else None
+
+
+def _resolve_all_media_from_content_parts(content: Any) -> list[_ResolvedMedia]:
     if not isinstance(content, Sequence) or isinstance(content, (str, bytes, bytearray)):
-        return None
+        return []
+    resolved_list: list[_ResolvedMedia] = []
+    page_idx = 0
     for part in content:
         if not isinstance(part, Mapping):
             continue
@@ -514,10 +533,15 @@ def _resolve_media_from_content_parts(content: Any) -> _ResolvedMedia | None:
                         raw = base64.b64decode(b64_data)
                     except ValueError:
                         continue
-                    return _ResolvedMedia(
-                        filename=f"media{_guess_extension(mime_type)}",
-                        data=raw,
-                        mime_type=mime_type,
+                    page_idx += 1
+                    ext = _guess_extension(mime_type)
+                    fname = f"page_{page_idx}{ext}" if page_idx > 1 else f"media{ext}"
+                    resolved_list.append(
+                        _ResolvedMedia(
+                            filename=fname,
+                            data=raw,
+                            mime_type=mime_type,
+                        )
                     )
         elif part_type == "input_audio":
             audio_obj = part.get("input_audio")
@@ -530,12 +554,19 @@ def _resolve_media_from_content_parts(content: Any) -> _ResolvedMedia | None:
                     except ValueError:
                         continue
                     mime_type = f"audio/{fmt}"
-                    return _ResolvedMedia(
-                        filename=f"media.{fmt}",
-                        data=raw,
-                        mime_type=mime_type,
+                    resolved_list.append(
+                        _ResolvedMedia(
+                            filename=f"media.{fmt}",
+                            data=raw,
+                            mime_type=mime_type,
+                        )
                     )
-    return None
+    return resolved_list
+
+
+def _resolve_media_from_content_parts(content: Any) -> _ResolvedMedia | None:
+    items = _resolve_all_media_from_content_parts(content)
+    return items[0] if items else None
 
 
 def _build_content_parts_from_media(
@@ -568,7 +599,16 @@ def _normalize_media_input(
     runtime: EnvironmentRuntime | None,
     media_input: Any,
     context: CallRunnerContext | None,
-) -> tuple[str, str | list[dict[str, Any]], str, list[dict[str, Any]], _ResolvedMedia | None]:
+) -> tuple[
+    str,
+    str | list[dict[str, Any]],
+    str,
+    list[dict[str, Any]],
+    _ResolvedMedia | None,
+    list[_ResolvedMedia],
+    _ResolvedMedia | None,
+    bool,
+]:
     raw_mi = media_input
     if raw_mi is None and runtime is not None and isinstance(runtime.metadata, Mapping):
         raw_mi = runtime.metadata.get("media_input")
@@ -591,11 +631,14 @@ def _normalize_media_input(
     content: Any = None
     transcript_text = ""
     media_entries: list[dict[str, Any]] = []
+    media_pdf_path = ""
+    accepts_pdf = False
 
     if isinstance(raw_mi, MediaInput):
         content = raw_mi.content
         transcript_text = raw_mi.transcript_text
         media_entries = [dict(item) for item in raw_mi.media]
+        media_pdf_path = str(raw_mi.pdf_path or "").strip()
     elif isinstance(raw_mi, Mapping):
         content = raw_mi.get("content")
         transcript_text = str(raw_mi.get("transcript_text") or "")
@@ -606,6 +649,16 @@ def _normalize_media_input(
             raw_media, (str, bytes, bytearray)
         ):
             media_entries = [dict(m) for m in raw_media if isinstance(m, Mapping)]
+        raw_pdf = raw_mi.get("media_pdf_path")
+        if isinstance(raw_pdf, str) and raw_pdf.strip():
+            media_pdf_path = raw_pdf.strip()
+        raw_cfg = raw_mi.get("media_input")
+        if isinstance(raw_cfg, Mapping):
+            if raw_cfg.get("accepts_pdf") is True:
+                accepts_pdf = True
+            elif isinstance(raw_cfg.get("accepted_mimes"), Sequence):
+                lowered = {str(v).strip().lower() for v in raw_cfg["accepted_mimes"]}
+                accepts_pdf = "application/pdf" in lowered or "pdf" in lowered
 
     prompt = _extract_text_from_content(content)
     if not prompt:
@@ -639,11 +692,55 @@ def _normalize_media_input(
         if isinstance(raw_path, (str, Path)) and str(raw_path).strip():
             _validate_media_path(raw_path, allowed_roots=effective_allowed_roots)
 
-    primary_media = _resolve_media_from_entries(
+    all_media = _resolve_all_media_from_entries(
         media_entries, allowed_roots=effective_allowed_roots
     )
-    if primary_media is None:
-        primary_media = _resolve_media_from_content_parts(content)
+    if not all_media:
+        all_media = _resolve_all_media_from_content_parts(content)
+    primary_media = all_media[0] if all_media else None
+
+    pdf_media: _ResolvedMedia | None = None
+    if media_pdf_path:
+        pdf_p = _validate_media_path(
+            media_pdf_path, allowed_roots=effective_allowed_roots
+        )
+        if pdf_p.is_file() and pdf_p.suffix.lower() == ".pdf":
+            pdf_raw = pdf_p.read_bytes()
+            if pdf_raw.startswith(b"%PDF-"):
+                pdf_media = _ResolvedMedia(
+                    filename=pdf_p.name,
+                    data=pdf_raw,
+                    mime_type="application/pdf",
+                )
+    if runtime is not None and isinstance(runtime.metadata, Mapping):
+        rt_cfg = runtime.metadata.get("media_input_config") or (
+            runtime.metadata.get("media_input", {}).get("media_input")
+            if isinstance(runtime.metadata.get("media_input"), Mapping)
+            else None
+        )
+        if isinstance(rt_cfg, Mapping):
+            if rt_cfg.get("accepts_pdf") is True:
+                accepts_pdf = True
+            elif isinstance(rt_cfg.get("accepted_mimes"), Sequence):
+                lowered = {str(v).strip().lower() for v in rt_cfg["accepted_mimes"]}
+                if "application/pdf" in lowered or "pdf" in lowered:
+                    accepts_pdf = True
+    if not accepts_pdf:
+        env_mi = (os.environ.get("ALK_MEDIA_INPUT_JSON") or "").strip()
+        if env_mi:
+            try:
+                parsed_env_mi = json.loads(env_mi)
+            except ValueError:
+                parsed_env_mi = None
+            if isinstance(parsed_env_mi, Mapping):
+                if parsed_env_mi.get("accepts_pdf") is True:
+                    accepts_pdf = True
+                elif isinstance(parsed_env_mi.get("accepted_mimes"), Sequence):
+                    lowered = {
+                        str(v).strip().lower() for v in parsed_env_mi["accepted_mimes"]
+                    }
+                    if "application/pdf" in lowered or "pdf" in lowered:
+                        accepts_pdf = True
 
     if isinstance(content, list):
         user_content: str | list[dict[str, Any]] = content
@@ -662,7 +759,16 @@ def _normalize_media_input(
         else:
             transcript_text = prompt
 
-    return prompt, user_content, transcript_text, media_entries, primary_media
+    return (
+        prompt,
+        user_content,
+        transcript_text,
+        media_entries,
+        primary_media,
+        all_media,
+        pdf_media,
+        accepts_pdf,
+    )
 
 
 def _extract_text_from_message_obj(msg: Any) -> str:
@@ -963,12 +1069,20 @@ class ContainerAgentCallRunner:
         user_content: str | list[dict[str, Any]],
         media_entries: list[dict[str, Any]],
         primary_media: _ResolvedMedia | None,
+        all_media: Sequence[_ResolvedMedia] = (),
+        pdf_media: _ResolvedMedia | None = None,
+        accepts_pdf: bool = False,
     ) -> tuple[str, str, dict[str, str], dict[str, Any]]:
         url = self._endpoint_url()
         method = self._contract.method
         protocol = self._contract.protocol
         request_kwargs: dict[str, Any] = {}
         bound_token = self._token_for_url(url)
+        resolved_pages = (
+            list(all_media)
+            if all_media
+            else ([primary_media] if primary_media is not None else [])
+        )
 
         if protocol == "http_alk_invoke":
             headers = _build_request_headers(
@@ -977,6 +1091,10 @@ class ContainerAgentCallRunner:
             metadata: dict[str, Any] = {"scenario_key": scenario_key}
             if media_entries:
                 metadata["media"] = media_entries
+                if len(media_entries) > 1:
+                    metadata["media_paths"] = [
+                        str(e["path"]) for e in media_entries if e.get("path")
+                    ]
             request_kwargs["json"] = {
                 "thread_id": thread_id,
                 "messages": [{"role": "user", "content": user_content}],
@@ -989,7 +1107,21 @@ class ContainerAgentCallRunner:
                 strip_content_type=True,
             )
             field_name = self._contract.effective_field_name
-            if primary_media is not None:
+            # F4: Deliver multi-page PDF (when agent opts in) or ALL N page files via multipart.
+            if len(resolved_pages) > 1 and pdf_media is not None and accepts_pdf:
+                request_kwargs["files"] = {
+                    field_name: (
+                        pdf_media.filename,
+                        pdf_media.data,
+                        pdf_media.mime_type,
+                    )
+                }
+            elif len(resolved_pages) > 1:
+                request_kwargs["files"] = [
+                    (field_name, (m.filename, m.data, m.mime_type))
+                    for m in resolved_pages
+                ]
+            elif primary_media is not None:
                 request_kwargs["files"] = {
                     field_name: (
                         primary_media.filename,
@@ -997,23 +1129,51 @@ class ContainerAgentCallRunner:
                         primary_media.mime_type,
                     )
                 }
+            data_fields: dict[str, str] = {}
             if prompt:
-                request_kwargs["data"] = {"prompt": prompt}
-            elif primary_media is None:
-                request_kwargs["data"] = {"prompt": ""}
+                data_fields["prompt"] = prompt
+            elif primary_media is None and not resolved_pages:
+                data_fields["prompt"] = ""
+            if len(resolved_pages) > 1:
+                data_fields["page_count"] = str(len(resolved_pages))
+            if data_fields:
+                request_kwargs["data"] = data_fields
         else:  # http_json
             headers = _build_request_headers(
                 self._contract, bound_token
             )
             field_name = self._contract.effective_field_name
             body: dict[str, Any] = {}
-            if primary_media is not None:
+            if len(resolved_pages) > 1 and pdf_media is not None and accepts_pdf:
+                encoded_pdf = base64.b64encode(pdf_media.data).decode("ascii")
+                body[field_name] = (
+                    f"data:{pdf_media.mime_type};base64,{encoded_pdf}"
+                    if field_name == "image_url"
+                    else encoded_pdf
+                )
+                body["mime_type"] = pdf_media.mime_type
+            elif primary_media is not None:
                 encoded = base64.b64encode(primary_media.data).decode("ascii")
                 if field_name == "image_url":
                     body[field_name] = f"data:{primary_media.mime_type};base64,{encoded}"
                 else:
                     body[field_name] = encoded
                 body["mime_type"] = primary_media.mime_type
+            if len(resolved_pages) > 1:
+                body["page_count"] = len(resolved_pages)
+                body["media_pages"] = [
+                    {
+                        "page_number": idx + 1,
+                        "filename": m.filename,
+                        "mime_type": m.mime_type,
+                        "data": base64.b64encode(m.data).decode("ascii"),
+                        "image_url": (
+                            f"data:{m.mime_type};base64,"
+                            f"{base64.b64encode(m.data).decode('ascii')}"
+                        ),
+                    }
+                    for idx, m in enumerate(resolved_pages)
+                ]
             if prompt:
                 body["prompt"] = prompt
             request_kwargs["json"] = body
@@ -1035,9 +1195,16 @@ class ContainerAgentCallRunner:
             f"{scenario_key}-{uuid.uuid4().hex[:8]}"
         )
 
-        prompt, user_content, user_transcript_text, media_entries, primary_media = (
-            _normalize_media_input(scenario, runtime, media_input, self._context)
-        )
+        (
+            prompt,
+            user_content,
+            user_transcript_text,
+            media_entries,
+            primary_media,
+            all_media,
+            pdf_media,
+            accepts_pdf,
+        ) = _normalize_media_input(scenario, runtime, media_input, self._context)
         method, url, headers, request_kwargs = self._build_request(
             scenario_key=scenario_key,
             thread_id=thread_id,
@@ -1045,6 +1212,9 @@ class ContainerAgentCallRunner:
             user_content=user_content,
             media_entries=media_entries,
             primary_media=primary_media,
+            all_media=all_media,
+            pdf_media=pdf_media,
+            accepts_pdf=accepts_pdf,
         )
 
         client = self._get_client()

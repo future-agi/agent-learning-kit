@@ -1281,12 +1281,18 @@ def layout_detection_verifier(record: PredictionRecord) -> Decision:
         width, height = orig_w, orig_h
     elif record.image_size is not None:
         width, height = int(record.image_size[0]), int(record.image_size[1])
+    page_dimensions = (
+        record.metadata.get("page_dimensions")
+        if isinstance(record.metadata.get("page_dimensions"), Mapping)
+        else None
+    )
     try:
         reward, metrics = score_layout(
             str(record.answer or ""),
             record.reference,
             width=width,
             height=height,
+            page_dimensions=page_dimensions,
         )
     except (ValueError, TypeError):
         return Decision(

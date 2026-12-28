@@ -227,7 +227,56 @@ def _extract_utterance(new_message: dict[str, Any], messages: list[Any]) -> str:
     return ""
 
 
+def _has_private_segment(parts: tuple[str, ...]) -> bool:
+    """Return True if ``parts`` contains a ``private`` directory outside macOS ``/private/{var,tmp}``."""
+    start = (
+        3
+        if sys.platform == "darwin"
+        and len(parts) >= 3
+        and parts[0] == "/"
+        and parts[1].lower() == "private"
+        and parts[2].lower() in ("var", "tmp")
+        else 0
+    )
+    return any(part.lower() == "private" for part in parts[start:])
+
+
+def _allowed_media_roots() -> tuple[Path, ...]:
+    raw = os.environ.get("ALK_MEDIA_ALLOWED_ROOT") or os.environ.get("ALK_INPUTS_ROOT") or ""
+    roots: list[Path] = []
+    for chunk in raw.split(os.pathsep):
+        cleaned = chunk.strip()
+        if cleaned:
+            roots.append(Path(cleaned).resolve())
+    return tuple(roots)
+
+
+def _validate_media_path(raw_path: str) -> str:
+    """Enforce media_path containment (reject traversal, symlinks, private/, and out-of-root paths)."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return ""
+    if "\x00" in cleaned:
+        raise ValueError(f"unsafe media_path containing NUL byte: {raw_path!r}")
+    raw_segments = [seg for seg in re.split(r"[/\\]+", cleaned) if seg]
+    if ".." in raw_segments:
+        raise ValueError(f"unsafe media_path traversal rejected: {raw_path!r}")
+    p = Path(cleaned)
+    if ".." in p.parts or _has_private_segment(p.parts):
+        raise ValueError(f"unsafe media_path rejected: {raw_path!r}")
+    if p.is_symlink():
+        raise ValueError(f"unsafe media_path symlink rejected: {raw_path!r}")
+    resolved = p.resolve()
+    if _has_private_segment(resolved.parts):
+        raise ValueError(f"unsafe media_path under private/ rejected: {raw_path!r}")
+    allowed_roots = _allowed_media_roots()
+    if allowed_roots and not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(f"unsafe media_path outside allowed input root: {raw_path!r}")
+    return cleaned
+
+
 def _media_input_accepts_pdf(payload: dict[str, Any]) -> bool:
+    """Return True iff explicit ``media_input`` config declares PDF acceptance (F10)."""
     sources: list[Any] = []
     env_json = (os.environ.get("ALK_MEDIA_INPUT_JSON") or "").strip()
     if env_json:
@@ -236,20 +285,18 @@ def _media_input_accepts_pdf(payload: dict[str, Any]) -> bool:
         except ValueError:
             pass
     metadata = payload.get("metadata")
-    if isinstance(metadata, dict):
-        sources.append(metadata.get("media_input"))
-        sources.append(metadata)
+    if isinstance(metadata, dict) and isinstance(metadata.get("media_input"), dict):
+        sources.append(metadata["media_input"])
     for src in sources:
         if not isinstance(src, dict):
             continue
         if src.get("accepts_pdf") is True:
             return True
-        for list_key in ("accepted_mimes", "accepts", "formats"):
-            vals = src.get(list_key)
-            if isinstance(vals, (list, tuple, set)):
-                lowered = {str(v).strip().lower() for v in vals}
-                if "application/pdf" in lowered or "pdf" in lowered:
-                    return True
+        vals = src.get("accepted_mimes")
+        if isinstance(vals, (list, tuple, set)):
+            lowered = {str(v).strip().lower() for v in vals}
+            if "application/pdf" in lowered or "pdf" in lowered:
+                return True
     return False
 
 
@@ -259,30 +306,37 @@ def _extract_media(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]], 
         return "", [], [], ""
     raw_media = metadata.get("media")
     if isinstance(raw_media, dict):
-        entries = [dict(raw_media)]
+        raw_entries = [dict(raw_media)]
     elif isinstance(raw_media, (list, tuple)):
-        entries = [dict(item) for item in raw_media if isinstance(item, dict)]
+        raw_entries = [dict(item) for item in raw_media if isinstance(item, dict)]
     else:
-        entries = []
+        raw_entries = []
+    entries: list[dict[str, Any]] = []
     media_paths: list[str] = []
     seen: set[str] = set()
-    for entry in entries:
+    for entry in raw_entries:
         path = entry.get("path")
         if isinstance(path, str) and path.strip():
-            cleaned = path.strip()
-            if cleaned not in seen:
-                seen.add(cleaned)
-                media_paths.append(cleaned)
+            norm = _validate_media_path(path)
+            entry = {**entry, "path": norm}
+            if norm not in seen:
+                seen.add(norm)
+                media_paths.append(norm)
+        entries.append(entry)
     raw_paths = metadata.get("media_paths")
     if isinstance(raw_paths, (list, tuple)):
         for rp in raw_paths:
             if isinstance(rp, str) and rp.strip():
-                cleaned = rp.strip()
-                if cleaned not in seen:
-                    seen.add(cleaned)
-                    media_paths.append(cleaned)
+                norm = _validate_media_path(rp)
+                if norm not in seen:
+                    seen.add(norm)
+                    media_paths.append(norm)
     raw_pdf = metadata.get("media_pdf_path")
-    pdf_path = raw_pdf.strip() if isinstance(raw_pdf, str) and raw_pdf.strip() else ""
+    pdf_path = (
+        _validate_media_path(raw_pdf)
+        if isinstance(raw_pdf, str) and raw_pdf.strip()
+        else ""
+    )
     first_path = media_paths[0] if media_paths else ""
     effective_path = (
         pdf_path if (pdf_path and _media_input_accepts_pdf(payload)) else first_path

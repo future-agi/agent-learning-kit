@@ -286,13 +286,16 @@ def test_three_page_invoice_degrades_all_pages_builds_pdf_and_merges_gt(
     assert "grand_total" in res.ground_truth["occluded_fields"]
     assert res.verifier_id == "document_fields_with_damage.v1"
 
-    # Page text contains all 3 pages separated with "--- Page N ---".
+    # F5: Page text joins all 3 pages in natural reading order with plain "\n\n" (no synthetic markers).
     page_text = res.ground_truth["page_text"]
     assert "TAX INVOICE PAGE 1" in page_text
     assert "Line Items Continued" in page_text
     assert "Tax Summary & Totals" in page_text
-    assert "--- Page 2 ---" in page_text
-    assert "--- Page 3 ---" in page_text
+    assert "--- Page" not in page_text
+    assert (
+        page_text
+        == "TAX INVOICE PAGE 1\n\nLine Items Continued\n\nTax Summary & Totals"
+    )
 
     # Damage record for targeted redaction is tagged with page_number == 3 only.
     assert res.ground_truth["damage_records"]
@@ -322,7 +325,9 @@ def test_real_chromium_multipage_invoice_gst_tally_end_to_end() -> None:
     assert len(
         {hashlib.sha256(p["media_bytes"]).hexdigest() for p in res.media_pages}
     ) == len(res.media_pages)
-    assert "--- Page 2 ---" in res.ground_truth["page_text"]
+    # F5: Natural reading order with plain "\n\n" (no synthetic "--- Page N ---" markers).
+    assert "--- Page" not in res.ground_truth["page_text"]
+    assert "\n\n" in res.ground_truth["page_text"]
 
 
 def test_workspace_seal_runner_and_corpus_episode_multipage_contract(
@@ -653,3 +658,874 @@ def test_callback_and_subprocess_adapters_multipage_and_pdf_opt_in(
     }
     eff_pdf, _, _, _ = subprocess_http_adapter._extract_media(pdf_sub_payload)
     assert eff_pdf == str(pdf)
+
+
+# =============================================================================
+# Opus Forensic Audit Regression Tests (F1–F14, F16)
+# =============================================================================
+
+
+def _patch_three_page_doc(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    split: str = "train",
+    packet: RenderedDocumentPacket | None = None,
+) -> RenderedDocumentPacket:
+    real_tmpl = doc_factory.build_document_template(
+        family="invoice",
+        template_variant="invoice_gst_tally",
+        split=split,
+        seed=42,
+    )
+    pkt = packet or _make_three_page_packet(font_paths=real_tmpl.font_paths)
+    fake_tmpl = RenderedTemplateSpec(
+        family="invoice",
+        variant="invoice_gst_tally",
+        split=split,
+        difficulty="medium",
+        language="en",
+        script="Latn",
+        width=600,
+        height=800,
+        html="<html><body>3-page invoice</body></html>",
+        data={"is_multipage": True, "page_count": len(pkt.pages)},
+        font_paths=real_tmpl.font_paths,
+    )
+    monkeypatch.setattr(doc_factory, "build_document_template", lambda **_kw: fake_tmpl)
+    monkeypatch.setattr(
+        doc_factory, "render_multipage_document", lambda *_a, **_kw: pkt
+    )
+    return pkt
+
+
+def test_f1_f14_multipage_layout_grading_and_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.harness.corpora.layout import score_layout
+    from fi.alk.harness.materialized_runner import grade_materialized_response
+
+    _patch_three_page_doc(monkeypatch, split="train")
+
+    # Multi-page layout materialization + prompt (F1 + F14)
+    res_layout = doc_factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "task_family": "layout",
+            "perturb_profile": "office_scan",
+        },
+        seed=42,
+        split="train",
+    )
+    assert res_layout.quality["passed"] is True, res_layout.quality
+    assert res_layout.verifier_id == "layout_detection.v1"
+    assert '"page_number"' in res_layout.prompt
+    assert "3 invoice pages" in res_layout.prompt
+    assert res_layout.metadata["page_dimensions"] == {
+        "1": [600, 800],
+        "2": [600, 800],
+        "3": [600, 800],
+    }
+
+    gt_regions = res_layout.ground_truth["layout_regions"]
+    assert {r["page_number"] for r in gt_regions} == {1, 2, 3}
+
+    # Exact prediction grades 1.0 / passed via grade_materialized_response.
+    sc_doc = {
+        "key": "mp_layout",
+        "verifier_id": "layout_detection.v1",
+        "metadata": res_layout.metadata,
+    }
+    grade_ok = grade_materialized_response(
+        sc_doc, res_layout.ground_truth, answer=json.dumps(gt_regions)
+    )
+    assert grade_ok.passed is True
+    assert grade_ok.score == pytest.approx(1.0)
+
+    # Wrong page_number on every region MUST NOT match (score == 0.0)!
+    wrong_page_pred = [
+        {**r, "page_number": (r["page_number"] % 3) + 1} for r in gt_regions
+    ]
+    grade_wrong_page = grade_materialized_response(
+        sc_doc, res_layout.ground_truth, answer=json.dumps(wrong_page_pred)
+    )
+    assert grade_wrong_page.passed is False
+    assert grade_wrong_page.score == pytest.approx(0.0)
+
+    # Out-of-bounds bbox for per-page dimensions is rejected.
+    oob_pred = [{"page_number": 2, "label": "table", "bbox": [0, 0, 999, 999]}]
+    oob_score, oob_meta = score_layout(
+        json.dumps(oob_pred),
+        gt_regions,
+        page_dimensions={1: (600, 800), 2: (600, 800), 3: (600, 800)},
+    )
+    assert oob_score == 0.0
+    assert oob_meta["valid_format"] is False
+
+    # Single-page layout STILL rejects unexpected "page_number" key (100% backward compat).
+    single_ref = [{"label": "title", "bbox": [40.0, 20.0, 300.0, 44.0]}]
+    single_with_page = [
+        {"page_number": 1, "label": "title", "bbox": [40.0, 20.0, 300.0, 44.0]}
+    ]
+    single_score, single_meta = score_layout(
+        json.dumps(single_with_page), single_ref, width=600, height=800
+    )
+    assert single_score == 0.0
+    assert single_meta["valid_format"] is False
+
+    # Multi-page fields prompt says "these 3 invoice pages" (not "this image").
+    res_fields = doc_factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "task_family": "fields",
+            "perturb_profile": "office_scan",
+        },
+        seed=42,
+        split="train",
+    )
+    assert "3 invoice pages" in res_fields.prompt
+    assert "this image" not in res_fields.prompt
+
+
+def test_f2_carried_forward_field_overwrite_single_owning_page_and_gt_preservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_three_page_doc(monkeypatch, split="train")
+
+    res = doc_factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "perturb_profile": "office_scan",
+            "mutations": [
+                {
+                    "op": "handwritten_overwrite",
+                    "target_field": "invoice_number",
+                    "new_value": "INV-MP-2026-999-REV",
+                }
+            ],
+        },
+        seed=42,
+        split="train",
+    )
+    assert res.quality["passed"] is True, res.quality
+    # Overwrite MUST hit ONLY ONE authoritative owning page (page 1), never page 2!
+    damage = res.ground_truth["damage_records"]
+    overwrite_recs = [rec for rec in damage if rec.get("op") == "handwritten_overwrite"]
+    assert len(overwrite_recs) == 1
+    assert overwrite_recs[0]["page_number"] == 1
+    # Merged GT MUST preserve the overwritten value (NOT clobbered by page 2's repeated header)!
+    assert res.ground_truth["fields"]["invoice_number"] == "INV-MP-2026-999-REV"
+    inv_meta = res.ground_truth["field_metadata"]["invoice_number"]
+    assert inv_meta.get("was_overwritten") is True
+    assert inv_meta.get("corrected_value") == "INV-MP-2026-999-REV"
+    assert inv_meta.get("page_number") == 1
+
+
+def test_f3_f9_f16_pdf_determinism_1_5s_digest_and_tamper_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from fi.alk.synth.materialize import compute_materialization_digest
+
+    _patch_three_page_doc(monkeypatch, split="train")
+    spec = {
+        "family": "invoice",
+        "template_variant": "invoice_gst_tally",
+        "perturb_profile": "office_scan",
+    }
+    res1 = doc_factory.materialize_document(spec, seed=42, split="train")
+    time.sleep(1.5)
+    res2 = doc_factory.materialize_document(spec, seed=42, split="train")
+
+    assert res1.pdf_bytes is not None and res2.pdf_bytes is not None
+    assert res1.pdf_bytes == res2.pdf_bytes
+    assert (
+        hashlib.sha256(res1.pdf_bytes).hexdigest()
+        == hashlib.sha256(res2.pdf_bytes).hexdigest()
+    )
+    assert res1.digest == res2.digest
+    assert res1.metadata["pdf_sha256"] == (
+        f"sha256:{hashlib.sha256(res1.pdf_bytes).hexdigest()}"
+    )
+
+    # Digest MUST change if pdf_bytes changes (F3).
+    d_a = compute_materialization_digest(
+        media_kind="image",
+        media_mime="image/png",
+        media_bytes=res1.media_bytes,
+        sample_rate=None,
+        ground_truth=res1.ground_truth,
+        prompt=res1.prompt,
+        verifier_id=res1.verifier_id,
+        media_pages=res1.media_pages,
+        pdf_bytes=b"%PDF-1.4\na",
+    )
+    d_b = compute_materialization_digest(
+        media_kind="image",
+        media_mime="image/png",
+        media_bytes=res1.media_bytes,
+        sample_rate=None,
+        ground_truth=res1.ground_truth,
+        prompt=res1.prompt,
+        verifier_id=res1.verifier_id,
+        media_pages=res1.media_pages,
+        pdf_bytes=b"%PDF-1.4\nb",
+    )
+    assert d_a != d_b
+
+    # F9: Seal and staging MUST reject non-.pdf pdf_path, non-%PDF- bytes, and tampered pdf_sha256.
+    bundle = tmp_path / "bundle_pdf"
+    sc_dir = bundle / "scenarios" / "doc_pdf"
+    sc_dir.mkdir(parents=True)
+    p1 = _make_distinct_page_png((10, 20, 30), 100)
+    (sc_dir / "media.png").write_bytes(p1)
+    (sc_dir / "page_1.png").write_bytes(p1)
+    (sc_dir / "page_2.png").write_bytes(p1)
+    (sc_dir / "scenario.json").write_text("{}", encoding="utf-8")
+    (sc_dir / "bad.pdf").write_bytes(b"NOT_A_PDF_HEADER")
+    (sc_dir / "good.pdf").write_bytes(res1.pdf_bytes)
+    p1_id = f"sha256:{hashlib.sha256(p1).hexdigest()}"
+    base_doc: dict[str, Any] = {
+        "key": "doc_pdf",
+        "scenario_key": "doc_pdf",
+        "media_kind": "image",
+        "media_mime": "image/png",
+        "media_path": "scenarios/doc_pdf/media.png",
+        "media_artifact_id": p1_id,
+        "media_pages": [
+            {
+                "page_number": 1,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_pdf/page_1.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+            {
+                "page_number": 2,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_pdf/page_2.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+        ],
+    }
+
+    # Non-.pdf pdf_path (e.g. scenario.json) rejected by seal & staging.
+    non_pdf_doc = {
+        **base_doc,
+        "metadata": {"pdf_path": "scenarios/doc_pdf/scenario.json"},
+    }
+    with pytest.raises(ReleaseError):
+        mat_mod._verify_media_pages_and_pdf(bundle, non_pdf_doc, "doc_pdf")
+    with pytest.raises(ValueError, match="\\.pdf"):
+        stage_scenario_media(
+            bundle, tmp_path / "w1", "doc_pdf", scenario_doc=non_pdf_doc
+        )
+
+    # Non-%PDF- magic bytes rejected by seal & staging.
+    bad_magic_doc = {**base_doc, "metadata": {"pdf_path": "scenarios/doc_pdf/bad.pdf"}}
+    with pytest.raises(ReleaseError):
+        mat_mod._verify_media_pages_and_pdf(bundle, bad_magic_doc, "doc_pdf")
+    with pytest.raises(ValueError, match="%PDF-"):
+        stage_scenario_media(
+            bundle, tmp_path / "w2", "doc_pdf", scenario_doc=bad_magic_doc
+        )
+
+    # Tampered pdf_sha256 rejected by seal & staging.
+    tampered_pdf_doc = {
+        **base_doc,
+        "metadata": {
+            "pdf_path": "scenarios/doc_pdf/good.pdf",
+            "pdf_sha256": "sha256:" + "f" * 64,
+        },
+    }
+    with pytest.raises(ReleaseError) as pdf_exc:
+        mat_mod._verify_media_pages_and_pdf(bundle, tampered_pdf_doc, "doc_pdf")
+    assert pdf_exc.value.code == "design_media_digest_mismatch"
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        stage_scenario_media(
+            bundle, tmp_path / "w3", "doc_pdf", scenario_doc=tampered_pdf_doc
+        )
+
+    # Empty media_pages[].media_path raises ValueError in stage_scenario_media.
+    empty_page_doc = {
+        **base_doc,
+        "media_pages": [
+            {
+                "page_number": 1,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_pdf/page_1.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+            {
+                "page_number": 2,
+                "media_artifact_id": p1_id,
+                "media_path": "",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+        ],
+    }
+    with pytest.raises(ValueError, match="missing media_path"):
+        stage_scenario_media(
+            bundle, tmp_path / "w4", "doc_pdf", scenario_doc=empty_page_doc
+        )
+
+
+def test_f4_container_agent_call_runner_multipage_multipart_and_json() -> None:
+    from fi.alk.harness.container_agent_call_runner import (
+        ContainerAgentCallRunner,
+        _ResolvedMedia,
+    )
+
+    pages = [
+        _ResolvedMedia(filename="page_1.png", data=b"\x89PNG-1", mime_type="image/png"),
+        _ResolvedMedia(filename="page_2.png", data=b"\x89PNG-2", mime_type="image/png"),
+        _ResolvedMedia(filename="page_3.png", data=b"\x89PNG-3", mime_type="image/png"),
+    ]
+    pdf = _ResolvedMedia(
+        filename="document.pdf", data=b"%PDF-1.4\n%%EOF\n", mime_type="application/pdf"
+    )
+
+    # 1. http_multipart default sends ALL 3 pages + page_count="3".
+    runner_mp = ContainerAgentCallRunner(
+        "http://127.0.0.1:8080",
+        contract={
+            "protocol": "http_multipart",
+            "path": "/extract",
+            "field_name": "file",
+        },
+    )
+    _, _, _, kwargs_mp = runner_mp._build_request(
+        scenario_key="doc3",
+        thread_id="t1",
+        prompt="Extract fields",
+        user_content="Extract fields",
+        media_entries=[],
+        primary_media=pages[0],
+        all_media=pages,
+        pdf_media=pdf,
+        accepts_pdf=False,
+    )
+    assert isinstance(kwargs_mp["files"], list)
+    assert len(kwargs_mp["files"]) == 3
+    assert [f[1][0] for f in kwargs_mp["files"]] == [
+        "page_1.png",
+        "page_2.png",
+        "page_3.png",
+    ]
+    assert kwargs_mp["data"]["page_count"] == "3"
+
+    # 2. http_multipart with accepts_pdf=True sends document.pdf.
+    _, _, _, kwargs_mp_pdf = runner_mp._build_request(
+        scenario_key="doc3",
+        thread_id="t1",
+        prompt="Extract fields",
+        user_content="Extract fields",
+        media_entries=[],
+        primary_media=pages[0],
+        all_media=pages,
+        pdf_media=pdf,
+        accepts_pdf=True,
+    )
+    assert isinstance(kwargs_mp_pdf["files"], dict)
+    assert kwargs_mp_pdf["files"]["file"][0] == "document.pdf"
+    assert kwargs_mp_pdf["files"]["file"][2] == "application/pdf"
+
+    # 3. http_json sends page_count == 3 and all 3 base64 pages in media_pages.
+    runner_json = ContainerAgentCallRunner(
+        "http://127.0.0.1:8080",
+        contract={
+            "protocol": "http_json",
+            "path": "/extract",
+            "field_name": "image_url",
+        },
+    )
+    _, _, _, kwargs_json = runner_json._build_request(
+        scenario_key="doc3",
+        thread_id="t1",
+        prompt="Extract fields",
+        user_content="Extract fields",
+        media_entries=[],
+        primary_media=pages[0],
+        all_media=pages,
+        pdf_media=pdf,
+        accepts_pdf=False,
+    )
+    body = kwargs_json["json"]
+    assert body["page_count"] == 3
+    assert len(body["media_pages"]) == 3
+    assert [p["page_number"] for p in body["media_pages"]] == [1, 2, 3]
+    assert [p["filename"] for p in body["media_pages"]] == [
+        "page_1.png",
+        "page_2.png",
+        "page_3.png",
+    ]
+
+
+def test_f5_multipage_page_ocr_grades_verbatim_without_page_markers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.harness.materialized_runner import grade_materialized_response
+
+    _patch_three_page_doc(monkeypatch, split="train")
+    res = doc_factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "task_family": "page_ocr",
+            "perturb_profile": "office_scan",
+        },
+        seed=42,
+        split="train",
+    )
+    assert res.quality["passed"] is True, res.quality
+    assert res.verifier_id == "ocr_cer.v1"
+    assert "all 3 invoice document pages in reading order" in res.prompt
+    assert "--- Page" not in res.ground_truth["page_text"]
+
+    # Natural verbatim transcription WITHOUT synthetic "--- Page N ---" markers grades 1.0!
+    natural_transcript = (
+        "TAX INVOICE PAGE 1\n\nLine Items Continued\n\nTax Summary & Totals"
+    )
+    grade = grade_materialized_response(
+        {"key": "mp_ocr", "verifier_id": "ocr_cer.v1", "metadata": res.metadata},
+        res.ground_truth,
+        answer=natural_transcript,
+    )
+    assert grade.passed is True
+    assert grade.score == pytest.approx(1.0)
+
+
+def test_f6_page_targeted_mutation_strips_routing_keys_and_rejects_bad_int(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_three_page_doc(monkeypatch, split="train")
+
+    # Explicit page_number=2 routing key is stripped before reaching damage operator.
+    res = doc_factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "perturb_profile": "office_scan",
+            "mutations": [{"op": "black_redaction", "page_number": 2}],
+        },
+        seed=42,
+        split="train",
+    )
+    assert res.quality["passed"] is True, res.quality
+    assert res.ground_truth["damage_records"]
+    assert all(rec["page_number"] == 2 for rec in res.ground_truth["damage_records"])
+
+    # Non-int page_number raises clear ValueError.
+    with pytest.raises(ValueError, match="page_number"):
+        doc_factory.materialize_document(
+            {
+                "family": "invoice",
+                "template_variant": "invoice_gst_tally",
+                "perturb_profile": "office_scan",
+                "mutations": [{"op": "black_redaction", "page_number": "two"}],
+            },
+            seed=42,
+            split="train",
+        )
+
+
+def test_f7_media_pages_strict_mime_kind_unique_page_and_sha256_validation(
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "bundle_f7"
+    sc_dir = bundle / "scenarios" / "doc_f7"
+    sc_dir.mkdir(parents=True)
+    p1 = _make_distinct_page_png((10, 20, 30), 100)
+    (sc_dir / "media.png").write_bytes(p1)
+    (sc_dir / "page_1.png").write_bytes(p1)
+    (sc_dir / "page_2.png").write_bytes(p1)
+    p1_id = f"sha256:{hashlib.sha256(p1).hexdigest()}"
+    base = {
+        "key": "doc_f7",
+        "scenario_key": "doc_f7",
+        "media_kind": "image",
+        "media_mime": "image/png",
+        "media_path": "scenarios/doc_f7/media.png",
+        "media_artifact_id": p1_id,
+    }
+
+    bad_cases = [
+        # Uppercase MIME
+        [
+            {
+                "page_number": 1,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_f7/page_1.png",
+                "media_mime": "IMAGE/PNG",
+                "media_kind": "image",
+            }
+        ],
+        # Non-canonical image/jpg
+        [
+            {
+                "page_number": 1,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_f7/page_1.png",
+                "media_mime": "image/jpg",
+                "media_kind": "image",
+            }
+        ],
+        # Wrong media_kind
+        [
+            {
+                "page_number": 1,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_f7/page_1.png",
+                "media_mime": "image/png",
+                "media_kind": "document",
+            }
+        ],
+        # page_number > 20
+        [
+            {
+                "page_number": 25,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_f7/page_1.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            }
+        ],
+        # Duplicate page_number
+        [
+            {
+                "page_number": 1,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_f7/page_1.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+            {
+                "page_number": 1,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_f7/page_2.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+        ],
+        # Malformed sha256 artifact id
+        [
+            {
+                "page_number": 1,
+                "media_artifact_id": "sha256:not-64-hex",
+                "media_path": "scenarios/doc_f7/page_1.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            }
+        ],
+    ]
+    for pages in bad_cases:
+        with pytest.raises(ReleaseError) as exc_info:
+            mat_mod._verify_media_pages_and_pdf(
+                bundle, {**base, "media_pages": pages}, "doc_f7"
+            )
+        assert exc_info.value.code in {
+            "design_media_invalid",
+            "design_media_digest_mismatch",
+        }
+
+    # build_materialized_corpus_episode normalizes image/jpg -> image/jpeg and drops invalid pages.
+    grade = MaterializedGrade(
+        verifier_id="document_fields.v1",
+        graded=True,
+        passed=True,
+        score=1.0,
+        reason="ok",
+    )
+    ce = build_materialized_corpus_episode(
+        {
+            **base,
+            "media_pages": [
+                {
+                    "page_number": 1,
+                    "media_artifact_id": p1_id,
+                    "media_mime": "IMAGE/JPG",
+                    "media_kind": "image",
+                },
+                {
+                    "page_number": 2,
+                    "media_artifact_id": p1_id,
+                    "media_mime": "image/png",
+                    "media_kind": "image",
+                },
+                {
+                    "page_number": 2,
+                    "media_artifact_id": p1_id,
+                    "media_mime": "image/png",
+                    "media_kind": "image",
+                },  # dup
+                {
+                    "page_number": 3,
+                    "media_artifact_id": "bad",
+                    "media_mime": "image/png",
+                    "media_kind": "image",
+                },  # bad sha
+            ],
+        },
+        grade,
+    )
+    assert len(ce["media_pages"]) == 2
+    assert ce["media_pages"][0]["media_mime"] == "image/jpeg"
+    assert ce["media_pages"][1]["page_number"] == 2
+
+
+def test_f8_symlinked_scenario_directory_rejected_at_runtime(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle_f8"
+    real_dir = bundle / "scenarios" / "doc_real"
+    real_dir.mkdir(parents=True)
+    p1 = _make_distinct_page_png((10, 20, 30), 100)
+    (real_dir / "media.png").write_bytes(p1)
+    (real_dir / "page_1.png").write_bytes(p1)
+    (real_dir / "page_2.png").write_bytes(p1)
+    # Symlink scenarios/doc_alias -> scenarios/doc_real
+    (bundle / "scenarios" / "doc_alias").symlink_to(real_dir)
+
+    p1_id = f"sha256:{hashlib.sha256(p1).hexdigest()}"
+    doc = {
+        "key": "doc_alias",
+        "scenario_key": "doc_alias",
+        "media_kind": "image",
+        "media_mime": "image/png",
+        "media_path": "scenarios/doc_alias/media.png",
+        "media_artifact_id": p1_id,
+        "media_pages": [
+            {
+                "page_number": 1,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_alias/page_1.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+            {
+                "page_number": 2,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_alias/page_2.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+        ],
+    }
+    with pytest.raises(ValueError, match="symlink"):
+        _build_multimodal_user_content(bundle, doc, "Extract fields.")
+    with pytest.raises(ValueError, match="symlink"):
+        stage_scenario_media(bundle, tmp_path / "work", "doc_alias", scenario_doc=doc)
+
+
+def test_f10_pdf_opt_in_strict_and_subprocess_adapter_blocks_etc_passwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+
+    inputs_dir = tmp_path / "inputs" / "doc_f10"
+    inputs_dir.mkdir(parents=True)
+    p1 = inputs_dir / "page_1.png"
+    pdf = inputs_dir / "document.pdf"
+    p1.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    monkeypatch.setenv("ALK_MEDIA_ALLOWED_ROOT", str(tmp_path / "inputs"))
+    monkeypatch.setenv(
+        "ALK_SUBPROCESS_COMMAND", json.dumps(["echo", "{ALK_MEDIA_PATH}"])
+    )
+    from fi.alk.harness import callback_http_adapter
+
+    sub_path = (
+        Path(callback_http_adapter.__file__).parent / "subprocess_http_adapter.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_sub_adapter_f10", sub_path)
+    assert spec is not None and spec.loader is not None
+    subprocess_http_adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(subprocess_http_adapter)
+
+    # Generic top-level metadata.formats / metadata.accepts MUST NOT opt into PDF!
+    generic_payload: dict[str, Any] = {
+        "messages": [{"role": "user", "content": "Extract."}],
+        "new_message": {"role": "user", "content": "Extract."},
+        "metadata": {
+            "formats": ["pdf"],
+            "accepts": ["application/pdf"],
+            "media": [{"path": str(p1), "mime": "image/png", "page_number": 1}],
+            "media_paths": [str(p1)],
+            "media_pdf_path": str(pdf),
+        },
+    }
+    seen_cb: dict[str, Any] = {}
+
+    def _cb(prompt: str, media_path: str = "") -> str:
+        seen_cb["media_path"] = media_path
+        return "ok"
+
+    callback_http_adapter._call_with_introspection(_cb, generic_payload)
+    assert seen_cb["media_path"] == str(p1)
+
+    eff_sub, _, _, _ = subprocess_http_adapter._extract_media(generic_payload)
+    assert eff_sub == str(p1)
+
+    # subprocess_http_adapter MUST reject /etc/passwd in media_paths and media_pdf_path!
+    evil_payload = {
+        "messages": [{"role": "user", "content": "Extract."}],
+        "metadata": {
+            "media": [{"path": str(p1), "mime": "image/png"}],
+            "media_paths": [str(p1), "/etc/passwd"],
+            "media_pdf_path": "/etc/passwd",
+        },
+    }
+    with pytest.raises(ValueError, match="allowed media roots|private"):
+        subprocess_http_adapter._extract_media(evil_payload)
+
+
+def test_f11_concurrent_stage_scenario_media_no_permission_error(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    bundle = tmp_path / "bundle_f11"
+    sc_dir = bundle / "scenarios" / "doc_conc"
+    sc_dir.mkdir(parents=True)
+    p1 = _make_distinct_page_png((10, 20, 30), 100)
+    p2 = _make_distinct_page_png((30, 40, 50), 200)
+    p3 = _make_distinct_page_png((50, 60, 70), 300)
+    (sc_dir / "media.png").write_bytes(p1)
+    (sc_dir / "page_1.png").write_bytes(p1)
+    (sc_dir / "page_2.png").write_bytes(p2)
+    (sc_dir / "page_3.png").write_bytes(p3)
+    doc = {
+        "key": "doc_conc",
+        "scenario_key": "doc_conc",
+        "media_kind": "image",
+        "media_mime": "image/png",
+        "media_path": "scenarios/doc_conc/media.png",
+        "media_pages": [
+            {
+                "page_number": 1,
+                "media_artifact_id": f"sha256:{hashlib.sha256(p1).hexdigest()}",
+                "media_path": "scenarios/doc_conc/page_1.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+            {
+                "page_number": 2,
+                "media_artifact_id": f"sha256:{hashlib.sha256(p2).hexdigest()}",
+                "media_path": "scenarios/doc_conc/page_2.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+            {
+                "page_number": 3,
+                "media_artifact_id": f"sha256:{hashlib.sha256(p3).hexdigest()}",
+                "media_path": "scenarios/doc_conc/page_3.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+        ],
+    }
+    work_dir = tmp_path / "shared_work"
+
+    def _run_one(_i: int) -> int:
+        entries = stage_scenario_media(bundle, work_dir, "doc_conc", scenario_doc=doc)
+        return len(entries)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_run_one, range(40)))
+    assert results == [3] * 40
+
+
+def test_f12_multipage_total_decoded_byte_cap_enforced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import materialized_runner as mr_mod
+
+    bundle = tmp_path / "bundle_f12"
+    sc_dir = bundle / "scenarios" / "doc_big"
+    sc_dir.mkdir(parents=True)
+    p1 = _make_distinct_page_png((10, 20, 30), 100)
+    p2 = _make_distinct_page_png((30, 40, 50), 200)
+    (sc_dir / "media.png").write_bytes(p1)
+    (sc_dir / "page_1.png").write_bytes(p1)
+    (sc_dir / "page_2.png").write_bytes(p2)
+    doc = {
+        "key": "doc_big",
+        "scenario_key": "doc_big",
+        "media_kind": "image",
+        "media_mime": "image/png",
+        "media_path": "scenarios/doc_big/media.png",
+        "media_pages": [
+            {
+                "page_number": 1,
+                "media_artifact_id": f"sha256:{hashlib.sha256(p1).hexdigest()}",
+                "media_path": "scenarios/doc_big/page_1.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+            {
+                "page_number": 2,
+                "media_artifact_id": f"sha256:{hashlib.sha256(p2).hexdigest()}",
+                "media_path": "scenarios/doc_big/page_2.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+        ],
+    }
+    monkeypatch.setattr(mr_mod, "MAX_MULTIPAGE_TOTAL_BYTES", len(p1) + 10)
+    with pytest.raises(ValueError, match="byte limit"):
+        _build_multimodal_user_content(bundle, doc, "Extract fields.")
+
+
+def test_f13_merged_dropped_keys_occlusion_budget_and_field_pages_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_tmpl = doc_factory.build_document_template(
+        family="invoice",
+        template_variant="invoice_gst_tally",
+        split="train",
+        seed=42,
+    )
+    pkt = _make_three_page_packet(font_paths=real_tmpl.font_paths)
+    # Add an out-of-range page index in field_pages to verify capping (F13).
+    pkt_with_extra = RenderedDocumentPacket(
+        pages=pkt.pages,
+        pdf_bytes=pkt.pdf_bytes,
+        fields=pkt.fields,
+        field_types=pkt.field_types,
+        field_pages={**pkt.field_pages, "ghost_field": 25},
+        carried_forward_fields=pkt.carried_forward_fields,
+        device_scale_factor=pkt.device_scale_factor,
+        template_family=pkt.template_family,
+        template_variant=pkt.template_variant,
+        font_paths=pkt.font_paths,
+    )
+    _patch_three_page_doc(monkeypatch, split="train", packet=pkt_with_extra)
+
+    # Redact invoice_number ONLY on page 2 (while it remains 100% legible on page 1!).
+    res = doc_factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "perturb_profile": "office_scan",
+            "mutations": [
+                {
+                    "op": "black_redaction",
+                    "target_field": "invoice_number",
+                    "page_number": 2,
+                }
+            ],
+        },
+        seed=42,
+        split="train",
+    )
+    assert res.quality["passed"] is True, res.quality
+    # Because invoice_number is legible on page 1, it MUST NOT be dropped or occluded!
+    assert res.ground_truth["fields"]["invoice_number"] == "INV-MP-2026-001"
+    assert "invoice_number" not in res.ground_truth["occluded_fields"]
+    # Out-of-range field_pages entry (25 >= 3 rendered pages) MUST be dropped.
+    assert "ghost_field" not in res.ground_truth["field_pages"]

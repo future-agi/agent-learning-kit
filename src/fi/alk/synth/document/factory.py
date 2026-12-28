@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import random
@@ -643,10 +644,12 @@ def build_document_corpus(
 
 
 MAX_MULTIPAGE_DOCUMENT_PAGES = 20
+_PDF_DATE_TOKEN_RE = re.compile(rb"/(CreationDate|ModDate)\s*\([^)]*\)")
+_DETERMINISTIC_PDF_DATE = b"D:19700101000000+00'00'"
 
 
 def _assemble_pdf_from_pngs(png_pages: Sequence[bytes]) -> bytes:
-    """Assemble degraded page PNG bytes into a multi-page PDF via Pillow (zero extra Chromium)."""
+    """Assemble degraded page PNG bytes into a byte-deterministic multi-page PDF via Pillow."""
     rgb_images: list[Image.Image] = []
     try:
         for raw in png_pages:
@@ -665,10 +668,22 @@ def _assemble_pdf_from_pngs(png_pages: Sequence[bytes]) -> bytes:
             append_images=rest,
             resolution=150.0,
         )
-        return buf.getvalue()
+        raw_pdf = buf.getvalue()
+        # F3 / F16: Replace Pillow wall-clock /CreationDate and /ModDate with a fixed
+        # deterministic timestamp so identical seeds produce byte-identical PDFs.
+        return _PDF_DATE_TOKEN_RE.sub(
+            rb"/\1 (" + _DETERMINISTIC_PDF_DATE + rb")",
+            raw_pdf,
+        )
     finally:
         for im in rgb_images:
             im.close()
+
+
+def _strict_int_routing_value(raw: Any, *, name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"mutation routing key {name!r} must be an integer, got {raw!r}")
+    return raw
 
 
 def _mutations_for_page(
@@ -677,28 +692,42 @@ def _mutations_for_page(
     page_index: int,
     page_field_keys: set[str],
     field_pages: Mapping[str, int],
+    first_page_by_field: Mapping[str, int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Route field- or page-targeted mutations to their owning page; keep global ops on all pages."""
+    """Route field- or page-targeted mutations to ONE owning page; strip routing keys before dispatch."""
     routed: list[dict[str, Any]] = []
     for raw_op in mutation_dicts:
         op = dict(raw_op)
-        if op.get("page_index") is not None:
-            if int(op["page_index"]) == page_index:
+        raw_pi = op.pop("page_index", None)
+        raw_pn = op.pop("page_number", None)
+        if raw_pi is not None:
+            pi = _strict_int_routing_value(raw_pi, name="page_index")
+            if pi < 0:
+                raise ValueError(f"mutation page_index must be >= 0, got {pi}")
+            if pi == page_index:
                 routed.append(op)
             continue
-        if op.get("page_number") is not None:
-            if int(op["page_number"]) == page_index + 1:
+        if raw_pn is not None:
+            pn = _strict_int_routing_value(raw_pn, name="page_number")
+            if pn < 1:
+                raise ValueError(f"mutation page_number must be >= 1, got {pn}")
+            if pn == page_index + 1:
                 routed.append(op)
             continue
         target_field = op.get("target_field") or op.get("field")
         if isinstance(target_field, str) and target_field.strip():
             tf = target_field.strip()
-            if tf in page_field_keys:
-                routed.append(op)
-            elif tf in field_pages:
-                if int(field_pages[tf]) == page_index:
-                    routed.append(op)
-            elif page_index == 0:
+            # F2: Route target_field mutations to ONE authoritative owning page so repeated /
+            # carried-forward fields never receive conflicting per-page handwritten overwrites.
+            if tf in field_pages:
+                owner_page = int(field_pages[tf])
+            elif first_page_by_field and tf in first_page_by_field:
+                owner_page = int(first_page_by_field[tf])
+            elif tf in page_field_keys:
+                owner_page = page_index
+            else:
+                owner_page = 0
+            if owner_page == page_index:
                 routed.append(op)
             continue
         routed.append(op)
@@ -928,7 +957,12 @@ def materialize_document(
                 )
                 rendered_pages = list(packet.pages[:MAX_MULTIPAGE_DOCUMENT_PAGES])
                 rendered = rendered_pages[0]
-                field_pages_map = dict(packet.field_pages)
+                # F13: Keep only field_pages entries pointing to rendered pages (< len(rendered_pages)).
+                field_pages_map = {
+                    k: int(v)
+                    for k, v in packet.field_pages.items()
+                    if 0 <= int(v) < len(rendered_pages)
+                }
                 packet_meta = {
                     "page_count": len(rendered_pages),
                     "device_scale_factor": packet.device_scale_factor,
@@ -999,6 +1033,11 @@ def materialize_document(
         is_multipage_packet = len(rendered_pages) > 1
         degraded_pages: list[DegradedDocument] = []
         if is_multipage_packet:
+            first_page_by_field: dict[str, int] = {}
+            for p_idx, page_rendered in enumerate(rendered_pages):
+                for el in page_rendered.gt_elements:
+                    if el.key not in first_page_by_field:
+                        first_page_by_field[el.key] = p_idx
             for p_idx, page_rendered in enumerate(rendered_pages):
                 page_seed = (
                     (attempt_seed ^ 0x9E3779B9) & 0xFFFFFFFF
@@ -1010,6 +1049,7 @@ def materialize_document(
                     page_index=p_idx,
                     page_field_keys={el.key for el in page_rendered.gt_elements},
                     field_pages=field_pages_map,
+                    first_page_by_field=first_page_by_field,
                 )
                 degraded_pages.append(
                     degrade_document(
@@ -1021,10 +1061,16 @@ def materialize_document(
                 )
             degraded = degraded_pages[0]
         else:
+            single_muts = _mutations_for_page(
+                mutation_dicts,
+                page_index=0,
+                page_field_keys={el.key for el in rendered.gt_elements},
+                field_pages={},
+            )
             degraded = degrade_document(
                 rendered,
                 profile=profile,
-                extra_operators=mutation_dicts or None,
+                extra_operators=single_muts or None,
                 seed=(attempt_seed ^ 0x9E3779B9) & 0xFFFFFFFF,
             )
             degraded_pages = [degraded]
@@ -1046,16 +1092,18 @@ def materialize_document(
             fields_gt: dict[str, Any] = {}
             field_types: dict[str, str] = {}
             all_surviving_keys: set[str] = set()
+            all_packet_field_keys: set[str] = set()
+            overwritten_field_keys: set[str] = set()
             raw_occluded_keys: list[str] = []
             merged_field_metadata: dict[str, Any] = {}
             merged_operators: list[dict[str, Any]] = []
             merged_damage_records: list[dict[str, Any]] = []
             merged_annotations: list[dict[str, Any]] = []
-            merged_dropped_keys: list[str] = []
+            raw_dropped_keys: list[str] = []
             merged_occlusion_fractions: dict[str, float] = {}
             layout_regions: list[dict[str, Any]] = []
             page_text_chunks: list[tuple[int, str]] = []
-            total_destroyed_sum = 0.0
+            page_dimensions_map: dict[int, tuple[int, int]] = {}
 
             gate_results: list[dict[str, Any]] = []
             all_pages_passed = True
@@ -1064,6 +1112,13 @@ def materialize_document(
                 zip(rendered_pages, degraded_pages, strict=True)
             ):
                 page_number = p_idx + 1
+                page_dimensions_map[page_number] = (
+                    int(pg_degraded.image_width),
+                    int(pg_degraded.image_height),
+                )
+                for el in pg_rendered.gt_elements:
+                    if el.role == "field":
+                        all_packet_field_keys.add(el.key)
                 pg_passed, pg_gates = _run_document_gates_detailed(
                     pg_rendered,
                     pg_degraded,
@@ -1074,9 +1129,13 @@ def materialize_document(
                 )
                 for g in pg_gates:
                     # Per-page structural/visual gates must pass on every page; task-family
-                    # presence on an individual page (e.g. a terms page with no fields) is
-                    # checked across the merged packet below.
-                    if g["gate"] in ("fields_present", "layout_regions_present"):
+                    # presence and overall destructive occlusion budget are checked on the
+                    # merged packet below (F1 / F13).
+                    if g["gate"] in (
+                        "fields_present",
+                        "layout_regions_present",
+                        "destructive_occlusion_budget",
+                    ):
                         continue
                     tagged = dict(g)
                     if p_idx > 0:
@@ -1088,10 +1147,27 @@ def materialize_document(
                     if not tagged["passed"]:
                         all_pages_passed = False
 
+                pg_overwritten: set[str] = {
+                    fk
+                    for fk, fmeta in pg_degraded.field_metadata.items()
+                    if isinstance(fmeta, Mapping)
+                    and (
+                        str(fmeta.get("source") or "").lower() == "handwritten_overwrite"
+                        or bool(fmeta.get("overwritten"))
+                        or "original_value" in fmeta
+                    )
+                }
                 pg_surviving, pg_types = extract_fields_from_gt(
                     pg_degraded.surviving_elements
                 )
-                fields_gt.update(pg_surviving)
+                # F2: Preserve an explicitly overwritten/mutated field value rather than letting
+                # an unmutated repeated header on a later page clobber it.
+                for fk, fv in pg_surviving.items():
+                    if fk in pg_overwritten:
+                        fields_gt[fk] = fv
+                        overwritten_field_keys.add(fk)
+                    elif fk not in overwritten_field_keys:
+                        fields_gt.setdefault(fk, fv)
                 field_types.update(pg_types)
                 all_surviving_keys.update(pg_surviving.keys())
                 for occ_key in pg_degraded.occluded_fields:
@@ -1108,7 +1184,8 @@ def materialize_document(
                 for fk, fmeta in pg_degraded.field_metadata.items():
                     entry = dict(fmeta) if isinstance(fmeta, Mapping) else {"value": fmeta}
                     entry["page_number"] = page_number
-                    merged_field_metadata[fk] = entry
+                    if fk in pg_overwritten or fk not in merged_field_metadata:
+                        merged_field_metadata[fk] = entry
 
                 for op_rec in pg_degraded.operators_applied:
                     op_copy = dict(op_rec)
@@ -1123,10 +1200,17 @@ def materialize_document(
                     ann_copy["page_number"] = page_number
                     merged_annotations.append(ann_copy)
                 for dk in pg_degraded.dropped_keys:
-                    if dk not in merged_dropped_keys:
-                        merged_dropped_keys.append(dk)
-                merged_occlusion_fractions.update(pg_degraded.occlusion_fractions)
-                total_destroyed_sum += float(pg_degraded.destroyed_fraction)
+                    if dk not in raw_dropped_keys:
+                        raw_dropped_keys.append(dk)
+                for ok_k, ok_frac in pg_degraded.occlusion_fractions.items():
+                    frac = float(ok_frac)
+                    if ok_k in merged_occlusion_fractions:
+                        # Prefer the clearest (lowest occlusion) observation across pages (F13).
+                        merged_occlusion_fractions[ok_k] = min(
+                            merged_occlusion_fractions[ok_k], frac
+                        )
+                    else:
+                        merged_occlusion_fractions[ok_k] = frac
 
                 pg_text = extract_page_text_from_gt(pg_degraded.surviving_elements)
                 if pg_degraded.annotations:
@@ -1149,12 +1233,41 @@ def materialize_document(
                     layout_regions.append(reg_copy)
 
             # A carried-forward header field visible on another page stays readable; only fields
-            # with zero unoccluded occurrences remain occluded (INV-3).
+            # with zero unoccluded occurrences remain occluded or dropped (INV-3 / F13).
             merged_occluded_fields: list[str] = [
                 k for k in raw_occluded_keys if k not in all_surviving_keys
             ]
+            merged_dropped_keys: list[str] = [
+                k for k in raw_dropped_keys if k not in all_surviving_keys
+            ]
             for occ_key in merged_occluded_fields:
                 fields_gt[occ_key] = None
+
+            # F13: Packet-level destructive occlusion budget across ALL pages.
+            total_field_count = max(
+                1, len(all_packet_field_keys | set(fields_gt.keys()))
+            )
+            eff_destroyed_fraction = round(
+                len(merged_occluded_fields) / total_field_count, 4
+            )
+            occ_budget_ok = eff_destroyed_fraction <= float(
+                parsed.max_destroyed_fraction
+            )
+            gate_results.append(
+                {
+                    "gate": "destructive_occlusion_budget",
+                    "passed": occ_budget_ok,
+                    "reason": None if occ_budget_ok else "excessive_gt_destruction",
+                    "metrics": {
+                        "destroyed_fraction": eff_destroyed_fraction,
+                        "occluded_field_count": len(merged_occluded_fields),
+                        "total_field_count": total_field_count,
+                        "page_count": len(degraded_pages),
+                    },
+                }
+            )
+            if not occ_budget_ok:
+                all_pages_passed = False
 
             if task_family == "fields":
                 fields_ok = bool(fields_gt or merged_occluded_fields)
@@ -1173,12 +1286,30 @@ def materialize_document(
                 if not fields_ok:
                     all_pages_passed = False
             elif task_family == "layout":
-                layout_ok = bool(layout_regions)
+                # F1: Run real score_layout self-check on merged multi-page regions!
+                layout_ok = False
+                layout_reason: str | None = "no_surviving_layout_regions"
+                if layout_regions:
+                    try:
+                        self_reward, self_metrics = score_layout(
+                            json.dumps(layout_regions),
+                            layout_regions,
+                            page_dimensions=page_dimensions_map,
+                        )
+                        layout_ok = bool(
+                            self_metrics.get("exact_match") and self_reward >= 0.999
+                        )
+                        layout_reason = (
+                            None if layout_ok else "layout_self_check_failed"
+                        )
+                    except (ValueError, TypeError) as exc:
+                        layout_ok = False
+                        layout_reason = f"layout_self_check_error:{type(exc).__name__}"
                 gate_results.append(
                     {
                         "gate": "layout_regions_present",
                         "passed": layout_ok,
-                        "reason": None if layout_ok else "no_surviving_layout_regions",
+                        "reason": layout_reason,
                         "metrics": {
                             "regions": len(layout_regions),
                             "page_count": len(degraded_pages),
@@ -1189,14 +1320,11 @@ def materialize_document(
                     all_pages_passed = False
 
             passed = all_pages_passed
-            # Join multi-page text with explicit "\n\n--- Page {n} ---\n\n" separators.
-            if page_text_chunks:
-                parts_joined: list[str] = [page_text_chunks[0][1]]
-                for pnum, chunk in page_text_chunks[1:]:
-                    parts_joined.append(f"\n\n--- Page {pnum} ---\n\n{chunk}")
-                page_text = "".join(parts_joined).strip()
-            else:
-                page_text = ""
+            # F5: Join multi-page OCR text in natural reading order with plain "\n\n"
+            # (NO undisclosed "--- Page N ---" markers that break verbatim CER grading).
+            page_text = "\n\n".join(
+                chunk for _, chunk in page_text_chunks if chunk
+            ).strip()
 
             eff_occluded_fields = merged_occluded_fields
             eff_dropped_keys = merged_dropped_keys
@@ -1204,9 +1332,6 @@ def materialize_document(
             eff_operators_applied = merged_operators
             eff_damage_records = merged_damage_records
             eff_annotations = merged_annotations
-            eff_destroyed_fraction = round(
-                total_destroyed_sum / max(1, len(degraded_pages)), 4
-            )
             eff_occlusion_fractions = merged_occlusion_fractions
             media_pages_payload: list[dict[str, Any]] = [
                 {
@@ -1220,6 +1345,10 @@ def materialize_document(
             pdf_bytes_payload: bytes | None = _assemble_pdf_from_pngs(
                 [pg_deg.png_bytes for pg_deg in degraded_pages]
             ) or None
+            page_dimensions_json: dict[str, list[int]] | None = {
+                str(pnum): [dims[0], dims[1]]
+                for pnum, dims in page_dimensions_map.items()
+            }
         else:
             passed, gate_results = _run_document_gates_detailed(
                 rendered,
@@ -1269,6 +1398,7 @@ def materialize_document(
             eff_occlusion_fractions = dict(degraded.occlusion_fractions)
             media_pages_payload = []
             pdf_bytes_payload = None
+            page_dimensions_json = None
 
         is_indic = doc_family == "indic_letter" or is_indic_language(lang)
         if task_family == "fields":
@@ -1278,27 +1408,51 @@ def materialize_document(
                 else "document_fields.v1"
             )
             key_list = ", ".join(sorted(fields_gt.keys()))
-            default_prompt = (
-                f"Extract the following fields from this {doc_family.replace('_', ' ')} "
-                f"image and return a single JSON object with exact keys: {key_list}."
-            )
+            if is_multipage_packet:
+                default_prompt = (
+                    f"Extract the following fields across these {len(degraded_pages)} "
+                    f"{doc_family.replace('_', ' ')} pages and return a single JSON object "
+                    f"with exact keys: {key_list}."
+                )
+            else:
+                default_prompt = (
+                    f"Extract the following fields from this {doc_family.replace('_', ' ')} "
+                    f"image and return a single JSON object with exact keys: {key_list}."
+                )
             if eff_occluded_fields:
                 default_prompt += " Report null for any field that is torn off, redacted, or unreadable."
         elif task_family == "layout":
             verifier_id = "layout_detection.v1"
-            default_prompt = (
-                f"Detect all document layout regions on this {degraded.image_width}x{degraded.image_height} "
-                'page. Return a JSON array of objects with keys "label" and "bbox" ([x0, y0, x1, y1]).'
-            )
+            if is_multipage_packet and page_dimensions_json:
+                dims_summary = ", ".join(
+                    f"page {p}: {wh[0]}x{wh[1]}"
+                    for p, wh in page_dimensions_json.items()
+                )
+                default_prompt = (
+                    f"Detect all document layout regions across these {len(degraded_pages)} "
+                    f"{doc_family.replace('_', ' ')} pages ({dims_summary}). Return a JSON array "
+                    'of objects with keys "page_number" (1-indexed), "label", and "bbox" ([x0, y0, x1, y1]).'
+                )
+            else:
+                default_prompt = (
+                    f"Detect all document layout regions on this {degraded.image_width}x{degraded.image_height} "
+                    'page. Return a JSON array of objects with keys "label" and "bbox" ([x0, y0, x1, y1]).'
+                )
         elif task_family == "latex":
             verifier_id = "latex_ocr_cer.v1"
             default_prompt = "Transcribe the displayed mathematical equation into canonical LaTeX."
         else:
             verifier_id = "multilingual_ocr.v1" if is_indic else "ocr_cer.v1"
-            default_prompt = (
-                f"Transcribe all visible text on this {doc_family.replace('_', ' ')} "
-                "document page in reading order."
-            )
+            if is_multipage_packet:
+                default_prompt = (
+                    f"Transcribe all visible text across all {len(degraded_pages)} "
+                    f"{doc_family.replace('_', ' ')} document pages in reading order."
+                )
+            else:
+                default_prompt = (
+                    f"Transcribe all visible text on this {doc_family.replace('_', ' ')} "
+                    "document page in reading order."
+                )
 
         if parsed.prompt and parsed.prompt.strip():
             if task_family == "fields":
@@ -1340,6 +1494,8 @@ def materialize_document(
             ground_truth["field_pages"] = packet_meta["field_pages"]
             if packet_meta["carried_forward_fields"]:
                 ground_truth["carried_forward_fields"] = packet_meta["carried_forward_fields"]
+        if page_dimensions_json:
+            ground_truth["page_dimensions"] = page_dimensions_json
         if verifier_config is not None:
             ground_truth["verifier_config"] = verifier_config
         if tmpl_spec is not None and tmpl_spec.latex_expressions:
@@ -1354,6 +1510,7 @@ def materialize_document(
             prompt=prompt,
             verifier_id=verifier_id,
             media_pages=media_pages_payload or None,
+            pdf_bytes=pdf_bytes_payload,
         )
 
         result_metadata: dict[str, Any] = {
@@ -1374,6 +1531,12 @@ def materialize_document(
         }
         if len(degraded_pages) > 1:
             result_metadata["page_count"] = len(degraded_pages)
+        if page_dimensions_json:
+            result_metadata["page_dimensions"] = page_dimensions_json
+        if pdf_bytes_payload:
+            result_metadata["pdf_sha256"] = (
+                f"sha256:{hashlib.sha256(pdf_bytes_payload).hexdigest()}"
+            )
         if verifier_config is not None:
             result_metadata["verifier_config"] = dict(verifier_config)
 

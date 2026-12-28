@@ -35,7 +35,10 @@ import logging
 import math
 import os
 import re
+import stat
+import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -196,6 +199,58 @@ def is_materialized_bundle(bundle_dir: Path) -> bool:
 
 
 MAX_MEDIA_PAGES = 20
+MAX_MULTIPAGE_TOTAL_BYTES = 64 * 1024 * 1024  # 64 MiB decoded media cap (F12)
+_ALLOWED_MEDIA_PAGE_MIMES: frozenset[str] = frozenset(
+    {"image/png", "image/jpeg", "image/webp"}
+)
+_SHA256_ARTIFACT_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_STAGE_LOCKS_GUARD = threading.Lock()
+_STAGE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _stage_lock_for(work_directory: Path, source_key: str) -> threading.Lock:
+    lock_key = (str(Path(work_directory).resolve()), source_key)
+    with _STAGE_LOCKS_GUARD:
+        lock = _STAGE_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.Lock()
+            _STAGE_LOCKS[lock_key] = lock
+        return lock
+
+
+def _has_symlink_component(root: Path, rel: Path) -> bool:
+    """Return True if any path component from ``root`` through ``rel`` is a symlink (F8)."""
+    cursor = Path(root)
+    if cursor.is_symlink():
+        return True
+    for part in rel.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return True
+    return False
+
+
+def _read_bytes_nofollow(path: Path) -> bytes:
+    """Read regular file bytes using ``O_NOFOLLOW`` so symlink races cannot escape (F8)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise FileNotFoundError(f"not a regular file: {path}")
+        fh = os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        return fh.read()
+
+
+def _normalize_receipt_page_mime(raw: Any) -> str | None:
+    mime = str(raw or "image/png").strip().lower() or "image/png"
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    return mime if mime in _ALLOWED_MEDIA_PAGE_MIMES else None
 
 
 @dataclass(frozen=True)
@@ -250,6 +305,8 @@ def _resolve_confined_scenario_media(
             f"unsafe media_path {media_path!r} does not belong to scenario {sc_key!r}"
         )
     full_path = Path(bundle_dir) / rel
+    if _has_symlink_component(Path(bundle_dir), rel):
+        raise ValueError(f"unsafe symlink component in media_path: {media_path!r}")
     if full_path.is_symlink() or not full_path.is_file():
         raise FileNotFoundError(f"scenario media file missing: {media_path!r}")
     scenarios_root = (Path(bundle_dir) / "scenarios").resolve()
@@ -271,15 +328,19 @@ def _stage_file_into_inputs(
     *,
     dest_name: str,
 ) -> tuple[Path, bytes, str]:
-    raw_bytes = src_path.read_bytes()
+    raw_bytes = _read_bytes_nofollow(src_path)
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
     dest_path = dest_dir / dest_name
-    if dest_path.exists():
-        try:
-            dest_path.chmod(0o600)
-        except OSError:
-            pass
-    dest_path.write_bytes(raw_bytes)
+    tmp_path = dest_dir / f".{dest_name}.{uuid.uuid4().hex}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.replace(tmp_path, dest_path)
     return dest_path, raw_bytes, sha256_hex
 
 
@@ -374,83 +435,100 @@ def stage_scenario_media(
     inputs_root = Path(work_directory) / "inputs"
     inputs_root.mkdir(parents=True, exist_ok=True)
     scenario_dir = inputs_root / source_key
-    if scenario_dir.exists():
-        try:
-            scenario_dir.chmod(0o700)
-        except OSError:
-            pass
-    scenario_dir.mkdir(parents=True, exist_ok=True)
 
-    staged_files: list[Path] = []
-    dest_path, raw_bytes, sha256_hex = _stage_file_into_inputs(
-        src_path, scenario_dir, dest_name=Path(media_path).name
-    )
-    staged_files.append(dest_path)
+    # F11: Serialize per-(work_directory, source_key) staging with atomic temp+replace so
+    # concurrent workers never race on chmod 0555/0550 -> 0700 or hit PermissionError.
+    with _stage_lock_for(Path(work_directory), source_key):
+        if scenario_dir.exists():
+            try:
+                scenario_dir.chmod(0o700)
+            except OSError:
+                pass
+        scenario_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_pages = doc.get("media_pages")
-    staged_entries: list[dict[str, Any]] = []
-    if (
-        media_kind == "image"
-        and isinstance(raw_pages, Sequence)
-        and not isinstance(raw_pages, (str, bytes))
-        and len(raw_pages) > 1
-    ):
-        for idx, page in enumerate(raw_pages[:MAX_MEDIA_PAGES]):
-            if not isinstance(page, Mapping):
-                continue
-            p_path_str = str(page.get("media_path") or "").strip()
-            if not p_path_str:
-                continue
-            p_src = _resolve_confined_scenario_media(
-                root, doc, p_path_str, source_key=source_key
-            )
-            p_dest, p_bytes, p_sha = _stage_file_into_inputs(
-                p_src, scenario_dir, dest_name=Path(p_path_str).name
-            )
-            staged_files.append(p_dest)
-            p_num = page.get("page_number")
+        staged_files: list[Path] = []
+        dest_path, raw_bytes, sha256_hex = _stage_file_into_inputs(
+            src_path, scenario_dir, dest_name=Path(media_path).name
+        )
+        staged_files.append(dest_path)
+
+        raw_pages = doc.get("media_pages")
+        staged_entries: list[dict[str, Any]] = []
+        if (
+            media_kind == "image"
+            and isinstance(raw_pages, Sequence)
+            and not isinstance(raw_pages, (str, bytes))
+            and len(raw_pages) > 1
+        ):
+            for idx, page in enumerate(raw_pages[:MAX_MEDIA_PAGES]):
+                if not isinstance(page, Mapping):
+                    raise ValueError(f"media_pages[{idx}] must be an object")
+                p_path_str = str(page.get("media_path") or "").strip()
+                if not p_path_str:
+                    raise ValueError(f"media_pages[{idx}] missing media_path")
+                p_src = _resolve_confined_scenario_media(
+                    root, doc, p_path_str, source_key=source_key
+                )
+                p_dest, p_bytes, p_sha = _stage_file_into_inputs(
+                    p_src, scenario_dir, dest_name=Path(p_path_str).name
+                )
+                staged_files.append(p_dest)
+                p_num = page.get("page_number")
+                p_mime = _normalize_receipt_page_mime(page.get("media_mime")) or "image/png"
+                staged_entries.append(
+                    {
+                        "path": str(p_dest),
+                        "mime": p_mime,
+                        "sha256": p_sha,
+                        "bytes": len(p_bytes),
+                        "page_number": (
+                            int(p_num)
+                            if type(p_num) is int and 1 <= p_num <= MAX_MEDIA_PAGES
+                            else (idx + 1)
+                        ),
+                    }
+                )
+        if not staged_entries:
             staged_entries.append(
                 {
-                    "path": str(p_dest),
-                    "mime": str(page.get("media_mime") or "image/png").strip() or "image/png",
-                    "sha256": p_sha,
-                    "bytes": len(p_bytes),
-                    "page_number": (
-                        int(p_num)
-                        if isinstance(p_num, int) and not isinstance(p_num, bool) and p_num >= 1
-                        else (idx + 1)
-                    ),
+                    "path": str(dest_path),
+                    "mime": mime,
+                    "sha256": sha256_hex,
+                    "bytes": len(raw_bytes),
                 }
             )
-    if not staged_entries:
-        staged_entries.append(
-            {
-                "path": str(dest_path),
-                "mime": mime,
-                "sha256": sha256_hex,
-                "bytes": len(raw_bytes),
-            }
-        )
 
-    meta = doc.get("metadata") if isinstance(doc.get("metadata"), Mapping) else {}
-    pdf_rel = str(meta.get("pdf_path") or "").strip()
-    if pdf_rel:
-        pdf_src = _resolve_confined_scenario_media(
-            root, doc, pdf_rel, source_key=source_key
-        )
-        pdf_dest, _, _ = _stage_file_into_inputs(
-            pdf_src, scenario_dir, dest_name=Path(pdf_rel).name
-        )
-        staged_files.append(pdf_dest)
+        meta = doc.get("metadata") if isinstance(doc.get("metadata"), Mapping) else {}
+        pdf_rel = str(meta.get("pdf_path") or "").strip()
+        if pdf_rel:
+            if not pdf_rel.lower().endswith(".pdf"):
+                raise ValueError(f"unsafe metadata.pdf_path (must end with .pdf): {pdf_rel!r}")
+            pdf_src = _resolve_confined_scenario_media(
+                root, doc, pdf_rel, source_key=source_key
+            )
+            pdf_raw = _read_bytes_nofollow(pdf_src)
+            if not pdf_raw.startswith(b"%PDF-"):
+                raise ValueError(f"invalid PDF file (missing %PDF- magic header): {pdf_rel!r}")
+            expected_pdf_sha = str(meta.get("pdf_sha256") or "").strip()
+            if expected_pdf_sha:
+                actual_pdf_sha = f"sha256:{hashlib.sha256(pdf_raw).hexdigest()}"
+                if actual_pdf_sha != expected_pdf_sha:
+                    raise ValueError(
+                        f"PDF SHA-256 mismatch for {pdf_rel!r}: expected {expected_pdf_sha}, got {actual_pdf_sha}"
+                    )
+            pdf_dest, _, _ = _stage_file_into_inputs(
+                pdf_src, scenario_dir, dest_name=Path(pdf_rel).name
+            )
+            staged_files.append(pdf_dest)
 
-    _apply_staged_permissions(
-        inputs_root,
-        scenario_dir,
-        staged_files,
-        world_index=world_index,
-        user_resolver=user_resolver,
-        chown=chown,
-    )
+        _apply_staged_permissions(
+            inputs_root,
+            scenario_dir,
+            staged_files,
+            world_index=world_index,
+            user_resolver=user_resolver,
+            chown=chown,
+        )
     return staged_entries
 
 
@@ -669,29 +747,34 @@ def build_materialized_corpus_episode(
         and len(raw_pages) > 1
     ):
         receipt_pages: list[dict[str, Any]] = []
+        seen_pnums: set[int] = set()
         for idx, item in enumerate(raw_pages[:MAX_MEDIA_PAGES]):
             if not isinstance(item, Mapping):
                 continue
             aid = str(item.get("media_artifact_id") or "").strip()
-            if not aid:
+            if not _SHA256_ARTIFACT_RE.match(aid):
+                continue
+            p_kind = str(item.get("media_kind") or "image").strip().lower() or "image"
+            if p_kind != "image":
+                continue
+            p_mime = _normalize_receipt_page_mime(item.get("media_mime"))
+            if p_mime is None:
                 continue
             raw_pnum = item.get("page_number")
+            pnum = (
+                int(raw_pnum)
+                if type(raw_pnum) is int and 1 <= raw_pnum <= MAX_MEDIA_PAGES
+                else (idx + 1)
+            )
+            if pnum in seen_pnums:
+                continue
+            seen_pnums.add(pnum)
             receipt_pages.append(
                 {
-                    "page_number": (
-                        int(raw_pnum)
-                        if isinstance(raw_pnum, int)
-                        and not isinstance(raw_pnum, bool)
-                        and raw_pnum >= 1
-                        else (idx + 1)
-                    ),
+                    "page_number": pnum,
                     "media_artifact_id": aid,
-                    "media_mime": (
-                        str(item.get("media_mime") or "image/png").strip() or "image/png"
-                    ),
-                    "media_kind": (
-                        str(item.get("media_kind") or "image").strip().lower() or "image"
-                    ),
+                    "media_mime": p_mime,
+                    "media_kind": "image",
                 }
             )
         if len(receipt_pages) > 1:
@@ -1149,9 +1232,13 @@ def _build_multimodal_user_content(
             full_page_path = _resolve_confined_scenario_media(
                 bundle_dir, scenario_doc, p_path
             )
-            page_bytes = full_page_path.read_bytes()
+            page_bytes = _read_bytes_nofollow(full_page_path)
             total_bytes += len(page_bytes)
-            p_mime = str(page.get("media_mime") or "image/png").strip().lower() or "image/png"
+            if total_bytes > MAX_MULTIPAGE_TOTAL_BYTES:
+                raise ValueError(
+                    f"multi-page media total bytes ({total_bytes}) exceeds {MAX_MULTIPAGE_TOTAL_BYTES} byte limit"
+                )
+            p_mime = _normalize_receipt_page_mime(page.get("media_mime")) or "image/png"
             b64 = base64.b64encode(page_bytes).decode("ascii")
             image_parts.append(
                 {
@@ -1174,7 +1261,7 @@ def _build_multimodal_user_content(
         full_path = _resolve_confined_scenario_media(
             bundle_dir, scenario_doc, media_path
         )
-        raw_bytes = full_path.read_bytes()
+        raw_bytes = _read_bytes_nofollow(full_path)
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         if media_kind == "image":
             mime = media_mime or "image/png"
@@ -2649,6 +2736,11 @@ def _grade_single_materialized_response(
             if ground_truth.get(box_key) is not None:
                 ref_boxes = ground_truth[box_key]
                 break
+        layout_meta = dict(scenario_meta)
+        if "page_dimensions" not in layout_meta and isinstance(
+            ground_truth.get("page_dimensions"), Mapping
+        ):
+            layout_meta["page_dimensions"] = dict(ground_truth["page_dimensions"])
         record = PredictionRecord(
             task=task_key,
             family="layout",
@@ -2658,7 +2750,7 @@ def _grade_single_materialized_response(
             kind="boxes",
             reference=ref_boxes,
             image_size=image_size,
-            metadata=scenario_meta,
+            metadata=layout_meta,
         )
         decision = layout_detection_verifier(record)
         passed_override = None

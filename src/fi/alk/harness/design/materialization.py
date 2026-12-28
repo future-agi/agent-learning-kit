@@ -66,6 +66,37 @@ _PRIVATE_SPEC_STAGING_FILE = "materialization_spec.private.json"
 PREVIEW_DIR = ".previews"
 MATERIALIZE_CACHE_DIR = ".materialize-cache"
 MAX_MEDIA_PAGES = 20
+_ALLOWED_MEDIA_PAGE_MIMES: frozenset[str] = frozenset(
+    {"image/png", "image/jpeg", "image/webp"}
+)
+_SHA256_ARTIFACT_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _normalize_media_page_mime(raw: Any) -> str:
+    mime = str(raw or "image/png").strip().lower() or "image/png"
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime not in _ALLOWED_MEDIA_PAGE_MIMES:
+        raise ValueError(
+            f"unsupported media_pages MIME {raw!r}; expected one of {sorted(_ALLOWED_MEDIA_PAGE_MIMES)}"
+        )
+    return mime
+
+
+def _atomic_write_bytes_nofollow(dest: Path, data: bytes, *, mode: int = 0o644) -> None:
+    """Write ``data`` to ``dest`` atomically without ever following symlinks (F8)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp_path, mode)
+    os.replace(tmp_path, dest)
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CURRENCY_TOKEN_RE_SRC = (
     r"(?:"
@@ -3038,11 +3069,9 @@ def _write_single_materialized_scenario(
     checks_dir = scenario_dir / "checks"
     checks_dir.mkdir(parents=True, exist_ok=True)
 
-    # Write media bytes if present.
+    # Write media bytes if present (atomic, no symlink following).
     if has_media and media_bytes is not None:
-        media_dest = scenario_dir / media_filename
-        media_dest.write_bytes(media_bytes)
-        os.chmod(media_dest, 0o644)
+        _atomic_write_bytes_nofollow(scenario_dir / media_filename, media_bytes, mode=0o644)
 
     # Multi-page document support (Option 2): write page_1.png .. page_N.png and optional
     # document.pdf strictly under scenarios/<key>/, capped at MAX_MEDIA_PAGES.
@@ -3052,6 +3081,7 @@ def _write_single_materialized_scenario(
         pdf_bytes = bytes(pdf_bytes)
     public_media_pages: list[dict[str, Any]] = []
     written_page_files: set[str] = set()
+    seen_page_numbers: set[int] = set()
     if (
         isinstance(raw_media_pages, Sequence)
         and not isinstance(raw_media_pages, (str, bytes))
@@ -3068,16 +3098,19 @@ def _write_single_materialized_scenario(
             raw_pnum = page_item.get("page_number")
             page_num = (
                 int(raw_pnum)
-                if isinstance(raw_pnum, int) and not isinstance(raw_pnum, bool) and raw_pnum >= 1
+                if type(raw_pnum) is int and 1 <= raw_pnum <= MAX_MEDIA_PAGES
                 else (idx + 1)
             )
-            p_mime = str(page_item.get("media_mime") or "image/png").strip() or "image/png"
+            if page_num in seen_page_numbers:
+                raise ValueError(f"duplicate page_number {page_num} in media_pages")
+            seen_page_numbers.add(page_num)
+            p_mime = _normalize_media_page_mime(page_item.get("media_mime"))
             p_kind = str(page_item.get("media_kind") or "image").strip().lower() or "image"
-            p_ext = ".jpg" if "jpeg" in p_mime or "jpg" in p_mime else (".webp" if "webp" in p_mime else ".png")
+            if p_kind != "image":
+                raise ValueError(f"media_pages[{idx}] media_kind must be 'image', got {p_kind!r}")
+            p_ext = ".jpg" if p_mime == "image/jpeg" else (".webp" if p_mime == "image/webp" else ".png")
             p_fname = f"page_{page_num}{p_ext}"
-            p_dest = scenario_dir / p_fname
-            p_dest.write_bytes(p_bytes)
-            os.chmod(p_dest, 0o644)
+            _atomic_write_bytes_nofollow(scenario_dir / p_fname, p_bytes, mode=0o644)
             written_page_files.add(p_fname)
             public_media_pages.append(
                 {
@@ -3085,7 +3118,7 @@ def _write_single_materialized_scenario(
                     "media_artifact_id": sha256_prefixed(p_bytes),
                     "media_path": f"{SCENARIOS}/{key}/{p_fname}",
                     "media_mime": p_mime,
-                    "media_kind": p_kind,
+                    "media_kind": "image",
                 }
             )
     for stale_page in scenario_dir.glob("page_*.*"):
@@ -3093,11 +3126,14 @@ def _write_single_materialized_scenario(
             stale_page.unlink(missing_ok=True)
 
     pdf_rel_path = ""
+    pdf_sha256 = ""
     pdf_dest = scenario_dir / "document.pdf"
     if len(public_media_pages) > 1 and isinstance(pdf_bytes, bytes) and len(pdf_bytes) > 0:
-        pdf_dest.write_bytes(pdf_bytes)
-        os.chmod(pdf_dest, 0o644)
+        if not pdf_bytes.startswith(b"%PDF-"):
+            raise ValueError(f"scenario {key!r}: pdf_bytes must start with %PDF- magic header")
+        _atomic_write_bytes_nofollow(pdf_dest, pdf_bytes, mode=0o644)
         pdf_rel_path = f"{SCENARIOS}/{key}/document.pdf"
+        pdf_sha256 = sha256_prefixed(pdf_bytes)
     else:
         pdf_dest.unlink(missing_ok=True)
 
@@ -3164,6 +3200,7 @@ def _write_single_materialized_scenario(
         public_metadata["page_count"] = len(public_media_pages)
     if pdf_rel_path:
         public_metadata["pdf_path"] = pdf_rel_path
+        public_metadata["pdf_sha256"] = pdf_sha256
     public_metadata["prompt_source"] = (
         "builder" if str(prompt_source or "").strip().lower() == "builder" else "default"
     )
@@ -4302,7 +4339,7 @@ def _verify_media_pages_and_pdf(
     *,
     error_prefix: str = "design",
 ) -> None:
-    """Validate optional ``media_pages[]`` and ``metadata.pdf_path`` confinement and digests."""
+    """Validate optional ``media_pages[]`` and ``metadata.pdf_path`` confinement, schema, magic, and digests."""
     raw_pages = doc.get("media_pages")
     if raw_pages is not None:
         if not isinstance(raw_pages, list):
@@ -4315,18 +4352,43 @@ def _verify_media_pages_and_pdf(
                 f"{error_prefix}_media_invalid",
                 f"{expected_key}: media_pages exceeds maximum of {MAX_MEDIA_PAGES} pages",
             )
+        seen_pages: set[int] = set()
         for idx, page in enumerate(raw_pages):
             if not isinstance(page, Mapping):
                 raise ReleaseError(
                     f"{error_prefix}_media_invalid",
                     f"{expected_key}: media_pages[{idx}] must be an object",
                 )
-            p_path = str(page.get("media_path") or "").strip()
-            p_aid = str(page.get("media_artifact_id") or "").strip()
-            if not p_path or not p_aid:
+            raw_pn = page.get("page_number")
+            if type(raw_pn) is not int or not (1 <= raw_pn <= MAX_MEDIA_PAGES):
                 raise ReleaseError(
                     f"{error_prefix}_media_invalid",
-                    f"{expected_key}: media_pages[{idx}] requires media_path and media_artifact_id",
+                    f"{expected_key}: media_pages[{idx}] invalid page_number {raw_pn!r} (expected int 1..{MAX_MEDIA_PAGES})",
+                )
+            if raw_pn in seen_pages:
+                raise ReleaseError(
+                    f"{error_prefix}_media_invalid",
+                    f"{expected_key}: duplicate page_number {raw_pn} in media_pages",
+                )
+            seen_pages.add(raw_pn)
+            p_kind = page.get("media_kind")
+            if p_kind != "image":
+                raise ReleaseError(
+                    f"{error_prefix}_media_invalid",
+                    f"{expected_key}: media_pages[{idx}] media_kind must be 'image', got {p_kind!r}",
+                )
+            p_mime = page.get("media_mime")
+            if not isinstance(p_mime, str) or p_mime not in _ALLOWED_MEDIA_PAGE_MIMES:
+                raise ReleaseError(
+                    f"{error_prefix}_media_invalid",
+                    f"{expected_key}: media_pages[{idx}] media_mime must be one of {sorted(_ALLOWED_MEDIA_PAGE_MIMES)}, got {p_mime!r}",
+                )
+            p_path = str(page.get("media_path") or "").strip()
+            p_aid = str(page.get("media_artifact_id") or "").strip()
+            if not p_path or not _SHA256_ARTIFACT_RE.match(p_aid):
+                raise ReleaseError(
+                    f"{error_prefix}_media_invalid",
+                    f"{expected_key}: media_pages[{idx}] requires media_path and sha256:<64hex> media_artifact_id",
                 )
             p_file = _verify_relative_media_path(suite_root, p_path, expected_key)
             actual_p_digest = sha256_prefixed(p_file.read_bytes())
@@ -4339,7 +4401,30 @@ def _verify_media_pages_and_pdf(
     meta = doc.get("metadata") if isinstance(doc.get("metadata"), Mapping) else {}
     pdf_path = str(meta.get("pdf_path") or "").strip()
     if pdf_path:
-        _verify_relative_media_path(suite_root, pdf_path, expected_key)
+        if not pdf_path.lower().endswith(".pdf"):
+            raise ReleaseError(
+                f"{error_prefix}_media_invalid",
+                f"{expected_key}: metadata.pdf_path must end with .pdf, got {pdf_path!r}",
+            )
+        pdf_file = _verify_relative_media_path(suite_root, pdf_path, expected_key)
+        pdf_bytes = pdf_file.read_bytes()
+        if not pdf_bytes.startswith(b"%PDF-"):
+            raise ReleaseError(
+                f"{error_prefix}_media_invalid",
+                f"{expected_key}: metadata.pdf_path {pdf_path!r} does not start with %PDF- magic header",
+            )
+        expected_pdf_sha = str(meta.get("pdf_sha256") or "").strip()
+        if not _SHA256_ARTIFACT_RE.match(expected_pdf_sha):
+            raise ReleaseError(
+                f"{error_prefix}_media_invalid",
+                f"{expected_key}: metadata.pdf_sha256 missing or invalid ({expected_pdf_sha!r})",
+            )
+        actual_pdf_sha = sha256_prefixed(pdf_bytes)
+        if actual_pdf_sha != expected_pdf_sha:
+            raise ReleaseError(
+                f"{error_prefix}_media_digest_mismatch",
+                f"{expected_key}: PDF SHA-256 mismatch: expected {expected_pdf_sha}, got {actual_pdf_sha}",
+            )
 
 
 def verify_and_package_materialized_suite(

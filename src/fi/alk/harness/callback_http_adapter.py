@@ -772,7 +772,7 @@ def _extract_media_entries(
 
 
 def _media_input_accepts_pdf(payload: dict[str, Any]) -> bool:
-    """Return True iff media_input config explicitly declares PDF acceptance."""
+    """Return True iff explicit ``media_input`` config declares PDF acceptance (F10)."""
     sources: list[Any] = []
     env_json = (os.environ.get("ALK_MEDIA_INPUT_JSON") or "").strip()
     if env_json:
@@ -781,20 +781,18 @@ def _media_input_accepts_pdf(payload: dict[str, Any]) -> bool:
         except ValueError:
             pass
     raw_meta = payload.get("metadata")
-    if isinstance(raw_meta, Mapping):
-        sources.append(raw_meta.get("media_input"))
-        sources.append(raw_meta)
+    if isinstance(raw_meta, Mapping) and isinstance(raw_meta.get("media_input"), Mapping):
+        sources.append(raw_meta["media_input"])
     for src in sources:
         if not isinstance(src, Mapping):
             continue
         if src.get("accepts_pdf") is True:
             return True
-        for list_key in ("accepted_mimes", "accepts", "formats"):
-            vals = src.get(list_key)
-            if isinstance(vals, (list, tuple, set)):
-                lowered = {str(v).strip().lower() for v in vals}
-                if "application/pdf" in lowered or "pdf" in lowered:
-                    return True
+        vals = src.get("accepted_mimes")
+        if isinstance(vals, (list, tuple, set)):
+            lowered = {str(v).strip().lower() for v in vals}
+            if "application/pdf" in lowered or "pdf" in lowered:
+                return True
     return False
 
 
