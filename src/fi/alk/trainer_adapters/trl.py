@@ -346,6 +346,8 @@ class FutureAgiEnvironment:
     _tool_name_map: Mapping[str, str] = {}
     _listed_tool_schemas: Mapping[str, Mapping[str, Any]] = {}
     _speech_tool: str | None = None
+    # The environment's brief for its agent, read once from the probe episode's listing; None when it has none.
+    _agent_brief: str | None = None
     _terminal_tool: str | None = None
     _terminal_arg: str | None = None
 
@@ -771,12 +773,16 @@ def environment_factory(
     max_concurrent_sessions: int = DEFAULT_MAX_CONCURRENT_SESSIONS,
     reward_fn: RewardFn | None = None,
     tools: list[Mapping[str, Any]] | None = None,
+    agent_brief: str | None = None,
     **sdk_options: Any,
 ) -> type[FutureAgiEnvironment]:
     """A class for ``environment_factory``. Reads the tools from one short episode unless ``tools`` is given.
 
     When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
+
+    The probe's listing also carries the environment's ``agent_brief``, which opens the default system prompt for
+    every episode of this class. With ``tools=`` nothing reads it: pass ``agent_brief=`` too ("" for none).
 
     Weighted reward::
 
@@ -810,6 +816,8 @@ def environment_factory(
             terminal = probe.terminal_tool
             terminal_arg = getattr(probe, "terminal_arg", None)
             openai_listing = probe._listing(format="openai")
+            if agent_brief is None:
+                agent_brief = str(openai_listing.get("agent_brief") or "") or None
             for entry in openai_listing.get("tools") or []:
                 if isinstance(entry, Mapping):
                     ename = str(_function_part(entry).get("name") or "")
@@ -831,6 +839,13 @@ def environment_factory(
         terminal = None
         terminal_arg = None
         speech_tool = _speech_tool_from_specs(tools)
+        if agent_brief is None:
+            # Logged, not warned: callers that pass tools= count their warnings or turn them into errors.
+            logger.warning(
+                "environment_factory(tools=...) opens no probe episode, so the environment's agent brief (its role, "
+                "the world's clock, its policy) was not read: pass agent_brief= (the tool listing's `agent_brief`) or "
+                "put your own system prompt in every prompt, or the model is told only how to use the tools"
+            )
     gate = SessionGate.for_process(max_concurrent_sessions)
     namespace: dict[str, Any] = {
         "environment": environment,
@@ -866,6 +881,7 @@ def environment_factory(
     namespace["_tool_name_map"] = tool_name_map
     namespace["_listed_tool_schemas"] = listed_tool_schemas
     namespace["_speech_tool"] = speech_tool
+    namespace["_agent_brief"] = agent_brief
     namespace["_terminal_tool"] = terminal
     namespace["_terminal_arg"] = terminal_arg
     return type(
@@ -922,7 +938,17 @@ def _is_futureagi_environment(obj: Any) -> bool:
 
 
 def _default_system_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
-    if getattr(env_cls, "_terminal_arg", None):
+    """The environment's own brief for its agent when the listing served one (its role, the world's clock, what it
+    may do), then how to speak and end; the generic line alone only when the environment has no brief."""
+    brief = str(getattr(env_cls, "_agent_brief", None) or "").strip()
+    how = _tool_use_prompt(env_cls)
+    return f"{brief}\n\n{how}" if brief else how
+
+
+def _tool_use_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
+    # The platform's policy evaluation picks between the same two lines by the same test: an episode that takes
+    # its answer in the terminal call and has nobody to speak to.
+    if getattr(env_cls, "_terminal_arg", None) is not None and getattr(env_cls, "_speech_tool", None) is None:
         return sdk.CORPUS_SYSTEM_PROMPT
     raw_to_method = {
         raw: method for method, raw in getattr(env_cls, "_tool_name_map", {}).items()
