@@ -4,11 +4,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
-- Tool calls of a Python agent that the harness starts with `uv run` are read again
-  (`fi.alk.harness.simulation_mark_bootstrap`): the startup hook now hands its signing token to a
-  `uv run ... python` child, as it does to a Python child started directly. Before, every tool record of
-  such an agent was unsigned, and its calls failed as `tool_trace file has N unreadable record(s)`. Any
-  other program started through `uv run` still gets no token.
+- Tool calls of a Python agent that the harness starts for each turn are read again
+  (`fi.alk.harness.simulation_mark_bootstrap`) when it is started with `uv run ... python` or by a relative path such
+  as `.venv/bin/python`, as uv, pip and Poetry projects are: the startup hook now hands its signing token to that
+  child, as it does to one started by name. Before, every tool record of such an agent was unsigned, and its calls
+  failed as `tool_trace file has N unreadable record(s)`. Any other program, and any other `python` file in the
+  project, still gets no token.
 - TRL trainer follow-ups (`fi.alk.trainer_adapters.trl`, TH-16696): each episode's default system prompt opens
   with the brief from its own listing, so its clock line is that episode's world's and not the probe episode's
   (one more listing read per episode, only when the environment serves a brief; a brief passed as `agent_brief=`

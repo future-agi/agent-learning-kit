@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from fi.alk.harness import bundle_author_v2 as author
 from fi.alk.harness import call_runner as cr
 from fi.alk.harness import process_runtime as pr
 
@@ -1830,7 +1831,40 @@ print(json.dumps({"first": first, "second": second}))
     assert reported == {"first": "call-1", "second": "call-2"}
 
 
-def test_a_uv_run_python_child_signs_and_other_uv_children_get_no_token(tmp_path: Path) -> None:
+def test_the_uv_launch_rules_match_the_bundle_authors(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location("mark_hook_uv_rules", HOOK)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    venv = tmp_path / ".venv" / "bin"
+    venv.mkdir(parents=True)
+    for name in ("python", "python3"):
+        (venv / name).symlink_to(sys.executable)
+
+    assert hook._UV_RUN_FLAGS == author._UV_RUN_FLAGS
+    assert hook._INTERPRETER.pattern == author._INTERPRETER.pattern
+
+    # The author reads a path by its last part; the hook signs only for the interpreter it runs on.
+    refused_on_purpose = {"./python", "/another/bin/python3"}
+    for program in (
+        "python",
+        "python3",
+        "python3.12",
+        "python3.12.4",
+        ".venv/bin/python",
+        ".venv/bin/python3",
+        str(venv / "python"),
+        *refused_on_purpose,
+    ):
+        command = ["uv", "run", *sorted(author._UV_RUN_FLAGS), program, "agent.py"]
+        script = author._python_bound_script_index(command, [{"module": "agent"}], ".")
+        assert script == len(command) - 1, program
+        signs = bool(hook._uv_run_python_argv(command, str(tmp_path)))
+        assert signs is (program not in refused_on_purpose), program
+
+
+def test_a_python_child_signs_through_uv_or_by_path_and_others_get_no_token(
+    tmp_path: Path,
+) -> None:
     project = tmp_path / "project"
     bin_dir = tmp_path / "bin"
     for directory in (project, bin_dir):
@@ -1845,6 +1879,12 @@ def test_a_uv_run_python_child_signs_and_other_uv_children_get_no_token(tmp_path
             encoding="utf-8",
         )
         uv.chmod(0o755)
+    (project / ".venv" / "bin").mkdir(parents=True)
+    (project / ".venv" / "bin" / "python").symlink_to(sys.executable)
+    (project / "python").write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8"
+    )
+    (project / "python").chmod(0o755)
     script = """
 import json, os, subprocess
 
@@ -1856,12 +1896,20 @@ SIGN = (
 SHOW = "import os; print(os.environ.get('ALK_HOOK_AUTH_TOKEN') or '')"
 
 
-def run(*command):
-    done = subprocess.run(command, capture_output=True, text=True, check=True, timeout=20)
+def run(*command, cwd=None):
+    done = subprocess.run(
+        command, capture_output=True, text=True, check=True, timeout=20, cwd=cwd
+    )
     return done.stdout.strip()
 
 
+VENV = ".venv/bin/python"
 print(json.dumps({
+    "venv_through_uv": json.loads(run("uv", "run", "--no-sync", VENV, "-c", SIGN)),
+    "venv_by_path": json.loads(run(VENV, "-c", SIGN)),
+    "venv_from_another_folder": json.loads(run("project/" + VENV, "-c", SIGN, cwd="..")),
+    "project_python_through_uv": json.loads(run("uv", "run", "--no-sync", "./python", "-c", SIGN)),
+    "project_python": json.loads(run("./python", "-c", SIGN)),
     "by_name": json.loads(run("uv", "run", "--no-sync", "python", "-c", SIGN)),
     "by_path": json.loads(run(os.environ["OUR_UV"], "run", "--no-sync", "python", "-c", SIGN)),
     "unknown_flag": json.loads(run("uv", "run", "--isolated", "python", "-c", SIGN)),
@@ -1883,11 +1931,24 @@ print(json.dumps({
         )
     )
 
-    for started in ("by_name", "by_path"):
+    for started in (
+        "by_name",
+        "by_path",
+        "venv_through_uv",
+        "venv_by_path",
+        "venv_from_another_folder",
+    ):
         record, visible = reported[started]
-        assert cr._verify_hook_record(record, "uv-child-token")
-        assert visible is None
-    for refused in ("unknown_flag", "uv_in_the_project"):
-        assert not cr._verify_hook_record(reported[refused][0], "uv-child-token")
+        assert cr._verify_hook_record(record, "uv-child-token"), started
+        assert visible is None, started
+    for refused in (
+        "unknown_flag",
+        "uv_in_the_project",
+        "project_python_through_uv",
+        "project_python",
+    ):
+        record, visible = reported[refused]
+        assert not cr._verify_hook_record(record, "uv-child-token"), refused
+        assert visible is None, refused
     assert reported["isolated_python"] == ""
     assert reported["shell"] == ""

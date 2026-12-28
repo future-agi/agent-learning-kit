@@ -882,6 +882,15 @@ def _hook_propagation_pairs() -> list:
     return pairs
 
 
+def _path_in(exe: object, cwd: object) -> str:
+    """`exe` as a child started in `cwd` finds it; a bare name is left to its PATH."""
+    text = os.fsdecode(exe) if isinstance(exe, (bytes, bytearray)) else str(exe or "")
+    if not os.path.dirname(text) or os.path.isabs(text):
+        return text
+    folder = os.fsdecode(cwd) if cwd else os.getcwd()  # type: ignore[arg-type]
+    return os.path.join(os.path.abspath(folder), text)
+
+
 def _is_hooked_python_executable(exe: object) -> bool:
     if not exe or not sys.executable:
         return False
@@ -931,7 +940,13 @@ def _python_argv_loads_sitecustomize(argv: object) -> bool:
     return True
 
 
-def _uv_run_python_argv(argv: object) -> list[str]:
+def _uv_run_python_argv(argv: object, cwd: object = None) -> list[str]:
+    """The Python command in ``uv run <flags> <python> ...``, or an empty list.
+
+    A bare name is accepted by its form; a path must lead to the interpreter running
+    this process. Without ``--no-sync``, uv syncs before it starts Python and whatever
+    that sync runs inherits the token; the subprocess adapter always passes ``--no-sync``.
+    """
     items = [
         os.fsdecode(raw) if isinstance(raw, (bytes, bytearray)) else str(raw)
         for raw in argv or []  # type: ignore[attr-defined]
@@ -941,7 +956,11 @@ def _uv_run_python_argv(argv: object) -> list[str]:
     command = items[2:]
     while command and command[0] in _UV_RUN_FLAGS:
         command = command[1:]
-    if not command or not _PYTHON_COMMAND.fullmatch(command[0]):
+    if not command or not _INTERPRETER.fullmatch(os.path.basename(command[0])):
+        return []
+    if os.path.dirname(command[0]) and not _is_hooked_python_executable(
+        _path_in(command[0], cwd)
+    ):
         return []
     return command
 
@@ -958,10 +977,12 @@ def _pythonpath_has_hook_first(pythonpath: str) -> bool:
         return False
 
 
-def _should_propagate_to_child(executables: object, argv: object, pythonpath: str) -> bool:
+def _should_propagate_to_child(
+    executables: object, argv: object, pythonpath: str, cwd: object = None
+) -> bool:
     if not _hook_propagation_pairs():
         return False
-    uv_python_argv = _uv_run_python_argv(argv)
+    uv_python_argv = _uv_run_python_argv(argv, cwd)
     if not _python_argv_loads_sitecustomize(uv_python_argv or argv):
         return False
     if not _pythonpath_has_hook_first(pythonpath):
@@ -975,6 +996,8 @@ def _should_propagate_to_child(executables: object, argv: object, pythonpath: st
     existing = []
     for cand in candidates:
         text = os.fsdecode(cand) if isinstance(cand, (bytes, bytearray)) else str(cand)
+        if not uv_python_argv:
+            text = _path_in(text, cwd)
         if text and os.path.exists(text):
             existing.append(text)
     if not existing:
@@ -985,8 +1008,9 @@ def _should_propagate_to_child(executables: object, argv: object, pythonpath: st
 
 
 _UV_LAUNCHERS = frozenset({"uv"})
+# Copies of `_UV_RUN_FLAGS` and `_INTERPRETER` in bundle_author_v2.py: change them together.
 _UV_RUN_FLAGS = frozenset({"--no-sync", "--frozen", "--locked", "--offline"})
-_PYTHON_COMMAND = re.compile(r"python(?:3(?:\.\d+)?)?")
+_INTERPRETER = re.compile(r"python[0-9.]*")
 _HOOKED_NODE_LAUNCHERS = frozenset(
     {"node", "nodejs", "npm", "npx", "pnpm", "yarn", "tsx", "ts-node", "bun"}
 )
@@ -1137,7 +1161,9 @@ def _install_child_env_hooks() -> None:
                     executable_list = args_list[1]
                     env_list = args_list[5]
                     pypath = _extract_from_env_list(env_list, "PYTHONPATH")
-                    if _should_propagate_to_child(executable_list, argv, pypath):
+                    if _should_propagate_to_child(
+                        executable_list, argv, pypath, args_list[4]
+                    ):
                         pairs = _hook_propagation_pairs()
                     elif _should_propagate_node_token(
                         executable_list,
