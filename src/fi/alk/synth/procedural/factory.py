@@ -18,6 +18,7 @@ from ...harness.corpora.manifest import canonical_json_bytes
 from ..materialize import (
     MaterializationResult,
     ProceduralTaskMaterializationSpec,
+    compose_framed_prompt,
     compute_materialization_digest,
 )
 from ..quality import QualityStats
@@ -731,7 +732,11 @@ def materialize_task(
             f"across discrete berths respecting {len(task.rules.get('no_moves') or ())} storm no-move "
             f"window(s) while minimizing weighted turnaround delay."
         )
-        prompt = parsed_prompt or parsed_brief or default_brief
+        prompt = (
+            compose_framed_prompt(parsed_prompt, default_brief)
+            if parsed_prompt
+            else (parsed_brief or default_brief)
+        )
         ground_truth: dict[str, Any] = {
             "task_id": task_id,
             "domain": "portsim",
@@ -773,8 +778,9 @@ def materialize_task(
             "crane_outages": len(task.rules.get("crane_outages") or ()),
             "urgent_cargo": bool(urgent_cargo or priority_diversion),
             "tight_turnaround": bool(tight_turnaround),
-            "seed": int(seed),
         }
+        if eff_split != "test":
+            meta["seed"] = int(seed)
 
     elif domain == "airops":
         from ...bench.runners.discrete_event import airops_pack_entry_to_task_pair  # noqa: PLC0415
@@ -822,7 +828,11 @@ def materialize_task(
             f"{len(task['tails'])} aircraft tails under airport arrival/departure capacity drops "
             "while minimizing passenger delay and cancellation cost."
         )
-        prompt = parsed_prompt or parsed_brief or default_brief
+        prompt = (
+            compose_framed_prompt(parsed_prompt, default_brief)
+            if parsed_prompt
+            else (parsed_brief or default_brief)
+        )
         ground_truth = {
             "task_id": task_id,
             "domain": "airops",
@@ -867,8 +877,9 @@ def materialize_task(
             "flights": len(task["flights"]),
             "tails": len(task["tails"]),
             "crew_timeout_count": len(task.get("crew_timeout_metadata") or ()),
-            "seed": int(seed),
         }
+        if eff_split != "test":
+            meta["seed"] = int(seed)
 
     elif domain == "wordle":
         import random as _random  # noqa: PLC0415
@@ -890,6 +901,17 @@ def materialize_task(
         adversarial = bool(params.get("adversarial", tier == "hard"))
         vocab = load_wordle_answer_words() if adversarial else load_enable5_words()
         buckets = partition_wordle_tiers()
+        # INV-2: Derive Wordle target RNG seed with HMAC-SHA256 when a seal_secret is
+        # supplied (and domain-separated SHA-256 otherwise) so public task_id / seed values
+        # cannot reconstruct target_word.
+        eff_wordle_secret = resolve_seal_secret(seal_secret) if seal_secret is not None else None
+        wordle_rng_seed = derive_seed(
+            int(seed),
+            "wordle",
+            tier,
+            task_id,
+            seal_secret=eff_wordle_secret,
+        )
         explicit_word = params.get("target_word")
         if explicit_word is not None and str(explicit_word).strip():
             target_word = str(explicit_word).strip().lower()
@@ -897,11 +919,11 @@ def materialize_task(
             adv_entries = select_adversarial_wordle_targets(
                 min_failure_rate=ADVERSARIAL_MIN_FAILURE_RATE
             )
-            rng = _random.Random(int(seed))
+            rng = _random.Random(wordle_rng_seed)
             target_word = str(rng.choice(adv_entries)["word"]) if adv_entries else str(rng.choice(buckets["hard"]))
         else:
             pool = buckets[tier]
-            rng = _random.Random(int(seed))
+            rng = _random.Random(wordle_rng_seed)
             target_word = str(rng.choice(pool))
 
         guesses_used, greedy_solved = solve_wordle_greedy(
@@ -916,7 +938,11 @@ def materialize_task(
             f"Play Wordle ({tier} tier)! Guess the secret {WORDLE_WORD_LENGTH}-letter English word "
             f"within {WORDLE_MAX_GUESSES} guesses using per-letter feedback."
         )
-        prompt = parsed_prompt or parsed_brief or default_brief
+        prompt = (
+            compose_framed_prompt(parsed_prompt, default_brief)
+            if parsed_prompt
+            else (parsed_brief or default_brief)
+        )
         ground_truth = {
             "task_id": task_id,
             "domain": "wordle",
@@ -960,7 +986,6 @@ def materialize_task(
             "difficulty_tier": tier,
             "hard_mode": hard_mode,
             "enforce_dictionary": enforce_dictionary,
-            "seed": int(seed),
         }
 
     elif domain == "sqlfix":
@@ -991,7 +1016,7 @@ def materialize_task(
                 else None
             ),
         )
-        prompt = parsed_prompt or parsed_brief or built["prompt"]
+        prompt = compose_framed_prompt(parsed_prompt or parsed_brief, built["prompt"])
         ground_truth = {
             "task_id": task_id,
             "domain": "sqlfix",
@@ -1132,7 +1157,7 @@ def materialize_task(
             f"Card Arithmetic ({tier}, level={level}): combine every card {card_ranks} exactly once "
             f"using +, -, *, / and parentheses to reach target {target_val}."
         )
-        prompt = parsed_prompt or parsed_brief or default_brief
+        prompt = compose_framed_prompt(parsed_prompt or parsed_brief, default_brief)
         final_chk = check(sol_text, card_ranks, target_val) if sol_text and card_ranks else None
         card_solution_valid = bool(
             final_chk is not None
@@ -1185,8 +1210,9 @@ def materialize_task(
             "level": level,
             "solution_count": sol_count_val,
             "requires_fraction": req_frac_val,
-            "seed": int(seed),
         }
+        if eff_split != "test":
+            meta["seed"] = int(seed)
 
     from .render import BOARD_HEIGHT, BOARD_WIDTH, render_procedural_board  # noqa: PLC0415
 

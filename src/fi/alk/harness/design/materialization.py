@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import uuid
@@ -58,6 +59,7 @@ MATERIALIZATION_CONFIG = "materialization_config.json"
 PRIVATE_GROUND_TRUTH_DIR = "private/ground_truth"
 PRIVATE_SPECS_DIR = "private/specs"
 PRIVATE_CHECKS_DIR = "private/checks"
+PRIVATE_SEAL_SECRET_FILE = "private/.seal_secret"
 HYBRID_WORLD_SEED_FILE = "world_seed.sql"
 CALIBRATION_FILE = "calibration.json"
 _PRIVATE_SPEC_STAGING_FILE = "materialization_spec.private.json"
@@ -924,6 +926,7 @@ def _sanitize_public_metadata(
         "transcript",
         "optimal_value",
         "fields",
+        "seed",
     }
     for key, value in raw_metadata.items():
         key_l = str(key).lower()
@@ -2394,13 +2397,243 @@ def calibrate_materialized_workspace(
     return report_dict
 
 
+_COMPARE_PUNCT_RE = re.compile(r"[^\w\s]+", re.UNICODE)
+
+_PROMPT_DIVERSITY_ENFORCED_MODALITIES: frozenset[str] = frozenset(
+    {"ocr_document", "multimodal_vqa"}
+)
+_DIRECTIVE_TYPE_TO_MODALITY: dict[str, str] = {
+    "document": "ocr_document",
+    "visual": "multimodal_vqa",
+    "utterance": "speech_asr",
+    "procedural_task": "procedural_sim",
+}
+_EXEMPT_DEFAULT_PROMPTS: frozenset[str] = frozenset(
+    {
+        "transcribe the spoken audio verbatim",
+    }
+)
+_WORDLE_STANDARD_BOILERPLATE_WORDS: frozenset[str] = frozenset(
+    {
+        "agent",
+        "amber",
+        "board",
+        "brief",
+        "cards",
+        "chart",
+        "check",
+        "clean",
+        "eight",
+        "empty",
+        "error",
+        "every",
+        "exact",
+        "field",
+        "final",
+        "first",
+        "green",
+        "guess",
+        "input",
+        "lower",
+        "match",
+        "model",
+        "plays",
+        "query",
+        "right",
+        "rules",
+        "score",
+        "seven",
+        "solve",
+        "split",
+        "state",
+        "table",
+        "tests",
+        "three",
+        "tiles",
+        "total",
+        "train",
+        "tries",
+        "turns",
+        "upper",
+        "using",
+        "valid",
+        "value",
+        "words",
+        "world",
+        "wrong",
+    }
+)
+
+
+def _workspace_seal_secret(workspace: Path) -> bytes:
+    """Return (or lazily mint) a 32-byte CSPRNG workspace seal secret under ``private/``."""
+    secret_path = Path(workspace) / PRIVATE_SEAL_SECRET_FILE
+    if secret_path.is_file():
+        try:
+            raw = secret_path.read_bytes()
+            if len(raw) >= 16:
+                return raw
+        except OSError:
+            pass
+    secret_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(secret_path.parent, 0o700)
+    except OSError:
+        pass
+    fresh = secrets.token_bytes(32)
+    tmp_path = secret_path.with_suffix(".tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, fresh)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, secret_path)
+    try:
+        os.chmod(secret_path, 0o600)
+    except OSError:
+        pass
+    return fresh
+
+
 def _normalize_compare_text(text: str) -> str:
-    """Normalize whitespace and case for duplicate-text comparisons."""
-    return " ".join(str(text or "").strip().split()).casefold()
+    """Normalize punctuation, whitespace, and case for duplicate-text comparisons."""
+    cleaned = _COMPARE_PUNCT_RE.sub(" ", str(text or ""))
+    return " ".join(cleaned.split()).casefold()
 
 
-def prompt_diversity_problem(prompts: Sequence[str]) -> str | None:
+def _infer_suite_modality(
+    workspace: Path,
+    *,
+    modality: str | None = None,
+    directive_types: Sequence[str] = (),
+) -> str | None:
+    if isinstance(modality, str) and modality.strip():
+        return modality.strip().lower()
+    cfg = _load_materialization_config(workspace)
+    cfg_mod = str(cfg.get("modality") or "").strip().lower()
+    if cfg_mod:
+        return cfg_mod
+    mapped = {
+        _DIRECTIVE_TYPE_TO_MODALITY[dt]
+        for raw_dt in directive_types
+        if (dt := str(raw_dt or "").strip().lower()) in _DIRECTIVE_TYPE_TO_MODALITY
+    }
+    if len(mapped) == 1:
+        return next(iter(mapped))
+    return None
+
+
+def _is_exempt_system_default_prompt(normalized_prompt: str) -> bool:
+    if normalized_prompt in _EXEMPT_DEFAULT_PROMPTS:
+        return True
+    if normalized_prompt.startswith("play wordle ") and "guess the secret" in normalized_prompt:
+        return True
+    return False
+
+
+def _find_leaked_prose_gt_key(
+    prose: str,
+    ground_truth: Mapping[str, Any] | None,
+) -> str | None:
+    """Detect nontrivial graded/secret ground-truth values leaked into ``passes_when`` or ``prompt``.
+
+    Designed for ``split == 'test'`` INV-2 enforcement while avoiding false positives on
+    standard prompt vocabulary or agent-visible public puzzle inputs (such as Card Arithmetic
+    card ranks/targets or SQLFix public DDL/buggy SQL).
+    """
+    text = str(prose or "").strip()
+    if not text or not isinstance(ground_truth, Mapping):
+        return None
+
+    _, graded_gt = _collect_graded_gt_fields(ground_truth)
+    if graded_gt:
+        if direct_hit := _find_leaked_graded_gt_key(text, graded_gt):
+            return direct_hit
+
+    text_folded = text.casefold()
+    text_ws_norm = " ".join(text.split()).casefold()
+
+    # 1. Held-out secret procedural / ASR answer keys.
+    target_word = ground_truth.get("target_word")
+    if isinstance(target_word, str):
+        tw = target_word.strip().lower()
+        if len(tw) >= 4 and tw.isalpha():
+            word_pat = re.compile(rf"(?<!\w){re.escape(tw)}(?!\w)", re.IGNORECASE)
+            if word_pat.search(text):
+                # Avoid false positives if a random 5-letter target happens to be a generic
+                # prompt word (e.g. "rules", "guess") unless explicitly highlighted/quoted.
+                if tw not in _WORDLE_STANDARD_BOILERPLATE_WORDS:
+                    return "target_word"
+                explicit_leak_pat = re.compile(
+                    rf"(?:['\"`]{re.escape(tw)}['\"`]"
+                    rf"|\b{re.escape(tw.upper())}\b"
+                    rf"|(?:target|answer|secret|word)\s*(?:is|=|:)\s*['\"`]?{re.escape(tw)}\b)",
+                )
+                if explicit_leak_pat.search(text):
+                    return "target_word"
+
+    for secret_key in ("solution", "oracle_sql"):
+        sval = ground_truth.get(secret_key)
+        if isinstance(sval, str):
+            snorm = " ".join(sval.split()).casefold()
+            if len(snorm) >= 4 and snorm in text_ws_norm:
+                return secret_key
+
+    for transcript_key in ("written_form", "spoken_form"):
+        tval = ground_truth.get(transcript_key)
+        if isinstance(tval, str):
+            tnorm = " ".join(tval.split()).casefold()
+            if len(tnorm) >= 12 and tnorm in text_ws_norm:
+                return transcript_key
+
+    # 2. Graded structured fields / spoken entities substring check (nontrivial values only).
+    for gt_key, gt_val in graded_gt.items():
+        if not _is_nontrivial_gt_value(gt_val):
+            continue
+        if isinstance(gt_val, str):
+            cleaned = gt_val.strip()
+            if not cleaned or cleaned.lower() in _TRIVIAL_SEED_STRINGS:
+                continue
+            num = _coerce_numeric(cleaned)
+            if num is not None:
+                # Skip tiny plain integers (e.g. "6", "24", "100") that appear in rules/thresholds;
+                # catch multi-digit IDs/amounts (>= 1000) or decimals/formatted currency values.
+                if abs(num) < 1000.0 and num == int(num) and "." not in cleaned and not any(
+                    sym in cleaned for sym in ("$", "€", "£", "¥", "₹", ",")
+                ):
+                    continue
+            elif len(cleaned) < 5:
+                continue
+            pat = re.compile(rf"(?<!\w){re.escape(cleaned)}(?!\w)", re.IGNORECASE)
+            if pat.search(text) or (len(cleaned) >= 8 and cleaned.casefold() in text_folded):
+                return gt_key
+        elif isinstance(gt_val, (int, float)) and not isinstance(gt_val, bool):
+            fval = float(gt_val)
+            if abs(fval) >= 1000.0 or (fval != int(fval) and fval != 0.0):
+                candidates = {str(gt_val)}
+                if isinstance(gt_val, float):
+                    candidates.add(f"{gt_val:.2f}")
+                    candidates.add(f"{gt_val:,.2f}")
+                else:
+                    candidates.add(f"{gt_val:,}")
+                for cand in candidates:
+                    if re.search(rf"(?<!\w){re.escape(cand)}(?!\w)", text):
+                        return gt_key
+
+    return None
+
+
+def prompt_diversity_problem(
+    prompts: Sequence[str],
+    *,
+    modality: str | None = None,
+) -> str | None:
     """Return an actionable error message when a materialized suite repeats boilerplate prompts.
+
+    Scoped to visual/document extraction modalities (``ocr_document`` and ``multimodal_vqa``)
+    where identical boilerplate prompts across a suite are a product defect. Audio ASR suites
+    (``speech_asr``) and procedural simulation suites (``procedural_sim``) legitimately share
+    canonical task instructions and are exempt.
 
     Triggers when:
     - ``len(prompts) >= 3`` and 100% of scenarios share the exact same normalized prompt, OR
@@ -2410,12 +2643,17 @@ def prompt_diversity_problem(prompts: Sequence[str]) -> str | None:
     Suites with 1–2 scenarios are exempt so small synthetic fixtures and single-scenario edits
     are never rejected.
     """
+    eff_modality = str(modality or "").strip().lower() or None
+    if eff_modality is not None and eff_modality not in _PROMPT_DIVERSITY_ENFORCED_MODALITIES:
+        return None
     normalized = [_normalize_compare_text(p) for p in prompts]
     total = len(normalized)
     if total < 3:
         return None
     counts = Counter(normalized)
     top_prompt, top_count = counts.most_common(1)[0]
+    if eff_modality is None and _is_exempt_system_default_prompt(top_prompt):
+        return None
     preview = (top_prompt[:90] + "...") if len(top_prompt) > 90 else top_prompt
     if total == 3 and top_count == 3:
         return (
@@ -2487,6 +2725,11 @@ def _synthesize_passes_when(
             "Transcribes the target speaker audio accurately within WER threshold "
             "(asr_error_rate.v1)"
         )
+    elif vid == "fleurs_asr.v1":
+        base = (
+            "Transcribes the multilingual speech recording accurately within WER/CER threshold "
+            "(fleurs_asr.v1)"
+        )
     elif vid == "spoken_entities.v1":
         base = (
             "Extracts canonical final spoken entities accurately after any self-repair "
@@ -2507,6 +2750,11 @@ def _synthesize_passes_when(
             "Selects the single correct multiple-choice option grounded in the visual "
             "(mcq_vqa.v1)"
         )
+    elif vid == "descriptive_vqa.v1":
+        base = (
+            "Answers the visual reasoning question accurately with grounded factual detail "
+            "(descriptive_vqa.v1)"
+        )
     elif vid == "table_qa.v1":
         base = (
             "Extracts matching table cells with accurate type-aware values within tolerance "
@@ -2514,6 +2762,13 @@ def _synthesize_passes_when(
         )
     elif vid in ("multimodal_composite.v1", "multimodal_vqa.v1"):
         base = f"Satisfies every visual reasoning check accurately within verifier tolerances ({vid})"
+    elif vid == "synthetic_dispatch.v1":
+        base = (
+            "Completes all synthetic evaluation checks accurately within verifier thresholds "
+            "(synthetic_dispatch.v1)"
+        )
+    elif vid == "exact_match.v1":
+        base = "Returns the exact expected answer matching the ground truth (exact_match.v1)"
     elif vid == "portsim_berth.v1" or domain == "portsim":
         base = (
             "Schedules all vessels without berth, crane-pool, or storm-window violations near "
@@ -2758,7 +3013,9 @@ def _write_single_materialized_scenario(
     sample_rate = _extract_attr_or_key(result, "sample_rate", None)
     if sample_rate is not None:
         public_metadata["sample_rate"] = sample_rate
-    public_metadata["seed"] = seed
+    # INV-2: Never expose raw deterministic seed on held-out `test` split or Wordle tasks.
+    if split != "test" and str(public_metadata.get("domain") or "").lower() != "wordle":
+        public_metadata["seed"] = seed
 
     cleaned_passes_when = str(passes_when or "").strip()
     if cleaned_passes_when:
@@ -2767,6 +3024,13 @@ def _write_single_materialized_scenario(
                 f"scenario {name!r}: 'passes_when' must be distinct from 'brief' — write a "
                 "concise testable pass condition describing what the agent must produce or do to pass."
             )
+        if split == "test":
+            if leaked_key := _find_leaked_prose_gt_key(cleaned_passes_when, ground_truth):
+                raise ValueError(
+                    f"scenario {name!r}: INV-2 holdout violation — test-split 'passes_when' "
+                    f"leaks ground-truth value for {leaked_key!r}. Describe the pass rule "
+                    "without embedding held-out ground-truth answers."
+                )
         effective_tests = cleaned_passes_when
     else:
         effective_tests = _synthesize_passes_when(
@@ -2784,6 +3048,13 @@ def _write_single_materialized_scenario(
                 )
             ),
         )
+    if split == "test":
+        if leaked_prompt_key := _find_leaked_prose_gt_key(prompt, ground_truth):
+            raise ValueError(
+                f"scenario {name!r}: INV-2 holdout violation — test-split 'prompt' "
+                f"leaks ground-truth value for {leaked_prompt_key!r}. Write a task "
+                "instruction without embedding held-out ground-truth answers."
+            )
 
     # Canonical scenario.json following the locked Platform Wave 3 contract (ZERO raw GT!).
     scenario_doc: dict[str, Any] = {
@@ -3395,12 +3666,15 @@ def materialize_scenario_in_workspace(
     ensure_materialization_world(workspace, design_name)
     cache_dir = workspace / MATERIALIZE_CACHE_DIR
     cache_dir.mkdir(parents=True, exist_ok=True)
-    result = _materialize_one(
-        parsed["directive"],
-        seed=parsed["seed"],
-        split=parsed["split"],
-        cache_dir=cache_dir,
-    )
+    from ...synth.materialize import use_seal_secret  # noqa: PLC0415
+
+    with use_seal_secret(_workspace_seal_secret(workspace)):
+        result = _materialize_one(
+            parsed["directive"],
+            seed=parsed["seed"],
+            split=parsed["split"],
+            cache_dir=cache_dir,
+        )
     quality = dict(_extract_attr_or_key(result, "quality", {}) or {})
     if quality.get("passed") is not True:
         return (
@@ -3412,6 +3686,43 @@ def materialize_scenario_in_workspace(
                 "split": parsed["split"],
                 "quality": _sanitize_public_quality(quality, split=parsed["split"]),
                 "occluded_fields": _extract_occluded_fields(result),
+            },
+            True,
+        )
+    # Incremental prompt diversity guard so repeated single-scenario calls cannot silently
+    # accumulate boilerplate duplicates until seal_design.
+    new_prompt = str(_extract_attr_or_key(result, "prompt", "") or "").strip() or parsed["brief"]
+    existing_prompts: list[str] = []
+    scenarios_dir = workspace / SCENARIOS
+    if scenarios_dir.is_dir():
+        for sc_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
+            if sc_dir.name == parsed["key"] or not is_materialized_scenario_dir(sc_dir):
+                continue
+            try:
+                sc_doc = json.loads((sc_dir / "scenario.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(sc_doc, Mapping):
+                existing_prompts.append(
+                    str(
+                        sc_doc.get("instruction")
+                        or sc_doc.get("prompt")
+                        or sc_doc.get("brief")
+                        or ""
+                    )
+                )
+    if diversity_err := prompt_diversity_problem(
+        [*existing_prompts, new_prompt],
+        modality=modality,
+    ):
+        return (
+            {
+                "ok": False,
+                "error": "prompt_diversity_failed",
+                "message": diversity_err,
+                "scenario_key": parsed["key"],
+                "name": parsed["name"],
+                "split": parsed["split"],
             },
             True,
         )
@@ -3478,12 +3789,15 @@ def materialize_batch_in_workspace(
     cache_dir = workspace / MATERIALIZE_CACHE_DIR
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    results = _materialize_many(
-        [item["directive"] for item in parsed_items],
-        base_seed=base_seed,
-        splits=[item["split"] for item in parsed_items],
-        cache_dir=cache_dir,
-    )
+    from ...synth.materialize import use_seal_secret  # noqa: PLC0415
+
+    with use_seal_secret(_workspace_seal_secret(workspace)):
+        results = _materialize_many(
+            [item["directive"] for item in parsed_items],
+            base_seed=base_seed,
+            splits=[item["split"] for item in parsed_items],
+            cache_dir=cache_dir,
+        )
     if len(results) != len(parsed_items):
         raise RuntimeError(
             f"materialize_batch returned {len(results)} results for {len(parsed_items)} directives"
@@ -3494,7 +3808,17 @@ def materialize_batch_in_workspace(
         for parsed, res in zip(parsed_items, results, strict=True)
         if dict(_extract_attr_or_key(res, "quality", {}) or {}).get("passed") is True
     ]
-    if diversity_err := prompt_diversity_problem(passed_prompts):
+    if diversity_err := prompt_diversity_problem(passed_prompts, modality=modality):
+        failed_entries = [
+            {
+                "scenario_key": item["key"],
+                "name": item["name"],
+                "split": item["split"],
+                "error": "prompt_diversity_failed",
+                "reason": diversity_err,
+            }
+            for item in parsed_items
+        ]
         return (
             {
                 "ok": False,
@@ -3502,9 +3826,9 @@ def materialize_batch_in_workspace(
                 "message": diversity_err,
                 "total": len(parsed_items),
                 "succeeded_count": 0,
-                "failed_count": len(parsed_items),
+                "failed_count": len(failed_entries),
                 "succeeded": [],
-                "failed": [],
+                "failed": failed_entries,
             },
             True,
         )
@@ -3782,6 +4106,7 @@ def verify_and_package_materialized_suite(
     private_specs_root = suite_root / PRIVATE_SPECS_DIR
     materialized_splits: dict[str, str] = {}
     materialized_prompts: list[str] = []
+    materialized_directive_types: list[str] = []
     materialized_count = 0
 
     for scenario_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
@@ -4029,6 +4354,25 @@ def verify_and_package_materialized_suite(
 
         # Scrub any raw GT keys, held-out spec secrets, and solver cost metrics out of public scenario.json (INV-2).
         sanitized_doc = _scrub_gt_keys_from_scenario_doc(doc)
+        if split == "test":
+            try:
+                gt_parsed_prose = json.loads(gt_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                gt_parsed_prose = None
+            if isinstance(gt_parsed_prose, Mapping):
+                for field_label, prose_val in (
+                    ("tests", sanitized_doc.get("tests")),
+                    ("instruction", sanitized_doc.get("instruction")),
+                ):
+                    if isinstance(prose_val, str) and prose_val.strip():
+                        if leaked_gt_key := _find_leaked_prose_gt_key(
+                            prose_val, gt_parsed_prose
+                        ):
+                            raise ReleaseError(
+                                "design_inv2_violation",
+                                f"{key}: held-out test scenario {field_label!r} leaks ground-truth "
+                                f"value for {leaked_gt_key!r}",
+                            )
         _atomic_write_json(scenario_json_path, sanitized_doc)
 
         materialized_prompts.append(
@@ -4039,10 +4383,18 @@ def verify_and_package_materialized_suite(
                 or ""
             )
         )
+        materialized_directive_types.append(str(full_mat_spec.get("type") or ""))
         materialized_splits[key] = split
 
     if materialized_count > 0:
-        if diversity_err := prompt_diversity_problem(materialized_prompts):
+        eff_modality = _infer_suite_modality(
+            suite_root,
+            modality=modality,
+            directive_types=materialized_directive_types,
+        )
+        if diversity_err := prompt_diversity_problem(
+            materialized_prompts, modality=eff_modality
+        ):
             raise ReleaseError("design_prompt_diversity_failed", diversity_err)
         # INV-2 final sweep: guarantee zero ground_truth.json or staged private specs remain under scenarios/.
         stray_gt = [

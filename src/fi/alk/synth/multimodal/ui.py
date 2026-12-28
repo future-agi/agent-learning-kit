@@ -30,6 +30,7 @@ from ...harness.page_render import (
     render_page,
 )
 from ..document.factory import _ensure_prompt_has_field_keys
+from ..materialize import compose_framed_prompt
 from ..spec import SynthSpec
 
 ScreenType = Literal["dashboard", "settings", "checkout", "orders"]
@@ -2010,7 +2011,7 @@ def build_ui_tasks(
             f"[x0, y0, x1, y1]."
         )
         prompt = (
-            cleaned_custom_prompt
+            compose_framed_prompt(cleaned_custom_prompt, default_layout_prompt)
             if (cleaned_custom_prompt and primary_task_kind == "layout")
             else default_layout_prompt
         )
@@ -2041,25 +2042,8 @@ def build_ui_tasks(
         )
         if mcq_task is not None:
             if cleaned_custom_prompt and primary_task_kind == "mcq":
-                # Keep the generated A/B/C/D options intact if the custom prompt did not include them.
-                if "A)" in cleaned_custom_prompt and "B)" in cleaned_custom_prompt:
-                    mcq_prompt = cleaned_custom_prompt
-                else:
-                    opts = mcq_task.metadata.get("options") or {}
-                    opt_lines = [
-                        f"{letter}) {opts[letter]}"
-                        for letter in _OPTION_LETTERS
-                        if letter in opts
-                    ]
-                    mcq_prompt = "\n".join(
-                        [
-                            cleaned_custom_prompt,
-                            "",
-                            *opt_lines,
-                            "",
-                            "Answer with a single uppercase letter (A, B, C, or D).",
-                        ]
-                    )
+                # Always preserve the generated verified question + A/B/C/D options intact.
+                mcq_prompt = compose_framed_prompt(cleaned_custom_prompt, mcq_task.prompt)
                 mcq_task = replace(mcq_task, prompt=mcq_prompt)
             tasks.append(mcq_task)
 
@@ -2085,7 +2069,7 @@ def build_ui_tasks(
                 f'[x, y] or bounding box [x1, y1, x2, y2] in pixel coordinates as JSON.'
             )
             prompt = (
-                cleaned_custom_prompt
+                compose_framed_prompt(cleaned_custom_prompt, default_grounding_prompt)
                 if (cleaned_custom_prompt and primary_task_kind == "grounding")
                 else default_grounding_prompt
             )
@@ -2115,7 +2099,7 @@ def build_ui_tasks(
             '{"row", "col", "value"} objects.'
         )
         prompt = (
-            cleaned_custom_prompt
+            compose_framed_prompt(cleaned_custom_prompt, default_table_prompt)
             if (cleaned_custom_prompt and primary_task_kind == "table_qa")
             else default_table_prompt
         )

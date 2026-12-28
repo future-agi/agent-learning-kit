@@ -26,6 +26,7 @@ from ..document.templates import prepare_custom_document_html
 from ..materialize import (
     MaterializationResult,
     VisualMaterializationSpec,
+    compose_framed_prompt,
     compute_materialization_digest,
 )
 from ..quality import QualityGateResult, QualityStats, run_with_rejection_sampling
@@ -881,9 +882,10 @@ def materialize_visual(
         ok_png, png_err, png_w, png_h = _check_png_non_blank(rendered_dash.png)
         primary_qa = qas[0] if qas else None
         verifier_id = primary_qa.verifier_id if primary_qa is not None else "numeric_answer.v1"
-        prompt = parsed.prompt or (
+        generated_dash_prompt = (
             primary_qa.prompt if primary_qa is not None else f"Analyze dashboard: {dash.title}"
         )
+        prompt = compose_framed_prompt(parsed.prompt, generated_dash_prompt)
         dash_tasks_payload = [
             {
                 "task_id": f"dq{idx}_{q.qa_type}",
@@ -1409,7 +1411,10 @@ def materialize_visual(
     mark_geom = compute_chart_mark_geometry(chart, width=svg_w, height=svg_h)
     primary_qa = qas[0] if qas else None
     verifier_id = primary_qa.verifier_id if primary_qa is not None else "numeric_answer.v1"
-    prompt = parsed.prompt or (primary_qa.prompt if primary_qa is not None else f"Analyze the chart: {chart.title}")
+    generated_chart_prompt = (
+        primary_qa.prompt if primary_qa is not None else f"Analyze the chart: {chart.title}"
+    )
+    prompt = compose_framed_prompt(parsed.prompt, generated_chart_prompt)
     primary_verifier_config: dict[str, Any] = {}
     if primary_qa is not None:
         for tol_key in ("abs_tol", "rel_tol", "unit"):

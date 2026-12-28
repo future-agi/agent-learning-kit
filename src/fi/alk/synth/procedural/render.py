@@ -8,12 +8,14 @@ Security invariant (INV-2):
 - Functions in this module accept ONLY agent-visible public task parameters plus optional
   played agent actions/outcomes.
 - Secret target words, hidden card arithmetic solutions, CP-SAT / HiGHS optimal plans or
-  costs, oracle SQL, and hidden verification seeds are NEVER accepted or rendered.
+  costs, oracle SQL, hidden verification seeds, and seed-bearing ``task_id`` values are
+  NEVER rendered onto agent-visible PNG boards.
 """
 
 from __future__ import annotations
 
 import io
+import math
 import re
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
@@ -25,28 +27,42 @@ from PIL import Image, ImageDraw, ImageFont
 BOARD_WIDTH = 1200
 BOARD_HEIGHT = 720
 
+# Bounded rendering limits so malformed/adversarial inputs never hang or crash Pillow.
+_MAX_WORDLE_GUESSES = 10
+_MAX_WORDLE_LENGTH = 10
+_MAX_CARDS_DISPLAYED = 16
+_MAX_PORTSIM_HORIZON = 336  # 14 days
+_MAX_PORTSIM_LANES = 12
+_MAX_PORTSIM_SECTIONS = 64
+_MAX_AIROPS_HORIZON = 2880  # 48 hours in minutes
+_MAX_AIROPS_ROWS = 10
+
 # Font discovery priority (deterministic vector TrueType on Linux/E2B and macOS, with
 # Pillow built-in scalable font fallback).
 _SANS_REGULAR_PATHS: tuple[str, ...] = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/System/Library/Fonts/Supplemental/Arial.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
 )
 _SANS_BOLD_PATHS: tuple[str, ...] = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
 )
 _MONO_REGULAR_PATHS: tuple[str, ...] = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
     "/System/Library/Fonts/Menlo.ttc",
     "/System/Library/Fonts/Supplemental/Courier New.ttf",
 )
 _MONO_BOLD_PATHS: tuple[str, ...] = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationMono-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
     "/System/Library/Fonts/Menlo.ttc",
     "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
@@ -77,8 +93,63 @@ _FORBIDDEN_BOARD_SECRET_KEYS: frozenset[str] = frozenset(
         "expected_columns",
         "hidden_expected_rows",
         "hidden_expected_columns",
+        "seed",
     }
 )
+
+
+def _safe_int(
+    value: Any,
+    *,
+    default: int = 0,
+    lo: int | None = None,
+    hi: int | None = None,
+) -> int:
+    """Safely coerce ``value`` to a bounded ``int`` without raising on malformed inputs."""
+    result = default
+    if value is not None and not isinstance(value, bool):
+        if isinstance(value, int):
+            result = value
+        elif isinstance(value, float):
+            if math.isfinite(value):
+                result = int(round(value))
+        elif isinstance(value, str):
+            cleaned = value.strip()
+            if cleaned:
+                try:
+                    parsed = float(cleaned)
+                    if math.isfinite(parsed):
+                        result = int(round(parsed))
+                except ValueError:
+                    pass
+    if lo is not None and result < lo:
+        result = lo
+    if hi is not None and result > hi:
+        result = hi
+    return result
+
+
+def _safe_float(
+    value: Any,
+    *,
+    default: float = 0.0,
+    lo: float | None = None,
+    hi: float | None = None,
+) -> float:
+    """Safely coerce ``value`` to a bounded finite ``float``."""
+    result = default
+    if value is not None and not isinstance(value, bool):
+        try:
+            parsed = float(value)
+            if math.isfinite(parsed):
+                result = parsed
+        except (TypeError, ValueError):
+            pass
+    if lo is not None and result < lo:
+        result = lo
+    if hi is not None and result > hi:
+        result = hi
+    return result
 
 
 @lru_cache(maxsize=64)
@@ -103,7 +174,7 @@ def _load_font(
 
 
 def _encode_png(image: Image.Image) -> bytes:
-    """Encode an RGB/RGBA Pillow image deterministically to PNG bytes."""
+    """Encode an RGB/RGBA Pillow image deterministically to PNG bytes (zero text metadata)."""
     buf = io.BytesIO()
     image.save(buf, format="PNG", optimize=False)
     return buf.getvalue()
@@ -187,7 +258,6 @@ def _wrap_text(
     if len(lines) < max_lines:
         lines.append(cur)
     elif words:
-        # Add ellipsis if truncated.
         last = lines[-1]
         while last and _text_size(draw, last + "...", font)[0] > max_width:
             last = last[:-1].rstrip()
@@ -202,6 +272,8 @@ def _truncate_text(
     max_width: int,
 ) -> str:
     s = str(text or "")
+    if max_width <= 8:
+        return ""
     if _text_size(draw, s, font)[0] <= max_width:
         return s
     lo, hi = 0, len(s)
@@ -225,27 +297,25 @@ def _draw_hatched_rect(
 ) -> None:
     """Draw a clean diagonal-hatched hazard/closure rectangle."""
     x0, y0, x1, y1 = box
+    if x1 <= x0 or y1 <= y0:
+        return
     draw.rectangle(box, fill=fill, outline=outline, width=1 if outline else 0)
     w = x1 - x0
     h = y1 - y0
     if w <= 2 or h <= 2:
         return
-    for offset in range(-h, w + h, step):
+    safe_step = max(6, int(step))
+    for offset in range(-h, w + h, safe_step):
         sx0 = x0 + offset
         sx1 = x0 + offset - h
-        # Clip line to [x0, x1] x [y0, y1] along y = y0 + (sx0 - x).
         pts: list[tuple[float, float]] = []
-        # Intersection with top y=y0: x = sx0
         if x0 <= sx0 <= x1:
             pts.append((float(sx0), float(y0)))
-        # Intersection with bottom y=y1: x = sx0 - h
         if x0 <= sx1 <= x1:
             pts.append((float(sx1), float(y1)))
-        # Intersection with left x=x0: y = y0 + (sx0 - x0)
         yl = y0 + (sx0 - x0)
         if y0 < yl < y1:
             pts.append((float(x0), float(yl)))
-        # Intersection with right x=x1: y = y0 + (sx0 - x1)
         yr = y0 + (sx0 - x1)
         if y0 < yr < y1:
             pts.append((float(x1), float(yr)))
@@ -282,15 +352,16 @@ def _draw_header(
     draw.text((32, 18), title, font=title_font, fill="#f8fafc")
     draw.text((32, 50), subtitle, font=sub_font, fill="#94a3b8")
 
-    # Right-aligned pills.
     pill_font = _load_font(12, bold=True)
     pill_widths = [
         max(44, _text_size(draw, label, pill_font)[0] + 24) for label, *_ in pills
     ]
     gap = 10
     total_w = sum(pill_widths) + gap * max(0, len(pill_widths) - 1)
-    cursor_x = BOARD_WIDTH - 32 - total_w
+    cursor_x = max(460, BOARD_WIDTH - 32 - total_w)
     for (label, p_bg, p_fg, p_border), pw in zip(pills, pill_widths, strict=True):
+        if cursor_x + pw > BOARD_WIDTH - 12:
+            break
         box = (cursor_x, 28, cursor_x + pw, 56)
         draw.rounded_rectangle(
             box,
@@ -334,12 +405,18 @@ def render_wordle_board(
 ) -> bytes:
     """Render a crisp 1200x720 Wordle game board PNG (initial or played state).
 
-    INV-2: Never accepts or renders ``target_word`` or any hidden answer metadata.
+    INV-2: Never renders ``target_word``, raw ``seed``, or seed-bearing ``task_id``.
     """
+    del task_id  # Never render seed-bearing identifiers onto agent-visible boards (F2).
+    eff_max_guesses = _safe_int(max_guesses, default=6, lo=1, hi=_MAX_WORDLE_GUESSES)
+    eff_word_len = _safe_int(word_length, default=5, lo=1, hi=_MAX_WORDLE_LENGTH)
+
     img = Image.new("RGB", (BOARD_WIDTH, BOARD_HEIGHT), "#0f172a")
     draw = ImageDraw.Draw(img)
 
-    played = [dict(g) for g in (guesses or ()) if isinstance(g, Mapping)][:max_guesses]
+    played = [dict(g) for g in (guesses or ()) if isinstance(g, Mapping)][
+        :eff_max_guesses
+    ]
     attempts_used = len(played)
 
     t_bg, t_fg, t_border = _tier_colors(difficulty_tier)
@@ -353,22 +430,19 @@ def render_wordle_board(
     if enforce_dictionary:
         pills.append(("DICT CHECK", "#1e293b", "#cbd5e1", "#475569"))
     pills.append(
-        (f"ATTEMPTS {attempts_used}/{max_guesses}", "#0f172a", "#38bdf8", "#0284c7")
+        (f"ATTEMPTS {attempts_used}/{eff_max_guesses}", "#0f172a", "#38bdf8", "#0284c7")
+    )
+    safe_score = (
+        _safe_float(score, default=0.0, lo=0.0, hi=1.0) if score is not None else None
     )
     if solved is True:
-        label = f"SOLVED ({score:.2f})" if isinstance(score, (int, float)) else "SOLVED"
+        label = f"SOLVED ({safe_score:.2f})" if safe_score is not None else "SOLVED"
         pills.append((label, "#052e16", "#86efac", "#22c55e"))
     elif solved is False and attempts_used > 0:
-        label = (
-            f"UNSOLVED ({score:.2f})" if isinstance(score, (int, float)) else "UNSOLVED"
-        )
+        label = f"UNSOLVED ({safe_score:.2f})" if safe_score is not None else "UNSOLVED"
         pills.append((label, "#450a0a", "#fca5a5", "#ef4444"))
 
-    subtitle = (
-        f"5-Letter Deduction Puzzle · Task {task_id}"
-        if task_id
-        else "5-Letter Deduction Puzzle · Sealed Oracle Verification"
-    )
+    subtitle = f"{eff_word_len}-Letter Deduction Challenge · Sealed Oracle Verification"
     _draw_header(
         draw,
         title="WORDLE DEDUCTION BOARD",
@@ -379,7 +453,7 @@ def render_wordle_board(
         else ("#ef4444" if solved is False and attempts_used > 0 else "#38bdf8"),
     )
 
-    # Left card: 5x6 tile grid
+    # Left card: adaptive W x H tile grid
     left_card = (36, 108, 556, 684)
     draw.rounded_rectangle(
         left_card, radius=16, fill="#1e293b", outline="#334155", width=2
@@ -388,41 +462,46 @@ def render_wordle_board(
     grid_title_font = _load_font(14, bold=True)
     draw.text(
         (64, 126),
-        "GUESS GRID (5 LETTERS x 6 ATTEMPTS)",
+        f"GUESS GRID ({eff_word_len} LETTERS x {eff_max_guesses} ATTEMPTS)",
         font=grid_title_font,
         fill="#94a3b8",
     )
 
-    tile_size = 76
-    tile_gap = 12
-    grid_w = word_length * tile_size + (word_length - 1) * tile_gap
+    avail_w = (left_card[2] - left_card[0]) - 84
+    avail_h = (left_card[3] - 160) - 20
+    tile_gap = 10 if eff_max_guesses <= 6 and eff_word_len <= 6 else 7
+    tile_size = min(
+        76,
+        max(24, (avail_w - (eff_word_len - 1) * tile_gap) // eff_word_len),
+        max(24, (avail_h - (eff_max_guesses - 1) * tile_gap) // eff_max_guesses),
+    )
+    grid_w = eff_word_len * tile_size + (eff_word_len - 1) * tile_gap
     grid_x0 = left_card[0] + (left_card[2] - left_card[0] - grid_w) // 2
     grid_y0 = 160
-    letter_font = _load_font(34, bold=True)
+    letter_font = _load_font(max(16, int(tile_size * 0.45)), bold=True)
     row_idx_font = _load_font(13, bold=True)
 
     key_state: dict[str, str] = {}
-    finished = bool(solved) or attempts_used >= max_guesses
+    finished = bool(solved) or attempts_used >= eff_max_guesses
 
-    for row in range(max_guesses):
+    for row in range(eff_max_guesses):
         ry0 = grid_y0 + row * (tile_size + tile_gap)
         ry1 = ry0 + tile_size
         is_active = (not finished) and (row == attempts_used)
 
-        # Row number / active indicator on left margin
         if is_active:
             draw.polygon(
                 [
-                    (grid_x0 - 28, ry0 + tile_size // 2 - 7),
-                    (grid_x0 - 28, ry0 + tile_size // 2 + 7),
-                    (grid_x0 - 15, ry0 + tile_size // 2),
+                    (grid_x0 - 26, ry0 + tile_size // 2 - 7),
+                    (grid_x0 - 26, ry0 + tile_size // 2 + 7),
+                    (grid_x0 - 13, ry0 + tile_size // 2),
                 ],
                 fill="#38bdf8",
             )
         else:
             _draw_centered_text(
                 draw,
-                (grid_x0 - 34, ry0, grid_x0 - 10, ry1),
+                (grid_x0 - 32, ry0, grid_x0 - 8, ry1),
                 str(row + 1),
                 font=row_idx_font,
                 fill="#64748b" if row >= attempts_used else "#cbd5e1",
@@ -437,7 +516,7 @@ def render_wordle_board(
             else []
         )
 
-        for col in range(word_length):
+        for col in range(eff_word_len):
             cx0 = grid_x0 + col * (tile_size + tile_gap)
             cx1 = cx0 + tile_size
             box = (cx0, ry0, cx1, ry1)
@@ -533,16 +612,16 @@ def render_wordle_board(
 
     rule_font = _load_font(15, bold=False)
     rules_lines = [
-        f"• Deduce the hidden {word_length}-letter English word within {max_guesses} guesses.",
+        f"• Deduce the hidden {eff_word_len}-letter English word within {eff_max_guesses} guesses.",
         (
             "• Hard Mode ACTIVE: revealed green letters stay locked in place; yellow letters must be reused."
             if hard_mode
-            else "• Standard Mode: any valid 5-letter probe word may be submitted on each turn."
+            else f"• Standard Mode: any valid {eff_word_len}-letter probe word may be submitted on each turn."
         ),
         (
             "• Dictionary Enforcement ON: non-dictionary guesses are rejected."
             if enforce_dictionary
-            else "• Dictionary Enforcement OFF: any 5-letter alphabetic string is accepted."
+            else f"• Dictionary Enforcement OFF: any {eff_word_len}-letter alphabetic string is accepted."
         ),
         (
             "• Adversarial Trap Pool: high-overlap rhyming word family (minimize wasted guesses)."
@@ -589,7 +668,6 @@ def _draw_suit_pip(
             fill=color,
         )
     elif s in ("hearts", "heart", "h"):
-        r = max(2, int(size * 0.48))
         draw.ellipse(
             (
                 cx - int(size * 0.82),
@@ -616,7 +694,6 @@ def _draw_suit_pip(
             ],
             fill=color,
         )
-        del r
     elif s in ("clubs", "club", "c"):
         r = max(3, int(size * 0.42))
         draw.ellipse((cx - r, cy - size, cx + r, cy - size + 2 * r), fill=color)
@@ -709,8 +786,17 @@ def render_cards_board(
 ) -> bytes:
     """Render a crisp 1200x720 Card Arithmetic table PNG (initial or post-run state).
 
-    INV-2: Never accepts or renders ``solution`` or ``solution_steps``.
+    INV-2: Never accepts or renders ``solution``, ``solution_steps``, or seed-bearing ``task_id``.
     """
+    del task_id  # Never render seed-bearing identifiers onto agent-visible boards (F2).
+    eff_target = _safe_int(target, default=24, lo=-1_000_000, hi=1_000_000)
+
+    raw_cards_list = (
+        list(cards)
+        if isinstance(cards, Sequence) and not isinstance(cards, (str, bytes))
+        else []
+    )
+
     img = Image.new("RGB", (BOARD_WIDTH, BOARD_HEIGHT), "#091915")
     draw = ImageDraw.Draw(img)
 
@@ -726,24 +812,21 @@ def render_cards_board(
     ]
     if requires_fraction:
         pills.append(("FRACTION INTERMEDIATE", "#451a03", "#fde68a", "#f59e0b"))
+    safe_score = (
+        _safe_float(score, default=0.0, lo=0.0, hi=1.0) if score is not None else None
+    )
     if passed is True:
         label = (
-            f"EXACT MATCH ({score:.2f})"
-            if isinstance(score, (int, float))
+            f"EXACT MATCH ({safe_score:.2f})"
+            if safe_score is not None
             else "EXACT MATCH"
         )
         pills.append((label, "#052e16", "#86efac", "#22c55e"))
     elif passed is False:
-        label = (
-            f"MISMATCH ({score:.2f})" if isinstance(score, (int, float)) else "MISMATCH"
-        )
+        label = f"MISMATCH ({safe_score:.2f})" if safe_score is not None else "MISMATCH"
         pills.append((label, "#450a0a", "#fca5a5", "#ef4444"))
 
-    subtitle = (
-        f"Exact-Rational Card Deal · {len(cards)} Cards · Task {task_id}"
-        if task_id
-        else f"Exact-Rational Card Deal · {len(cards)} Cards"
-    )
+    subtitle = f"Exact-Rational Card Deal · {len(raw_cards_list)} Cards"
     _draw_header(
         draw,
         title="CARD ARITHMETIC TABLE",
@@ -762,121 +845,169 @@ def render_cards_board(
     )
 
     # Prominent TARGET badge centered at top of felt table
-    target_box = (430, 136, 770, 212)
+    target_box = (430, 134, 770, 206)
     draw.rounded_rectangle(
         target_box, radius=16, fill="#071310", outline="#f59e0b", width=3
     )
     _draw_centered_text(
         draw,
-        (target_box[0], target_box[1] + 6, target_box[2], target_box[1] + 28),
+        (target_box[0], target_box[1] + 5, target_box[2], target_box[1] + 25),
         "TARGET NUMBER",
         font=_load_font(12, bold=True),
         fill="#fbbf24",
     )
     _draw_centered_text(
         draw,
-        (target_box[0], target_box[1] + 28, target_box[2], target_box[3] - 4),
-        str(int(target)),
-        font=_load_font(40, bold=True),
+        (target_box[0], target_box[1] + 25, target_box[2], target_box[3] - 4),
+        str(eff_target),
+        font=_load_font(38, bold=True),
         fill="#fef3c7",
     )
 
-    # Normalize cards list
+    # Normalize cards list with safe casts and overflow cap
     norm_cards: list[tuple[int, str, str]] = []
-    for idx, item in enumerate(cards):
+    for idx, item in enumerate(raw_cards_list[:_MAX_CARDS_DISPLAYED]):
         if isinstance(item, Mapping):
-            rank = int(item.get("rank", 1))
+            rank = _safe_int(item.get("rank"), default=1, lo=-9999, hi=9999)
             suit = str(item.get("suit") or _SUIT_NAMES[idx % 4])
             raw_lbl = str(item.get("label") or "")
         else:
-            rank = int(item)
+            rank = _safe_int(item, default=1, lo=-9999, hi=9999)
             suit = _SUIT_NAMES[idx % 4]
             raw_lbl = ""
         corner, num_text = _card_display_label(rank, raw_lbl)
         norm_cards.append((rank, suit, corner if corner != num_text else ""))
 
-    n = max(1, len(norm_cards))
-    card_w = min(152, max(112, int((1020 - (n - 1) * 22) / n)))
-    card_h = int(card_w * 1.42)
-    gap = 24 if n <= 5 else 18
-    total_w = n * card_w + (n - 1) * gap
-    start_x = (BOARD_WIDTH - total_w) // 2
-    card_y0 = 248 if expression is None else 234
-    card_y1 = card_y0 + card_h
+    overflow_cards = max(0, len(raw_cards_list) - len(norm_cards))
+    has_expr = bool(expression is not None and str(expression).strip())
+    arena_bottom = 472 if has_expr else 536
 
-    corner_font = _load_font(20, bold=True)
-    center_font = _load_font(54 if card_w >= 136 else 44, bold=True)
-    sub_rank_font = _load_font(13, bold=True)
+    # Wrap into 2 rows whenever > 6 cards so even 9..16 cards fit comfortably inside 1200px!
+    if len(norm_cards) <= 6:
+        card_rows = [norm_cards]
+    else:
+        split_at = (len(norm_cards) + 1) // 2
+        card_rows = [norm_cards[:split_at], norm_cards[split_at:]]
 
-    for idx, (rank, suit, face_code) in enumerate(norm_cards):
-        cx0 = start_x + idx * (card_w + gap)
-        cx1 = cx0 + card_w
-        # Soft drop shadow
-        draw.rounded_rectangle(
-            (cx0 + 5, card_y0 + 7, cx1 + 5, card_y1 + 7), radius=14, fill="#061c15"
-        )
-        # Ivory card face
-        draw.rounded_rectangle(
-            (cx0, card_y0, cx1, card_y1),
-            radius=14,
-            fill="#f8fafc",
-            outline="#cbd5e1",
-            width=2,
-        )
-        draw.rounded_rectangle(
-            (cx0 + 6, card_y0 + 6, cx1 - 6, card_y1 - 6),
-            radius=10,
-            fill="#ffffff",
-            outline="#e2e8f0",
-            width=1,
-        )
+    n_rows = len(card_rows)
+    max_cols = max(1, max(len(r) for r in card_rows))
+    row_gap = 14
+    col_gap = 22 if max_cols <= 5 else 14
+    avail_w = 1040
+    avail_h = max(100, arena_bottom - 224)
 
-        is_red = suit.strip().lower() in (
-            "hearts",
-            "heart",
-            "h",
-            "diamonds",
-            "diamond",
-            "d",
-        )
-        ink = "#dc2626" if is_red else "#0f172a"
-        corner_text = face_code or str(rank)
+    max_h_per_row = (avail_h - (n_rows - 1) * row_gap) // n_rows
+    max_w_per_col = (avail_w - (max_cols - 1) * col_gap) // max_cols
+    card_w = min(152, max(64, max_w_per_col, int(max_h_per_row / 1.42)))
+    card_w = min(card_w, max_w_per_col)
+    card_h = min(max_h_per_row, int(card_w * 1.42))
+    card_w = max(56, min(card_w, int(card_h / 1.15)))
 
-        # Top-left corner rank + suit pip
-        draw.text((cx0 + 14, card_y0 + 12), corner_text, font=corner_font, fill=ink)
-        _draw_suit_pip(draw, cx0 + 23, card_y0 + 46, 8, suit, ink)
+    total_h = n_rows * card_h + (n_rows - 1) * row_gap
+    base_y0 = 222 + max(0, (avail_h - total_h) // 2)
 
-        # Bottom-right corner rank + suit pip
-        tw_c, th_c = _text_size(draw, corner_text, corner_font)
-        draw.text(
-            (cx1 - 14 - tw_c, card_y1 - 14 - th_c),
-            corner_text,
-            font=corner_font,
-            fill=ink,
-        )
-        _draw_suit_pip(draw, cx1 - 23, card_y1 - 46, 8, suit, ink)
+    corner_font = _load_font(max(12, min(20, int(card_w * 0.14))), bold=True)
+    center_font = _load_font(max(22, min(54, int(card_w * 0.38))), bold=True)
+    sub_rank_font = _load_font(max(10, min(13, int(card_w * 0.10))), bold=True)
+    pip_small = max(4, min(8, int(card_w * 0.06)))
+    pip_mid = max(6, min(10, int(card_w * 0.075)))
 
-        # Center large numeric rank (always exact integer used in arithmetic!)
-        _draw_centered_text(
-            draw,
-            (cx0, card_y0 + 34, cx1, card_y1 - 38),
-            str(rank),
-            font=center_font,
-            fill=ink,
-        )
-        if face_code:
+    for r_idx, row_cards in enumerate(card_rows):
+        if not row_cards:
+            continue
+        row_w = len(row_cards) * card_w + (len(row_cards) - 1) * col_gap
+        start_x = (BOARD_WIDTH - row_w) // 2
+        cy0 = base_y0 + r_idx * (card_h + row_gap)
+        cy1 = cy0 + card_h
+
+        for c_idx, (rank, suit, face_code) in enumerate(row_cards):
+            cx0 = start_x + c_idx * (card_w + col_gap)
+            cx1 = cx0 + card_w
+            radius = max(8, min(14, card_w // 10))
+            draw.rounded_rectangle(
+                (cx0 + 4, cy0 + 5, cx1 + 4, cy1 + 5), radius=radius, fill="#061c15"
+            )
+            draw.rounded_rectangle(
+                (cx0, cy0, cx1, cy1),
+                radius=radius,
+                fill="#f8fafc",
+                outline="#cbd5e1",
+                width=2,
+            )
+            if card_w >= 88:
+                draw.rounded_rectangle(
+                    (cx0 + 5, cy0 + 5, cx1 - 5, cy1 - 5),
+                    radius=max(6, radius - 3),
+                    fill="#ffffff",
+                    outline="#e2e8f0",
+                    width=1,
+                )
+
+            is_red = suit.strip().lower() in (
+                "hearts",
+                "heart",
+                "h",
+                "diamonds",
+                "diamond",
+                "d",
+            )
+            ink = "#dc2626" if is_red else "#0f172a"
+            corner_text = face_code or str(rank)
+
+            pad = max(7, min(14, card_w // 11))
+            draw.text(
+                (cx0 + pad, cy0 + pad - 2), corner_text, font=corner_font, fill=ink
+            )
+            if card_h >= 120:
+                _draw_suit_pip(
+                    draw, cx0 + pad + pip_small, cy0 + pad + 26, pip_small, suit, ink
+                )
+                tw_c, th_c = _text_size(draw, corner_text, corner_font)
+                draw.text(
+                    (cx1 - pad - tw_c, cy1 - pad - th_c),
+                    corner_text,
+                    font=corner_font,
+                    fill=ink,
+                )
+                _draw_suit_pip(
+                    draw, cx1 - pad - pip_small, cy1 - pad - 26, pip_small, suit, ink
+                )
+
             _draw_centered_text(
                 draw,
-                (cx0, card_y1 - 56, cx1, card_y1 - 34),
-                f"VALUE = {rank}",
-                font=sub_rank_font,
-                fill="#64748b",
+                (cx0, cy0 + int(card_h * 0.18), cx1, cy1 - int(card_h * 0.22)),
+                str(rank),
+                font=center_font,
+                fill=ink,
             )
-        else:
-            _draw_suit_pip(draw, (cx0 + cx1) // 2, card_y1 - 44, 10, suit, ink)
+            if card_h >= 145:
+                if face_code:
+                    _draw_centered_text(
+                        draw,
+                        (cx0, cy1 - 46, cx1, cy1 - 24),
+                        f"VALUE = {rank}",
+                        font=sub_rank_font,
+                        fill="#64748b",
+                    )
+                else:
+                    _draw_suit_pip(draw, (cx0 + cx1) // 2, cy1 - 36, pip_mid, suit, ink)
+
+    if overflow_cards > 0:
+        _draw_pill(
+            draw,
+            1004,
+            142,
+            f"+{overflow_cards} MORE CARDS",
+            bg="#071310",
+            fg="#fde68a",
+            border="#f59e0b",
+            font=_load_font(11, bold=True),
+            pad_x=10,
+            height=24,
+        )
 
     # Optional played expression banner inside bottom of felt arena
-    if expression is not None and str(expression).strip():
+    if has_expr:
         expr_box = (96, 482, 1104, 536)
         border_c = (
             "#22c55e"
@@ -923,7 +1054,7 @@ def render_cards_board(
     )
     rule_lines = _wrap_text(
         draw,
-        f"Combine all {len(norm_cards)} dealt cards exactly once using +, -, *, / and parentheses to reach exact rational value {int(target)}.",
+        f"Combine all {len(raw_cards_list)} dealt cards exactly once using +, -, *, / and parentheses to reach exact rational value {eff_target}.",
         _load_font(15, bold=False),
         1140 - rule_x,
         max_lines=2,
@@ -941,10 +1072,34 @@ def render_cards_board(
 # ---------------------------------------------------------------------------
 
 
+def _portsim_berth_display(raw_id: str) -> str:
+    """Format a berth identifier cleanly as ``B{section}`` to avoid vessel ``V{id}`` collision."""
+    cleaned = str(raw_id or "").strip()
+    if not cleaned:
+        return "B1"
+    if re.fullmatch(r"[Ss]\d+", cleaned):
+        return f"B{cleaned[1:]}"
+    if cleaned.isdigit():
+        return f"B{cleaned}"
+    return cleaned
+
+
+def _portsim_vessel_display(raw_id: str) -> str:
+    """Format a vessel identifier cleanly as ``V{id}`` to avoid berth ``B{section}`` collision."""
+    cleaned = str(raw_id or "").strip()
+    if not cleaned:
+        return "V0"
+    if re.fullmatch(r"[Ss]\d+", cleaned):
+        return f"V{cleaned[1:]}"
+    if cleaned.isdigit():
+        return f"V{cleaned}"
+    return cleaned
+
+
 def _extract_portsim_public_view(
     task_public: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Extract ONLY agent-visible PortSim geometry (never optimal_plan/costs)."""
+    """Extract ONLY agent-visible PortSim geometry with strict bounds clamping (INV-2 safe)."""
     rules = (
         dict(task_public.get("rules") or {})
         if isinstance(task_public.get("rules"), Mapping)
@@ -959,80 +1114,124 @@ def _extract_portsim_public_view(
         and not isinstance(berths_raw, (str, bytes))
         and berths_raw
     ):
-        for b in berths_raw:
+        for b in list(berths_raw)[:_MAX_PORTSIM_SECTIONS]:
             if isinstance(b, Mapping):
-                bid = str(b.get("id") or f"S{b.get('section', len(berth_ids) + 1)}")
+                bid = str(
+                    b.get("id")
+                    or f"S{_safe_int(b.get('section'), default=len(berth_ids) + 1, lo=1, hi=999)}"
+                )
                 berth_ids.append(bid)
     else:
-        first_sec = int(task_public.get("first_section", 1))
-        last_sec = int(task_public.get("last_section", first_sec + 4))
+        first_sec = _safe_int(task_public.get("first_section"), default=1, lo=0, hi=999)
+        last_sec = _safe_int(
+            task_public.get("last_section"),
+            default=first_sec + 4,
+            lo=first_sec,
+            hi=first_sec + _MAX_PORTSIM_SECTIONS - 1,
+        )
         berth_ids = [f"S{s}" for s in range(first_sec, last_sec + 1)]
     if not berth_ids:
         berth_ids = [f"S{i}" for i in range(1, 6)]
 
-    # Normalize vessels from either BerthTask.to_dict(public=True)['ships'] or world_init['vessels']
     vessels: list[dict[str, Any]] = []
     raw_vessels = task_public.get("vessels") or task_public.get("ships") or ()
-    for idx, v in enumerate(raw_vessels):
-        if not isinstance(v, Mapping):
-            continue
-        vid = str(v.get("id") or f"S{idx}")
-        if vid.isdigit():
-            vid = f"S{vid}"
-        arr = int(v.get("eta", v.get("arrival", 0)))
-        dur = max(1, int(v.get("duration", v.get("handling", 4))))
-        weight = float(v.get("weight", 1.0))
-        cranes = int(v.get("min_cranes") or v.get("std_cranes") or 1)
-        vessels.append(
-            {
-                "id": vid,
-                "name": str(v.get("name") or vid),
-                "arrival": arr,
-                "duration": dur,
-                "due": int(v.get("due", arr + dur)),
-                "weight": weight,
-                "urgent": weight > 1.0,
-                "cranes": cranes,
-                "berth_deadline": v.get("berth_deadline"),
-            }
-        )
+    if isinstance(raw_vessels, Sequence) and not isinstance(raw_vessels, (str, bytes)):
+        for idx, v in enumerate(list(raw_vessels)[:64]):
+            if not isinstance(v, Mapping):
+                continue
+            raw_vid = v.get("id")
+            vid = (
+                str(raw_vid)
+                if raw_vid is not None and str(raw_vid).strip()
+                else f"S{idx}"
+            )
+            if vid.isdigit():
+                vid = f"S{vid}"
+            arr = _safe_int(
+                v.get("eta", v.get("arrival")), default=0, lo=0, hi=_MAX_PORTSIM_HORIZON
+            )
+            dur = _safe_int(
+                v.get("duration", v.get("handling")), default=4, lo=1, hi=168
+            )
+            weight = _safe_float(v.get("weight"), default=1.0, lo=0.0, hi=1000.0)
+            cranes = _safe_int(
+                v.get("min_cranes", v.get("std_cranes")), default=1, lo=1, hi=16
+            )
+            vessels.append(
+                {
+                    "id": vid,
+                    "display_id": _portsim_vessel_display(vid),
+                    "name": str(v.get("name") or _portsim_vessel_display(vid)),
+                    "arrival": arr,
+                    "duration": dur,
+                    "due": _safe_int(
+                        v.get("due"), default=arr + dur, lo=arr, hi=_MAX_PORTSIM_HORIZON
+                    ),
+                    "weight": weight,
+                    "urgent": weight > 1.0,
+                    "cranes": cranes,
+                    "berth_deadline": v.get("berth_deadline"),
+                }
+            )
 
-    # Storm no-move windows
     storms: list[tuple[int, int]] = []
-    for w in rules.get("no_moves") or task_public.get("no_moves") or ():
-        if isinstance(w, Mapping):
-            s0 = int(w.get("start", 0))
-            s1 = int(w.get("end", s0 + 4))
-            if s1 > s0:
-                storms.append((s0, s1))
+    raw_storms = rules.get("no_moves") or task_public.get("no_moves") or ()
+    if isinstance(raw_storms, Sequence) and not isinstance(raw_storms, (str, bytes)):
+        for w in list(raw_storms)[:24]:
+            if isinstance(w, Mapping):
+                s0 = _safe_int(w.get("start"), default=0, lo=0, hi=_MAX_PORTSIM_HORIZON)
+                s1 = _safe_int(
+                    w.get("end"), default=s0 + 4, lo=0, hi=_MAX_PORTSIM_HORIZON
+                )
+                if s1 > s0:
+                    storms.append((s0, s1))
 
-    # Closed blocks (berth closures)
     closures: list[tuple[str, int, int]] = []
     raw_blocks = task_public.get("closed_blocks") or task_public.get("blocks") or ()
-    for blk in raw_blocks:
-        if not isinstance(blk, Mapping):
-            continue
-        kind = str(blk.get("kind") or "closed").lower()
-        if kind != "closed":
-            continue
-        b_start = int(blk.get("start", 0))
-        b_end = int(blk.get("end", b_start + 4))
-        if b_end <= b_start:
-            continue
-        if blk.get("berth_id"):
-            closures.append((str(blk["berth_id"]), b_start, b_end))
-        elif blk.get("first") is not None:
-            f_sec = int(blk["first"])
-            l_sec = int(blk.get("last", f_sec))
-            for s in range(f_sec, l_sec + 1):
-                closures.append((f"S{s}", b_start, b_end))
+    if isinstance(raw_blocks, Sequence) and not isinstance(raw_blocks, (str, bytes)):
+        for blk in list(raw_blocks)[:32]:
+            if not isinstance(blk, Mapping):
+                continue
+            kind = str(blk.get("kind") or "closed").lower()
+            if kind != "closed":
+                continue
+            b_start = _safe_int(
+                blk.get("start"), default=0, lo=0, hi=_MAX_PORTSIM_HORIZON
+            )
+            b_end = _safe_int(
+                blk.get("end"), default=b_start + 4, lo=0, hi=_MAX_PORTSIM_HORIZON
+            )
+            if b_end <= b_start:
+                continue
+            if blk.get("berth_id") is not None:
+                closures.append((str(blk["berth_id"]), b_start, b_end))
+            elif blk.get("first") is not None:
+                f_sec = _safe_int(blk.get("first"), default=1, lo=0, hi=999)
+                l_sec = _safe_int(
+                    blk.get("last"),
+                    default=f_sec,
+                    lo=f_sec,
+                    hi=f_sec + _MAX_PORTSIM_SECTIONS,
+                )
+                for s in range(f_sec, l_sec + 1):
+                    closures.append((f"S{s}", b_start, b_end))
 
-    crane_pool = rules.get("crane_pool", task_public.get("crane_pool"))
-    crane_outages = [
-        (int(o.get("start", 0)), int(o.get("end", 0)), int(o.get("cranes", 1)))
-        for o in (rules.get("crane_outages") or ())
-        if isinstance(o, Mapping) and int(o.get("end", 0)) > int(o.get("start", 0))
-    ]
+    raw_pool = rules.get("crane_pool", task_public.get("crane_pool"))
+    crane_pool = (
+        _safe_int(raw_pool, default=0, lo=0, hi=100)
+        if raw_pool is not None and not isinstance(raw_pool, bool)
+        else None
+    )
+    crane_outages: list[tuple[int, int, int]] = []
+    raw_outages = rules.get("crane_outages") or ()
+    if isinstance(raw_outages, Sequence) and not isinstance(raw_outages, (str, bytes)):
+        for o in list(raw_outages)[:16]:
+            if isinstance(o, Mapping):
+                o0 = _safe_int(o.get("start"), default=0, lo=0, hi=_MAX_PORTSIM_HORIZON)
+                o1 = _safe_int(o.get("end"), default=0, lo=0, hi=_MAX_PORTSIM_HORIZON)
+                oc = _safe_int(o.get("cranes"), default=1, lo=1, hi=32)
+                if o1 > o0:
+                    crane_outages.append((o0, o1, oc))
 
     max_h = 24
     for v in vessels:
@@ -1041,6 +1240,7 @@ def _extract_portsim_public_view(
         max_h = max(max_h, s1 + 4)
     for _, _, b1 in closures:
         max_h = max(max_h, b1 + 4)
+    horizon = min(_MAX_PORTSIM_HORIZON, max(24, max_h))
 
     return {
         "quay": quay,
@@ -1048,9 +1248,9 @@ def _extract_portsim_public_view(
         "vessels": vessels,
         "storms": storms,
         "closures": closures,
-        "crane_pool": int(crane_pool) if crane_pool is not None else None,
+        "crane_pool": crane_pool,
         "crane_outages": crane_outages,
-        "horizon": max_h,
+        "horizon": horizon,
     }
 
 
@@ -1066,9 +1266,14 @@ def render_portsim_board(
 ) -> bytes:
     """Render a crisp 1200x720 PortSim maritime quay/berth Gantt timeline PNG.
 
+    Supports both ``futureagi.schedule-state.v1`` (``job``/``resource``/``start``/``end``/``units``)
+    and legacy ``vessel_id``/``berth_id``/``start_hour``/``end_hour`` schedule dicts.
+
     INV-2: Plots ONLY public vessel arrival windows, storm closures, crane pool limits,
-    and (post-run) the agent's own berth assignments — never the CP-SAT optimal schedule.
+    and (post-run) the agent's own berth assignments — never the CP-SAT optimal schedule
+    or seed-bearing ``task_id``.
     """
+    del task_id  # Never render seed-bearing identifiers onto agent-visible boards (F2).
     view = _extract_portsim_public_view(task_public)
     img = Image.new("RGB", (BOARD_WIDTH, BOARD_HEIGHT), "#0b1623")
     draw = ImageDraw.Draw(img)
@@ -1087,28 +1292,43 @@ def render_portsim_board(
         pills.append(
             (f"STORMS: {len(view['storms'])}", "#450a0a", "#fca5a5", "#ef4444")
         )
+    safe_score = (
+        _safe_float(score, default=0.0, lo=0.0, hi=1.0) if score is not None else None
+    )
     if passed is True:
-        lbl = f"PASSED ({score:.2f})" if isinstance(score, (int, float)) else "PASSED"
+        lbl = f"PASSED ({safe_score:.2f})" if safe_score is not None else "PASSED"
         pills.append((lbl, "#052e16", "#86efac", "#22c55e"))
     elif passed is False:
         lbl = (
-            f"INFEASIBLE ({score:.2f})"
-            if feasible is False and isinstance(score, (int, float))
-            else (
-                f"FAILED ({score:.2f})" if isinstance(score, (int, float)) else "FAILED"
-            )
+            f"INFEASIBLE ({safe_score:.2f})"
+            if feasible is False and safe_score is not None
+            else (f"FAILED ({safe_score:.2f})" if safe_score is not None else "FAILED")
         )
         pills.append((lbl, "#450a0a", "#fca5a5", "#ef4444"))
 
-    is_played = isinstance(schedule_state, Mapping) and bool(
-        schedule_state.get("assignments") or schedule_state.get("berth_assignments")
-    )
-    mode_lbl = (
+    # Extract played assignments (supports schedule-state.v1 AND legacy keys)
+    played_assignments: list[dict[str, Any]] = []
+    if isinstance(schedule_state, Mapping):
+        raw_asg = (
+            schedule_state.get("assignments")
+            or schedule_state.get("berth_assignments")
+            or ()
+        )
+        if isinstance(raw_asg, Mapping):
+            for vid, entry in list(raw_asg.items())[:64]:
+                if isinstance(entry, Mapping):
+                    played_assignments.append({"job": str(vid), **dict(entry)})
+        elif isinstance(raw_asg, Sequence) and not isinstance(raw_asg, (str, bytes)):
+            for entry in list(raw_asg)[:64]:
+                if isinstance(entry, Mapping):
+                    played_assignments.append(dict(entry))
+
+    is_played = bool(played_assignments)
+    subtitle = (
         "Played Agent Schedule"
         if is_played
         else "Public Vessel Arrival Windows & Quay Hazards"
     )
-    subtitle = f"{mode_lbl} · Task {task_id}" if task_id else mode_lbl
     _draw_header(
         draw,
         title="PORTSIM BERTH ALLOCATION",
@@ -1119,8 +1339,7 @@ def render_portsim_board(
         accent="#0ea5e9",
     )
 
-    # Chart frame
-    chart_x0, chart_y0, chart_x1, chart_y1 = 136, 134, 1156, 616
+    chart_x0, chart_y0, chart_x1, chart_y1 = 142, 134, 1156, 616
     draw.rounded_rectangle(
         (32, 102, 1168, 636), radius=14, fill="#101f33", outline="#1e3a5f", width=2
     )
@@ -1131,69 +1350,68 @@ def render_portsim_board(
         width=1,
     )
 
-    berth_ids: list[str] = view["berth_ids"]
-    n_lanes = max(1, len(berth_ids))
-    horizon = max(24, int(view["horizon"]))
+    all_berth_ids: list[str] = view["berth_ids"]
+    visible_berth_ids = all_berth_ids[:_MAX_PORTSIM_LANES]
+    overflow_berths = max(0, len(all_berth_ids) - len(visible_berth_ids))
+    n_lanes = max(1, len(visible_berth_ids))
+    horizon = view["horizon"]
 
-    # Extract played assignments if present
-    played_assignments: list[dict[str, Any]] = []
-    if isinstance(schedule_state, Mapping):
-        raw_asg = (
-            schedule_state.get("assignments")
-            or schedule_state.get("berth_assignments")
-            or ()
+    for asg in played_assignments:
+        sh = _safe_int(
+            asg.get("start", asg.get("start_hour")),
+            default=0,
+            lo=0,
+            hi=_MAX_PORTSIM_HORIZON,
         )
-        if isinstance(raw_asg, Mapping):
-            for vid, entry in raw_asg.items():
-                if isinstance(entry, Mapping):
-                    played_assignments.append({"vessel_id": str(vid), **dict(entry)})
-        elif isinstance(raw_asg, Sequence) and not isinstance(raw_asg, (str, bytes)):
-            for entry in raw_asg:
-                if isinstance(entry, Mapping):
-                    played_assignments.append(dict(entry))
-        for asg in played_assignments:
-            end_h = int(
-                asg.get(
-                    "end_hour",
-                    int(asg.get("start_hour", 0)) + int(asg.get("duration", 4)),
-                )
-            )
-            horizon = max(horizon, end_h + 4)
+        eh = _safe_int(
+            asg.get("end", asg.get("end_hour")),
+            default=sh + _safe_int(asg.get("duration"), default=4, lo=1, hi=168),
+            lo=sh + 1,
+            hi=_MAX_PORTSIM_HORIZON,
+        )
+        horizon = min(_MAX_PORTSIM_HORIZON, max(horizon, eh + 4))
 
     def _x_for_hour(h: float) -> int:
+        clamped = max(0.0, min(float(horizon), float(h)))
         return int(
-            round(chart_x0 + (h / max(1.0, float(horizon))) * (chart_x1 - chart_x0))
+            round(
+                chart_x0 + (clamped / max(1.0, float(horizon))) * (chart_x1 - chart_x0)
+            )
         )
 
-    # Vertical time gridlines
-    tick_step = 6 if horizon <= 48 else (12 if horizon <= 96 else 24)
+    # Bounded vertical time gridlines (at most ~16 ticks regardless of horizon)
+    tick_step = max(6, int(math.ceil(horizon / 12.0 / 6.0)) * 6)
     tick_font = _load_font(11, bold=True)
     for h in range(0, horizon + 1, tick_step):
         tx = _x_for_hour(h)
         draw.line((tx, chart_y0, tx, chart_y1), fill="#1e293b", width=1)
         draw.text((tx - 10, chart_y0 - 20), f"T+{h}h", font=tick_font, fill="#64748b")
 
-    # Berth lane rows
     lane_h = (chart_y1 - chart_y0) / n_lanes
-    lane_index = {bid: i for i, bid in enumerate(berth_ids)}
-    lane_font = _load_font(14, bold=True)
-    for i, bid in enumerate(berth_ids):
+    lane_index: dict[str, int] = {}
+    for i, bid in enumerate(visible_berth_ids):
+        lane_index[bid] = i
+        lane_index[_portsim_berth_display(bid)] = i
+
+    lane_font = _load_font(13 if n_lanes <= 8 else 11, bold=True)
+    for i, bid in enumerate(visible_berth_ids):
         ly0 = int(round(chart_y0 + i * lane_h))
         ly1 = int(round(chart_y0 + (i + 1) * lane_h))
         if i % 2 == 1:
             draw.rectangle(
-                (chart_x0 + 1, ly0 + 1, chart_x1 - 1, ly1 - 1), fill="#0f1d30"
+                (chart_x0 + 1, ly0 + 1, chart_x1 - 1, max(ly0 + 2, ly1 - 1)),
+                fill="#0f1d30",
             )
         draw.line((chart_x0, ly1, chart_x1, ly1), fill="#1e293b", width=1)
         _draw_centered_text(
             draw,
             (40, ly0, chart_x0 - 10, ly1),
-            f"Berth {bid}",
+            f"Berth {_portsim_berth_display(bid)}",
             font=lane_font,
             fill="#cbd5e1",
         )
 
-    # Storm no-move hazard vertical bands (full height)
+    # Storm no-move hazard vertical bands
     storm_font = _load_font(11, bold=True)
     for s0, s1 in view["storms"]:
         sx0, sx1 = _x_for_hour(s0), _x_for_hour(s1)
@@ -1217,7 +1435,7 @@ def render_portsim_board(
             height=20,
         )
 
-    # Crane outage markers along top axis
+    # Crane outage markers along bottom edge
     for o0, o1, o_cranes in view["crane_outages"]:
         ox0, ox1 = _x_for_hour(o0), _x_for_hour(o1)
         draw.rectangle(
@@ -1231,12 +1449,17 @@ def render_portsim_board(
         )
 
     # Berth closures (per-lane hatched blocks)
+    bar_pad = max(3, min(10, int(lane_h * 0.16)))
     for bid, b0, b1 in view["closures"]:
         li = lane_index.get(bid)
         if li is None:
+            li = lane_index.get(_portsim_berth_display(bid))
+        if li is None:
             continue
-        ly0 = int(round(chart_y0 + li * lane_h)) + 6
-        ly1 = int(round(chart_y0 + (li + 1) * lane_h)) - 6
+        ly0 = int(round(chart_y0 + li * lane_h)) + max(2, bar_pad - 2)
+        ly1 = max(
+            ly0 + 6, int(round(chart_y0 + (li + 1) * lane_h)) - max(2, bar_pad - 2)
+        )
         bx0, bx1 = _x_for_hour(b0), _x_for_hour(b1)
         _draw_hatched_rect(
             draw,
@@ -1250,54 +1473,94 @@ def render_portsim_board(
             draw,
             (bx0, ly0, max(bx0 + 48, bx1), ly1),
             "CLOSED",
-            font=_load_font(11, bold=True),
+            font=_load_font(10, bold=True),
             fill="#e4e4e7",
         )
 
-    # Plot vessel bars: either played schedule assignments OR public arrival windows spread by lane
-    bar_font = _load_font(11, bold=True)
-    vessels_by_id = {v["id"]: v for v in view["vessels"]}
+    # Lookup map for vessels by raw id and display id
+    bar_font = _load_font(11 if n_lanes <= 8 else 10, bold=True)
+    vessels_by_id: dict[str, dict[str, Any]] = {}
+    for v in view["vessels"]:
+        vessels_by_id[v["id"]] = v
+        vessels_by_id[v["display_id"]] = v
+        raw_num = v["id"].lstrip("SsVv")
+        if raw_num:
+            vessels_by_id[raw_num] = v
+
     if played_assignments:
         for idx, asg in enumerate(played_assignments):
-            vid = str(asg.get("vessel_id") or asg.get("ship_id") or f"V{idx}")
-            bid = str(asg.get("berth_id") or berth_ids[idx % n_lanes])
-            li = lane_index.get(bid, idx % n_lanes)
-            v_info = vessels_by_id.get(vid, {})
-            sh = int(asg.get("start_hour", v_info.get("arrival", 0)))
-            eh = int(asg.get("end_hour", sh + int(v_info.get("duration", 4))))
+            raw_vid = str(
+                asg.get("job")
+                or asg.get("vessel_id")
+                or asg.get("ship_id")
+                or f"V{idx}"
+            )
+            raw_bid = str(
+                asg.get("resource")
+                or asg.get("berth_id")
+                or visible_berth_ids[idx % n_lanes]
+            )
+            li = lane_index.get(raw_bid)
+            if li is None:
+                li = lane_index.get(_portsim_berth_display(raw_bid))
+            if li is None:
+                continue  # Assigned to an overflow berth beyond visible cap
+            v_info = (
+                vessels_by_id.get(raw_vid)
+                or vessels_by_id.get(_portsim_vessel_display(raw_vid))
+                or {}
+            )
+            sh = _safe_int(
+                asg.get("start", asg.get("start_hour")),
+                default=int(v_info.get("arrival", 0)),
+                lo=0,
+                hi=horizon,
+            )
+            eh = _safe_int(
+                asg.get("end", asg.get("end_hour")),
+                default=sh + int(v_info.get("duration", 4)),
+                lo=sh + 1,
+                hi=horizon,
+            )
             urgent = bool(v_info.get("urgent", False))
-            cranes = int(asg.get("cranes", v_info.get("cranes", 1)))
-            ly0 = int(round(chart_y0 + li * lane_h)) + 10
-            ly1 = int(round(chart_y0 + (li + 1) * lane_h)) - 10
-            bx0, bx1 = _x_for_hour(sh), max(_x_for_hour(sh) + 18, _x_for_hour(eh))
+            cranes = _safe_int(
+                asg.get("units", asg.get("cranes")),
+                default=int(v_info.get("cranes", 1)),
+                lo=1,
+                hi=16,
+            )
+            ly0 = int(round(chart_y0 + li * lane_h)) + bar_pad
+            ly1 = max(ly0 + 8, int(round(chart_y0 + (li + 1) * lane_h)) - bar_pad)
+            bx0 = _x_for_hour(sh)
+            bx1 = max(bx0 + 18, _x_for_hour(eh))
             fill_c = "#c2410c" if urgent else "#0369a1"
             out_c = "#fb923c" if urgent else "#38bdf8"
             draw.rounded_rectangle(
                 (bx0, ly0, bx1, ly1), radius=6, fill=fill_c, outline=out_c, width=2
             )
+            disp_vid = _portsim_vessel_display(raw_vid)
             label = _truncate_text(
                 draw,
-                f"{vid} ({cranes}C)" + (" !" if urgent else ""),
+                f"{disp_vid} ({cranes}C)" + (" !" if urgent else ""),
                 bar_font,
-                max(20, bx1 - bx0 - 8),
+                max(16, bx1 - bx0 - 8),
             )
             _draw_centered_text(
                 draw, (bx0 + 4, ly0, bx1 - 4, ly1), label, font=bar_font, fill="#ffffff"
             )
     else:
-        # Initial public view: place incoming vessel [arrival, arrival+duration] windows
-        # deterministically round-robin across lanes without claiming an optimal schedule.
         sorted_vessels = sorted(view["vessels"], key=lambda v: (v["arrival"], v["id"]))
         lane_ends = [-1] * n_lanes
-        for idx, v in enumerate(sorted_vessels):
-            # Greedy display lane packing (purely visual non-overlapping row placement of ETA windows)
+        for v in sorted_vessels:
             chosen_lane = min(
                 range(n_lanes),
                 key=lambda li: (lane_ends[li] > v["arrival"], lane_ends[li], li),
             )
             lane_ends[chosen_lane] = v["arrival"] + v["duration"]
-            ly0 = int(round(chart_y0 + chosen_lane * lane_h)) + 10
-            ly1 = int(round(chart_y0 + (chosen_lane + 1) * lane_h)) - 10
+            ly0 = int(round(chart_y0 + chosen_lane * lane_h)) + bar_pad
+            ly1 = max(
+                ly0 + 8, int(round(chart_y0 + (chosen_lane + 1) * lane_h)) - bar_pad
+            )
             bx0 = _x_for_hour(v["arrival"])
             bx1 = max(bx0 + 22, _x_for_hour(v["arrival"] + v["duration"]))
             fill_c = "#c2410c" if v["urgent"] else "#0369a1"
@@ -1305,11 +1568,27 @@ def render_portsim_board(
             draw.rounded_rectangle(
                 (bx0, ly0, bx1, ly1), radius=6, fill=fill_c, outline=out_c, width=2
             )
-            tag = f"{v['id']} {v['cranes']}C" + (" URGENT" if v["urgent"] else "")
-            label = _truncate_text(draw, tag, bar_font, max(20, bx1 - bx0 - 8))
+            tag = f"{v['display_id']} {v['cranes']}C" + (
+                " URGENT" if v["urgent"] else ""
+            )
+            label = _truncate_text(draw, tag, bar_font, max(16, bx1 - bx0 - 8))
             _draw_centered_text(
                 draw, (bx0 + 4, ly0, bx1 - 4, ly1), label, font=bar_font, fill="#ffffff"
             )
+
+    if overflow_berths > 0:
+        _draw_pill(
+            draw,
+            40,
+            chart_y1 - 24,
+            f"+{overflow_berths} MORE BERTHS",
+            bg="#1e293b",
+            fg="#94a3b8",
+            border="#334155",
+            font=_load_font(10, bold=True),
+            pad_x=6,
+            height=20,
+        )
 
     # Legend strip at bottom
     legend_y = 656
@@ -1348,67 +1627,87 @@ def _fmt_hhmm(minutes: int) -> str:
 
 
 def _extract_airops_public_view(task_public: Mapping[str, Any]) -> dict[str, Any]:
-    """Extract ONLY agent-visible AirOps schedule & disruption fields (INV-2 safe)."""
+    """Extract ONLY agent-visible AirOps schedule & disruption fields with bounds clamping (INV-2 safe)."""
     tails_raw = task_public.get("tails") or task_public.get("aircraft") or ()
     tails: list[dict[str, Any]] = []
-    for idx, t in enumerate(tails_raw):
-        if isinstance(t, Mapping):
-            tid = str(t.get("tail") or t.get("id") or f"T{idx + 1}")
-            tails.append(
-                {
-                    "id": tid,
-                    "family": str(t.get("family") or "A320"),
-                    "pos": str(t.get("pos") or t.get("station") or "JFK"),
-                }
-            )
+    if isinstance(tails_raw, Sequence) and not isinstance(tails_raw, (str, bytes)):
+        for idx, t in enumerate(list(tails_raw)[:64]):
+            if isinstance(t, Mapping):
+                tid = str(t.get("tail") or t.get("id") or f"T{idx + 1}")
+                tails.append(
+                    {
+                        "id": tid,
+                        "family": str(t.get("family") or "A320"),
+                        "pos": str(t.get("pos") or t.get("station") or "JFK"),
+                    }
+                )
+
     flights_raw = task_public.get("flights") or ()
     flights: list[dict[str, Any]] = []
-    for idx, f in enumerate(flights_raw):
-        if not isinstance(f, Mapping):
-            continue
-        fid = str(f.get("id") or f"F{idx + 1}")
-        dep = int(f.get("scheduled_dep_min", f.get("sched_dep", 60)))
-        dur = max(25, int(f.get("duration_min", f.get("block", 60))))
-        lb = int(f.get("lb", max(0, int(f.get("earliest_dep_min", dep)) - dep)))
-        tail_id = str(
-            f.get("tail_id")
-            or f.get("tail")
-            or (tails[idx % len(tails)]["id"] if tails else "T1")
-        )
-        flights.append(
-            {
-                "id": fid,
-                "flight": str(f.get("flight") or fid),
-                "tail_id": tail_id,
-                "orig": str(f.get("orig") or "JFK"),
-                "dest": str(f.get("dest") or "BOS"),
-                "dep": dep,
-                "dur": dur,
-                "lb": lb,
-                "pax": int(f.get("passengers", f.get("pax", 120))),
-            }
-        )
+    if isinstance(flights_raw, Sequence) and not isinstance(flights_raw, (str, bytes)):
+        for idx, f in enumerate(list(flights_raw)[:128]):
+            if not isinstance(f, Mapping):
+                continue
+            fid = str(f.get("id") or f"F{idx + 1}")
+            dep = _safe_int(
+                f.get("scheduled_dep_min", f.get("sched_dep")),
+                default=60,
+                lo=0,
+                hi=_MAX_AIROPS_HORIZON,
+            )
+            dur = _safe_int(
+                f.get("duration_min", f.get("block")),
+                default=60,
+                lo=15,
+                hi=720,
+            )
+            earliest = _safe_int(
+                f.get("earliest_dep_min"), default=dep, lo=0, hi=_MAX_AIROPS_HORIZON
+            )
+            lb = _safe_int(f.get("lb"), default=max(0, earliest - dep), lo=0, hi=720)
+            tail_id = str(
+                f.get("tail_id")
+                or f.get("tail")
+                or (tails[idx % len(tails)]["id"] if tails else "T1")
+            )
+            flights.append(
+                {
+                    "id": fid,
+                    "flight": str(f.get("flight") or fid),
+                    "tail_id": tail_id,
+                    "orig": str(f.get("orig") or "JFK"),
+                    "dest": str(f.get("dest") or "BOS"),
+                    "dep": dep,
+                    "dur": dur,
+                    "lb": lb,
+                    "pax": _safe_int(
+                        f.get("passengers", f.get("pax")), default=120, lo=0, hi=500
+                    ),
+                }
+            )
 
-    # Identify disruption / capacity-drop hours from caps or advisory events
     caps = (
         task_public.get("caps") if isinstance(task_public.get("caps"), Mapping) else {}
     )
     storm_bands: list[tuple[int, int, str]] = []
-    for station_key, hours_map in caps.items():
+    for station_key, hours_map in list(caps.items())[:16]:
         if not isinstance(hours_map, Mapping) or not hours_map:
             continue
-        vals = [int(v) for v in hours_map.values() if isinstance(v, (int, float))]
-        if not vals:
+        parsed_hours: list[tuple[int, int]] = []
+        for h_str, cap_val in list(hours_map.items())[:48]:
+            h_int = _safe_int(h_str, default=-1, lo=0, hi=47)
+            c_int = _safe_int(cap_val, default=-1, lo=0, hi=1000)
+            if h_int >= 0 and c_int >= 0:
+                parsed_hours.append((h_int, c_int))
+        if not parsed_hours:
             continue
-        max_cap = max(vals)
-        for h_str, cap_val in sorted(hours_map.items(), key=lambda kv: int(kv[0])):
-            if int(cap_val) < max_cap:
-                h_int = int(h_str)
+        max_cap = max(v for _, v in parsed_hours)
+        for h_int, cap_val in sorted(parsed_hours):
+            if cap_val < max_cap:
                 storm_bands.append(
                     (h_int * 60, (h_int + 1) * 60, str(station_key).split(":")[0])
                 )
 
-    # Merge adjacent storm bands
     storm_bands.sort()
     merged_bands: list[tuple[int, int, str]] = []
     for s0, s1, lbl in storm_bands:
@@ -1421,23 +1720,33 @@ def _extract_airops_public_view(task_public: Mapping[str, Any]) -> dict[str, Any
         else:
             merged_bands.append((s0, s1, lbl))
 
-    # Crew timeout flight markers (public metadata only)
     crew_timeout_flights: set[str] = set()
     raw_timeouts = task_public.get("crew_timeout_metadata") or ()
-    for rec in raw_timeouts:
-        if isinstance(rec, Mapping):
-            for fk in ("flight_id", "affected_flight"):
-                if rec.get(fk):
-                    crew_timeout_flights.add(str(rec[fk]))
-            for trip_fid in rec.get("trip") or ():
-                crew_timeout_flights.add(str(trip_fid))
+    timeout_count = 0
+    if isinstance(raw_timeouts, Sequence) and not isinstance(
+        raw_timeouts, (str, bytes)
+    ):
+        timeout_count = len(raw_timeouts)
+        for rec in list(raw_timeouts)[:64]:
+            if isinstance(rec, Mapping):
+                for fk in ("flight_id", "affected_flight"):
+                    if rec.get(fk):
+                        crew_timeout_flights.add(str(rec[fk]))
+                raw_trip = rec.get("trip") or ()
+                if isinstance(raw_trip, Sequence) and not isinstance(
+                    raw_trip, (str, bytes)
+                ):
+                    for trip_fid in raw_trip:
+                        crew_timeout_flights.add(str(trip_fid))
 
     hub = str(task_public.get("hub") or (tails[0]["pos"] if tails else "JFK"))
-    horizon = int(task_public.get("horizon_end", 600))
+    horizon = _safe_int(
+        task_public.get("horizon_end"), default=600, lo=360, hi=_MAX_AIROPS_HORIZON
+    )
     for fl in flights:
-        horizon = max(horizon, fl["dep"] + fl["dur"] + 45)
+        horizon = min(_MAX_AIROPS_HORIZON, max(horizon, fl["dep"] + fl["dur"] + 45))
     for _, b1, _ in merged_bands:
-        horizon = max(horizon, b1 + 30)
+        horizon = min(_MAX_AIROPS_HORIZON, max(horizon, b1 + 30))
 
     if not tails:
         unique_t = sorted({f["tail_id"] for f in flights}) or ["N101JB"]
@@ -1449,10 +1758,8 @@ def _extract_airops_public_view(task_public: Mapping[str, Any]) -> dict[str, Any
         "flights": flights,
         "storm_bands": merged_bands,
         "crew_timeout_flights": crew_timeout_flights,
-        "crew_timeout_count": len(raw_timeouts)
-        if isinstance(raw_timeouts, Sequence)
-        else 0,
-        "horizon": max(360, horizon),
+        "crew_timeout_count": timeout_count,
+        "horizon": max(360, min(_MAX_AIROPS_HORIZON, horizon)),
     }
 
 
@@ -1467,9 +1774,13 @@ def render_airops_board(
 ) -> bytes:
     """Render a crisp 1200x720 AirOps tail-assignment & disruption Gantt PNG.
 
+    Supports both ``futureagi.schedule-state.v1`` (``assignments: [{job, resource, start, end}]``)
+    and legacy ``cancelled``/``flights``/``reassignments`` schedule dicts.
+
     INV-2: Uses ONLY public fleet, schedule, capacity-drop, and crew-timeout inputs —
-    never HiGHS optimal recovery costs or plans.
+    never HiGHS optimal recovery costs/plans or seed-bearing ``task_id``.
     """
+    del task_id  # Never render seed-bearing identifiers onto agent-visible boards (F2).
     view = _extract_airops_public_view(task_public)
     img = Image.new("RGB", (BOARD_WIDTH, BOARD_HEIGHT), "#0c1222")
     draw = ImageDraw.Draw(img)
@@ -1494,44 +1805,91 @@ def render_airops_board(
                 "#f59e0b",
             )
         )
+    safe_score = (
+        _safe_float(score, default=0.0, lo=0.0, hi=1.0) if score is not None else None
+    )
     if passed is True:
-        lbl = (
-            f"RECOVERED ({score:.2f})"
-            if isinstance(score, (int, float))
-            else "RECOVERED"
-        )
+        lbl = f"RECOVERED ({safe_score:.2f})" if safe_score is not None else "RECOVERED"
         pills.append((lbl, "#052e16", "#86efac", "#22c55e"))
     elif passed is False:
-        lbl = f"FAILED ({score:.2f})" if isinstance(score, (int, float)) else "FAILED"
+        lbl = f"FAILED ({safe_score:.2f})" if safe_score is not None else "FAILED"
         pills.append((lbl, "#450a0a", "#fca5a5", "#ef4444"))
 
-    # Apply played schedule overrides if present
+    # Apply played schedule overrides: supports BOTH schedule-state.v1 and legacy schemas
     cancelled_ids: set[str] = set()
     reassigned_map: dict[str, dict[str, Any]] = {}
+    has_played_schedule = False
     if isinstance(schedule_state, Mapping):
-        for cid in (
+        raw_asg = schedule_state.get("assignments")
+        if isinstance(raw_asg, Sequence) and not isinstance(raw_asg, (str, bytes)):
+            has_played_schedule = True
+            assigned_ids: set[str] = set()
+            for entry in list(raw_asg)[:128]:
+                if not isinstance(entry, Mapping):
+                    continue
+                fid = str(entry.get("job") or entry.get("flight_id") or "").strip()
+                if not fid:
+                    continue
+                assigned_ids.add(fid)
+                reassigned_map[fid] = {
+                    "tail_id": str(entry.get("resource") or entry.get("tail_id") or ""),
+                    "dep_min": _safe_int(
+                        entry.get("start", entry.get("dep_min")),
+                        default=0,
+                        lo=0,
+                        hi=_MAX_AIROPS_HORIZON,
+                    ),
+                    "arr_min": _safe_int(
+                        entry.get("end", entry.get("arr_min")),
+                        default=60,
+                        lo=0,
+                        hi=_MAX_AIROPS_HORIZON,
+                    ),
+                }
+            # Any known flight absent from schedule-state.v1 assignments was cancelled!
+            all_known_fids = {fl["id"] for fl in view["flights"]}
+            raw_jobs = schedule_state.get("jobs")
+            if isinstance(raw_jobs, Sequence) and not isinstance(
+                raw_jobs, (str, bytes)
+            ):
+                for jb in raw_jobs:
+                    if isinstance(jb, Mapping) and jb.get("id"):
+                        all_known_fids.add(str(jb["id"]))
+            for fid in all_known_fids:
+                if fid not in assigned_ids:
+                    cancelled_ids.add(fid)
+
+        raw_cancelled = (
             schedule_state.get("cancelled")
             or schedule_state.get("cancelled_flights")
             or ()
+        )
+        if isinstance(raw_cancelled, Sequence) and not isinstance(
+            raw_cancelled, (str, bytes)
         ):
-            cancelled_ids.add(str(cid))
+            for cid in raw_cancelled:
+                cancelled_ids.add(str(cid))
+                has_played_schedule = True
         raw_fl = (
             schedule_state.get("flights") or schedule_state.get("reassignments") or {}
         )
         if isinstance(raw_fl, Mapping):
-            for fid, entry in raw_fl.items():
+            for fid, entry in list(raw_fl.items())[:128]:
                 if isinstance(entry, Mapping):
+                    has_played_schedule = True
                     reassigned_map[str(fid)] = dict(entry)
                     if entry.get("cancelled"):
                         cancelled_ids.add(str(fid))
 
-    is_played = bool(cancelled_ids or reassigned_map or passed is not None)
-    mode_lbl = (
+    if cancelled_ids:
+        pills.append((f"CXL: {len(cancelled_ids)}", "#450a0a", "#fca5a5", "#ef4444"))
+
+    is_played = bool(has_played_schedule or passed is not None)
+    subtitle = (
         "Played Recovery Schedule"
         if is_played
         else "Scheduled Tail Rotations & Storm Capacity Drops"
     )
-    subtitle = f"{mode_lbl} · Task {task_id}" if task_id else mode_lbl
     _draw_header(
         draw,
         title="AIROPS DISRUPTION RECOVERY",
@@ -1553,22 +1911,26 @@ def render_airops_board(
         width=1,
     )
 
-    max_rows = 10
-    visible_tails = view["tails"][:max_rows]
-    overflow_tails = len(view["tails"]) - len(visible_tails)
+    visible_tails = view["tails"][:_MAX_AIROPS_ROWS]
+    overflow_tails = max(0, len(view["tails"]) - len(visible_tails))
     n_rows = max(1, len(visible_tails))
     horizon = view["horizon"]
 
+    for ov in reassigned_map.values():
+        arr_m = _safe_int(ov.get("arr_min"), default=0, lo=0, hi=_MAX_AIROPS_HORIZON)
+        if arr_m > 0:
+            horizon = min(_MAX_AIROPS_HORIZON, max(horizon, arr_m + 30))
+
     def _x_for_min(m: float) -> int:
+        clamped = max(0.0, min(float(horizon), float(m)))
         return int(
             round(
-                chart_x0
-                + (max(0.0, m) / max(1.0, float(horizon))) * (chart_x1 - chart_x0)
+                chart_x0 + (clamped / max(1.0, float(horizon))) * (chart_x1 - chart_x0)
             )
         )
 
-    # Time axis gridlines (every 60 or 120 min)
-    step_min = 60 if horizon <= 600 else 120
+    # Bounded time axis gridlines (at most ~16 ticks)
+    step_min = max(60, int(math.ceil(horizon / 12.0 / 60.0)) * 60)
     tick_font = _load_font(11, bold=True)
     for m in range(0, horizon + 1, step_min):
         tx = _x_for_min(m)
@@ -1586,7 +1948,8 @@ def render_airops_board(
         ry1 = int(round(chart_y0 + (i + 1) * row_h))
         if i % 2 == 1:
             draw.rectangle(
-                (chart_x0 + 1, ry0 + 1, chart_x1 - 1, ry1 - 1), fill="#10182d"
+                (chart_x0 + 1, ry0 + 1, chart_x1 - 1, max(ry0 + 2, ry1 - 1)),
+                fill="#10182d",
             )
         draw.line((chart_x0, ry1, chart_x1, ry1), fill="#1e293b", width=1)
         draw.text(
@@ -1626,6 +1989,7 @@ def render_airops_board(
         )
 
     # Flight leg bars
+    bar_pad = max(3, min(7, int(row_h * 0.14)))
     bar_font = _load_font(11, bold=True)
     for fl in view["flights"]:
         override = reassigned_map.get(fl["id"], {})
@@ -1633,16 +1997,25 @@ def render_airops_board(
         ri = tail_row.get(tid)
         if ri is None:
             continue
-        dep = int(override.get("dep_min", fl["dep"]))
-        dur = int(fl["dur"])
+        dep = _safe_int(override.get("dep_min"), default=fl["dep"], lo=0, hi=horizon)
+        arr_ov = override.get("arr_min")
+        dur = (
+            max(
+                15,
+                _safe_int(arr_ov, default=dep + fl["dur"], lo=dep + 15, hi=horizon)
+                - dep,
+            )
+            if arr_ov is not None
+            else int(fl["dur"])
+        )
         is_cancelled = fl["id"] in cancelled_ids
         is_delayed = fl["lb"] > 0 or (
-            override.get("dep_min") is not None and int(override["dep_min"]) > fl["dep"]
+            override.get("dep_min") is not None and dep > fl["dep"]
         )
         has_crew_risk = fl["id"] in view["crew_timeout_flights"]
 
-        ry0 = int(round(chart_y0 + ri * row_h)) + 7
-        ry1 = int(round(chart_y0 + (ri + 1) * row_h)) - 7
+        ry0 = int(round(chart_y0 + ri * row_h)) + bar_pad
+        ry1 = max(ry0 + 8, int(round(chart_y0 + (ri + 1) * row_h)) - bar_pad)
         bx0 = _x_for_min(dep)
         bx1 = max(bx0 + 26, _x_for_min(dep + dur))
 
@@ -1681,7 +2054,7 @@ def render_airops_board(
             )
 
         leg_txt = f"{fl['id']} {fl['orig']}-{fl['dest']}"
-        shown = _truncate_text(draw, leg_txt, bar_font, max(20, bx1 - bx0 - 10))
+        shown = _truncate_text(draw, leg_txt, bar_font, max(16, bx1 - bx0 - 10))
         _draw_centered_text(
             draw, (bx0 + 4, ry0, bx1 - 4, ry1), shown, font=bar_font, fill="#ffffff"
         )
@@ -1780,7 +2153,7 @@ _SQL_KEYWORDS: frozenset[str] = frozenset(
 def _parse_ddl_tables(ddl_sql: str) -> list[tuple[str, list[tuple[str, str, bool]]]]:
     """Parse ``CREATE TABLE`` blocks into ``[(table_name, [(col, col_type, is_pk)])]``."""
     tables: list[tuple[str, list[tuple[str, str, bool]]]] = []
-    for m in _CREATE_TABLE_RE.finditer(ddl_sql or ""):
+    for m in _CREATE_TABLE_RE.finditer(str(ddl_sql or "")):
         tname = m.group(1)
         body = m.group(2)
         cols: list[tuple[str, str, bool]] = []
@@ -1811,7 +2184,8 @@ def _draw_sql_line_highlighted(
 ) -> None:
     """Draw one line of SQL with lightweight keyword / string syntax coloring."""
     tokens = re.findall(
-        r"'[^']*'|\"[^\"]*\"|\b[A-Za-z_][A-Za-z0-9_]*\b|\s+|[^\sA-Za-z_'\"]+", line
+        r"'[^']*'|\"[^\"]*\"|\b[A-Za-z_][A-Za-z0-9_]*\b|\s+|[^\sA-Za-z_'\"]+",
+        str(line or ""),
     )
     cx = x
     for tok in tokens:
@@ -1848,8 +2222,10 @@ def render_sqlfix_board(
 ) -> bytes:
     """Render a crisp 1200x720 split-panel SQLFix schema + query debugger PNG.
 
-    INV-2: Never accepts or renders ``oracle_sql``, ``hidden_seed_sql``, or expected rows.
+    INV-2: Never accepts or renders ``oracle_sql``, ``hidden_seed_sql``, expected rows,
+    or seed-bearing ``task_id``.
     """
+    del task_id  # Never render seed-bearing identifiers onto agent-visible boards (F2).
     img = Image.new("RGB", (BOARD_WIDTH, BOARD_HEIGHT), "#0d1117")
     draw = ImageDraw.Draw(img)
 
@@ -1861,20 +2237,17 @@ def render_sqlfix_board(
     ]
     if order_sensitive:
         pills.append(("ORDER SENSITIVE", "#1e293b", "#cbd5e1", "#475569"))
+    safe_score = (
+        _safe_float(score, default=0.0, lo=0.0, hi=1.0) if score is not None else None
+    )
     if passed is True:
-        lbl = (
-            f"VERIFIED ({score:.2f})" if isinstance(score, (int, float)) else "VERIFIED"
-        )
+        lbl = f"VERIFIED ({safe_score:.2f})" if safe_score is not None else "VERIFIED"
         pills.append((lbl, "#052e16", "#86efac", "#22c55e"))
     elif passed is False:
-        lbl = f"FAILED ({score:.2f})" if isinstance(score, (int, float)) else "FAILED"
+        lbl = f"FAILED ({safe_score:.2f})" if safe_score is not None else "FAILED"
         pills.append((lbl, "#450a0a", "#fca5a5", "#ef4444"))
 
-    subtitle = (
-        f"Read-Only SQLite Analytics Pipeline · Task {task_id}"
-        if task_id
-        else "Read-Only SQLite Analytics Pipeline · Dual-Dataset Oracle Verification"
-    )
+    subtitle = "Read-Only SQLite Analytics Pipeline · Dual-Dataset Oracle Verification"
     _draw_header(
         draw,
         title="SQLFIX QUERY DEBUGGER",
@@ -2051,8 +2424,12 @@ def render_procedural_board(
             hard_mode=bool(payload.get("hard_mode", False)),
             enforce_dictionary=bool(payload.get("enforce_dictionary", True)),
             adversarial=bool(payload.get("adversarial", False)),
-            max_guesses=int(payload.get("max_guesses", 6)),
-            word_length=int(payload.get("word_length", 5)),
+            max_guesses=_safe_int(
+                payload.get("max_guesses"), default=6, lo=1, hi=_MAX_WORDLE_GUESSES
+            ),
+            word_length=_safe_int(
+                payload.get("word_length"), default=5, lo=1, hi=_MAX_WORDLE_LENGTH
+            ),
             task_id=task_id,
             guesses=played.get("guesses"),
             solved=played.get("solved"),
@@ -2062,7 +2439,9 @@ def render_procedural_board(
     if norm_domain in ("cards", "card_arithmetic"):
         return render_cards_board(
             cards=payload.get("cards") or (),
-            target=int(payload.get("target", 24)),
+            target=_safe_int(
+                payload.get("target"), default=24, lo=-1_000_000, hi=1_000_000
+            ),
             level=str(payload.get("level") or "24"),
             difficulty_tier=difficulty_tier,
             requires_fraction=bool(payload.get("requires_fraction", False)),

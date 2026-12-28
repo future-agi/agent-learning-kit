@@ -5994,6 +5994,8 @@ class HostedScheduler:
                             scenario_doc,
                             ground_truth,
                             answer=mapped_answer,
+                            procedural_state=getattr(call_outcome, "procedural_state", None),
+                            calls=calls,
                             grade=oracle_grade,
                         )
                         if played_png:

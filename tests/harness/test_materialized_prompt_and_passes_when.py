@@ -276,15 +276,19 @@ def test_top_level_prompt_forwarding_and_passes_when_validation(
         ),
         ("document_fields.v1", "document", "invoice", "structured JSON fields"),
         ("asr_error_rate.v1", "utterance", "banking_ivr", "WER threshold"),
+        ("fleurs_asr.v1", "utterance", "multilingual_asr", "WER/CER threshold"),
         (
             "spoken_entities.v1",
             "utterance",
             "banking_ivr",
-            "post-repair" if False else "self-repair",
+            "self-repair",
         ),
         ("bbox_grounding.v1", "visual", "ui", "bounding box"),
         ("numeric_answer.v1", "visual", "charts", "numeric answer"),
+        ("descriptive_vqa.v1", "visual", "charts", "grounded factual detail"),
         ("table_qa.v1", "visual", "dashboard", "table cells"),
+        ("synthetic_dispatch.v1", "document", "invoice", "synthetic evaluation checks"),
+        ("exact_match.v1", "document", "invoice", "exact expected answer"),
         ("portsim_berth.v1", "procedural_task", "portsim", "CP-SAT"),
         ("airops_recovery.v1", "procedural_task", "airops", "HiGHS"),
         ("wordle_exact.v1", "procedural_task", "wordle", "5-letter"),
@@ -371,6 +375,9 @@ def test_prompt_diversity_guard_unit_and_batch_and_seal(
     assert is_err is True
     assert payload["error"] == "prompt_diversity_failed"
     assert payload["succeeded_count"] == 0
+    assert payload["failed_count"] == 4
+    assert len(payload["failed"]) == 4
+    assert all(f["error"] == "prompt_diversity_failed" for f in payload["failed"])
 
     # Supplying distinct top-level prompts succeeds cleanly!
     distinct_scenarios = [
@@ -475,3 +482,427 @@ def test_builder_instructions_require_distinct_prompt_passes_when_and_plain_unic
     assert "`passes_when`" in proto
     assert "LaTeX" in proto
     assert "μ-law" in proto
+
+
+def test_f3_promoted_prompt_frames_without_destroying_task_defining_prompts() -> None:
+    from fi.alk.synth.materialize import compose_framed_prompt
+    from fi.alk.synth.procedural.factory import materialize_task
+
+    # 1. Cards: custom prompt prepends framing while preserving card ranks & target.
+    cards_res = materialize_task(
+        {
+            "domain": "cards",
+            "difficulty_tier": "easy",
+            "prompt": "Solve this mental arithmetic puzzle for the trading desk.",
+            "parameters": {"n_cards": 4},
+        },
+        seed=101,
+        split="train",
+    )
+    assert cards_res.prompt.startswith(
+        "Solve this mental arithmetic puzzle for the trading desk."
+    )
+    assert str(cards_res.ground_truth["target"]) in cards_res.prompt
+    for c in cards_res.ground_truth["cards"]:
+        assert str(c["rank"]) in cards_res.prompt
+
+    # 2. SQLFix: custom prompt prepends framing while preserving DDL + buggy SQL + business spec.
+    sql_res = materialize_task(
+        {
+            "domain": "sqlfix",
+            "difficulty_tier": "easy",
+            "prompt": "Acting as staff analytics engineer, repair this billing query.",
+            "parameters": {"bug_class": "join_fanout"},
+        },
+        seed=55,
+        split="train",
+    )
+    assert "Acting as staff analytics engineer" in sql_res.prompt
+    assert "CREATE TABLE" in sql_res.prompt
+    assert sql_res.ground_truth["buggy_sql"].splitlines()[0].strip() in sql_res.prompt
+
+    # 3. Wordle & PortSim: custom prompt prepends framing while preserving scenario rules.
+    wordle_res = materialize_task(
+        {
+            "domain": "wordle",
+            "difficulty_tier": "medium",
+            "prompt": "Tournament Wordle round 3 — track eliminated letters carefully.",
+            "parameters": {"adversarial": False},
+        },
+        seed=7,
+        split="train",
+    )
+    assert "Tournament Wordle round 3" in wordle_res.prompt
+    assert "Play Wordle (medium tier)!" in wordle_res.prompt
+
+    # PortSim framing tested when optional [bench-or] solver is installed.
+    try:
+        import ortools  # noqa: F401
+    except ImportError:
+        ortools = None  # type: ignore[assignment]
+    if ortools is not None:
+        port_res = materialize_task(
+            {
+                "domain": "portsim",
+                "difficulty_tier": "easy",
+                "prompt": "Emergency port dispatcher briefing:",
+            },
+            seed=7,
+            split="train",
+        )
+        assert "Emergency port dispatcher briefing:" in port_res.prompt
+        assert "PortSim Berth Allocation" in port_res.prompt
+
+    # 4. UI grounding, layout, table_qa, and MCQ (F10) preserve generated targets/schemas/options.
+    screen = UIScreenSpec(
+        screen_type="dashboard",
+        theme_id="saas_light",
+        title="Operations Overview",
+        subtitle="Snapshot 2026-05-01",
+        brand="Northstar Ops",
+        fields={"monthly_revenue": "$125,000.00", "open_tickets": 12},
+        field_types={"monthly_revenue": "currency", "open_tickets": "int"},
+        actions=(
+            UIActionSpec("btn_export", "Export CSV", "export metrics", "primary"),
+            UIActionSpec("btn_report", "Create Report", "create report", "secondary"),
+            UIActionSpec("btn_refresh", "Refresh Data", "refresh data", "secondary"),
+            UIActionSpec("btn_alerts", "Manage Alerts", "manage alerts", "danger"),
+        ),
+        table_cells=({"row": 0, "col": "Region", "value": "EMEA"},),
+        html="<html></html>",
+        split="train",
+    )
+    readback = {
+        "viewport": {"width": 1280, "height": 840},
+        "elements": [
+            {
+                "gt_id": "btn_export",
+                "role": "button",
+                "innerText": "Export CSV",
+                "rect": {"x": 20, "y": 20, "width": 140, "height": 36},
+                "visible": True,
+                "occluded": False,
+                "disabled": False,
+                "clickable": True,
+                "center_hit": True,
+            }
+        ],
+    }
+    grounding_tasks = build_ui_tasks(
+        screen,
+        image_width=1280,
+        image_height=840,
+        layout_regions=[{"label": "title", "bbox": [10, 10, 200, 40]}],
+        seed=42,
+        task_types=("grounding",),
+        readback=readback,
+        custom_prompt="QA smoke test:",
+    )
+    assert "QA smoke test:" in grounding_tasks[0].prompt
+    assert "Export CSV" in grounding_tasks[0].prompt
+    assert "1280x840" in grounding_tasks[0].prompt
+
+    layout_tasks = build_ui_tasks(
+        screen,
+        image_width=1280,
+        image_height=840,
+        layout_regions=[{"label": "title", "bbox": [10, 10, 200, 40]}],
+        seed=42,
+        task_types=("layout",),
+        custom_prompt="Inspect page hierarchy:",
+    )
+    assert "Inspect page hierarchy:" in layout_tasks[0].prompt
+    assert '{"label", "bbox"}' in layout_tasks[0].prompt
+
+    table_tasks = build_ui_tasks(
+        screen,
+        image_width=1280,
+        image_height=840,
+        layout_regions=[],
+        seed=42,
+        task_types=("table_qa",),
+        custom_prompt="Finance audit pass:",
+    )
+    assert "Finance audit pass:" in table_tasks[0].prompt
+    assert '{"row", "col", "value"}' in table_tasks[0].prompt
+
+    # F10: Even if custom prompt contains fake "A) ... B) ...", real verified MCQ options remain intact.
+    mcq_tasks = build_ui_tasks(
+        screen,
+        image_width=1280,
+        image_height=840,
+        layout_regions=[],
+        seed=42,
+        task_types=("mcq",),
+        custom_prompt="Note: A) check header and B) verify footer before answering.",
+    )
+    assert "Note: A) check header" in mcq_tasks[0].prompt
+    opts = mcq_tasks[0].metadata["options"]
+    for letter in ("A", "B", "C", "D"):
+        assert f"{letter}) {opts[letter]}" in mcq_tasks[0].prompt
+
+    # compose_framed_prompt does not duplicate when generated prompt is already embedded.
+    assert (
+        compose_framed_prompt("Prefix\n\nTask body", "Task body")
+        == "Prefix\n\nTask body"
+    )
+
+
+def test_f4_diversity_gate_exempts_speech_asr_and_procedural_sim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.synth.speech.factory import DEFAULT_ASR_PROMPT
+
+    # Unit checks: ASR and procedural_sim are exempt; ocr_document and multimodal_vqa are enforced.
+    assert (
+        mat_mod.prompt_diversity_problem(
+            [DEFAULT_ASR_PROMPT] * 6, modality="speech_asr"
+        )
+        is None
+    )
+    assert (
+        mat_mod.prompt_diversity_problem(
+            ["Play Wordle (hard tier)! Guess the secret 5-letter English word."] * 6,
+            modality="procedural_sim",
+        )
+        is None
+    )
+    assert mat_mod.prompt_diversity_problem([DEFAULT_ASR_PROMPT] * 6) is None
+    assert (
+        mat_mod.prompt_diversity_problem(
+            ["Extract all fields."] * 4, modality="ocr_document"
+        )
+        is not None
+    )
+    assert (
+        mat_mod.prompt_diversity_problem(
+            ["Analyze this chart."] * 4, modality="multimodal_vqa"
+        )
+        is not None
+    )
+
+    # End-to-end speech_asr workspace with 4 identical DEFAULT_ASR_PROMPT scenarios materializes & seals cleanly.
+    ws = tmp_path / "asr_ws"
+    monkeypatch.setattr(
+        mat_mod,
+        "_materialize_many",
+        lambda directives, **_kw: [
+            MaterializationResult(
+                media_kind="audio",
+                media_mime="audio/wav",
+                media_bytes=b"RIFF" + b"0" * 40,
+                sample_rate=16000,
+                ground_truth={
+                    "written_form": f"Patient appointment number {idx} confirmed.",
+                    "verifier_id": "asr_error_rate.v1",
+                },
+                prompt=DEFAULT_ASR_PROMPT,
+                verifier_id="asr_error_rate.v1",
+                quality={
+                    "passed": True,
+                    "gate_results": [{"gate": "ok", "passed": True}],
+                },
+                digest=f"sha256:{idx:064x}",
+                metadata={"domain": "clinic_intake"},
+            )
+            for idx, _d in enumerate(directives)
+        ],
+    )
+    asr_scenarios = [
+        {
+            "name": f"Clinic Call {i}",
+            "scenario_key": f"clinic_call_{i}",
+            "brief": f"Telephony intake call scenario {i}.",
+            "use_case": "Telephony ASR",
+            "split": "train" if i < 3 else "test",
+            "sub_goals": ["asr_wer"],
+            "materialization": {
+                "type": "utterance",
+                "spec": {"domain": "clinic_intake"},
+            },
+        }
+        for i in range(4)
+    ]
+    payload, is_err = mat_mod.materialize_batch_in_workspace(
+        ws,
+        design_name="asr_env",
+        modality="speech_asr",
+        args={"scenarios": asr_scenarios},
+    )
+    assert is_err is False, payload
+    assert payload["succeeded_count"] == 4
+    summary = mat_mod.finalize_materialized_workspace(ws, modality="speech_asr")
+    assert summary["materialized_count"] == 4
+
+
+def test_f8_punctuation_normalization_gt_leak_scan_and_incremental_diversity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fake_one(
+        directive: dict[str, Any], *, seed: int, split: str, cache_dir: Path | None
+    ) -> MaterializationResult:
+        del seed, split, cache_dir
+        spec_prompt = str(
+            (directive.get("spec") or {}).get("prompt")
+            or "Extract invoice fields as JSON."
+        )
+        return MaterializationResult(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=_PNG_1X1,
+            sample_rate=None,
+            ground_truth={
+                "fields": {"invoice_number": "INV-998877", "grand_total": 4250.75},
+                "occluded_fields": [],
+                "verifier_id": "document_fields.v1",
+            },
+            prompt=spec_prompt,
+            verifier_id="document_fields.v1",
+            quality={"passed": True, "gate_results": [{"gate": "ok", "passed": True}]},
+            digest="sha256:" + "c" * 64,
+            metadata={"width": 860, "height": 1120},
+        )
+
+    monkeypatch.setattr(mat_mod, "_materialize_one", _fake_one)
+
+    tools, world = _make_tools(tmp_path)
+    try:
+        # 1. Trailing punctuation cannot bypass passes_when == brief check.
+        res_punct = asyncio.run(
+            tools.materialize_scenario(
+                {
+                    "name": "Punctuation Bypass",
+                    "brief": "Faded thermal receipt with coffee stain",
+                    "passes_when": "Faded thermal receipt with coffee stain.",
+                    "prompt": "Audit receipt #1 for expense reimbursement.",
+                    "use_case": "Extraction",
+                    "split": "train",
+                    "sub_goals": ["field:grand_total"],
+                    "materialization": {
+                        "type": "document",
+                        "spec": {"family": "invoice"},
+                    },
+                }
+            )
+        )
+        assert res_punct.get("is_error") is True
+        assert "distinct from 'brief'" in res_punct["content"][0]["text"]
+
+        # 2. Test-split passes_when leaking GT value is rejected (INV-2).
+        res_leak_pw = asyncio.run(
+            tools.materialize_scenario(
+                {
+                    "name": "Leaky Passes When",
+                    "brief": "Held-out invoice extraction scenario.",
+                    "prompt": "Audit held-out invoice for AP filing.",
+                    "passes_when": "Extracts invoice_number INV-998877 and exact total.",
+                    "use_case": "Extraction",
+                    "split": "test",
+                    "sub_goals": ["field:invoice_number"],
+                    "materialization": {
+                        "type": "document",
+                        "spec": {"family": "invoice"},
+                    },
+                }
+            )
+        )
+        assert res_leak_pw.get("is_error") is True
+        assert "INV-2" in res_leak_pw["content"][0]["text"]
+
+        # 3. Test-split prompt leaking GT value is rejected (INV-2).
+        res_leak_prompt = asyncio.run(
+            tools.materialize_scenario(
+                {
+                    "name": "Leaky Prompt",
+                    "brief": "Held-out invoice extraction scenario.",
+                    "prompt": "Verify invoice total 4250.75 on this document.",
+                    "passes_when": "Extracts all visible invoice fields accurately.",
+                    "use_case": "Extraction",
+                    "split": "test",
+                    "sub_goals": ["field:grand_total"],
+                    "materialization": {
+                        "type": "document",
+                        "spec": {"family": "invoice"},
+                    },
+                }
+            )
+        )
+        assert res_leak_prompt.get("is_error") is True
+        assert "INV-2" in res_leak_prompt["content"][0]["text"]
+
+        # 4. Clean test-split scenario omits raw `seed` from public scenario.json metadata.
+        res_clean_test = asyncio.run(
+            tools.materialize_scenario(
+                {
+                    "name": "Clean Heldout Invoice",
+                    "brief": "Held-out invoice with rotated scan.",
+                    "prompt": "Review this rotated scan for AP posting and extract structured fields.",
+                    "passes_when": "Extracts invoice_number and grand_total accurately.",
+                    "use_case": "Extraction",
+                    "split": "test",
+                    "sub_goals": ["field:invoice_number"],
+                    "materialization": {
+                        "type": "document",
+                        "spec": {"family": "invoice"},
+                    },
+                }
+            )
+        )
+        assert not res_clean_test.get("is_error"), res_clean_test
+        clean_key = json.loads(res_clean_test["content"][0]["text"])["scenario_key"]
+        clean_doc = json.loads(
+            (tmp_path / "scenarios" / clean_key / "scenario.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert "seed" not in clean_doc["metadata"]
+
+        # 5. Tampering with test-split scenario.json `tests` to leak GT is caught at seal/finalize.
+        clean_doc["tests"] = "Passes when grand_total equals 4250.75."
+        (tmp_path / "scenarios" / clean_key / "scenario.json").write_text(
+            json.dumps(clean_doc), encoding="utf-8"
+        )
+        with pytest.raises(ReleaseError) as exc_info:
+            mat_mod.finalize_materialized_workspace(tmp_path, modality="ocr_document")
+        assert exc_info.value.code == "design_inv2_violation"
+    finally:
+        world.close()
+
+    # 6. Incremental diversity guard rejects repeated identical single-scenario calls on the 3rd call.
+    ws_inc = tmp_path / "inc_ws"
+    for i in range(2):
+        payload, is_err = mat_mod.materialize_scenario_in_workspace(
+            ws_inc,
+            design_name="inc_env",
+            modality="ocr_document",
+            args={
+                "name": f"Invoice {i}",
+                "scenario_key": f"invoice_{i}",
+                "brief": f"Brief {i}",
+                "prompt": "Identical boilerplate prompt.",
+                "use_case": "Extraction",
+                "split": "train",
+                "sub_goals": ["field:grand_total"],
+                "materialization": {"type": "document", "spec": {"family": "invoice"}},
+            },
+        )
+        assert is_err is False, payload
+
+    payload_3, is_err_3 = mat_mod.materialize_scenario_in_workspace(
+        ws_inc,
+        design_name="inc_env",
+        modality="ocr_document",
+        args={
+            "name": "Invoice 2",
+            "scenario_key": "invoice_2",
+            "brief": "Brief 2",
+            "prompt": "Identical boilerplate prompt.",
+            "use_case": "Extraction",
+            "split": "train",
+            "sub_goals": ["field:grand_total"],
+            "materialization": {"type": "document", "spec": {"family": "invoice"}},
+        },
+    )
+    assert is_err_3 is True
+    assert payload_3["error"] == "prompt_diversity_failed"
+    assert not (ws_inc / "scenarios" / "invoice_2").exists()

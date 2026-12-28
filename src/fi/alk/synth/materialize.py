@@ -7,8 +7,10 @@ across documents and visuals.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -382,6 +384,47 @@ def _derive_batch_item_seed(base_seed: int, index: int) -> int:
     return int(raw[:15], 16)
 
 
+_ACTIVE_SEAL_SECRET: contextvars.ContextVar[bytes | None] = contextvars.ContextVar(
+    "alk_active_seal_secret",
+    default=None,
+)
+
+
+@contextmanager
+def use_seal_secret(secret: bytes | str | None) -> Iterator[None]:
+    """Scope a seal secret across materialization calls without altering caller signatures."""
+    if isinstance(secret, str):
+        raw: bytes | None = secret.encode("utf-8") if secret else None
+    elif isinstance(secret, (bytes, bytearray)):
+        raw = bytes(secret) if secret else None
+    else:
+        raw = None
+    token = _ACTIVE_SEAL_SECRET.set(raw)
+    try:
+        yield
+    finally:
+        _ACTIVE_SEAL_SECRET.reset(token)
+
+
+def compose_framed_prompt(custom_prompt: str | None, generated_prompt: str) -> str:
+    """Prepend a caller-supplied framing prompt ahead of a task-defining generated prompt.
+
+    Preserves task-defining generated inputs (cards, targets, DDL/SQL, chart questions,
+    MCQ options, UI grounding targets, output schemas) while honoring caller operational
+    framing. If ``custom_prompt`` already contains ``generated_prompt`` verbatim, avoids
+    duplicating it.
+    """
+    custom = str(custom_prompt or "").strip()
+    generated = str(generated_prompt or "").strip()
+    if not custom:
+        return generated
+    if not generated:
+        return custom
+    if generated in custom:
+        return custom
+    return f"{custom}\n\n{generated}"
+
+
 def materialize_scenario(
     directive: MaterializationDirective | Mapping[str, Any],
     *,
@@ -390,6 +433,7 @@ def materialize_scenario(
     cache_dir: Path | str | None = None,
     renderer: Any = None,
     tts_backend: Any = None,
+    seal_secret: bytes | str | None = None,
 ) -> MaterializationResult:
     """Materialize a single scenario directive into deterministic media, GT, quality, and digest."""
     parsed = (
@@ -437,10 +481,12 @@ def materialize_scenario(
         from .procedural.factory import materialize_task  # noqa: PLC0415
 
         assert isinstance(typed, ProceduralTaskMaterializationSpec)
+        eff_secret = seal_secret if seal_secret is not None else _ACTIVE_SEAL_SECRET.get()
         return materialize_task(
             typed,
             seed=int(seed),
             split=split,
+            seal_secret=eff_secret,
         )
 
     raise ValueError(f"unsupported materialization directive type {parsed.type!r}")
@@ -516,7 +562,9 @@ __all__ = [
     "TypedMaterializationSpec",
     "UtteranceMaterializationSpec",
     "VisualMaterializationSpec",
+    "compose_framed_prompt",
     "compute_materialization_digest",
     "materialize_batch",
     "materialize_scenario",
+    "use_seal_secret",
 ]

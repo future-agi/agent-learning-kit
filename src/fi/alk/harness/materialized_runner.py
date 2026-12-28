@@ -552,19 +552,87 @@ _PROCEDURAL_VERIFIER_DOMAINS: dict[str, str] = {
 }
 
 
+def _parse_maybe_json_mapping(raw: Any) -> Mapping[str, Any] | None:
+    if isinstance(raw, Mapping):
+        return raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                return None
+            if isinstance(parsed, Mapping):
+                return parsed
+    return None
+
+
+def _extract_procedural_state_from_calls(
+    domain: str, calls: Sequence[Any]
+) -> dict[str, Any]:
+    """Reconstruct public played procedural state from recorded tool calls (INV-2 safe)."""
+    if not calls:
+        return {}
+    out: dict[str, Any] = {}
+    history: list[dict[str, Any]] = []
+    for call in calls:
+        if isinstance(call, Mapping):
+            tool_name = str(call.get("tool") or call.get("name") or "").strip().lower()
+            raw_args = call.get("arguments") if "arguments" in call else call.get("args")
+            raw_res = call.get("result") if "result" in call else call.get("output")
+        else:
+            tool_name = str(
+                getattr(call, "tool", None) or getattr(call, "name", None) or ""
+            ).strip().lower()
+            raw_args = getattr(call, "arguments", None)
+            if raw_args is None:
+                raw_args = getattr(call, "args", None)
+            raw_res = getattr(call, "result", None)
+            if raw_res is None:
+                raw_res = getattr(call, "output", None)
+        args = _parse_maybe_json_mapping(raw_args) or {}
+        res = _parse_maybe_json_mapping(raw_res) or {}
+
+        if domain == "wordle":
+            if (tool_name == "guess" or tool_name.endswith("_guess")) and res.get("ok") is not False:
+                fb = res.get("feedback")
+                word = res.get("guess") or res.get("word") or args.get("word") or args.get("guess")
+                if isinstance(word, str) and word.strip() and isinstance(fb, Sequence) and not isinstance(fb, (str, bytes)):
+                    history.append({"guess": word.strip().lower(), "feedback": list(fb)})
+                    if res.get("solved") is True:
+                        out["solved"] = True
+                    if isinstance(res.get("max_guesses"), int) and not isinstance(res.get("max_guesses"), bool):
+                        out["max_guesses"] = int(res["max_guesses"])
+        elif domain in ("portsim", "airops"):
+            if isinstance(res.get("schedule_state"), Mapping):
+                out["schedule_state"] = dict(res["schedule_state"])
+            elif res.get("schema_version") == "futureagi.schedule-state.v1" or (
+                isinstance(res.get("assignments"), Sequence)
+                and not isinstance(res.get("assignments"), (str, bytes))
+            ):
+                out["schedule_state"] = dict(res)
+            if isinstance(res.get("charge"), Mapping):
+                out["charge"] = dict(res["charge"])
+    if history:
+        out["history"] = history
+    return out
+
+
 def render_procedural_post_run_board(
     scenario_doc: Mapping[str, Any],
     ground_truth: Mapping[str, Any],
     *,
     answer: str = "",
     procedural_state: Mapping[str, Any] | None = None,
+    calls: Sequence[Any] = (),
     grade: MaterializedGrade | None = None,
 ) -> bytes | None:
     """Render an INV-2-safe post-run played board PNG for procedural simulation verdicts.
 
     Extracts ONLY agent-visible public task parameters plus the agent's played actions and
     verdict score. Never passes ``target_word``, ``solution``, ``optimal_plan``, ``oracle_sql``,
-    or hidden verification seeds to the renderer.
+    or hidden verification seeds to the renderer. Returns ``None`` when no actual played state
+    is available (avoiding misleading empty or unmodified post-run boards).
     """
     verifier_id = str(
         (grade.verifier_id if grade is not None else "")
@@ -593,9 +661,18 @@ def render_procedural_post_run_board(
     passed = grade.passed if grade is not None else None
     score = float(grade.score) if grade is not None else None
     details = grade.details if (grade is not None and isinstance(grade.details, Mapping)) else {}
-    pstate = procedural_state if isinstance(procedural_state, Mapping) else {}
+    pstate: dict[str, Any] = dict(procedural_state) if isinstance(procedural_state, Mapping) else {}
+    if calls:
+        extracted = _extract_procedural_state_from_calls(domain, calls)
+        for k, v in extracted.items():
+            if not pstate.get(k):
+                pstate[k] = v
 
     if domain == "wordle":
+        guesses = list(pstate.get("history") or ())
+        if not guesses:
+            # Never emit a misleading empty Wordle grid stamped SOLVED/FAILED without plays.
+            return None
         public_payload: dict[str, Any] = {
             "hard_mode": bool(meta.get("hard_mode", ground_truth.get("hard_mode", False))),
             "enforce_dictionary": bool(
@@ -606,7 +683,7 @@ def render_procedural_post_run_board(
             "word_length": 5,
         }
         played_state: dict[str, Any] = {
-            "guesses": list(pstate.get("history") or ()),
+            "guesses": guesses,
             "solved": bool(pstate.get("solved", passed)) if (pstate or passed is not None) else None,
             "score": score,
         }
@@ -617,6 +694,9 @@ def render_procedural_post_run_board(
         target_val = ground_truth.get("target")
         if target_val is None or isinstance(target_val, bool):
             return None
+        expr = str(details.get("extracted_expression") or answer or "").strip() or None
+        if not expr:
+            return None
         public_payload = {
             "cards": [dict(c) if isinstance(c, Mapping) else int(c) for c in raw_cards],
             "target": int(target_val),
@@ -625,7 +705,6 @@ def render_procedural_post_run_board(
                 meta.get("requires_fraction", ground_truth.get("requires_fraction", False))
             ),
         }
-        expr = str(details.get("extracted_expression") or answer or "").strip() or None
         played_state = {
             "expression": expr,
             "passed": passed,
@@ -636,6 +715,13 @@ def render_procedural_post_run_board(
         world_init = ground_truth.get("world_init")
         if not isinstance(world_init, Mapping):
             return None
+        schedule_state = (
+            dict(pstate["schedule_state"])
+            if isinstance(pstate.get("schedule_state"), Mapping)
+            else None
+        )
+        if schedule_state is None:
+            return None
         # Only public agent-visible fields from world_init.
         public_payload = {
             k: world_init[k]
@@ -644,11 +730,7 @@ def render_procedural_post_run_board(
         }
         charge = pstate.get("charge") if isinstance(pstate.get("charge"), Mapping) else {}
         played_state = {
-            "schedule_state": (
-                dict(pstate["schedule_state"])
-                if isinstance(pstate.get("schedule_state"), Mapping)
-                else None
-            ),
+            "schedule_state": schedule_state,
             "passed": passed,
             "score": score,
             "feasible": bool(charge.get("feasible")) if "feasible" in charge else None,
@@ -657,21 +739,28 @@ def render_procedural_post_run_board(
         world_init = ground_truth.get("world_init")
         if not isinstance(world_init, Mapping):
             return None
+        schedule_state = (
+            dict(pstate["schedule_state"])
+            if isinstance(pstate.get("schedule_state"), Mapping)
+            else None
+        )
+        if schedule_state is None:
+            return None
         public_payload = {
             k: world_init[k]
             for k in ("hub", "tails", "aircraft", "flights", "caps", "crew_timeout_metadata", "horizon_end")
             if k in world_init
         }
         played_state = {
-            "schedule_state": (
-                dict(pstate["schedule_state"])
-                if isinstance(pstate.get("schedule_state"), Mapping)
-                else None
-            ),
+            "schedule_state": schedule_state,
             "passed": passed,
             "score": score,
         }
     elif domain == "sqlfix":
+        sql_match = re.search(r"```(?:sql)?\s*\n?(.*?)\n?```", str(answer or ""), re.IGNORECASE | re.DOTALL)
+        submitted_sql = sql_match.group(1).strip() if sql_match else str(answer or "").strip()
+        if not submitted_sql:
+            return None
         public_payload = {
             "bug_class": str(meta.get("bug_class") or ground_truth.get("bug_class") or "join_fanout"),
             "ddl_sql": str(ground_truth.get("ddl_sql") or ground_truth.get("schema_sql") or ""),
@@ -681,10 +770,8 @@ def render_procedural_post_run_board(
                 meta.get("order_sensitive", ground_truth.get("order_sensitive", True))
             ),
         }
-        sql_match = re.search(r"```(?:sql)?\s*\n?(.*?)\n?```", str(answer or ""), re.IGNORECASE | re.DOTALL)
-        submitted_sql = sql_match.group(1).strip() if sql_match else str(answer or "").strip()
         played_state = {
-            "submitted_sql": submitted_sql or None,
+            "submitted_sql": submitted_sql,
             "passed": passed,
             "score": score,
             "reason": grade.reason if grade is not None else None,
@@ -3489,6 +3576,7 @@ class MaterializedSuiteRunner:
                 ground_truth,
                 answer=final_answer,
                 procedural_state=procedural_state,
+                calls=calls,
                 grade=grade,
             )
             if played_png:

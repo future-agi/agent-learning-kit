@@ -677,3 +677,391 @@ def test_materialized_suite_runner_uploads_post_run_played_wordle_board(
     assert ce["played_media_artifact_id"]
     assert ce["played_media_mime"] == "image/png"
     assert ce["reference_redacted"] is True
+
+
+def test_f2_wordle_board_omits_task_id_and_seed_and_hmac_isolates_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import random
+    from PIL import ImageDraw
+
+    drawn_texts: list[str] = []
+    orig_text = ImageDraw.ImageDraw.text
+
+    def _spy_text(self: Any, xy: Any, text: Any, *args: Any, **kwargs: Any) -> Any:
+        drawn_texts.append(str(text))
+        return orig_text(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", _spy_text)
+
+    secret_looking_id = "wordle-hard-0000002a"
+    png = render_wordle_board(
+        difficulty_tier="hard",
+        hard_mode=True,
+        adversarial=True,
+        task_id=secret_looking_id,
+    )
+    _assert_valid_non_blank_png(png)
+    joined = "\n".join(drawn_texts)
+    assert secret_looking_id not in joined
+    assert "0000002a" not in joined
+
+    # Defense-in-depth rejects raw seed in public_payload too.
+    with pytest.raises(ValueError, match="INV-2 violation"):
+        render_procedural_board(
+            "wordle", public_payload={"seed": 42, "hard_mode": True}
+        )
+
+    # Mixing seal_secret via HMAC-SHA256 changes selected target_word and prevents raw Random(seed) recovery,
+    # while staying 100% deterministic for the same (seed, seal_secret).
+    from fi.alk.synth.procedural.wordle import partition_wordle_tiers
+
+    pool = partition_wordle_tiers()["medium"]
+    diff_secret_diverged = False
+    raw_seed_diverged = False
+    for s in range(10, 22):
+        r_a1 = materialize_task(
+            {
+                "domain": "wordle",
+                "difficulty_tier": "medium",
+                "parameters": {"adversarial": False},
+            },
+            seed=s,
+            split="test",
+            seal_secret=b"workspace-seal-secret-alpha-0001",
+        )
+        r_a2 = materialize_task(
+            {
+                "domain": "wordle",
+                "difficulty_tier": "medium",
+                "parameters": {"adversarial": False},
+            },
+            seed=s,
+            split="test",
+            seal_secret=b"workspace-seal-secret-alpha-0001",
+        )
+        r_b = materialize_task(
+            {
+                "domain": "wordle",
+                "difficulty_tier": "medium",
+                "parameters": {"adversarial": False},
+            },
+            seed=s,
+            split="test",
+            seal_secret=b"workspace-seal-secret-beta-0002!",
+        )
+        assert r_a1.ground_truth["target_word"] == r_a2.ground_truth["target_word"]
+        assert "seed" not in r_a1.metadata
+        if r_a1.ground_truth["target_word"] != r_b.ground_truth["target_word"]:
+            diff_secret_diverged = True
+        if r_a1.ground_truth["target_word"] != random.Random(s).choice(pool):
+            raw_seed_diverged = True
+    assert diff_secret_diverged
+    assert raw_seed_diverged
+
+
+def test_f6_real_export_schedule_state_and_no_empty_post_run_boards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import ImageDraw
+
+    # 1. PortSim supports real futureagi.schedule-state.v1 (job/resource/start/end/units).
+    p_init = render_portsim_board(
+        task_public=_sample_portsim_public(), difficulty_tier="medium"
+    )
+    p_real = render_portsim_board(
+        task_public=_sample_portsim_public(),
+        difficulty_tier="medium",
+        schedule_state={
+            "schema_version": "futureagi.schedule-state.v1",
+            "assignments": [
+                {"job": 0, "resource": 1, "start": 2, "end": 8, "units": 2},
+                {"job": 1, "resource": 2, "start": 5, "end": 10, "units": 3},
+                {"job": 2, "resource": 4, "start": 12, "end": 19, "units": 2},
+            ],
+        },
+        passed=True,
+        score=0.98,
+        feasible=True,
+    )
+    _assert_valid_non_blank_png(p_real)
+    assert p_real != p_init
+
+    # 2. AirOps supports real futureagi.schedule-state.v1 (missing flight -> cancelled).
+    drawn_airops: list[str] = []
+    orig_text = ImageDraw.ImageDraw.text
+
+    def _spy_text(self: Any, xy: Any, text: Any, *args: Any, **kwargs: Any) -> Any:
+        drawn_airops.append(str(text))
+        return orig_text(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", _spy_text)
+    a_init = render_airops_board(
+        task_public=_sample_airops_public(), difficulty_tier="medium"
+    )
+    a_real = render_airops_board(
+        task_public=_sample_airops_public(),
+        difficulty_tier="medium",
+        schedule_state={
+            "schema_version": "futureagi.schedule-state.v1",
+            "assignments": [
+                {
+                    "job": "F1",
+                    "resource": "N600JB",
+                    "start": 90,
+                    "end": 240,
+                    "units": 1,
+                },
+                {
+                    "job": "F2",
+                    "resource": "N600JB",
+                    "start": 300,
+                    "end": 450,
+                    "units": 1,
+                },
+                {
+                    "job": "F3",
+                    "resource": "N601JB",
+                    "start": 95,
+                    "end": 170,
+                    "units": 1,
+                },
+            ],
+        },
+        passed=True,
+        score=0.88,
+    )
+    _assert_valid_non_blank_png(a_real)
+    assert a_real != a_init
+    assert any("CXL: 1" in t or "CXL" in t for t in drawn_airops)
+
+    # 3. Missing played state returns None (NEVER emits empty SOLVED Wordle or unmodified Gantt).
+    pass_grade = MaterializedGrade(
+        verifier_id="wordle_exact.v1",
+        graded=True,
+        passed=True,
+        score=1.0,
+        reason="solved",
+    )
+    assert (
+        render_procedural_post_run_board(
+            {"verifier_id": "wordle_exact.v1", "metadata": {"difficulty_tier": "hard"}},
+            {"target_word": "crane"},
+            procedural_state=None,
+            calls=(),
+            grade=pass_grade,
+        )
+        is None
+    )
+    assert (
+        render_procedural_post_run_board(
+            {"verifier_id": "portsim_berth.v1"},
+            {"world_init": _sample_portsim_public()},
+            procedural_state=None,
+            calls=(),
+        )
+        is None
+    )
+    assert (
+        render_procedural_post_run_board(
+            {"verifier_id": "airops_recovery.v1"},
+            {"world_init": _sample_airops_public()},
+            procedural_state=None,
+            calls=(),
+        )
+        is None
+    )
+    assert (
+        render_procedural_post_run_board(
+            {"verifier_id": "card_arithmetic.v1"},
+            {"cards": [{"rank": 3}, {"rank": 8}], "target": 24},
+            answer="",
+        )
+        is None
+    )
+    assert (
+        render_procedural_post_run_board(
+            {"verifier_id": "sqlfix_result.v1"},
+            _sample_sqlfix_public(),
+            answer="",
+        )
+        is None
+    )
+
+    # 4. Reconstructs Wordle guesses and PortSim schedule_state from recorded tool calls.
+    from_wordle_calls = render_procedural_post_run_board(
+        {"verifier_id": "wordle_exact.v1", "metadata": {"difficulty_tier": "medium"}},
+        {"target_word": "crane"},
+        calls=[
+            {
+                "tool": "guess",
+                "arguments": {"word": "crane"},
+                "result": {
+                    "ok": True,
+                    "guess": "crane",
+                    "feedback": ["correct"] * 5,
+                    "solved": True,
+                },
+            }
+        ],
+        grade=pass_grade,
+    )
+    _assert_valid_non_blank_png(from_wordle_calls)
+
+    from_portsim_calls = render_procedural_post_run_board(
+        {"verifier_id": "portsim_berth.v1", "metadata": {"difficulty_tier": "medium"}},
+        {"world_init": _sample_portsim_public()},
+        calls=[
+            {
+                "tool": "finalize_schedule",
+                "arguments": {},
+                "result": {
+                    "schema_version": "futureagi.schedule-state.v1",
+                    "assignments": [
+                        {"job": 0, "resource": 1, "start": 2, "end": 8, "units": 2}
+                    ],
+                },
+            }
+        ],
+    )
+    _assert_valid_non_blank_png(from_portsim_calls)
+
+
+def test_f7_fuzz_malformed_and_extreme_inputs_never_hang_or_crash() -> None:
+    import time
+
+    started = time.monotonic()
+
+    # Extreme PortSim: 40 berth sections, huge storm horizon, NaN/None/bad strings.
+    portsim_fuzz = render_portsim_board(
+        task_public={
+            "quay": "99Z",
+            "first_section": 1,
+            "last_section": 45,
+            "ships": [
+                {
+                    "id": i,
+                    "arrival": "bad" if i == 0 else i * 3,
+                    "handling": None if i == 1 else 10**7,
+                    "weight": float("inf") if i == 2 else 2,
+                    "min_cranes": "two" if i == 3 else 2,
+                }
+                for i in range(30)
+            ],
+            "blocks": [{"first": 1, "last": 40, "start": -5, "end": 10**9}],
+            "rules": {
+                "crane_pool": "not-an-int",
+                "no_moves": [{"start": 0, "end": 10**9}],
+                "crane_outages": [{"start": None, "end": "inf"}],
+            },
+        },
+        schedule_state={
+            "assignments": [
+                {
+                    "job": "V0",
+                    "resource": "B99",
+                    "start": "bad",
+                    "end": float("nan"),
+                    "units": None,
+                }
+            ]
+        },
+        score=float("nan"),
+    )
+    _assert_valid_non_blank_png(portsim_fuzz)
+
+    # Extreme AirOps: 28 tails, 10**9 horizon, malformed numbers.
+    airops_fuzz = render_airops_board(
+        task_public={
+            "hub": "ORD",
+            "horizon_end": 10**9,
+            "tails": [{"id": f"N{i:03d}AA", "family": "A320"} for i in range(28)],
+            "flights": [
+                {
+                    "id": f"F{i}",
+                    "tail_id": f"N{i % 28:03d}AA",
+                    "orig": "ORD",
+                    "dest": "LAX",
+                    "scheduled_dep_min": "bad" if i == 0 else i * 20,
+                    "duration_min": None if i == 1 else 90,
+                    "lb": "oops" if i == 2 else 15,
+                }
+                for i in range(25)
+            ],
+            "caps": {"ORD:dep": {"bad": "x", "1": 0, "999999": 1}},
+            "crew_timeout_metadata": [{"flight_id": "F0"}],
+        },
+        score=float("inf"),
+    )
+    _assert_valid_non_blank_png(airops_fuzz)
+
+    # Extreme Cards: 20 cards including non-int rank strings and None.
+    cards_fuzz = render_cards_board(
+        cards=[{"rank": "3/2"}, {"rank": None}] + [{"rank": i} for i in range(1, 19)],
+        target="24",  # type: ignore[arg-type]
+        expression=" + ".join(["1"] * 400),
+        score=float("nan"),
+    )
+    _assert_valid_non_blank_png(cards_fuzz)
+
+    # Extreme Wordle: oversized max_guesses, word_length, and 50 malformed guesses.
+    wordle_fuzz = render_wordle_board(
+        max_guesses=999,
+        word_length=999,
+        guesses=[{"guess": "crane", "feedback": ["correct", None, "present"]}] * 50,
+        score=float("inf"),
+    )
+    _assert_valid_non_blank_png(wordle_fuzz)
+
+    # Extreme SQLFix: massive SQL and None fields.
+    sqlfix_fuzz = render_sqlfix_board(
+        bug_class="join_fanout",
+        ddl_sql="CREATE TABLE t (id INT);\n" * 100,
+        buggy_sql="SELECT * FROM t;\n" * 100,
+        business_spec="x " * 500,
+        submitted_sql="SELECT 1;\n" * 100,
+    )
+    _assert_valid_non_blank_png(sqlfix_fuzz)
+
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0, f"fuzz renders took too long: {elapsed:.2f}s"
+
+
+def test_f10_portsim_vessel_berth_labels_cards_wrapping_and_wordle_max_guesses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import ImageDraw
+
+    drawn: list[str] = []
+    orig_text = ImageDraw.ImageDraw.text
+
+    def _spy_text(self: Any, xy: Any, text: Any, *args: Any, **kwargs: Any) -> Any:
+        drawn.append(str(text))
+        return orig_text(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", _spy_text)
+
+    # PortSim distinguishes B{section} berths from V{id} vessels.
+    drawn.clear()
+    _assert_valid_non_blank_png(
+        render_portsim_board(
+            task_public=_sample_portsim_public(), difficulty_tier="medium"
+        )
+    )
+    assert "Berth B1" in drawn and "Berth B5" in drawn
+    assert any(t.startswith("V0") for t in drawn)
+    assert "Berth S1" not in drawn and "S1" not in drawn
+
+    # Wordle header uses actual max_guesses (not hardcoded 6).
+    drawn.clear()
+    _assert_valid_non_blank_png(
+        render_wordle_board(difficulty_tier="hard", max_guesses=8, word_length=5)
+    )
+    assert any("8 ATTEMPTS" in t for t in drawn)
+
+    # >8 cards (12 cards) wrap cleanly into 2 rows inside the 1200x720 canvas.
+    drawn.clear()
+    _assert_valid_non_blank_png(
+        render_cards_board(cards=list(range(1, 13)), target=197, difficulty_tier="hard")
+    )
+    assert "12" in drawn
