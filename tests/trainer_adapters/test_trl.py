@@ -6,6 +6,7 @@ import json
 import keyword
 import sys
 import types
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator, Mapping
@@ -527,6 +528,8 @@ def test_trl_default_grpo_trainer_runs_all_three_phases_concurrently(
 
     assert result["calculated_rewards"] == [1.0] * 12
     assert result["completion_ids"] == [[10, 11, 20, 21, 22, 12, 99]] * 12
+    # What cut each row off travels with the batch the trainer keeps: here nothing did.
+    assert trainer.last_rollout["alk_truncated"] == [None] * 12
     assert result["env_mask"] == [[1, 1, 0, 0, 0, 1, 1]] * 12
     assert result["logprobs"] == [[-0.1, -0.2, 0.0, 0.0, 0.0, -0.3, -0.4]] * 12
     assert Env.gate.peak == 12
@@ -595,6 +598,49 @@ def test_trl_rollout_func_handles_drops_and_fatal_cleanup() -> None:
     with pytest.raises(RunStopped):
         rollout([r["prompt"] for r in _FakeTrainer._alk_batch_inputs], _FakeTrainer())
     assert Env.gate.active == 0
+
+
+def test_trl_rollout_mark_does_not_overwrite_a_dataset_truncated_column() -> None:
+    """TRL copies every extra rollout key onto the dataset rows, so our mark must not share a column's name."""
+    from fi.alk.trainer_adapters.trl import make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kwargs):
+            return {"input_ids": [1, 2]}
+
+    class _Trainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 32
+        max_tool_calling_iterations = 2
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "h1", "truncated": "mine-0"},
+            {"prompt": [{"role": "user", "content": ""}], "task": "h2", "truncated": "mine-1"},
+        ]
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            return [[10, 99] for _ in prompt_ids], [[-0.1, -0.2] for _ in prompt_ids], None
+
+        def _parse_response(self, _tok, _ids, **_kwargs):
+            return {"role": "assistant", "content": "", "tool_calls": []}
+
+    Env = environment_factory(ENV, tools=[], transport=Service(reward=1.0), keepalive_seconds=None, **KEYS)
+    rows = [dict(row) for row in _Trainer._alk_batch_inputs]
+    out = make_rollout_func(Env)([row["prompt"] for row in rows], _Trainer())
+
+    # TRL's merge of extra rollout keys into each row, before it calls the reward functions.
+    for key, values in out.items():
+        if key not in ("prompt_ids", "completion_ids", "logprobs"):
+            for row, value in zip(rows, values):
+                row[key] = value
+
+    assert [row["truncated"] for row in rows] == ["mine-0", "mine-1"]
+    assert [row["alk_truncated"] for row in rows] == [None, None]
 
 
 def test_trl_rollout_func_routes_plain_text_to_speech_tool_and_continues() -> None:
@@ -846,9 +892,12 @@ def test_trl_default_max_tool_calling_iterations_is_40_and_warns_on_length_clip(
     svc = _LongLoopService()
     Env = environment_factory(ENV, transport=svc, keepalive_seconds=None, **KEYS)
     trainer = _LoopTrainer(target_turns=50)
-    out = make_rollout_func(Env)([_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer)
+    with pytest.warns(UserWarning, match="1 of 1 episodes were cut off by max_tool_calling_iterations=40"):
+        out = make_rollout_func(Env)([_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer)
     assert svc.tool_calls == 40
     assert out["rewards"] == [1.0]
+    # The tool-turn cap cut it off, and the batch says so.
+    assert out["alk_truncated"] == ["max_tool_calling_iterations"]
 
     # Explicit args.max_tool_calling_iterations=2 caps at 2.
     svc2 = _LongLoopService()
@@ -865,10 +914,24 @@ def test_trl_default_max_tool_calling_iterations_is_40_and_warns_on_length_clip(
     )
     trainer_clip = _LoopTrainer(target_turns=10)
     trainer_clip.max_completion_length = 4
-    with pytest.warns(UserWarning, match="max_completion_length"):
-        make_rollout_func(Env_clip)(
+    with pytest.warns(UserWarning) as caught:
+        out_clip = make_rollout_func(Env_clip)(
             [_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer_clip
         )
+    # The warning counts the cut-off episodes and the batch says what cut each row off.
+    said = [str(w.message) for w in caught if "max_completion_length=4" in str(w.message)]
+    assert len(said) == 1
+    assert "1 of 1 episodes were cut off by max_completion_length=4" in said[0]
+    assert out_clip["alk_truncated"] == ["max_completion_length"]
+
+    # An episode that ends inside its budget and its tool turns is not marked, and nothing warns.
+    svc_ok = _LongLoopService()
+    Env_ok = environment_factory(ENV, transport=svc_ok, keepalive_seconds=None, **KEYS)
+    trainer_ok = _LoopTrainer(target_turns=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out_ok = make_rollout_func(Env_ok)([_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer_ok)
+    assert out_ok["alk_truncated"] == [None]
 
 
 def test_trl_weight_sync_callback_proves_update_and_catches_stale_vllm(
@@ -2149,6 +2212,31 @@ def test_trl_rollout_func_truncated_post_seq_stops_rollout() -> None:
         out = make_rollout_func(Env)(
             [r["prompt"] for r in trainer._alk_batch_inputs], trainer
         )
+    # Both rows ran out of budget on a turn after a tool result.
+    assert out["alk_truncated"] == ["max_completion_length", "max_completion_length"]
+
+    # A mixed batch: row 0's second turn runs over the budget, row 1 ends itself inside it. The mark follows the row.
+    class _MixedTrainer(_TruncTrainer):
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            self.gen_round += 1
+            if self.gen_round == 1:
+                return [[11], [12]], None, None
+            return [[21, 22, 23], [31]][: len(prompt_ids)], None, None
+
+    mixed = _MixedTrainer()
+    Env_mixed = environment_factory(ENV, tools=tools, transport=Service(reward=1.0), keepalive_seconds=None, **KEYS)
+    with pytest.warns(UserWarning, match="1 of 2 episodes were cut off by max_completion_length=4"):
+        out_mixed = make_rollout_func(Env_mixed)([r["prompt"] for r in mixed._alk_batch_inputs], mixed)
+    assert out_mixed["alk_truncated"] == ["max_completion_length", None]
+
+    # The other clip site: the tool result alone no longer fits, so both rows stop before another turn.
+    tight = _TruncTrainer()
+    tight.max_completion_length = 1
+    Env_tight = environment_factory(ENV, tools=tools, transport=Service(reward=1.0), keepalive_seconds=None, **KEYS)
+    with pytest.warns(UserWarning, match="2 of 2 episodes were cut off by max_completion_length=1"):
+        out_tight = make_rollout_func(Env_tight)([r["prompt"] for r in tight._alk_batch_inputs], tight)
+    assert out_tight["alk_truncated"] == ["max_completion_length", "max_completion_length"]
+    assert tight.gen_round == 1
 
     refund_orders = [
         body["input"]["order_id"]
