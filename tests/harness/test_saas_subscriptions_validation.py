@@ -34,7 +34,7 @@ from fi.alk.environments import designed
 from fi.alk.harness.catalogue import load_catalogue
 from fi.alk.harness.checks import reference_of, run_check, run_world_check
 from fi.alk.harness.folder import read_folder
-from fi.alk.harness.prove import run_steps
+from fi.alk.harness.prove import prepared, run_steps
 from fi.alk.harness.releases import WORLD
 from fi.alk.harness.scenario import Step
 from fi.alk.harness.world.kinds import _identifiers
@@ -1250,13 +1250,30 @@ def _seeded_ids_named(world, tools) -> list[str]:
 
 
 def test_no_tool_description_names_a_seeded_id(built: Path) -> None:
-    """No tool description names an id the seeded world holds: a model copies it and the desk refuses the call."""
+    """No tool description names an id the seeded world holds, or one a scenario's own `setup.py` seeds: a model
+    copies it and the desk refuses the call."""
+    tools = json.loads((HERE / "tools.json").read_text(encoding="utf-8"))
     world = restore(built / WORLD)
     try:
-        assert "U01_ADMIN" in _identifiers(world.state())  # the built world's ids are what is read
-        assert _seeded_ids_named(world, json.loads((HERE / "tools.json").read_text(encoding="utf-8"))) == []
+        base = _identifiers(world.state())
+        assert "U01_ADMIN" in base  # the built world's ids are what is read
+        assert _seeded_ids_named(world, tools) == []
     finally:
         world.close()
+
+    # Each scenario's world after its setup: the ids only that setup seeds are read too.
+    named, added = {}, set()
+    for key in KEYS:
+        world, applied, _ready = prepared(_scenario(key), built / WORLD)
+        try:
+            assert applied.ok, f"{key}: {applied.said}"
+            added |= _identifiers(world.state()) - base
+            if found := _seeded_ids_named(world, tools):
+                named[key] = found
+        finally:
+            world.close()
+    assert "APP-BL-407" in added  # seeded by one setup.py only, never by world.sql
+    assert named == {}
 
     # A world with no SQL behind it is read the same way.
     plain = GeneratedWorld(":memory:", kind="in_process")
