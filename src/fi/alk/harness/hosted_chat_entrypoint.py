@@ -3620,8 +3620,10 @@ class HostedChatRuntime:
         from .design.edits import DesignEditError
         from .design.tools import (
             PARKED,
+            _pending,
             approved_with_changes,
             edits_not_applied,
+            proposal_rejection_note,
             settle_proposal,
         )
         from .design.workspace import load_design
@@ -3641,7 +3643,7 @@ class HostedChatRuntime:
             return ""
         edits = _sent_edits(answer)
         design = load_design(self.workspace)
-        asked = design.pending_proposal
+        asked = _pending(design)
         try:
             approved = settle_proposal(self.workspace, said, edits)
         except DesignEditError as exc:
@@ -3650,7 +3652,11 @@ class HostedChatRuntime:
                 + edits_not_applied(exc)
                 + "]"
             )
-        approved_line = "\nThe design is approved: build it." if approved else ""
+        approved_line = (
+            "\nThe design is approved: build it."
+            if approved
+            else proposal_rejection_note(asked, said)
+        )
         built = load_design(self.workspace).proposal
         if approved and asked and built and edits and edits.get("edits"):
             approved_line = "\n" + approved_with_changes(

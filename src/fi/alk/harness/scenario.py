@@ -43,6 +43,71 @@ FIXTURE_ORIGINS = ("seed", "generated", "mixed")
 ORIGINS_THAT_CREATE = ("generated", "mixed")
 SOURCE_FIXTURE = "reviewed_source"
 
+# Authoring-only internals present on local GeneratedWorld/HostedWorld objects that do not
+# exist on the runtime ReadOnlyWorld / isolated _World proxy surface.
+AUTHORING_ONLY_WORLD_ATTRS: frozenset[str] = frozenset(
+    {
+        "runtime_tools",
+        "local_runtime_tools",
+        "handlers",
+        "endpoint_for",
+        "forward",
+    }
+)
+
+
+def _authored_world_api_problems(scenario: Scenario) -> list[str]:
+    """Reject setup_code/ready_code references to authoring-only world attributes."""
+    problems: list[str] = []
+    for field_name, entry, source in (
+        ("setup_code", "setup", scenario.setup_code),
+        ("ready_code", "ready", scenario.ready_code),
+    ):
+        if not (source or "").strip():
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            # Syntax errors are reported by the compile gate.
+            continue
+        forbidden: set[str] = set()
+        for stmt in tree.body:
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if stmt.name != entry:
+                continue
+            if not stmt.args.args:
+                continue
+            world_param = stmt.args.args[0].arg
+            for node in ast.walk(stmt):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == world_param
+                    and node.attr in AUTHORING_ONLY_WORLD_ATTRS
+                ):
+                    forbidden.add(node.attr)
+                elif (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id in {"getattr", "setattr", "delattr", "hasattr"}
+                    and len(node.args) >= 2
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == world_param
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                    and node.args[1].value in AUTHORING_ONLY_WORLD_ATTRS
+                ):
+                    forbidden.add(node.args[1].value)
+        for attr in sorted(forbidden):
+            problems.append(
+                f"{field_name} accesses authoring-only world attribute {attr!r}, which does not "
+                "exist on the runtime world. Use only the runtime world API "
+                "(world.state(), world.read_file(), world.query(), world.events(), "
+                "world.request(), world.observe(), world.browser_state(), world.desktop_state())"
+            )
+    return problems
+
 # For an outbound call, how much the person already knows about why they are being rung. The order
 # is the axis: told to expect it, half remembers, no idea at all. Named once so the schema a writer
 # is offered, the suite's spread rule and the caller's own briefing cannot drift apart.
@@ -1554,12 +1619,14 @@ def validate_scenario(
     elif scenario.sub_goals and require_task_sub_goal:
         problems.extend(task_sub_goal_problems([scenario], catalogue))
 
-    # setup_code and ready_code are not read here. Whether they work is not a question reading
-    # them can answer, and running them is exactly what the first gate does.
+    # Static validation checks entry-point definitions and rejects authoring-only `world`
+    # internals that do not exist on the runtime world surface; behavioural execution runs
+    # at the proof and runtime validation gates.
     if scenario.setup_code.strip() and "def setup(" not in scenario.setup_code:
         problems.append("setup_code must define setup(world)")
     if scenario.ready_code.strip() and "def ready(" not in scenario.ready_code:
         problems.append("ready_code must define ready(world)")
+    problems.extend(_authored_world_api_problems(scenario))
 
     if simulator_prompt:
         unfilled = sorted(variables_in(simulator_prompt) - set(scenario.slots()))

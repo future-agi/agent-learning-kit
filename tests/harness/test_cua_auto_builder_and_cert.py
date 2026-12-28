@@ -1098,3 +1098,58 @@ def test_cua_cert_repair_detail_preserves_prefix_for_reset_idempotency_routing()
         severity="soft",
     )
     assert _cua_certification_repair_phase((problem,)) == "scenarios"
+
+
+def test_format_cua_cert_detail_flags_desktop_only_browser_verifier(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.authoring_runtime_validation import _format_cua_cert_detail
+
+    ws_dir = tmp_path / "desktop_ws"
+    ws_dir.mkdir()
+
+    class _FakeDesktop:
+        def __init__(self, root: Path) -> None:
+            self.workspace_dir = root
+
+        def snapshot(self) -> dict[str, Any]:
+            return {"workspace_files": [], "windows": [], "actions": []}
+
+    class _DesktopOnlyWorld(_FakeWorld):
+        def __init__(self) -> None:
+            super().__init__(
+                base_rows=[{"id": "ORD-1", "status": "pending"}],
+                downloads_dir=tmp_path / "dl_desktop_only",
+            )
+            self.browser_session = None
+            self.desktop_session = _FakeDesktop(ws_dir)
+
+    world = _DesktopOnlyWorld()
+    executor = SurfaceExecutor(browser=None, desktop=world.desktop_session, world=world)
+    dom_scenario = Scenario(
+        name="desktop_dom_fail",
+        use_case="notes / create",
+        branch="create",
+        instruction="Create memo.txt on desktop.",
+        tests="verifies dom erroneously on desktop-only world",
+        solution=[Step(tool="approve_order", arguments={"order_id": "ORD-1"})],
+        surface_task=SurfaceTask(
+            category="core_workflow",
+            verifiers=["dom"],
+            verifier_specs=[{"kind": "dom", "name": "dom_check", "contains": "Saved"}],
+        ),
+    )
+    check = asyncio.run(
+        cua_certification._check_reference_rollout(
+            [dom_scenario],
+            world=world,
+            executor=executor,
+            reset=world.reset,
+        )
+    )
+    assert check.status is CheckStatus.FAILED
+    sc_info = check.evidence["scenarios"]["desktop-dom-fail"]
+    assert sc_info["has_browser"] is False
+    detail = _format_cua_cert_detail(check)
+    assert "dom_check(dom)" in detail
+    assert "(desktop-only world has no browser; replace with file/db verifiers)" in detail

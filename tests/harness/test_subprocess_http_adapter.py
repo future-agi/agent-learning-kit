@@ -308,3 +308,88 @@ def test_subprocess_adapter_allows_otel_banner_followed_by_real_reply_or_markdow
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+_FI_BANNER = (
+    "\U0001F52D OpenTelemetry Tracing Details \U0001F52D\n"
+    "|  FI Project: travel\n"
+    "|  FI Project Type: observe\n"
+    "|  Span Processor: BatchSpanProcessor\n"
+    "|  Transport Headers: {}\n"
+    "|  \n"
+    "|  \n"
+    "|  `register` has set this TracerProvider as the global OpenTelemetry default.\n"
+    "|  To disable this behavior, call `register` with `set_global_tracer_provider=False`.\n"
+    "\n"
+)
+_PHOENIX_BANNER = (
+    "\U0001F52D OpenTelemetry Tracing Details \U0001F52D\n"
+    "|  Phoenix Project: travel\n"
+    "|  Span Processor: SimpleSpanProcessor\n"
+    "|  \n"
+    "|  Using a default SpanProcessor. `add_span_processor` will overwrite this default.\n"
+    "\n"
+)
+_WINDOWS_BANNER = "OpenTelemetry Tracing Details\r\n|  FI Project: travel\r\n|  \r\n\r\n"
+_TABLE_REPLY = "| Flight | Status |\n|---|---|\n|  UA-412 | delayed |"
+
+
+def _reply_to_stdout(tmp_path: Path, monkeypatch, stdout: str) -> tuple[int, dict]:
+    script = tmp_path / "agent.py"
+    script.write_text(
+        f"import sys\nsys.stdout.buffer.write({stdout.encode('utf-8')!r})\n", encoding="utf-8"
+    )
+    server, thread = _start_adapter(monkeypatch, command=[sys.executable, str(script)])
+    try:
+        return _post_invoke(server, "where is my flight")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("stdout", "reply"),
+    [
+        (_FI_BANNER + "Your flight is delayed.\n", "Your flight is delayed."),
+        (_PHOENIX_BANNER + "Your flight is delayed.\n", "Your flight is delayed."),
+        (_WINDOWS_BANNER + "Your flight is delayed.\n", "Your flight is delayed."),
+        (_FI_BANNER + _FI_BANNER + "Your flight is delayed.\n", "Your flight is delayed."),
+        ("Checking.\n" + _FI_BANNER + "Delayed.\n", "Checking.\n\nDelayed."),
+        (_OTEL_BANNER + "\nYour flight is delayed.\n", "Your flight is delayed."),
+        (_FI_BANNER + _TABLE_REPLY + "\n", _TABLE_REPLY),
+        (_PHOENIX_BANNER + _TABLE_REPLY + "\n", _TABLE_REPLY),
+        (_TABLE_REPLY + "\n", _TABLE_REPLY),
+        (
+            "OpenTelemetry Tracing Details are in the docs.\n|  See page 4 |\nAnything else?\n",
+            "OpenTelemetry Tracing Details are in the docs.\n|  See page 4 |\nAnything else?",
+        ),
+    ],
+    ids=[
+        "traceai",
+        "phoenix",
+        "windows",
+        "printed-twice",
+        "text-before",
+        "last-lines-without-bars",
+        "table-after",
+        "table-after-phoenix",
+        "table-only",
+        "agent-names-the-title",
+    ],
+)
+def test_tracing_banner_is_not_part_of_the_reply(
+    tmp_path: Path, monkeypatch, stdout: str, reply: str
+) -> None:
+    status, body = _reply_to_stdout(tmp_path, monkeypatch, stdout)
+
+    assert (status, body["content"]) == (200, reply)
+
+
+def test_a_banner_printed_twice_and_nothing_else_fails_the_turn(
+    tmp_path: Path, monkeypatch
+) -> None:
+    status, body = _reply_to_stdout(tmp_path, monkeypatch, _FI_BANNER + _FI_BANNER)
+
+    assert (status, body["content"]) == (500, "")
+    assert "only an OpenTelemetry tracing startup banner" in body["error"]

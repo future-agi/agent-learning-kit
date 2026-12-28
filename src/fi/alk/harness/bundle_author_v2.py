@@ -8322,10 +8322,18 @@ def resolve_environment_plan(
     )
     from .instrumentation_evidence import (
         langgraph_checkpoint_schemas,
+        uses_langchain_chat_models,
         uses_langgraph_postgres_checkpointer,
     )
 
     langgraph_postgres_checkpointer = uses_langgraph_postgres_checkpointer(agent_root)
+    langchain_gateway_model = uses_langchain_chat_models(agent_root) and (
+        job.routes_target_model_through_gateway()
+        or bool(
+            job.available_target_environment_names()
+            & {"OPENAI_BASE_URL", "OPENAI_API_BASE"}
+        )
+    )
     checkpoint_schemas = (
         langgraph_checkpoint_schemas(agent_root)
         if langgraph_postgres_checkpointer
@@ -8787,6 +8795,8 @@ def resolve_environment_plan(
                     _sdk_tracing_off_until_the_hook(environment)
             if langgraph_postgres_checkpointer:
                 environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
+            if langchain_gateway_model:
+                environment["ALK_LANGCHAIN_GATEWAY_MODEL"] = "1"
             if is_livekit and service_name == control_name:
                 environment.setdefault(
                     "LIVEKIT_AGENT_NAME",
@@ -9222,6 +9232,8 @@ def resolve_environment_plan(
             _sdk_tracing_off_until_the_hook(environment)
         if langgraph_postgres_checkpointer:
             environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
+        if langchain_gateway_model:
+            environment["ALK_LANGCHAIN_GATEWAY_MODEL"] = "1"
         callback_entrypoint = (
             (
                 contract_interface_entrypoint
@@ -10027,7 +10039,16 @@ def resolve_environment_plan(
     trace_environment: dict[str, str] = {}
     # Read from the planned control process: a Compose command or Dockerfile CMD can be all that makes it Node.
     node_control = _node_control(processes, control_name)
-    if (runtime_model.command or compose) and not voice and not node_control:
+    if node_control and not voice:
+        processes = [
+            process.model_copy(
+                update={"environment": {**process.environment, **_NODE_TOOL_TRACE_ENVIRONMENT}}
+            )
+            if isinstance(process, SourceProcess) and process.name == control_name
+            else process
+            for process in processes
+        ]
+    elif (runtime_model.command or compose) and not voice:
         trace_environment = _source_tool_trace_environment(
             root,
             runtime_model,
@@ -10187,6 +10208,12 @@ _CALLBACK_SPAN_ENVIRONMENT = {
     "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl",
     "ALK_OBSERVE_FRAMEWORKS": "1",
     _SPANS_NEWLY_ON: "empty_list_only",
+}
+
+
+_NODE_TOOL_TRACE_ENVIRONMENT = {
+    "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl",
+    "ALK_NODE_TOOL_TRACE": "1",
 }
 
 
@@ -10754,7 +10781,7 @@ def _with_source_tool_trace(
         }
         if bindings:
             environment["ALK_TOOL_TRACE_BINDINGS"] = json.dumps(bindings)
-        if bindings or "ALK_OBSERVE_FRAMEWORKS" in environment:
+        if bindings or {"ALK_OBSERVE_FRAMEWORKS", "ALK_NODE_TOOL_TRACE"} & environment.keys():
             environment["HARNESS_TOOL_TRACE"] = "{{WORLD_DIR}}/agent-tool-calls.jsonl"
         updated.append(process.model_copy(update={"environment": environment}))
     return tuple(updated)
@@ -10953,7 +10980,25 @@ def _author_bundle_v2_impl(
             ):
                 # A source-owned framework server's API is deterministic; do not retain stale
                 # model-authored request shapes (an OpenAI chat route for ``langgraph dev``).
-                runtime = native_runtime
+                # Preserve only explicit selector/failure-rule overrides on the matching path.
+                native_interface = dict(native_runtime["interface"])
+                if (
+                    interface.get("protocol") == "json_template"
+                    and interface.get("path") == native_interface.get("path")
+                ):
+                    if (
+                        isinstance(interface.get("response_path"), str)
+                        and interface["response_path"].strip()
+                    ):
+                        native_interface["response_path"] = interface["response_path"]
+                    if (
+                        isinstance(interface.get("refusal_path"), str)
+                        and interface["refusal_path"].strip()
+                    ):
+                        native_interface["refusal_path"] = interface["refusal_path"]
+                    if interface.get("failure_rule") is not None:
+                        native_interface["failure_rule"] = interface["failure_rule"]
+                runtime = {**native_runtime, "interface": native_interface}
                 contract_body = {**contract_body, "runtime": runtime}
                 contract_interface_kind = "http"
         elif (

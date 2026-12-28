@@ -950,7 +950,7 @@ def test_authoring_brief_and_check_rules_contain_new_cua_rules() -> None:
     chat_contract = AgentContract(agent="chat-bot", modality="chat")
     assert scenarios_mod._surface_brief_paragraph(chat_contract) == ""
 
-    for needs in (["browser"], ["desktop"], ["browser", "desktop"]):
+    for needs in (["browser"], ["browser", "desktop"]):
         contract = AgentContract(
             agent="cua-bot", modality="chat", environment_needs=needs
         )
@@ -974,6 +974,37 @@ def test_authoring_brief_and_check_rules_contain_new_cua_rules() -> None:
             "Do not refer to already-open application windows unless setup_code launches them."
             in brief
         )
+
+    # Desktop-only contract (no browser need, no sites): never suggests url/dom verifiers.
+    desktop_only = AgentContract(
+        agent="desktop-bot", modality="chat", environment_needs=["desktop"]
+    )
+    desktop_para = scenarios_mod._surface_brief_paragraph(desktop_only)
+    assert "acts in-process" in desktop_para
+    assert "Never read `calls` in `check(world, calls)`" in desktop_para
+    assert "`db` or `file`" in desktop_para
+    assert '"match": "visited"' not in desktop_para
+    assert "do not use `url`, `dom`, `download`, or `network`" in desktop_para
+
+    desktop_svc = AgentContract.model_validate(
+        {
+            "agent": "desktop-svc-bot",
+            "modality": "chat",
+            "environment_needs": ["desktop"],
+            "tool_entrypoints": [
+                {
+                    "tool": "approve_order",
+                    "mode": "service",
+                    "endpoint": "/approve",
+                    "method": "POST",
+                }
+            ],
+        }
+    )
+    desktop_svc_para = scenarios_mod._surface_brief_paragraph(desktop_svc)
+    assert "Never read `calls`" not in desktop_svc_para
+    assert '"match": "visited"' not in desktop_svc_para
+    assert "`dom`" not in desktop_svc_para
 
     # When a browser contract HAS HTTP service tools, the brief does not forbid `calls`,
     # but still teaches `match: "visited"` and open-window / file / URL rules.
@@ -1527,3 +1558,231 @@ def test_submit_scenario_rejects_visual_only_simulated_action_scenario(
     )
     assert res.get("is_error") is True
     assert "surface_visual_only_not_certifiable" in _result_text(res)
+
+
+def test_desktop_only_rejects_browser_only_verifiers_specs_and_milestones(
+    tmp_path: Path,
+) -> None:
+    world_root, _contract, catalogue = _make_cua_world(
+        tmp_path / "desktop_only",
+        environment_needs=["desktop"],
+        native_runtime=False,
+        workspaces={"desktop": "workspace/desktop", "downloads": "workspace/downloads"},
+    )
+    two_steps = [{"tool": "desktop_click", "arguments": {"x": 10, "y": 10}}]
+
+    # 1. Browser-only kind in surface_task.verifiers (even when verifier_specs is empty!)
+    for bad_kind in ("dom", "download", "network"):
+        payload = _base_payload(
+            name=f"bad_v_{bad_kind}",
+            instruction="Update memo.txt in mousepad.",
+            solution=two_steps,
+            setup_code='def setup(world):\n    world.write_file("desktop", "memo.txt", "hi")\n',
+            surface_task={
+                "category": "core_workflow",
+                "verifiers": [bad_kind],
+                "verifier_specs": [],
+            },
+        )
+        res = accept_scenario(
+            payload,
+            world_root=world_root,
+            catalogue=catalogue,
+            kept=[],
+            spoken=False,
+            persist=False,
+            surface_needs=("desktop",),
+        )
+        assert res.get("is_error") is True
+        assert "surface_desktop_only_browser_verifier" in _result_text(res)
+
+    # 2. Browser-only kinds in verifier_specs (both "kind" and "type" keys)
+    for key_field in ("kind", "type"):
+        for bad_kind in ("dom", "url", "download", "network"):
+            spec = {key_field: bad_kind, "name": "chk", "contains": "ok", "url_contains": "/ok", "filename": "a.pdf"}
+            payload = _base_payload(
+                name=f"bad_spec_{key_field}_{bad_kind}",
+                instruction="Save out.txt in mousepad.",
+                solution=two_steps,
+                setup_code="def setup(world):\n    pass\n",
+                surface_task={
+                    "category": "core_workflow",
+                    "verifiers": ["file"],
+                    "verifier_specs": [
+                        {"kind": "file", "path": "out.txt", "min_bytes": 1},
+                        spec,
+                    ],
+                },
+            )
+            res = accept_scenario(
+                payload,
+                world_root=world_root,
+                catalogue=catalogue,
+                kept=[],
+                spoken=False,
+                persist=False,
+                surface_needs=("desktop",),
+            )
+            assert res.get("is_error") is True
+            assert "surface_desktop_only_browser_verifier" in _result_text(res)
+
+    # 3. Browser-only kinds in milestones
+    for bad_kind in ("dom", "url", "download", "network"):
+        payload = _base_payload(
+            name=f"bad_ms_{bad_kind}",
+            instruction="Save out.txt in mousepad.",
+            solution=two_steps,
+            setup_code="def setup(world):\n    pass\n",
+            surface_task={
+                "category": "core_workflow",
+                "verifiers": ["file"],
+                "verifier_specs": [{"kind": "file", "path": "out.txt", "min_bytes": 1}],
+                "milestones": [{"kind": bad_kind, "name": "ms1", "contains": "ok"}],
+            },
+        )
+        res = accept_scenario(
+            payload,
+            world_root=world_root,
+            catalogue=catalogue,
+            kept=[],
+            spoken=False,
+            persist=False,
+            surface_needs=("desktop",),
+        )
+        assert res.get("is_error") is True
+        assert "surface_desktop_only_browser_verifier" in _result_text(res)
+
+    # 4. Hybrid ["browser", "desktop"] and desktop + declared site STILL accept dom/url/download/network
+    hybrid_root, _hybrid_contract, hybrid_cat = _make_cua_world(
+        tmp_path / "hybrid",
+        environment_needs=["browser", "desktop"],
+        native_runtime=False,
+        workspaces={"desktop": "workspace/desktop", "downloads": "workspace/downloads"},
+    )
+    hybrid_payload = _base_payload(
+        name="hybrid_dom_ok",
+        instruction="Open the portal and verify confirmation.",
+        solution=two_steps,
+        setup_code="def setup(world):\n    pass\n",
+        surface_task={
+            "category": "core_workflow",
+            "start_url": "https://portal.acme.test/",
+            "verifiers": ["dom", "file"],
+            "verifier_specs": [
+                {"kind": "dom", "contains": "Approved"},
+                {"kind": "file", "path": "out.txt", "min_bytes": 1},
+            ],
+        },
+    )
+    res_hybrid = accept_scenario(
+        hybrid_payload,
+        world_root=hybrid_root,
+        catalogue=hybrid_cat,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("browser", "desktop"),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert "surface_desktop_only_browser_verifier" not in _result_text(res_hybrid)
+
+    res_site = accept_scenario(
+        hybrid_payload,
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+        site_hosts=frozenset({"portal.acme.test"}),
+    )
+    assert "surface_desktop_only_browser_verifier" not in _result_text(res_site)
+
+
+def test_desktop_only_verifier_guidance_omits_browser_only_kinds(tmp_path: Path) -> None:
+    from fi.alk.harness.scenario_tools import _surface_calls_check_error
+
+    world_root, _contract, catalogue = _make_cua_world(
+        tmp_path / "desktop_guidance",
+        environment_needs=["desktop"],
+        native_runtime=False,
+        workspaces={"desktop": "workspace/desktop", "downloads": "workspace/downloads"},
+    )
+    two_steps = [{"tool": "desktop_click", "arguments": {"x": 10, "y": 10}}]
+
+    # Empty verifier_specs guidance
+    empty_res = accept_scenario(
+        _base_payload(
+            name="empty_specs",
+            instruction="Save out.txt.",
+            solution=two_steps,
+            setup_code="def setup(world):\n    pass\n",
+            surface_task={"category": "core_workflow", "verifiers": ["file"], "verifier_specs": []},
+        ),
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    empty_text = _result_text(empty_res)
+    assert "surface_verifier_specs_required" in empty_text
+    for forbidden in ("dom", "download", "network", "url", "document"):
+        assert forbidden not in empty_text.lower()
+
+    # Guard-only guidance
+    guard_res = accept_scenario(
+        _base_payload(
+            name="guard_only",
+            instruction="Save out.txt.",
+            solution=two_steps,
+            setup_code="def setup(world):\n    pass\n",
+            surface_task={
+                "category": "core_workflow",
+                "verifiers": ["guard"],
+                "verifier_specs": [{"kind": "guard"}],
+            },
+        ),
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    guard_text = _result_text(guard_res)
+    assert "db, file, or visual" in guard_text
+    for forbidden in ("dom", "download", "network", "url", "document"):
+        assert forbidden not in guard_text.lower()
+
+    # Visual-only guidance
+    vis_res = accept_scenario(
+        _base_payload(
+            name="vis_only",
+            instruction="Save out.txt.",
+            solution=two_steps,
+            setup_code="def setup(world):\n    pass\n",
+            surface_task={
+                "category": "core_workflow",
+                "verifiers": ["visual"],
+                "verifier_specs": [{"kind": "visual", "rubric": "visible"}],
+            },
+        ),
+        world_root=world_root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        persist=False,
+        surface_needs=("desktop",),
+    )
+    vis_text = _result_text(vis_res)
+    assert "deterministic db or file verifier spec" in vis_text
+    for forbidden in ("dom", "download", "network", "url", "document"):
+        assert forbidden not in vis_text.lower()
+
+    # _surface_calls_check_error(has_browser=False) omits browser-only recommendations
+    calls_err = _surface_calls_check_error("g1", has_browser=False)
+    assert "db or file" in calls_err
+    assert "do not use url or dom" in calls_err
+    assert "document" not in calls_err.lower()

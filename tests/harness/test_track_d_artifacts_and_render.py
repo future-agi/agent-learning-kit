@@ -224,7 +224,9 @@ class _FakeDesktop:
     def app_exit_status(self) -> int | None:
         return self._exit_status
 
-    def execute_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def execute_action(
+        self, payload: dict[str, Any], **_kwargs: Any
+    ) -> dict[str, Any]:
         self.actions.append(dict(payload))
         return {"ok": True}
 
@@ -700,7 +702,9 @@ def test_p2_d3_wait_pending_error_and_svg_save_unsettled_problem(tmp_path: Path)
         def app_exit_status(self) -> int | None:
             return None  # app still running
 
-        def execute_action(self, _act: dict[str, Any]) -> dict[str, Any]:
+        def execute_action(
+            self, _act: dict[str, Any], **_kwargs: Any
+        ) -> dict[str, Any]:
             return {"ok": True}  # does not touch design.svg
 
     arts = capture_document(
