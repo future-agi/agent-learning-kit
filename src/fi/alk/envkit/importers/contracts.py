@@ -81,6 +81,7 @@ class ImportErrorCode(str, Enum):
     PATH_UNSAFE = "PATH_UNSAFE"
     SIZE_LIMIT = "SIZE_LIMIT"
     FORMAT_UNRECOGNIZED = "FORMAT_UNRECOGNIZED"
+    SPLIT_NOT_FOUND = "SPLIT_NOT_FOUND"
     NOT_CERTIFIABLE = "NOT_CERTIFIABLE"
     INTEGRITY_MISMATCH = "INTEGRITY_MISMATCH"
 
@@ -247,7 +248,13 @@ class Fetcher(Protocol):
 
     def read_rows(
         self, ref: UpstreamRef, split: str, *, limit: int | None = None
-    ) -> Iterator[Mapping[str, Any]]: ...
+    ) -> Iterator[Mapping[str, Any]]:
+        """Stream structured rows for ``split``.
+
+        Implementations raise ``UpstreamImportError(ImportErrorCode.SPLIT_NOT_FOUND, ...)``
+        when ``split`` has no matching data files in ``ref``.
+        """
+        ...
 
 
 class Importer(Protocol):

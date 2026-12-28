@@ -34,11 +34,6 @@ import jsonschema
 from fi.alk import __version__ as ALK_VERSION
 from fi.alk.bench.runners._task_images import is_pinned_image_ref
 from fi.alk.envkit import files as env_files
-from fi.alk.envkit.licenses import (
-    LICENSE_TABLE,
-    HostingPolicy,
-    evaluate_licenses,
-)
 from fi.alk.envkit.manifest import (
     MANIFEST_FILENAME,
     MANIFEST_SCHEMA_ID,
@@ -52,6 +47,7 @@ from fi.alk.envkit.manifest import (
 from fi.alk.envkit.refs import NAME_RE, parse_ref
 
 from . import register
+from ._rows import MAX_IMPORT_TASKS, allocate_split_budgets, is_split_not_found
 from .contracts import (
     OCI_DIGEST_RE,
     PIN_SCHEMA_ID,
@@ -66,8 +62,10 @@ from .contracts import (
     UpstreamProbe,
     UpstreamRef,
 )
+from .tiers import classify_tier, normalize_spdx, require_byo_license_ack
 
 __all__ = [
+    "MAX_IMPORT_TASKS",
     "MIMO_CANONICAL_REPO",
     "MIMO_DOMAIN_MAP",
     "MIMO_HARBOR_REPO_RE",
@@ -303,28 +301,6 @@ write_blocklist() { cp "$M/files/blocklist" "$M/blocklist"; }
 """
 _SETUP_POSTAMBLE: Final[str] = '\ntouch "$M/ready"\necho "setup done"\n'
 
-_LICENSE_ALIASES: Final[dict[str, str]] = {
-    **{spdx.lower(): spdx for spdx in LICENSE_TABLE},
-    "apache2": "Apache-2.0",
-    "apache 2.0": "Apache-2.0",
-    "apache-2": "Apache-2.0",
-    "bsd2": "BSD-2-Clause",
-    "bsd3": "BSD-3-Clause",
-    "cc0": "CC0-1.0",
-    "cc-by-4": "CC-BY-4.0",
-    "cc-by-sa-4": "CC-BY-SA-4.0",
-    "cc-by-nc-4": "CC-BY-NC-4.0",
-    "cc-by-nc-sa-4": "CC-BY-NC-SA-4.0",
-    "cc-by-nd-4": "CC-BY-ND-4.0",
-    "odc-by": "ODC-By-1.0",
-    "odbl": "ODbL-1.0",
-    "gpl-3.0": "GPL-3.0-only",
-    "gplv3": "GPL-3.0-only",
-    "proprietary": "LicenseRef-Proprietary",
-}
-_UNKNOWN_LICENSE_TOKENS: Final[frozenset[str]] = frozenset(
-    {"", "unknown", "other", "none", "unverified", "n/a", "unspecified"}
-)
 _FRONTMATTER_RE: Final[re.Pattern[str]] = re.compile(
     r"^---\s*\n(.*?)\n---",
     re.DOTALL,
@@ -538,15 +514,6 @@ def resolve_pinned_image(
     )
 
 
-def _normalize_license_token(raw: str | None) -> str:
-    if raw is None:
-        return ""
-    cleaned = str(raw).strip().strip("\"'")
-    if cleaned.lower() in _UNKNOWN_LICENSE_TOKENS:
-        return ""
-    return _LICENSE_ALIASES.get(cleaned.lower(), cleaned)
-
-
 def _extract_readme_license(ref: UpstreamRef, fetcher: Fetcher) -> str | None:
     try:
         raw = fetcher.read_bytes(ref, "README.md", max_bytes=256 * 1024)
@@ -584,42 +551,41 @@ def _evaluate_upstream_license(
     fetcher: Fetcher,
     license_ack: str | None,
 ) -> tuple[str, StorageTier]:
-    raw_license = probe.card_license if probe is not None else None
-    if not raw_license:
-        raw_license = _extract_readme_license(ref, fetcher)
+    raw_candidates: list[str | None] = []
+    if probe is not None:
+        raw_candidates.append(probe.card_license)
+        for tag in probe.tags:
+            if tag.lower().startswith("license:"):
+                raw_candidates.append(tag)
+    raw_candidates.append(_extract_readme_license(ref, fetcher))
 
-    spdx = _normalize_license_token(raw_license)
-    if not spdx:
-        raise UpstreamImportError(
-            ImportErrorCode.LICENSE_UNKNOWN,
-            f"Upstream repository {ref.repo!r} does not declare a recognized SPDX license.",
-            "Supply UpstreamProbe.card_license or verify the upstream dataset card license.",
-        )
+    spdx: str | None = None
+    for candidate in raw_candidates:
+        if candidate is None:
+            continue
+        try:
+            spdx = normalize_spdx(candidate)
+            break
+        except UpstreamImportError as exc:
+            if exc.code is ImportErrorCode.LICENSE_UNKNOWN:
+                continue
+            raise
 
-    decision = evaluate_licenses(spdx)
-    if decision.hosting is HostingPolicy.REFUSED:
-        raise UpstreamImportError(
-            ImportErrorCode.LICENSE_REFUSED,
-            f"Upstream license {spdx!r} is refused by ALK hosting policy.",
-            "Only permissive, share-alike, or acknowledged BYO-only licenses can be imported.",
-        )
+    if spdx is None:
+        spdx = normalize_spdx(None)
 
-    if decision.hosting in (HostingPolicy.BYO_ONLY, HostingPolicy.PRIVATE):
-        normalized_ack = _normalize_license_token(license_ack)
-        if not normalized_ack or normalized_ack.lower() != spdx.lower():
-            raise UpstreamImportError(
-                ImportErrorCode.LICENSE_ACK_REQUIRED,
-                f"Upstream license {spdx!r} requires explicit Tier 3 (BYO) acknowledgement.",
-                f"Retry with license_ack={spdx!r} if your usage complies with {spdx}.",
-            )
-        return spdx, StorageTier.BYO
-
-    if (
+    is_featured = (
         ref.repo.lower() == MIMO_CANONICAL_REPO.lower()
-        or MIMO_HARBOR_REPO_RE.fullmatch(ref.repo)
-    ):
-        return spdx, StorageTier.FEATURED
-    return spdx, StorageTier.LONG_TAIL
+        or MIMO_HARBOR_REPO_RE.fullmatch(ref.repo) is not None
+    )
+    tier, _decision = classify_tier(
+        spdx,
+        featured=is_featured,
+        gated=bool(probe and probe.gated),
+        private=bool(probe and probe.private),
+    )
+    require_byo_license_ack(tier, spdx, license_ack)
+    return spdx, tier
 
 
 def _parse_json_maybe(value: Any) -> Any:
@@ -1594,15 +1560,23 @@ def _collect_rows(
     ref: UpstreamRef,
     fetcher: Fetcher,
     probe: UpstreamProbe | None,
-) -> list[_NormalizedRow]:
+) -> tuple[list[_NormalizedRow], bool]:
+    probing_defaults = probe is None or not probe.split_counts
     splits_to_try: list[str] = []
-    if probe is not None and probe.split_counts:
+    split_budgets: dict[str, int] = {}
+    if not probing_defaults:
+        assert probe is not None
         if ref.subpath and ref.subpath in probe.split_counts:
             splits_to_try = [ref.subpath]
+            split_budgets = {ref.subpath: MAX_IMPORT_TASKS}
         else:
             preferred = [s for s in ("train", "test", "validation") if s in probe.split_counts]
             others = sorted(s for s in probe.split_counts if s not in preferred)
             splits_to_try = preferred + others
+            split_budgets = allocate_split_budgets(
+                {s: probe.split_counts[s] for s in splits_to_try},
+                max_tasks=MAX_IMPORT_TASKS,
+            )
     else:
         if ref.subpath and ref.subpath.lower() in _KNOWN_DOMAINS:
             splits_to_try.append(ref.subpath.lower())
@@ -1612,17 +1586,49 @@ def _collect_rows(
 
     normalized: list[_NormalizedRow] = []
     seen_slugs: set[str] = set()
+    truncated = False
 
     def _drain_split(split_name: str) -> int:
+        nonlocal truncated
+        remaining = MAX_IMPORT_TASKS - len(normalized)
+        split_cap = (
+            min(remaining, split_budgets[split_name])
+            if split_name in split_budgets
+            else remaining
+        )
+        if split_cap <= 0:
+            if not truncated:
+                try:
+                    if next(iter(fetcher.read_rows(ref, split_name, limit=1)), None) is not None:
+                        truncated = True
+                except (KeyError, LookupError, FileNotFoundError, StopIteration):
+                    pass
+                except UpstreamImportError as exc:
+                    if not (
+                        is_split_not_found(exc)
+                        or (probing_defaults and exc.code is ImportErrorCode.UPSTREAM_GONE)
+                    ):
+                        raise
+            return 0
+
         added = 0
         try:
-            iterator = iter(fetcher.read_rows(ref, split_name))
+            iterator = iter(fetcher.read_rows(ref, split_name, limit=split_cap + 1))
             first = next(iterator)
         except (KeyError, LookupError, FileNotFoundError, StopIteration):
             return 0
+        except UpstreamImportError as exc:
+            if is_split_not_found(exc) or (
+                probing_defaults and exc.code is ImportErrorCode.UPSTREAM_GONE
+            ):
+                return 0
+            raise
 
-        def _consume(raw_row: Mapping[str, Any], offset: int) -> None:
-            nonlocal added
+        def _consume(raw_row: Mapping[str, Any], offset: int) -> bool:
+            nonlocal added, truncated
+            if added >= split_cap or len(normalized) >= MAX_IMPORT_TASKS:
+                truncated = True
+                return False
             item = _normalize_row(
                 raw_row,
                 index=len(normalized) + offset,
@@ -1638,13 +1644,15 @@ def _collect_rows(
             seen_slugs.add(item.task_slug)
             normalized.append(item)
             added += 1
+            return True
 
-        _consume(first, 0)
-        for idx, raw_row in enumerate(iterator, start=1):
-            _consume(raw_row, idx)
+        if _consume(first, 0):
+            for idx, raw_row in enumerate(iterator, start=1):
+                if not _consume(raw_row, idx):
+                    break
         return added
 
-    if probe is not None and probe.split_counts:
+    if not probing_defaults:
         for split_name in splits_to_try:
             _drain_split(split_name)
     else:
@@ -1665,7 +1673,7 @@ def _collect_rows(
             "Verify the dataset split names and that rows follow MiMo verl format.",
         )
 
-    return normalized
+    return normalized, truncated
 
 
 def _select_package_domain(rows: Sequence[_NormalizedRow]) -> tuple[str, EnvDomain]:
@@ -1801,9 +1809,9 @@ class MiMoImporter:
             path in _MIMO_PARQUET_FILES for path in probe.file_paths
         )
 
-        if verl_shaped and (has_instance_json or has_mimo_tag or has_mimo_parquets):
-            return 0.90
-        if "extra_info" in cols and has_instance_json:
+        if has_instance_json and (verl_shaped or "extra_info" in cols or "instance_json" in cols):
+            return 0.97
+        if verl_shaped and (has_mimo_tag or has_mimo_parquets):
             return 0.90
         if has_mimo_tag and not any(
             path.endswith("task.toml") for path in probe.file_paths
@@ -1828,7 +1836,7 @@ class MiMoImporter:
             license_ack=license_ack,
         )
 
-        rows = _collect_rows(ref, fetcher, probe)
+        rows, truncated = _collect_rows(ref, fetcher, probe)
         split_map, split_counts = _assign_deterministic_splits(rows)
 
         try:
@@ -1964,6 +1972,11 @@ class MiMoImporter:
             notes.append(
                 f"Container image references rewritten via {MIRROR_ENV_VAR}={mirror_val!r}; "
                 f"original digests preserved in {UPSTREAM_LOCK_FILENAME}."
+            )
+        if truncated:
+            notes.append(
+                f"Upstream dataset truncated to {MAX_IMPORT_TASKS} tasks to satisfy "
+                f"ALK certification limit (MAX_PACKAGE_TASKS={MAX_IMPORT_TASKS})."
             )
 
         return ImportResult(

@@ -63,6 +63,15 @@ _BUILTIN_MODULES: tuple[str, ...] = (
     "skyrl_verl",
 )
 
+# Deterministic tie-breaker when two detectors return equal scores (higher wins).
+_ECOSYSTEM_SPECIFICITY_RANK: dict[Ecosystem, int] = {
+    Ecosystem.MIMO: 5,
+    Ecosystem.HARBOR: 4,
+    Ecosystem.NEMO_GYM: 3,
+    Ecosystem.SKYRL_VERL: 2,
+    Ecosystem.VERIFIERS: 1,
+}
+
 
 def register(importer: Importer) -> Importer:
     """Register an ecosystem importer instance in the process registry."""
@@ -96,15 +105,23 @@ def get_importer(ecosystem: Ecosystem | str) -> Importer:
 
 
 def detect_ecosystem(probe: UpstreamProbe) -> tuple[Ecosystem, float] | None:
-    """Return the highest-scoring ecosystem with score > 0, or None."""
+    """Return the highest-scoring ecosystem with score > 0, or None.
+
+    Ties are broken deterministically by specificity rank
+    (``MIMO > HARBOR > NEMO_GYM > SKYRL_VERL > VERIFIERS``) rather than
+    dict insertion order.
+    """
     importers = load_builtin_importers()
     best: tuple[Ecosystem, float] | None = None
+    best_rank = -1
     for eco, imp in importers.items():
         score = float(imp.detect(probe))
         if score <= 0.0:
             continue
-        if best is None or score > best[1]:
+        rank = _ECOSYSTEM_SPECIFICITY_RANK.get(eco, 0)
+        if best is None or (score, rank) > (best[1], best_rank):
             best = (eco, score)
+            best_rank = rank
     return best
 
 

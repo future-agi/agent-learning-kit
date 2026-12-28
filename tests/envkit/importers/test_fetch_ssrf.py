@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import socket
+import sys
+import types
 from typing import Any
 
 import httpx
@@ -56,6 +58,7 @@ PUBLIC_DNS = _fake_dns(
         "raw.githubusercontent.com": ["185.199.108.133"],
         "codeload.github.com": ["140.82.121.10"],
         "objects.githubusercontent.com": ["185.199.108.133"],
+        "media.githubusercontent.com": ["185.199.108.133"],
         "mirror.futureagi.com": ["34.120.1.5"],
     }
 )
@@ -425,3 +428,314 @@ def test_resolve_floating_ref_and_probe_and_read_rows() -> None:
 
     rows = list(fetcher.read_rows(ref, "train", limit=1))
     assert rows == [{"id": "t1", "prompt": "hi"}]
+
+
+def test_validate_fetch_url_allows_media_githubusercontent() -> None:
+    url, host = validate_fetch_url(
+        "https://media.githubusercontent.com/media/org/repo/main/data.bin",
+        dns_resolver=PUBLIC_DNS,
+    )
+    assert host == "media.githubusercontent.com"
+    assert url.startswith("https://media.githubusercontent.com/")
+
+
+def test_provider_scoped_token_separation() -> None:
+    seen_headers: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append((request.url.host, request.headers.get("authorization")))
+        return httpx.Response(200, content=b"ok")
+
+    hf_ref = _sample_ref(SourceKind.HF_DATASET)
+    gh_ref = _sample_ref(SourceKind.GITHUB)
+
+    # HF_TOKEN must ONLY be sent to HF hosts, NEVER to GitHub hosts.
+    fetcher_hf_only = HttpFetcher(
+        environ={"HF_TOKEN": "hf_only_secret_123456"},
+        transport=httpx.MockTransport(handler),
+        dns_resolver=PUBLIC_DNS,
+    )
+    fetcher_hf_only.read_bytes(hf_ref, "README.md")
+    fetcher_hf_only.read_bytes(gh_ref, "README.md")
+    assert seen_headers == [
+        ("huggingface.co", "Bearer hf_only_secret_123456"),
+        ("raw.githubusercontent.com", None),
+    ]
+
+    # GITHUB_TOKEN must ONLY be sent to GitHub hosts, NEVER to HF hosts.
+    seen_headers.clear()
+    fetcher_gh_only = HttpFetcher(
+        environ={"GITHUB_TOKEN": "ghp_only_secret_123456"},
+        transport=httpx.MockTransport(handler),
+        dns_resolver=PUBLIC_DNS,
+    )
+    fetcher_gh_only.read_bytes(hf_ref, "README.md")
+    fetcher_gh_only.read_bytes(gh_ref, "README.md")
+    assert seen_headers == [
+        ("huggingface.co", None),
+        ("raw.githubusercontent.com", "Bearer ghp_only_secret_123456"),
+    ]
+
+    # Both tokens set: each host only receives its own provider token.
+    seen_headers.clear()
+    fetcher_both = HttpFetcher(
+        environ={
+            "HF_TOKEN": "hf_secret_11111111",
+            "GITHUB_TOKEN": "ghp_secret_22222222",
+        },
+        transport=httpx.MockTransport(handler),
+        dns_resolver=PUBLIC_DNS,
+    )
+    fetcher_both.read_bytes(hf_ref, "README.md")
+    fetcher_both.read_bytes(gh_ref, "README.md")
+    fetcher_both._get_bytes_with_headers(
+        "https://media.githubusercontent.com/media/FineEnvs/sample/main/blob.bin",
+        source_kind=SourceKind.GITHUB,
+    )
+    assert seen_headers == [
+        ("huggingface.co", "Bearer hf_secret_11111111"),
+        ("raw.githubusercontent.com", "Bearer ghp_secret_22222222"),
+        ("media.githubusercontent.com", "Bearer ghp_secret_22222222"),
+    ]
+
+    # ALK_UPSTREAM_TOKEN is only sent to hosts matching the requested SourceKind.
+    seen_headers.clear()
+    fetcher_shared = HttpFetcher(
+        environ={"ALK_UPSTREAM_TOKEN": "shared_upstream_tok_999"},
+        transport=httpx.MockTransport(handler),
+        dns_resolver=PUBLIC_DNS,
+    )
+    fetcher_shared._get_bytes_with_headers(
+        "https://huggingface.co/datasets/FineEnvs/sample/resolve/a/README.md",
+        source_kind=SourceKind.HF_DATASET,
+    )
+    fetcher_shared._get_bytes_with_headers(
+        "https://api.github.com/repos/FineEnvs/sample",
+        source_kind=SourceKind.HF_DATASET,
+    )
+    fetcher_shared._get_bytes_with_headers(
+        "https://huggingface.co/datasets/FineEnvs/sample/resolve/a/README.md",
+        source_kind=SourceKind.GITHUB,
+    )
+    fetcher_shared._get_bytes_with_headers(
+        "https://huggingface.co/datasets/FineEnvs/sample/resolve/a/README.md",
+        source_kind=None,
+    )
+    assert seen_headers == [
+        ("huggingface.co", "Bearer shared_upstream_tok_999"),
+        ("api.github.com", None),
+        ("huggingface.co", None),
+        ("huggingface.co", None),
+    ]
+
+
+def test_read_rows_split_not_found_and_strict_split_matching() -> None:
+    files = [
+        ("README.md", 10),
+        ("data/train-00000-of-00001.parquet", 100),
+        ("train_sft-00000.parquet", 100),
+        ("data/train_sft-00001.parquet", 100),
+        ("data/train-sft-00002.parquet", 100),
+    ]
+    fetcher = HttpFetcher(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json=[{"type": "file", "path": "train_sft-00000.parquet", "size": 100}],
+            )
+        ),
+        dns_resolver=PUBLIC_DNS,
+    )
+    assert fetcher._select_split_files(files, "train") == ["data/train-00000-of-00001.parquet"]
+    assert fetcher._select_split_files(
+        [("train_sft-00000.parquet", 100), ("data/train-sft-00001.parquet", 100)],
+        "train",
+    ) == []
+    assert fetcher._select_split_files(
+        [("train/part-0.jsonl", 50), ("train_sft-00000.parquet", 100)],
+        "train",
+    ) == ["train/part-0.jsonl"]
+
+    with pytest.raises(UpstreamImportError) as exc_info:
+        list(fetcher.read_rows(_sample_ref(), "train"))
+    assert exc_info.value.code is ImportErrorCode.SPLIT_NOT_FOUND
+
+
+def test_read_rows_streams_parquet_with_iter_batches_and_respects_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed_batch_sizes: list[int] = []
+    batches_yielded = 0
+
+    class _FakeBatch:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = rows
+
+        def to_pylist(self) -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _FakeParquetFile:
+        def __init__(self, buf: Any) -> None:
+            self._buf = buf
+
+        def iter_batches(self, *, batch_size: int = 65536) -> Any:
+            nonlocal batches_yielded
+            observed_batch_sizes.append(batch_size)
+            for idx in range(5):
+                batches_yielded += 1
+                yield _FakeBatch([{"id": f"row-{idx}", "prompt": f"p-{idx}"}])
+
+    fake_pq = types.ModuleType("pyarrow.parquet")
+    fake_pq.ParquetFile = _FakeParquetFile  # type: ignore[attr-defined]
+
+    def _forbid_read_table(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("read_table must not be called; use ParquetFile.iter_batches")
+
+    fake_pq.read_table = _forbid_read_table  # type: ignore[attr-defined]
+    fake_pa = types.ModuleType("pyarrow")
+    fake_pa.parquet = fake_pq  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pyarrow", fake_pa)
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", fake_pq)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/tree/" in request.url.path:
+            return httpx.Response(
+                200,
+                json=[{"type": "file", "path": "data/train-00000-of-00001.parquet", "size": 16}],
+            )
+        return httpx.Response(200, content=b"PAR1fakebytesPAR1")
+
+    fetcher = HttpFetcher(
+        transport=httpx.MockTransport(handler),
+        dns_resolver=PUBLIC_DNS,
+    )
+    rows_limited = list(fetcher.read_rows(_sample_ref(), "train", limit=1))
+    assert rows_limited == [{"id": "row-0", "prompt": "p-0"}]
+    assert observed_batch_sizes == [1]
+    assert batches_yielded == 1
+
+    batches_yielded = 0
+    rows_all = list(fetcher.read_rows(_sample_ref(), "train", limit=None))
+    assert len(rows_all) == 5
+    assert observed_batch_sizes == [1, 512]
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        ("data/train.jsonl", b"{not valid json}\n"),
+        ("data/train.jsonl", b"\xff\xfe\xfd"),
+        ("data/train.json", b"{broken"),
+        ("data/train.json", b"\x80\x81\x82"),
+    ],
+)
+def test_read_rows_invalid_json_or_utf8_raises_format_unrecognized(
+    filename: str,
+    payload: bytes,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/tree/" in request.url.path:
+            return httpx.Response(
+                200,
+                json=[{"type": "file", "path": filename, "size": len(payload)}],
+            )
+        return httpx.Response(200, content=payload)
+
+    fetcher = HttpFetcher(
+        transport=httpx.MockTransport(handler),
+        dns_resolver=PUBLIC_DNS,
+    )
+    with pytest.raises(UpstreamImportError) as exc_info:
+        list(fetcher.read_rows(_sample_ref(), "train"))
+    assert exc_info.value.code is ImportErrorCode.FORMAT_UNRECOGNIZED
+
+
+def test_probe_upstream_falls_back_to_first_row_when_dataset_info_missing() -> None:
+    jsonl_body = (
+        json.dumps({"prompt": "2+2?", "reward_model": {"ground_truth": "4"}, "data_source": "math"})
+        + "\n"
+    ).encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/api/datasets/FineEnvs/sample/revision/{SHA_A}":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": SHA_A,
+                    "gated": False,
+                    "private": False,
+                    "tags": ["license:mit"],
+                    "cardData": {"license": "mit"},
+                },
+            )
+        if path.startswith(f"/api/datasets/FineEnvs/sample/tree/{SHA_A}"):
+            return httpx.Response(
+                200,
+                json=[
+                    {"type": "file", "path": "README.md", "size": 8},
+                    {"type": "file", "path": "data/test.jsonl", "size": len(jsonl_body)},
+                ],
+            )
+        if path.endswith("/README.md"):
+            return httpx.Response(200, content=b"# Sample")
+        if path.endswith("/data/test.jsonl"):
+            return httpx.Response(200, content=jsonl_body)
+        return httpx.Response(404)
+
+    fetcher = HttpFetcher(
+        transport=httpx.MockTransport(handler),
+        dns_resolver=PUBLIC_DNS,
+    )
+    probe = probe_upstream(_sample_ref(), fetcher=fetcher)
+    assert probe.columns == ("prompt", "reward_model", "data_source")
+
+
+def test_probe_upstream_falls_back_to_parquet_schema_for_nonstandard_shard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeSchema:
+        names = ["responses_create_params", "verifier_id"]
+
+    class _FakeParquetFile:
+        schema_arrow = _FakeSchema()
+
+        def __init__(self, _buf: Any) -> None:
+            pass
+
+        def iter_batches(self, *, batch_size: int = 65536) -> Any:
+            return iter(())
+
+    fake_pq = types.ModuleType("pyarrow.parquet")
+    fake_pq.ParquetFile = _FakeParquetFile  # type: ignore[attr-defined]
+    fake_pa = types.ModuleType("pyarrow")
+    fake_pa.parquet = fake_pq  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pyarrow", fake_pa)
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", fake_pq)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/api/datasets/FineEnvs/sample/revision/{SHA_A}":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": SHA_A,
+                    "tags": ["license:apache-2.0"],
+                    "cardData": {"license": "apache-2.0"},
+                },
+            )
+        if path.startswith(f"/api/datasets/FineEnvs/sample/tree/{SHA_A}"):
+            return httpx.Response(
+                200,
+                json=[{"type": "file", "path": "tasks.parquet", "size": 16}],
+            )
+        if path.endswith("/tasks.parquet"):
+            return httpx.Response(200, content=b"PAR1fakePAR1")
+        return httpx.Response(404)
+
+    fetcher = HttpFetcher(
+        transport=httpx.MockTransport(handler),
+        dns_resolver=PUBLIC_DNS,
+    )
+    probe = probe_upstream(_sample_ref(), fetcher=fetcher)
+    assert probe.columns == ("responses_create_params", "verifier_id")

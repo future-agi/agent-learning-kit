@@ -352,3 +352,131 @@ def test_fetch_hub_environment_handles_byo_and_timeout() -> None:
         )
     timeout_client.close()
     assert exc_to.value.code is ImportErrorCode.FETCH_DENIED
+
+
+def test_fetch_hub_environment_sends_auth_headers_for_hub_token_or_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    captured_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_headers.append(dict(request.headers))
+        return httpx.Response(200, json={"status": "ready", "version": "1.0.0"})
+
+    def fake_pull_package(
+        ref: str,
+        destination: str | Path | None = None,
+        **kwargs: Any,
+    ) -> hub.PullResult:
+        return hub.PullResult(
+            status="pulled",
+            source=hub.PullSource.HUB,
+            ref=ref,
+            handle="acme",
+            name="demo-env",
+            version="1.0.0",
+            package_digest="sha256:" + ("a" * 64),
+            archive_sha256="sha256:" + ("b" * 64),
+            destination=tmp_path / "demo-env",
+            files_unpacked=("alk-env.toml",),
+        )
+
+    monkeypatch.setattr(hub, "pull_package", fake_pull_package)
+
+    # 1. ALK_HUB_TOKEN sends X-Omega-Hub-Token
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    importer_cli.fetch_hub_environment(
+        "@acme/demo-env",
+        base_url="https://api.futureagi.com",
+        environ={"ALK_HUB_TOKEN": "hub_tok_secret_123"},
+        client=client,
+    )
+    assert captured_headers[-1].get("x-omega-hub-token") == "hub_tok_secret_123"
+    assert "x-api-key" not in captured_headers[-1]
+
+    # 2. FI_API_KEY alone sends X-Api-Key
+    importer_cli.fetch_hub_environment(
+        "@acme/demo-env",
+        base_url="https://api.futureagi.com",
+        environ={"FI_API_KEY": "fi_api_key_only_123"},
+        client=client,
+    )
+    assert captured_headers[-1].get("x-api-key") == "fi_api_key_only_123"
+    assert "x-secret-key" not in captured_headers[-1]
+
+    # 3. FI_API_KEY + FI_SECRET_KEY sends both X-Api-Key and X-Secret-Key
+    importer_cli.fetch_hub_environment(
+        "@acme/demo-env",
+        base_url="https://api.futureagi.com",
+        environ={
+            "FI_API_KEY": "fi_api_key_456",
+            "FI_SECRET_KEY": "fi_secret_key_789",
+        },
+        client=client,
+    )
+    assert captured_headers[-1].get("x-api-key") == "fi_api_key_456"
+    assert captured_headers[-1].get("x-secret-key") == "fi_secret_key_789"
+    client.close()
+
+
+def test_license_ack_hints_always_use_accept_license_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import fi.alk.envkit.importers as importers_pkg
+
+    # BYO error from /prepare/ uses --accept-license (never --license-ack)
+    byo_client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "status": "byo_only",
+                    "canonical_ref": f"hf://datasets/org/restricted@{SHA_A}",
+                },
+            )
+        )
+    )
+    with pytest.raises(UpstreamImportError) as exc_byo:
+        importer_cli.fetch_hub_environment(
+            "@acme/restricted-env",
+            base_url="https://api.futureagi.com",
+            environ={},
+            client=byo_client,
+        )
+    byo_client.close()
+    assert "--accept-license" in exc_byo.value.next_step
+    assert "--license-ack" not in exc_byo.value.next_step
+
+    # Legacy importer hint with --license-ack is normalized to --accept-license
+    class _LegacyHintImporter(_DummyHarborImporter):
+        def materialize(
+            self,
+            ref: UpstreamRef,
+            dest: Path,
+            *,
+            fetcher: Fetcher,
+            license_ack: str | None = None,
+            probe: UpstreamProbe | None = None,
+        ) -> ImportResult:
+            raise UpstreamImportError(
+                ImportErrorCode.LICENSE_ACK_REQUIRED,
+                "BYO license ack required.",
+                "Re-run with '--license-ack CC-BY-NC-4.0'.",
+            )
+
+    fake_registry: dict[Ecosystem, Any] = {Ecosystem.HARBOR: _LegacyHintImporter()}
+    monkeypatch.setattr(importers_pkg, "load_builtin_importers", lambda: fake_registry)
+    monkeypatch.setattr(importers_pkg, "IMPORTERS", fake_registry)
+
+    with pytest.raises(UpstreamImportError) as exc_imp:
+        importer_cli.import_upstream(
+            f"hf://datasets/FineEnvs/sample@{SHA_A}",
+            ecosystem=Ecosystem.HARBOR,
+            dest=tmp_path / "out",
+            fetcher=_DummyFetcher({"task.toml": b"[task]\n"}),
+        )
+    assert exc_imp.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+    assert "--accept-license CC-BY-NC-4.0" in exc_imp.value.next_step
+    assert "--license-ack" not in exc_imp.value.next_step

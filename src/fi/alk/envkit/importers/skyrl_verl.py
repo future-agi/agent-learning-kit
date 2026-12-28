@@ -12,12 +12,16 @@ from fi.alk.envkit.manifest import EnvDomain, EnvModality
 from . import register
 from ._rows import (
     BLOB_RE,
+    MAX_IMPORT_TASKS,
     NormalizedRowTask,
     ScorerKind,
+    allocate_split_budgets,
+    build_license_resolution,
     extract_prompt_text,
+    extract_raw_license,
     is_gzip_blob,
+    is_split_not_found,
     materialize_row_package,
-    normalize_license,
     normalize_split,
     parse_json_value,
     withhold_dict,
@@ -31,10 +35,12 @@ from .contracts import (
     UpstreamProbe,
     UpstreamRef,
 )
+from .tiers import classify_tier, normalize_spdx, require_byo_license_ack
 
 __all__ = [
     "BLOB",
     "HIDE",
+    "MAX_IMPORT_TASKS",
     "SCORERS",
     "SKYRL_ENVS",
     "SkyRlVerlImporter",
@@ -346,29 +352,91 @@ class SkyRlVerlImporter:
         probe: UpstreamProbe | None = None,
     ) -> ImportResult:
         active_probe = probe if probe is not None else UpstreamProbe(ref=ref)
-        license_res = normalize_license(active_probe, license_ack, featured=False)
-
-        raw_splits = (
-            [s for s, count in active_probe.split_counts.items() if count > 0]
-            if active_probe.split_counts
-            else ["train"]
+        spdx = normalize_spdx(extract_raw_license(active_probe))
+        gated = bool(active_probe.gated)
+        private = bool(active_probe.private)
+        tier, decision = classify_tier(
+            spdx,
+            featured=False,
+            gated=gated,
+            private=private,
         )
+        require_byo_license_ack(tier, spdx, license_ack)
+        license_res = build_license_resolution(
+            spdx,
+            tier,
+            decision,
+            gated=gated,
+            private=private,
+        )
+
+        probing_defaults = not bool(active_probe.split_counts)
+        if not probing_defaults:
+            raw_splits = [
+                s for s, count in active_probe.split_counts.items() if count > 0
+            ]
+            split_budgets = allocate_split_budgets(
+                active_probe.split_counts, max_tasks=MAX_IMPORT_TASKS
+            )
+        else:
+            raw_splits = ["train", "validation", "test"]
+            split_budgets = {}
 
         fetched_rows: list[tuple[Literal["train", "validation", "test"], Mapping[str, Any]]] = []
         observed_cols: list[str] = list(active_probe.columns)
         seen_cols: set[str] = set(observed_cols)
+        truncated = False
 
         for raw_split in raw_splits:
+            remaining = MAX_IMPORT_TASKS - len(fetched_rows)
+            split_cap = (
+                min(remaining, split_budgets[raw_split])
+                if raw_split in split_budgets
+                else remaining
+            )
+            if split_cap <= 0:
+                if not truncated:
+                    try:
+                        if next(iter(fetcher.read_rows(ref, raw_split, limit=1)), None) is not None:
+                            truncated = True
+                    except (KeyError, LookupError, FileNotFoundError):
+                        pass
+                    except UpstreamImportError as exc:
+                        if not (
+                            is_split_not_found(exc)
+                            or (probing_defaults and exc.code is ImportErrorCode.UPSTREAM_GONE)
+                        ):
+                            raise
+                continue
+
             norm_split = normalize_split(raw_split)
-            for row in fetcher.read_rows(ref, raw_split):
-                if not isinstance(row, Mapping):
+            try:
+                split_loaded = 0
+                for row in fetcher.read_rows(ref, raw_split, limit=split_cap + 1):
+                    if not isinstance(row, Mapping):
+                        continue
+                    if split_loaded >= split_cap or len(fetched_rows) >= MAX_IMPORT_TASKS:
+                        truncated = True
+                        break
+                    fetched_rows.append((norm_split, row))
+                    split_loaded += 1
+                    for col in row:
+                        col_str = str(col)
+                        if col_str not in seen_cols:
+                            seen_cols.add(col_str)
+                            observed_cols.append(col_str)
+            except (KeyError, LookupError, FileNotFoundError):
+                if not probing_defaults:
+                    raise
+                continue
+            except UpstreamImportError as exc:
+                if is_split_not_found(exc):
+                    if not probing_defaults:
+                        raise
                     continue
-                fetched_rows.append((norm_split, row))
-                for col in row:
-                    col_str = str(col)
-                    if col_str not in seen_cols:
-                        seen_cols.add(col_str)
-                        observed_cols.append(col_str)
+                if probing_defaults and exc.code is ImportErrorCode.UPSTREAM_GONE:
+                    continue
+                raise
 
         if not fetched_rows:
             raise UpstreamImportError(
@@ -383,6 +451,11 @@ class SkyRlVerlImporter:
         tasks: list[NormalizedRowTask] = []
         all_certifiable = True
         extra_notes: list[str] = []
+        if truncated:
+            extra_notes.append(
+                f"Upstream dataset truncated to {MAX_IMPORT_TASKS} tasks to satisfy "
+                f"ALK certification limit (MAX_PACKAGE_TASKS={MAX_IMPORT_TASKS})."
+            )
 
         for idx, (split_name, row) in enumerate(fetched_rows):
             raw_prompt = row.get("prompt") if row.get("prompt") is not None else row.get("raw_prompt")

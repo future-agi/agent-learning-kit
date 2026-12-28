@@ -818,3 +818,219 @@ def test_subpath_scoping_and_steps_directory_withholding(tmp_path: Path) -> None
     assert "tasks/keep-me/steps/01/hint.txt" not in env_paths
     assert selection.by_path["tasks/keep-me/steps/01/hint.txt"].disposition is env_files.FileDisposition.WITHHELD
 
+
+# ---------------------------------------------------------------------------
+# 6. Audit L2/L3 Hardening: Gated/Private Tier 3, Containerfile/COPY/RUN/Compose,
+#    Duplicate Archive Members, SPLIT_NOT_FOUND, and 5,000-Task Cap
+# ---------------------------------------------------------------------------
+
+
+def test_gated_and_private_harbor_require_accept_license_tier3(tmp_path: Path) -> None:
+    ref = _make_ref(repo="Org/gated-harbor")
+    task_files = _sample_harbor_task_files("t1", split="train")
+    fetcher = FixtureFetcher(files={f"tasks/t1/{rel}": data for rel, data in task_files.items()})
+
+    for gated, private in ((True, False), (False, True)):
+        probe = UpstreamProbe(
+            ref=ref,
+            card_license="apache-2.0",
+            tags=("library:harbor", "featured"),
+            gated=gated,
+            private=private,
+        )
+        # Missing ack -> LICENSE_ACK_REQUIRED with --accept-license hint
+        with pytest.raises(UpstreamImportError) as exc_missing:
+            HarborImporter().materialize(ref, tmp_path / f"no_ack_{gated}_{private}", fetcher=fetcher, probe=probe)
+        assert exc_missing.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+        assert "--accept-license" in exc_missing.value.next_step
+        assert "--license-ack" not in exc_missing.value.next_step
+
+        # Non-exact (lowercase) ack -> rejected
+        with pytest.raises(UpstreamImportError) as exc_case:
+            HarborImporter().materialize(
+                ref,
+                tmp_path / f"case_ack_{gated}_{private}",
+                fetcher=fetcher,
+                probe=probe,
+                license_ack="apache-2.0",
+            )
+        assert exc_case.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+
+        # Exact canonical SPDX ack -> succeeds as Tier 3 BYO
+        res = HarborImporter().materialize(
+            ref,
+            tmp_path / f"ok_ack_{gated}_{private}",
+            fetcher=fetcher,
+            probe=probe,
+            license_ack="Apache-2.0",
+        )
+        assert res.tier is StorageTier.BYO
+        assert res.pin["tier"] == 3
+
+
+def test_harbor_rejects_unpinned_copy_from_run_mount_containerfile_and_compose(tmp_path: Path) -> None:
+    base_ref = _make_ref(repo="Org/oci-audit")
+    probe = UpstreamProbe(ref=base_ref, card_license="Apache-2.0", tags=("library:harbor",))
+
+    # 1. Unpinned COPY --from=evil/img:latest -> DIGEST_REQUIRED
+    t_copy = _sample_harbor_task_files(
+        "t1",
+        split="train",
+        dockerfile=f"FROM python@{VALID_DIGEST} AS builder\nCOPY --from=evil/img:latest /a /b\n",
+    )
+    with pytest.raises(UpstreamImportError) as exc_copy:
+        HarborImporter().materialize(
+            base_ref,
+            tmp_path / "copy_fail",
+            fetcher=FixtureFetcher(files={f"tasks/t1/{k}": v for k, v in t_copy.items()}),
+            probe=probe,
+        )
+    assert exc_copy.value.code is ImportErrorCode.DIGEST_REQUIRED
+
+    # 2. Unpinned RUN --mount=type=bind,from=evil/mount:latest -> DIGEST_REQUIRED
+    t_mount = _sample_harbor_task_files(
+        "t1",
+        split="train",
+        dockerfile=(
+            f"FROM python@{VALID_DIGEST} AS builder\n"
+            "RUN --mount=type=bind,from=evil/mount:latest,source=/bin,target=/tmp/bin /tmp/bin/tool\n"
+        ),
+    )
+    with pytest.raises(UpstreamImportError) as exc_mount:
+        HarborImporter().materialize(
+            base_ref,
+            tmp_path / "mount_fail",
+            fetcher=FixtureFetcher(files={f"tasks/t1/{k}": v for k, v in t_mount.items()}),
+            probe=probe,
+        )
+    assert exc_mount.value.code is ImportErrorCode.DIGEST_REQUIRED
+
+    # 3. Unpinned Containerfile -> DIGEST_REQUIRED
+    t_cf = _sample_harbor_task_files("t1", split="train")
+    t_cf["environment/Containerfile"] = b"FROM alpine:3.19\nRUN echo hi\n"
+    with pytest.raises(UpstreamImportError) as exc_cf:
+        HarborImporter().materialize(
+            base_ref,
+            tmp_path / "cf_fail",
+            fetcher=FixtureFetcher(files={f"tasks/t1/{k}": v for k, v in t_cf.items()}),
+            probe=probe,
+        )
+    assert exc_cf.value.code is ImportErrorCode.DIGEST_REQUIRED
+
+    # 4. Unpinned environment/docker-compose.yaml -> DIGEST_REQUIRED
+    t_compose = _sample_harbor_task_files("t1", split="train")
+    t_compose["environment/docker-compose.yaml"] = (
+        b"services:\n  app:\n    image: redis:7-alpine\n"
+    )
+    with pytest.raises(UpstreamImportError) as exc_compose:
+        HarborImporter().materialize(
+            base_ref,
+            tmp_path / "compose_fail",
+            fetcher=FixtureFetcher(files={f"tasks/t1/{k}": v for k, v in t_compose.items()}),
+            probe=probe,
+        )
+    assert exc_compose.value.code is ImportErrorCode.DIGEST_REQUIRED
+
+    # 5. Stage alias, numeric index COPY --from=0, and oci_digests-pinned COPY/RUN/Containerfile/compose succeed!
+    pinned_ref = _make_ref(
+        repo="Org/oci-audit",
+        oci_digests={
+            "evil/img:latest": ALT_DIGEST,
+            "redis:7-alpine": VALID_DIGEST,
+        },
+    )
+    t_ok = _sample_harbor_task_files("t1", split="train")
+    t_ok["environment/Containerfile.prod"] = (
+        f"FROM python@{VALID_DIGEST} AS builder\n"
+        "COPY --from=builder /app /app\n"
+        "COPY --from=0 /etc/hosts /tmp/hosts\n"
+        "COPY --from=evil/img:latest /tool /usr/local/bin/tool\n"
+        "RUN --mount=type=bind,from=builder,source=/src,target=/mnt/src \\\n"
+        "    --mount=type=bind,from=evil/img:latest,source=/lib,target=/mnt/lib echo ok\n"
+    ).encode("utf-8")
+    t_ok["environment/docker-compose.yaml"] = (
+        b"services:\n  cache:\n    image: redis:7-alpine\n"
+    )
+    res_ok = HarborImporter().materialize(
+        pinned_ref,
+        tmp_path / "oci_ok",
+        fetcher=FixtureFetcher(files={f"tasks/t1/{k}": v for k, v in t_ok.items()}),
+        probe=UpstreamProbe(ref=pinned_ref, card_license="Apache-2.0", tags=("library:harbor",)),
+    )
+    cf_out = (tmp_path / "oci_ok/tasks/t1/environment/Containerfile.prod").read_text(encoding="utf-8")
+    assert f"COPY --from=evil/img@{ALT_DIGEST}" in cf_out
+    assert f"from=evil/img@{ALT_DIGEST}" in cf_out
+    assert "COPY --from=builder" in cf_out
+    assert "COPY --from=0" in cf_out
+    compose_out = (tmp_path / "oci_ok/tasks/t1/environment/docker-compose.yaml").read_text(encoding="utf-8")
+    assert f"image: redis@{VALID_DIGEST}" in compose_out
+    assert res_ok.pin["oci_digests"]["evil/img"] == ALT_DIGEST
+    assert res_ok.pin["oci_digests"]["redis"] == VALID_DIGEST
+
+
+def test_unpack_rejects_duplicate_and_case_colliding_members() -> None:
+    # 1. Duplicate member in tar
+    dup_tar = io.BytesIO()
+    with tarfile.open(fileobj=dup_tar, mode="w:gz") as tf:
+        for name, data in (("task.toml", b'version = "1.0"\n'), ("environment/a.txt", b"1"), ("environment/a.txt", b"2")):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    with pytest.raises(UpstreamImportError) as exc_tar:
+        unpack(dup_tar.getvalue())
+    assert exc_tar.value.code is ImportErrorCode.PATH_UNSAFE
+
+    # 2. Case-colliding member in zip
+    case_zip = io.BytesIO()
+    with zipfile.ZipFile(case_zip, mode="w") as zf:
+        zf.writestr("task.toml", b'version = "1.0"\n')
+        zf.writestr("environment/Dockerfile", b"FROM scratch\n")
+        zf.writestr("environment/dockerfile", b"FROM evil:latest\n")
+    with pytest.raises(UpstreamImportError) as exc_zip:
+        unpack(case_zip.getvalue())
+    assert exc_zip.value.code is ImportErrorCode.PATH_UNSAFE
+
+    # 3. Case-colliding member in file mapping
+    with pytest.raises(UpstreamImportError) as exc_map:
+        unpack({"task.toml": b'version = "1.0"\n', "environment/Run.sh": b"a", "environment/run.sh": b"b"})
+    assert exc_map.value.code is ImportErrorCode.PATH_UNSAFE
+
+
+def test_harbor_packed_tolerates_split_not_found_and_enforces_task_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fi.alk.envkit.importers.harbor as harbor_mod
+
+    class _SplitNotFoundCode:
+        value = "SPLIT_NOT_FOUND"
+
+    class SplitNotFoundFetcher(FixtureFetcher):
+        def read_rows(
+            self, ref: UpstreamRef, split: str, *, limit: int | None = None
+        ) -> Iterator[Mapping[str, Any]]:
+            if split not in self._rows_by_split:
+                raise UpstreamImportError(_SplitNotFoundCode(), f"Split {split!r} not found")  # type: ignore[arg-type]
+            return super().read_rows(ref, split, limit=limit)
+
+    ref = _make_ref(repo="Org/harbor-cap")
+    t_bytes = _make_tar_gz_bytes(_sample_harbor_task_files("base"))
+    fetcher = SplitNotFoundFetcher(
+        rows_by_split={
+            "train": [{"task_id": f"row-{i}", "task_tar": t_bytes} for i in range(6)],
+            "test": [{"task_id": "row-test-0", "task_tar": t_bytes}],
+        }
+    )
+    # Probe without split_counts -> probes ("train", "validation", "test"), tolerating SPLIT_NOT_FOUND on "validation"
+    monkeypatch.setattr(harbor_mod, "MAX_IMPORT_TASKS", 5)
+    res = HarborImporter().materialize(
+        ref,
+        tmp_path / "capped",
+        fetcher=fetcher,
+        probe=UpstreamProbe(ref=ref, card_license="MIT", columns=("task_id", "task_tar")),
+    )
+    total = res.manifest.splits.train + res.manifest.splits.test + (res.manifest.splits.validation or 0)
+    assert total == 5
+    assert any("truncated" in note.lower() for note in res.notes)
+
+

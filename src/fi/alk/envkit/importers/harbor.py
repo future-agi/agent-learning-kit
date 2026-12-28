@@ -24,12 +24,12 @@ from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Final
 
 import jsonschema
+import yaml
 
 from fi.alk import __version__ as ALK_VERSION
 from fi.alk.bench.runners._harbor_task import WITHHELD_DIRS as HARBOR_WITHHELD_DIRS
 from fi.alk.bench.runners._task_images import is_pinned_image_ref
 from fi.alk.envkit import files as env_files
-from fi.alk.envkit import licenses as env_licenses
 from fi.alk.envkit import manifest as env_manifest
 from fi.alk.envkit import refs as env_refs
 from fi.alk.envkit.certify import (
@@ -39,6 +39,7 @@ from fi.alk.envkit.certify import (
 )
 
 from . import register
+from ._rows import MAX_IMPORT_TASKS, allocate_split_budgets, is_split_not_found
 from .contracts import (
     OCI_DIGEST_RE,
     PIN_SCHEMA_ID,
@@ -53,12 +54,14 @@ from .contracts import (
     UpstreamProbe,
     UpstreamRef,
 )
+from .tiers import classify_tier, normalize_spdx, require_byo_license_ack
 
 __all__ = [
     "ANSWER_KEY",
     "BLOB_COLS",
     "ENV_HUB_REGISTRY_MIRROR_VAR",
     "MAX_FILE_BYTES",
+    "MAX_IMPORT_TASKS",
     "MAX_MEMBERS",
     "MAX_TOTAL_BYTES",
     "HarborImporter",
@@ -110,12 +113,38 @@ _HARBOR_TASKS_TOML_RE: Final[re.Pattern[str]] = re.compile(
 _SLUG_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 _TASK_ID_CLEAN_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
 _FROM_LINE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?P<prefix>\s*FROM\s+(?:--platform=\S+\s+)?)(?P<image>\S+)(?P<suffix>.*)$",
+    r"^(?P<prefix>\s*FROM\s+(?:--\S+\s+)*)(?P<image>\S+)(?P<suffix>.*)$",
     re.IGNORECASE,
 )
 _AS_STAGE_RE: Final[re.Pattern[str]] = re.compile(
     r"\s+AS\s+(?P<stage>[A-Za-z0-9._-]+)\b",
     re.IGNORECASE,
+)
+_DOCKER_INSTR_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?P<cmd>[A-Za-z]+)\b",
+)
+_COPY_FROM_FLAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?P<prefix>(?:^|\s)--from=)(?P<quote>[\"']?)(?P<image>[^\s\"'\\]+)(?P=quote)",
+    re.IGNORECASE,
+)
+_RUN_MOUNT_FLAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?P<prefix>(?:^|\s)--mount=)(?P<spec>[^\s\\]+)",
+    re.IGNORECASE,
+)
+_MOUNT_FROM_KV_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?P<sep>^|,)(?P<key>from=)(?P<quote>[\"']?)(?P<image>[^,\"'\s\\]+)(?P=quote)",
+    re.IGNORECASE,
+)
+_COMPOSE_FILENAMES: Final[frozenset[str]] = frozenset(
+    {
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+    }
+)
+_COMPOSE_IMAGE_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<prefix>\s*(?:-\s+)?image\s*:\s*)(?P<quote>[\"']?)(?P<image>[^#\"'\r\n]+?)(?P=quote)(?P<suffix>\s*(?:#.*)?)$"
 )
 
 _SKIPPED_REPO_DIRS: Final[frozenset[str]] = env_files.SKIPPED_DIR_NAMES
@@ -134,42 +163,6 @@ _NOTICE_FILENAMES: Final[tuple[str, ...]] = (
     "NOTICE.txt",
     "NOTICE.md",
     "UPSTREAM_NOTICE",
-)
-
-_SPDX_ALIASES: Final[dict[str, str]] = {
-    "apache-2.0": "Apache-2.0",
-    "apache2": "Apache-2.0",
-    "apache-2": "Apache-2.0",
-    "apache 2.0": "Apache-2.0",
-    "apache license 2.0": "Apache-2.0",
-    "mit": "MIT",
-    "mit license": "MIT",
-    "bsd-2-clause": "BSD-2-Clause",
-    "bsd 2-clause": "BSD-2-Clause",
-    "bsd-3-clause": "BSD-3-Clause",
-    "bsd 3-clause": "BSD-3-Clause",
-    "isc": "ISC",
-    "cc0-1.0": "CC0-1.0",
-    "cc0": "CC0-1.0",
-    "cc-by-4.0": "CC-BY-4.0",
-    "cc by 4.0": "CC-BY-4.0",
-    "cdla-permissive-2.0": "CDLA-Permissive-2.0",
-    "odc-by-1.0": "ODC-By-1.0",
-    "odc-by": "ODC-By-1.0",
-    "cc-by-sa-4.0": "CC-BY-SA-4.0",
-    "cc by-sa 4.0": "CC-BY-SA-4.0",
-    "odbl-1.0": "ODbL-1.0",
-    "odbl": "ODbL-1.0",
-    "licenseref-proprietary": "LicenseRef-Proprietary",
-    "cc-by-nc-4.0": "CC-BY-NC-4.0",
-    "cc by-nc 4.0": "CC-BY-NC-4.0",
-    "cc-by-nc-sa-4.0": "CC-BY-NC-SA-4.0",
-    "cc by-nc-sa 4.0": "CC-BY-NC-SA-4.0",
-    "cc-by-nd-4.0": "CC-BY-ND-4.0",
-    "cc by-nd 4.0": "CC-BY-ND-4.0",
-}
-_UNKNOWN_LICENSE_TOKENS: Final[frozenset[str]] = frozenset(
-    {"", "unknown", "other", "none", "null", "unspecified"}
 )
 
 _HARBOR_TEST_MARKERS: Final[tuple[str, ...]] = (
@@ -336,6 +329,7 @@ def _unpack_file_mapping(
             "Reduce the number of files in the task below 20,000.",
         )
     files: dict[str, bytes] = {}
+    seen_lower: set[str] = set()
     total_bytes = 0
     for raw_name, raw_val in mapping.items():
         if not isinstance(raw_name, str):
@@ -345,6 +339,14 @@ def _unpack_file_mapping(
                 "Use relative POSIX string paths as keys.",
             )
         rel = _validate_archive_path(raw_name)
+        rel_lower = rel.lower()
+        if rel_lower in seen_lower:
+            raise UpstreamImportError(
+                ImportErrorCode.PATH_UNSAFE,
+                f"Duplicate or case-colliding member path in Harbor file mapping: {rel!r}.",
+                "Remove duplicate or case-colliding entries from the upstream Harbor task.",
+            )
+        seen_lower.add(rel_lower)
         if isinstance(raw_val, (bytes, bytearray)):
             content = bytes(raw_val)
         elif isinstance(raw_val, str):
@@ -394,6 +396,7 @@ def unpack(
     else:
         data = _decode_blob_bytes(blob, max_total_bytes=max_total_bytes)
         files = {}
+        seen_lower: set[str] = set()
         total_bytes = 0
         if data[:2] == b"PK":
             try:
@@ -419,6 +422,14 @@ def unpack(
                                 _validate_archive_path(raw_dir, allow_dot=True)
                             continue
                         rel = _validate_archive_path(info.filename)
+                        rel_lower = rel.lower()
+                        if rel_lower in seen_lower:
+                            raise UpstreamImportError(
+                                ImportErrorCode.PATH_UNSAFE,
+                                f"Duplicate or case-colliding member path in Harbor zip archive: {rel!r}.",
+                                "Remove duplicate or case-colliding entries from the upstream Harbor task archive.",
+                            )
+                        seen_lower.add(rel_lower)
                         if info.file_size > max_file_bytes:
                             raise UpstreamImportError(
                                 ImportErrorCode.SIZE_LIMIT,
@@ -484,6 +495,14 @@ def unpack(
                                 "Include only regular files in the Harbor task archive.",
                             )
                         rel = _validate_archive_path(member.name)
+                        rel_lower = rel.lower()
+                        if rel_lower in seen_lower:
+                            raise UpstreamImportError(
+                                ImportErrorCode.PATH_UNSAFE,
+                                f"Duplicate or case-colliding member path in Harbor tar archive: {rel!r}.",
+                                "Remove duplicate or case-colliding entries from the upstream Harbor task archive.",
+                            )
+                        seen_lower.add(rel_lower)
                         if member.size < 0 or member.size > max_file_bytes:
                             raise UpstreamImportError(
                                 ImportErrorCode.SIZE_LIMIT,
@@ -763,55 +782,178 @@ def _pin_dockerfile(
     mirror: str,
     recorded_digests: dict[str, str],
 ) -> str:
-    """Validate and pin every external ``FROM`` line in a Dockerfile."""
+    """Validate and pin every external ``FROM``, ``COPY --from=``, and ``RUN --mount=...,from=`` image."""
     lines = dockerfile_text.splitlines()
     out: list[str] = []
     stages: set[str] = set()
+    current_cmd: str | None = None
+
+    def _replace_copy_from(m: re.Match[str]) -> str:
+        image = m.group("image").strip()
+        if image.lower() in stages or image.isdigit():
+            return m.group(0)
+        pinned_ref, repo_key, digest = _resolve_pinned_image(
+            image,
+            ref=ref,
+            task_id=task_id,
+            source_label=f"{source_label} (COPY --from)",
+            mirror=mirror,
+        )
+        _record_oci_digest(recorded_digests, repo_key, digest)
+        quote = m.group("quote")
+        return f"{m.group('prefix')}{quote}{pinned_ref}{quote}"
+
+    def _replace_mount_from(m: re.Match[str]) -> str:
+        image = m.group("image").strip()
+        if image.lower() in stages:
+            return m.group(0)
+        pinned_ref, repo_key, digest = _resolve_pinned_image(
+            image,
+            ref=ref,
+            task_id=task_id,
+            source_label=f"{source_label} (RUN --mount from)",
+            mirror=mirror,
+        )
+        _record_oci_digest(recorded_digests, repo_key, digest)
+        quote = m.group("quote")
+        return f"{m.group('sep')}{m.group('key')}{quote}{pinned_ref}{quote}"
+
+    def _replace_run_mount(m: re.Match[str]) -> str:
+        spec = _MOUNT_FROM_KV_RE.sub(_replace_mount_from, m.group("spec"))
+        return f"{m.group('prefix')}{spec}"
+
     for line in lines:
-        match = _FROM_LINE_RE.match(line)
-        if match is None:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
             out.append(line)
             continue
-        image = match.group("image").strip()
-        suffix = match.group("suffix")
-        stage_match = _AS_STAGE_RE.search(suffix)
-        if image.lower() == "scratch" or image.lower() in stages:
-            out.append(line)
+
+        if current_cmd is None:
+            instr_match = _DOCKER_INSTR_RE.match(line)
+            cmd = instr_match.group("cmd").upper() if instr_match else ""
         else:
-            pinned_ref, repo_key, digest = _resolve_pinned_image(
-                image,
-                ref=ref,
-                task_id=task_id,
-                source_label=source_label,
-                mirror=mirror,
-            )
-            _record_oci_digest(recorded_digests, repo_key, digest)
-            out.append(f"{match.group('prefix')}{pinned_ref}{suffix}")
-        if stage_match is not None:
-            stages.add(stage_match.group("stage").lower())
+            cmd = current_cmd
+
+        rewritten = line
+        if cmd == "FROM" and current_cmd is None:
+            match = _FROM_LINE_RE.match(line)
+            if match is not None:
+                image = match.group("image").strip()
+                suffix = match.group("suffix")
+                stage_match = _AS_STAGE_RE.search(suffix)
+                if image.lower() != "scratch" and image.lower() not in stages:
+                    pinned_ref, repo_key, digest = _resolve_pinned_image(
+                        image,
+                        ref=ref,
+                        task_id=task_id,
+                        source_label=source_label,
+                        mirror=mirror,
+                    )
+                    _record_oci_digest(recorded_digests, repo_key, digest)
+                    rewritten = f"{match.group('prefix')}{pinned_ref}{suffix}"
+                if stage_match is not None:
+                    stages.add(stage_match.group("stage").lower())
+        elif cmd == "COPY":
+            rewritten = _COPY_FROM_FLAG_RE.sub(_replace_copy_from, line)
+        elif cmd == "RUN":
+            rewritten = _RUN_MOUNT_FLAG_RE.sub(_replace_run_mount, line)
+
+        out.append(rewritten)
+        current_cmd = cmd if line.rstrip().endswith("\\") else None
+
     result = "\n".join(out)
     return result + ("\n" if dockerfile_text.endswith("\n") or result else "")
+
+
+def _iter_compose_services(doc: Any) -> list[dict[str, Any]]:
+    """Return mutable service mapping entries from a Docker Compose document."""
+    if not isinstance(doc, dict):
+        return []
+    services = doc.get("services")
+    if isinstance(services, dict):
+        return [svc for svc in services.values() if isinstance(svc, dict)]
+    # Compose v1 top-level services mapping fallback
+    return [val for val in doc.values() if isinstance(val, dict) and "image" in val]
+
+
+def _pin_compose_file(
+    compose_text: str,
+    *,
+    ref: UpstreamRef,
+    task_id: str,
+    source_label: str,
+    mirror: str,
+    recorded_digests: dict[str, str],
+) -> str:
+    """Validate and pin every ``image:`` entry in a Docker Compose YAML file."""
+    try:
+        doc = yaml.safe_load(compose_text)
+    except yaml.YAMLError as exc:
+        raise UpstreamImportError(
+            ImportErrorCode.FORMAT_UNRECOGNIZED,
+            f"Malformed compose YAML {source_label!r} in task {task_id!r}: {exc}",
+            "Fix YAML syntax in the upstream compose file.",
+        ) from exc
+
+    resolved_by_raw: dict[str, str] = {}
+    services = _iter_compose_services(doc)
+    for svc in services:
+        if "image" not in svc:
+            continue
+        raw_img = svc.get("image")
+        if not isinstance(raw_img, str) or not raw_img.strip():
+            raise UpstreamImportError(
+                ImportErrorCode.DIGEST_REQUIRED,
+                f"Compose file {source_label!r} in task {task_id!r} has empty or non-string 'image:' entry.",
+                "Pin every compose service image with '@sha256:<64hex>'.",
+            )
+        pinned_ref, repo_key, digest = _resolve_pinned_image(
+            raw_img,
+            ref=ref,
+            task_id=task_id,
+            source_label=source_label,
+            mirror=mirror,
+        )
+        _record_oci_digest(recorded_digests, repo_key, digest)
+        resolved_by_raw[raw_img.strip()] = pinned_ref
+        svc["image"] = pinned_ref
+
+    if not resolved_by_raw:
+        return compose_text
+
+    # Prefer formatting-preserving line rewrite; verify with YAML re-parse and fall back to safe_dump.
+    lines = compose_text.splitlines()
+    out: list[str] = []
+    for line in lines:
+        match = _COMPOSE_IMAGE_LINE_RE.match(line)
+        if match is not None:
+            raw_img = match.group("image").strip()
+            pinned = resolved_by_raw.get(raw_img)
+            if pinned is not None:
+                quote = match.group("quote")
+                out.append(f"{match.group('prefix')}{quote}{pinned}{quote}{match.group('suffix')}")
+                continue
+        out.append(line)
+    rewritten = "\n".join(out) + ("\n" if compose_text.endswith("\n") or out else "")
+
+    try:
+        reparsed = yaml.safe_load(rewritten)
+    except yaml.YAMLError:
+        reparsed = None
+
+    all_pinned = reparsed is not None and all(
+        isinstance(svc.get("image"), str) and is_pinned_image_ref(svc["image"])
+        for svc in _iter_compose_services(reparsed)
+        if "image" in svc
+    )
+    if all_pinned:
+        return rewritten
+    return yaml.safe_dump(doc, sort_keys=False)
 
 
 # ---------------------------------------------------------------------------
 # License normalization & tier classification
 # ---------------------------------------------------------------------------
-
-
-def _normalize_spdx(raw: str | None) -> str | None:
-    if raw is None:
-        return None
-    cleaned = raw.strip()
-    if cleaned.lower().startswith("license:"):
-        cleaned = cleaned.split(":", 1)[1].strip()
-    if cleaned.lower() in _UNKNOWN_LICENSE_TOKENS:
-        return None
-    if cleaned in env_licenses.LICENSE_TABLE:
-        return cleaned
-    lowered = re.sub(r"\s+", " ", cleaned.lower())
-    if lowered in _SPDX_ALIASES:
-        return _SPDX_ALIASES[lowered]
-    return cleaned
 
 
 def _detect_spdx_from_license_text(text: str | None) -> str | None:
@@ -851,50 +993,43 @@ def _resolve_license_and_tier(
     repo_license_text: str | None,
     license_ack: str | None,
 ) -> tuple[str, StorageTier]:
-    raw_spdx: str | None = None
+    del ref
+    raw_candidates: list[str | None] = []
     if probe is not None:
-        raw_spdx = _normalize_spdx(probe.card_license)
-        if raw_spdx is None:
-            for tag in probe.tags:
-                if tag.lower().startswith("license:"):
-                    raw_spdx = _normalize_spdx(tag)
-                    if raw_spdx is not None:
-                        break
-    if raw_spdx is None:
-        raw_spdx = _detect_spdx_from_license_text(repo_license_text)
-    if raw_spdx is None:
-        raise UpstreamImportError(
-            ImportErrorCode.LICENSE_UNKNOWN,
-            f"Could not determine an SPDX license for upstream repository {ref.repo!r}.",
-            "Specify a valid license on the upstream dataset card or include a recognized LICENSE file.",
-        )
+        raw_candidates.append(probe.card_license)
+        for tag in probe.tags:
+            if tag.lower().startswith("license:"):
+                raw_candidates.append(tag)
+    raw_candidates.append(_detect_spdx_from_license_text(repo_license_text))
 
-    decision = env_licenses.evaluate_licenses(raw_spdx, (raw_spdx,))
-    if decision.hosting is env_licenses.HostingPolicy.REFUSED:
-        raise UpstreamImportError(
-            ImportErrorCode.LICENSE_REFUSED,
-            f"Upstream license {raw_spdx!r} is refused by Future AGI hosting policy.",
-            "Only allowlisted permissive, share-alike, or BYO-acknowledged licenses can be imported.",
-        )
+    resolved_spdx: str | None = None
+    for candidate in raw_candidates:
+        if candidate is None:
+            continue
+        try:
+            resolved_spdx = normalize_spdx(candidate)
+            break
+        except UpstreamImportError as exc:
+            if exc.code is ImportErrorCode.LICENSE_UNKNOWN:
+                continue
+            raise
 
-    if decision.hosting in (
-        env_licenses.HostingPolicy.BYO_ONLY,
-        env_licenses.HostingPolicy.PRIVATE,
-    ):
-        if license_ack != raw_spdx:
-            raise UpstreamImportError(
-                ImportErrorCode.LICENSE_ACK_REQUIRED,
-                f"Upstream license {raw_spdx!r} is Tier 3 (BYO-only) and requires explicit acknowledgement.",
-                f"Re-run with license_ack={raw_spdx!r} (--license-ack {raw_spdx}).",
-            )
-        return raw_spdx, StorageTier.BYO
+    if resolved_spdx is None:
+        resolved_spdx = normalize_spdx(None)
 
     featured_tags = {"featured", "futureagi:featured", "tier:1"}
     is_featured = probe is not None and any(
         tag.lower() in featured_tags for tag in probe.tags
     )
-    tier = StorageTier.FEATURED if is_featured else StorageTier.LONG_TAIL
-    return raw_spdx, tier
+    tier, _decision = classify_tier(
+        resolved_spdx,
+        (resolved_spdx,),
+        featured=is_featured,
+        gated=bool(probe and probe.gated),
+        private=bool(probe and probe.private),
+    )
+    require_byo_license_ack(tier, resolved_spdx, license_ack)
+    return resolved_spdx, tier
 
 
 # ---------------------------------------------------------------------------
@@ -1048,12 +1183,14 @@ def _load_file_tree_tasks(
     fetcher: Fetcher,
     file_entries: Sequence[tuple[str, int]],
     task_roots: Sequence[str],
-) -> list[_RawHarborTask]:
+) -> tuple[list[_RawHarborTask], bool]:
     available_sizes = dict(file_entries)
+    truncated = len(task_roots) > MAX_IMPORT_TASKS
+    selected_roots = list(task_roots[:MAX_IMPORT_TASKS])
 
     # Check if an upstream splits.json sits next to the task directories.
     upstream_splits: dict[str, str] = {}
-    parent_dirs = {posixpath.dirname(root) for root in task_roots}
+    parent_dirs = {posixpath.dirname(root) for root in selected_roots}
     for parent in sorted(parent_dirs):
         splits_rel = f"{parent}/splits.json" if parent else "splits.json"
         if splits_rel in available_sizes and available_sizes[splits_rel] <= MAX_FILE_BYTES:
@@ -1076,11 +1213,12 @@ def _load_file_tree_tasks(
     used_ids: set[str] = set()
     tasks: list[_RawHarborTask] = []
 
-    for idx, task_root in enumerate(task_roots):
+    for idx, task_root in enumerate(selected_roots):
         prefix = task_root + "/"
         raw_id = posixpath.basename(task_root)
         task_id = _sanitize_task_id(raw_id, used_ids, idx)
         task_files: dict[str, bytes] = {}
+        seen_lower: set[str] = set()
         for repo_path, reported_size in sorted(file_entries):
             if not repo_path.startswith(prefix):
                 continue
@@ -1088,6 +1226,14 @@ def _load_file_tree_tasks(
             if not rel or _is_skipped_repo_path(rel):
                 continue
             clean_rel = _validate_archive_path(rel)
+            clean_lower = clean_rel.lower()
+            if clean_lower in seen_lower:
+                raise UpstreamImportError(
+                    ImportErrorCode.PATH_UNSAFE,
+                    f"Duplicate or case-colliding file path {clean_rel!r} in Harbor task {task_id!r}.",
+                    "Remove duplicate or case-colliding files from the upstream Harbor task.",
+                )
+            seen_lower.add(clean_lower)
             total_members += 1
             if total_members > MAX_MEMBERS:
                 raise UpstreamImportError(
@@ -1125,37 +1271,63 @@ def _load_file_tree_tasks(
                 explicit_split=explicit_split,
             )
         )
-    return tasks
+    return tasks, truncated
 
 
 def _load_packed_row_tasks(
     ref: UpstreamRef,
     fetcher: Fetcher,
     probe: UpstreamProbe | None,
-) -> tuple[list[_RawHarborTask], bool]:
-    if probe is not None and probe.split_counts:
+) -> tuple[list[_RawHarborTask], bool, bool]:
+    probing_defaults = probe is None or not probe.split_counts
+    if not probing_defaults:
+        assert probe is not None
         splits_to_read = list(probe.split_counts.keys())
+        split_budgets = allocate_split_budgets(probe.split_counts, max_tasks=MAX_IMPORT_TASKS)
     else:
         splits_to_read = list(_DEFAULT_ROW_SPLITS)
+        split_budgets = {}
 
     total_members = 0
     total_bytes = 0
     used_ids: set[str] = set()
     tasks: list[_RawHarborTask] = []
     seen_valid_row_splits: set[str] = set()
+    truncated = False
 
     for split_name in splits_to_read:
+        remaining = MAX_IMPORT_TASKS - len(tasks)
+        split_cap = min(remaining, split_budgets[split_name]) if split_name in split_budgets else remaining
+        if split_cap <= 0:
+            if not truncated:
+                try:
+                    if next(iter(fetcher.read_rows(ref, split_name, limit=1)), None) is not None:
+                        truncated = True
+                except (KeyError, LookupError, FileNotFoundError):
+                    pass
+                except UpstreamImportError as exc:
+                    if not (is_split_not_found(exc) or (probing_defaults and exc.code is ImportErrorCode.UPSTREAM_GONE)):
+                        raise
+            continue
+
         try:
-            rows = list(fetcher.read_rows(ref, split_name))
+            row_iter = iter(fetcher.read_rows(ref, split_name, limit=split_cap + 1))
+            rows: list[Mapping[str, Any]] = []
+            for row in row_iter:
+                if len(rows) >= split_cap:
+                    truncated = True
+                    break
+                rows.append(row)
         except (KeyError, LookupError, FileNotFoundError):
-            if probe is not None and probe.split_counts:
+            if not probing_defaults:
                 raise
             continue
         except UpstreamImportError as exc:
-            if (
-                exc.code is ImportErrorCode.UPSTREAM_GONE
-                and (probe is None or not probe.split_counts)
-            ):
+            if is_split_not_found(exc):
+                if not probing_defaults:
+                    raise
+                continue
+            if exc.code is ImportErrorCode.UPSTREAM_GONE and probing_defaults:
                 continue
             raise
         norm_split_name = _normalize_split_name(split_name)
@@ -1208,7 +1380,7 @@ def _load_packed_row_tasks(
             )
 
     preserve_row_splits = len(seen_valid_row_splits) >= 2
-    return tasks, preserve_row_splits
+    return tasks, preserve_row_splits, truncated
 
 
 def _extract_toml_split(toml_bytes: bytes | None) -> str | None:
@@ -1643,10 +1815,14 @@ class HarborImporter:
             ref.subpath,
         )
         if task_roots:
-            raw_tasks = _load_file_tree_tasks(ref, fetcher, validated_file_entries, task_roots)
+            raw_tasks, truncated = _load_file_tree_tasks(
+                ref, fetcher, validated_file_entries, task_roots
+            )
             preserve_row_splits = False
         else:
-            raw_tasks, preserve_row_splits = _load_packed_row_tasks(ref, fetcher, probe)
+            raw_tasks, preserve_row_splits, truncated = _load_packed_row_tasks(
+                ref, fetcher, probe
+            )
 
         if not raw_tasks:
             raise UpstreamImportError(
@@ -1751,7 +1927,9 @@ class HarborImporter:
                             f"Withheld directory path {rel!r} is not allowed under environment/ in task {task_id!r}.",
                             "Place tests/, solution/, verifier/, and steps/ at the task root, not under environment/.",
                         )
-                    if parts[-1] == "Dockerfile" or parts[-1].startswith("Dockerfile."):
+                if parts and parts[0].lower() not in HARBOR_WITHHELD_DIRS:
+                    basename_lower = parts[-1].lower()
+                    if basename_lower.startswith(("dockerfile", "containerfile")):
                         pinned_df = _pin_dockerfile(
                             content.decode("utf-8", errors="replace"),
                             ref=ref,
@@ -1761,6 +1939,16 @@ class HarborImporter:
                             recorded_digests=recorded_digests,
                         )
                         content = pinned_df.encode("utf-8")
+                    elif basename_lower in _COMPOSE_FILENAMES:
+                        pinned_compose = _pin_compose_file(
+                            content.decode("utf-8", errors="replace"),
+                            ref=ref,
+                            task_id=task_id,
+                            source_label=rel,
+                            mirror=mirror,
+                            recorded_digests=recorded_digests,
+                        )
+                        content = pinned_compose.encode("utf-8")
                 task_files[rel] = content
 
             materialized_tasks.append(
@@ -1773,6 +1961,12 @@ class HarborImporter:
 
         withheld_globs = ["tasks/*/steps/**"] if has_steps_files else []
         certifiable, cert_notes = _evaluate_certifiable(materialized_tasks)
+        all_notes: list[str] = list(cert_notes)
+        if truncated:
+            all_notes.append(
+                f"Upstream dataset truncated to {MAX_IMPORT_TASKS} tasks to satisfy "
+                f"ALK certification limit (MAX_PACKAGE_TASKS={MAX_IMPORT_TASKS})."
+            )
 
         manifest_toml = _render_manifest_toml(
             ref=ref,
@@ -1809,7 +2003,7 @@ class HarborImporter:
             pin=pin_payload,
             certifiable=certifiable,
             tier=tier,
-            notes=cert_notes,
+            notes=tuple(all_notes),
         )
 
 

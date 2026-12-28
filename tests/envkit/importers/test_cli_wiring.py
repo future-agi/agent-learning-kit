@@ -94,3 +94,56 @@ def test_cli_main_exposes_import_and_fetch_and_rejects_floating_ref(
     with pytest.raises(SystemExit) as exc_info:
         envkit_cli.main(["fetch", "--help"])
     assert exc_info.value.code == 0
+
+
+def test_detect_ecosystem_breaks_ties_deterministically_by_specificity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FixedScoreImporter:
+        def __init__(self, ecosystem: Ecosystem, score: float) -> None:
+            self.ecosystem = ecosystem
+            self._score = score
+
+        def detect(self, probe: UpstreamProbe) -> float:
+            return self._score
+
+    probe = UpstreamProbe(
+        ref=UpstreamRef(Ecosystem.HARBOR, SourceKind.HF_DATASET, "org/tie", VALID_SHA),
+    )
+
+    # Reverse specificity insertion order: VERIFIERS -> SKYRL_VERL -> NEMO_GYM -> HARBOR -> MIMO.
+    reverse_order = [
+        Ecosystem.VERIFIERS,
+        Ecosystem.SKYRL_VERL,
+        Ecosystem.NEMO_GYM,
+        Ecosystem.HARBOR,
+        Ecosystem.MIMO,
+    ]
+    expected_priority = [
+        Ecosystem.MIMO,
+        Ecosystem.HARBOR,
+        Ecosystem.NEMO_GYM,
+        Ecosystem.SKYRL_VERL,
+        Ecosystem.VERIFIERS,
+    ]
+
+    # Drop highest-priority ecosystem one at a time; tie-breaker must strictly follow rank.
+    remaining = list(reverse_order)
+    for expected_winner in expected_priority:
+        fake_registry = {eco: _FixedScoreImporter(eco, 0.85) for eco in remaining}
+        monkeypatch.setattr(importers, "load_builtin_importers", lambda reg=fake_registry: reg)
+        detected = importers.detect_ecosystem(probe)
+        assert detected == (expected_winner, 0.85)
+        remaining.remove(expected_winner)
+
+    # A strictly higher score still beats a higher specificity rank.
+    fake_registry_score_wins = {
+        Ecosystem.MIMO: _FixedScoreImporter(Ecosystem.MIMO, 0.80),
+        Ecosystem.VERIFIERS: _FixedScoreImporter(Ecosystem.VERIFIERS, 0.90),
+    }
+    monkeypatch.setattr(
+        importers,
+        "load_builtin_importers",
+        lambda: fake_registry_score_wins,
+    )
+    assert importers.detect_ecosystem(probe) == (Ecosystem.VERIFIERS, 0.90)

@@ -58,20 +58,29 @@ MAX_REDIRECTS: Final[int] = 5
 DEFAULT_TIMEOUT_SECONDS: Final[float] = 30.0
 MIRROR_ENV_VAR: Final[str] = "ENV_HUB_REGISTRY_MIRROR"
 
-ALLOWED_EXACT_HOSTS: Final[frozenset[str]] = frozenset(
+_HF_EXACT_HOSTS: Final[frozenset[str]] = frozenset(
     {
         "huggingface.co",
         "cdn-lfs.huggingface.co",
         "cdn-lfs-us-1.huggingface.co",
         "cdn-lfs-eu-1.huggingface.co",
+    }
+)
+_HF_SUFFIX_HOSTS: Final[tuple[str, ...]] = (".hf.co",)
+
+_GITHUB_EXACT_HOSTS: Final[frozenset[str]] = frozenset(
+    {
         "github.com",
         "api.github.com",
         "raw.githubusercontent.com",
         "codeload.github.com",
         "objects.githubusercontent.com",
+        "media.githubusercontent.com",
     }
 )
-ALLOWED_SUFFIX_HOSTS: Final[tuple[str, ...]] = (".hf.co",)
+
+ALLOWED_EXACT_HOSTS: Final[frozenset[str]] = _HF_EXACT_HOSTS | _GITHUB_EXACT_HOSTS
+ALLOWED_SUFFIX_HOSTS: Final[tuple[str, ...]] = _HF_SUFFIX_HOSTS
 
 _TOKEN_ENV_VARS: Final[tuple[str, ...]] = (
     "ALK_UPSTREAM_TOKEN",
@@ -131,22 +140,80 @@ def redact_text(
     return cleaned
 
 
+def _is_hf_host(hostname: str) -> bool:
+    normalized = hostname.rstrip(".").lower()
+    if not normalized:
+        return False
+    if normalized in _HF_EXACT_HOSTS:
+        return True
+    return any(
+        normalized.endswith(suffix) and len(normalized) > len(suffix)
+        for suffix in _HF_SUFFIX_HOSTS
+    )
+
+
+def _is_github_host(hostname: str) -> bool:
+    normalized = hostname.rstrip(".").lower()
+    return bool(normalized) and normalized in _GITHUB_EXACT_HOSTS
+
+
+def _host_matches_provider(hostname: str, source_kind: SourceKind | None) -> bool:
+    if source_kind in (SourceKind.HF_DATASET, SourceKind.HF_SPACE):
+        return _is_hf_host(hostname)
+    if source_kind is SourceKind.GITHUB:
+        return _is_github_host(hostname)
+    return False
+
+
 def resolve_upstream_token(
     source_kind: SourceKind | None = None,
     *,
     token: str | None = None,
     environ: Mapping[str, str] | None = None,
+    hostname: str | None = None,
 ) -> str | None:
-    """Resolve an upstream bearer token from explicit param or env vars without logging it."""
+    """Resolve an upstream bearer token strictly bound to provider and host.
+
+    - ``HF_TOKEN`` is only sent to Hugging Face hosts (``huggingface.co``, ``*.hf.co``, ``cdn-lfs*.huggingface.co``).
+    - ``GITHUB_TOKEN`` is only sent to GitHub hosts (``github.com``, ``api.github.com``,
+      ``raw.githubusercontent.com``, ``codeload.github.com``, ``objects.githubusercontent.com``,
+      ``media.githubusercontent.com``).
+    - ``ALK_UPSTREAM_TOKEN`` is only sent to hosts matching the requested ``source_kind``.
+    """
     env = os.environ if environ is None else environ
-    raw: str | None = token
-    if raw is None or not raw:
-        if source_kind in (SourceKind.HF_DATASET, SourceKind.HF_SPACE):
+    norm_host = hostname.rstrip(".").lower() if hostname else None
+
+    raw: str | None = None
+    if token is not None and token != "":
+        if norm_host is None:
+            raw = token
+        elif source_kind is not None:
+            raw = token if _host_matches_provider(norm_host, source_kind) else None
+        else:
+            raw = token if (_is_hf_host(norm_host) or _is_github_host(norm_host)) else None
+    else:
+        if norm_host is not None:
+            if source_kind in (SourceKind.HF_DATASET, SourceKind.HF_SPACE):
+                var_order: tuple[str, ...] = (
+                    ("ALK_UPSTREAM_TOKEN", "HF_TOKEN") if _is_hf_host(norm_host) else ()
+                )
+            elif source_kind is SourceKind.GITHUB:
+                var_order = (
+                    ("ALK_UPSTREAM_TOKEN", "GITHUB_TOKEN") if _is_github_host(norm_host) else ()
+                )
+            elif _is_hf_host(norm_host):
+                var_order = ("HF_TOKEN",)
+            elif _is_github_host(norm_host):
+                var_order = ("GITHUB_TOKEN",)
+            else:
+                var_order = ()
+        elif source_kind in (SourceKind.HF_DATASET, SourceKind.HF_SPACE):
             var_order = ("ALK_UPSTREAM_TOKEN", "HF_TOKEN")
         elif source_kind is SourceKind.GITHUB:
             var_order = ("ALK_UPSTREAM_TOKEN", "GITHUB_TOKEN")
         else:
-            var_order = ("ALK_UPSTREAM_TOKEN", "HF_TOKEN", "GITHUB_TOKEN")
+            var_order = ()
+
         for var_name in var_order:
             candidate = env.get(var_name)
             if candidate:
@@ -494,19 +561,20 @@ class HttpFetcher:
         extra_headers: Mapping[str, str] | None = None,
         count_toward_total: bool = True,
     ) -> tuple[bytes, httpx.Headers]:
-        active_token = resolve_upstream_token(
-            source_kind,
-            token=self._explicit_token,
-            environ=self._environ,
-        )
         effective_max = self.max_file_bytes if max_bytes is None else min(max_bytes, self.max_file_bytes)
 
         current_url, initial_host = validate_fetch_url(
             url,
             extra_allowed_hosts=self._extra_allowed_hosts,
             dns_resolver=self._dns_resolver,
-            secrets_to_redact=self._secrets(active_token),
+            secrets_to_redact=self._secrets(),
             environ=self._environ,
+        )
+        active_token = resolve_upstream_token(
+            source_kind,
+            token=self._explicit_token,
+            environ=self._environ,
+            hostname=initial_host,
         )
 
         redirects = 0
@@ -866,8 +934,9 @@ class HttpFetcher:
         split: str,
     ) -> list[str]:
         split_lower = split.lower()
+        shard_re = re.compile(rf"^{re.escape(split_lower)}-\d+(?:[-_.].*)?\Z")
         exact: list[str] = []
-        prefixed: list[str] = []
+        sharded: list[str] = []
         for path, _size in files:
             lower = path.lower()
             if not lower.endswith((".jsonl", ".ndjson", ".json", ".parquet")):
@@ -877,9 +946,9 @@ class HttpFetcher:
             parts = posix.parts
             if stem == split_lower or split_lower in parts[:-1]:
                 exact.append(path)
-            elif stem.startswith(f"{split_lower}-") or stem.startswith(f"{split_lower}_"):
-                prefixed.append(path)
-        return sorted(exact) if exact else sorted(prefixed)
+            elif shard_re.fullmatch(stem):
+                sharded.append(path)
+        return sorted(exact) if exact else sorted(sharded)
 
     def read_rows(
         self,
@@ -903,7 +972,7 @@ class HttpFetcher:
         split_files = self._select_split_files(files, split)
         if not split_files:
             raise UpstreamImportError(
-                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                ImportErrorCode.SPLIT_NOT_FOUND,
                 f"No JSONL/JSON/Parquet data files found for split {split!r} in {ref.canonical_ref}.",
                 "Check the repository layout or split name.",
                 exit_code=2,
@@ -914,11 +983,28 @@ class HttpFetcher:
             raw = self.read_bytes(ref, rel_path)
             lower = rel_path.lower()
             if lower.endswith((".jsonl", ".ndjson")):
-                for line in raw.decode("utf-8").splitlines():
+                try:
+                    decoded_text = raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise UpstreamImportError(
+                        ImportErrorCode.FORMAT_UNRECOGNIZED,
+                        f"Invalid UTF-8 encoding in {rel_path!r}: {exc}",
+                        "Verify the upstream JSONL split is valid UTF-8.",
+                        exit_code=2,
+                    ) from None
+                for line_no, line in enumerate(decoded_text.splitlines(), start=1):
                     stripped = line.strip()
                     if not stripped:
                         continue
-                    row = json.loads(stripped)
+                    try:
+                        row = json.loads(stripped)
+                    except json.JSONDecodeError as exc:
+                        raise UpstreamImportError(
+                            ImportErrorCode.FORMAT_UNRECOGNIZED,
+                            f"Invalid JSON on line {line_no} of {rel_path!r}: {exc}",
+                            "Verify the upstream JSONL split format.",
+                            exit_code=2,
+                        ) from None
                     if not isinstance(row, Mapping):
                         raise UpstreamImportError(
                             ImportErrorCode.FORMAT_UNRECOGNIZED,
@@ -931,7 +1017,15 @@ class HttpFetcher:
                     if limit is not None and yielded >= limit:
                         return
             elif lower.endswith(".json"):
-                parsed = json.loads(raw.decode("utf-8"))
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise UpstreamImportError(
+                        ImportErrorCode.FORMAT_UNRECOGNIZED,
+                        f"Invalid UTF-8/JSON in {rel_path!r}: {exc}",
+                        "Verify the upstream JSON split format.",
+                        exit_code=2,
+                    ) from None
                 rows_list = parsed if isinstance(parsed, list) else [parsed]
                 for row in rows_list:
                     if not isinstance(row, Mapping):
@@ -955,13 +1049,25 @@ class HttpFetcher:
                         "Install pyarrow (e.g. 'pip install agent-learning-kit[corpora]') and retry.",
                         exit_code=2,
                     ) from exc
-                table = pq.read_table(io.BytesIO(raw))
-                for row in table.to_pylist():
-                    if isinstance(row, Mapping):
-                        yield row
-                        yielded += 1
-                        if limit is not None and yielded >= limit:
-                            return
+                batch_size = min(limit, 512) if limit is not None else 512
+                try:
+                    parquet_file = pq.ParquetFile(io.BytesIO(raw))
+                    for batch in parquet_file.iter_batches(batch_size=batch_size):
+                        for row in batch.to_pylist():
+                            if isinstance(row, Mapping):
+                                yield row
+                                yielded += 1
+                                if limit is not None and yielded >= limit:
+                                    return
+                except UpstreamImportError:
+                    raise
+                except Exception as exc:
+                    raise UpstreamImportError(
+                        ImportErrorCode.FORMAT_UNRECOGNIZED,
+                        self._redact(f"Invalid Parquet split file {rel_path!r}: {exc}"),
+                        "Verify the upstream Parquet split format.",
+                        exit_code=2,
+                    ) from None
 
 
 def resolve_floating_ref(
@@ -1070,6 +1176,52 @@ def _extract_hf_dataset_info(
     return tuple(columns), split_counts
 
 
+def _probe_columns_fallback(
+    ref: UpstreamRef,
+    fetcher: HttpFetcher,
+    file_paths: Sequence[str],
+    split_counts: Mapping[str, int],
+) -> tuple[str, ...]:
+    """Infer column names when ``cardData.dataset_info.features`` is absent."""
+    has_data_file = any(
+        path.lower().endswith((".jsonl", ".ndjson", ".json", ".parquet"))
+        for path in file_paths
+    )
+    if not has_data_file:
+        return ()
+
+    candidate_splits: list[str] = ["train", "test", "validation"]
+    for split_name in split_counts:
+        if split_name not in candidate_splits and _SPLIT_TOKEN_RE.fullmatch(split_name):
+            candidate_splits.append(split_name)
+
+    for split_name in candidate_splits:
+        try:
+            first_row = next(iter(fetcher.read_rows(ref, split_name, limit=1)), None)
+        except UpstreamImportError:
+            continue
+        if isinstance(first_row, Mapping) and first_row:
+            return tuple(str(key) for key in first_row.keys())
+
+    parquet_files = [path for path in file_paths if path.lower().endswith(".parquet")]
+    if parquet_files:
+        try:
+            import pyarrow.parquet as pq
+        except ImportError:
+            return ()
+        for rel_path in parquet_files:
+            try:
+                raw = fetcher.read_bytes(ref, rel_path)
+                parquet_file = pq.ParquetFile(io.BytesIO(raw))
+                schema = getattr(parquet_file, "schema_arrow", None) or parquet_file.schema
+                names = tuple(str(name) for name in schema.names)
+                if names:
+                    return names
+            except Exception:
+                continue
+    return ()
+
+
 def probe_upstream(
     ref: UpstreamRef,
     *,
@@ -1126,6 +1278,9 @@ def probe_upstream(
 
         files = active_fetcher.list_files(ref)
         file_paths = tuple(path for path, _size in files)
+
+        if not columns:
+            columns = _probe_columns_fallback(ref, active_fetcher, file_paths, split_counts)
 
         readme_excerpt = ""
         readme_candidate = next(

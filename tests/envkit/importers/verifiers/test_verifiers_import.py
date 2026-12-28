@@ -202,13 +202,15 @@ def test_verifiers_registration_and_detection() -> None:
     probe_known = UpstreamProbe(ref=ref_known, card_license="Apache-2.0")
     assert importer.detect(probe_known) == 0.95
 
+    # Blanket primeintellect/ repo-prefix without verifiers tag must NOT match
     ref_prime = UpstreamRef(
         ecosystem=Ecosystem.VERIFIERS,
         source_kind=SourceKind.HF_DATASET,
         repo="PrimeIntellect/new-future-env",
         revision=VALID_SHA,
     )
-    assert importer.detect(UpstreamProbe(ref=ref_prime)) == 0.95
+    assert importer.detect(UpstreamProbe(ref=ref_prime)) == 0.0
+    assert importer.detect(UpstreamProbe(ref=ref_prime, tags=("verifiers",))) == 0.95
 
     ref_other = UpstreamRef(
         ecosystem=Ecosystem.VERIFIERS,
@@ -603,4 +605,147 @@ def test_verifiers_qa_passes_full_envkit_certification(
     assert cert.status is CertificationStatus.CERTIFIED, [
         (chk.id.value, chk.status.value, chk.code, chk.detail) for chk in cert.checks
     ]
+
+
+def test_verifiers_swe_exact_image_repo_digest_matching(tmp_path: Path) -> None:
+    # Single ref.oci_digests entry MUST NOT be silently applied to missing or unrelated image repo
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.VERIFIERS,
+        source_kind=SourceKind.HF_DATASET,
+        repo="PrimeIntellect/R2E-Gym-Subset-Verified",
+        revision=VALID_SHA,
+        oci_digests={"ghcr.io/r2e-gym/django": VALID_DIGEST_2},
+    )
+    importer = get_importer(Ecosystem.VERIFIERS)
+
+    # 1. Missing image column -> DIGEST_REQUIRED (no silent fallback to the 1 oci_digests entry)
+    probe_no_img = UpstreamProbe(
+        ref=ref,
+        card_license="MIT",
+        columns=("instance_id", "problem_statement", "patch"),
+        split_counts={"train": 1},
+    )
+    fetcher_no_img = FakeRowFetcher(
+        {
+            "train": [
+                {
+                    "instance_id": "no-img-1",
+                    "problem_statement": "Fix parser crash.",
+                    "patch": "diff --git a/p.py b/p.py\n+pass\n",
+                }
+            ]
+        }
+    )
+    with pytest.raises(UpstreamImportError) as exc_no_img:
+        importer.materialize(ref, tmp_path / "no_img", fetcher=fetcher_no_img, probe=probe_no_img)
+    assert exc_no_img.value.code is ImportErrorCode.DIGEST_REQUIRED
+
+    # 2. Unrelated image repo -> DIGEST_REQUIRED
+    probe_other_img = UpstreamProbe(
+        ref=ref,
+        card_license="MIT",
+        columns=("instance_id", "problem_statement", "docker_image", "patch"),
+        split_counts={"train": 1},
+    )
+    fetcher_other_img = FakeRowFetcher(
+        {
+            "train": [
+                {
+                    "instance_id": "other-img-1",
+                    "problem_statement": "Fix sympy crash.",
+                    "docker_image": "ghcr.io/r2e-gym/sympy:latest",
+                    "patch": "diff --git a/s.py b/s.py\n+pass\n",
+                }
+            ]
+        }
+    )
+    with pytest.raises(UpstreamImportError) as exc_other:
+        importer.materialize(ref, tmp_path / "other_img", fetcher=fetcher_other_img, probe=probe_other_img)
+    assert exc_other.value.code is ImportErrorCode.DIGEST_REQUIRED
+
+
+def test_verifiers_probes_train_val_test_with_split_not_found_and_gated_tier3(tmp_path: Path) -> None:
+    class _SplitNotFoundCode:
+        value = "SPLIT_NOT_FOUND"
+
+    class StrictSplitFetcher(FakeRowFetcher):
+        def read_rows(
+            self, ref: UpstreamRef, split: str, *, limit: int | None = None
+        ) -> Iterator[Mapping[str, Any]]:
+            if split not in self._splits:
+                raise UpstreamImportError(_SplitNotFoundCode(), f"Split {split!r} missing")  # type: ignore[arg-type]
+            return super().read_rows(ref, split, limit=limit)
+
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.VERIFIERS,
+        source_kind=SourceKind.HF_DATASET,
+        repo="community/vf-probing",
+        revision=VALID_SHA,
+    )
+    fetcher = StrictSplitFetcher(
+        {
+            "train": [{"id": "1", "question": "2+2?", "answer": "4"}],
+            "test": [{"id": "2", "question": "3+3?", "answer": "6"}],
+        }
+    )
+    importer = get_importer(Ecosystem.VERIFIERS)
+
+    # Empty split_counts -> probes ("train", "validation", "test"), tolerates SPLIT_NOT_FOUND on "validation", keeps "test"!
+    probe_unsplit = UpstreamProbe(ref=ref, card_license="MIT", tags=("library:verifiers",))
+    res = importer.materialize(ref, tmp_path / "probed", fetcher=fetcher, probe=probe_unsplit)
+    assert res.manifest.splits.train == 1
+    assert res.manifest.splits.test == 1
+
+    # Gated dataset -> Tier 3 BYO requiring exact --accept-license
+    probe_gated = UpstreamProbe(
+        ref=ref,
+        card_license="mit",
+        tags=("library:verifiers",),
+        gated=True,
+    )
+    with pytest.raises(UpstreamImportError) as exc_gated:
+        importer.materialize(ref, tmp_path / "gated_fail", fetcher=fetcher, probe=probe_gated)
+    assert exc_gated.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+    assert "--accept-license" in exc_gated.value.next_step
+    assert "--license-ack" not in exc_gated.value.next_step
+
+    res_gated = importer.materialize(
+        ref,
+        tmp_path / "gated_ok",
+        fetcher=fetcher,
+        probe=probe_gated,
+        license_ack="MIT",
+    )
+    assert res_gated.tier is StorageTier.BYO
+    assert res_gated.pin["tier"] == 3
+
+
+def test_verifiers_caps_at_5000_tasks_with_truncation_note(tmp_path: Path) -> None:
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.VERIFIERS,
+        source_kind=SourceKind.HF_DATASET,
+        repo="community/vf-large-5005",
+        revision=VALID_SHA,
+    )
+    fetcher = FakeRowFetcher(
+        {
+            "train": [
+                {"id": f"q-{i}", "question": f"What is {i} + 1?", "answer": str(i + 1)}
+                for i in range(5_005)
+            ]
+        }
+    )
+    probe = UpstreamProbe(
+        ref=ref,
+        card_license="Apache-2.0",
+        tags=("library:verifiers",),
+        split_counts={"train": 5_005},
+    )
+    res = get_importer(Ecosystem.VERIFIERS).materialize(
+        ref, tmp_path / "vf_5000", fetcher=fetcher, probe=probe
+    )
+    assert res.manifest.splits.train == 5_000
+    assert res.manifest.splits.test == 0
+    assert any("truncated" in note.lower() and "5000" in note for note in res.notes)
+
 

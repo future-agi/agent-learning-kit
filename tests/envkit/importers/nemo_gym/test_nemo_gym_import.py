@@ -682,15 +682,17 @@ def test_refused_and_unknown_licenses_fail_closed(tmp_path: Path) -> None:
     fetcher = FakeFetcher(rows_by_split={"train": []})
     importer = NemoGymImporter()
 
-    refused_probe = UpstreamProbe(ref=ref, card_license="CC-BY-ND-4.0")
-    with pytest.raises(UpstreamImportError) as exc_refused:
-        importer.materialize(ref, tmp_path / "refused", fetcher=fetcher, probe=refused_probe)
-    assert exc_refused.value.code is ImportErrorCode.LICENSE_REFUSED
+    for refused_lic in ("CC-BY-ND-4.0", "custom-mystery-license"):
+        refused_probe = UpstreamProbe(ref=ref, card_license=refused_lic)
+        with pytest.raises(UpstreamImportError) as exc_refused:
+            importer.materialize(ref, tmp_path / f"refused_{refused_lic}", fetcher=fetcher, probe=refused_probe)
+        assert exc_refused.value.code is ImportErrorCode.LICENSE_REFUSED
 
-    unknown_probe = UpstreamProbe(ref=ref, card_license="custom-mystery-license")
-    with pytest.raises(UpstreamImportError) as exc_unknown:
-        importer.materialize(ref, tmp_path / "unknown", fetcher=fetcher, probe=unknown_probe)
-    assert exc_unknown.value.code is ImportErrorCode.LICENSE_UNKNOWN
+    for unknown_lic in (None, "unknown", "other"):
+        unknown_probe = UpstreamProbe(ref=ref, card_license=unknown_lic)
+        with pytest.raises(UpstreamImportError) as exc_unknown:
+            importer.materialize(ref, tmp_path / f"unknown_{unknown_lic}", fetcher=fetcher, probe=unknown_probe)
+        assert exc_unknown.value.code is ImportErrorCode.LICENSE_UNKNOWN
 
 
 def test_probe_none_readme_license_json_string_rcp_and_long_repo_slug(
@@ -768,4 +770,86 @@ def test_probe_none_readme_license_json_string_rcp_and_long_repo_slug(
     )
     assert batch_res.passed is True
     assert batch_res.reward == pytest.approx(1.0)
+
+
+def test_nemo_gym_gated_and_private_require_accept_license_tier3(tmp_path: Path) -> None:
+    ref = _make_ref("nvidia/Nemotron-RL-gated-math")
+    fetcher = FakeFetcher(
+        rows_by_split={
+            "train": [
+                {
+                    "id": "g-1",
+                    "responses_create_params": {"input": [{"role": "user", "content": "2+2?"}]},
+                    "expected_answer": "4",
+                }
+            ]
+        }
+    )
+    importer = NemoGymImporter()
+
+    for gated, private in ((True, False), (False, True)):
+        probe = UpstreamProbe(
+            ref=ref,
+            card_license="apache-2.0",
+            tags=("nemo-gym",),
+            split_counts={"train": 1},
+            gated=gated,
+            private=private,
+        )
+        with pytest.raises(UpstreamImportError) as exc_missing:
+            importer.materialize(ref, tmp_path / f"no_ack_{gated}_{private}", fetcher=fetcher, probe=probe)
+        assert exc_missing.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+        assert "--accept-license" in exc_missing.value.next_step
+        assert "--license-ack" not in exc_missing.value.next_step
+
+        with pytest.raises(UpstreamImportError) as exc_case:
+            importer.materialize(
+                ref,
+                tmp_path / f"case_{gated}_{private}",
+                fetcher=fetcher,
+                probe=probe,
+                license_ack="apache-2.0",
+            )
+        assert exc_case.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+
+        res = importer.materialize(
+            ref,
+            tmp_path / f"ok_{gated}_{private}",
+            fetcher=fetcher,
+            probe=probe,
+            license_ack="Apache-2.0",
+        )
+        assert res.tier is StorageTier.BYO
+        assert res.pin["tier"] == 3
+
+
+def test_nemo_gym_tolerates_split_not_found_and_caps_5000_tasks(tmp_path: Path) -> None:
+    class _SplitNotFoundCode:
+        value = "SPLIT_NOT_FOUND"
+
+    class SplitNotFoundFetcher(FakeFetcher):
+        def read_rows(
+            self, ref: UpstreamRef, split: str, *, limit: int | None = None
+        ) -> Iterator[Mapping[str, Any]]:
+            if split not in self._rows:
+                raise UpstreamImportError(_SplitNotFoundCode(), f"Split {split!r} missing")  # type: ignore[arg-type]
+            return super().read_rows(ref, split, limit=limit)
+
+    ref = _make_ref("community/nemo-large-5005")
+    train_rows = [
+        {
+            "id": f"m-{i}",
+            "responses_create_params": {"input": [{"role": "user", "content": f"Compute {i}+1"}]},
+            "expected_answer": str(i + 1),
+        }
+        for i in range(5_005)
+    ]
+    fetcher = SplitNotFoundFetcher(rows_by_split={"train": train_rows})
+    probe = UpstreamProbe(ref=ref, card_license="Apache-2.0", tags=("nemo-gym",))
+
+    res = NemoGymImporter().materialize(ref, tmp_path / "nemo_5000", fetcher=fetcher, probe=probe)
+    total = res.manifest.splits.train + res.manifest.splits.test + (res.manifest.splits.validation or 0)
+    assert total == 5_000
+    assert any("truncated" in note.lower() and "5000" in note for note in res.notes)
+
 

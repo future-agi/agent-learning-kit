@@ -25,6 +25,7 @@ from fi.alk.envkit.importers import (
     UpstreamProbe,
     UpstreamRef,
 )
+from fi.alk.envkit.importers.contracts import Fetcher
 
 VALID_SHA = "a" * 40
 VALID_DIGEST = "sha256:" + ("b" * 64)
@@ -170,3 +171,9 @@ def test_sidecar_survives_select_and_pack_into_lockfile(tmp_path: Path) -> None:
     packed = env_package.pack(pkg_dir, tmp_path / "out")
     lock_paths = {rec.path for rec in packed.lock.files}
     assert UPSTREAM_LOCK_FILENAME in lock_paths
+
+
+def test_split_not_found_error_code_and_fetcher_docstring() -> None:
+    assert ImportErrorCode.SPLIT_NOT_FOUND.value == "SPLIT_NOT_FOUND"
+    doc = Fetcher.read_rows.__doc__ or ""
+    assert "SPLIT_NOT_FOUND" in doc

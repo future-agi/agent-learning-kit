@@ -19,18 +19,23 @@ from fi.alk.envkit.manifest import (
 
 from . import register
 from ._rows import (
+    MAX_IMPORT_TASKS,
     LicenseResolution,
     NormalizedRowTask,
     ScorerKind,
+    allocate_split_budgets,
+    build_license_resolution,
     build_upstream_pin,
     clean_summary,
     clean_title,
     extract_prompt_text,
+    extract_raw_license,
+    is_split_not_found,
     make_package_slug,
     materialize_row_package,
-    normalize_license,
     normalize_split,
     parse_json_value,
+    sanitize_json_value,
     toml_str,
     withhold_dict,
     write_notice,
@@ -46,12 +51,14 @@ from .contracts import (
     UpstreamProbe,
     UpstreamRef,
 )
+from .tiers import classify_tier, normalize_spdx, require_byo_license_ack
 
 __all__ = [
     "DATASET_HIDE",
     "DEFAULTS",
     "IMAGE_COLS",
     "KNOWN",
+    "MAX_IMPORT_TASKS",
     "SWE_HIDE",
     "VerifiersImporter",
     "_GRADING_COLS",
@@ -321,15 +328,10 @@ def _resolve_pinned_image(
             break
 
     if raw_img is None:
-        if len(ref.oci_digests) == 1:
-            only_repo, only_digest = next(iter(ref.oci_digests.items()))
-            pinned = f"{_strip_image_tag(only_repo)}@{only_digest}"
-            if is_pinned_image_ref(pinned):
-                return pinned, _strip_image_tag(only_repo), only_digest
         raise UpstreamImportError(
             ImportErrorCode.DIGEST_REQUIRED,
             f"SWE task {task_id!r} specifies no container image in {IMAGE_COLS}.",
-            "Provide a digest-pinned image ('repo@sha256:<64hex>') or ref.oci_digests.",
+            "Provide a digest-pinned image ('repo@sha256:<64hex>') or match it explicitly in ref.oci_digests.",
         )
 
     if is_pinned_image_ref(raw_img):
@@ -347,7 +349,7 @@ def _resolve_pinned_image(
     raise UpstreamImportError(
         ImportErrorCode.DIGEST_REQUIRED,
         f"SWE task {task_id!r} references unpinned container image {raw_img!r}.",
-        "Pin every container image with '@sha256:<64hex>' or pass oci_digests on UpstreamRef.",
+        "Pin every container image with '@sha256:<64hex>' or pass its exact repo digest in UpstreamRef.oci_digests.",
     )
 
 
@@ -486,6 +488,7 @@ def _materialize_swe_harbor(
     rows_by_split: Sequence[tuple[Literal["train", "validation", "test"], Mapping[str, Any]]],
     all_cols: Sequence[str],
     license_res: LicenseResolution,
+    extra_notes: Sequence[str] = (),
 ) -> ImportResult:
     hide_set = hide_for(all_cols, ref.repo) | SWE_HIDE | frozenset(_GRADING_COLS)
     package_slug = make_package_slug("verifiers", ref.repo, ref.subpath)
@@ -576,7 +579,13 @@ def _materialize_swe_harbor(
         }
         if safe_env_meta:
             (env_dir / "repo_meta.json").write_text(
-                json.dumps(safe_env_meta, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+                json.dumps(
+                    sanitize_json_value(safe_env_meta),
+                    indent=2,
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                + "\n",
                 encoding="utf-8",
             )
 
@@ -602,7 +611,13 @@ def _materialize_swe_harbor(
             )
         if solution_payload:
             (sol_dir / "withheld_solution.json").write_text(
-                json.dumps(solution_payload, indent=2, sort_keys=True, ensure_ascii=False, default=str) + "\n",
+                json.dumps(
+                    sanitize_json_value(solution_payload),
+                    indent=2,
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                + "\n",
                 encoding="utf-8",
             )
         solve_sh_path = sol_dir / "solve.sh"
@@ -640,7 +655,13 @@ def _materialize_swe_harbor(
             "withheld_grading": tests_payload,
         }
         (tests_dir / "task.json").write_text(
-            json.dumps(tests_task_json, indent=2, sort_keys=True, ensure_ascii=False, default=str) + "\n",
+            json.dumps(
+                sanitize_json_value(tests_task_json),
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            + "\n",
             encoding="utf-8",
         )
 
@@ -709,13 +730,14 @@ def _materialize_swe_harbor(
     write_upstream_pin(pkg_dir, pin)
 
     manifest = load_manifest(pkg_dir)
+    all_notes = tuple(dict.fromkeys([*license_res.notes, *extra_notes]))
     return ImportResult(
         package_dir=pkg_dir,
         manifest=manifest,
         pin=pin,
         certifiable=True,
         tier=license_res.tier,
-        notes=license_res.notes,
+        notes=all_notes,
     )
 
 
@@ -731,7 +753,6 @@ class VerifiersImporter:
             "library:verifiers" in tags_lower
             or "verifiers" in tags_lower
             or repo_lower in KNOWN
-            or repo_lower.startswith("primeintellect/")
         ):
             return 0.95
         return 0.0
@@ -747,45 +768,113 @@ class VerifiersImporter:
     ) -> ImportResult:
         active_probe = probe if probe is not None else UpstreamProbe(ref=ref)
         known_entry = KNOWN.get(ref.repo.lower(), {})
-        license_res = normalize_license(
-            active_probe,
-            license_ack,
+
+        spdx = normalize_spdx(extract_raw_license(active_probe))
+        gated = bool(active_probe.gated)
+        private = bool(active_probe.private)
+        tier, decision = classify_tier(
+            spdx,
             featured=bool(known_entry),
+            gated=gated,
+            private=private,
+        )
+        require_byo_license_ack(tier, spdx, license_ack)
+        license_res = build_license_resolution(
+            spdx,
+            tier,
+            decision,
+            gated=gated,
+            private=private,
         )
 
+        probing_defaults = not bool(active_probe.split_counts)
         raw_splits: list[str]
-        if active_probe.split_counts:
+        split_budgets: dict[str, int] = {}
+        if not probing_defaults:
             raw_splits = [
                 split_name
                 for split_name, count in active_probe.split_counts.items()
                 if count > 0
             ]
-        elif known_entry.get("env") in DEFAULTS:
-            raw_splits = [DEFAULTS[known_entry["env"]][1]]
+            split_budgets = allocate_split_budgets(
+                active_probe.split_counts, max_tasks=MAX_IMPORT_TASKS
+            )
         else:
-            raw_splits = ["train"]
+            raw_splits = []
+            if known_entry.get("env") in DEFAULTS:
+                raw_splits.append(DEFAULTS[known_entry["env"]][1])
+            for candidate in ("train", "validation", "test"):
+                if candidate not in raw_splits:
+                    raw_splits.append(candidate)
 
         fetched_rows: list[tuple[Literal["train", "validation", "test"], Mapping[str, Any]]] = []
         observed_cols: list[str] = list(active_probe.columns)
         seen_col_set: set[str] = set(observed_cols)
+        truncated = False
 
         for raw_split in raw_splits:
+            remaining = MAX_IMPORT_TASKS - len(fetched_rows)
+            split_cap = (
+                min(remaining, split_budgets[raw_split])
+                if raw_split in split_budgets
+                else remaining
+            )
+            if split_cap <= 0:
+                if not truncated:
+                    try:
+                        if next(iter(fetcher.read_rows(ref, raw_split, limit=1)), None) is not None:
+                            truncated = True
+                    except (KeyError, LookupError, FileNotFoundError):
+                        pass
+                    except UpstreamImportError as exc:
+                        if not (
+                            is_split_not_found(exc)
+                            or (probing_defaults and exc.code is ImportErrorCode.UPSTREAM_GONE)
+                        ):
+                            raise
+                continue
+
             norm_split = normalize_split(raw_split)
-            for row in fetcher.read_rows(ref, raw_split):
-                if not isinstance(row, Mapping):
+            try:
+                split_loaded = 0
+                for row in fetcher.read_rows(ref, raw_split, limit=split_cap + 1):
+                    if not isinstance(row, Mapping):
+                        continue
+                    if split_loaded >= split_cap or len(fetched_rows) >= MAX_IMPORT_TASKS:
+                        truncated = True
+                        break
+                    fetched_rows.append((norm_split, row))
+                    split_loaded += 1
+                    for col in row:
+                        col_str = str(col)
+                        if col_str not in seen_col_set:
+                            seen_col_set.add(col_str)
+                            observed_cols.append(col_str)
+            except (KeyError, LookupError, FileNotFoundError):
+                if not probing_defaults:
+                    raise
+                continue
+            except UpstreamImportError as exc:
+                if is_split_not_found(exc):
+                    if not probing_defaults:
+                        raise
                     continue
-                fetched_rows.append((norm_split, row))
-                for col in row:
-                    col_str = str(col)
-                    if col_str not in seen_col_set:
-                        seen_col_set.add(col_str)
-                        observed_cols.append(col_str)
+                if probing_defaults and exc.code is ImportErrorCode.UPSTREAM_GONE:
+                    continue
+                raise
 
         if not fetched_rows:
             raise UpstreamImportError(
                 ImportErrorCode.FORMAT_UNRECOGNIZED,
                 f"Verifiers dataset {ref.repo!r} yielded zero rows across splits {raw_splits!r}.",
                 "Verify split names and upstream dataset contents.",
+            )
+
+        truncation_notes: list[str] = []
+        if truncated:
+            truncation_notes.append(
+                f"Upstream dataset truncated to {MAX_IMPORT_TASKS} tasks to satisfy "
+                f"ALK certification limit (MAX_PACKAGE_TASKS={MAX_IMPORT_TASKS})."
             )
 
         swe_mode = is_swe(observed_cols) or (
@@ -799,6 +888,7 @@ class VerifiersImporter:
                 rows_by_split=fetched_rows,
                 all_cols=observed_cols,
                 license_res=license_res,
+                extra_notes=truncation_notes,
             )
 
         # QA / text Verifiers rows -> python_wheel
@@ -807,7 +897,7 @@ class VerifiersImporter:
         )
         tasks: list[NormalizedRowTask] = []
         all_certifiable = True
-        extra_notes: list[str] = []
+        extra_notes: list[str] = list(truncation_notes)
 
         for idx, (split_name, row) in enumerate(fetched_rows):
             info_raw = parse_json_value(row.get("info"))

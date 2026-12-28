@@ -14,6 +14,12 @@ import jsonschema
 
 from fi.alk import __version__ as ALK_VERSION
 from fi.alk.envkit.importers import register
+from fi.alk.envkit.importers._rows import (
+    MAX_IMPORT_TASKS,
+    allocate_split_budgets,
+    is_split_not_found,
+    sanitize_json_value,
+)
 from fi.alk.envkit.importers.contracts import (
     PIN_SCHEMA_ID,
     PIN_SCHEMA_PATH,
@@ -27,17 +33,22 @@ from fi.alk.envkit.importers.contracts import (
     UpstreamProbe,
     UpstreamRef,
 )
+from fi.alk.envkit.importers.tiers import (
+    classify_tier,
+    normalize_spdx,
+    require_byo_license_ack,
+)
 from fi.alk.envkit.importers.vendor.nemo_gym import (
     SUPPORTED_IF_CONSTRAINTS,
     synthesize_if_reference,
     verify_response,
 )
-from fi.alk.envkit.licenses import LICENSE_TABLE, HostingPolicy, lookup_license
 from fi.alk.envkit.manifest import EnvDomain, EnvPackageManifest, load_manifest
 from fi.alk.envkit.refs import validate_name
 
 __all__ = [
     "LLM_JUDGE_NOTE",
+    "MAX_IMPORT_TASKS",
     "NEMO_HIDE",
     "NemoGymImporter",
 ]
@@ -45,7 +56,7 @@ __all__ = [
 LLM_JUDGE_NOTE: Final[str] = (
     "LLM-judge verifier cannot be certified deterministically without egress"
 )
-_MAX_IMPORT_TASKS: Final[int] = 5_000
+_MAX_IMPORT_TASKS: Final[int] = MAX_IMPORT_TASKS
 _VENDOR_VERIFIER_PATH: Final[Path] = (
     Path(__file__).resolve().parent / "vendor" / "nemo_gym" / "verification_utils.py"
 )
@@ -121,31 +132,6 @@ _ANSWER_OR_VERIFIER_KEY_RE: Final[re.Pattern[str]] = re.compile(
 _NEMO_TAGS: Final[frozenset[str]] = frozenset(
     {"nemo-gym", "library:nemo-gym", "nemotron-rl", "library:nemotron-rl"}
 )
-
-_LICENSE_ALIASES: Final[Mapping[str, str]] = {
-    "apache-2.0": "Apache-2.0",
-    "apache2": "Apache-2.0",
-    "apache 2.0": "Apache-2.0",
-    "apache-2": "Apache-2.0",
-    "mit": "MIT",
-    "bsd-2-clause": "BSD-2-Clause",
-    "bsd-3-clause": "BSD-3-Clause",
-    "isc": "ISC",
-    "cc0-1.0": "CC0-1.0",
-    "cc0": "CC0-1.0",
-    "cc-by-4.0": "CC-BY-4.0",
-    "cc-by": "CC-BY-4.0",
-    "cc-by-sa-4.0": "CC-BY-SA-4.0",
-    "cc-by-nc-4.0": "CC-BY-NC-4.0",
-    "cc-by-nc-sa-4.0": "CC-BY-NC-SA-4.0",
-    "cc-by-nd-4.0": "CC-BY-ND-4.0",
-    "cdla-permissive-2.0": "CDLA-Permissive-2.0",
-    "odc-by-1.0": "ODC-By-1.0",
-    "odc-by": "ODC-By-1.0",
-    "odbl-1.0": "ODbL-1.0",
-    "odbl": "ODbL-1.0",
-    "licenseref-proprietary": "LicenseRef-Proprietary",
-}
 
 _JUDGE_NAME_RE: Final[re.Pattern[str]] = re.compile(
     r"(llm[_\-\s]?judge|judge|rubric|genrm|multichallenge|abstention|simpleqa|"
@@ -232,62 +218,51 @@ def _is_official_nemo_repo(repo: str) -> bool:
     return lowered.startswith("nvidia/nemotron-rl-") or lowered == "nvidia-nemo/gym"
 
 
-def _normalize_spdx(raw: str | None) -> str | None:
-    if not raw or not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if cleaned in LICENSE_TABLE:
-        return cleaned
-    return _LICENSE_ALIASES.get(cleaned.lower())
-
-
 def _resolve_license_and_tier(
     ref: UpstreamRef,
     probe: UpstreamProbe | None,
     fetcher: Fetcher,
     license_ack: str | None,
 ) -> tuple[str, StorageTier]:
-    raw_license = probe.card_license if probe is not None else None
-    if not raw_license:
+    raw_candidates: list[str | None] = []
+    if probe is not None:
+        raw_candidates.append(probe.card_license)
+        for tag in probe.tags:
+            if tag.lower().startswith("license:"):
+                raw_candidates.append(tag)
+
+    spdx: str | None = None
+    for candidate in raw_candidates:
+        if candidate is None:
+            continue
+        try:
+            spdx = normalize_spdx(candidate)
+            break
+        except UpstreamImportError as exc:
+            if exc.code is ImportErrorCode.LICENSE_UNKNOWN:
+                continue
+            raise
+
+    if spdx is None:
+        readme_license: str | None = None
         try:
             readme_bytes = fetcher.read_bytes(ref, "README.md", max_bytes=256 * 1024)
             readme_text = readme_bytes.decode("utf-8", errors="ignore")
             match = _README_LICENSE_RE.search(readme_text[:4096])
             if match:
-                raw_license = match.group(1)
+                readme_license = match.group(1)
         except (FileNotFoundError, KeyError, LookupError, UpstreamImportError, OSError):
-            raw_license = None
+            readme_license = None
+        spdx = normalize_spdx(readme_license)
 
-    spdx = _normalize_spdx(raw_license)
-    if spdx is None:
-        raise UpstreamImportError(
-            ImportErrorCode.LICENSE_UNKNOWN,
-            f"Upstream NeMo Gym dataset {ref.repo!r} has missing or unrecognized license {raw_license!r}.",
-            "Verify the dataset card specifies a supported SPDX license before importing.",
-        )
-
-    rule = lookup_license(spdx)
-    if rule.hosting is HostingPolicy.REFUSED:
-        raise UpstreamImportError(
-            ImportErrorCode.LICENSE_REFUSED,
-            f"Upstream license {spdx!r} is refused by ALK hosting policy.",
-            "Choose a dataset under a permitted license (e.g., Apache-2.0, MIT, CC-BY-4.0).",
-        )
-
-    if rule.hosting in (HostingPolicy.BYO_ONLY, HostingPolicy.PRIVATE):
-        normalized_ack = _normalize_spdx(license_ack) if license_ack else None
-        if normalized_ack != spdx:
-            raise UpstreamImportError(
-                ImportErrorCode.LICENSE_ACK_REQUIRED,
-                f"Upstream dataset {ref.repo!r} is licensed under {spdx!r} (Tier 3 BYO-only) "
-                f"and requires explicit license acknowledgement.",
-                f"Re-run with license_ack={spdx!r} (e.g. '--license-ack {spdx}').",
-            )
-        return spdx, StorageTier.BYO
-
-    tier = StorageTier.FEATURED if _is_official_nemo_repo(ref.repo) else StorageTier.LONG_TAIL
+    tier, _decision = classify_tier(
+        "Apache-2.0",
+        (spdx,),
+        featured=_is_official_nemo_repo(ref.repo),
+        gated=bool(probe and probe.gated),
+        private=bool(probe and probe.private),
+    )
+    require_byo_license_ack(tier, spdx, license_ack)
     return spdx, tier
 
 
@@ -813,39 +788,69 @@ def _fetch_all_rows(
     ref: UpstreamRef,
     fetcher: Fetcher,
     probe: UpstreamProbe | None,
-) -> dict[str, list[Mapping[str, Any]]]:
+) -> tuple[dict[str, list[Mapping[str, Any]]], bool]:
     by_split: dict[str, list[Mapping[str, Any]]] = {
         "train": [],
         "validation": [],
         "test": [],
     }
-    if probe is not None and probe.split_counts:
+    probing_defaults = probe is None or not probe.split_counts
+    if not probing_defaults:
+        assert probe is not None
         raw_splits = list(probe.split_counts.keys())
+        split_budgets = allocate_split_budgets(probe.split_counts, max_tasks=MAX_IMPORT_TASKS)
     else:
         raw_splits = ["train", "validation", "test"]
+        split_budgets = {}
 
     total_loaded = 0
+    truncated = False
     for raw_split in raw_splits:
-        if total_loaded >= _MAX_IMPORT_TASKS:
-            break
-        remaining = _MAX_IMPORT_TASKS - total_loaded
+        remaining = MAX_IMPORT_TASKS - total_loaded
+        split_cap = (
+            min(remaining, split_budgets[raw_split])
+            if raw_split in split_budgets
+            else remaining
+        )
+        if split_cap <= 0:
+            if not truncated:
+                try:
+                    if next(iter(fetcher.read_rows(ref, raw_split, limit=1)), None) is not None:
+                        truncated = True
+                except (FileNotFoundError, KeyError, LookupError):
+                    pass
+                except UpstreamImportError as exc:
+                    if not (
+                        is_split_not_found(exc)
+                        or (probing_defaults and exc.code is ImportErrorCode.UPSTREAM_GONE)
+                    ):
+                        raise
+            continue
         try:
-            rows = list(fetcher.read_rows(ref, raw_split, limit=remaining))
+            row_iter = iter(fetcher.read_rows(ref, raw_split, limit=split_cap + 1))
+            rows: list[Mapping[str, Any]] = []
+            for row in row_iter:
+                if not isinstance(row, Mapping):
+                    continue
+                if len(rows) >= split_cap or total_loaded + len(rows) >= MAX_IMPORT_TASKS:
+                    truncated = True
+                    break
+                rows.append(dict(row))
         except (FileNotFoundError, KeyError, LookupError):
-            if probe is not None and probe.split_counts:
+            if not probing_defaults:
                 raise
             continue
         except UpstreamImportError as exc:
-            if probe is None and exc.code is ImportErrorCode.UPSTREAM_GONE:
+            if is_split_not_found(exc):
+                if not probing_defaults:
+                    raise
+                continue
+            if probing_defaults and exc.code is ImportErrorCode.UPSTREAM_GONE:
                 continue
             raise
         target_split = _normalize_split_name(raw_split)
-        for row in rows:
-            if isinstance(row, Mapping):
-                by_split[target_split].append(dict(row))
-                total_loaded += 1
-                if total_loaded >= _MAX_IMPORT_TASKS:
-                    break
+        by_split[target_split].extend(rows)
+        total_loaded += len(rows)
 
     if total_loaded == 0:
         raise UpstreamImportError(
@@ -872,7 +877,7 @@ def _fetch_all_rows(
             by_split["train"] = new_train
             by_split["test"] = new_test
 
-    return by_split
+    return by_split, truncated
 
 
 def _make_unique_task_id(
@@ -1273,7 +1278,7 @@ class NemoGymImporter:
     ) -> ImportResult:
         """Materialize a pinned NeMo Gym dataset into a self-contained ``python_wheel`` package."""
         data_spdx, tier = _resolve_license_and_tier(ref, probe, fetcher, license_ack)
-        by_split = _fetch_all_rows(ref, fetcher, probe)
+        by_split, truncated = _fetch_all_rows(ref, fetcher, probe)
 
         pkg_name, pkg_mod = _derive_package_slug(ref)
         owner = ref.repo.split("/", 1)[0]
@@ -1399,6 +1404,11 @@ class NemoGymImporter:
 
         if has_judge_task and LLM_JUDGE_NOTE not in notes:
             notes.insert(0, LLM_JUDGE_NOTE)
+        if truncated:
+            notes.append(
+                f"Upstream dataset truncated to {MAX_IMPORT_TASKS} tasks to satisfy "
+                f"ALK certification limit (MAX_PACKAGE_TASKS={MAX_IMPORT_TASKS})."
+            )
 
         split_counts: dict[str, int] = {
             "train": len(public_train),
@@ -1457,7 +1467,7 @@ class NemoGymImporter:
         # Public train tasks ONLY in data/tasks.json (zero test keys, zero withheld fields).
         (dest_path / "data" / "tasks.json").write_text(
             json.dumps(
-                {"train": public_train},
+                {"train": sanitize_json_value(public_train)},
                 indent=2,
                 sort_keys=True,
                 ensure_ascii=False,
@@ -1469,7 +1479,10 @@ class NemoGymImporter:
         # Held-out test/validation public prompts strictly under tasks entrypoint package.
         (tasks_pkg / "test_tasks.json").write_text(
             json.dumps(
-                {"test": held_test, "validation": held_validation},
+                {
+                    "test": sanitize_json_value(held_test),
+                    "validation": sanitize_json_value(held_validation),
+                },
                 indent=2,
                 sort_keys=True,
                 ensure_ascii=False,
@@ -1481,7 +1494,7 @@ class NemoGymImporter:
         # ALL withheld answers / NEMO_HIDE fields strictly under held/answers.json.
         (dest_path / "held" / "answers.json").write_text(
             json.dumps(
-                {"tasks": answers_map},
+                {"tasks": sanitize_json_value(answers_map)},
                 sort_keys=True,
                 separators=(",", ":"),
                 ensure_ascii=False,

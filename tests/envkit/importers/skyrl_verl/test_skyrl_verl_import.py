@@ -493,3 +493,244 @@ def test_skyrl_verl_passes_full_envkit_certification(
         (chk.id.value, chk.status.value, chk.code, chk.detail) for chk in cert.checks
     ]
 
+
+def test_skyrl_verl_probes_train_val_test_with_split_not_found_and_gated_tier3(
+    tmp_path: Path,
+) -> None:
+    class _SplitNotFoundCode:
+        value = "SPLIT_NOT_FOUND"
+
+    class StrictSplitFetcher(FakeRowFetcher):
+        def read_rows(
+            self, ref: UpstreamRef, split: str, *, limit: int | None = None
+        ) -> Iterator[Mapping[str, Any]]:
+            if split not in self._splits:
+                raise UpstreamImportError(_SplitNotFoundCode(), f"Split {split!r} not found")  # type: ignore[arg-type]
+            return super().read_rows(ref, split, limit=limit)
+
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.SKYRL_VERL,
+        source_kind=SourceKind.HF_DATASET,
+        repo="verl-community/probed-splits",
+        revision=VALID_SHA,
+    )
+    fetcher = StrictSplitFetcher(
+        {
+            "train": [
+                {
+                    "data_source": "openai/gsm8k",
+                    "prompt": [{"role": "user", "content": "What is 10 + 20?"}],
+                    "reward_model": {"style": "rule", "ground_truth": "30"},
+                }
+            ],
+            "test": [
+                {
+                    "data_source": "openai/gsm8k",
+                    "prompt": [{"role": "user", "content": "What is 15 + 25?"}],
+                    "reward_model": {"style": "rule", "ground_truth": "40"},
+                }
+            ],
+        }
+    )
+    importer = get_importer(Ecosystem.SKYRL_VERL)
+
+    # Empty split_counts -> probes ("train", "validation", "test"), tolerating SPLIT_NOT_FOUND on "validation"
+    probe = UpstreamProbe(
+        ref=ref,
+        card_license="Apache-2.0",
+        columns=("data_source", "prompt", "reward_model"),
+    )
+    res = importer.materialize(ref, tmp_path / "probed", fetcher=fetcher, probe=probe)
+    assert res.manifest.splits.train == 1
+    assert res.manifest.splits.test == 1
+
+    # Gated dataset -> Tier 3 BYO requiring exact --accept-license
+    gated_probe = UpstreamProbe(
+        ref=ref,
+        card_license="apache-2.0",
+        columns=("data_source", "prompt", "reward_model"),
+        gated=True,
+    )
+    with pytest.raises(UpstreamImportError) as exc_gated:
+        importer.materialize(ref, tmp_path / "gated_fail", fetcher=fetcher, probe=gated_probe)
+    assert exc_gated.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+    assert "--accept-license" in exc_gated.value.next_step
+    assert "--license-ack" not in exc_gated.value.next_step
+
+    res_gated = importer.materialize(
+        ref,
+        tmp_path / "gated_ok",
+        fetcher=fetcher,
+        probe=gated_probe,
+        license_ack="Apache-2.0",
+    )
+    assert res_gated.tier is StorageTier.BYO
+    assert res_gated.pin["tier"] == 3
+
+
+def test_rows_binary_image_sanitization_and_bounded_gzip(tmp_path: Path) -> None:
+    from datetime import date, datetime, timezone
+    from decimal import Decimal
+
+    from fi.alk.envkit.importers._rows import is_gzip_blob, sanitize_json_value
+
+    # Direct sanitizer checks
+    sanitized = sanitize_json_value(
+        {
+            "raw_bytes": b"\x89PNG\r\n\x1a\n",
+            "ba": bytearray(b"abc"),
+            "mv": memoryview(b"xyz"),
+            "dt": datetime(2026, 12, 28, 9, 30, tzinfo=timezone.utc),
+            "d": date(2026, 12, 28),
+            "dec": Decimal("3.14159"),
+        }
+    )
+    assert sanitized["raw_bytes"] == "[binary]"
+    assert sanitized["ba"] == "[binary]"
+    assert sanitized["mv"] == "[binary]"
+    assert sanitized["dt"] == "2026-12-28T09:30:00+00:00"
+    assert sanitized["d"] == "2026-12-28"
+    assert sanitized["dec"] == "3.14159"
+    json.dumps(sanitized)
+
+    # Bounded gzip check handles valid gzip & gzip-bomb (8 MiB of zeros) without exploding memory
+    bomb_b64 = base64.b64encode(gzip.compress(b"\x00" * (8 * 1024 * 1024))).decode("ascii")
+    assert is_gzip_blob(bomb_b64) is True
+    assert is_gzip_blob("H4sI" + "A" * 30) is False
+
+    # End-to-end geo3k-style image row with PNG bytes, date, and Decimal materializes cleanly
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.SKYRL_VERL,
+        source_kind=SourceKind.HF_DATASET,
+        repo="hiyouga/geometry3k",
+        revision=VALID_SHA,
+    )
+    probe = UpstreamProbe(
+        ref=ref,
+        card_license="Apache-2.0",
+        columns=("data_source", "prompt", "images", "reward_model"),
+        split_counts={"train": 1},
+    )
+    fetcher = FakeRowFetcher(
+        {
+            "train": [
+                {
+                    "id": "geo-1",
+                    "data_source": "hiyouga/geometry3k",
+                    "prompt": [{"role": "user", "content": "Find angle x in the triangle."}],
+                    "images": [{"bytes": b"\x89PNG\r\n\x1a\nfakeimage", "path": "tri.png"}],
+                    "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    "weight": Decimal("1.5"),
+                    "reward_model": {"style": "rule", "ground_truth": "60"},
+                }
+            ]
+        }
+    )
+    dest = tmp_path / "geo3k_pkg"
+    res = get_importer(Ecosystem.SKYRL_VERL).materialize(ref, dest, fetcher=fetcher, probe=probe)
+    assert res.certifiable is True
+    task, ev = _run_python_wheel_episode(dest, "train", 0, mode="reference")
+    assert ev.passed is True
+    assert task.data["images"][0]["bytes"] == "[binary]"
+
+
+def test_numeric_task_id_17_namespaced_passes_c5_certification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.SKYRL_VERL,
+        source_kind=SourceKind.HF_DATASET,
+        repo="verl-community/numeric-ids",
+        revision=VALID_SHA,
+    )
+    probe = UpstreamProbe(
+        ref=ref,
+        card_license="Apache-2.0",
+        columns=("id", "data_source", "prompt", "reward_model"),
+        split_counts={"train": 2, "test": 1},
+    )
+    fetcher = FakeRowFetcher(
+        {
+            "train": [
+                {
+                    "id": "1",
+                    "data_source": "openai/gsm8k",
+                    # Contains "17" in train prompt while test row has raw id "17"!
+                    "prompt": [{"role": "user", "content": "What is 17 + 25?"}],
+                    "reward_model": {"style": "rule", "ground_truth": "42"},
+                },
+                {
+                    "id": "2",
+                    "data_source": "openai/gsm8k",
+                    "prompt": [{"role": "user", "content": "What is 100 + 234?"}],
+                    "reward_model": {"style": "rule", "ground_truth": "334"},
+                },
+            ],
+            "test": [
+                {
+                    "id": "17",
+                    "data_source": "openai/gsm8k",
+                    "prompt": [{"role": "user", "content": "What is 500 + 678?"}],
+                    "reward_model": {"style": "rule", "ground_truth": "1178"},
+                }
+            ],
+        }
+    )
+    dest = tmp_path / "numeric_id_pkg"
+    res = get_importer(Ecosystem.SKYRL_VERL).materialize(ref, dest, fetcher=fetcher, probe=probe)
+    assert res.certifiable is True
+
+    test_task, _ = _run_python_wheel_episode(dest, "test", 0, mode="reference")
+    assert test_task.id == "test-17"
+
+    cert = certify_package(dest, output_dir=tmp_path / "cert_numeric")
+    assert cert.status is CertificationStatus.CERTIFIED, [
+        (chk.id.value, chk.status.value, chk.code, chk.detail) for chk in cert.checks
+    ]
+
+
+def test_skyrl_verl_caps_at_5000_tasks_with_truncation_note(tmp_path: Path) -> None:
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.SKYRL_VERL,
+        source_kind=SourceKind.HF_DATASET,
+        repo="verl-community/large-5005",
+        revision=VALID_SHA,
+    )
+    fetcher = FakeRowFetcher(
+        {
+            "train": [
+                {
+                    "id": str(i),
+                    "data_source": "openai/gsm8k",
+                    "prompt": [{"role": "user", "content": f"Compute {i} + 1"}],
+                    "reward_model": {"style": "rule", "ground_truth": str(i + 1)},
+                }
+                for i in range(4_900)
+            ],
+            "test": [
+                {
+                    "id": str(i),
+                    "data_source": "openai/gsm8k",
+                    "prompt": [{"role": "user", "content": f"Compute {i} + 2"}],
+                    "reward_model": {"style": "rule", "ground_truth": str(i + 2)},
+                }
+                for i in range(200)
+            ],
+        }
+    )
+    probe = UpstreamProbe(
+        ref=ref,
+        card_license="Apache-2.0",
+        columns=("id", "data_source", "prompt", "reward_model"),
+        split_counts={"train": 4_900, "test": 200},
+    )
+    res = get_importer(Ecosystem.SKYRL_VERL).materialize(
+        ref, tmp_path / "verl_5000", fetcher=fetcher, probe=probe
+    )
+    assert res.manifest.splits.train + res.manifest.splits.test == 5_000
+    assert res.manifest.splits.train > 0
+    assert res.manifest.splits.test > 0
+    assert any("truncated" in note.lower() and "5000" in note for note in res.notes)
+
+

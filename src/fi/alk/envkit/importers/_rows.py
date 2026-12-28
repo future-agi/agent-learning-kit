@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import base64
-import gzip
 import hashlib
 import json
 import re
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from fractions import Fraction
@@ -19,7 +19,7 @@ from typing import Any, Final, Literal
 import jsonschema
 
 from fi.alk import __version__ as ALK_VERSION
-from fi.alk.envkit.licenses import LICENSE_TABLE, HostingPolicy, evaluate_licenses
+from fi.alk.envkit.licenses import HostingPolicy, LicenseDecision
 from fi.alk.envkit.manifest import (
     MANIFEST_FILENAME,
     MANIFEST_SCHEMA_ID,
@@ -41,25 +41,32 @@ from .contracts import (
     UpstreamProbe,
     UpstreamRef,
 )
+from .tiers import classify_tier, normalize_spdx, require_byo_license_ack
 
 __all__ = [
     "ANSWER_RE",
     "BLOB_RE",
+    "MAX_IMPORT_TASKS",
     "LicenseResolution",
     "NormalizedRowTask",
     "ScorerKind",
+    "allocate_split_budgets",
+    "build_license_resolution",
     "build_reference_answer",
     "build_upstream_pin",
     "clean_summary",
     "clean_title",
     "extract_prompt_text",
+    "extract_raw_license",
     "is_gzip_blob",
+    "is_split_not_found",
     "make_module_name",
     "make_package_slug",
     "materialize_row_package",
     "normalize_license",
     "normalize_split",
     "parse_json_value",
+    "sanitize_json_value",
     "score_boxed_math",
     "score_exact_match",
     "score_gsm8k",
@@ -73,6 +80,9 @@ __all__ = [
     "write_upstream_pin",
 ]
 
+MAX_IMPORT_TASKS: Final[int] = 5_000
+_MAX_GZIP_SNIFF_BYTES: Final[int] = 4 * 1024 * 1024  # 4 MiB decompression cap
+
 ANSWER_RE: Final[re.Pattern[str]] = re.compile(
     r"(^|[_.\-])(answers?|solutions?|ground_?truths?|gold\w*|targets?|expected\w*|"
     r"references?|oracle|correct\w*|canonical\w*|labels?|gt|pass_anchor|final_answer)"
@@ -84,29 +94,6 @@ BLOB_RE: Final[re.Pattern[str]] = re.compile(r"^H4sI[A-Za-z0-9+/=]{200,}")
 _CONTROL_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 _SLUG_NON_ALNUM_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 _HTML_ANGLE_RE: Final[re.Pattern[str]] = re.compile(r"[<>]")
-
-_LICENSE_ALIASES: Final[dict[str, str]] = {
-    **{spdx.lower(): spdx for spdx in LICENSE_TABLE},
-    "apache2": "Apache-2.0",
-    "apache-2": "Apache-2.0",
-    "apache_2.0": "Apache-2.0",
-    "bsd-2": "BSD-2-Clause",
-    "bsd-3": "BSD-3-Clause",
-    "cc0": "CC0-1.0",
-    "cc-by": "CC-BY-4.0",
-    "cc-by-sa": "CC-BY-SA-4.0",
-    "cc-by-nc": "CC-BY-NC-4.0",
-    "cc-by-nc-sa": "CC-BY-NC-SA-4.0",
-    "cc-by-nd": "CC-BY-ND-4.0",
-    "odc-by": "ODC-By-1.0",
-    "odbl": "ODbL-1.0",
-    "cdla-permissive-2.0": "CDLA-Permissive-2.0",
-    "proprietary": "LicenseRef-Proprietary",
-}
-
-_UNKNOWN_LICENSE_TOKENS: Final[frozenset[str]] = frozenset(
-    {"", "unknown", "other", "none", "unverified", "unspecified"}
-)
 
 _CODE_PACKAGE_LICENSES: Final[frozenset[str]] = frozenset(
     {"Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "CC0-1.0"}
@@ -175,8 +162,75 @@ def parse_json_value(value: Any) -> Any:
     return value
 
 
+def is_split_not_found(exc: UpstreamImportError) -> bool:
+    """Return True if ``exc`` signals a missing dataset split (``SPLIT_NOT_FOUND``)."""
+    split_code = getattr(ImportErrorCode, "SPLIT_NOT_FOUND", None)
+    if split_code is not None and exc.code == split_code:
+        return True
+    return getattr(exc.code, "value", str(exc.code)) == "SPLIT_NOT_FOUND"
+
+
+def allocate_split_budgets(
+    split_counts: Mapping[str, int],
+    *,
+    max_tasks: int = MAX_IMPORT_TASKS,
+) -> dict[str, int]:
+    """Compute per-split task budgets summing to at most ``max_tasks``."""
+    positive = {
+        split: int(count)
+        for split, count in split_counts.items()
+        if int(count) > 0
+    }
+    total = sum(positive.values())
+    if total <= max_tasks or not positive:
+        return positive
+
+    keys = list(positive.keys())
+    if len(keys) >= max_tasks:
+        return {k: 1 for k in keys[:max_tasks]}
+
+    alloc = {
+        k: min(positive[k], max(1, (positive[k] * max_tasks) // total))
+        for k in keys
+    }
+    while sum(alloc.values()) > max_tasks:
+        largest = max((k for k in keys if alloc[k] > 1), key=lambda k: alloc[k])
+        alloc[largest] -= 1
+    while sum(alloc.values()) < max_tasks:
+        candidates = [k for k in keys if alloc[k] < positive[k]]
+        if not candidates:
+            break
+        best = max(candidates, key=lambda k: (positive[k] - alloc[k], k))
+        alloc[best] += 1
+    return alloc
+
+
+def sanitize_json_value(value: Any, *, _depth: int = 0) -> Any:
+    """Recursively coerce non-JSON-serializable cell values (bytes, dates, Decimals, images)."""
+    if _depth > 16:
+        return str(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "[binary]"
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {
+            str(k): sanitize_json_value(v, _depth=_depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [sanitize_json_value(item, _depth=_depth + 1) for item in value]
+    if hasattr(value, "tobytes") and callable(value.tobytes):
+        return "[binary]"
+    return str(value)
+
+
 def is_gzip_blob(value: Any) -> bool:
-    """Return True if ``value`` is a gzip+base64 opaque blob (often hidden tests)."""
+    """Return True if ``value`` is a gzip+base64 opaque blob (bounded against zip bombs)."""
     if not isinstance(value, str):
         return False
     stripped = value.strip()
@@ -188,8 +242,9 @@ def is_gzip_blob(value: Any) -> bool:
         raw = base64.b64decode(stripped, validate=True)
         if not raw.startswith(b"\x1f\x8b"):
             return False
-        gzip.decompress(raw)
-        return True
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        decompressor.decompress(raw, _MAX_GZIP_SNIFF_BYTES)
+        return bool(decompressor.eof or decompressor.unconsumed_tail)
     except Exception:
         return False
 
@@ -282,7 +337,7 @@ def _content_to_text(content: Any) -> str:
     if isinstance(content, Mapping):
         if isinstance(content.get("text"), str):
             return content["text"]
-        return json.dumps(dict(content), ensure_ascii=False)
+        return json.dumps(sanitize_json_value(dict(content)), ensure_ascii=False)
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
@@ -410,28 +465,53 @@ def clean_summary(text: str, fallback: str) -> str:
     return cleaned[:280].strip() or "Imported RL environment package."
 
 
-def _extract_raw_license(probe: UpstreamProbe | None) -> str | None:
+def extract_raw_license(probe: UpstreamProbe | None) -> str | None:
+    """Return the first raw license token declared on ``probe`` (card or ``license:`` tag)."""
     if probe is None:
         return None
+    candidates: list[str] = []
     if isinstance(probe.card_license, str) and probe.card_license.strip():
-        return probe.card_license.strip()
+        candidates.append(probe.card_license.strip())
     for tag in probe.tags:
         lower = tag.strip().lower()
         if lower.startswith("license:"):
             val = tag.split(":", 1)[1].strip()
             if val:
-                return val
-    return None
+                candidates.append(val)
+    for cand in candidates:
+        try:
+            normalize_spdx(cand)
+            return cand
+        except UpstreamImportError as exc:
+            if exc.code is ImportErrorCode.LICENSE_UNKNOWN:
+                continue
+            raise
+    return candidates[0] if candidates else None
 
 
-def _normalize_spdx(raw: str) -> str:
-    cleaned = raw.strip()
-    if cleaned in LICENSE_TABLE:
-        return cleaned
-    aliased = _LICENSE_ALIASES.get(cleaned.lower())
-    if aliased is not None:
-        return aliased
-    return cleaned
+def build_license_resolution(
+    spdx: str,
+    tier: StorageTier,
+    decision: LicenseDecision,
+    *,
+    gated: bool = False,
+    private: bool = False,
+) -> LicenseResolution:
+    """Assemble ``LicenseResolution`` from canonical ``tiers`` classification output."""
+    notes: list[str] = []
+    if tier is StorageTier.BYO:
+        if gated or private:
+            notes.append(f"Gated/private upstream mapped to Tier 3 BYO with ack ({spdx}).")
+        else:
+            notes.append(f"Tier 3 BYO license acknowledged: {spdx}")
+    package_spdx = spdx if spdx in _CODE_PACKAGE_LICENSES else "Apache-2.0"
+    return LicenseResolution(
+        upstream_spdx=spdx,
+        package_spdx=package_spdx,
+        tier=tier,
+        hosting=decision.hosting,
+        notes=tuple(notes),
+    )
 
 
 def normalize_license(
@@ -440,57 +520,24 @@ def normalize_license(
     *,
     featured: bool = False,
 ) -> LicenseResolution:
-    """Evaluate upstream license against the closed envkit table and Tier 3 BYO ack gate."""
-    raw = _extract_raw_license(probe)
-    if raw is None or raw.strip().lower() in _UNKNOWN_LICENSE_TOKENS:
-        raise UpstreamImportError(
-            ImportErrorCode.LICENSE_UNKNOWN,
-            "Upstream dataset does not declare a recognized SPDX license.",
-            "Ensure the upstream card declares a supported SPDX license before importing.",
-        )
-
-    spdx = _normalize_spdx(raw)
-    decision = evaluate_licenses(spdx)
-
-    if decision.hosting is HostingPolicy.REFUSED:
-        raise UpstreamImportError(
-            ImportErrorCode.LICENSE_REFUSED,
-            f"Upstream license {spdx!r} is refused by Future AGI hosting policy.",
-            "Choose an upstream dataset with a supported permissive, share-alike, or BYO license.",
-        )
-
-    is_restricted = bool(probe and (probe.gated or probe.private))
-    notes: list[str] = []
-
-    if decision.hosting in (HostingPolicy.BYO_ONLY, HostingPolicy.PRIVATE):
-        tier = StorageTier.BYO
-        ack_norm = _normalize_spdx(license_ack) if isinstance(license_ack, str) and license_ack.strip() else ""
-        if not ack_norm or ack_norm.lower() != spdx.lower():
-            raise UpstreamImportError(
-                ImportErrorCode.LICENSE_ACK_REQUIRED,
-                f"Upstream license {spdx!r} requires Tier 3 BYO acknowledgement.",
-                f"Re-run with license_ack={spdx!r} to acknowledge non-commercial/private BYO terms.",
-            )
-        notes.append(f"Tier 3 BYO license acknowledged: {spdx}")
-    elif is_restricted:
-        tier = StorageTier.BYO
-        if not (isinstance(license_ack, str) and license_ack.strip()):
-            raise UpstreamImportError(
-                ImportErrorCode.LICENSE_ACK_REQUIRED,
-                f"Gated/private upstream repository requires explicit license acknowledgement ({spdx}).",
-                f"Re-run with license_ack={spdx!r} after accepting upstream repository terms.",
-            )
-        notes.append(f"Gated/private upstream mapped to Tier 3 BYO with ack ({spdx}).")
-    else:
-        tier = StorageTier.FEATURED if featured else StorageTier.LONG_TAIL
-
-    package_spdx = spdx if spdx in _CODE_PACKAGE_LICENSES else "Apache-2.0"
-    return LicenseResolution(
-        upstream_spdx=spdx,
-        package_spdx=package_spdx,
-        tier=tier,
-        hosting=decision.hosting,
-        notes=tuple(notes),
+    """Evaluate upstream license via ``tiers`` (canonical SPDX, Tier 3 gated/private, exact ack)."""
+    raw = extract_raw_license(probe)
+    spdx = normalize_spdx(raw)
+    gated = bool(probe and probe.gated)
+    private = bool(probe and probe.private)
+    tier, decision = classify_tier(
+        spdx,
+        featured=featured,
+        gated=gated,
+        private=private,
+    )
+    require_byo_license_ack(tier, spdx, license_ack)
+    return build_license_resolution(
+        spdx,
+        tier,
+        decision,
+        gated=gated,
+        private=private,
     )
 
 
@@ -1109,8 +1156,14 @@ def _deduplicate_tasks(
     seen_ids: set[str] = set()
 
     for idx, task in enumerate(tasks):
-        base_id = str(task.task_id or "").strip() or f"{task.split}-{idx:04d}"
-        base_id = _CONTROL_CHAR_RE.sub("", base_id).strip() or f"{task.split}-{idx:04d}"
+        raw_id = _CONTROL_CHAR_RE.sub("", str(task.task_id or "").strip()).strip()
+        split_prefix = f"{task.split}-"
+        if not raw_id:
+            base_id = f"{task.split}-{idx:04d}"
+        elif raw_id.startswith(split_prefix):
+            base_id = raw_id
+        else:
+            base_id = f"{split_prefix}{raw_id}"
         unique_id = base_id
         suffix = 1
         while unique_id in seen_ids:
@@ -1119,18 +1172,18 @@ def _deduplicate_tasks(
         seen_ids.add(unique_id)
 
         private_payload: dict[str, Any] = {
-            "ground_truth": task.ground_truth,
+            "ground_truth": sanitize_json_value(task.ground_truth),
             "scorer_kind": _SHORT_SCORER_CODES.get(task.scorer_kind, task.scorer_kind.value),
         }
         if task.private_extra:
-            private_payload["withheld"] = dict(task.private_extra)
+            private_payload["withheld"] = sanitize_json_value(dict(task.private_extra))
 
         by_split[task.split].append(
             {
                 "task_id": unique_id,
                 "split": task.split,
                 "prompt": task.prompt,
-                "metadata": dict(task.metadata),
+                "metadata": sanitize_json_value(dict(task.metadata)),
                 "private": private_payload,
             }
         )

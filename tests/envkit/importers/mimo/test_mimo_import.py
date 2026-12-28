@@ -254,12 +254,20 @@ def test_registry_and_detection() -> None:
     )
     assert imp.detect(probe_twin) == pytest.approx(0.98)
 
-    # verl-shaped with instance_json hint -> 0.90
+    # verl-shaped with instance_json hint -> 0.97 (beats verl 0.95)
     probe_verl_inst = UpstreamProbe(
         ref=_make_ref("community/custom-rl-suite"),
         columns=("data_source", "ability", "agent_name", "extra_info", "extra_info.instance_json"),
     )
-    assert imp.detect(probe_verl_inst) == pytest.approx(0.90)
+    assert imp.detect(probe_verl_inst) == pytest.approx(0.97)
+
+    # verl-shaped with prompt + reward_model + instance_json -> MiMo (0.97) beats verl (0.95)
+    probe_beats_verl = UpstreamProbe(
+        ref=_make_ref("community/mimo-verl-hybrid"),
+        columns=("prompt", "reward_model", "data_source", "ability", "agent_name", "extra_info", "instance_json"),
+    )
+    assert imp.detect(probe_beats_verl) == pytest.approx(0.97)
+    assert detect_ecosystem(probe_beats_verl) == (Ecosystem.MIMO, 0.97)
 
     # verl-shaped with MiMo tag -> 0.90
     probe_tag = UpstreamProbe(
@@ -277,13 +285,13 @@ def test_registry_and_detection() -> None:
     )
     assert imp.detect(probe_other) == 0.0
 
-    # verl-shaped with instance_json documented in README -> 0.90
+    # verl-shaped with instance_json documented in README -> 0.97
     probe_readme = UpstreamProbe(
         ref=_make_ref("someone/custom-mimo"),
         columns=("data_source", "ability", "agent_name", "extra_info"),
         readme_excerpt="Each row stores task metadata in extra_info.instance_json.",
     )
-    assert imp.detect(probe_readme) == pytest.approx(0.90)
+    assert imp.detect(probe_readme) == pytest.approx(0.97)
 
     # Non-MiMo Harbor repo with a stray mimo tag should not hijack Harbor detection -> 0.0
     probe_harbor_other = UpstreamProbe(
@@ -694,4 +702,78 @@ def test_unsafe_paths_rejected_fail_loud(tmp_path: Path) -> None:
             probe=UpstreamProbe(ref=ref, card_license="MIT", split_counts={"train": 1}),
         )
     assert exc_info.value.code is ImportErrorCode.PATH_UNSAFE
+
+
+def test_mimo_gated_and_private_require_accept_license_tier3(tmp_path: Path) -> None:
+    imp = MiMoImporter()
+    ref = _make_ref(subpath="code")
+    fetcher = FakeFetcher(rows_by_split={"train": [_code_row()]})
+
+    for gated, private in ((True, False), (False, True)):
+        probe = UpstreamProbe(
+            ref=ref,
+            card_license="mit",
+            split_counts={"train": 1},
+            gated=gated,
+            private=private,
+        )
+        with pytest.raises(UpstreamImportError) as exc_missing:
+            imp.materialize(ref, tmp_path / f"no_ack_{gated}_{private}", fetcher=fetcher, probe=probe)
+        assert exc_missing.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+        assert "--accept-license" in exc_missing.value.next_step
+        assert "--license-ack" not in exc_missing.value.next_step
+
+        with pytest.raises(UpstreamImportError) as exc_case:
+            imp.materialize(
+                ref,
+                tmp_path / f"case_ack_{gated}_{private}",
+                fetcher=fetcher,
+                probe=probe,
+                license_ack="mit",
+            )
+        assert exc_case.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+
+        res = imp.materialize(
+            ref,
+            tmp_path / f"ok_{gated}_{private}",
+            fetcher=fetcher,
+            probe=probe,
+            license_ack="MIT",
+        )
+        assert res.tier is StorageTier.BYO
+        assert res.pin["tier"] == 3
+
+
+def test_mimo_tolerates_split_not_found_and_enforces_task_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fi.alk.envkit.importers.mimo as mimo_mod
+
+    class _SplitNotFoundCode:
+        value = "SPLIT_NOT_FOUND"
+
+    class SplitNotFoundFetcher(FakeFetcher):
+        def read_rows(
+            self, ref: UpstreamRef, split: str, *, limit: int | None = None
+        ) -> Iterator[Mapping[str, Any]]:
+            if split not in self._rows_by_split:
+                raise UpstreamImportError(_SplitNotFoundCode(), f"Split {split!r} not found")  # type: ignore[arg-type]
+            return super().read_rows(ref, split, limit=limit)
+
+    ref = _make_ref(subpath="code")
+    rows = [_code_row(f"format-code-task-{i:06d}", f"{CODE_TAG_1}:latest") for i in range(6)]
+    fetcher = SplitNotFoundFetcher(rows_by_split={"train": rows})
+    monkeypatch.setattr(mimo_mod, "MAX_IMPORT_TASKS", 4)
+
+    res = MiMoImporter().materialize(
+        ref,
+        tmp_path / "mimo_capped",
+        fetcher=fetcher,
+        probe=UpstreamProbe(ref=ref, card_license="MIT"),
+    )
+    total = res.manifest.splits.train + res.manifest.splits.test + (res.manifest.splits.validation or 0)
+    assert total == 4
+    assert any("truncated" in note.lower() for note in res.notes)
+
 

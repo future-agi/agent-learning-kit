@@ -141,13 +141,23 @@ def import_upstream(
                 Path.cwd() / _default_dest_name(pinned_ref.repo, pinned_ref.subpath)
             ).resolve()
 
-        return importer.materialize(
-            pinned_ref,
-            dest_path,
-            fetcher=active_fetcher,
-            license_ack=accept_license,
-            probe=probe,
-        )
+        try:
+            return importer.materialize(
+                pinned_ref,
+                dest_path,
+                fetcher=active_fetcher,
+                license_ack=accept_license,
+                probe=probe,
+            )
+        except UpstreamImportError as exc:
+            if "--license-ack" in exc.what or "--license-ack" in exc.next_step:
+                raise UpstreamImportError(
+                    exc.code,
+                    exc.what.replace("--license-ack", "--accept-license"),
+                    exc.next_step.replace("--license-ack", "--accept-license"),
+                    exit_code=exc.exit_code,
+                ) from None
+            raise
     finally:
         if owns_fetcher and isinstance(active_fetcher, HttpFetcher):
             active_fetcher.close()
@@ -179,10 +189,12 @@ def _build_hub_prepare_headers(
             if candidate:
                 secret_key = candidate
                 break
-        if api_key and secret_key:
+        if api_key:
             headers["X-Api-Key"] = api_key
-            headers["X-Secret-Key"] = secret_key
-            secret_values.extend([api_key, secret_key])
+            secret_values.append(api_key)
+            if secret_key:
+                headers["X-Secret-Key"] = secret_key
+                secret_values.append(secret_key)
 
     workspace_id = environ.get(harness_platform.WORKSPACE_ID, "").strip()
     if workspace_id:
