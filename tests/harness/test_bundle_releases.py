@@ -1159,6 +1159,13 @@ def test_the_clock_read_on_postgres_touches_only_the_clock_table():
     assert store.records("refunds") == []  # a table the world does not list, as before
     assert store.holds("clock") and not store.holds("refunds")
 
+    # Read as the world's role, a harness table is not the world's: none of its rows, as `state()` leaves it out.
+    rows["_alk_marker"] = [{"id": 1}]
+    assert store.records("_alk_marker") == store.state()["_alk_marker"] == [{"id": 1}]
+    store._restore_as_role = True
+    assert "_alk_marker" not in store.state() and store.records("_alk_marker") == []
+    assert store.records("clock") == store.state()["clock"]
+
 
 def test_the_clock_is_read_from_a_store_that_takes_no_sql():
     """A store with no query language refuses a SELECT, so the clock is read with the store's own `records`."""
