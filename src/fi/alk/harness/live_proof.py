@@ -594,14 +594,19 @@ async def _prove_case(
     }
 
 
+def reference_passed(result: Mapping[str, Any]) -> bool:
+    """The reference ran every step for real and passed every check."""
+    return (
+        not result.get("assumed")
+        and not result.get("refused")
+        and all(row["held"] for row in result.get("with_solution") or [])
+    )
+
+
 def live_summary(results: Mapping[str, LiveResult]) -> str:
     """How many cases the live runtime played, and in how many the reference ran every step and passed every check. A
     case played is not a case proved: its proof is decided when these results are applied to it."""
-    held = sum(
-        1
-        for one in results.values()
-        if not one.get("assumed") and not one.get("refused") and all(row["held"] for row in one.get("with_solution") or [])
-    )
+    held = sum(1 for one in results.values() if reference_passed(one))
     return f"played {len(results)} cases on the live runtime; the reference passed in {held}"
 
 

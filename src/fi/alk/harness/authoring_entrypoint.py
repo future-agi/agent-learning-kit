@@ -55,7 +55,7 @@ from .source_folder import (
     saved_runtime,
 )
 from .understand import PROVIDER_IMPORT_PROFILE_PATH_ENV
-from . import authoring_runtime_validation, live_proof, prove_suite
+from . import authoring_runtime_validation, live_proof, overlap_proof, prove_suite
 from .outbound import redact_outbound_text
 
 
@@ -1327,6 +1327,11 @@ def _review_while_writing(
                 and contract.data_store.kind.strip().lower() == "in_process"
             )
         ):
+            if overlap_proof.enabled():
+                print(
+                    "overlap live proof: off for this build: no stack is up while this world is written",
+                    flush=True,
+                )
             return
         world_key = world_digest(output)
         if failures.get(world_key, 0) >= 2:
@@ -1365,6 +1370,9 @@ def _review_while_writing(
                     )
 
                 review._probe_readiness = world_key not in probed_worlds  # type: ignore[attr-defined]
+                if overlap_proof.enabled():
+                    # Saved cases are proved on spare instances of this stack while the rest are written.
+                    review._overlap_output = output  # type: ignore[attr-defined]
                 try:
                     asyncio.run(
                         validate_once(
