@@ -8,6 +8,7 @@ import json
 import random
 import re
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +16,10 @@ from typing import Any
 
 from PIL import Image
 
-from ...image_perturb import resolve_document_scan_profile
+from ...image_perturb import (
+    _derive_realistic_overwrite_text,
+    resolve_document_scan_profile,
+)
 from ...harness.corpora.latex import canonical_latex, normalize_latex
 from ...harness.corpora.layout import score_layout
 from ...harness.corpora.manifest import MAX_BLIND_TASKS, RenderPolicy
@@ -644,12 +648,14 @@ def build_document_corpus(
 
 
 MAX_MULTIPAGE_DOCUMENT_PAGES = 20
-_PDF_DATE_TOKEN_RE = re.compile(rb"/(CreationDate|ModDate)\s*\([^)]*\)")
-_DETERMINISTIC_PDF_DATE = b"D:19700101000000+00'00'"
 
 
 def _assemble_pdf_from_pngs(png_pages: Sequence[bytes]) -> bytes:
-    """Assemble degraded page PNG bytes into a byte-deterministic multi-page PDF via Pillow."""
+    """Assemble degraded page PNG bytes into a byte-deterministic multi-page PDF via Pillow.
+
+    Passes fixed ``creationDate`` and ``modDate`` (epoch 0) directly to Pillow so the
+    PDF xref table and ``startxref`` offsets remain 100% valid AND byte-identical across runs.
+    """
     rgb_images: list[Image.Image] = []
     try:
         for raw in png_pages:
@@ -661,20 +667,17 @@ def _assemble_pdf_from_pngs(png_pages: Sequence[bytes]) -> bytes:
             return b""
         buf = io.BytesIO()
         first, *rest = rgb_images
+        epoch = time.gmtime(0)
         first.save(
             buf,
             format="PDF",
             save_all=True,
             append_images=rest,
             resolution=150.0,
+            creationDate=epoch,
+            modDate=epoch,
         )
-        raw_pdf = buf.getvalue()
-        # F3 / F16: Replace Pillow wall-clock /CreationDate and /ModDate with a fixed
-        # deterministic timestamp so identical seeds produce byte-identical PDFs.
-        return _PDF_DATE_TOKEN_RE.sub(
-            rb"/\1 (" + _DETERMINISTIC_PDF_DATE + rb")",
-            raw_pdf,
-        )
+        return buf.getvalue()
     finally:
         for im in rgb_images:
             im.close()
@@ -686,15 +689,58 @@ def _strict_int_routing_value(raw: Any, *, name: str) -> int:
     return raw
 
 
+def _prepare_multipage_mutations(
+    mutation_dicts: Sequence[dict[str, Any]],
+    *,
+    rendered_pages: Sequence[RenderedDocument],
+    attempt_seed: int,
+) -> list[dict[str, Any]]:
+    """Resolve one shared ``corrected_text`` for unrouted multi-page ``handwritten_overwrite`` ops.
+
+    Ensures a repeated/carried-forward field overwritten without an explicit page index receives
+    the exact same handwritten value on every page where it appears (P1-A).
+    """
+    first_val_by_field: dict[str, str] = {}
+    for pg in rendered_pages:
+        for el in pg.gt_elements:
+            if el.role == "field" and el.key not in first_val_by_field:
+                first_val_by_field[el.key] = str(el.inner_text or el.text_content or "")
+
+    prepared: list[dict[str, Any]] = []
+    for idx, raw_op in enumerate(mutation_dicts):
+        op = dict(raw_op)
+        op_name = str(op.get("op") or "").strip().lower()
+        if (
+            op_name == "handwritten_overwrite"
+            and op.get("page_index") is None
+            and op.get("page_number") is None
+        ):
+            has_explicit_corr = any(
+                op.get(k) is not None and str(op.get(k)).strip() != ""
+                for k in ("corrected_text", "new_value", "corrected", "replacement", "text")
+            )
+            if not has_explicit_corr:
+                tf = str(op.get("target_field") or op.get("field") or "").strip()
+                orig_val = first_val_by_field.get(tf) if tf else None
+                shared_seed = (attempt_seed ^ ((idx + 1) * 0x517CC1B7)) & 0xFFFFFFFF
+                op["corrected_text"] = _derive_realistic_overwrite_text(
+                    orig_val, shared_seed
+                )
+        prepared.append(op)
+    return prepared
+
+
 def _mutations_for_page(
     mutation_dicts: Sequence[dict[str, Any]],
     *,
     page_index: int,
+    page_count: int = 1,
     page_field_keys: set[str],
     field_pages: Mapping[str, int],
     first_page_by_field: Mapping[str, int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Route field- or page-targeted mutations to ONE owning page; strip routing keys before dispatch."""
+    """Route field- or page-targeted mutations across pages and strip routing keys before dispatch."""
+    eff_page_count = max(1, int(page_count))
     routed: list[dict[str, Any]] = []
     for raw_op in mutation_dicts:
         op = dict(raw_op)
@@ -702,23 +748,41 @@ def _mutations_for_page(
         raw_pn = op.pop("page_number", None)
         if raw_pi is not None:
             pi = _strict_int_routing_value(raw_pi, name="page_index")
-            if pi < 0:
-                raise ValueError(f"mutation page_index must be >= 0, got {pi}")
+            if pi < 0 or pi >= eff_page_count:
+                raise ValueError(
+                    f"mutation page_index {pi} out of range for {eff_page_count}-page document "
+                    f"(valid: 0..{eff_page_count - 1})"
+                )
             if pi == page_index:
                 routed.append(op)
             continue
         if raw_pn is not None:
             pn = _strict_int_routing_value(raw_pn, name="page_number")
-            if pn < 1:
-                raise ValueError(f"mutation page_number must be >= 1, got {pn}")
+            if pn < 1 or pn > eff_page_count:
+                raise ValueError(
+                    f"mutation page_number {pn} out of range for {eff_page_count}-page document "
+                    f"(valid: 1..{eff_page_count})"
+                )
             if pn == page_index + 1:
                 routed.append(op)
             continue
         target_field = op.get("target_field") or op.get("field")
+        op_name = str(op.get("op") or "").strip().lower()
         if isinstance(target_field, str) and target_field.strip():
             tf = target_field.strip()
-            # F2: Route target_field mutations to ONE authoritative owning page so repeated /
-            # carried-forward fields never receive conflicting per-page handwritten overwrites.
+            if op_name == "handwritten_overwrite":
+                # P1-A: Apply unrouted handwritten_overwrite consistently to EVERY page
+                # displaying target_field so carried-forward headers never disagree across pages.
+                if tf in page_field_keys:
+                    routed.append(op)
+                elif (
+                    (not first_page_by_field or tf not in first_page_by_field)
+                    and tf not in field_pages
+                    and page_index == 0
+                ):
+                    routed.append(op)
+                continue
+            # Route other target_field mutations to ONE authoritative owning page.
             if tf in field_pages:
                 owner_page = int(field_pages[tf])
             elif first_page_by_field and tf in first_page_by_field:
@@ -1033,6 +1097,11 @@ def materialize_document(
         is_multipage_packet = len(rendered_pages) > 1
         degraded_pages: list[DegradedDocument] = []
         if is_multipage_packet:
+            prepared_muts = _prepare_multipage_mutations(
+                mutation_dicts,
+                rendered_pages=rendered_pages,
+                attempt_seed=attempt_seed,
+            )
             first_page_by_field: dict[str, int] = {}
             for p_idx, page_rendered in enumerate(rendered_pages):
                 for el in page_rendered.gt_elements:
@@ -1045,8 +1114,9 @@ def materialize_document(
                     else (attempt_seed + p_idx * 9973) & 0xFFFFFFFF
                 )
                 page_muts = _mutations_for_page(
-                    mutation_dicts,
+                    prepared_muts,
                     page_index=p_idx,
+                    page_count=len(rendered_pages),
                     page_field_keys={el.key for el in page_rendered.gt_elements},
                     field_pages=field_pages_map,
                     first_page_by_field=first_page_by_field,
@@ -1064,6 +1134,7 @@ def materialize_document(
             single_muts = _mutations_for_page(
                 mutation_dicts,
                 page_index=0,
+                page_count=1,
                 page_field_keys={el.key for el in rendered.gt_elements},
                 field_pages={},
             )
@@ -1092,8 +1163,11 @@ def materialize_document(
             fields_gt: dict[str, Any] = {}
             field_types: dict[str, str] = {}
             all_surviving_keys: set[str] = set()
+            all_surviving_element_keys: set[str] = set()
             all_packet_field_keys: set[str] = set()
+            all_packet_element_keys: set[str] = set()
             overwritten_field_keys: set[str] = set()
+            field_values_by_page: dict[str, dict[int, Any]] = {}
             raw_occluded_keys: list[str] = []
             merged_field_metadata: dict[str, Any] = {}
             merged_operators: list[dict[str, Any]] = []
@@ -1117,8 +1191,11 @@ def materialize_document(
                     int(pg_degraded.image_height),
                 )
                 for el in pg_rendered.gt_elements:
+                    all_packet_element_keys.add(el.key)
                     if el.role == "field":
                         all_packet_field_keys.add(el.key)
+                for el in pg_degraded.surviving_elements:
+                    all_surviving_element_keys.add(el.key)
                 pg_passed, pg_gates = _run_document_gates_detailed(
                     pg_rendered,
                     pg_degraded,
@@ -1154,15 +1231,17 @@ def materialize_document(
                     and (
                         str(fmeta.get("source") or "").lower() == "handwritten_overwrite"
                         or bool(fmeta.get("overwritten"))
+                        or bool(fmeta.get("was_overwritten"))
                         or "original_value" in fmeta
                     )
                 }
                 pg_surviving, pg_types = extract_fields_from_gt(
                     pg_degraded.surviving_elements
                 )
-                # F2: Preserve an explicitly overwritten/mutated field value rather than letting
-                # an unmutated repeated header on a later page clobber it.
+                # P1-A / F2: Track every surviving occurrence per field across pages so we can
+                # verify cross-occurrence consistency and preserve overwritten values cleanly.
                 for fk, fv in pg_surviving.items():
+                    field_values_by_page.setdefault(fk, {})[page_number] = fv
                     if fk in pg_overwritten:
                         fields_gt[fk] = fv
                         overwritten_field_keys.add(fk)
@@ -1202,10 +1281,12 @@ def materialize_document(
                 for dk in pg_degraded.dropped_keys:
                     if dk not in raw_dropped_keys:
                         raw_dropped_keys.append(dk)
-                for ok_k, ok_frac in pg_degraded.occlusion_fractions.items():
-                    frac = float(ok_frac)
+                # P2-6: Take min occlusion fraction across ALL pages where a key appears
+                # (including clean 0.0 pages where occlusion_fractions may omit the key).
+                page_seen_keys = {el.key for el in pg_rendered.gt_elements}
+                for ok_k in page_seen_keys | set(pg_degraded.occlusion_fractions.keys()):
+                    frac = float(pg_degraded.occlusion_fractions.get(ok_k, 0.0))
                     if ok_k in merged_occlusion_fractions:
-                        # Prefer the clearest (lowest occlusion) observation across pages (F13).
                         merged_occlusion_fractions[ok_k] = min(
                             merged_occlusion_fractions[ok_k], frac
                         )
@@ -1238,17 +1319,46 @@ def materialize_document(
                 k for k in raw_occluded_keys if k not in all_surviving_keys
             ]
             merged_dropped_keys: list[str] = [
-                k for k in raw_dropped_keys if k not in all_surviving_keys
+                k for k in raw_dropped_keys if k not in all_surviving_element_keys
             ]
             for occ_key in merged_occluded_fields:
                 fields_gt[occ_key] = None
 
-            # F13: Packet-level destructive occlusion budget across ALL pages.
-            total_field_count = max(
-                1, len(all_packet_field_keys | set(fields_gt.keys()))
+            # P1-A: Cross-occurrence consistency gate — every surviving non-occluded occurrence
+            # of a repeated/carried-forward field across pages must agree on the same value.
+            inconsistent_fields: dict[str, dict[int, Any]] = {
+                fk: page_vals
+                for fk, page_vals in field_values_by_page.items()
+                if len({str(v).strip() for v in page_vals.values()}) > 1
+            }
+            consistency_ok = not inconsistent_fields
+            gate_results.append(
+                {
+                    "gate": "field_value_consistency",
+                    "passed": consistency_ok,
+                    "reason": None if consistency_ok else "field_value_inconsistent",
+                    "metrics": {
+                        "checked_fields": len(field_values_by_page),
+                        "inconsistent_fields": sorted(inconsistent_fields.keys()),
+                        "page_count": len(degraded_pages),
+                    },
+                }
             )
+            if not consistency_ok:
+                all_pages_passed = False
+
+            # F13 / P2-3: Packet-level destructive occlusion budget across ALL pages.
+            # Evaluate fields for fields-extraction tasks and ALL GT elements for page_ocr/layout.
+            if task_family == "fields":
+                budget_total_count = max(
+                    1, len(all_packet_field_keys | set(fields_gt.keys()))
+                )
+                budget_destroyed_count = len(merged_occluded_fields)
+            else:
+                budget_total_count = max(1, len(all_packet_element_keys))
+                budget_destroyed_count = len(merged_dropped_keys)
             eff_destroyed_fraction = round(
-                len(merged_occluded_fields) / total_field_count, 4
+                budget_destroyed_count / budget_total_count, 4
             )
             occ_budget_ok = eff_destroyed_fraction <= float(
                 parsed.max_destroyed_fraction
@@ -1261,7 +1371,8 @@ def materialize_document(
                     "metrics": {
                         "destroyed_fraction": eff_destroyed_fraction,
                         "occluded_field_count": len(merged_occluded_fields),
-                        "total_field_count": total_field_count,
+                        "dropped_element_count": len(merged_dropped_keys),
+                        "total_count": budget_total_count,
                         "page_count": len(degraded_pages),
                     },
                 }
@@ -1557,8 +1668,11 @@ def materialize_document(
         last_result = result
         if passed:
             return result
-        # Do not retry deterministic excessive GT destruction caused by caller's requested mutation.
-        if any(g["reason"] == "excessive_gt_destruction" for g in gate_results):
+        # Do not retry deterministic failures caused by caller's requested mutations.
+        if any(
+            g["reason"] in ("excessive_gt_destruction", "field_value_inconsistent")
+            for g in gate_results
+        ):
             return result
 
     assert last_result is not None

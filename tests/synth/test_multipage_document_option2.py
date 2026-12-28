@@ -793,6 +793,8 @@ def test_f2_carried_forward_field_overwrite_single_owning_page_and_gt_preservati
 ) -> None:
     _patch_three_page_doc(monkeypatch, split="train")
 
+    # 1. Unrouted handwritten_overwrite with explicit new_value applies consistently to ALL
+    #    pages owning repeated field invoice_number (pages 1 & 2) so they never disagree!
     res = doc_factory.materialize_document(
         {
             "family": "invoice",
@@ -810,17 +812,79 @@ def test_f2_carried_forward_field_overwrite_single_owning_page_and_gt_preservati
         split="train",
     )
     assert res.quality["passed"] is True, res.quality
-    # Overwrite MUST hit ONLY ONE authoritative owning page (page 1), never page 2!
     damage = res.ground_truth["damage_records"]
     overwrite_recs = [rec for rec in damage if rec.get("op") == "handwritten_overwrite"]
-    assert len(overwrite_recs) == 1
-    assert overwrite_recs[0]["page_number"] == 1
-    # Merged GT MUST preserve the overwritten value (NOT clobbered by page 2's repeated header)!
+    assert {rec["page_number"] for rec in overwrite_recs} == {1, 2}
     assert res.ground_truth["fields"]["invoice_number"] == "INV-MP-2026-999-REV"
     inv_meta = res.ground_truth["field_metadata"]["invoice_number"]
     assert inv_meta.get("was_overwritten") is True
     assert inv_meta.get("corrected_value") == "INV-MP-2026-999-REV"
-    assert inv_meta.get("page_number") == 1
+    consistency_gate = next(
+        g for g in res.quality["gate_results"] if g["gate"] == "field_value_consistency"
+    )
+    assert consistency_gate["passed"] is True
+
+    # 2. Unrouted handwritten_overwrite WITHOUT explicit corrected_text resolves ONE shared
+    #    value per packet and applies it identically across pages 1 & 2 (P1-A).
+    res_auto = doc_factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "perturb_profile": "office_scan",
+            "mutations": [
+                {
+                    "op": "handwritten_overwrite",
+                    "target_field": "invoice_number",
+                }
+            ],
+        },
+        seed=42,
+        split="train",
+    )
+    assert res_auto.quality["passed"] is True, res_auto.quality
+    assert res_auto.ground_truth["fields"]["invoice_number"] != "INV-MP-2026-001"
+    auto_recs = [
+        rec
+        for rec in res_auto.ground_truth["damage_records"]
+        if rec.get("op") == "handwritten_overwrite"
+    ]
+    assert {rec["page_number"] for rec in auto_recs} == {1, 2}
+
+    # 3. Explicit conflicting overwrites across pages MUST fail quality gate with
+    #    reason="field_value_inconsistent" (P1-A).
+    res_conflict = doc_factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "perturb_profile": "office_scan",
+            "max_retries": 0,
+            "mutations": [
+                {
+                    "op": "handwritten_overwrite",
+                    "target_field": "invoice_number",
+                    "page_number": 1,
+                    "new_value": "INV-CONFLICT-A",
+                },
+                {
+                    "op": "handwritten_overwrite",
+                    "target_field": "invoice_number",
+                    "page_number": 2,
+                    "new_value": "INV-CONFLICT-B",
+                },
+            ],
+        },
+        seed=42,
+        split="train",
+    )
+    assert res_conflict.quality["passed"] is False
+    conflict_gate = next(
+        g
+        for g in res_conflict.quality["gate_results"]
+        if g["gate"] == "field_value_consistency"
+    )
+    assert conflict_gate["passed"] is False
+    assert conflict_gate["reason"] == "field_value_inconsistent"
+    assert "invoice_number" in conflict_gate["metrics"]["inconsistent_fields"]
 
 
 def test_f3_f9_f16_pdf_determinism_1_5s_digest_and_tamper_rejection(
@@ -842,6 +906,10 @@ def test_f3_f9_f16_pdf_determinism_1_5s_digest_and_tamper_rejection(
 
     assert res1.pdf_bytes is not None and res2.pdf_bytes is not None
     assert res1.pdf_bytes == res2.pdf_bytes
+    # P1-N1: Valid PDF xref table (startxref points directly to b"xref", not shifted by regex!).
+    m_xref = re.search(rb"startxref\s+(\d+)\s+%%EOF", res1.pdf_bytes)
+    assert m_xref is not None
+    assert res1.pdf_bytes[int(m_xref.group(1)) :].startswith(b"xref")
     assert (
         hashlib.sha256(res1.pdf_bytes).hexdigest()
         == hashlib.sha256(res2.pdf_bytes).hexdigest()
@@ -1134,6 +1202,30 @@ def test_f6_page_targeted_mutation_strips_routing_keys_and_rejects_bad_int(
             split="train",
         )
 
+    # P2-1: Out-of-range explicit page_number / page_index raises clear ValueError.
+    with pytest.raises(ValueError, match="out of range"):
+        doc_factory.materialize_document(
+            {
+                "family": "invoice",
+                "template_variant": "invoice_gst_tally",
+                "perturb_profile": "office_scan",
+                "mutations": [{"op": "black_redaction", "page_number": 5}],
+            },
+            seed=42,
+            split="train",
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        doc_factory.materialize_document(
+            {
+                "family": "invoice",
+                "template_variant": "invoice_gst_tally",
+                "perturb_profile": "office_scan",
+                "mutations": [{"op": "black_redaction", "page_index": 3}],
+            },
+            seed=42,
+            split="train",
+        )
+
 
 def test_f7_media_pages_strict_mime_kind_unique_page_and_sha256_validation(
     tmp_path: Path,
@@ -1319,6 +1411,47 @@ def test_f8_symlinked_scenario_directory_rejected_at_runtime(tmp_path: Path) -> 
         _build_multimodal_user_content(bundle, doc, "Extract fields.")
     with pytest.raises(ValueError, match="symlink"):
         stage_scenario_media(bundle, tmp_path / "work", "doc_alias", scenario_doc=doc)
+
+    # P2-4: A symlinked bundle_dir root (e.g. current -> bundle_f8) MUST work cleanly for
+    # legitimate non-symlink files inside scenarios/<key>/, while still rejecting internal symlinks.
+    bundle_link = tmp_path / "current_release"
+    bundle_link.symlink_to(bundle)
+    real_doc = {
+        "key": "doc_real",
+        "scenario_key": "doc_real",
+        "media_kind": "image",
+        "media_mime": "image/png",
+        "media_path": "scenarios/doc_real/media.png",
+        "media_artifact_id": p1_id,
+        "media_pages": [
+            {
+                "page_number": 1,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_real/page_1.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+            {
+                "page_number": 2,
+                "media_artifact_id": p1_id,
+                "media_path": "scenarios/doc_real/page_2.png",
+                "media_mime": "image/png",
+                "media_kind": "image",
+            },
+        ],
+    }
+    content, _ = _build_multimodal_user_content(
+        bundle_link, real_doc, "Extract fields."
+    )
+    assert isinstance(content, list)
+    assert len([p for p in content if p.get("type") == "image_url"]) == 2
+    staged = stage_scenario_media(
+        bundle_link, tmp_path / "work_link", "doc_real", scenario_doc=real_doc
+    )
+    assert len(staged) == 2
+    # Internal symlink beneath the symlinked bundle root is STILL strictly rejected.
+    with pytest.raises(ValueError, match="symlink"):
+        _build_multimodal_user_content(bundle_link, doc, "Extract fields.")
 
 
 def test_f10_pdf_opt_in_strict_and_subprocess_adapter_blocks_etc_passwd(
@@ -1524,8 +1657,107 @@ def test_f13_merged_dropped_keys_occlusion_budget_and_field_pages_cap(
         split="train",
     )
     assert res.quality["passed"] is True, res.quality
-    # Because invoice_number is legible on page 1, it MUST NOT be dropped or occluded!
+    # Because invoice_number is legible on page 1, it MUST NOT be dropped or occluded,
+    # AND its merged occlusion_fraction MUST be 0.0 (min across pages, P2-6)!
     assert res.ground_truth["fields"]["invoice_number"] == "INV-MP-2026-001"
     assert "invoice_number" not in res.ground_truth["occluded_fields"]
+    assert res.metadata["occlusion_fractions"]["invoice_number"] == pytest.approx(0.0)
     # Out-of-range field_pages entry (25 >= 3 rendered pages) MUST be dropped.
     assert "ghost_field" not in res.ground_truth["field_pages"]
+
+
+def test_p2_3_multipage_page_ocr_occlusion_budget_counts_all_elements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_tmpl = doc_factory.build_document_template(
+        family="invoice",
+        template_variant="invoice_gst_tally",
+        split="train",
+        seed=42,
+    )
+    # Build a 2-page packet containing only non-field title/table elements.
+    p1 = RenderedDocument(
+        png_bytes=_make_distinct_page_png((30, 64, 175), 180),
+        image_width=600,
+        image_height=800,
+        viewport={"width": 600, "height": 800},
+        gt_elements=(
+            DomGtElement(
+                key="p1_title",
+                role="title",
+                field_type="string",
+                inner_text="PAGE 1 BODY",
+                text_content="PAGE 1 BODY",
+                bbox=(40.0, 40.0, 500.0, 120.0),
+                overflow=False,
+                visible=True,
+                font_family="Inter",
+                page_index=0,
+            ),
+        ),
+        errors=(),
+        template_family="invoice",
+        font_paths=real_tmpl.font_paths,
+    )
+    p2 = RenderedDocument(
+        png_bytes=_make_distinct_page_png((15, 118, 110), 320),
+        image_width=600,
+        image_height=800,
+        viewport={"width": 600, "height": 800},
+        gt_elements=(
+            DomGtElement(
+                key="p2_table",
+                role="table",
+                field_type="string",
+                inner_text="PAGE 2 TABLE",
+                text_content="PAGE 2 TABLE",
+                bbox=(40.0, 200.0, 500.0, 320.0),
+                overflow=False,
+                visible=True,
+                font_family="Inter",
+                page_index=1,
+            ),
+        ),
+        errors=(),
+        template_family="invoice",
+        font_paths=real_tmpl.font_paths,
+    )
+    pkt = RenderedDocumentPacket(
+        pages=(p1, p2),
+        pdf_bytes=None,
+        fields={},
+        field_types={},
+        field_pages={},
+        carried_forward_fields={},
+        device_scale_factor=2.0,
+        template_family="invoice",
+        template_variant="invoice_gst_tally",
+        font_paths=real_tmpl.font_paths,
+    )
+    _patch_three_page_doc(monkeypatch, split="train", packet=pkt)
+
+    res = doc_factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "task_family": "page_ocr",
+            "perturb_profile": "office_scan",
+            "max_retries": 0,
+            "max_destroyed_fraction": 0.4,
+            "mutations": [
+                {"op": "black_redaction", "target_field": "p1_title", "page_number": 1},
+                {"op": "black_redaction", "target_field": "p2_table", "page_number": 2},
+            ],
+        },
+        seed=42,
+        split="train",
+    )
+    assert res.quality["passed"] is False
+    budget_gate = next(
+        g
+        for g in res.quality["gate_results"]
+        if g["gate"] == "destructive_occlusion_budget"
+    )
+    assert budget_gate["passed"] is False
+    assert budget_gate["reason"] == "excessive_gt_destruction"
+    assert budget_gate["metrics"]["destroyed_fraction"] > 0.4

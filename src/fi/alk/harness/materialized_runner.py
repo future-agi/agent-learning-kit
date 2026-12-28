@@ -219,10 +219,13 @@ def _stage_lock_for(work_directory: Path, source_key: str) -> threading.Lock:
 
 
 def _has_symlink_component(root: Path, rel: Path) -> bool:
-    """Return True if any path component from ``root`` through ``rel`` is a symlink (F8)."""
+    """Return True if any relative path component beneath ``root`` is a symlink (F8 / P2-4).
+
+    Callers should resolve ``root`` once beforehand so a symlinked bundle root directory
+    (e.g. ``current -> release_v1``) works cleanly while any symlink inside the bundle
+    (``scenarios/``, ``scenarios/<key>/``, or media files) is still strictly rejected.
+    """
     cursor = Path(root)
-    if cursor.is_symlink():
-        return True
     for part in rel.parts:
         cursor = cursor / part
         if cursor.is_symlink():
@@ -304,12 +307,13 @@ def _resolve_confined_scenario_media(
         raise ValueError(
             f"unsafe media_path {media_path!r} does not belong to scenario {sc_key!r}"
         )
-    full_path = Path(bundle_dir) / rel
-    if _has_symlink_component(Path(bundle_dir), rel):
+    resolved_bundle = Path(bundle_dir).resolve()
+    full_path = resolved_bundle / rel
+    if _has_symlink_component(resolved_bundle, rel):
         raise ValueError(f"unsafe symlink component in media_path: {media_path!r}")
     if full_path.is_symlink() or not full_path.is_file():
         raise FileNotFoundError(f"scenario media file missing: {media_path!r}")
-    scenarios_root = (Path(bundle_dir) / "scenarios").resolve()
+    scenarios_root = (resolved_bundle / "scenarios").resolve()
     try:
         resolved = full_path.resolve(strict=True)
         resolved.relative_to(scenarios_root)
