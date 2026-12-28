@@ -1261,6 +1261,15 @@ def capacity_line(supports: int, written: int, asked: int) -> str:
     return f"this agent supports about {supports} distinct scenarios; wrote {written} of {asked}"
 
 
+def _merged_grid(held: dict[str, list[str]] | None, given: dict[str, list[str]]) -> dict[str, list[str]]:
+    """The held grid with the given levels added: merged, never replaced, since cases were counted against it."""
+    merged = {axis: list(levels) for axis, levels in (held or {}).items()}
+    for axis, levels in given.items():
+        seen = merged.setdefault(axis, [])
+        seen.extend(level for level in levels if level not in seen)
+    return merged
+
+
 def _dealt_axes(grid: dict[str, list[str]] | None) -> dict[str, list[str]]:
     """The axes a deal divides: every one but those rare by design, which each writer spreads across its own cases."""
     return {
@@ -5088,6 +5097,8 @@ def scenario_tools(
     kept[:] = unique
     used.update(one.scenario_key for one in kept)
     as_loaded = {one.scenario_key: one.model_dump(mode="json") for one in kept}
+    # A suite that held cases when the session opened: a plain Add (no asked_for) to it is dealt with no grid.
+    reopened = bool(kept)
 
     def asked_count() -> int:
         return int(target["count"] or 0) if can_grow else wanted
@@ -6054,11 +6065,15 @@ def scenario_tools(
             if one["open"] and len(one["owned"]) < sum(one["cells"].values())
         )
 
+    def dealt_by_count() -> bool:
+        """A reopened suite with no grid and no levels asked for: what is added is dealt by count, any cell."""
+        return reopened and not target.get("axes") and not target.get("asked")
+
     def needs_a_round() -> bool:
-        """Whether what is left to write is more than one writer's share, with a grid to deal and no round out."""
+        """Whether more than one writer's share is left, with a grid or a count to deal and no round out."""
         return (
             not target.get("variations")
-            and bool(target.get("axes"))
+            and (bool(target.get("axes")) or dealt_by_count())
             and not target.get("no_rounds")
             and cap() - len(kept) > max(cases_per_writer(), deal_above())
             and not _round_out()
@@ -6197,8 +6212,8 @@ def scenario_tools(
             f"{cap() - len(kept)} cases are left to write, more than {max(cases_per_writer(), deal_above())}, so "
             "this suite is written in deals: call suite_progress to deal the round, then brief one "
             "scenario_writer per deal in one message, each passing deal=<its name> on every "
-            "submit_scenario. To write the whole suite in this session instead, call suite_progress with "
-            "deal=false. A writer handed no deal reports this and stops."
+            "submit_scenario. Only a session with no scenario_writer to brief writes the suite itself, after "
+            "suite_progress with deal=false. A writer handed no deal reports this and stops."
             if held is None and not deal and needs_a_round()
             else ""
         )
@@ -6731,6 +6746,20 @@ def scenario_tools(
                 "variations is not taken: this session has a fixed target and cannot switch to "
                 "targeted variations mode."
             )
+        why = " ".join(str(args.get("cannot_widen") or "").split())
+        grid = {
+            str(axis).strip(): [str(one).strip() for one in levels if str(one).strip()]
+            for axis, levels in (args.get("axes") or {}).items()
+            if str(axis).strip() and isinstance(levels, list)
+        }
+        if why:
+            # Decided before anything changes: the reason stands only where the declared grid is short of the count.
+            holds = suite_capacity(_merged_grid(target.get("axes"), grid))
+            if want_variations or not holds or (count if can_grow else wanted) <= holds:
+                return _err(
+                    f"cannot_widen is not taken: no declared grid holds fewer cases than {count}. Nothing "
+                    "changed; call aim_for again without it."
+                )
         target["count"] = count
         said = f"aiming for {count}. {len(kept)} written so far"
         people = str(args.get("people") or "").strip().lower()
@@ -6792,11 +6821,6 @@ def scenario_tools(
         vocabulary = [
             str(one).strip() for one in (args.get("keywords") or []) if str(one).strip()
         ]
-        grid = {
-            str(axis).strip(): [str(one).strip() for one in levels if str(one).strip()]
-            for axis, levels in (args.get("axes") or {}).items()
-            if str(axis).strip() and isinstance(levels, list)
-        }
         if grid:
             if "none" in grid.get("overlay_intensity", []):
                 grid["overlay_intensity"] = list(dict.fromkeys(
@@ -6807,14 +6831,7 @@ def scenario_tools(
             wrong = _grid_off_the_framework({**(target.get("axes") or {}), **grid})
             if wrong:
                 return _err(wrong)
-            # Merged, never replaced: scenarios have already been counted against this grid.
-            merged = {
-                axis: list(levels)
-                for axis, levels in (target.get("axes") or {}).items()
-            }
-            for axis, levels in grid.items():
-                seen = merged.setdefault(axis, [])
-                seen.extend(level for level in levels if level not in seen)
+            merged = _merged_grid(target.get("axes"), grid)
             target["axes"] = merged
             grid = merged
             said += (
@@ -6973,7 +6990,6 @@ def scenario_tools(
                 "bounds apply"
             )
         supports = suite_capacity(target.get("axes"))
-        why = " ".join(str(args.get("cannot_widen") or "").split())
         thin = not variations and bool(supports) and asked_count() > supports
         holds = (
             f"the plan's {_cells_in(target.get('axes'))} cells hold about {cases_per_cell()} distinct cases each, "
@@ -7113,7 +7129,8 @@ def scenario_tools(
             f"({deal_above()}) and no round is out, this deals the next round, and a new case submitted without a deal "
             "is refused until one is dealt; below it one session may write the suite, or deal a round with `deal`. "
             "Then brief one scenario_writer per deal in one message, each passing deal=<its name> on every "
-            "submit_scenario. `deal: false` writes the suite without rounds from then on: no "
+            "submit_scenario. `deal: false`, only where plan-suite says so (no scenario_writer to brief, or your "
+            "instructions say not to deal), writes the suite without rounds from then on: no "
             "round is dealt and no case is refused for lacking one, until `deal: true` deals again."
         ),
         schema({"names": bool, "deal": bool, "end_round": bool, "writers": int, "for_writers": str}, []),
@@ -7172,20 +7189,21 @@ def scenario_tools(
         if bool(args.get("end_round")) or dealing:
             for one in deals.values():
                 one["open"] = False
+        grid = target.get("axes") or {}
         if dealing:
-            if not target.get("axes"):
+            if not grid and not dealt_by_count():
                 return _err(
                     "Declare the grid with aim_for first: a deal is cells of it."
                 )
             for one in deals.values():
                 one["open"] = False
-            axes = list(_dealt_axes(target["axes"]))
+            axes = list(_dealt_axes(grid))
             left = cap() - len(kept)
             # The builder's number of writers, held only to the ceiling, shares out everything left; with none
             # named, each writer takes the default share.
             at_once = min(chosen, MOST_WORKERS_AT_ONCE) if chosen else MOST_WORKERS_AT_ONCE
             shares = deal_cells(
-                target["axes"],
+                grid,
                 kept,
                 left,
                 writers_at_once=at_once,
@@ -7202,7 +7220,7 @@ def scenario_tools(
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
                 briefs.append(deal_brief(name, share, axes))
-            summary = suite_summary(kept, target["axes"], fixed_caller=_fixed_authenticated_caller(contract))
+            summary = suite_summary(kept, grid, fixed_caller=_fixed_authenticated_caller(contract))
             where = write_round_file(destination, str(target.get("for_writers") or ""), summary, briefs)
             return _ok(
                 "\n".join(lines)
@@ -7223,7 +7241,7 @@ def scenario_tools(
             for name in out:
                 share = deals[name]["cells"] - Counter(deals[name]["owned"].values())
                 left.append(deal_brief(name, share, deals[name]["axes"]))
-            summary = suite_summary(kept, target["axes"], fixed_caller=_fixed_authenticated_caller(contract))
+            summary = suite_summary(kept, grid, fixed_caller=_fixed_authenticated_caller(contract))
             where = write_round_file(destination, str(target.get("for_writers") or ""), summary, left)
             lines.append(
                 f"\nA round is out and {len(out)} of its deals still have cases to write, a deal whose writer "
