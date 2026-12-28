@@ -51,6 +51,64 @@ def test_node_loads_the_hook_from_the_option_the_sandbox_sets(tmp_path: Path) ->
         assert result.stderr == "simulation mark hook: applied\n"
 
 
+def test_a_node_child_of_a_hooked_python_process_exports_with_our_key(
+    tmp_path: Path,
+) -> None:
+    import json
+    import os
+    import sys
+
+    world = tmp_path / "world"
+    world.mkdir()
+    for name in ("simulation_mark_bootstrap.py", _HOOK.name, "tool_trace_node.cjs"):
+        shutil.copyfile(_HOOK.with_name(name), world / name)
+    (world / "sitecustomize.py").write_text(
+        pr._SIMULATION_MARK_SITECUSTOMIZE, encoding="utf-8"
+    )
+    mark = pr._node_require_option(world / _HOOK.name)
+    tool = pr._node_require_option(world / "tool_trace_node.cjs")
+    server, received = _start_json_collector()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1/traces"
+        agent = f"""
+await fetch({url!r}, {{ method: "POST", body: "{{}}",
+  headers: {{ "content-type": "application/json", "x-api-key": "customer-key" }} }});
+"""
+        node = [_NODE, "--input-type=module", "-e", agent]
+        spawn = (
+            "import json, os, subprocess, sys\n"
+            "assert 'FI_SIMULATION_INGEST_API_KEY' not in os.environ\n"
+            "subprocess.run(json.loads(sys.argv[1]), check=True)\n"
+        )
+        for options in (mark, f"{mark} {tool}", tool):
+            result = subprocess.run(
+                [sys.executable, "-c", spawn, json.dumps(node)],
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "PYTHONPATH": str(world),
+                    "NODE_OPTIONS": options,
+                    "ALK_HOOK_AUTH_TOKEN": "token",
+                    "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
+                    "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": url,
+                },
+                cwd=tmp_path,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert result.returncode == 0, result.stderr
+        assert [headers["x-api-key"] for headers, _ in received] == [
+            "ingest-key",
+            "ingest-key",
+            "customer-key",
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_node_reads_only_first_line_of_two_line_call_file(tmp_path: Path) -> None:
     import http.server
     import json

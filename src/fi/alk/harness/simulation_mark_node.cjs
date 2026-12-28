@@ -7,9 +7,10 @@
  * runs inside the CUSTOMER's Node process before their code. It uses Node's own modules only.
  *
  * Node has no SDK constructor every exporter goes through, so this hook works on the request
- * instead: it wraps `fetch` and `http.request`/`https.request`, and acts only on a POST to the
- * collector (the scheme, host and port of `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) on one of its two
- * trace routes: that endpoint's path (`<base>/v1/traces`), or `<base>/tracer/v1/traces`, where
+ * instead: it wraps `fetch`, `http.request`/`https.request` and the `Agent` of every undici
+ * package the process loads, since traceAI's exporter sends through a private one. It acts only on
+ * a POST to the collector (the scheme, host and port of `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) on
+ * one of its two trace routes: that endpoint's path (`<base>/v1/traces`), or `<base>/tracer/v1/traces`, where
  * traceAI's `register()` posts, since the platform sets `FI_BASE_URL` to the collector. The
  * collector's other routes are untouched. On such a request it
  *   - replaces only the Future AGI authentication headers with the agent's ingest key, and
@@ -1982,6 +1983,97 @@ function install() {
     wrapped[PATCHED] = true;
     module.request = wrapped;
   }
+
+  // --- undici ------------------------------------------------------------------------------
+
+  const UNDICI_AGENT_FILE = /[\\/]undici[\\/]lib[\\/](?:dispatcher[\\/])?agent\.js$/;
+  const TRUST_OPTIONS = new Set(["rejectUnauthorized", "ca", "timeout"]);
+
+  function privateField(object, description) {
+    const key = Object.getOwnPropertySymbols(object).find((one) => one.description === description);
+    return key === undefined ? undefined : object[key];
+  }
+
+  /**
+   * Whether an undici Agent connects where the request says: the package's own class and pool
+   * factory, and no connector, socket, DNS lookup or interceptor of the caller's. Like
+   * `stockAgent`, any other may lead anywhere, so its request is never given the key.
+   */
+  function stockUndiciAgent(agent, Agent, stockFactory) {
+    const options = privateField(agent, "options");
+    if (agent.constructor !== Agent || !options || options.interceptors || options.socketPath) return false;
+    if (typeof stockFactory !== "function" || privateField(agent, "factory") !== stockFactory) return false;
+    return [options.connect, options.tls].every(
+      (one) =>
+        one === undefined ||
+        one === null ||
+        (typeof one === "object" && Object.keys(one).every((name) => TRUST_OPTIONS.has(name))),
+    );
+  }
+
+  /** The dispatch options with our key and marks. A request `fetch` already gave our key is kept. */
+  function markedDispatch(opts) {
+    const iterable = opts.headers && !Array.isArray(opts.headers) && opts.headers[Symbol.iterator];
+    const headers = iterable ? Object.fromEntries(opts.headers) : opts.headers;
+    const valueOf = (name) =>
+      headerEntries(headers).find(([one]) => String(one).toLowerCase() === name)?.[1];
+    if (String(valueOf(AUTH_HEADERS[0])) === apiKey) return opts;
+    const { body } = opts;
+    try {
+      if (typeof body !== "string" && !(body instanceof Uint8Array)) throw new TypeError("not a whole body");
+      const swapped = withOurKey(headers);
+      const marked = mark(Buffer.from(body), valueOf("content-type"), valueOf("content-encoding"));
+      if (marked === null) return { ...opts, headers: swapped };
+      const kept = Object.entries(swapped).filter(([name]) => name.toLowerCase() !== "content-length");
+      return { ...opts, headers: Object.fromEntries(kept), body: marked };
+    } catch (_) {
+      write("failed");
+      return { ...opts, headers: withoutAuth(headers) };
+    }
+  }
+
+  function patchUndiciAgent(Agent) {
+    const original = Agent.prototype.dispatch;
+    if (typeof original !== "function" || original[PATCHED]) return;
+    const stockFactory = privateField(new Agent(), "factory");
+    const wrapped = function dispatch(opts, handler) {
+      let sent = opts;
+      try {
+        const url = new URL(String(opts.origin));
+        if (
+          aimedAtUs(opts.method, url.protocol, url.hostname, url.port, opts.path) &&
+          stockUndiciAgent(this, Agent, stockFactory)
+        ) {
+          sent = markedDispatch(opts);
+          if (opts.maxRedirections || privateField(this, "maxRedirections")) {
+            sent = { ...sent, maxRedirections: 0 };
+          }
+        }
+      } catch (_) {
+        write("failed");
+      }
+      return original.call(this, sent, handler);
+    };
+    wrapped[PATCHED] = true;
+    Agent.prototype.dispatch = wrapped;
+  }
+
+  const originalLoad = nodeModule._load;
+  nodeModule._load = function _load(request, parent, isMain) {
+    const loaded = originalLoad.apply(this, arguments);
+    try {
+      if (
+        typeof loaded === "function" &&
+        /(?:^|[\\/])agent(?:\.js)?$/.test(String(request)) &&
+        UNDICI_AGENT_FILE.test(nodeModule._resolveFilename(request, parent, isMain))
+      ) {
+        patchUndiciAgent(loaded);
+      }
+    } catch (_) {
+      write("failed");
+    }
+    return loaded;
+  };
 
   patchRequest(http, "http:");
   patchRequest(https, "https:");

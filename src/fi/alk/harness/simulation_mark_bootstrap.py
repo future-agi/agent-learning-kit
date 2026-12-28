@@ -75,6 +75,7 @@ _CACHED_INGEST: tuple[str, str] | None = None
 _CHILD_ENV_HOOKED = False
 _HOOK_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 _NODE_TOOL_HOOK = "tool_trace_node.cjs"
+_NODE_MARK_HOOK = "simulation_mark_node.cjs"
 _TRACES_ENDPOINT = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
 _GENERIC_ENDPOINT = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _TRACES_HEADERS = "OTEL_EXPORTER_OTLP_TRACES_HEADERS"
@@ -875,10 +876,13 @@ def _hook_propagation_pairs() -> list:
     pairs = []
     if _HOOK_AUTH_TOKEN:
         pairs.append((_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN))
-    if _CACHED_INGEST is not None:
-        pairs.append((_INGEST_API_KEY, _CACHED_INGEST[0]))
-        pairs.append((_INGEST_SECRET_KEY, _CACHED_INGEST[1]))
-    return pairs
+    return pairs + _ingest_pairs()
+
+
+def _ingest_pairs() -> list:
+    if _CACHED_INGEST is None:
+        return []
+    return [(_INGEST_API_KEY, _CACHED_INGEST[0]), (_INGEST_SECRET_KEY, _CACHED_INGEST[1])]
 
 
 def _is_hooked_python_executable(exe: object) -> bool:
@@ -990,11 +994,11 @@ def _is_hooked_node_executable(exe: object) -> bool:
     return True
 
 
-def _node_options_has_tool_trace_hook(node_options: str) -> bool:
+def _node_options_has_hook(node_options: str, hook: str) -> bool:
     if not node_options:
         return False
     try:
-        expected = os.path.realpath(os.path.join(_HOOK_DIR, _NODE_TOOL_HOOK))
+        expected = os.path.realpath(os.path.join(_HOOK_DIR, hook))
     except OSError:
         return False
     try:
@@ -1016,10 +1020,19 @@ def _node_options_has_tool_trace_hook(node_options: str) -> bool:
     return False
 
 
-def _should_propagate_node_token(executables: object, node_options: str) -> bool:
-    if not _HOOK_AUTH_TOKEN:
-        return False
-    if not _node_options_has_tool_trace_hook(node_options):
+def _node_hook_pairs(node_options: str) -> list:
+    """What the hooks named in NODE_OPTIONS need: the token for the tool-call hook, and the
+    ingest key for the mark hook. A Node process that loads neither is given nothing."""
+    pairs = []
+    if _HOOK_AUTH_TOKEN and _node_options_has_hook(node_options, _NODE_TOOL_HOOK):
+        pairs.append((_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN))
+    if _node_options_has_hook(node_options, _NODE_MARK_HOOK):
+        pairs += _ingest_pairs()
+    return pairs
+
+
+def _should_propagate_to_node(executables: object, node_options: str) -> bool:
+    if not _node_hook_pairs(node_options):
         return False
     if isinstance(executables, (str, bytes, bytearray)):
         candidates = [executables]
@@ -1113,13 +1126,11 @@ def _install_child_env_hooks() -> None:
                     executable_list = args_list[1]
                     env_list = args_list[5]
                     pypath = _extract_from_env_list(env_list, "PYTHONPATH")
+                    node_options = _extract_from_env_list(env_list, "NODE_OPTIONS")
                     if _should_propagate_to_child(executable_list, argv, pypath):
                         pairs = _hook_propagation_pairs()
-                    elif _should_propagate_node_token(
-                        executable_list,
-                        _extract_from_env_list(env_list, "NODE_OPTIONS"),
-                    ):
-                        pairs = [(_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN)]
+                    elif _should_propagate_to_node(executable_list, node_options):
+                        pairs = _node_hook_pairs(node_options)
                     else:
                         pairs = []
                     if pairs:
@@ -1144,12 +1155,11 @@ def _install_child_env_hooks() -> None:
                     path: object, argv: object, env: object, *rest: object, **kw: object
                 ) -> object:
                     pypath = _env_text(env, "PYTHONPATH")
+                    node_options = _env_text(env, "NODE_OPTIONS")
                     if _should_propagate_to_child(path, argv, pypath):
                         pairs = _hook_propagation_pairs()
-                    elif _should_propagate_node_token(
-                        path, _env_text(env, "NODE_OPTIONS")
-                    ):
-                        pairs = [(_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN)]
+                    elif _should_propagate_to_node(path, node_options):
+                        pairs = _node_hook_pairs(node_options)
                     else:
                         pairs = []
                     if pairs:

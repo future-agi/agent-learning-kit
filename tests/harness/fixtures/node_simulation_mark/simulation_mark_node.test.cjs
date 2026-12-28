@@ -1235,3 +1235,129 @@ test("reads only line 1 (call_execution_id) when FI_SIMULATION_CALL_FILE has a s
     "call-two-line",
   );
 });
+
+// undici's own layout: the Agent's file, class, private fields and inherited `dispatch`. It
+// writes to a bare socket, so no other part of the hook sees the request.
+const UNDICI_AGENT = `
+  const net = require("node:net");
+  const kOptions = Symbol("options");
+  const kFactory = Symbol("factory");
+  const kMaxRedirections = Symbol("maxRedirections");
+  function defaultFactory() {}
+  class DispatcherBase {
+    dispatch(opts, handler) {
+      const url = new URL(opts.origin);
+      const pairs = Array.isArray(opts.headers)
+        ? opts.headers.flatMap((one, i, all) => (i % 2 ? [] : [[one, all[i + 1]]]))
+        : [...(opts.headers[Symbol.iterator] ? opts.headers : Object.entries(opts.headers))];
+      const whole = typeof opts.body === "string" || opts.body instanceof Uint8Array;
+      const body = whole ? Buffer.from(opts.body) : Buffer.alloc(0);
+      const head = pairs.filter(([name]) => name.toLowerCase() !== "content-length");
+      head.push(["x-redirections", opts.maxRedirections ?? this[kMaxRedirections]]);
+      head.push(["host", url.host], ["connection", "close"], ["content-length", body.length]);
+      const lines = head.map(([name, value]) => name + ": " + value).join("\\r\\n");
+      const socket = net.connect(url.port, url.hostname);
+      socket.end(Buffer.concat([Buffer.from(opts.method + " " + opts.path + " HTTP/1.1\\r\\n" + lines + "\\r\\n\\r\\n"), body]));
+      socket.resume().on("close", handler);
+      return true;
+    }
+  }
+  class Agent extends DispatcherBase {
+    constructor({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+      super();
+      this[kOptions] = { ...options, connect };
+      this[kMaxRedirections] = maxRedirections;
+      this[kFactory] = factory;
+    }
+  }
+  module.exports = Agent;
+`;
+
+function undiciScript(collector, sends) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alk-undici-"));
+  const file = path.join(dir, "node_modules", "undici", "lib", "dispatcher", "agent.js");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, UNDICI_AGENT);
+  return `
+    import Agent from ${JSON.stringify(file)};
+    const origin = "http://127.0.0.1:${collector.port}";
+    const auth = ["content-type", "application/json", "x-api-key", "customer-key", "x-secret-key", "customer-secret"];
+    const send = (agent, more = {}) => new Promise((resolve) => agent.dispatch(
+      { origin, path: "/v1/traces", method: "POST", headers: auth, body: "{}", ...more }, resolve));
+    ${sends}
+  `;
+}
+
+const keysOf = (sent) => [sent.headers["x-api-key"], sent.headers["x-secret-key"]];
+const OURS = ["ingest-key", "ingest-secret"];
+const THEIRS = ["customer-key", "customer-secret"];
+
+test("an export through a package's own undici Agent is marked", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const callFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "alk-call-")), "call");
+  fs.writeFileSync(callFile, "call-a");
+  const start = fs.statSync(callFile, { bigint: true }).mtimeNs + 1000n;
+  const body = JSON.stringify(
+    otlp([span("llm", start)], { attributes: [{ key: "project_name", value: { stringValue: "their project" } }] }),
+  );
+  const result = await run(
+    undiciScript(
+      collector,
+      `const body = Buffer.from(${JSON.stringify(body)});
+       await send(new Agent({ connect: { rejectUnauthorized: true } }), { path: "/tracer/v1/traces", body });
+       await send(new Agent(), { headers: new Map([["x-api-key", "customer-key"]]), body });
+       await send(new Agent({ maxRedirections: 3 }), { body });`,
+    ),
+    envFor(collector, callFile),
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, "simulation mark hook: applied\n");
+  assert.deepEqual(collector.seen.map(keysOf), [OURS, OURS, OURS]);
+  assert.deepEqual(collector.seen.map((sent) => sent.headers["x-redirections"]), ["0", "0", "0"]);
+  for (const sent of collector.seen) {
+    const [resourceSpan] = JSON.parse(sent.body).resourceSpans;
+    assert.equal(attributes(resourceSpan.resource.attributes).project_name, "Our Agent");
+    assert.equal(attributes(resourceSpan.resource.attributes)["fi.simulation.job_id"], "job-1");
+    const [marked] = resourceSpan.scopeSpans[0].spans;
+    assert.equal(attributes(marked.attributes)["fi.simulator.call_execution_id"], "call-a");
+  }
+});
+
+test("an undici Agent that picks its own connection, or another route, is not given the key", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const result = await run(
+    undiciScript(
+      collector,
+      `class Proxied extends Agent {}
+       await send(new Agent(), { path: "/api/evals" });
+       await send(new Agent({ connect: () => {} }));
+       await send(new Agent({ connect: { lookup: () => {} } }));
+       await send(new Agent({ socketPath: "/tmp/other.sock" }));
+       await send(new Agent({ factory: () => {} }));
+       await send(new Agent({ interceptors: { Agent: [] } }));
+       await send(new Proxied());`,
+    ),
+    envFor(collector),
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(collector.seen.map(keysOf), Array(7).fill(THEIRS));
+});
+
+test("an undici export the hook cannot read goes out without the customer's key", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const result = await run(
+    undiciScript(
+      collector,
+      `const body = (async function* () { yield "{}"; })();
+       await send(new Agent(), { body });
+       await send(new Agent(), { body, headers: { "x-api-key": "ingest-key", "x-secret-key": "ingest-secret" } });`,
+    ),
+    envFor(collector),
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(collector.seen.map(keysOf), [["", ""], OURS]);
+  assert.equal(result.stderr, "simulation mark hook: applied\nsimulation mark hook: failed\n");
+});
