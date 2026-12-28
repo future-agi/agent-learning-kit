@@ -31,7 +31,7 @@ from fi.alk.harness.releases import (
 )
 from fi.alk.harness.world import handler_host
 
-from . import fork, hub
+from . import fork, hub, importers
 from .certify import (
     EXIT_BAD_INPUT,
     EXIT_CERTIFIED,
@@ -1354,6 +1354,7 @@ def _build_env_parser() -> _EnvArgumentParser:
 
     hub.register_cli_subcommands(sub, _add_local_only)
     fork.register_cli_subcommands(sub, _add_local_only)
+    importers.register_cli_subcommands(sub, _add_local_only)
 
     return parser
 
@@ -1395,9 +1396,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         fork_exit = fork.dispatch_cli_subcommand(parsed.subcommand, parsed)
         if fork_exit is not None:
             return fork_exit
+        importers_exit = importers.dispatch_cli_subcommand(parsed.subcommand, parsed)
+        if importers_exit is not None:
+            return importers_exit
         subcommand = EnvCommand(parsed.subcommand)
         return handlers[subcommand](parsed)
-    except (EnvCliError, hub.HubError, fork.ForkError) as exc:
+    except (
+        EnvCliError,
+        hub.HubError,
+        fork.ForkError,
+        importers.UpstreamImportError,
+    ) as exc:
         _emit_error(f"alk env {parsed.subcommand}", exc.what, exc.next_step)
         return exc.exit_code
     except (IsolationError, handler_host.HandlerHostError) as exc:

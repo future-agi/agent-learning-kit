@@ -1,0 +1,26 @@
+Future AGI ALK — MiMo Importer Templates Third-Party Notices
+============================================================
+
+This directory contains lightweight domain setup, verification, and grading
+templates and image digest lockfiles ported from upstream open-source projects
+for converting XiaomiMiMo/MiMo-V2.6-RL-oss tasks into Harbor task packages.
+
+1. FineEnvs / mimo-rl-explorer (`mimo_harbor`)
+   - Files: `images.lock.json`, `code_setup.sh`, `code_test.sh`,
+     `cyber_setup.sh`, `cyber_test.sh`, `cyber_verify.py`,
+     `general_setup.sh`, `general_test.sh`, `general_grade.py`,
+     `general_fetch.py`, `terminal_setup.sh`, `terminal_test.sh`,
+     `webdev_setup.sh`, `webdev_test.sh`, `webdev_grade.py`,
+     `music_test.sh`, `music_grade.py`
+   - License: Apache License, Version 2.0 (see `LICENSE`)
+
+2. XiaomiMiMo/mimoagent (pinned commit `467f0a1`)
+   - Files: `server_arvo.py` (`src/mimoagent/environments/datasets/resources/server_arvo.py`)
+   - Copyright (c) 2026 Xiaomi Corporation
+   - Copyright (c) 2025 Kilian A. Lieret and Carlos E. Jimenez (mini-swe-agent)
+   - License: MIT License (see `LICENSE-mimoagent.md`)
+
+3. XiaomiMiMo/verl (pinned commit `a2ad9f6`)
+   - Files: `webdev/__init__.py`, `webdev/agent_prompt.txt`,
+     `webdev/eval_rubric.py`, `webdev/shot.py`, `webdev/verdict.py`
+   - License: Apache License, Version 2.0 (see `LICENSE`)

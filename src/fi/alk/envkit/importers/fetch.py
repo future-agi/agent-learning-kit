@@ -1,0 +1,1160 @@
+"""SSRF-safe, token-hygienic HTTPS fetcher for pinned upstream RL environments."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import socket
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import PurePosixPath
+from typing import Any, Final
+from urllib.parse import quote, urljoin, urlsplit
+
+import httpx
+
+from fi.alk._user_agent import with_alk_user_agent
+from fi.alk.envkit import hub
+
+from .contracts import (
+    SHA40_RE,
+    ImportErrorCode,
+    SourceKind,
+    UpstreamImportError,
+    UpstreamProbe,
+    UpstreamRef,
+)
+from .pins import parse_floating_ref
+
+__all__ = [
+    "ALLOWED_EXACT_HOSTS",
+    "ALLOWED_SUFFIX_HOSTS",
+    "DEFAULT_TIMEOUT_SECONDS",
+    "MAX_FILES",
+    "MAX_FILE_BYTES",
+    "MAX_REDIRECTS",
+    "MAX_TOTAL_BYTES",
+    "MIRROR_ENV_VAR",
+    "HttpFetcher",
+    "probe_upstream",
+    "redact_text",
+    "resolve_floating_ref",
+    "resolve_upstream_token",
+    "validate_fetch_url",
+    "validate_safe_relpath",
+]
+
+logger = logging.getLogger(__name__)
+
+MAX_FILE_BYTES: Final[int] = 64 * 1024 * 1024
+MAX_TOTAL_BYTES: Final[int] = 200 * 1024 * 1024
+MAX_FILES: Final[int] = 20_000
+MAX_REDIRECTS: Final[int] = 5
+DEFAULT_TIMEOUT_SECONDS: Final[float] = 30.0
+MIRROR_ENV_VAR: Final[str] = "ENV_HUB_REGISTRY_MIRROR"
+
+ALLOWED_EXACT_HOSTS: Final[frozenset[str]] = frozenset(
+    {
+        "huggingface.co",
+        "cdn-lfs.huggingface.co",
+        "cdn-lfs-us-1.huggingface.co",
+        "cdn-lfs-eu-1.huggingface.co",
+        "github.com",
+        "api.github.com",
+        "raw.githubusercontent.com",
+        "codeload.github.com",
+        "objects.githubusercontent.com",
+    }
+)
+ALLOWED_SUFFIX_HOSTS: Final[tuple[str, ...]] = (".hf.co",)
+
+_TOKEN_ENV_VARS: Final[tuple[str, ...]] = (
+    "ALK_UPSTREAM_TOKEN",
+    "HF_TOKEN",
+    "GITHUB_TOKEN",
+    hub.HUB_TOKEN_ENV_VAR,
+)
+_CONTROL_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
+_WINDOWS_DRIVE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z]:")
+_SHA256_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
+_SPLIT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z", re.ASCII)
+_NEXT_LINK_RE: Final[re.Pattern[str]] = re.compile(r'<([^>]+)>;\s*rel="next"')
+
+_FALLBACK_TOKEN_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
+    (re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\"',;]+"), r"\1***"),
+    (re.compile(r"\b(Bearer\s+)[^\s\"',;]{6,}"), r"\1***"),
+    (re.compile(r"\bhf_[A-Za-z0-9_-]{8,}\b"), "***"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_-]{8,}\b"), "***"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9_-]{8,}\b"), "***"),
+)
+
+_REDIRECT_STATUSES: Final[frozenset[int]] = frozenset({301, 302, 303, 307, 308})
+_README_MAX_BYTES: Final[int] = 8192
+
+DnsResolver = Callable[[str, int], Sequence[Any]]
+
+
+def redact_text(
+    text: str,
+    extra_secrets: Sequence[str] = (),
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Scrub explicit secrets, upstream token env vars, and token patterns from text."""
+    candidates: list[str] = [val for val in extra_secrets if isinstance(val, str) and val]
+    for env_map in (environ, os.environ):
+        if env_map is None:
+            continue
+        for var_name in _TOKEN_ENV_VARS:
+            raw = env_map.get(var_name)
+            if isinstance(raw, str) and raw:
+                candidates.append(raw)
+
+    ordered = tuple(sorted(set(candidates), key=len, reverse=True))
+    cleaned = text
+    for secret in ordered:
+        cleaned = cleaned.replace(secret, "***")
+
+    cleaned = hub._redact_text_with_secrets(cleaned, ordered)
+
+    for pattern, repl in _FALLBACK_TOKEN_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    # Re-apply exact substring replacement after pattern cleaning in case a secret
+    # had unusual characters or was shorter than outbound's threshold.
+    for secret in ordered:
+        cleaned = cleaned.replace(secret, "***")
+    return cleaned
+
+
+def resolve_upstream_token(
+    source_kind: SourceKind | None = None,
+    *,
+    token: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve an upstream bearer token from explicit param or env vars without logging it."""
+    env = os.environ if environ is None else environ
+    raw: str | None = token
+    if raw is None or not raw:
+        if source_kind in (SourceKind.HF_DATASET, SourceKind.HF_SPACE):
+            var_order = ("ALK_UPSTREAM_TOKEN", "HF_TOKEN")
+        elif source_kind is SourceKind.GITHUB:
+            var_order = ("ALK_UPSTREAM_TOKEN", "GITHUB_TOKEN")
+        else:
+            var_order = ("ALK_UPSTREAM_TOKEN", "HF_TOKEN", "GITHUB_TOKEN")
+        for var_name in var_order:
+            candidate = env.get(var_name)
+            if candidate:
+                raw = candidate
+                break
+
+    if raw is None or raw == "":
+        return None
+
+    if any(ch.isspace() or ord(ch) < 0x21 or ord(ch) > 0x7E for ch in raw):
+        raise UpstreamImportError(
+            ImportErrorCode.TOKEN_REQUIRED,
+            "Upstream auth token is malformed (contains whitespace or control characters).",
+            "Export a clean token in HF_TOKEN, GITHUB_TOKEN, or ALK_UPSTREAM_TOKEN and retry.",
+            exit_code=2,
+        )
+    return raw
+
+
+def validate_safe_relpath(path: str) -> str:
+    """Validate that an upstream member path is a clean relative POSIX path."""
+    if not isinstance(path, str) or not path:
+        raise UpstreamImportError(
+            ImportErrorCode.PATH_UNSAFE,
+            f"Unsafe empty upstream path: {path!r}.",
+            "Upstream file paths must be non-empty relative POSIX paths.",
+            exit_code=2,
+        )
+    if (
+        _CONTROL_CHAR_RE.search(path)
+        or "\\" in path
+        or path.startswith("/")
+        or path.endswith("/")
+        or _WINDOWS_DRIVE_RE.match(path) is not None
+    ):
+        raise UpstreamImportError(
+            ImportErrorCode.PATH_UNSAFE,
+            f"Unsafe upstream file path: {path!r}.",
+            "Refusing absolute paths, backslashes, drive prefixes, or control characters.",
+            exit_code=2,
+        )
+
+    raw_segments = path.split("/")
+    if any(seg in ("", ".", "..") or _WINDOWS_DRIVE_RE.match(seg) is not None for seg in raw_segments):
+        raise UpstreamImportError(
+            ImportErrorCode.PATH_UNSAFE,
+            f"Unsafe upstream path traversal or empty segment in {path!r}.",
+            "Refusing '..', '.', empty segments, or drive prefixes in upstream paths.",
+            exit_code=2,
+        )
+
+    parsed = PurePosixPath(path)
+    if parsed.is_absolute() or parsed.as_posix() != path:
+        raise UpstreamImportError(
+            ImportErrorCode.PATH_UNSAFE,
+            f"Non-canonical upstream file path: {path!r}.",
+            "Upstream file paths must be canonical relative POSIX paths.",
+            exit_code=2,
+        )
+    return path
+
+
+def _extract_mirror_host(raw_mirror: str | None) -> str | None:
+    if not raw_mirror or not raw_mirror.strip():
+        return None
+    cleaned = raw_mirror.strip()
+    parsed = urlsplit(cleaned if "://" in cleaned else f"https://{cleaned}")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or _CONTROL_CHAR_RE.search(host):
+        return None
+    return host
+
+
+def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        if _is_forbidden_ip(ip.ipv4_mapped):
+            return True
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+        or not ip.is_global
+    )
+
+
+def _is_host_allowed(
+    hostname: str,
+    *,
+    extra_allowed_hosts: Sequence[str] = (),
+) -> bool:
+    normalized = hostname.rstrip(".").lower()
+    if not normalized:
+        return False
+    if normalized in ALLOWED_EXACT_HOSTS:
+        return True
+    if any(normalized == extra.rstrip(".").lower() for extra in extra_allowed_hosts if extra):
+        return True
+    return any(
+        normalized.endswith(suffix) and len(normalized) > len(suffix)
+        for suffix in ALLOWED_SUFFIX_HOSTS
+    )
+
+
+def _default_dns_resolver(hostname: str, port: int) -> Sequence[Any]:
+    return socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+
+
+def validate_fetch_url(
+    url: str,
+    *,
+    extra_allowed_hosts: Sequence[str] = (),
+    dns_resolver: DnsResolver | None = None,
+    secrets_to_redact: Sequence[str] = (),
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Validate URL against SSRF invariants: HTTPS-only, strict host allowlist, public DNS IPs.
+
+    Returns ``(normalized_url, normalized_hostname)``.
+    """
+    if not isinstance(url, str) or not url or _CONTROL_CHAR_RE.search(url):
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            "Refusing malformed or control-character fetch URL.",
+            "Only clean HTTPS URLs on allowlisted upstream hosts are permitted.",
+            exit_code=2,
+        )
+
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            redact_text(f"Invalid fetch URL: {exc}", secrets_to_redact, environ=environ),
+            "Provide a valid HTTPS URL on an allowlisted upstream host.",
+            exit_code=2,
+        ) from exc
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme != "https":
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            f"Refusing non-HTTPS scheme {scheme!r}; only HTTPS fetches are allowed.",
+            "All upstream requests must use HTTPS on allowlisted hosts.",
+            exit_code=2,
+        )
+
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            "Refusing fetch URL containing embedded userinfo credentials.",
+            "Pass authentication exclusively via Authorization headers (HF_TOKEN / GITHUB_TOKEN / ALK_UPSTREAM_TOKEN).",
+            exit_code=2,
+        )
+
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    if not hostname:
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            "Refusing fetch URL with empty hostname.",
+            "Provide an HTTPS URL on an allowlisted upstream host.",
+            exit_code=2,
+        )
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            f"Invalid port in fetch URL: {exc}",
+            "Use standard HTTPS port 443.",
+            exit_code=2,
+        ) from exc
+
+    if port not in (None, 443):
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            f"Refusing non-standard port {port} for host {hostname!r}.",
+            "Only standard HTTPS port 443 is permitted.",
+            exit_code=2,
+        )
+
+    if not _is_host_allowed(hostname, extra_allowed_hosts=extra_allowed_hosts):
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            f"Refusing fetch to non-allowlisted host {hostname!r}.",
+            "Only Hugging Face, GitHub, and configured ENV_HUB_REGISTRY_MIRROR hosts are allowed.",
+            exit_code=2,
+        )
+
+    # Check if hostname itself is a raw IP literal (e.g., if a bad mirror value was set).
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None and _is_forbidden_ip(literal_ip):
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            f"Refusing fetch to forbidden IP address {hostname!r}.",
+            "Private, loopback, link-local, multicast, unspecified, and reserved IPs are blocked.",
+            exit_code=2,
+        )
+
+    resolver = dns_resolver if dns_resolver is not None else _default_dns_resolver
+    try:
+        addrinfos = resolver(hostname, 443)
+    except OSError as exc:
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            redact_text(
+                f"DNS resolution failed for {hostname!r}: {exc}",
+                secrets_to_redact,
+                environ=environ,
+            ),
+            "Verify network connectivity and hostname resolution.",
+            exit_code=2,
+        ) from exc
+
+    if not addrinfos:
+        raise UpstreamImportError(
+            ImportErrorCode.FETCH_DENIED,
+            f"DNS resolution returned no addresses for {hostname!r}.",
+            "Verify hostname resolution and retry.",
+            exit_code=2,
+        )
+
+    for info in addrinfos:
+        sockaddr = info[4]
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise UpstreamImportError(
+                ImportErrorCode.FETCH_DENIED,
+                f"DNS resolution returned invalid IP {raw_ip!r} for {hostname!r}.",
+                "Refusing host with unparseable DNS record.",
+                exit_code=2,
+            ) from exc
+        if _is_forbidden_ip(resolved_ip):
+            raise UpstreamImportError(
+                ImportErrorCode.FETCH_DENIED,
+                f"Refusing fetch to {hostname!r}: DNS resolved to forbidden non-global IP {resolved_ip}.",
+                "Private, loopback, link-local (169.254.169.254), multicast, unspecified, and reserved IPs are blocked.",
+                exit_code=2,
+            )
+
+    return url, hostname
+
+
+def _normalize_expected_sha256(expected_sha256: str) -> str:
+    cleaned = expected_sha256.strip().lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[len("sha256:") :]
+    if not _SHA256_HEX_RE.fullmatch(cleaned):
+        raise UpstreamImportError(
+            ImportErrorCode.INTEGRITY_MISMATCH,
+            f"Invalid expected sha256 digest format: {expected_sha256!r}.",
+            "Supply a 64-character lowercase hex SHA-256 digest.",
+            exit_code=2,
+        )
+    return cleaned
+
+
+def _quote_posix_path(path: str) -> str:
+    return "/".join(quote(part, safe="") for part in path.split("/"))
+
+
+class HttpFetcher:
+    """SSRF-safe, size-bounded HTTPS implementation of the ``Fetcher`` protocol."""
+
+    def __init__(
+        self,
+        *,
+        token: str | None = None,
+        environ: Mapping[str, str] | None = None,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        max_file_bytes: int = MAX_FILE_BYTES,
+        max_total_bytes: int = MAX_TOTAL_BYTES,
+        max_files: int = MAX_FILES,
+        max_redirects: int = MAX_REDIRECTS,
+        transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
+        dns_resolver: DnsResolver | None = None,
+    ) -> None:
+        self._explicit_token = token
+        self._environ: Mapping[str, str] = os.environ if environ is None else environ
+        self.timeout = timeout
+        self.max_file_bytes = max_file_bytes
+        self.max_total_bytes = max_total_bytes
+        self.max_files = max_files
+        self.max_redirects = max_redirects
+        self._dns_resolver = dns_resolver
+        self._total_bytes_read = 0
+        self._known_sha256: dict[tuple[SourceKind, str, str, str], str] = {}
+        self._owns_client = client is None
+        if client is not None:
+            self._client = client
+        else:
+            self._client = httpx.Client(
+                follow_redirects=False,
+                timeout=timeout,
+                transport=transport,
+            )
+
+        mirror_host = _extract_mirror_host(self._environ.get(MIRROR_ENV_VAR))
+        self._extra_allowed_hosts: tuple[str, ...] = (mirror_host,) if mirror_host else ()
+
+    def __enter__(self) -> HttpFetcher:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    @property
+    def total_bytes_read(self) -> int:
+        return self._total_bytes_read
+
+    def _secrets(self, active_token: str | None = None) -> tuple[str, ...]:
+        vals: list[str] = []
+        if self._explicit_token:
+            vals.append(self._explicit_token)
+        if active_token:
+            vals.append(active_token)
+        return tuple(vals)
+
+    def _redact(self, message: str, *, active_token: str | None = None) -> str:
+        return redact_text(
+            message,
+            self._secrets(active_token),
+            environ=self._environ,
+        )
+
+    def _get_bytes_with_headers(
+        self,
+        url: str,
+        *,
+        source_kind: SourceKind | None = None,
+        max_bytes: int | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        count_toward_total: bool = True,
+    ) -> tuple[bytes, httpx.Headers]:
+        active_token = resolve_upstream_token(
+            source_kind,
+            token=self._explicit_token,
+            environ=self._environ,
+        )
+        effective_max = self.max_file_bytes if max_bytes is None else min(max_bytes, self.max_file_bytes)
+
+        current_url, initial_host = validate_fetch_url(
+            url,
+            extra_allowed_hosts=self._extra_allowed_hosts,
+            dns_resolver=self._dns_resolver,
+            secrets_to_redact=self._secrets(active_token),
+            environ=self._environ,
+        )
+
+        redirects = 0
+        while True:
+            current_url, current_host = validate_fetch_url(
+                current_url,
+                extra_allowed_hosts=self._extra_allowed_hosts,
+                dns_resolver=self._dns_resolver,
+                secrets_to_redact=self._secrets(active_token),
+                environ=self._environ,
+            )
+
+            headers: dict[str, str] = {"Accept": "*/*"}
+            if extra_headers:
+                headers.update(extra_headers)
+            # Never forward bearer token across different hosts/domains on redirect.
+            if active_token and current_host == initial_host:
+                headers["Authorization"] = f"Bearer {active_token}"
+            req_headers = with_alk_user_agent(headers)
+
+            try:
+                with self._client.stream(
+                    "GET",
+                    current_url,
+                    headers=req_headers,
+                    follow_redirects=False,
+                ) as response:
+                    if response.status_code in _REDIRECT_STATUSES:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise UpstreamImportError(
+                                ImportErrorCode.FETCH_DENIED,
+                                self._redact(
+                                    f"Redirect response ({response.status_code}) missing Location header.",
+                                    active_token=active_token,
+                                ),
+                                "Retry later or verify the upstream URL.",
+                                exit_code=2,
+                            )
+                        redirects += 1
+                        if redirects > self.max_redirects:
+                            raise UpstreamImportError(
+                                ImportErrorCode.FETCH_DENIED,
+                                f"Too many redirects (exceeded limit of {self.max_redirects}).",
+                                "Refusing redirect chain exceeding maximum hop count.",
+                                exit_code=2,
+                            )
+                        current_url = urljoin(current_url, location)
+                        continue
+
+                    if response.status_code in (401, 403):
+                        raise UpstreamImportError(
+                            ImportErrorCode.TOKEN_REQUIRED,
+                            self._redact(
+                                f"Upstream authentication required or access denied (HTTP {response.status_code}) for {current_host}.",
+                                active_token=active_token,
+                            ),
+                            "Export HF_TOKEN, GITHUB_TOKEN, or ALK_UPSTREAM_TOKEN with access to this repository and retry.",
+                            exit_code=2,
+                        )
+
+                    if response.status_code in (404, 410):
+                        raise UpstreamImportError(
+                            ImportErrorCode.UPSTREAM_GONE,
+                            self._redact(
+                                f"Upstream resource not found (HTTP {response.status_code}) on {current_host}.",
+                                active_token=active_token,
+                            ),
+                            "Verify the repository name, pinned 40-char commit SHA, and subpath.",
+                            exit_code=2,
+                        )
+
+                    if response.status_code >= 400:
+                        raise UpstreamImportError(
+                            ImportErrorCode.FETCH_DENIED,
+                            self._redact(
+                                f"Upstream fetch failed with HTTP {response.status_code} on {current_host}.",
+                                active_token=active_token,
+                            ),
+                            "Check upstream availability and retry.",
+                            exit_code=2,
+                        )
+
+                    content_length_raw = response.headers.get("content-length")
+                    if content_length_raw is not None:
+                        try:
+                            declared_len = int(content_length_raw.strip())
+                        except ValueError:
+                            declared_len = -1
+                        if declared_len > effective_max:
+                            raise UpstreamImportError(
+                                ImportErrorCode.SIZE_LIMIT,
+                                f"Upstream file size ({declared_len} bytes) exceeds per-file cap ({effective_max} bytes).",
+                                "Refuse oversized upstream files above MAX_FILE_BYTES.",
+                                exit_code=2,
+                            )
+                        if (
+                            count_toward_total
+                            and declared_len >= 0
+                            and self._total_bytes_read + declared_len > self.max_total_bytes
+                        ):
+                            raise UpstreamImportError(
+                                ImportErrorCode.SIZE_LIMIT,
+                                f"Cumulative download size would exceed MAX_TOTAL_BYTES ({self.max_total_bytes} bytes).",
+                                "Reduce the imported subset using '#subpath' or stay within size caps.",
+                                exit_code=2,
+                            )
+
+                    chunks: list[bytes] = []
+                    file_bytes = 0
+                    for chunk in response.iter_bytes(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        file_bytes += len(chunk)
+                        if file_bytes > effective_max:
+                            raise UpstreamImportError(
+                                ImportErrorCode.SIZE_LIMIT,
+                                f"Upstream file exceeded per-file cap ({effective_max} bytes) while streaming.",
+                                "Refuse oversized upstream files above MAX_FILE_BYTES.",
+                                exit_code=2,
+                            )
+                        if count_toward_total:
+                            if self._total_bytes_read + len(chunk) > self.max_total_bytes:
+                                raise UpstreamImportError(
+                                    ImportErrorCode.SIZE_LIMIT,
+                                    f"Cumulative download size exceeded MAX_TOTAL_BYTES ({self.max_total_bytes} bytes).",
+                                    "Reduce the imported subset using '#subpath' or stay within size caps.",
+                                    exit_code=2,
+                                )
+                            self._total_bytes_read += len(chunk)
+                        chunks.append(chunk)
+
+                    return b"".join(chunks), response.headers
+            except UpstreamImportError:
+                raise
+            except (httpx.HTTPError, OSError) as exc:
+                safe_msg = self._redact(
+                    f"Upstream HTTP request failed: {exc}",
+                    active_token=active_token,
+                )
+                logger.warning("Upstream fetch error: %s", safe_msg)
+                raise UpstreamImportError(
+                    ImportErrorCode.FETCH_DENIED,
+                    safe_msg,
+                    "Verify network connectivity and upstream host availability.",
+                    exit_code=2,
+                ) from None
+
+    def _get_json(
+        self,
+        url: str,
+        *,
+        source_kind: SourceKind | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> tuple[Any, httpx.Headers]:
+        req_headers = {"Accept": "application/json"}
+        if extra_headers:
+            req_headers.update(extra_headers)
+        raw, headers = self._get_bytes_with_headers(
+            url,
+            source_kind=source_kind,
+            max_bytes=min(self.max_file_bytes, 32 * 1024 * 1024),
+            extra_headers=req_headers,
+            count_toward_total=False,
+        )
+        try:
+            return json.loads(raw.decode("utf-8")), headers
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise UpstreamImportError(
+                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                self._redact(f"Upstream API returned invalid JSON: {exc}"),
+                "Verify the upstream endpoint and retry.",
+                exit_code=2,
+            ) from None
+
+    def _filter_subpath(self, ref: UpstreamRef, raw_path: str) -> str | None:
+        clean = validate_safe_relpath(raw_path)
+        if not ref.subpath:
+            return clean
+        if clean == ref.subpath:
+            return PurePosixPath(clean).name
+        prefix = f"{ref.subpath}/"
+        if clean.startswith(prefix):
+            return validate_safe_relpath(clean[len(prefix) :])
+        return None
+
+    def list_files(self, ref: UpstreamRef) -> Sequence[tuple[str, int]]:
+        """List files under a pinned ``UpstreamRef`` respecting ``MAX_FILES``."""
+        if ref.source_kind in (SourceKind.HF_DATASET, SourceKind.HF_SPACE):
+            return self._list_hf_files(ref)
+        return self._list_github_files(ref)
+
+    def _list_hf_files(self, ref: UpstreamRef) -> tuple[tuple[str, int], ...]:
+        kind_seg = "datasets" if ref.source_kind is SourceKind.HF_DATASET else "spaces"
+        base_url = f"https://huggingface.co/api/{kind_seg}/{ref.repo}/tree/{ref.revision}"
+        if ref.subpath:
+            base_url = f"{base_url}/{_quote_posix_path(ref.subpath)}"
+        next_url: str | None = f"{base_url}?recursive=true"
+
+        results: list[tuple[str, int]] = []
+        seen_pages = 0
+        while next_url is not None:
+            seen_pages += 1
+            if seen_pages > 200:
+                raise UpstreamImportError(
+                    ImportErrorCode.SIZE_LIMIT,
+                    "Upstream file tree pagination exceeded safety limit.",
+                    "Narrow the import using '#subpath'.",
+                    exit_code=2,
+                )
+            payload, headers = self._get_json(next_url, source_kind=ref.source_kind)
+            if not isinstance(payload, list):
+                raise UpstreamImportError(
+                    ImportErrorCode.FORMAT_UNRECOGNIZED,
+                    "Hugging Face tree API did not return a JSON list.",
+                    "Verify the repository and pinned revision.",
+                    exit_code=2,
+                )
+            for item in payload:
+                if not isinstance(item, Mapping):
+                    continue
+                if item.get("type") != "file":
+                    continue
+                raw_path = item.get("path")
+                if not isinstance(raw_path, str):
+                    continue
+                rel_path = self._filter_subpath(ref, raw_path)
+                if rel_path is None:
+                    continue
+                size_val = item.get("size", 0)
+                size = int(size_val) if isinstance(size_val, int) and not isinstance(size_val, bool) else 0
+                lfs = item.get("lfs")
+                if isinstance(lfs, Mapping):
+                    oid = lfs.get("oid")
+                    if isinstance(oid, str) and _SHA256_HEX_RE.fullmatch(oid.lower()):
+                        self._known_sha256[
+                            (ref.source_kind, ref.repo, ref.revision, rel_path)
+                        ] = oid.lower()
+                results.append((rel_path, max(0, size)))
+                if len(results) > self.max_files:
+                    raise UpstreamImportError(
+                        ImportErrorCode.SIZE_LIMIT,
+                        f"Upstream file count exceeded MAX_FILES ({self.max_files}).",
+                        "Narrow the imported tree using '#subpath'.",
+                        exit_code=2,
+                    )
+
+            link_header = headers.get("link", "")
+            match = _NEXT_LINK_RE.search(link_header)
+            next_url = match.group(1) if match else None
+
+        results.sort(key=lambda pair: pair[0])
+        return tuple(results)
+
+    def _list_github_files(self, ref: UpstreamRef) -> tuple[tuple[str, int], ...]:
+        url = f"https://api.github.com/repos/{ref.repo}/git/trees/{ref.revision}?recursive=1"
+        payload, _headers = self._get_json(
+            url,
+            source_kind=SourceKind.GITHUB,
+            extra_headers={"Accept": "application/vnd.github+json"},
+        )
+        if not isinstance(payload, Mapping):
+            raise UpstreamImportError(
+                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                "GitHub git trees API did not return a JSON object.",
+                "Verify the repository and pinned commit SHA.",
+                exit_code=2,
+            )
+        if payload.get("truncated") is True:
+            raise UpstreamImportError(
+                ImportErrorCode.SIZE_LIMIT,
+                "GitHub repository tree response was truncated (too many files).",
+                "Pin a smaller repository or subset.",
+                exit_code=2,
+            )
+        tree = payload.get("tree")
+        if not isinstance(tree, list):
+            raise UpstreamImportError(
+                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                "GitHub git trees API response is missing 'tree' list.",
+                "Verify the repository and pinned commit SHA.",
+                exit_code=2,
+            )
+        results: list[tuple[str, int]] = []
+        for item in tree:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("type") != "blob":
+                continue
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str):
+                continue
+            rel_path = self._filter_subpath(ref, raw_path)
+            if rel_path is None:
+                continue
+            size_val = item.get("size", 0)
+            size = int(size_val) if isinstance(size_val, int) and not isinstance(size_val, bool) else 0
+            results.append((rel_path, max(0, size)))
+            if len(results) > self.max_files:
+                raise UpstreamImportError(
+                    ImportErrorCode.SIZE_LIMIT,
+                    f"Upstream file count exceeded MAX_FILES ({self.max_files}).",
+                    "Narrow the imported tree using '#subpath'.",
+                    exit_code=2,
+                )
+        results.sort(key=lambda pair: pair[0])
+        return tuple(results)
+
+    def read_bytes(
+        self,
+        ref: UpstreamRef,
+        path: str,
+        *,
+        max_bytes: int = MAX_FILE_BYTES,
+        expected_sha256: str | None = None,
+    ) -> bytes:
+        """Download one file from a pinned ``UpstreamRef`` with size and SHA-256 verification."""
+        clean_path = validate_safe_relpath(path)
+        upstream_path = f"{ref.subpath}/{clean_path}" if ref.subpath else clean_path
+        quoted_path = _quote_posix_path(upstream_path)
+
+        if ref.source_kind is SourceKind.HF_DATASET:
+            url = f"https://huggingface.co/datasets/{ref.repo}/resolve/{ref.revision}/{quoted_path}"
+        elif ref.source_kind is SourceKind.HF_SPACE:
+            url = f"https://huggingface.co/spaces/{ref.repo}/resolve/{ref.revision}/{quoted_path}"
+        else:
+            url = f"https://raw.githubusercontent.com/{ref.repo}/{ref.revision}/{quoted_path}"
+
+        data, _headers = self._get_bytes_with_headers(
+            url,
+            source_kind=ref.source_kind,
+            max_bytes=max_bytes,
+            count_toward_total=True,
+        )
+
+        target_sha = expected_sha256
+        if target_sha is None:
+            target_sha = self._known_sha256.get(
+                (ref.source_kind, ref.repo, ref.revision, clean_path)
+            )
+        if target_sha is not None:
+            expected_hex = _normalize_expected_sha256(target_sha)
+            actual_hex = hashlib.sha256(data).hexdigest()
+            if not secrets.compare_digest(actual_hex, expected_hex):
+                raise UpstreamImportError(
+                    ImportErrorCode.INTEGRITY_MISMATCH,
+                    f"SHA-256 mismatch for {clean_path!r}: expected {expected_hex}, got {actual_hex}.",
+                    "Refusing corrupted or substituted upstream file bytes.",
+                    exit_code=2,
+                )
+
+        return data
+
+    def _select_split_files(
+        self,
+        files: Sequence[tuple[str, int]],
+        split: str,
+    ) -> list[str]:
+        split_lower = split.lower()
+        exact: list[str] = []
+        prefixed: list[str] = []
+        for path, _size in files:
+            lower = path.lower()
+            if not lower.endswith((".jsonl", ".ndjson", ".json", ".parquet")):
+                continue
+            posix = PurePosixPath(lower)
+            stem = posix.stem
+            parts = posix.parts
+            if stem == split_lower or split_lower in parts[:-1]:
+                exact.append(path)
+            elif stem.startswith(f"{split_lower}-") or stem.startswith(f"{split_lower}_"):
+                prefixed.append(path)
+        return sorted(exact) if exact else sorted(prefixed)
+
+    def read_rows(
+        self,
+        ref: UpstreamRef,
+        split: str,
+        *,
+        limit: int | None = None,
+    ) -> Iterator[Mapping[str, Any]]:
+        """Stream structured rows for a named split from JSONL, JSON, or Parquet files."""
+        if not isinstance(split, str) or not _SPLIT_TOKEN_RE.fullmatch(split):
+            raise UpstreamImportError(
+                ImportErrorCode.PATH_UNSAFE,
+                f"Invalid dataset split name: {split!r}.",
+                "Use a simple split name such as 'train', 'validation', or 'test'.",
+                exit_code=2,
+            )
+        if limit is not None and limit <= 0:
+            return
+
+        files = self.list_files(ref)
+        split_files = self._select_split_files(files, split)
+        if not split_files:
+            raise UpstreamImportError(
+                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                f"No JSONL/JSON/Parquet data files found for split {split!r} in {ref.canonical_ref}.",
+                "Check the repository layout or split name.",
+                exit_code=2,
+            )
+
+        yielded = 0
+        for rel_path in split_files:
+            raw = self.read_bytes(ref, rel_path)
+            lower = rel_path.lower()
+            if lower.endswith((".jsonl", ".ndjson")):
+                for line in raw.decode("utf-8").splitlines():
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    row = json.loads(stripped)
+                    if not isinstance(row, Mapping):
+                        raise UpstreamImportError(
+                            ImportErrorCode.FORMAT_UNRECOGNIZED,
+                            f"Expected JSON object row in {rel_path!r}.",
+                            "Verify the upstream JSONL split format.",
+                            exit_code=2,
+                        )
+                    yield row
+                    yielded += 1
+                    if limit is not None and yielded >= limit:
+                        return
+            elif lower.endswith(".json"):
+                parsed = json.loads(raw.decode("utf-8"))
+                rows_list = parsed if isinstance(parsed, list) else [parsed]
+                for row in rows_list:
+                    if not isinstance(row, Mapping):
+                        raise UpstreamImportError(
+                            ImportErrorCode.FORMAT_UNRECOGNIZED,
+                            f"Expected JSON object entry in {rel_path!r}.",
+                            "Verify the upstream JSON split format.",
+                            exit_code=2,
+                        )
+                    yield row
+                    yielded += 1
+                    if limit is not None and yielded >= limit:
+                        return
+            elif lower.endswith(".parquet"):
+                try:
+                    import pyarrow.parquet as pq
+                except ImportError as exc:
+                    raise UpstreamImportError(
+                        ImportErrorCode.FORMAT_UNRECOGNIZED,
+                        "pyarrow is required to read Parquet upstream splits.",
+                        "Install pyarrow (e.g. 'pip install agent-learning-kit[corpora]') and retry.",
+                        exit_code=2,
+                    ) from exc
+                table = pq.read_table(io.BytesIO(raw))
+                for row in table.to_pylist():
+                    if isinstance(row, Mapping):
+                        yield row
+                        yielded += 1
+                        if limit is not None and yielded >= limit:
+                            return
+
+
+def resolve_floating_ref(
+    raw: str,
+    *,
+    token: str | None = None,
+    fetcher: HttpFetcher | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve a floating upstream ref to a canonical 40-char commit SHA pinned ref."""
+    source_kind, repo, branch_or_ref, subpath = parse_floating_ref(raw)
+    owns_fetcher = fetcher is None
+    active_fetcher = (
+        HttpFetcher(token=token, environ=environ) if fetcher is None else fetcher
+    )
+    try:
+        if source_kind is SourceKind.HF_DATASET:
+            url = f"https://huggingface.co/api/datasets/{repo}/revision/{quote(branch_or_ref, safe='')}"
+            data, _ = active_fetcher._get_json(url, source_kind=source_kind)
+        elif source_kind is SourceKind.HF_SPACE:
+            url = f"https://huggingface.co/api/spaces/{repo}/revision/{quote(branch_or_ref, safe='')}"
+            data, _ = active_fetcher._get_json(url, source_kind=source_kind)
+        else:
+            url = f"https://api.github.com/repos/{repo}/commits/{quote(branch_or_ref, safe='')}"
+            data, _ = active_fetcher._get_json(
+                url,
+                source_kind=source_kind,
+                extra_headers={"Accept": "application/vnd.github+json"},
+            )
+    finally:
+        if owns_fetcher:
+            active_fetcher.close()
+
+    sha = data.get("sha") if isinstance(data, Mapping) else None
+    if not isinstance(sha, str) or not SHA40_RE.fullmatch(sha):
+        raise UpstreamImportError(
+            ImportErrorCode.FLOATING_REF,
+            f"Upstream API did not return a valid 40-char commit SHA for {raw!r}.",
+            "Verify the repository and branch/tag name and retry.",
+            exit_code=2,
+        )
+
+    if source_kind is SourceKind.HF_DATASET:
+        pinned = f"hf://datasets/{repo}@{sha}"
+    elif source_kind is SourceKind.HF_SPACE:
+        pinned = f"hf://spaces/{repo}@{sha}"
+    else:
+        pinned = f"gh://{repo}@{sha}"
+    return f"{pinned}#{subpath}" if subpath else pinned
+
+
+def _extract_hf_license(meta: Mapping[str, Any], tags: Sequence[str]) -> str | None:
+    card_data = meta.get("cardData")
+    if isinstance(card_data, Mapping):
+        raw_lic = card_data.get("license")
+        if isinstance(raw_lic, str) and raw_lic.strip():
+            return raw_lic.strip()
+        if isinstance(raw_lic, list):
+            for entry in raw_lic:
+                if isinstance(entry, str) and entry.strip():
+                    return entry.strip()
+    for tag in tags:
+        if tag.lower().startswith("license:"):
+            candidate = tag[len("license:") :].strip()
+            if candidate:
+                return candidate
+    return None
+
+
+def _extract_hf_dataset_info(
+    meta: Mapping[str, Any],
+) -> tuple[tuple[str, ...], dict[str, int]]:
+    card_data = meta.get("cardData")
+    if not isinstance(card_data, Mapping):
+        return (), {}
+    dataset_info = card_data.get("dataset_info")
+    info_blocks: list[Mapping[str, Any]] = []
+    if isinstance(dataset_info, Mapping):
+        info_blocks.append(dataset_info)
+    elif isinstance(dataset_info, list):
+        info_blocks.extend(item for item in dataset_info if isinstance(item, Mapping))
+
+    columns: list[str] = []
+    split_counts: dict[str, int] = {}
+    for block in info_blocks:
+        features = block.get("features")
+        if isinstance(features, list):
+            for feat in features:
+                if isinstance(feat, Mapping) and isinstance(feat.get("name"), str):
+                    name = feat["name"]
+                    if name not in columns:
+                        columns.append(name)
+        splits = block.get("splits")
+        if isinstance(splits, list):
+            for split_entry in splits:
+                if not isinstance(split_entry, Mapping):
+                    continue
+                split_name = split_entry.get("name")
+                num_examples = split_entry.get("num_examples")
+                if (
+                    isinstance(split_name, str)
+                    and isinstance(num_examples, int)
+                    and not isinstance(num_examples, bool)
+                ):
+                    split_counts[split_name] = num_examples
+    return tuple(columns), split_counts
+
+
+def probe_upstream(
+    ref: UpstreamRef,
+    *,
+    token: str | None = None,
+    fetcher: HttpFetcher | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> UpstreamProbe:
+    """Perform a metadata-only probe of a pinned ``UpstreamRef`` (no task bytes downloaded)."""
+    owns_fetcher = fetcher is None
+    active_fetcher = (
+        HttpFetcher(token=token, environ=environ) if fetcher is None else fetcher
+    )
+    try:
+        card_license: str | None = None
+        tags: tuple[str, ...] = ()
+        columns: tuple[str, ...] = ()
+        split_counts: dict[str, int] = {}
+        gated = False
+        private = False
+
+        if ref.source_kind in (SourceKind.HF_DATASET, SourceKind.HF_SPACE):
+            kind_seg = "datasets" if ref.source_kind is SourceKind.HF_DATASET else "spaces"
+            meta_url = f"https://huggingface.co/api/{kind_seg}/{ref.repo}/revision/{ref.revision}"
+            meta, _ = active_fetcher._get_json(meta_url, source_kind=ref.source_kind)
+            if isinstance(meta, Mapping):
+                raw_tags = meta.get("tags") or ()
+                if isinstance(raw_tags, list):
+                    tags = tuple(str(item) for item in raw_tags if isinstance(item, str))
+                gated = bool(meta.get("gated"))
+                private = bool(meta.get("private"))
+                card_license = _extract_hf_license(meta, tags)
+                columns, split_counts = _extract_hf_dataset_info(meta)
+        else:
+            meta_url = f"https://api.github.com/repos/{ref.repo}"
+            meta, _ = active_fetcher._get_json(
+                meta_url,
+                source_kind=SourceKind.GITHUB,
+                extra_headers={"Accept": "application/vnd.github+json"},
+            )
+            if isinstance(meta, Mapping):
+                private = bool(meta.get("private"))
+                raw_topics = meta.get("topics") or ()
+                if isinstance(raw_topics, list):
+                    tags = tuple(str(item) for item in raw_topics if isinstance(item, str))
+                lic_obj = meta.get("license")
+                if isinstance(lic_obj, Mapping):
+                    spdx_id = lic_obj.get("spdx_id")
+                    if (
+                        isinstance(spdx_id, str)
+                        and spdx_id.strip()
+                        and spdx_id.strip().upper() not in ("NOASSERTION", "NONE", "OTHER")
+                    ):
+                        card_license = spdx_id.strip()
+
+        files = active_fetcher.list_files(ref)
+        file_paths = tuple(path for path, _size in files)
+
+        readme_excerpt = ""
+        readme_candidate = next(
+            (path for path in file_paths if path.lower() == "readme.md"),
+            None,
+        )
+        if readme_candidate is not None:
+            try:
+                readme_bytes = active_fetcher.read_bytes(
+                    ref,
+                    readme_candidate,
+                    max_bytes=_README_MAX_BYTES,
+                )
+                readme_excerpt = readme_bytes.decode("utf-8", errors="replace")[:4096]
+            except UpstreamImportError as exc:
+                if exc.code is not ImportErrorCode.SIZE_LIMIT:
+                    raise
+
+        return UpstreamProbe(
+            ref=ref,
+            card_license=card_license,
+            tags=tags,
+            columns=columns,
+            split_counts=split_counts,
+            gated=gated,
+            private=private,
+            file_paths=file_paths,
+            readme_excerpt=readme_excerpt,
+        )
+    finally:
+        if owns_fetcher:
+            active_fetcher.close()

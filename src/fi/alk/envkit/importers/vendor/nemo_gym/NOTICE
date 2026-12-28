@@ -1,0 +1,15 @@
+NeMo Gym Deterministic Verification Utilities
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Includes derivative adaptations of single-step tool-use argument comparison
+algorithms from NVIDIA-NeMo/Gym:
+  Repository: https://github.com/NVIDIA-NeMo/Gym
+  Commit: 3ef478df1ee163134d32a3f291f0a9e5981d0e52
+  Source path: resources_servers/single_step_tool_use_with_argument_comparison/common/verification_utils.py
+  Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  License: Apache-2.0
+
+Deterministic math (\boxed{} / numeric equivalence), instruction-following
+constraint checkers, and multiple-choice/exact-match utilities:
+  Copyright (c) 2026 Future AGI.
+  License: Apache-2.0
