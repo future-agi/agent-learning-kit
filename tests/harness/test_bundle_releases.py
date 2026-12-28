@@ -1129,6 +1129,37 @@ def test_sealing_refuses_a_brief_over_its_limit(tmp_path):
     assert bad.value.code == "environment_agent_brief_invalid"
 
 
+def test_the_clock_read_on_postgres_touches_only_the_clock_table():
+    """An episode opening on a Postgres world reads its clock from the clock table alone, not every table of the
+    world to keep one row; the value is the one `state()` holds."""
+    from fi.alk.harness.world.stores.postgres import AttachedPostgresStore
+
+    rows = {"clock": [{"now": "2026-10-15T12:00:00Z"}], "orders": [{"id": 1}], "users": [{"id": "U1"}]}
+    read: list[str] = []
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def select(_connection, table, schema="public"):
+        read.append(table)
+        return rows[table]
+
+    store = AttachedPostgresStore("postgresql://unused/db", restore_as_role=False)
+    store._reader_connect = lambda writable=False: _Conn()  # type: ignore[method-assign]
+    store._tables = lambda _connection: sorted(rows)  # type: ignore[method-assign]
+    store._select_ordered = select  # type: ignore[method-assign]
+
+    assert _world_clock(SimpleNamespace(store=store)) == "2026-10-15T12:00:00Z"
+    assert read == ["clock"]
+    assert store.records("clock") == store.state()["clock"]
+    assert store.records("refunds") == []  # a table the world does not list, as before
+    assert store.holds("clock") and not store.holds("refunds")
+
+
 def test_the_clock_is_read_from_a_store_that_takes_no_sql():
     """A store with no query language refuses a SELECT, so the clock is read with the store's own `records`."""
 

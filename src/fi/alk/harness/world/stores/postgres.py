@@ -488,6 +488,14 @@ class PostgresStore(ContainerStore):
                 tables = [table for table in tables if not is_harness_table(table)]
             return {table: self._select_ordered(connection, table) for table in tables}
 
+    def records(self, collection: str) -> list[dict[str, Any]]:
+        """One collection's rows, reading that table alone: ``Held.records`` reads every table to return one.
+        The same rows ``state()`` gives for it, and none for a table ``state()`` does not list."""
+        with self._reader_connect() as connection:
+            if collection not in self._tables(connection):
+                return []
+            return self._select_ordered(connection, collection)
+
     def columns(self, name: str) -> list[str]:
         """One table's columns, as the database's catalogue lists them."""
         with self._reader_connect() as connection:

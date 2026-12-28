@@ -9,7 +9,8 @@ All notable release changes for Agent Learning Kit are tracked here.
   (one more listing read per episode, only when the environment serves a brief; a brief passed as `agent_brief=`
   is used as given; an episode whose listing cannot be read is dropped like one that fails to open). The two
   cut-off warnings are said once per run for each kind, not once per batch; `alk_truncated` still marks every
-  batch's rows.
+  batch's rows. On a Postgres world, `records()` reads the one table asked for, so serving the clock line no
+  longer reads every table at each episode open (`fi.alk.harness.world.stores.postgres`).
 - Mark rollouts cut off by the episode budget (`fi.alk.trainer_adapters.trl`): a rollout batch from
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward
