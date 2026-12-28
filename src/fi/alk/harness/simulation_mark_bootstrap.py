@@ -54,6 +54,7 @@ import importlib.util
 import inspect
 import json
 import os
+import re
 import shlex
 import sys
 import urllib.parse
@@ -930,6 +931,21 @@ def _python_argv_loads_sitecustomize(argv: object) -> bool:
     return True
 
 
+def _uv_run_python_argv(argv: object) -> list[str]:
+    items = [
+        os.fsdecode(raw) if isinstance(raw, (bytes, bytearray)) else str(raw)
+        for raw in argv or []  # type: ignore[attr-defined]
+    ]
+    if items[1:2] != ["run"] or os.path.basename(items[0]) not in _UV_LAUNCHERS:
+        return []
+    command = items[2:]
+    while command and command[0] in _UV_RUN_FLAGS:
+        command = command[1:]
+    if not command or not _PYTHON_COMMAND.fullmatch(command[0]):
+        return []
+    return command
+
+
 def _pythonpath_has_hook_first(pythonpath: str) -> bool:
     if not pythonpath:
         return False
@@ -945,7 +961,8 @@ def _pythonpath_has_hook_first(pythonpath: str) -> bool:
 def _should_propagate_to_child(executables: object, argv: object, pythonpath: str) -> bool:
     if not _hook_propagation_pairs():
         return False
-    if not _python_argv_loads_sitecustomize(argv):
+    uv_python_argv = _uv_run_python_argv(argv)
+    if not _python_argv_loads_sitecustomize(uv_python_argv or argv):
         return False
     if not _pythonpath_has_hook_first(pythonpath):
         return False
@@ -962,21 +979,26 @@ def _should_propagate_to_child(executables: object, argv: object, pythonpath: st
             existing.append(text)
     if not existing:
         return False
+    if uv_python_argv:
+        return all(_is_launcher_outside_cwd(cand, _UV_LAUNCHERS) for cand in existing)
     return all(_is_hooked_python_executable(cand) for cand in existing)
 
 
+_UV_LAUNCHERS = frozenset({"uv"})
+_UV_RUN_FLAGS = frozenset({"--no-sync", "--frozen", "--locked", "--offline"})
+_PYTHON_COMMAND = re.compile(r"python(?:3(?:\.\d+)?)?")
 _HOOKED_NODE_LAUNCHERS = frozenset(
     {"node", "nodejs", "npm", "npx", "pnpm", "yarn", "tsx", "ts-node", "bun"}
 )
 
 
-def _is_hooked_node_executable(exe: object) -> bool:
+def _is_launcher_outside_cwd(exe: object, names: frozenset[str]) -> bool:
     if not exe:
         return False
     text = os.fsdecode(exe) if isinstance(exe, (bytes, bytearray)) else str(exe)
     if not text or not os.path.isabs(text):
         return False
-    if os.path.basename(text).lower() not in _HOOKED_NODE_LAUNCHERS:
+    if os.path.basename(text).lower() not in names:
         return False
     try:
         if not os.path.isfile(text):
@@ -1034,7 +1056,9 @@ def _should_propagate_node_token(executables: object, node_options: str) -> bool
             existing.append(text)
     if not existing:
         return False
-    return all(_is_hooked_node_executable(cand) for cand in existing)
+    return all(
+        _is_launcher_outside_cwd(cand, _HOOKED_NODE_LAUNCHERS) for cand in existing
+    )
 
 
 def _extract_from_env_list(env_list: object, name: str) -> str:

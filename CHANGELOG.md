@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Tool calls of a Python agent that the harness starts with `uv run` are read again
+  (`fi.alk.harness.simulation_mark_bootstrap`): the startup hook now hands its signing token to a
+  `uv run ... python` child, as it does to a Python child started directly. Before, every tool record of
+  such an agent was unsigned, and its calls failed as `tool_trace file has N unreadable record(s)`. Any
+  other program started through `uv run` still gets no token.
 - A one-shot command's reply no longer includes a tracing SDK's start-up banner
   (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
   Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only
