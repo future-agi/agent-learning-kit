@@ -440,8 +440,10 @@ def test_g0_materialize_task_procedural_domains() -> None:
         seed=42,
         split="train",
     )
-    assert wordle_a.media_kind == "none"
-    assert wordle_a.media_bytes is None
+    assert wordle_a.media_kind == "image"
+    assert wordle_a.media_mime == "image/png"
+    assert wordle_a.media_bytes is not None
+    assert wordle_a.media_bytes.startswith(b"\x89PNG\r\n\x1a\n")
     assert wordle_a.quality["passed"] is True
     assert wordle_a.digest == wordle_b.digest
     assert len(wordle_a.ground_truth["target_word"]) == 5

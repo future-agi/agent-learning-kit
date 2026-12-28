@@ -1265,13 +1265,16 @@ def materialize_visual(
             task_types=ui_task_types or UI_TASK_TYPES,
             readback=readback,
             split=eff_split,
+            custom_prompt=parsed.prompt,
         )
         primary_task = tasks[0] if tasks else None
         verifier_id = primary_task.verifier_id if primary_task is not None else "document_fields.v1"
         default_ui_prompt = (
             primary_task.prompt if primary_task is not None else "Extract fields from UI."
         )
-        if parsed.prompt and parsed.prompt.strip():
+        if primary_task is not None:
+            prompt = primary_task.prompt
+        elif parsed.prompt and parsed.prompt.strip():
             if verifier_id == "document_fields.v1" and screen.fields:
                 prompt = _ensure_prompt_has_field_keys(parsed.prompt, sorted(screen.fields.keys()))
             else:

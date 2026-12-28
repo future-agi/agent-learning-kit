@@ -29,6 +29,7 @@ from ...harness.page_render import (
     extract_dom_gt_readback,
     render_page,
 )
+from ..document.factory import _ensure_prompt_has_field_keys
 from ..spec import SynthSpec
 
 ScreenType = Literal["dashboard", "settings", "checkout", "orders"]
@@ -1949,10 +1950,17 @@ def build_ui_tasks(
     task_types: Sequence[UITaskKind] = UI_TASK_TYPES,
     readback: dict[str, Any] | None = None,
     split: str | None = None,
+    custom_prompt: str | None = None,
 ) -> tuple[UITask, ...]:
-    """Build exact ground-truth UI field extraction, layout, MCQ, grounding, and table QA tasks."""
+    """Build exact ground-truth UI field extraction, layout, MCQ, grounding, and table QA tasks.
+
+    When ``custom_prompt`` is supplied, it is honored for the primary task while preserving
+    required JSON schema field keys (for ``fields``) or multiple-choice option blocks (for ``mcq``).
+    """
     rng = random.Random(int(seed))
     tasks: list[UITask] = []
+    cleaned_custom_prompt = str(custom_prompt or "").strip() or None
+    primary_task_kind = task_types[0] if task_types else None
 
     base_meta: dict[str, Any] = {
         "screen_type": screen.screen_type,
@@ -1967,10 +1975,16 @@ def build_ui_tasks(
 
     if "fields" in task_types:
         key_list = ", ".join(f'"{k}"' for k in screen.fields)
-        prompt = (
+        default_fields_prompt = (
             f"Extract the following structured fields from this {screen.screen_type} web UI "
             f"screenshot as a JSON object with exact keys {key_list}. Return only valid JSON."
         )
+        if cleaned_custom_prompt and primary_task_kind == "fields":
+            prompt = _ensure_prompt_has_field_keys(
+                cleaned_custom_prompt, sorted(screen.fields.keys())
+            )
+        else:
+            prompt = default_fields_prompt
         tasks.append(
             UITask(
                 task_kind="fields",
@@ -1988,12 +2002,17 @@ def build_ui_tasks(
 
     if "layout" in task_types:
         labels_present = sorted({str(r["label"]) for r in layout_regions})
-        prompt = (
+        default_layout_prompt = (
             f"Localize the annotated UI elements (title, captions, tables, brand image, and "
             f"action buttons labeled as text) in this {image_width}x{image_height} "
             f"{screen.screen_type} screenshot. Return a JSON array of objects with exact keys "
             f'{{"label", "bbox"}} using labels from {labels_present} and pixel coordinates '
             f"[x0, y0, x1, y1]."
+        )
+        prompt = (
+            cleaned_custom_prompt
+            if (cleaned_custom_prompt and primary_task_kind == "layout")
+            else default_layout_prompt
         )
         tasks.append(
             UITask(
@@ -2021,6 +2040,27 @@ def build_ui_tasks(
             base_meta=base_meta,
         )
         if mcq_task is not None:
+            if cleaned_custom_prompt and primary_task_kind == "mcq":
+                # Keep the generated A/B/C/D options intact if the custom prompt did not include them.
+                if "A)" in cleaned_custom_prompt and "B)" in cleaned_custom_prompt:
+                    mcq_prompt = cleaned_custom_prompt
+                else:
+                    opts = mcq_task.metadata.get("options") or {}
+                    opt_lines = [
+                        f"{letter}) {opts[letter]}"
+                        for letter in _OPTION_LETTERS
+                        if letter in opts
+                    ]
+                    mcq_prompt = "\n".join(
+                        [
+                            cleaned_custom_prompt,
+                            "",
+                            *opt_lines,
+                            "",
+                            "Answer with a single uppercase letter (A, B, C, or D).",
+                        ]
+                    )
+                mcq_task = replace(mcq_task, prompt=mcq_prompt)
             tasks.append(mcq_task)
 
     if "grounding" in task_types:
@@ -2039,10 +2079,15 @@ def build_ui_tasks(
         pool = preferred or clickable
         if pool:
             target = rng.choice(pool)
-            prompt = (
+            default_grounding_prompt = (
                 f"Locate the enabled, unoccluded '{target['label']}' control in this "
                 f"{image_width}x{image_height} interface screenshot. Return its click point "
                 f'[x, y] or bounding box [x1, y1, x2, y2] in pixel coordinates as JSON.'
+            )
+            prompt = (
+                cleaned_custom_prompt
+                if (cleaned_custom_prompt and primary_task_kind == "grounding")
+                else default_grounding_prompt
             )
             tasks.append(
                 UITask(
@@ -2065,9 +2110,14 @@ def build_ui_tasks(
 
     if "table_qa" in task_types and screen.table_cells:
         ref_cells = [dict(c) for c in screen.table_cells[:8]]
-        prompt = (
+        default_table_prompt = (
             f"Extract the visible table cells from '{screen.title}' as a JSON array of "
             '{"row", "col", "value"} objects.'
+        )
+        prompt = (
+            cleaned_custom_prompt
+            if (cleaned_custom_prompt and primary_task_kind == "table_qa")
+            else default_table_prompt
         )
         tasks.append(
             UITask(
@@ -2097,6 +2147,7 @@ def render_ui_screen(
     deadline_seconds: float = 45.0,
     task_types: Sequence[UITaskKind] = UI_TASK_TYPES,
     renderer: Any = None,
+    custom_prompt: str | None = None,
 ) -> tuple[RenderedUIScreen | None, str | None]:
     """Render a :class:`UIScreenSpec` via offline Chromium with DOM GT readback & occlusion checks."""
     preset_w, preset_h = UI_VIEWPORT_PRESETS.get(screen.viewport_preset, (1280, 840))
@@ -2158,6 +2209,7 @@ def render_ui_screen(
         task_types=task_types,
         readback=readback,
         split=screen.split,
+        custom_prompt=custom_prompt,
     )
     if not tasks:
         return None, "no_ui_tasks"

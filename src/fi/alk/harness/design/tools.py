@@ -402,10 +402,18 @@ BUILD_IT_NOW = (
 BUILD_MATERIALIZED_NOW = (
     "Configure the materialization backend with configure_materialization (domain, families/voices/solver, "
     "mutations), then plan diverse named edge-case scenarios covering every approved use case and "
-    "materialize them with materialize_scenario or materialize_batch (write `brief` as a concise 1–2 "
-    "sentence description of the edge case being tested — NEVER prefix it with 'Held-out evaluation...' "
-    "or 'Test split...' since the UI already displays the Held out split badge), verify with "
-    "check_design, and seal with finish_design."
+    "materialize them with materialize_scenario or materialize_batch. For EVERY scenario: "
+    "(1) write `brief` as a concise 1–2 sentence description of the edge case being tested (NEVER "
+    "prefix it with 'Held-out evaluation...' or 'Test split...' since the UI already displays the "
+    "Held out split badge), "
+    "(2) pass a unique, domain-authentic, scenario-specific top-level `prompt` (varying operational "
+    "framing, role, and extraction/triage/reconciliation instructions — NEVER repeat one identical "
+    "boilerplate prompt across scenarios), and "
+    "(3) pass a concise, testable top-level `passes_when` distinct from `brief` describing what the "
+    "agent must produce or do to pass (never duplicating `brief`, never leaking `test`-split ground "
+    "truth). Verify with check_design, seal with finish_design, and in your final chat summary use "
+    "plain Unicode (e.g. μ-law, WER ≤ 0.10 — NEVER raw LaTeX like `$\\mu$`) and proper newline-separated "
+    "Markdown headings and bullets."
 )
 
 
@@ -1172,6 +1180,7 @@ class DesignTools:
             "design_ground_truth_digest_mismatch",
             "design_inv1_violation",
             "design_inv2_violation",
+            "design_prompt_diversity_failed",
             "suite_scenario_invalid",
             "suite_policy_profile_invalid",
             "suite_release_invalid",
@@ -2410,6 +2419,13 @@ class DesignTools:
                             "items": mutation_op_schema,
                             "description": "Visual mutations for type='visual'; each object MUST specify 'op' (NOT 'name').",
                         },
+                        "prompt": {
+                            "type": "string",
+                            "description": (
+                                "Optional scenario-specific task prompt sent to the agent (prefer "
+                                "setting top-level `prompt` on the scenario item)."
+                            ),
+                        },
                     },
                 },
             },
@@ -2421,6 +2437,25 @@ class DesignTools:
                 "Write `brief` as a concise 1–2 sentence description of the edge case being "
                 "tested — NEVER prefix it with 'Held-out evaluation...' or 'Test split...' "
                 "(the UI already displays the Held out split badge)."
+            ),
+        }
+        prompt_field_schema = {
+            "type": "string",
+            "description": (
+                "Unique, domain-authentic, scenario-specific verbatim task prompt sent to the "
+                "agent (strongly recommended on every scenario). Vary operational framing, role, "
+                "and triage/reconciliation/extraction instructions across the suite — NEVER repeat "
+                "one identical boilerplate sentence across scenarios. Forwarded into "
+                "`materialization.spec.prompt` unless `spec.prompt` is already explicitly set."
+            ),
+        }
+        passes_when_field_schema = {
+            "type": "string",
+            "description": (
+                "Concise, testable pass condition shown in the Scenarios table 'Passes when' "
+                "column (alias: `tests`), e.g. 'Extracts all visible GST fields accurately and "
+                "reports null for the torn grand_total'. MUST be distinct from `brief` and MUST "
+                "NOT leak held-out `test`-split ground truth values."
             ),
         }
         sub_goals_field_schema = {
@@ -2457,6 +2492,8 @@ class DesignTools:
                 "name": {"type": "string"},
                 "scenario_key": {"type": "string"},
                 "brief": brief_field_schema,
+                "prompt": prompt_field_schema,
+                "passes_when": passes_when_field_schema,
                 "use_case": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "split": {"type": "string", "enum": ["train", "test"]},
@@ -2645,6 +2682,8 @@ class DesignTools:
                                 "name": str,
                                 "scenario_key": str,
                                 "brief": brief_field_schema,
+                                "prompt": prompt_field_schema,
+                                "passes_when": passes_when_field_schema,
                                 "use_case": str,
                                 "tags": {"type": "array", "items": {"type": "string"}},
                                 "split": {"type": "string", "enum": ["train", "test"]},

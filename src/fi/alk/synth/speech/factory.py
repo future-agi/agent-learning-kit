@@ -795,7 +795,16 @@ def materialize_dialogue(
 
     corpus_lang = _normalize_corpus_language(language)
     verifier_id = str(spec.get("verifier_id") or ("spoken_entities.v1" if entities and spec.get("entity_extraction") else "asr_error_rate.v1"))
-    prompt = str(spec.get("prompt") or DEFAULT_ASR_PROMPT)
+    raw_custom_prompt = str(spec.get("prompt") or "").strip()
+    if raw_custom_prompt:
+        if verifier_id == "spoken_entities.v1" and entities:
+            from ..document.factory import _ensure_prompt_has_field_keys  # noqa: PLC0415
+
+            prompt = _ensure_prompt_has_field_keys(raw_custom_prompt, sorted(entities.keys()))
+        else:
+            prompt = raw_custom_prompt
+    else:
+        prompt = DEFAULT_ASR_PROMPT
     ground_truth: dict[str, Any] = {
         **dlg_res.ground_truth,
         "error_unit": error_unit_for(corpus_lang),

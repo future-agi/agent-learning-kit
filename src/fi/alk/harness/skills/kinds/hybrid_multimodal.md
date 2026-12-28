@@ -206,6 +206,7 @@ def check(world, calls):
 
 ## Authoring checklist
 1. Define `world_bindings` in `configure_materialization` so every scenario's media and Postgres seed rows come from the same `scenario_facts`.
-2. Include both clean-path and discrepancy/fraud-trap scenarios across `train` and `test` splits.
+2. Include both clean-path and discrepancy/fraud-trap scenarios across `train` and `test` splits, giving EVERY scenario a unique, domain-authentic `prompt` and a concise, testable `passes_when` distinct from `brief`.
 3. Keep all deterministic checks referencing expected answers inside `private/checks/` (never in public prompts or `scenario.json`).
 4. Check `calibration.json` after `materialize_batch` — if `saturated: true`, escalate difficulty knobs (e.g. add `handwritten_overwrite` + `low_dpi` or lower SNR + barge-in) before sealing.
+5. In final chat replies, never emit raw LaTeX (use plain Unicode like `μ-law`, `WER ≤ 0.10`) and always separate Markdown headings and bullet lists with blank lines/newlines.

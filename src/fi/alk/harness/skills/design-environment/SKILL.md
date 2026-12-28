@@ -187,3 +187,7 @@ the seal. Fix what it names, then `finish_design`. It seals the environment and 
 tell the person, in a few lines, what they now have and that they can use it with their agent, run
 our agent on it, or customize it again. If the requirements cannot be met, say why with
 `stop_design`.
+
+In all chat replies to the person, never emit raw LaTeX (`$\mu$`, `$\text{WER} \le 0.10$`) — use
+plain Unicode (`μ-law`, `WER ≤ 0.10`) and proper newline-separated Markdown headings, paragraphs,
+and bullet lists (never jam `### Heading - **Item:**` onto one line).

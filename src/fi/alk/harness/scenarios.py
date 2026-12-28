@@ -338,7 +338,7 @@ def materialized_authoring_protocol(
     media_note = (
         "Every scenario must render a real media artifact under `scenarios/<scenario_key>/media.*`."
         if modality in ("ocr_document", "speech_asr", "multimodal_vqa")
-        else "Every scenario must produce a solver-verified procedural task with sealed optimal certificate."
+        else "Every scenario must produce a solver-verified procedural task with sealed optimal certificate and visual board PNG."
     )
     existing_note = (
         f"\n\n{len(existing)} scenario(s) already exist on disk: "
@@ -392,6 +392,16 @@ def materialized_authoring_protocol(
         "being tested — NEVER prefix it with 'Held-out evaluation...' or 'Test split...' "
         "(the UI already displays the Held out split badge) and never leak `test`-split "
         "ground truth values.\n"
+        "   - `prompt`: Pass a **unique, domain-authentic, scenario-specific** top-level "
+        "`prompt` for EVERY scenario (vary operational framing, role, triage/reconciliation/"
+        "extraction instructions, and mix `task_family` where appropriate — NEVER repeat one "
+        "identical boilerplate sentence across scenarios; suites with repeated prompts are "
+        "rejected by the prompt diversity guard).\n"
+        "   - `passes_when`: Pass a concise, testable pass condition shown in the Scenarios "
+        "table 'Passes when' column describing what the agent must produce or do to pass "
+        "(e.g. `\"Extracts all visible fields accurately and reports null for torn/redacted "
+        "fields\"`). MUST be distinct from `brief` and MUST NEVER leak `test`-split ground "
+        "truth values.\n"
         "   - `use_case`: concrete domain use case from the contract.\n"
         f"   - `split`: ~70% `\"train\"` and ~30% `\"test\"` (at least {min_test} `\"test\"` "
         f"scenario(s) for a {wanted}-scenario suite).\n"
@@ -416,7 +426,11 @@ def materialized_authoring_protocol(
         "5. **Seal & verify (`finalize_materialized_suite`):** Once all "
         f"{wanted} scenarios pass quality gates, call `finalize_materialized_suite` to move "
         "all ground truth into `private/ground_truth/<key>.json`, verify zero `ground_truth.json` "
-        "remains under `scenarios/`, and refresh `scenarios.json` + `proofs.json`."
+        "remains under `scenarios/`, and refresh `scenarios.json` + `proofs.json`.\n\n"
+        "**Chat formatting rule:** In all replies to the user, NEVER emit raw LaTeX (such as "
+        "`$\\mu$` or `$\\text{WER} \\le 0.10$`) — always use plain Unicode (`μ-law`, `WER ≤ 0.10`) "
+        "and proper newline-separated Markdown headings, paragraphs, and bullets (never jam "
+        "`### Heading - **Item:**` onto one line)."
         + finish_step
         + existing_note
     )
@@ -499,7 +513,8 @@ def materialized_opening(
             "materialize any missing scenarios with `materialize_batch` / `materialize_scenario` "
             "(or remove excess ones with `drop_materialized_scenario`) so exactly "
             f"{wanted} valid materialized scenarios exist with Title Case names, unique snake_case "
-            "`scenario_key`s, concise briefs, explicit `sub_goals`, and ~70/30 train/test split "
+            "`scenario_key`s, concise briefs, unique scenario-specific `prompt`s, distinct testable "
+            "`passes_when` criteria, explicit `sub_goals`, and ~70/30 train/test split "
             f"(at least {min_test} test), then call `finalize_materialized_suite`."
         )
     return (
@@ -512,8 +527,9 @@ def materialized_opening(
         f"4. Call `materialize_batch` (or `materialize_scenario`) to materialize exactly {wanted} "
         "diverse edge-case scenarios with human-readable Title Case `name`, unique snake_case "
         "`scenario_key`, concise 1–2 sentence `brief` (NEVER prefix with 'Held-out evaluation...' "
-        "or 'Test split...' — the UI already displays the Held out split badge), explicit "
-        "`sub_goals`, and ~70/30 train/test "
+        "or 'Test split...' — the UI already displays the Held out split badge), a unique "
+        "scenario-specific `prompt`, a concise testable `passes_when` distinct from `brief`, "
+        "explicit `sub_goals`, and ~70/30 train/test "
         f"split (at least {min_test} `\"test\"` scenarios).\n"
         "5. Call `finalize_materialized_suite` to seal `private/ground_truth/<key>.json`, confirm "
         "zero raw `ground_truth.json` under `scenarios/`, and refresh `scenarios.json` + `proofs.json`."

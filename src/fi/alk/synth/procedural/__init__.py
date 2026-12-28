@@ -39,6 +39,16 @@ from .portsim import (
     build_procedural_portsim_task,
     generate_portsim_tasks,
 )
+from .render import (
+    BOARD_HEIGHT,
+    BOARD_WIDTH,
+    render_airops_board,
+    render_cards_board,
+    render_portsim_board,
+    render_procedural_board,
+    render_sqlfix_board,
+    render_wordle_board,
+)
 from .wordle import (
     ENGLISH_LETTER_FREQ,
     REPEATED_LETTER_PENALTY,
@@ -52,6 +62,8 @@ from .wordle import (
 
 __all__ = [
     "AIROPS_TIER_PRESETS",
+    "BOARD_HEIGHT",
+    "BOARD_WIDTH",
     "CARDS_TIER_TO_LEVELS",
     "DIFFICULTY_TIERS",
     "ENGLISH_LETTER_FREQ",
@@ -80,6 +92,12 @@ __all__ = [
     "partition_wordle_tiers",
     "plan_procedural_splits",
     "plan_tier_sequence",
+    "render_airops_board",
+    "render_cards_board",
+    "render_portsim_board",
+    "render_procedural_board",
+    "render_sqlfix_board",
+    "render_wordle_board",
     "solve_wordle_greedy",
     "validate_count_and_splits",
     "word_difficulty_score",

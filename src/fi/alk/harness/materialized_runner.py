@@ -492,25 +492,45 @@ def load_bundle_answer_mapping(
 def build_materialized_corpus_episode(
     scenario_doc: Mapping[str, Any],
     grade: MaterializedGrade,
+    *,
+    played_media_artifact_id: str | None = None,
+    played_media_mime: str | None = None,
 ) -> dict[str, Any]:
     """Build INV-2-safe ``corpus_episode`` media & verdict metadata for receipts.
 
     Never copies raw ground truth values; always sets ``reference_redacted: True``.
+    Preserves the scenario's indexed ``media_artifact_id`` while optionally attaching a
+    post-run rendered procedural board under ``played_media_artifact_id`` (and falling back
+    to it for ``media_artifact_id`` only when the scenario had no initial media artifact).
     """
     split = str(scenario_doc.get("split") or "train").strip().lower()
     if split not in ("train", "test"):
         split = "train"
+    media_kind = str(scenario_doc.get("media_kind") or "")
+    media_artifact_id = str(scenario_doc.get("media_artifact_id") or "")
+    media_mime = str(scenario_doc.get("media_mime") or "")
+    media_path = str(scenario_doc.get("media_path") or "")
+    cleaned_played_id = str(played_media_artifact_id or "").strip()
+    cleaned_played_mime = str(played_media_mime or "image/png").strip() or "image/png"
+    if cleaned_played_id and not media_artifact_id:
+        media_artifact_id = cleaned_played_id
+        media_kind = media_kind or "image"
+        media_mime = media_mime or cleaned_played_mime
+
     episode: dict[str, Any] = {
         "split": split,
-        "media_kind": str(scenario_doc.get("media_kind") or ""),
-        "media_artifact_id": str(scenario_doc.get("media_artifact_id") or ""),
-        "media_mime": str(scenario_doc.get("media_mime") or ""),
-        "media_path": str(scenario_doc.get("media_path") or ""),
+        "media_kind": media_kind,
+        "media_artifact_id": media_artifact_id,
+        "media_mime": media_mime,
+        "media_path": media_path,
         "verifier_id": grade.verifier_id,
         "score": float(grade.score),
         "passed": bool(grade.passed),
         "reference_redacted": True,
     }
+    if cleaned_played_id:
+        episode["played_media_artifact_id"] = cleaned_played_id
+        episode["played_media_mime"] = cleaned_played_mime
     details = grade.details if isinstance(grade.details, Mapping) else {}
     for num_key in ("error_rate", "cer", "wer"):
         val = details.get(num_key)
@@ -520,6 +540,165 @@ def build_materialized_corpus_episode(
     if isinstance(err_unit, str) and err_unit.strip():
         episode["error_unit"] = err_unit.strip()
     return episode
+
+
+_PROCEDURAL_VERIFIER_DOMAINS: dict[str, str] = {
+    "wordle_exact.v1": "wordle",
+    "card_arithmetic.v1": "card_arithmetic",
+    "card_expression_verifier.v1": "card_arithmetic",
+    "portsim_berth.v1": "portsim",
+    "airops_recovery.v1": "airops",
+    "sqlfix_result.v1": "sqlfix",
+}
+
+
+def render_procedural_post_run_board(
+    scenario_doc: Mapping[str, Any],
+    ground_truth: Mapping[str, Any],
+    *,
+    answer: str = "",
+    procedural_state: Mapping[str, Any] | None = None,
+    grade: MaterializedGrade | None = None,
+) -> bytes | None:
+    """Render an INV-2-safe post-run played board PNG for procedural simulation verdicts.
+
+    Extracts ONLY agent-visible public task parameters plus the agent's played actions and
+    verdict score. Never passes ``target_word``, ``solution``, ``optimal_plan``, ``oracle_sql``,
+    or hidden verification seeds to the renderer.
+    """
+    verifier_id = str(
+        (grade.verifier_id if grade is not None else "")
+        or scenario_doc.get("verifier_id")
+        or ground_truth.get("verifier_id")
+        or ""
+    ).strip()
+    domain = _PROCEDURAL_VERIFIER_DOMAINS.get(verifier_id)
+    if domain is None:
+        return None
+
+    from ..synth.procedural.render import render_procedural_board  # noqa: PLC0415
+
+    meta = scenario_doc.get("metadata") if isinstance(scenario_doc.get("metadata"), Mapping) else {}
+    tier = str(
+        meta.get("difficulty_tier")
+        or ground_truth.get("difficulty_tier")
+        or "medium"
+    )
+    task_id = str(
+        meta.get("task_id")
+        or scenario_doc.get("scenario_key")
+        or scenario_doc.get("key")
+        or ""
+    )
+    passed = grade.passed if grade is not None else None
+    score = float(grade.score) if grade is not None else None
+    details = grade.details if (grade is not None and isinstance(grade.details, Mapping)) else {}
+    pstate = procedural_state if isinstance(procedural_state, Mapping) else {}
+
+    if domain == "wordle":
+        public_payload: dict[str, Any] = {
+            "hard_mode": bool(meta.get("hard_mode", ground_truth.get("hard_mode", False))),
+            "enforce_dictionary": bool(
+                meta.get("enforce_dictionary", ground_truth.get("enforce_dictionary", True))
+            ),
+            "adversarial": bool(meta.get("adversarial", False)),
+            "max_guesses": int(pstate.get("max_guesses") or details.get("max_guesses") or 6),
+            "word_length": 5,
+        }
+        played_state: dict[str, Any] = {
+            "guesses": list(pstate.get("history") or ()),
+            "solved": bool(pstate.get("solved", passed)) if (pstate or passed is not None) else None,
+            "score": score,
+        }
+    elif domain == "card_arithmetic":
+        raw_cards = ground_truth.get("cards")
+        if not isinstance(raw_cards, Sequence) or isinstance(raw_cards, (str, bytes)):
+            return None
+        target_val = ground_truth.get("target")
+        if target_val is None or isinstance(target_val, bool):
+            return None
+        public_payload = {
+            "cards": [dict(c) if isinstance(c, Mapping) else int(c) for c in raw_cards],
+            "target": int(target_val),
+            "level": str(meta.get("level") or ground_truth.get("level") or "24"),
+            "requires_fraction": bool(
+                meta.get("requires_fraction", ground_truth.get("requires_fraction", False))
+            ),
+        }
+        expr = str(details.get("extracted_expression") or answer or "").strip() or None
+        played_state = {
+            "expression": expr,
+            "passed": passed,
+            "score": score,
+            "error": str(details.get("error") or "") or None,
+        }
+    elif domain == "portsim":
+        world_init = ground_truth.get("world_init")
+        if not isinstance(world_init, Mapping):
+            return None
+        # Only public agent-visible fields from world_init.
+        public_payload = {
+            k: world_init[k]
+            for k in ("quay", "berths", "vessels", "ships", "closed_blocks", "blocks", "rules", "first_section", "last_section", "no_moves", "crane_pool")
+            if k in world_init
+        }
+        charge = pstate.get("charge") if isinstance(pstate.get("charge"), Mapping) else {}
+        played_state = {
+            "schedule_state": (
+                dict(pstate["schedule_state"])
+                if isinstance(pstate.get("schedule_state"), Mapping)
+                else None
+            ),
+            "passed": passed,
+            "score": score,
+            "feasible": bool(charge.get("feasible")) if "feasible" in charge else None,
+        }
+    elif domain == "airops":
+        world_init = ground_truth.get("world_init")
+        if not isinstance(world_init, Mapping):
+            return None
+        public_payload = {
+            k: world_init[k]
+            for k in ("hub", "tails", "aircraft", "flights", "caps", "crew_timeout_metadata", "horizon_end")
+            if k in world_init
+        }
+        played_state = {
+            "schedule_state": (
+                dict(pstate["schedule_state"])
+                if isinstance(pstate.get("schedule_state"), Mapping)
+                else None
+            ),
+            "passed": passed,
+            "score": score,
+        }
+    elif domain == "sqlfix":
+        public_payload = {
+            "bug_class": str(meta.get("bug_class") or ground_truth.get("bug_class") or "join_fanout"),
+            "ddl_sql": str(ground_truth.get("ddl_sql") or ground_truth.get("schema_sql") or ""),
+            "buggy_sql": str(ground_truth.get("buggy_sql") or ""),
+            "business_spec": str(scenario_doc.get("brief") or ""),
+            "order_sensitive": bool(
+                meta.get("order_sensitive", ground_truth.get("order_sensitive", True))
+            ),
+        }
+        sql_match = re.search(r"```(?:sql)?\s*\n?(.*?)\n?```", str(answer or ""), re.IGNORECASE | re.DOTALL)
+        submitted_sql = sql_match.group(1).strip() if sql_match else str(answer or "").strip()
+        played_state = {
+            "submitted_sql": submitted_sql or None,
+            "passed": passed,
+            "score": score,
+            "reason": grade.reason if grade is not None else None,
+        }
+    else:
+        return None
+
+    return render_procedural_board(
+        domain,
+        public_payload=public_payload,
+        difficulty_tier=tier,
+        task_id=task_id,
+        played_state=played_state,
+    )
 
 
 def build_materialized_verdict_parts(
@@ -2757,6 +2936,7 @@ async def _run_wordle_interactive(
         "guesses_used": len(history),
         "max_guesses": max_guesses,
         "max_greens": max_greens,
+        "history": list(history),
     }
     return final_answer, transcript, calls, state, total_tokens
 
@@ -3301,7 +3481,36 @@ class MaterializedSuiteRunner:
             has_calls=bool(calls),
         )
 
-        corpus_episode = build_materialized_corpus_episode(scenario_doc, grade)
+        played_media_artifact_id: str | None = None
+        try:
+            played_png = await asyncio.to_thread(
+                render_procedural_post_run_board,
+                scenario_doc,
+                ground_truth,
+                answer=final_answer,
+                procedural_state=procedural_state,
+                grade=grade,
+            )
+            if played_png:
+                uploaded_id = await self._adapter.upload_artifact(
+                    played_png,
+                    kind=ArtifactKind.SCREENSHOT,
+                    scenario_key=scenario.scenario_key,
+                )
+                if isinstance(uploaded_id, str) and uploaded_id.strip():
+                    played_media_artifact_id = uploaded_id.strip()
+        except Exception as exc:  # noqa: BLE001 - advisory replay visual never breaks grading
+            logger.debug(
+                "materialized scenario %s post-run board render/upload skipped: %s",
+                scenario.scenario_key,
+                type(exc).__name__,
+            )
+
+        corpus_episode = build_materialized_corpus_episode(
+            scenario_doc,
+            grade,
+            played_media_artifact_id=played_media_artifact_id,
+        )
 
         return ResultReceipt(
             scenario_key=scenario.scenario_key,
@@ -3383,5 +3592,6 @@ __all__ = [
     "is_materialized_bundle",
     "load_bundle_answer_mapping",
     "prepare_scenario_media_input",
+    "render_procedural_post_run_board",
     "stage_scenario_media",
 ]

@@ -26,6 +26,7 @@ import re
 import shutil
 import sqlite3
 import uuid
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -2393,6 +2394,164 @@ def calibrate_materialized_workspace(
     return report_dict
 
 
+def _normalize_compare_text(text: str) -> str:
+    """Normalize whitespace and case for duplicate-text comparisons."""
+    return " ".join(str(text or "").strip().split()).casefold()
+
+
+def prompt_diversity_problem(prompts: Sequence[str]) -> str | None:
+    """Return an actionable error message when a materialized suite repeats boilerplate prompts.
+
+    Triggers when:
+    - ``len(prompts) >= 3`` and 100% of scenarios share the exact same normalized prompt, OR
+    - ``len(prompts) >= 4`` and strictly more than half (``> n / 2``) share the exact same
+      normalized prompt.
+
+    Suites with 1–2 scenarios are exempt so small synthetic fixtures and single-scenario edits
+    are never rejected.
+    """
+    normalized = [_normalize_compare_text(p) for p in prompts]
+    total = len(normalized)
+    if total < 3:
+        return None
+    counts = Counter(normalized)
+    top_prompt, top_count = counts.most_common(1)[0]
+    preview = (top_prompt[:90] + "...") if len(top_prompt) > 90 else top_prompt
+    if total == 3 and top_count == 3:
+        return (
+            f"Prompt diversity check failed: all {total} scenarios share the exact same "
+            f"prompt ({preview!r}). Supply a unique, domain-authentic top-level `prompt` "
+            "for each scenario varying operational framing, role, and task instructions."
+        )
+    if total >= 4 and top_count > total / 2:
+        return (
+            f"Prompt diversity check failed: {top_count}/{total} scenarios share the exact same "
+            f"prompt ({preview!r}). Supply distinct, scenario-specific top-level `prompt` values "
+            "across the suite rather than repeating one boilerplate sentence."
+        )
+    return None
+
+
+def _synthesize_passes_when(
+    *,
+    verifier_id: str,
+    directive: Mapping[str, Any],
+    brief: str,
+    occluded_fields: Sequence[str] = (),
+    has_hybrid_world_checks: bool = False,
+) -> str:
+    """Synthesize a concise, verifier-grounded, INV-2-safe ``Passes when`` criterion.
+
+    Used when a legacy caller or test omits top-level ``passes_when``; NEVER copies ``brief``
+    verbatim and NEVER leaks held-out ground-truth values.
+    """
+    vid = str(verifier_id or "").strip()
+    dtype = str(directive.get("type") or "").strip().lower()
+    spec = directive.get("spec") if isinstance(directive.get("spec"), Mapping) else {}
+    domain = str(spec.get("domain") or spec.get("family") or "").strip().lower()
+
+    if vid == "document_fields_with_damage.v1" or (
+        vid == "document_fields.v1" and bool(occluded_fields)
+    ):
+        base = (
+            "Extracts all visible fields accurately and reports null for torn/redacted fields "
+            f"({vid})"
+        )
+    elif vid == "document_fields.v1":
+        if dtype == "visual":
+            base = (
+                "Extracts exact structured JSON fields matching the rendered visual "
+                "(document_fields.v1)"
+            )
+        else:
+            base = (
+                "Extracts exact structured JSON fields matching the document "
+                "(document_fields.v1)"
+            )
+    elif vid in ("ocr_cer.v1", "sarvam_ocr.v1"):
+        base = f"Transcribes visible document text in reading order within CER threshold ({vid})"
+    elif vid == "multilingual_ocr.v1":
+        base = (
+            "Transcribes multilingual document text accurately in reading order within CER "
+            "threshold (multilingual_ocr.v1)"
+        )
+    elif vid in ("layout_detection.v1", "layout_detection_f1.v1"):
+        base = f"Localizes all annotated layout regions with accurate labels and bounding boxes ({vid})"
+    elif vid == "latex_ocr_cer.v1":
+        base = (
+            "Transcribes the displayed mathematical equation into canonical LaTeX within CER "
+            "threshold (latex_ocr_cer.v1)"
+        )
+    elif vid == "asr_error_rate.v1":
+        base = (
+            "Transcribes the target speaker audio accurately within WER threshold "
+            "(asr_error_rate.v1)"
+        )
+    elif vid == "spoken_entities.v1":
+        base = (
+            "Extracts canonical final spoken entities accurately after any self-repair "
+            "(spoken_entities.v1)"
+        )
+    elif vid == "bbox_grounding.v1":
+        base = (
+            "Locates the enabled, unoccluded target UI control inside its bounding box "
+            "(bbox_grounding.v1)"
+        )
+    elif vid == "numeric_answer.v1":
+        base = (
+            "Computes the exact numeric answer grounded in the visual within tolerance "
+            "(numeric_answer.v1)"
+        )
+    elif vid == "mcq_vqa.v1":
+        base = (
+            "Selects the single correct multiple-choice option grounded in the visual "
+            "(mcq_vqa.v1)"
+        )
+    elif vid == "table_qa.v1":
+        base = (
+            "Extracts matching table cells with accurate type-aware values within tolerance "
+            "(table_qa.v1)"
+        )
+    elif vid in ("multimodal_composite.v1", "multimodal_vqa.v1"):
+        base = f"Satisfies every visual reasoning check accurately within verifier tolerances ({vid})"
+    elif vid == "portsim_berth.v1" or domain == "portsim":
+        base = (
+            "Schedules all vessels without berth, crane-pool, or storm-window violations near "
+            "CP-SAT optimal cost (portsim_berth.v1)"
+        )
+    elif vid == "airops_recovery.v1" or domain == "airops":
+        base = (
+            "Recovers disrupted flights respecting airport capacity and crew legality limits "
+            "near HiGHS optimal cost (airops_recovery.v1)"
+        )
+    elif vid == "wordle_exact.v1" or domain == "wordle":
+        base = (
+            "Deduces the hidden 5-letter target word within 6 guesses respecting mode rules "
+            "(wordle_exact.v1)"
+        )
+    elif vid in ("card_arithmetic.v1", "card_expression_verifier.v1") or domain in (
+        "cards",
+        "card_arithmetic",
+    ):
+        base = (
+            "Combines every dealt card exactly once with +, -, *, / to reach the exact target "
+            "(card_arithmetic.v1)"
+        )
+    elif vid == "sqlfix_result.v1" or domain == "sqlfix":
+        base = (
+            "Produces a read-only SQLite query matching exact expected results on visible and "
+            "hidden datasets (sqlfix_result.v1)"
+        )
+    else:
+        base = f"Passes all deterministic verification checks ({vid or 'materialized'})"
+
+    if has_hybrid_world_checks:
+        base = f"{base}, plus required world-state and tool-call checks"
+    if _normalize_compare_text(base) == _normalize_compare_text(brief):
+        base = f"{base} — verified deterministically"
+    return base
+
+
 def _write_single_materialized_scenario(
     workspace: Path,
     *,
@@ -2408,6 +2567,7 @@ def _write_single_materialized_scenario(
     directive: dict[str, Any],
     seed: int,
     result: Any,
+    passes_when: str | None = None,
     world_bindings: Mapping[str, Any] | None = None,
     scenario_facts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -2600,6 +2760,31 @@ def _write_single_materialized_scenario(
         public_metadata["sample_rate"] = sample_rate
     public_metadata["seed"] = seed
 
+    cleaned_passes_when = str(passes_when or "").strip()
+    if cleaned_passes_when:
+        if _normalize_compare_text(cleaned_passes_when) == _normalize_compare_text(brief):
+            raise ValueError(
+                f"scenario {name!r}: 'passes_when' must be distinct from 'brief' — write a "
+                "concise testable pass condition describing what the agent must produce or do to pass."
+            )
+        effective_tests = cleaned_passes_when
+    else:
+        effective_tests = _synthesize_passes_when(
+            verifier_id=verifier_id,
+            directive=directive,
+            brief=brief,
+            occluded_fields=occluded_fields,
+            has_hybrid_world_checks=bool(
+                has_hybrid_bindings
+                and isinstance(world_bindings, Mapping)
+                and (
+                    world_bindings.get("expected_state_checks")
+                    or world_bindings.get("expected_state")
+                    or world_bindings.get("expected_calls")
+                )
+            ),
+        )
+
     # Canonical scenario.json following the locked Platform Wave 3 contract (ZERO raw GT!).
     scenario_doc: dict[str, Any] = {
         "key": key,
@@ -2615,7 +2800,7 @@ def _write_single_materialized_scenario(
         "persona": dict(persona) if isinstance(persona, Mapping) else None,
         "sub_goals": list(sub_goal_names),
         "instruction": prompt,
-        "tests": brief,
+        "tests": effective_tests,
         "materialization_spec": public_spec,
         "media_artifact_id": media_artifact_id,
         "media_kind": media_kind,
@@ -3081,6 +3266,23 @@ def _parse_scenario_request(
     brief = str(args.get("brief") or args.get("description") or "").strip()
     if not brief:
         raise ValueError(f"scenario {raw_name!r}: 'brief' is required")
+    raw_top_prompt = args.get("prompt")
+    if raw_top_prompt is not None and not isinstance(raw_top_prompt, str):
+        raise ValueError(f"scenario {raw_name!r}: 'prompt' must be a string")
+    top_prompt = raw_top_prompt.strip() if isinstance(raw_top_prompt, str) else ""
+    if top_prompt:
+        validate_materialization_spec_inv1(top_prompt, path=f"{raw_name}.prompt")
+    raw_passes_when = (
+        args.get("passes_when") if "passes_when" in args else args.get("tests")
+    )
+    if raw_passes_when is not None and not isinstance(raw_passes_when, str):
+        raise ValueError(f"scenario {raw_name!r}: 'passes_when' must be a string")
+    passes_when = raw_passes_when.strip() if isinstance(raw_passes_when, str) else ""
+    if passes_when and _normalize_compare_text(passes_when) == _normalize_compare_text(brief):
+        raise ValueError(
+            f"scenario {raw_name!r}: 'passes_when' must be distinct from 'brief' — write a "
+            "concise testable pass condition describing what the agent must produce or do to pass."
+        )
     use_case = str(args.get("use_case") or "").strip()
     if not use_case:
         raise ValueError(f"scenario {raw_name!r}: 'use_case' is required")
@@ -3102,6 +3304,12 @@ def _parse_scenario_request(
     if not isinstance(sub_goals, Sequence) or isinstance(sub_goals, (str, bytes)):
         raise ValueError(f"scenario {name!r}: 'sub_goals' must be a list")
     directive = _normalize_directive(modality, args.get("materialization"))
+    if top_prompt:
+        spec_mut = dict(directive.get("spec") or {})
+        existing_spec_prompt = spec_mut.get("prompt")
+        if not (isinstance(existing_spec_prompt, str) and existing_spec_prompt.strip()):
+            spec_mut["prompt"] = top_prompt
+            directive = {"type": str(directive.get("type") or ""), "spec": spec_mut}
     raw_facts = args.get("scenario_facts")
     if raw_facts is not None and not isinstance(raw_facts, Mapping):
         raise ValueError(f"scenario {name!r}: 'scenario_facts' must be a JSON object")
@@ -3144,6 +3352,8 @@ def _parse_scenario_request(
         "key": key,
         "name": name,
         "brief": brief,
+        "prompt": top_prompt or None,
+        "passes_when": passes_when or None,
         "use_case": use_case,
         "tags": tags,
         "split": split,
@@ -3210,6 +3420,7 @@ def materialize_scenario_in_workspace(
         key=parsed["key"],
         name=parsed["name"],
         brief=parsed["brief"],
+        passes_when=parsed["passes_when"],
         use_case=parsed["use_case"],
         tags=parsed["tags"],
         split=parsed["split"],
@@ -3278,6 +3489,26 @@ def materialize_batch_in_workspace(
             f"materialize_batch returned {len(results)} results for {len(parsed_items)} directives"
         )
 
+    passed_prompts = [
+        str(_extract_attr_or_key(res, "prompt", "") or "").strip() or parsed["brief"]
+        for parsed, res in zip(parsed_items, results, strict=True)
+        if dict(_extract_attr_or_key(res, "quality", {}) or {}).get("passed") is True
+    ]
+    if diversity_err := prompt_diversity_problem(passed_prompts):
+        return (
+            {
+                "ok": False,
+                "error": "prompt_diversity_failed",
+                "message": diversity_err,
+                "total": len(parsed_items),
+                "succeeded_count": 0,
+                "failed_count": len(parsed_items),
+                "succeeded": [],
+                "failed": [],
+            },
+            True,
+        )
+
     succeeded: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     for parsed, result in zip(parsed_items, results, strict=True):
@@ -3304,6 +3535,7 @@ def materialize_batch_in_workspace(
             key=parsed["key"],
             name=parsed["name"],
             brief=parsed["brief"],
+            passes_when=parsed["passes_when"],
             use_case=parsed["use_case"],
             tags=parsed["tags"],
             split=parsed["split"],
@@ -3549,6 +3781,7 @@ def verify_and_package_materialized_suite(
     private_gt_root = suite_root / PRIVATE_GROUND_TRUTH_DIR
     private_specs_root = suite_root / PRIVATE_SPECS_DIR
     materialized_splits: dict[str, str] = {}
+    materialized_prompts: list[str] = []
     materialized_count = 0
 
     for scenario_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
@@ -3798,9 +4031,19 @@ def verify_and_package_materialized_suite(
         sanitized_doc = _scrub_gt_keys_from_scenario_doc(doc)
         _atomic_write_json(scenario_json_path, sanitized_doc)
 
+        materialized_prompts.append(
+            str(
+                sanitized_doc.get("instruction")
+                or sanitized_doc.get("prompt")
+                or sanitized_doc.get("brief")
+                or ""
+            )
+        )
         materialized_splits[key] = split
 
     if materialized_count > 0:
+        if diversity_err := prompt_diversity_problem(materialized_prompts):
+            raise ReleaseError("design_prompt_diversity_failed", diversity_err)
         # INV-2 final sweep: guarantee zero ground_truth.json or staged private specs remain under scenarios/.
         stray_gt = [
             p.relative_to(suite_root).as_posix()

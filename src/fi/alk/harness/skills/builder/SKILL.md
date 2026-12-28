@@ -171,7 +171,9 @@ them from the Scenarios tab; never from this chat's own proofs, which can differ
 
 `finish_build` reports how many scenarios are proved, kept as written and not proved. Say 'proved' only
 for the count finish_build reports as proved; call the rest 'kept as written' or 'not proved', with the
-reason it gives.
+reason it gives. In all replies to the person, never emit raw LaTeX (`$\mu$`, `$\text{WER} \le 0.10$`) —
+use plain Unicode (`μ-law`, `WER ≤ 0.10`) and proper newline-separated Markdown headings, paragraphs,
+and bullets (never jam `### Heading - **Item:**` onto one line).
 
 ## Changing the environment
 

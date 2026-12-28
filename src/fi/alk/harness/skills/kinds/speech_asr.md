@@ -31,7 +31,7 @@ A `speech_asr` environment flows through the **unified design → scenario → m
    - Inspect the returned `mutation_catalog`.
 
 4. **Plan diverse, named edge-case scenarios across EVERY approved `use_case`.**
-   - Every scenario MUST populate a human-readable Title Case `name` (e.g. `"Hinglish GSTIN & OTP Self-Repair Over 8kHz PSTN Barge-In"`), a concise `brief` explaining the acoustic & linguistic challenge (without leaking test-split transcripts or entity values), `use_case`, `tags`, **2–4 specific `sub_goals`** (never empty!), `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "utterance", "spec": {...}}`).
+   - Every scenario MUST populate a human-readable Title Case `name` (e.g. `"Hinglish GSTIN & OTP Self-Repair Over 8kHz PSTN Barge-In"`), a concise `brief` explaining the acoustic & linguistic challenge (without leaking test-split transcripts or entity values), a **unique, domain-authentic, scenario-specific top-level `prompt`** (vary caller context, domain terminology hints, and transcription vs spoken-entity instructions — NEVER repeat one identical boilerplate prompt across scenarios), a **concise, testable top-level `passes_when`** distinct from `brief` describing what the agent must output to pass (e.g. `"Transcribes caller audio within WER ≤ 0.10 and extracts final post-repair GSTIN and amount"`, never duplicating `brief` or leaking `test`-split ground truth), `use_case`, `tags`, **2–4 specific `sub_goals`** (never empty!), `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "utterance", "spec": {...}}`).
    - **Multi-speaker dialogues & negative `gap_ms` barge-in (`fi.alk.synth.speech.dialogue`)**:
      - Model realistic 4–10 turn calls lasting 15–45 seconds using `DialogueTurn(speaker, voice, text, gap_ms)`.
      - Use **negative `gap_ms`** (e.g. `-250` to `-550` ms) to create exact sample-aligned barge-in / overlapping speech between caller and agent.
@@ -59,4 +59,5 @@ A `speech_asr` environment flows through the **unified design → scenario → m
    - **Held-out split isolation (INV-2):** include both `"train"` and `"test"` scenarios; never echo raw `test`-split reference transcripts or entity values in `brief`, `scenario.json`, or chat replies. On `"test"` split, `text`, `written_form`, and `slot_overrides` are archived privately under `private/specs/<key>.json` and redacted from public `scenario.json`.
 
 6. **Validate and seal (`check_design` → `finish_design`).**
-   - Run `check_design` to verify WAV SHA-256 digests, `ground_truth_digest`, quality gates, TTS policy compliance, and INV-1/INV-2 isolation, then call `finish_design`.
+   - Run `check_design` to verify WAV SHA-256 digests, `ground_truth_digest`, quality gates, prompt diversity, TTS policy compliance, and INV-1/INV-2 isolation, then call `finish_design`.
+   - **Final reply formatting:** Never emit raw LaTeX (like `$\mu$` or `$\text{WER} \le 0.10$`) in chat replies — always use plain Unicode (`μ-law`, `WER ≤ 0.10`) and proper newline-separated Markdown headings, paragraphs, and bullets (never jamming `### Heading - **Item:**` onto one line).

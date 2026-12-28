@@ -613,8 +613,8 @@ def materialize_task(
 
     Produces a deterministic task instance, runs the domain's exact solver/certificate
     verifier (CP-SAT / HiGHS / greedy Wordle / rational Cards solver / SQLite oracle),
-    and returns a :class:`MaterializationResult` with ``media_kind='none'`` and
-    ``sha256:...`` digest.
+    renders an INV-2-safe 1200x720 Pillow board PNG, and returns a
+    :class:`MaterializationResult` with ``media_kind='image'`` and ``sha256:...`` digest.
     """
     if isinstance(spec, Mapping) and str(spec.get("domain") or "").strip().lower() == "sqlfix":
         raw_d = dict(spec)
@@ -761,6 +761,7 @@ def materialize_task(
             },
         ]
         verifier_id = "portsim_berth.v1"
+        public_board_payload: dict[str, Any] = task.to_dict(public=True)
         meta = {
             "domain": "portsim",
             "task_id": task_id,
@@ -850,6 +851,14 @@ def materialize_task(
             }
         ]
         verifier_id = "airops_recovery.v1"
+        public_board_payload = {
+            "hub": task.get("hub"),
+            "tails": list(task.get("tails") or ()),
+            "flights": list(task.get("flights") or ()),
+            "caps": dict(task.get("caps") or {}),
+            "crew_timeout_metadata": list(task.get("crew_timeout_metadata") or ()),
+            "horizon_end": task.get("horizon_end", 600),
+        }
         meta = {
             "domain": "airops",
             "task_id": task_id,
@@ -937,6 +946,13 @@ def materialize_task(
             }
         ]
         verifier_id = "wordle_exact.v1"
+        public_board_payload = {
+            "hard_mode": hard_mode,
+            "enforce_dictionary": enforce_dictionary,
+            "adversarial": adversarial,
+            "max_guesses": WORDLE_MAX_GUESSES,
+            "word_length": WORDLE_WORD_LENGTH,
+        }
         meta = {
             "domain": "wordle",
             "task_id": task_id,
@@ -1013,6 +1029,13 @@ def materialize_task(
             }
         ]
         verifier_id = "sqlfix_result.v1"
+        public_board_payload = {
+            "bug_class": built["bug_class"],
+            "ddl_sql": built["ddl_sql"],
+            "buggy_sql": built["buggy_sql"],
+            "business_spec": built["business_spec"],
+            "order_sensitive": built["order_sensitive"],
+        }
         meta = {
             "domain": "sqlfix",
             "task_id": task_id,
@@ -1148,6 +1171,12 @@ def materialize_task(
             }
         ]
         verifier_id = "card_arithmetic.v1"
+        public_board_payload = {
+            "cards": cards_public,
+            "target": target_val,
+            "level": level,
+            "requires_fraction": req_frac_val,
+        }
         meta = {
             "domain": "card_arithmetic",
             "task_id": task_id,
@@ -1159,6 +1188,17 @@ def materialize_task(
             "seed": int(seed),
         }
 
+    from .render import BOARD_HEIGHT, BOARD_WIDTH, render_procedural_board  # noqa: PLC0415
+
+    board_png = render_procedural_board(
+        domain,
+        public_payload=public_board_payload,
+        difficulty_tier=tier,
+        task_id=task_id,
+    )
+    meta["image_width"] = BOARD_WIDTH
+    meta["image_height"] = BOARD_HEIGHT
+
     gate_results.append(
         _validate_procedural_materialization_gate(
             domain=domain,
@@ -1169,18 +1209,18 @@ def materialize_task(
     )
     all_passed = all(bool(g["passed"]) for g in gate_results)
     digest = compute_materialization_digest(
-        media_kind="none",
-        media_mime=None,
-        media_bytes=None,
+        media_kind="image",
+        media_mime="image/png",
+        media_bytes=board_png,
         sample_rate=None,
         ground_truth=ground_truth,
         prompt=prompt,
         verifier_id=verifier_id,
     )
     return MaterializationResult(
-        media_kind="none",
-        media_mime=None,
-        media_bytes=None,
+        media_kind="image",
+        media_mime="image/png",
+        media_bytes=board_png,
         sample_rate=None,
         ground_truth=ground_truth,
         prompt=prompt,

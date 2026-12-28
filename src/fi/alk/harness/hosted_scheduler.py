@@ -5895,6 +5895,7 @@ class HostedScheduler:
                 grade_materialized_response,
                 has_private_ground_truth,
                 load_bundle_answer_mapping,
+                render_procedural_post_run_board,
             )
 
             oracle_source_key = (
@@ -5981,8 +5982,40 @@ class HostedScheduler:
                     sub_goal_results.append(hg)
                     existing_goal_names.add(hg.name)
                 surface_evaluations.extend(oracle_evaluations)
+                played_media_artifact_id: str | None = None
+                outbound = getattr(self, "_outbound", None)
+                upload_fn = getattr(outbound, "upload_artifact", None)
+                pool = getattr(self, "_pool", None)
+                fenced = getattr(pool, "fenced", None) if pool is not None else None
+                if upload_fn is not None and fenced is None:
+                    try:
+                        played_png = await asyncio.to_thread(
+                            render_procedural_post_run_board,
+                            scenario_doc,
+                            ground_truth,
+                            answer=mapped_answer,
+                            grade=oracle_grade,
+                        )
+                        if played_png:
+                            from .outbound import ArtifactKind  # noqa: PLC0415
+
+                            uploaded_id = await upload_fn(
+                                played_png,
+                                kind=ArtifactKind.SCREENSHOT,
+                                scenario_key=scenario.scenario_key,
+                            )
+                            if isinstance(uploaded_id, str) and uploaded_id.strip():
+                                played_media_artifact_id = uploaded_id.strip()
+                    except Exception as exc:  # noqa: BLE001 - advisory replay visual never breaks grading
+                        logger.debug(
+                            "scheduler post-run procedural board render/upload skipped for %s: %s",
+                            oracle_source_key,
+                            type(exc).__name__,
+                        )
                 materialized_corpus_episode = build_materialized_corpus_episode(
-                    scenario_doc, oracle_grade
+                    scenario_doc,
+                    oracle_grade,
+                    played_media_artifact_id=played_media_artifact_id,
                 )
                 if oracle_grade.reason:
                     note = "; ".join(
