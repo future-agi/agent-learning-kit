@@ -42,12 +42,13 @@ def enabled() -> bool:
 
 
 def lanes() -> int:
-    """Spare instances proving while writers work: 1 unless set, never more than a live pass uses less one."""
+    """Spare instances proving while writers work: 1 unless set, and with the review's own never more than a live
+    pass may use (`ALK_VALIDATION_INSTANCES`), so none where that is 1."""
     try:
         asked = int(str(os.environ.get(LANES_ENV) or "").strip())
     except ValueError:
         asked = 1
-    return max(1, min(asked, live_proof.prove_concurrency() - 1))
+    return min(max(asked, 1), live_proof.prove_concurrency() - 1)
 
 
 def runtime_key(manifest: Any) -> str:
