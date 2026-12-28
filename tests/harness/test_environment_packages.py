@@ -90,3 +90,57 @@ def test_renamed_scenarios_seal(tmp_path: Path) -> None:
     sealed = json.loads((tmp_path / "suite" / "suite.json").read_text(encoding="utf-8"))
     keys = {entry["key"] for entry in sealed["scenarios"]}
     assert {f"v16-s{case:02d}" for case in range(1, 6)} <= {key[:7] for key in keys}
+
+
+def test_no_scenario_setup_moves_the_world_clock() -> None:
+    """The trainer reads an environment's brief, with its world's date, once per environment, so no packaged
+    scenario's setup may move the clock: each is played on a fresh world and the `clock` table compared."""
+    from fi.alk.harness.folder import _run
+    from fi.alk.harness.releases import world_tool_specs
+    from fi.alk.harness.world.runtime import GeneratedWorld
+
+    parts: dict[Path, tuple[str, dict[str, str], list[dict]]] = {}
+
+    def fresh(here: Path) -> GeneratedWorld:
+        if here not in parts:  # read once per environment, the worlds are made per scenario
+            handlers = {one.stem: one.read_text(encoding="utf-8") for one in sorted((here / "handlers").glob("*.py"))}
+            parts[here] = ((here / "world.sql").read_text(encoding="utf-8"), handlers, world_tool_specs(here))
+        sql, handlers, tools = parts[here]
+        world = GeneratedWorld(":memory:", kind="sqlite")
+        world.store.apply(sql)
+        world.handlers = dict(handlers)
+        world.tools = [dict(one) for one in tools]
+        return world
+
+    def clock_after(here: Path, setup: str, name: str) -> list[dict] | None:
+        """The world's clock rows after this setup; None for a world that keeps no clock."""
+        world = fresh(here)
+        try:
+            if not world.store.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'clock'"):
+                return None
+            done = _run(setup, name, "setup", world)
+            assert done.ok, f"{name}: {done.said}"
+            return world.store.query("SELECT * FROM clock ORDER BY 1")
+        finally:
+            world.close()
+
+    played, clocked, moved = 0, 0, []
+    for here in sorted(one for one in ROOT.iterdir() if (one / "world.sql").is_file() and (one / "tools.json").is_file()):
+        base = clock_after(here, "def setup(world):\n    pass\n", f"{here.name}/base")
+        if base is None:
+            continue  # no clock, no date to serve
+        clocked += 1
+        if here.name == "retail":
+            # A setup's tool calls reach the handlers here, as in a sealed world; a world with no handlers refuses them.
+            probe = fresh(here)
+            assert probe.call("get_product", {}).refusal_code != "unknown_tool"
+            probe.close()
+            # The check sees a setup that does move the clock, also one that only adds a second row to it.
+            later = 'def setup(world):\n    world.put("clock", {"now": "2027-01-02T03:04:05Z"})\n'
+            assert clock_after(here, later, "retail/moved") != base
+        for setup in sorted(here.glob("suite/scenarios/*/setup.py")):
+            played += 1
+            if clock_after(here, setup.read_text(encoding="utf-8"), str(setup.relative_to(ROOT))) != base:
+                moved.append(str(setup.relative_to(ROOT)))
+    assert played > 2000 and clocked >= 20
+    assert moved == []

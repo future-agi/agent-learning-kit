@@ -62,6 +62,7 @@ class Releases(Protocol):
     # Optional release extensions (checked via getattr so existing implementations stay valid):
     # - terminal(environment: str) -> TerminalSpec | None
     # - task_groups(environment: str, split: str) -> list[dict[str, Any]]
+    # - agent_brief(environment: str, episode: Episode | None) -> str
 
     def open_episode(
         self, environment: str, *, split: str | None, index: int | None, task: str | None
@@ -518,15 +519,24 @@ def ors_router(
         format: str | None = Query(default=None),  # noqa: A002
     ) -> dict[str, Any]:
         """This environment has one set of tools, so these are the same as `/tools`, plus `speech_tool`: the tool this
-        episode speaks to its person through, or null when it has no conversation."""
+        episode speaks to its person through, or null when it has no conversation. Every shape but `ors` (`openai`,
+        `anthropic`, `mcp`: the ones that carry `speech_tool`) also carries `agent_brief` when the environment has
+        one: the agent's role, the world's clock and what it may do, which no tool returns. The `ors` shape stays the
+        standard's own."""
         environment = _environment(environment)
-        seen = _episode(x_session_id).observe()
-        return _shaped(
+        episode = _episode(x_session_id)
+        seen = episode.observe()
+        listing = _shaped(
             seen.tools,
             format,
             speech_tool=seen.speech_tool,
             terminal=seen.terminal or _terminal_for(environment),
         )
+        brief = getattr(releases, "agent_brief", None)
+        provider_shape = (format or "ors").strip().lower() != "ors"
+        if provider_shape and callable(brief) and (text := brief(environment, episode)):
+            listing["agent_brief"] = text
+        return listing
 
     # --- acting ------------------------------------------------------------------------
 

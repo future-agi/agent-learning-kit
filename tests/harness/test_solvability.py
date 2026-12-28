@@ -478,3 +478,275 @@ def test_run_solvability_writes_coverage_when_budget_cancel_cleanup_raises(
     assert cov_path.is_file()
     saved = json.loads(cov_path.read_text(encoding="utf-8"))
     assert "RuntimeError: pool.close failed" in saved["runner_error"]
+    assert saved["runner_fatal"] is True
+
+
+def test_runner_fatal_marker_set_only_on_fatal_zero_graded_crashes(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.local_certified_runtime import LocalCertifiedRunError
+    from fi.alk.harness.scenario_source import ScenarioDocumentInvalid
+    from fi.alk.harness.solvability import (
+        is_solvability_coverage_complete,
+        is_solvability_coverage_failed,
+    )
+
+    # 1. Fatal crash with 0 graded -> sets runner_fatal=True and fails loud.
+    auth_fatal, src_fatal = _setup_authoring(tmp_path / "fatal")
+
+    async def _fatal_runner(job, *, source, bundle_dir, work, sink):
+        del job, source, bundle_dir, work, sink
+        raise LocalCertifiedRunError(
+            "infrastructure",
+            "call_failed",
+            "surface_observe_failed",
+            completed_scenarios=0,
+        )
+
+    with pytest.raises(LocalCertifiedRunError):
+        asyncio.run(
+            run_solvability(
+                authoring=auth_fatal, source=src_fatal, k=4, runner=_fatal_runner
+            )
+        )
+    fatal_doc = json.loads(
+        (auth_fatal / "generic-harness" / PROCEDURAL_COVERAGE_FILE).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert fatal_doc["runner_fatal"] is True
+    assert is_solvability_coverage_failed(fatal_doc) is True
+    assert is_solvability_coverage_complete(fatal_doc) is False
+
+    # 2. ScenarioDocumentInvalid (exit 0) -> NO runner_fatal, considered complete.
+    auth_doc, src_doc = _setup_authoring(tmp_path / "doc_err")
+
+    async def _doc_err_runner(job, *, source, bundle_dir, work, sink):
+        del job, source, bundle_dir, work, sink
+        raise ScenarioDocumentInvalid("bad doc")
+
+    doc_report = asyncio.run(
+        run_solvability(
+            authoring=auth_doc, source=src_doc, k=2, runner=_doc_err_runner
+        )
+    )
+    assert "runner_fatal" not in doc_report
+    assert is_solvability_coverage_failed(doc_report) is False
+    assert is_solvability_coverage_complete(doc_report, allow_skipped=False) is True
+
+    # 3. Clean budget timeout -> NO runner_fatal, considered complete.
+    auth_to, src_to = _setup_authoring(tmp_path / "timeout")
+
+    async def _slow_runner(job, *, source, bundle_dir, work, sink):
+        del job, source, bundle_dir, work, sink
+        await asyncio.sleep(5)
+        return 0, 0
+
+    to_report = asyncio.run(
+        run_solvability(
+            authoring=auth_to,
+            source=src_to,
+            k=2,
+            budget_seconds=0.05,
+            runner=_slow_runner,
+        )
+    )
+    assert "runner_fatal" not in to_report
+    assert is_solvability_coverage_failed(to_report) is False
+    assert is_solvability_coverage_complete(to_report, allow_skipped=False) is True
+
+
+def test_verify_solvability_coverage_edge_cases(tmp_path: Path) -> None:
+    from fi.alk.harness.job import FailureDomain
+    from fi.alk.harness.solvability import (
+        SolvabilityCoverageError,
+        verify_solvability_coverage,
+    )
+
+    def _make_job(metadata: dict[str, Any] | None = None) -> HarnessJob:
+        return HarnessJob.model_validate(
+            {
+                "job_id": "00000000-0000-0000-0000-000000000020",
+                "run_id": "00000000-0000-0000-0000-000000000021",
+                "execution": "local",
+                "scenario_count": 3,
+                "source": {"kind": "archive", "archive_artifact_id": "desk-archive"},
+                "agent": {"connector": "http"},
+                "metadata": metadata or {},
+            }
+        )
+
+    # 1. Desktop-only contract with surface: null + require_present=True
+    work = tmp_path / "desktop_only"
+    bundle = work / "bundle"
+    bundle.mkdir(parents=True)
+    (bundle / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "desktop_agent",
+                "one_liner": "Operates desktop",
+                "modality": "chat",
+                "environment_needs": ["desktop"],
+                "surface": None,
+                "real_use_cases": ["Inspect windows"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job = _make_job()
+
+    # Missing file with require_present=False passes.
+    verify_solvability_coverage(work, bundle, job, require_present=False)
+
+    # Missing file with require_present=True fails with solvability_coverage_missing (no TypeError on surface: null).
+    with pytest.raises(SolvabilityCoverageError) as exc_missing:
+        verify_solvability_coverage(work, bundle, job, require_present=True)
+    assert exc_missing.value.code == "solvability_coverage_missing"
+    assert exc_missing.value.domain is FailureDomain.ENVIRONMENT
+
+    cov_path = work / "authoring" / "generic-harness" / PROCEDURAL_COVERAGE_FILE
+    cov_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Skipped doc on non-live desktop CUA fails with solvability_coverage_mismatch.
+    cov_path.write_text(json.dumps({"skipped": "not_cua"}), encoding="utf-8")
+    with pytest.raises(SolvabilityCoverageError) as exc_mismatch:
+        verify_solvability_coverage(work, bundle, job, require_present=True)
+    assert exc_mismatch.value.code == "solvability_coverage_mismatch"
+
+    # ScenarioDocumentInvalid doc (runner_error without runner_fatal) PASSES even with require_present=True!
+    cov_path.write_text(
+        json.dumps(
+            {
+                "schema_version": PROCEDURAL_COVERAGE_SCHEMA_VERSION,
+                "k": 4,
+                "total_variants": 3,
+                "total_evaluated": 3,
+                "kept_count": 0,
+                "dropped_impossible_count": 0,
+                "dropped_trivial_count": 0,
+                "dropped_ungraded_count": 3,
+                "runner_error": "ScenarioDocumentInvalid: bad check",
+            }
+        ),
+        encoding="utf-8",
+    )
+    verify_solvability_coverage(work, bundle, job, require_present=True)
+
+    # Fatal doc (runner_fatal=True) fails loud even when require_present=False, preserving domain prefix!
+    cov_path.write_text(
+        json.dumps(
+            {
+                "schema_version": PROCEDURAL_COVERAGE_SCHEMA_VERSION,
+                "k": 4,
+                "total_variants": 3,
+                "total_evaluated": 3,
+                "kept_count": 0,
+                "dropped_impossible_count": 0,
+                "dropped_trivial_count": 0,
+                "dropped_ungraded_count": 3,
+                "runner_error": "infrastructure:call_failed: desktop terminated",
+                "runner_fatal": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SolvabilityCoverageError) as exc_fatal:
+        verify_solvability_coverage(work, bundle, job, require_present=False)
+    assert exc_fatal.value.code == "solvability_coverage_failed"
+    assert exc_fatal.value.domain is FailureDomain.INFRASTRUCTURE
+
+    # Non-string runner_error defaults cleanly to INFRASTRUCTURE.
+    cov_path.write_text(
+        json.dumps({"runner_fatal": True, "runner_error": 123}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SolvabilityCoverageError) as exc_non_str:
+        verify_solvability_coverage(work, bundle, job, require_present=False)
+    assert exc_non_str.value.domain is FailureDomain.INFRASTRUCTURE
+
+    # provided_bundle and simulation_only bypass the gate cleanly.
+    verify_solvability_coverage(
+        work, bundle, _make_job({"provided_bundle": True}), require_present=True
+    )
+    verify_solvability_coverage(
+        work, bundle, _make_job({"simulation_only": True}), require_present=True
+    )
+
+    # Corrupt JSON: ignored with warning when require_present=False; fails when require_present=True.
+    cov_path.write_text("{corrupt-json", encoding="utf-8")
+    verify_solvability_coverage(work, bundle, job, require_present=False)
+    with pytest.raises(SolvabilityCoverageError) as exc_corrupt:
+        verify_solvability_coverage(work, bundle, job, require_present=True)
+    assert exc_corrupt.value.code == "solvability_coverage_invalid"
+
+    # Missing contract.json when require_present=True -> typed contract_invalid error (never raw OSError).
+    empty_work = tmp_path / "no_contract"
+    empty_bundle = empty_work / "bundle"
+    empty_bundle.mkdir(parents=True)
+    verify_solvability_coverage(empty_work, empty_bundle, job, require_present=False)
+    with pytest.raises(SolvabilityCoverageError) as exc_no_contract:
+        verify_solvability_coverage(empty_work, empty_bundle, job, require_present=True)
+    assert exc_no_contract.value.code == "solvability_coverage_contract_invalid"
+
+    # Corrupt contract.json when require_present=True -> typed contract_invalid error.
+    (empty_bundle / "contract.json").write_text("{not-json", encoding="utf-8")
+    with pytest.raises(SolvabilityCoverageError) as exc_bad_contract:
+        verify_solvability_coverage(empty_work, empty_bundle, job, require_present=True)
+    assert exc_bad_contract.value.code == "solvability_coverage_contract_invalid"
+
+    # Non-CUA and live-site contracts pass with require_present=True and NO procedural-coverage.json.
+    non_cua_work = tmp_path / "non_cua"
+    non_cua_bundle = non_cua_work / "bundle"
+    non_cua_bundle.mkdir(parents=True)
+    (non_cua_bundle / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "chat_agent",
+                "one_liner": "Pure chat",
+                "modality": "chat",
+                "environment_needs": [],
+                "real_use_cases": ["Answer questions"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    verify_solvability_coverage(non_cua_work, non_cua_bundle, job, require_present=True)
+
+    live_work = tmp_path / "live_site"
+    live_bundle = live_work / "bundle"
+    live_bundle.mkdir(parents=True)
+    (live_bundle / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "live_agent",
+                "one_liner": "Live site",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+                "surface": {
+                    "sites": [
+                        {
+                            "name": "Live",
+                            "purpose": "Browse",
+                            "host": "live.example.com",
+                            "mode": "live",
+                        }
+                    ]
+                },
+                "real_use_cases": ["Browse"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    verify_solvability_coverage(live_work, live_bundle, job, require_present=True)
+
+    # Non-object JSON body and incomplete dict fail with expected codes under require_present=True.
+    cov_path.write_text("[]", encoding="utf-8")
+    verify_solvability_coverage(work, bundle, job, require_present=False)
+    with pytest.raises(SolvabilityCoverageError) as exc_list:
+        verify_solvability_coverage(work, bundle, job, require_present=True)
+    assert exc_list.value.code == "solvability_coverage_invalid"
+
+    cov_path.write_text(json.dumps({"total_evaluated": 3, "kept_count": 0}), encoding="utf-8")
+    with pytest.raises(SolvabilityCoverageError) as exc_incomp:
+        verify_solvability_coverage(work, bundle, job, require_present=True)
+    assert exc_incomp.value.code == "solvability_coverage_incomplete"

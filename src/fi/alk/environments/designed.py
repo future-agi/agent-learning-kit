@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from fi.alk.harness.releases import (
+    AGENT_BRIEF,
     ATTACHED,
     POLICY,
     POLICY_TABLE,
@@ -33,6 +34,7 @@ from fi.alk.harness.releases import (
     WORLD,
     WORLD_IMPLEMENTATION,
     ReleaseError,
+    load_agent_brief,
     seal_environment_release,
     seal_suite_release,
     world_tool_specs,
@@ -41,6 +43,7 @@ from fi.alk.harness.world.runtime import GeneratedWorld
 from fi.alk.harness.world.snapshot import save
 
 SPEC = "environment.json"
+SAMPLE_AGENT = "sample_agent.md"
 # World tables the runtime keeps for itself (the clock, who is calling, who is acting): not records.
 _RUNTIME_TABLES = {"clock", "session_caller", "current_actor"}
 SUITE = "suite"
@@ -56,6 +59,10 @@ def build_environment(here: Path, destination: Path) -> str:
     destination.mkdir(parents=True)
     shutil.copyfile(here / TOOLS, destination / TOOLS)
     shutil.copyfile(here / POLICY, destination / POLICY)
+    if (here / SAMPLE_AGENT).is_file():
+        # Sealed with the release, so a trainer that drives episodes itself is served the same brief the sample agent has.
+        shutil.copyfile(here / SAMPLE_AGENT, destination / AGENT_BRIEF)
+        load_agent_brief(destination)  # an unreadable or oversized brief never becomes a release
     if (here / SERVERS).is_file():
         shutil.copyfile(here / SERVERS, destination / SERVERS)
     if (here / ATTACHED).is_dir():
