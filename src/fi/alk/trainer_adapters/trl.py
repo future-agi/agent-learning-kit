@@ -1339,7 +1339,7 @@ def make_rollout_func(
                 "logprobs": [],
                 "env_mask": [],
                 "rewards": [],
-                "truncated": [],
+                "alk_truncated": [],
             }
 
         batch_inputs = getattr(trainer, "_alk_batch_inputs", None)
@@ -1737,7 +1737,8 @@ def make_rollout_func(
             # get_reward() triggers coordinator.finish_all_and_wait(), submitting all active
             # episodes to the coordinator's ThreadPoolExecutor at once.
             rewards = [env.get_reward() for env in envs]
-            # What cut each row off, or None, so a cut-off episode is not read as a failed attempt.
+            # What cut each row off, or None, so a cut-off episode is not read as a failed attempt. Returned as
+            # ``alk_truncated``: TRL copies extra rollout keys over same-named dataset columns.
             truncated = [
                 "max_completion_length"
                 if idx in clipped
@@ -1775,7 +1776,7 @@ def make_rollout_func(
                 "logprobs": logprobs,
                 "env_mask": env_mask,
                 "rewards": rewards,
-                "truncated": truncated,
+                "alk_truncated": truncated,
             }
         finally:
             for cls in distinct_classes:
@@ -1822,7 +1823,7 @@ def _get_grpo_trainer_class() -> type:
             self._alk_batch_inputs: list[dict[str, Any]] | None = None
             self._alk_logp_media: list[RowMedia] | None = None
             self._alk_placeholder_ids: frozenset[int] = frozenset()
-            # The newest rollout batch as TRL trained on it; Path A (``make_rollout_func``) adds ``truncated`` per row.
+            # The newest rollout batch as TRL trained on it; Path A (``make_rollout_func``) adds ``alk_truncated`` per row.
             self.last_rollout: dict[str, Any] | None = None
             # Labels reach whichever side plays the episodes: the environment class (Path A) or a Path B rollout.
             label_target = (
