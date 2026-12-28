@@ -37,6 +37,8 @@ from fi.alk.harness.folder import read_folder
 from fi.alk.harness.prove import run_steps
 from fi.alk.harness.releases import WORLD
 from fi.alk.harness.scenario import Step
+from fi.alk.harness.world.kinds import _identifiers
+from fi.alk.harness.world.runtime import GeneratedWorld
 from fi.alk.harness.world.snapshot import restore
 from scenario_quality import judge_reply, live_judge, passing_prefixes, passing_read_last, read_last
 
@@ -1230,9 +1232,10 @@ def test_a_slack_post_replays_with_its_key_and_posts_once(built: Path) -> None:
         world.close()
 
 
-def test_no_tool_description_names_a_seeded_id():
-    """No tool description names an id the seeded world holds: a model copies it and the desk refuses the call."""
-    seeded = set(re.findall(r"'([^'\s]+)'", (HERE / "world.sql").read_text(encoding="utf-8")))
+def _seeded_ids_named(world, tools) -> list[str]:
+    """The ids the world holds that a tool description names. Read from the world's state, so every store it keeps
+    (tables, documents, the agent's own in-memory state) is covered, not only a `world.sql`."""
+    seeded = _identifiers(world.state())
 
     def descriptions(node):
         if isinstance(node, dict):
@@ -1241,7 +1244,26 @@ def test_no_tool_description_names_a_seeded_id():
         for one in node if isinstance(node, list) else ():
             yield from descriptions(one)
 
-    tools = json.loads((HERE / "tools.json").read_text(encoding="utf-8"))
     words = [word.strip(".") for text in descriptions(tools) for word in re.findall(r"[\w@.-]+", text)]
     # An id holds a digit; plain words ("user", "active") are seeded values too and are fine to say.
-    assert [word for word in words if word in seeded and any(c.isdigit() for c in word)] == []
+    return [word for word in words if word in seeded and any(c.isdigit() for c in word)]
+
+
+def test_no_tool_description_names_a_seeded_id(built: Path) -> None:
+    """No tool description names an id the seeded world holds: a model copies it and the desk refuses the call."""
+    world = restore(built / WORLD)
+    try:
+        assert "U01_ADMIN" in _identifiers(world.state())  # the built world's ids are what is read
+        assert _seeded_ids_named(world, json.loads((HERE / "tools.json").read_text(encoding="utf-8"))) == []
+    finally:
+        world.close()
+
+    # A world with no SQL behind it is read the same way.
+    plain = GeneratedWorld(":memory:", kind="in_process")
+    try:
+        plain.put("users", {"role": "admin"}, key="K9_ROOT")
+        plain.put("documents", {"id": "DOC-7781", "state": "draft"})
+        tools = [{"name": "get_user", "description": "Read a user, for example K9_ROOT, or a draft like DOC-7781."}]
+        assert _seeded_ids_named(plain, tools) == ["K9_ROOT", "DOC-7781"]
+    finally:
+        plain.close()
