@@ -468,11 +468,17 @@ def _build_writes_the_interface(
 def _callable_entrypoint_problem(
     runtime: Runtime, source_root: Path, subfolder: str | None
 ) -> str | None:
-    """Verify a declared callable chat interface has a source callback or LangGraph entrypoint."""
+    """Verify a declared callable chat interface has a valid entrypoint, callback, or LangGraph graph."""
     from .bundle_author_v2 import (
         BundleAuthorError,
         _discover_callback_entrypoint,
         _langgraph_entrypoint,
+        verify_callable_entrypoint,
+    )
+    from .runtime_selection import (
+        NativeSelection,
+        RuntimeSelectionError,
+        select_runtime,
     )
 
     root = source_root.resolve()
@@ -481,6 +487,39 @@ def _callable_entrypoint_problem(
     )
     if not is_within(run_folder, root) or not run_folder.is_dir():
         return None
+
+    explicit_ep = (
+        (runtime.interface.entrypoint if runtime.interface is not None else "") or ""
+    ).strip()
+    if explicit_ep:
+        if runtime.execution == "compose" or bool((runtime.dockerfile or "").strip()):
+            return (
+                "callable-entrypoint-invalid: interface.kind='callable' requires native "
+                "execution, not Compose or Docker; declare the Compose HTTP service instead."
+            )
+        try:
+            with path_lookup_budget():
+                selected = select_runtime(root, runtime)
+        except (PathLookupsSpent, OSError):
+            return (
+                "callable-entrypoint-invalid: could not verify runtime selection for "
+                "interface.kind='callable' within lookup limits."
+            )
+        except RuntimeSelectionError:
+            return (
+                "callable-entrypoint-invalid: interface.kind='callable' requires native "
+                "execution, not Compose or Docker; declare the Compose HTTP service instead."
+            )
+        if not isinstance(selected, NativeSelection):
+            return (
+                "callable-entrypoint-invalid: interface.kind='callable' requires native "
+                "execution, not Compose or Docker; declare the Compose HTTP service instead."
+            )
+        _resolved, err = verify_callable_entrypoint(
+            run_folder, explicit_ep, root=root
+        )
+        return err
+
     try:
         callback_entrypoint = _discover_callback_entrypoint(run_folder)
     except BundleAuthorError as exc:
@@ -514,12 +553,13 @@ def _callable_entrypoint_problem(
         )
 
     return (
-        "callable-entrypoint-missing: interface.kind='callable' requires a module-level "
-        "agent_callback function or a valid single-graph langgraph.json (with empty "
-        "runtime.command), neither of which was found in the repository. Declare "
-        "runtime.interface.kind='http' for a web/API server or 'command' with command_input "
-        "(stdin_json, stdin_text, argv with {{new_message_content}}, or temp_file with "
-        "{{input_file}}) for a noninteractive CLI."
+        "callable-entrypoint-missing: interface.kind='callable' requires "
+        "interface.entrypoint='module:callable' (with execution='auto' and empty "
+        "runtime.command), a module-level agent_callback function, or a valid single-graph "
+        "langgraph.json (with empty runtime.command), none of which was found in the "
+        "repository. Declare runtime.interface.kind='http' for a web/API server or 'command' "
+        "with command_input (stdin_json, stdin_text, argv with {{new_message_content}}, or "
+        "temp_file with {{input_file}}) for a noninteractive CLI."
     )
 
 
@@ -840,6 +880,22 @@ def _checked_against_source(
                 runtime, source_root, subfolder
             ):
                 problems.append(callable_problem)
+        elif (
+            require_setup_contract
+            and not subfolder_failed
+            and contract.modality == "chat"
+            and runtime.interface is not None
+            and runtime.interface.kind == "command"
+            and runtime.command
+        ):
+            from .bundle_author_v2 import _is_streamlit_command
+            from .runtime_repair import command_entrypoint_not_cli_problem
+
+            if not _is_streamlit_command(runtime.command):
+                if cli_problem := command_entrypoint_not_cli_problem(
+                    runtime, source_root
+                ):
+                    problems.append(cli_problem)
     if (
         requires_tool_entrypoints(
             require_setup_contract=require_setup_contract,
@@ -2871,6 +2927,12 @@ def contract_tools(
                                     "type": "string",
                                     "description": RuntimeInterface.model_fields[
                                         "response_path"
+                                    ].description,
+                                },
+                                "refusal_path": {
+                                    "type": "string",
+                                    "description": RuntimeInterface.model_fields[
+                                        "refusal_path"
                                     ].description,
                                 },
                                 "sse": {

@@ -30,7 +30,7 @@ from typing import Any
 from ..providers import secret_shapes
 from .backends import SessionSpec, StageDone, ToolServer, ToolSpec
 from .backends.files import secret_path
-from .config import chosen_model, load_skill
+from .config import chosen_model, load_skill, reading_effort_for_model
 from .outbound import redact_outbound_text
 from .reading_entry import MaskSecrets
 from .scan_ai import (
@@ -460,16 +460,18 @@ async def _classify_batch(
     allowed = {row.candidate.entry: frozenset(row.candidate.unclear_env) for row in rows}
     answer = _EnvAnswer()
     prompt = _build_prompt(source, rows, deadline=deadline)
+    model = _env_model()
     spec = SessionSpec(
         system_prompt=load_skill("classify-env"),
         servers={"scan_env": _submit_server(allowed, answer)},
         builtins=(),
         cwd=str(source),
         max_turns=MAX_TURNS,
-        model=_env_model(),
+        model=model,
         ask=None,
         gated=True,
         thinking=False,
+        effort=reading_effort_for_model(model),
         idle_timeout_seconds=IDLE_SECONDS,
     )
     stage = _EnvStage(spec, name=STAGE_NAME, on_turn_end=on_turn_end)

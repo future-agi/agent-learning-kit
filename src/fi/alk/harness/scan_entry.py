@@ -15,7 +15,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from .bundle_author_v2 import _NODE_EXTENSIONS, _NODE_LAUNCHER_HEADS, _started_operand
+from .bundle_author_v2 import (
+    _NODE_EXTENSIONS,
+    _NODE_LAUNCHER_HEADS,
+    _PYTHON_RUNNER,
+    _python_flag_cursor,
+    _started_operand,
+    _unwrap_runner_prefix,
+)
 from .framework_detection import _ALWAYS_SKIPPED, _read_file
 from .reading_entry import MaskSecrets
 from .scan_walk import (
@@ -229,6 +236,26 @@ def _package_script(top: str, folder: str, script: str, depth: int) -> str | Non
     return _started(top, folder, argv, "", depth + 1) if argv else None
 
 
+def _started_module(argv: Sequence[str]) -> str | None:
+    """The Python module named by ``-m <module>`` in a direct or runner-wrapped command."""
+    tokens = _unwrap_runner_prefix(argv)
+    if not tokens or not _PYTHON_RUNNER.fullmatch(posixpath.basename(tokens[0])):
+        return None
+    cursor = _python_flag_cursor(tokens, 1)
+    if cursor is None:
+        return None
+    token = tokens[cursor]
+    if token == "-m":
+        module = tokens[cursor + 1] if cursor + 1 < len(tokens) else None
+    elif token.startswith("-m") and len(token) > 2:
+        module = token[2:]
+    else:
+        return None
+    if not module or not all(part.isidentifier() for part in module.split(".")):
+        return None
+    return module
+
+
 def _started(
     top: str, folder: str, argv: Sequence[str], workdir: str, depth: int
 ) -> str | None:
@@ -245,7 +272,15 @@ def _started(
         if head != "bun":
             return None
     index = _started_operand(argv)
-    return None if index is None else _code_file(top, folder, argv[index], workdir)
+    if index is not None:
+        return _code_file(top, folder, argv[index], workdir)
+    module = _started_module(argv)
+    if module is None:
+        return None
+    relative = "/".join(module.split("."))
+    return _code_file(top, folder, f"{relative}.py", workdir) or _code_file(
+        top, folder, f"{relative}/__main__.py", workdir
+    )
 
 
 def _procfile_start(top: str, folder: str) -> str | None:

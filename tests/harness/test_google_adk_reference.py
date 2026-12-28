@@ -105,7 +105,7 @@ def test_build_runs_adks_own_server_and_binds_the_tool_tracer(
     assert interface["setup_requests"][0]["path"] == (
         f"/apps/{APP}/users/{{{{thread_id}}}}/sessions"
     )
-    assert interface["response_path"] == "content.parts.0.text"
+    assert interface["response_path"] == "content.parts.text"
 
     assert agent.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
     bindings = json.loads(agent.environment["ALK_TOOL_TRACE_BINDINGS"])

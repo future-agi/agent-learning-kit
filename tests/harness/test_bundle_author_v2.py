@@ -643,11 +643,12 @@ def _write_chat_contract(
     *,
     command: list[str],
     workdir: str = ".",
+    language: str = "python",
     interface: dict[str, object] | None = None,
     data_store: str = "none",
 ) -> None:
     runtime: dict[str, object] = {
-        "language": "python",
+        "language": language,
         "command": command,
         "workdir": workdir,
     }
@@ -6154,6 +6155,234 @@ def test_http_agent_that_reads_port_passes_preflight_at_several_worlds(
     assert plan.port_for("agent", 0) != plan.port_for("agent", 1)
 
 
+@pytest.mark.parametrize(
+    ("extra_env", "filename", "source_body", "cmd"),
+    [
+        (
+            "",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("PORT") or os.environ.get("AGENT_PORT") or "8080")\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", "8080"))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_HOST=0.0.0.0\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_HOST=::1\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_HOST=[::]\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_HOST=127.0.1.1\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=http://localhost:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=http://[::1]:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=localhost:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=0.0.0.0:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=127.0.0.1:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=[::1]:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "",
+            "server.js",
+            "const port = Number(process.env.AGENT_PORT || process.env.PORT || 8080);\n",
+            ["node", "server.js"],
+        ),
+        (
+            "",
+            "server.js",
+            'const port = Number(process.env["AGENT_PORT"] || process.env["PORT"] || 8080);\n',
+            ["node", "server.js"],
+        ),
+        (
+            "",
+            "server.ts",
+            "const port = Number(Deno.env.get('AGENT_PORT') || Deno.env.get('PORT') || 8080);\n",
+            ["deno", "run", "server.ts"],
+        ),
+    ],
+)
+def test_http_agent_wires_read_port_alias_to_world_placeholder_and_keeps_parallelism(
+    tmp_path: Path, extra_env: str, filename: str, source_body: str, cmd: list[str]
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    entry_path = source / filename
+    entry_path.parent.mkdir(parents=True, exist_ok=True)
+    if filename.endswith(".py"):
+        (source / "requirements.txt").write_text("langgraph\n", encoding="utf-8")
+        (source / "agent/__init__.py").write_text("", encoding="utf-8")
+    else:
+        (source / "package.json").write_text('{"name":"agent"}\n', encoding="utf-8")
+        (source / "package-lock.json").write_text('{"lockfileVersion": 3}', encoding="utf-8")
+    entry_path.write_text(source_body, encoding="utf-8")
+    (source / "Dockerfile").write_text(
+        f"FROM python:3.12\n{extra_env}ENV AGENT_PORT=8080\nCMD {json.dumps(cmd)}\n",
+        encoding="utf-8",
+    )
+    authoring = _authoring(tmp_path)
+    _write_chat_contract(
+        authoring,
+        command=cmd,
+        language="python" if filename.endswith(".py") else "node",
+        interface=_PLAIN_HTTP_RUNTIME["interface"],
+    )
+    output = tmp_path / "bundle"
+    bundle = author_bundle_v2(
+        source=source, job=_job(connector="auto"), authoring=authoring, output=output
+    )
+    agent = next(p for p in bundle.processes if p.name == "agent")
+    assert agent.fixed_port is None
+    assert agent.environment["PORT"] == "{{PORT_agent}}"
+    assert agent.environment["AGENT_PORT"] == "{{PORT_agent}}"
+    plan = plan_ports(load_bundle_v2(output), instances=2)
+    assert plan.effective_instances == 2
+    assert plan.degraded_reason is None
+    assert plan.port_for("agent", 0) != plan.port_for("agent", 1)
+
+
+def test_http_agent_ignores_non_port_unused_and_mismatched_env_vars_for_port_wiring(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "Dockerfile").write_text(
+        (
+            "FROM python:3.12\n"
+            "ENV MAX_RETRIES=8080\n"
+            "ENV UNUSED_PORT=8080\n"
+            "ENV OTHER_PORT=9090\n"
+            "ENV TOOLS_PORT=8080\n"
+            "ENV TOOLS_HOST=tools\n"
+            "ENV API_PORT=8080\n"
+            "ENV API_URL=http://api:8080\n"
+            "ENV SVC_PORT=8080\n"
+            "ENV SVC_URL=svc:8080\n"
+            "ENV PEER_PORT=8080\n"
+            "ENV PEER_URL=peer\n"
+            "ENV BAD1_PORT=8080\n"
+            "ENV BAD1_URL=http://[::1\n"
+            "ENV BAD2_PORT=8080\n"
+            "ENV BAD2_URL=http://[zz]:8080\n"
+            "ENV COMMENTED_PORT=8080\n"
+            'CMD ["python", "agent.py"]\n'
+        ),
+        encoding="utf-8",
+    )
+    agent = _plain_http_agent(
+        source,
+        {
+            "agent.py": (
+                "import os\n"
+                'retries = int(os.environ.get("MAX_RETRIES", "8080"))\n'
+                'other = int(os.environ.get("OTHER_PORT", "9090"))\n'
+                'tools = int(os.environ.get("TOOLS_PORT", "8080"))\n'
+                'api = int(os.environ.get("API_PORT", "8080"))\n'
+                'svc = int(os.environ.get("SVC_PORT", "8080"))\n'
+                'peer = int(os.environ.get("PEER_PORT", "8080"))\n'
+                'bad1 = int(os.environ.get("BAD1_PORT", "8080"))\n'
+                'bad2 = int(os.environ.get("BAD2_PORT", "8080"))\n'
+                '# ignored = int(os.environ.get("COMMENTED_PORT", "8080"))\n'
+                'port = int(os.environ.get("PORT", "8080"))\n'
+            )
+        },
+    )
+    assert agent.fixed_port is None
+    assert agent.environment["PORT"] == "{{PORT_agent}}"
+    assert agent.environment["MAX_RETRIES"] == "8080"
+    assert agent.environment["UNUSED_PORT"] == "8080"
+    assert agent.environment["OTHER_PORT"] == "9090"
+    assert agent.environment["TOOLS_PORT"] == "8080"
+    assert agent.environment["API_PORT"] == "8080"
+    assert agent.environment["SVC_PORT"] == "8080"
+    assert agent.environment["PEER_PORT"] == "8080"
+    assert agent.environment["BAD1_PORT"] == "8080"
+    assert agent.environment["BAD2_PORT"] == "8080"
+    assert agent.environment["COMMENTED_PORT"] == "8080"
+
+    # Unset AGENT_PORT with AGENT_PORT -> PORT fallback clears fixed_port and wires PORT.
+    unset_agent = _plain_http_agent(
+        tmp_path / "unset_alt",
+        {
+            "agent.py": 'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n'
+        },
+    )
+    assert unset_agent.fixed_port is None
+    assert unset_agent.environment["PORT"] == "{{PORT_agent}}"
+
+    # Hard-coded port reader keeps fixed_port even if AGENT_PORT=8080 is declared in Dockerfile.
+    hardcoded = tmp_path / "hardcoded"
+    hardcoded.mkdir()
+    (hardcoded / "Dockerfile").write_text(
+        'FROM python:3.12\nENV AGENT_PORT=8080\nCMD ["python", "agent.py"]\n',
+        encoding="utf-8",
+    )
+    fixed_agent = _plain_http_agent(hardcoded, {"agent.py": "PORT = 8080\n"})
+    assert fixed_agent.fixed_port == 8080
+    assert fixed_agent.environment["AGENT_PORT"] == "8080"
+
+    # Literal PORT-only detection preserves dev _reads_port_from_environment behavior.
+    dev_port_parity = _plain_http_agent(
+        tmp_path / "dev_port_parity",
+        {"server.js": 'const p = Number(process.env["PORT"] || 8080);\n'},
+    )
+    assert dev_port_parity.fixed_port == 8080
+
+
 @pytest.mark.parametrize("declare_mount_root", [False, True])
 def test_declared_http_runtime_selects_gpt_researcher_compose_backend(
     tmp_path: Path, monkeypatch, declare_mount_root: bool
@@ -9501,8 +9730,11 @@ def test_native_node_plan_installs_and_starts_in_its_workdir(
     assert install == _NPM_INSTALL_ARGV
     assert agent.run_command == ["node", "server.js"]
     assert "must-not-execute" not in repr(agent.build_commands)
-    # ALK binds no JavaScript tools: evidence comes from the completed rows, not a Python tracer.
-    assert "HARNESS_TOOL_TRACE" not in agent.environment
+    # ALK wires Node's own in-process tool trace preload, never Python's tracer or bindings.
+    assert agent.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    assert agent.environment["ALK_NODE_TOOL_TRACE"] == "1"
+    assert "ALK_OBSERVE_FRAMEWORKS" not in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" not in agent.environment
 
 
 def test_native_node_is_read_from_its_command_without_python_tracing(
@@ -9526,7 +9758,10 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
     assert plan.packaging == "generated_node"
     assert agent.build_commands[-1] == _NPM_INSTALL_ARGV
     assert len(agent.build_commands) == 2
-    assert "HARNESS_TOOL_TRACE" not in agent.environment
+    assert agent.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    assert agent.environment["ALK_NODE_TOOL_TRACE"] == "1"
+    assert "ALK_OBSERVE_FRAMEWORKS" not in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" not in agent.environment
     with pytest.raises(BundleAuthorError, match="runtime_node_http_interface_required"):
         resolve_environment_plan(
             tmp_path,
@@ -12709,8 +12944,10 @@ def test_compose_node_control_service_gets_no_python_tracer(tmp_path):
 
     agent = _agent_of(plan)
     assert agent.build_commands[-1] == _NPM_INSTALL_ARGV
-    assert "HARNESS_TOOL_TRACE" not in agent.environment
+    assert agent.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    assert agent.environment["ALK_NODE_TOOL_TRACE"] == "1"
     assert "ALK_OBSERVE_FRAMEWORKS" not in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" not in agent.environment
 
 
 @pytest.mark.parametrize(
@@ -12938,8 +13175,15 @@ def test_an_inferred_compose_node_control_starts_in_runtime_workdir(tmp_path):
 
 def _node_tool_wiring(process, plan_processes) -> dict[str, object]:
     return {
-        "trace": sorted(
-            key for key in process.environment if key in {"HARNESS_TOOL_TRACE", "ALK_TOOL_TRACE_BINDINGS"}
+        "python_trace": sorted(
+            key
+            for key in process.environment
+            if key in {"ALK_OBSERVE_FRAMEWORKS", "ALK_TOOL_TRACE_BINDINGS"}
+        ),
+        "node_trace": sorted(
+            key
+            for key in process.environment
+            if key in {"HARNESS_TOOL_TRACE", "ALK_NODE_TOOL_TRACE"}
         ),
         "door": "ALK_WORLD_DOOR_URL" in process.environment
         or any(p.name == "world-door" for p in plan_processes),
@@ -12948,7 +13192,8 @@ def _node_tool_wiring(process, plan_processes) -> dict[str, object]:
 
 @pytest.mark.parametrize("language", ["", "node"])
 def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, language):
-    """Python import bindings (the tool tracer, the in-process door) never reach a Node process."""
+    """Python import bindings (the Python tracer, the in-process door) never reach a Node process,
+    while Node's own in-process tool trace preload stays wired across seal and reseal."""
     source = tmp_path / "source"
     source.mkdir()
     _node_package(source)
@@ -12978,7 +13223,11 @@ def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, l
         source=source, authoring=authoring, job=_job(connector="auto"), output=bundle
     )
     control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
-    assert _node_tool_wiring(control, sealed.processes) == {"trace": [], "door": False}
+    assert _node_tool_wiring(control, sealed.processes) == {
+        "python_trace": [],
+        "node_trace": ["ALK_NODE_TOOL_TRACE", "HARNESS_TOOL_TRACE"],
+        "door": False,
+    }
 
     contract["tools"].append({"name": "cancel_order", "args": ["order_id"]})
     contract["tool_entrypoints"].append(
@@ -12991,7 +13240,11 @@ def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, l
     control = next(
         p for p in resealed.processes if p.name == resealed.runtime.control_service
     )
-    assert _node_tool_wiring(control, resealed.processes) == {"trace": [], "door": False}
+    assert _node_tool_wiring(control, resealed.processes) == {
+        "python_trace": [],
+        "node_trace": ["ALK_NODE_TOOL_TRACE", "HARNESS_TOOL_TRACE"],
+        "door": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -17611,3 +17864,201 @@ def test_dockerfile_readers_follow_in_root_symlinks_and_refuse_escape_loop_or_ov
     )
     with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
         author._read_regular_dockerfile(big_dir / "Dockerfile", root=big_dir)
+
+
+def test_explicit_callable_entrypoint_not_overridden_by_langgraph_json(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import bundle_author_v2 as author
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "agent.py").write_text(
+        "def run_agent(message: str) -> str:\n    return f'ok:{message}'\n",
+        encoding="utf-8",
+    )
+    (repo / "graph.py").write_text("graph = object()\n", encoding="utf-8")
+    (repo / "langgraph.json").write_text(
+        json.dumps({"graphs": {"my_graph": "./graph.py:graph"}}),
+        encoding="utf-8",
+    )
+
+    plan = author.resolve_environment_plan(
+        repo,
+        _job(connector="auto"),
+        contract_interface_kind="callable",
+        contract_modality="chat",
+        contract_runtime={
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": "agent:run_agent",
+            },
+        },
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    assert control.environment.get("ALK_CALLBACK_ENTRYPOINT") == "agent:run_agent"
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+
+def test_explicit_callable_entrypoint_accepted_with_native_command(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import bundle_author_v2 as author
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "agent.py").write_text(
+        "def run_agent(message: str) -> str:\n    return f'ok:{message}'\n",
+        encoding="utf-8",
+    )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "execution": "native",
+                    "command": ["python", "agent.py"],
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "entrypoint": "agent:run_agent",
+                    },
+                },
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (authoring / "scenarios").mkdir()
+    output = tmp_path / "bundle"
+    bundle = author.author_bundle_v2(
+        source=repo,
+        job=_job(connector="auto"),
+        authoring=authoring,
+        output=output,
+        include_scenarios=False,
+    )
+    control = next(
+        p for p in bundle.processes if p.name == bundle.runtime.control_service
+    )
+    assert control.environment.get("ALK_CALLBACK_ENTRYPOINT") == "agent:run_agent"
+
+
+def test_adk_legacy_response_path_not_flagged_as_server_interface_rewritten() -> None:
+    """Bug #23: existing ADK bundles sealed with content.parts.0.text must not force rebuilds."""
+    from fi.alk.harness.framework_servers import _adk_interface_for, server_interface_rewritten
+
+    legacy_iface = {**_adk_interface_for(["adk", "api_server"], "support_agent"), "response_path": "content.parts.0.text"}
+    sealed = {
+        "modality": "chat",
+        "runtime": {
+            "language": "python",
+            "command": ["adk", "api_server"],
+            "interface": legacy_iface,
+        },
+    }
+    assert server_interface_rewritten(sealed, {"adk_web_app": "support_agent"}) is False
+
+    # Stale non-ADK path still flags rewritten.
+    stale_sealed = {
+        "modality": "chat",
+        "runtime": {
+            "language": "python",
+            "command": ["adk", "api_server"],
+            "interface": {**legacy_iface, "path": "/wrong"},
+        },
+    }
+    assert server_interface_rewritten(stale_sealed, {"adk_web_app": "support_agent"}) is True
+
+
+def test_adk_bundle_preserves_repaired_selectors_on_matching_path_and_replaces_stale(
+    tmp_path: Path,
+) -> None:
+    """Bug #23: bundle authoring preserves response_path/refusal_path/failure_rule on matching ADK path,
+    while replacing stale openai_chat or wrong-path interfaces with server_runtime()."""
+    source = tmp_path / "source"
+    app_dir = source / "support_agent"
+    app_dir.mkdir(parents=True)
+    (source / "requirements.txt").write_text("google-adk\n", encoding="utf-8")
+    (app_dir / "__init__.py").write_text("from . import agent\n", encoding="utf-8")
+    (app_dir / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+
+    # 1. Matching /run_sse json_template keeps repaired selectors & failure_rule.
+    authoring = _authoring(tmp_path / "case1")
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "execution": "native",
+                    "command": ["adk", "api_server", "--port", "8000", "."],
+                    "interface": {
+                        "kind": "http",
+                        "protocol": "json_template",
+                        "port": 8000,
+                        "path": "/run_sse",
+                        "health_path": "/docs",
+                        "request_template": {"new_message": "{{new_message_content}}"},
+                        "response_path": "content.parts.text",
+                        "refusal_path": "errorMessage",
+                        "failure_rule": {
+                            "status_path": "error",
+                            "failure_values": ["failed"],
+                            "message_path": "errorMessage",
+                        },
+                    },
+                },
+                "data_store": {"kind": "none"},
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out1 = tmp_path / "bundle1"
+    author_bundle_v2(source=source, authoring=authoring, job=_job(connector="auto"), output=out1)
+    sealed1 = json.loads((out1 / "contract.json").read_text(encoding="utf-8"))["runtime"]["interface"]
+    assert sealed1["path"] == "/run_sse"
+    assert sealed1["response_path"] == "content.parts.text"
+    assert sealed1["refusal_path"] == "errorMessage"
+    assert sealed1["failure_rule"]["status_path"] == "error"
+
+    # 2. Stale wrong-path / openai_chat interface is replaced wholesale by server_runtime().
+    authoring2 = _authoring(tmp_path / "case2")
+    (authoring2 / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "execution": "native",
+                    "command": ["adk", "api_server", "--port", "8000", "."],
+                    "interface": {
+                        "kind": "http",
+                        "protocol": "openai_chat",
+                        "port": 8000,
+                        "path": "/v1/chat/completions",
+                        "health_path": "/health",
+                        "response_path": "wrong.selector",
+                    },
+                },
+                "data_store": {"kind": "none"},
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out2 = tmp_path / "bundle2"
+    author_bundle_v2(source=source, authoring=authoring2, job=_job(connector="auto"), output=out2)
+    sealed2 = json.loads((out2 / "contract.json").read_text(encoding="utf-8"))["runtime"]["interface"]
+    assert sealed2["protocol"] == "json_template"
+    assert sealed2["path"] == "/run_sse"
+    assert sealed2["response_path"] == "content.parts.text"
+    assert sealed2.get("refusal_path") in ("", None)

@@ -850,6 +850,21 @@ def evaluate_visual_rubric(
     testing; otherwise routes through OpenAI-compatible vision API when configured via
     ``AGENTCC_API_KEY`` / ``OPENAI_API_KEY`` (returning ``measured=False`` cleanly if unconfigured).
     """
+    if callable(evaluator) and getattr(evaluator, "_skip_screenshot", False):
+        raw = evaluator(b"", rubric)
+        if isinstance(raw, Mapping):
+            return {
+                "passed": bool(raw.get("passed")),
+                "measured": bool(raw.get("measured", True)),
+                "reason": str(raw.get("reason") or ""),
+                "model": str(raw.get("model") or model or "custom"),
+            }
+        return {
+            "passed": bool(raw),
+            "measured": True,
+            "reason": "evaluated by custom visual rubric callable",
+            "model": model or "custom",
+        }
     if not screenshot_png:
         return {
             "passed": False,
@@ -1578,13 +1593,16 @@ def _evaluate_one_surface_spec(
 
     if kind == "visual":
         rubric = str(spec.get("rubric") or spec.get("criteria") or "")
-        png = b""
-        if surface is not None and hasattr(surface, "screenshot"):
-            try:
-                png = surface.screenshot()
-            except Exception:  # noqa: BLE001
-                png = b""
-        res = evaluate_visual_rubric(png, rubric, evaluator=visual_evaluator)
+        if getattr(visual_evaluator, "_skip_screenshot", False):
+            res = evaluate_visual_rubric(b"", rubric, evaluator=visual_evaluator)
+        else:
+            png = b""
+            if surface is not None and hasattr(surface, "screenshot"):
+                try:
+                    png = surface.screenshot()
+                except Exception:  # noqa: BLE001
+                    png = b""
+            res = evaluate_visual_rubric(png, rubric, evaluator=visual_evaluator)
         return {
             "name": name,
             "kind": "visual",
@@ -1595,6 +1613,15 @@ def _evaluate_one_surface_spec(
         }
 
     if kind == "web_judge":
+        if getattr(visual_evaluator, "_skip_screenshot", False):
+            return {
+                "name": name,
+                "kind": "web_judge",
+                "passed": False,
+                "measured": False,
+                "weight": weight,
+                "reason": "skipped_deterministic_cert",
+            }
         from .web_judge import evaluate_web_judge
 
         agent_input_dict = (
@@ -3116,6 +3143,7 @@ def grade_surface(
         )
     )
     timeline_list = [dict(s) for s in (timeline_steps or ()) if isinstance(s, Mapping)]
+    expects_no_mutation = bool(_task_field(surface_task, "expects_no_mutation", False))
     cua_guards = evaluate_cua_guards(
         guard_target,
         claimed_done=claimed_done,
@@ -3123,7 +3151,7 @@ def grade_surface(
         timeline_steps=timeline_list,
         transcript=transcript,
         world_diff=world_diff,
-        expects_db_mutation="db" in surface_verifiers,
+        expects_db_mutation=("db" in surface_verifiers and not expects_no_mutation),
         expects_verified_download="download" in surface_verifiers,
         staged_download_names=resolved_staged,
         start_url=_task_field(surface_task, "start_url", None),

@@ -2330,6 +2330,29 @@ def test_a_walk_rows_entry_follows_its_folders_dockerfile(tmp_path, ai) -> None:
     ]
 
 
+def test_a_python_package_uploads_module_start_command_over_graph(tmp_path, ai) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "agent/__init__.py": "",
+            "agent/graph.py": "from .tools import t\n" + GRAPH,
+            "agent/tools.py": "t = 1\n",
+            "agent/server.py": "from .graph import build\nprint('serve')\n",
+            "Dockerfile": 'FROM python:3.12\nCMD ["python", "-m", "agent.server"]\n',
+        },
+    )
+
+    assert _scan(_job("archive"), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert ai.calls == []
+    assert agent["entry"] == "agent/server.py"
+    assert agent["entry_options"][:2] == [
+        {"path": "agent/server.py", "reason": "start_command"},
+        {"path": "agent/graph.py", "reason": "picked"},
+    ]
+
+
 def test_scan_enriches_multifile_langgraph_nine_tools_and_wire_fields(
     tmp_path, ai
 ) -> None:

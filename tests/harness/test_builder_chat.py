@@ -3305,6 +3305,123 @@ def test_a_stored_session_the_provider_will_not_resume_opens_fresh(kind):
     assert conversation.resume_session_id is None
 
 
+def test_enter_resume_fallback_logs_redacted_warning_without_traceback(
+    caplog, capsys
+):
+    import logging
+
+    from fi.alk.harness.backends.base import ConversationSession, SessionSpec
+    from fi.alk.harness.hosted_chat_entrypoint import (
+        BuilderConversation,
+        CoordinatorConversation,
+    )
+    from fi.alk.harness.session import Stage
+
+    secret = "sk-ant-api03-SECRETTOKENVALUE1234567890"
+
+    # Case 1: _enter() resume failure logs redacted warning with stale_id, no traceback on stderr.
+    class _EnterFailSession:
+        def __init__(self, spec):
+            self.resuming = spec.conversation.resume_session_id
+
+        async def start(self):
+            if self.resuming:
+                raise RuntimeError(
+                    f"No conversation found with session ID {self.resuming} token={secret}\nsecond line"
+                )
+
+        async def stop(self):
+            pass
+
+    class _EnterFailBackend:
+        def create(self, spec):
+            return _EnterFailSession(spec)
+
+    conv1 = ConversationSession(
+        app_name="alk", user_id="u", session_id="s", resume_session_id="sdk-stale-1"
+    )
+    stage1 = Stage(
+        SessionSpec(system_prompt="", conversation=conv1),
+        name="coordinator",
+        backend=_EnterFailBackend(),
+    )
+
+    async def _say_ok(message, on_event=None):
+        return f"ok:{message}"
+
+    stage1.say = _say_ok  # type: ignore[method-assign]
+    coord = CoordinatorConversation(stage1)
+
+    with caplog.at_level(logging.WARNING, logger="fi.alk.harness.hosted_chat_entrypoint"):
+        assert asyncio.run(coord.say("hello")) == "ok:hello"
+    err1 = capsys.readouterr().err
+    assert "Traceback (most recent call last):" not in err1
+    assert any(
+        "sdk-stale-1" in rec.getMessage() and secret not in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Case 2 & 3: BuilderConversation.say() fallback both with resume_session_id set and with None.
+    for stale_id in ("sdk-stale-2", None):
+        caplog.clear()
+        attempts = 0
+
+        class _NoopSession:
+            async def start(self):
+                pass
+
+            async def stop(self):
+                pass
+
+        class _NoopBackend:
+            def create(self, spec):
+                return _NoopSession()
+
+        async def _open_stage(*, resume=True):
+            conv = (
+                ConversationSession(
+                    app_name="alk",
+                    user_id="u",
+                    session_id="s",
+                    resume_session_id=stale_id if resume else None,
+                )
+                if stale_id is not None
+                else None
+            )
+            st = Stage(
+                SessionSpec(system_prompt="", conversation=conv),
+                name="builder",
+                backend=_NoopBackend(),
+            )
+
+            async def _flaky_say(message, on_event=None):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError(
+                        f"CLIConnectionError: broken pipe token={secret} https://user:{secret}@api.example/v1"
+                    )
+                return f"fresh:{message}"
+
+            st.say = _flaky_say  # type: ignore[method-assign]
+            return st
+
+        builder_chat = BuilderConversation(_open_stage)
+        with caplog.at_level(
+            logging.WARNING, logger="fi.alk.harness.hosted_chat_entrypoint"
+        ):
+            assert asyncio.run(builder_chat.say("hi")) == "fresh:hi"
+        err_out = capsys.readouterr().err
+        assert "Traceback (most recent call last):" not in err_out
+        assert len(caplog.records) >= 1
+        msg = caplog.records[-1].getMessage()
+        assert secret not in msg
+        if stale_id is not None:
+            assert stale_id in msg
+        else:
+            assert "before first reply" in msg
+
+
 def test_reading_a_run_can_wait_until_it_has_finished(tmp_path, monkeypatch):
     client = BuilderClient()
     states = iter(["running", "running", "completed"])

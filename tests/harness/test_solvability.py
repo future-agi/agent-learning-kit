@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from fi.alk.harness.cli import build_parser
 from fi.alk.harness.job import HarnessJob
 from fi.alk.harness.local_certified_runtime import LocalCertifiedSink, run_frozen_bundle
@@ -334,6 +336,145 @@ def test_solvability_resolves_scenario_key_and_survives_runner_errors(
     assert set(seen_keys) == {"explicit-key-1"}
     assert "explicit-key-1" in report["scenarios"]
     assert report["scenarios"]["explicit-key-1"]["verdict"] == "ungraded"
+    assert "ScenarioDocumentInvalid: bad check syntax" in report["runner_error"]
     cov_path = authoring / "generic-harness" / PROCEDURAL_COVERAGE_FILE
     assert cov_path.is_file()
     assert json.loads(cov_path.read_text(encoding="utf-8")) == report
+
+
+def test_run_solvability_fails_loud_when_runner_errors_with_zero_graded(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.local_certified_runtime import LocalCertifiedRunError
+
+    authoring, source = _setup_authoring(tmp_path)
+
+    async def crashing_runner(job, *, source, bundle_dir, work, sink):
+        del job, source, bundle_dir, work, sink
+        raise LocalCertifiedRunError(
+            "infrastructure",
+            "call_failed",
+            "TypeError: surface_task_for() got multiple values for argument 'bundle_dir' "
+            "(token=sk-ant-api03-SECRET1234567890abcdef)",
+            completed_scenarios=0,
+        )
+
+    with pytest.raises(LocalCertifiedRunError, match="surface_task_for"):
+        asyncio.run(
+            run_solvability(
+                authoring=authoring,
+                source=source,
+                k=4,
+                per_category=2,
+                runner=crashing_runner,
+            )
+        )
+
+    cov_path = authoring / "generic-harness" / PROCEDURAL_COVERAGE_FILE
+    assert cov_path.is_file()
+    saved = json.loads(cov_path.read_text(encoding="utf-8"))
+    assert saved["kept_count"] == 0
+    assert saved["dropped_ungraded_count"] == 4
+    assert "infrastructure:call_failed:" in saved["runner_error"]
+    assert "surface_task_for" in saved["runner_error"]
+    assert "sk-ant-api03-SECRET1234567890abcdef" not in saved["runner_error"]
+
+
+def test_run_solvability_fails_loud_on_inner_timeout_error_with_zero_graded(
+    tmp_path: Path,
+) -> None:
+    authoring, source = _setup_authoring(tmp_path)
+
+    async def inner_timeout_runner(job, *, source, bundle_dir, work, sink):
+        del job, source, bundle_dir, work, sink
+        raise TimeoutError("cdp_transport timed out")
+
+    with pytest.raises(TimeoutError, match="cdp_transport timed out"):
+        asyncio.run(
+            run_solvability(
+                authoring=authoring,
+                source=source,
+                k=4,
+                per_category=2,
+                budget_seconds=60.0,
+                runner=inner_timeout_runner,
+            )
+        )
+
+    cov_path = authoring / "generic-harness" / PROCEDURAL_COVERAGE_FILE
+    saved = json.loads(cov_path.read_text(encoding="utf-8"))
+    assert "TimeoutError: cdp_transport timed out" in saved["runner_error"]
+
+
+def test_run_solvability_preserves_partial_graded_results_on_runner_error(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.local_certified_runtime import LocalCertifiedRunError
+
+    authoring, source = _setup_authoring(tmp_path)
+
+    async def partial_runner(job, *, source, bundle_dir, work, sink):
+        del source, bundle_dir, work
+        entries = job.metadata["execution_manifest"]
+        first_key = entries[0]["scenario_key"]
+        first_entries = [e for e in entries if e["scenario_key"] == first_key]
+        for idx, entry in enumerate(first_entries):
+            sink.receipts.append(
+                SimpleNamespace(
+                    scenario_key=entry["execution_key"],
+                    status="passed" if idx < 2 else "failed",
+                )
+            )
+        raise LocalCertifiedRunError(
+            "environment",
+            "world_unavailable",
+            "world died mid-run",
+            completed_scenarios=len(first_entries),
+        )
+
+    report = asyncio.run(
+        run_solvability(
+            authoring=authoring,
+            source=source,
+            k=4,
+            per_category=2,
+            runner=partial_runner,
+        )
+    )
+    assert report["kept_count"] == 1
+    assert report["dropped_ungraded_count"] == 3
+    assert "environment:world_unavailable: world died mid-run" in report["runner_error"]
+    cov_path = authoring / "generic-harness" / PROCEDURAL_COVERAGE_FILE
+    assert json.loads(cov_path.read_text(encoding="utf-8")) == report
+
+
+def test_run_solvability_writes_coverage_when_budget_cancel_cleanup_raises(
+    tmp_path: Path,
+) -> None:
+    authoring, source = _setup_authoring(tmp_path)
+
+    async def cleanup_failing_runner(job, *, source, bundle_dir, work, sink):
+        del job, source, bundle_dir, work, sink
+        try:
+            await asyncio.sleep(5)
+        finally:
+            raise RuntimeError("pool.close failed")
+
+    with pytest.raises(RuntimeError, match="pool.close failed"):
+        asyncio.run(
+            run_solvability(
+                authoring=authoring,
+                source=source,
+                k=4,
+                per_category=2,
+                budget_seconds=0.05,
+                runner=cleanup_failing_runner,
+            )
+        )
+
+    cov_path = authoring / "generic-harness" / PROCEDURAL_COVERAGE_FILE
+    assert cov_path.is_file()
+    saved = json.loads(cov_path.read_text(encoding="utf-8"))
+    assert "RuntimeError: pool.close failed" in saved["runner_error"]

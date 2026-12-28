@@ -1343,6 +1343,11 @@ def evaluate_authored(
     return AuthoredOutcome(False, str(value))
 
 
+DB_PUBLIC_METHODS = frozenset(
+    ("query", "one", "execute", "collections", "records", "find", "add")
+)
+
+
 class _Db:
     """The handler's `db`: the same methods as the world's, each answered by the parent."""
 

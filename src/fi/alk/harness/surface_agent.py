@@ -39,7 +39,11 @@ from .call_runner import (
     _upload_tool_trace,
 )
 from .chat_call_runner import _duration_ms
-from .cua_rl_lane import _snapshot_from_state
+from .cua_rl_lane import (
+    DEFAULT_MAX_REFERENCE_IMAGE_BYTES,
+    _snapshot_from_state,
+    load_surface_reference_png,
+)
 from .episode_driver import PublicTool
 from .hosted_agent import (
     AgentSpec,
@@ -968,41 +972,20 @@ def _surface_task_dict(
     max_seconds = _st_field("max_seconds", None)
     reference_image = _st_field("reference_image", None)
     reference_png_b64: str | None = None
-    if (
-        isinstance(reference_image, str)
-        and reference_image.strip()
-        and bundle_dir is not None
-    ):
-        cleaned = reference_image.strip()
-        if cleaned not in (".", "..") and not any(
-            ch in cleaned for ch in ("/", "\\", "\0")
-        ):
-            from pathlib import Path
-
-            base = Path(bundle_dir) / "scenarios"
-            if base.is_dir():
-                for key in (
-                    getattr(scenario, "source_scenario_key", None),
-                    getattr(scenario, "scenario_key", None),
-                    getattr(scenario, "name", None),
-                ):
-                    if not isinstance(key, str) or not key.strip():
-                        continue
-                    folder = (base / key).resolve()
-                    try:
-                        folder.relative_to(base.resolve())
-                    except ValueError:
-                        continue
-                    target = (folder / cleaned).resolve()
-                    try:
-                        target.relative_to(folder)
-                    except ValueError:
-                        continue
-                    if target.is_file():
-                        reference_png_b64 = base64.b64encode(
-                            target.read_bytes()
-                        ).decode("ascii")
-                        break
+    if bundle_dir is not None:
+        raw_ref = load_surface_reference_png(
+            Path(bundle_dir) / "scenarios",
+            reference_image,
+            (
+                getattr(scenario, "source_scenario_key", None),
+                getattr(scenario, "scenario_key", None),
+                getattr(scenario, "name", None),
+            ),
+            max_bytes=DEFAULT_MAX_REFERENCE_IMAGE_BYTES,
+            fail_open=True,
+        )
+        if raw_ref is not None:
+            reference_png_b64 = base64.b64encode(raw_ref).decode("ascii")
 
     presented_fields = getattr(scenario, "presented_fields", None)
     presented_instruction = (
@@ -1089,6 +1072,7 @@ def surface_task_for(
         scenario,
         conversation_scenario=conversation_scenario,
         has_desktop=has_desktop,
+        bundle_dir=bundle_dir,
     )
 
 
@@ -1221,7 +1205,6 @@ class SurfaceAgentCallRunner:
             scenario,
             getattr(self._context.job, "metadata", None),
             has_desktop=has_desktop,
-            bundle_dir=self._context.bundle_dir,
         )
         effective_max_steps = (
             int(task["max_steps"])

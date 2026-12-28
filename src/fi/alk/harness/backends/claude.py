@@ -142,6 +142,19 @@ def _sdk_server(server: ToolServer, *, gateway_compatible: bool = False) -> Any:
     )
 
 
+def _worker_effort(worker: WorkerSpec, parent: SessionSpec) -> str | None:
+    if not parent.effort:
+        return None
+    from ..config import reading_effort_for_model
+
+    effective_model = (
+        parent.model
+        if not worker.model or worker.model.strip().lower() == "inherit"
+        else worker.model
+    )
+    return reading_effort_for_model(effective_model)
+
+
 def _definition(worker: WorkerSpec, parent: SessionSpec) -> AgentDefinition:
     """A ``WorkerSpec`` as this SDK's own sub-agent definition."""
     tools = [name for name in worker.granted(parent) if name != DELEGATE_TOOL]
@@ -156,6 +169,7 @@ def _definition(worker: WorkerSpec, parent: SessionSpec) -> AgentDefinition:
         model=worker.model or "inherit",
         maxTurns=worker.max_turns,
         background=False,
+        effort=_worker_effort(worker, parent),
     )
 
 
@@ -181,6 +195,7 @@ def _child_of(parent: SessionSpec, worker: WorkerSpec) -> SessionSpec:
         ask=parent.ask,
         gated=parent.gated,
         thinking=parent.thinking,
+        effort=_worker_effort(worker, parent),
         permission_override=parent.permission_override,
         idle_timeout_seconds=parent.idle_timeout_seconds,
         read_root=worker.read_root or parent.read_root,
@@ -1086,6 +1101,9 @@ class ClaudeBackend:
         ]
         if spec.thinking:
             options.thinking = thinking_config()
+        # Applied outside `if spec.thinking:` so scan sessions (thinking=False) still carry effort.
+        if spec.effort:
+            options.effort = spec.effort
         return options
 
 

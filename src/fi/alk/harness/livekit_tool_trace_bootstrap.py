@@ -720,6 +720,26 @@ def _install_langgraph_postgres_setup(
             hooks[mod_name] = (callback, None)
 
 
+def _install_langchain_gateway_compat(
+    hooks: dict[str, tuple[Any, Any | None]],
+) -> None:
+    if os.environ.get("ALK_LANGCHAIN_GATEWAY_MODEL") != "1":
+        return
+    import importlib.metadata
+
+    try:
+        importlib.metadata.distribution("langchain")
+    except importlib.metadata.PackageNotFoundError:
+        return
+    import langchain_gateway_bootstrap as lc_gw_mod  # type: ignore[import-not-found]
+
+    for mod_name in ("langchain.chat_models.base", "langchain.chat_models"):
+        if mod_name in sys.modules:
+            lc_gw_mod.patch_chat_models(sys.modules[mod_name])
+        else:
+            hooks[mod_name] = (lc_gw_mod.patch_chat_models, None)
+
+
 def _install_lazy_import_hooks() -> None:
     hooks: dict[str, tuple[Any, Any | None]] = {}
     try:
@@ -733,6 +753,12 @@ def _install_lazy_import_hooks() -> None:
     except Exception as exc:  # noqa: BLE001 - must not cost tool tracing or worker isolation
         sys.stderr.write(
             f"alk: could not prepare the LangGraph Postgres setup hook: {type(exc).__name__}\n"
+        )
+    try:
+        _install_langchain_gateway_compat(hooks)
+    except Exception as exc:  # noqa: BLE001 - must not cost tool tracing or worker isolation
+        sys.stderr.write(
+            f"alk: could not prepare the LangChain gateway model hook: {type(exc).__name__}\n"
         )
     if hooks:
         sys.meta_path.insert(0, _LazyImportFinder(hooks))

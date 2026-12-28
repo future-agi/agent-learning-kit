@@ -10,9 +10,14 @@ from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
 from itertools import chain
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from fi._diagnostics import sanitize_diagnostic
+from fi._diagnostics import (
+    filter_diagnostic_redaction_values,
+    is_non_secret_model_config,
+    sanitize_diagnostic,
+)
 
 from .backends.files import _SKIP_DIRS, secret_text
 
@@ -72,6 +77,21 @@ def _is_env_file(name: str) -> bool:
 def _secret_name(name: str) -> bool:
     upper = name.upper()
     return any(part in upper for part in _SECRET_NAME_PARTS)
+
+
+def filter_harness_diagnostic_redactions(
+    values: Mapping[str, str] | None,
+    *,
+    purposes: Mapping[str, Any] | None = None,
+    target_only: bool = False,
+) -> dict[str, str] | None:
+    """Filter diagnostic redaction maps with harness secret-name awareness."""
+    return filter_diagnostic_redaction_values(
+        values,
+        purposes=purposes,
+        target_only=target_only,
+        extra_sensitive_check=_secret_name,
+    )
 
 
 def _looks_like_secret(value: str) -> bool:
@@ -154,6 +174,7 @@ def _line_values(line: str, *, only_secrets: bool = False) -> set[str]:
         return set()
     raw = match.group("value").strip()
     values = {raw}
+    parsed_scalar: str | None = None
     if raw[:1] in {'"', "'"}:
         quote = raw[0]
         # The closing quote is the first one not escaped by a backslash: K="ab\"<v>" holds ab"<v>.
@@ -167,13 +188,29 @@ def _line_values(line: str, *, only_secrets: bool = False) -> set[str]:
         values.update(inner.split("\\" + quote))
         if raw.find(quote, 1) > 0:
             values.add(raw[1 : raw.find(quote, 1)])  # a backslash before a closing quote
+        trailing = raw[end + 1 :] if end < len(raw) else ""
+        if (
+            end < len(raw)
+            and ("\\" + quote) not in inner
+            and (not trailing or bool(re.fullmatch(r"[ \t]+#.*", trailing)))
+        ):
+            parsed_scalar = unescaped
     else:
         # A trailing comment starts at the first space or tab before a #; found in one pass.
         comment = re.search(r"[ \t]#", raw)
-        values.add((raw[: comment.start()] if comment else raw).strip())
+        parsed_scalar = (raw[: comment.start()] if comment else raw).strip()
+        values.add(parsed_scalar)
     values = {value.strip() for value in values}
+    name = match.group("name")
+    if (
+        only_secrets
+        and parsed_scalar is not None
+        and not _secret_name(name)
+        and is_non_secret_model_config(name, parsed_scalar)
+    ):
+        return set()
     if only_secrets and not (
-        _secret_name(match.group("name"))
+        _secret_name(name)
         or any(_looks_like_secret(value) for value in values)
     ):
         return set()

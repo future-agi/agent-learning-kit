@@ -29,7 +29,7 @@ from typing import Any, Literal
 
 from .backends import SessionSpec, StageDone, ToolServer, ToolSpec
 from .backends.files import SECRET_REFUSAL, above_secrets, secret_path, secret_text
-from .config import chosen_model, load_skill
+from .config import chosen_model, load_skill, reading_effort_for_model
 from .framework_detection import _ALWAYS_SKIPPED, _TOP_ONLY_SKIPS
 from .reading_entry import MaskSecrets
 from .scan_walk import (
@@ -195,6 +195,7 @@ async def run_ai_step(
 ) -> AiOutcome:
     """Ask the model once for the repository's agents, within ``seconds``."""
     answer = _Answer()
+    model = chosen_model()
     spec = SessionSpec(
         system_prompt=load_skill("find-agents"),
         servers={
@@ -204,10 +205,11 @@ async def run_ai_step(
         builtins=(),
         cwd=str(source),
         max_turns=MAX_TURNS,
-        model=chosen_model(),
+        model=model,
         ask=None,
         gated=True,
         thinking=False,
+        effort=reading_effort_for_model(model),
         idle_timeout_seconds=IDLE_SECONDS,
     )
     stage = _ScanStage(spec, name=STAGE_NAME, on_turn_end=on_turn_end)

@@ -4180,6 +4180,7 @@ def world_tools(
         if sub_goal.deterministic():
             from ..scenario_tools import (
                 _check_reads_calls_param,
+                _contract_has_browser_surface,
                 _contract_has_cua_surface,
                 _service_tools,
                 _surface_calls_check_error,
@@ -4190,7 +4191,12 @@ def world_tools(
                 and not _service_tools(contract)
                 and _check_reads_calls_param(sub_goal.check)
             ):
-                problems.append(_surface_calls_check_error(sub_goal.name))
+                problems.append(
+                    _surface_calls_check_error(
+                        sub_goal.name,
+                        has_browser=_contract_has_browser_surface(contract),
+                    )
+                )
         if problems:
             return _err("Not added:\n  - " + "\n  - ".join(problems))
         sub_goal, cleared = without_delivery_overlay(sub_goal)
