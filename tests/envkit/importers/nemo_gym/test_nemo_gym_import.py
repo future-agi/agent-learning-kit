@@ -426,7 +426,8 @@ def test_materialize_deterministic_package_withholding_pack_and_execute(
 
     assert "alk-env.toml" in env_paths
     assert UPSTREAM_LOCK_FILENAME in env_paths
-    assert "data/tasks.json" in env_paths
+    assert "data/tasks.json" not in env_paths
+    assert any(p.endswith("held/tasks/train_tasks.json") for p in withheld_paths)
     assert "held/answers.json" in withheld_paths
     assert "held/answers.json" not in env_paths
     assert all("/held/" not in p and not p.startswith("held/") for p in env_paths)

@@ -679,7 +679,7 @@ def _materialize_swe_harbor(
         f"domain = {toml_str(EnvDomain.SOFTWARE_ENGINEERING.value)}",
         'modalities = ["shell", "code", "text"]',
         "withheld = []",
-        'answer_exposure = "withheld"',
+        'answer_exposure = "public_upstream"',
         "",
         "[license]",
         f"package = {toml_str(license_res.package_spdx)}",

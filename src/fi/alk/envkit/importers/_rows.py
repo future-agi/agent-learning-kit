@@ -1217,7 +1217,7 @@ def _render_manifest_toml(
         f"domain = {toml_str(domain.value)}",
         f"modalities = [{mod_list}]",
         f"withheld = [{toml_str(f'src/{module_name}/held/**')}]",
-        'answer_exposure = "withheld"',
+        'answer_exposure = "public_upstream"',
         "",
         "[license]",
         f"package = {toml_str(license_res.package_spdx)}",

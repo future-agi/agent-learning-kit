@@ -560,8 +560,10 @@ class HttpFetcher:
         max_bytes: int | None = None,
         extra_headers: Mapping[str, str] | None = None,
         count_toward_total: bool = True,
+        allow_shard_cap: bool = False,
     ) -> tuple[bytes, httpx.Headers]:
-        effective_max = self.max_file_bytes if max_bytes is None else min(max_bytes, self.max_file_bytes)
+        ceiling = self.max_total_bytes if allow_shard_cap else self.max_file_bytes
+        effective_max = ceiling if max_bytes is None else min(max_bytes, ceiling)
 
         current_url, initial_host = validate_fetch_url(
             url,
@@ -767,7 +769,17 @@ class HttpFetcher:
             return self._list_hf_files(ref)
         return self._list_github_files(ref)
 
-    def _list_hf_files(self, ref: UpstreamRef) -> tuple[tuple[str, int], ...]:
+    def list_files_sample(
+        self, ref: UpstreamRef, *, max_items: int = 500
+    ) -> Sequence[tuple[str, int]]:
+        """List up to ``max_items`` files for metadata probing without tripping MAX_FILES."""
+        if ref.source_kind in (SourceKind.HF_DATASET, SourceKind.HF_SPACE):
+            return self._list_hf_files(ref, sample_limit=max_items)
+        return self._list_github_files(ref)[:max_items]
+
+    def _list_hf_files(
+        self, ref: UpstreamRef, *, sample_limit: int | None = None
+    ) -> tuple[tuple[str, int], ...]:
         kind_seg = "datasets" if ref.source_kind is SourceKind.HF_DATASET else "spaces"
         base_url = f"https://huggingface.co/api/{kind_seg}/{ref.repo}/tree/{ref.revision}"
         if ref.subpath:
@@ -814,6 +826,9 @@ class HttpFetcher:
                             (ref.source_kind, ref.repo, ref.revision, rel_path)
                         ] = oid.lower()
                 results.append((rel_path, max(0, size)))
+                if sample_limit is not None and len(results) >= sample_limit:
+                    results.sort(key=lambda pair: pair[0])
+                    return tuple(results[:sample_limit])
                 if len(results) > self.max_files:
                     raise UpstreamImportError(
                         ImportErrorCode.SIZE_LIMIT,
@@ -890,6 +905,7 @@ class HttpFetcher:
         *,
         max_bytes: int = MAX_FILE_BYTES,
         expected_sha256: str | None = None,
+        allow_shard_cap: bool = False,
     ) -> bytes:
         """Download one file from a pinned ``UpstreamRef`` with size and SHA-256 verification."""
         clean_path = validate_safe_relpath(path)
@@ -908,6 +924,7 @@ class HttpFetcher:
             source_kind=ref.source_kind,
             max_bytes=max_bytes,
             count_toward_total=True,
+            allow_shard_cap=allow_shard_cap,
         )
 
         target_sha = expected_sha256
@@ -927,6 +944,193 @@ class HttpFetcher:
                 )
 
         return data
+
+    def _stream_jsonl_rows(
+        self,
+        ref: UpstreamRef,
+        rel_path: str,
+        *,
+        remaining: int | None,
+    ) -> Iterator[Mapping[str, Any]]:
+        """Stream JSONL rows over SSRF-validated HTTP, stopping immediately at ``remaining``."""
+        clean_path = validate_safe_relpath(rel_path)
+        upstream_path = f"{ref.subpath}/{clean_path}" if ref.subpath else clean_path
+        quoted_path = _quote_posix_path(upstream_path)
+        if ref.source_kind is SourceKind.HF_DATASET:
+            url = f"https://huggingface.co/datasets/{ref.repo}/resolve/{ref.revision}/{quoted_path}"
+        elif ref.source_kind is SourceKind.HF_SPACE:
+            url = f"https://huggingface.co/spaces/{ref.repo}/resolve/{ref.revision}/{quoted_path}"
+        else:
+            url = f"https://raw.githubusercontent.com/{ref.repo}/{ref.revision}/{quoted_path}"
+
+        current_url, initial_host = validate_fetch_url(
+            url,
+            extra_allowed_hosts=self._extra_allowed_hosts,
+            dns_resolver=self._dns_resolver,
+            secrets_to_redact=self._secrets(),
+            environ=self._environ,
+        )
+        active_token = resolve_upstream_token(
+            ref.source_kind,
+            token=self._explicit_token,
+            environ=self._environ,
+            hostname=initial_host,
+        )
+        redirects = 0
+        while True:
+            current_url, current_host = validate_fetch_url(
+                current_url,
+                extra_allowed_hosts=self._extra_allowed_hosts,
+                dns_resolver=self._dns_resolver,
+                secrets_to_redact=self._secrets(active_token),
+                environ=self._environ,
+            )
+            headers: dict[str, str] = {"Accept": "*/*"}
+            if active_token and current_host == initial_host:
+                headers["Authorization"] = f"Bearer {active_token}"
+            req_headers = with_alk_user_agent(headers)
+            try:
+                with self._client.stream(
+                    "GET", current_url, headers=req_headers, follow_redirects=False
+                ) as response:
+                    if response.status_code in _REDIRECT_STATUSES:
+                        redirects += 1
+                        if redirects > self.max_redirects:
+                            raise UpstreamImportError(
+                                ImportErrorCode.FETCH_DENIED,
+                                f"Too many redirects (>{self.max_redirects}) fetching {rel_path!r}.",
+                                "Check upstream redirect chain.",
+                                exit_code=2,
+                            )
+                        location = response.headers.get("location")
+                        if not location:
+                            raise UpstreamImportError(
+                                ImportErrorCode.FETCH_DENIED,
+                                "Upstream redirect response missing Location header.",
+                                "Retry or inspect the upstream URL.",
+                                exit_code=2,
+                            )
+                        current_url = urljoin(current_url, location.strip())
+                        continue
+                    if response.status_code in (401, 403):
+                        raise UpstreamImportError(
+                            ImportErrorCode.TOKEN_REQUIRED,
+                            self._redact(
+                                f"Upstream authentication required (HTTP {response.status_code}) for {current_host}.",
+                                active_token=active_token,
+                            ),
+                            "Export HF_TOKEN or GITHUB_TOKEN and retry.",
+                            exit_code=2,
+                        )
+                    if response.status_code in (404, 410):
+                        raise UpstreamImportError(
+                            ImportErrorCode.UPSTREAM_GONE,
+                            f"Upstream resource not found (HTTP {response.status_code}) on {current_host}.",
+                            "Verify repo and commit SHA.",
+                            exit_code=2,
+                        )
+                    if response.status_code >= 400:
+                        raise UpstreamImportError(
+                            ImportErrorCode.FETCH_DENIED,
+                            f"Upstream fetch failed with HTTP {response.status_code} on {current_host}.",
+                            "Check upstream availability.",
+                            exit_code=2,
+                        )
+                    buf = bytearray()
+                    line_no = 0
+                    yielded = 0
+                    for chunk in response.iter_bytes(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        if self._total_bytes_read + len(chunk) > self.max_total_bytes:
+                            raise UpstreamImportError(
+                                ImportErrorCode.SIZE_LIMIT,
+                                f"Cumulative download size exceeded MAX_TOTAL_BYTES ({self.max_total_bytes} bytes).",
+                                "Reduce the imported subset using '#subpath' or stay within size caps.",
+                                exit_code=2,
+                            )
+                        self._total_bytes_read += len(chunk)
+                        buf.extend(chunk)
+                        while True:
+                            nl = buf.find(b"\n")
+                            if nl < 0:
+                                break
+                            raw_line = bytes(buf[:nl])
+                            del buf[: nl + 1]
+                            line_no += 1
+                            try:
+                                stripped = raw_line.decode("utf-8").strip()
+                            except UnicodeDecodeError as exc:
+                                raise UpstreamImportError(
+                                    ImportErrorCode.FORMAT_UNRECOGNIZED,
+                                    f"Invalid UTF-8 encoding in {rel_path!r}: {exc}",
+                                    "Verify the upstream JSONL split is valid UTF-8.",
+                                    exit_code=2,
+                                ) from None
+                            if not stripped:
+                                continue
+                            try:
+                                row = json.loads(stripped)
+                            except json.JSONDecodeError as exc:
+                                raise UpstreamImportError(
+                                    ImportErrorCode.FORMAT_UNRECOGNIZED,
+                                    f"Invalid JSON on line {line_no} of {rel_path!r}: {exc}",
+                                    "Verify the upstream JSONL split format.",
+                                    exit_code=2,
+                                ) from None
+                            if not isinstance(row, Mapping):
+                                raise UpstreamImportError(
+                                    ImportErrorCode.FORMAT_UNRECOGNIZED,
+                                    f"Expected JSON object row in {rel_path!r}.",
+                                    "Verify the upstream JSONL split format.",
+                                    exit_code=2,
+                                )
+                            yield row
+                            yielded += 1
+                            if remaining is not None and yielded >= remaining:
+                                return
+                    if buf:
+                        line_no += 1
+                        try:
+                            stripped = bytes(buf).decode("utf-8").strip()
+                        except UnicodeDecodeError as exc:
+                            raise UpstreamImportError(
+                                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                                f"Invalid UTF-8 encoding in {rel_path!r}: {exc}",
+                                "Verify the upstream JSONL split is valid UTF-8.",
+                                exit_code=2,
+                            ) from None
+                        if stripped:
+                            try:
+                                row = json.loads(stripped)
+                            except json.JSONDecodeError as exc:
+                                raise UpstreamImportError(
+                                    ImportErrorCode.FORMAT_UNRECOGNIZED,
+                                    f"Invalid JSON on line {line_no} of {rel_path!r}: {exc}",
+                                    "Verify the upstream JSONL split format.",
+                                    exit_code=2,
+                                ) from None
+                            if not isinstance(row, Mapping):
+                                raise UpstreamImportError(
+                                    ImportErrorCode.FORMAT_UNRECOGNIZED,
+                                    f"Expected JSON object row in {rel_path!r}.",
+                                    "Verify the upstream JSONL split format.",
+                                    exit_code=2,
+                                )
+                            yield row
+                    return
+            except UpstreamImportError:
+                raise
+            except httpx.HTTPError as exc:
+                raise UpstreamImportError(
+                    ImportErrorCode.FETCH_DENIED,
+                    self._redact(
+                        f"Network error fetching {current_host}: {exc}",
+                        active_token=active_token,
+                    ),
+                    "Check network connectivity and retry.",
+                    exit_code=2,
+                ) from None
 
     def _select_split_files(
         self,
@@ -980,43 +1184,26 @@ class HttpFetcher:
 
         yielded = 0
         for rel_path in split_files:
-            raw = self.read_bytes(ref, rel_path)
             lower = rel_path.lower()
             if lower.endswith((".jsonl", ".ndjson")):
-                try:
-                    decoded_text = raw.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise UpstreamImportError(
-                        ImportErrorCode.FORMAT_UNRECOGNIZED,
-                        f"Invalid UTF-8 encoding in {rel_path!r}: {exc}",
-                        "Verify the upstream JSONL split is valid UTF-8.",
-                        exit_code=2,
-                    ) from None
-                for line_no, line in enumerate(decoded_text.splitlines(), start=1):
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    try:
-                        row = json.loads(stripped)
-                    except json.JSONDecodeError as exc:
-                        raise UpstreamImportError(
-                            ImportErrorCode.FORMAT_UNRECOGNIZED,
-                            f"Invalid JSON on line {line_no} of {rel_path!r}: {exc}",
-                            "Verify the upstream JSONL split format.",
-                            exit_code=2,
-                        ) from None
-                    if not isinstance(row, Mapping):
-                        raise UpstreamImportError(
-                            ImportErrorCode.FORMAT_UNRECOGNIZED,
-                            f"Expected JSON object row in {rel_path!r}.",
-                            "Verify the upstream JSONL split format.",
-                            exit_code=2,
-                        )
+                for row in self._stream_jsonl_rows(
+                    ref,
+                    rel_path,
+                    remaining=(limit - yielded) if limit is not None else None,
+                ):
                     yield row
                     yielded += 1
                     if limit is not None and yielded >= limit:
                         return
-            elif lower.endswith(".json"):
+                continue
+            is_parquet = lower.endswith(".parquet")
+            raw = self.read_bytes(
+                ref,
+                rel_path,
+                max_bytes=self.max_total_bytes if is_parquet else self.max_file_bytes,
+                allow_shard_cap=is_parquet,
+            )
+            if lower.endswith(".json"):
                 try:
                     parsed = json.loads(raw.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1276,7 +1463,7 @@ def probe_upstream(
                     ):
                         card_license = spdx_id.strip()
 
-        files = active_fetcher.list_files(ref)
+        files = active_fetcher.list_files_sample(ref, max_items=500)
         file_paths = tuple(path for path, _size in files)
 
         if not columns:

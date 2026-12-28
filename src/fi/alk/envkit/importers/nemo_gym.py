@@ -974,13 +974,13 @@ class Tasks(TaskSource):
 
     def __init__(self) -> None:
         root = _find_package_root()
-        public_path = root / "data" / "tasks.json"
+        train_path = Path(__file__).resolve().with_name("train_tasks.json")
         test_path = Path(__file__).resolve().with_name("test_tasks.json")
         answers_path = root / "held" / "answers.json"
 
         public_payload = (
-            json.loads(public_path.read_text(encoding="utf-8"))
-            if public_path.is_file()
+            json.loads(train_path.read_text(encoding="utf-8"))
+            if train_path.is_file()
             else {"train": []}
         )
         held_tasks_payload = (
@@ -1156,7 +1156,7 @@ def _render_alk_env_toml(
         f"domain = {_toml_str(domain.value)}",
         f"modalities = [{mod_list}]",
         f"withheld = [{withheld_list}]",
-        'answer_exposure = "withheld"',
+        'answer_exposure = "public_upstream"',
         "",
         "[license]",
         'package = "Apache-2.0"',
@@ -1464,8 +1464,8 @@ class NemoGymImporter:
             encoding="utf-8",
         )
 
-        # Public train tasks ONLY in data/tasks.json (zero test keys, zero withheld fields).
-        (dest_path / "data" / "tasks.json").write_text(
+        # Train tasks under tasks entrypoint package (excluded from environment.tar.gz).
+        (tasks_pkg / "train_tasks.json").write_text(
             json.dumps(
                 {"train": sanitize_json_value(public_train)},
                 indent=2,
