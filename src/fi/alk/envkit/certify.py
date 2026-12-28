@@ -2414,6 +2414,27 @@ def _license_release_metadata(
     return meta
 
 
+def _write_provision(suite_dir: Path, scenarios: Sequence[Mapping[str, str]]) -> None:
+    """Write one persona per suite scenario; the Platform runs a suite from its provision.json."""
+    personas = []
+    for entry in scenarios:
+        doc = json.loads(
+            (suite_dir / entry["path"] / "scenario.json").read_text(encoding="utf-8")
+        )
+        personas.append(
+            {
+                "scenario_key": entry["key"],
+                "name": entry["key"],
+                "situation": str(doc.get("prompt") or doc.get("instruction") or ""),
+            }
+        )
+    (suite_dir / PROVISION).write_text(
+        json.dumps({"personas": personas}, indent=2, sort_keys=True, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+
+
 def _seal_python_wheel_environment(
     *,
     manifest: EnvPackageManifest,
@@ -2605,6 +2626,7 @@ def _seal_python_wheel_releases(
         shutil.copyfile(decision.source_path, dest)
 
     (suite_dir / SPLITS).write_bytes(dump_splits(suite_splits_map))
+    _write_provision(suite_dir, suite_scenarios)
 
     full_proof_scenarios = {
         item.task.id: {
@@ -2620,6 +2642,7 @@ def _seal_python_wheel_releases(
         "world_runtime": ENV_PACKAGE_WORLD_RUNTIME,
         "parity_proof": {
             "engine": ENV_PACKAGE_PROOF_ENGINE,
+            "fixture_digest": staged.package_digest,
             "parity_matched": True,
             "known_failure_matched": True,
             "checked_tasks": sample.checked,
@@ -2710,6 +2733,7 @@ def _seal_python_wheel_releases(
             pub_splits_map[task.id] = TRAIN
 
         (public_suite_dir / SPLITS).write_bytes(dump_splits(pub_splits_map))
+        _write_provision(public_suite_dir, pub_scenarios)
 
         pub_proof_scenarios = {
             task.id: {
@@ -2726,6 +2750,7 @@ def _seal_python_wheel_releases(
             "world_runtime": ENV_PACKAGE_WORLD_RUNTIME,
             "parity_proof": {
                 "engine": ENV_PACKAGE_PROOF_ENGINE,
+                "fixture_digest": staged.package_digest,
                 "parity_matched": True,
                 "known_failure_matched": True,
                 "checked_tasks": len(pub_proof_scenarios),
@@ -5992,6 +6017,7 @@ def _seal_harbor_releases(
         encoding="utf-8",
     )
     (suite_dir / SPLITS).write_bytes(dump_splits(suite_splits_map))
+    _write_provision(suite_dir, suite_scenarios)
 
     outcome_by_id = {item.spec.task_id: item for item in outcomes}
     full_proof_scenarios = {
@@ -6008,6 +6034,7 @@ def _seal_harbor_releases(
         "world_runtime": WORLD_RUNTIME_HARBOR_BUNDLE,
         "parity_proof": {
             "engine": ENV_PACKAGE_PROOF_ENGINE,
+            "fixture_digest": staged.package_digest,
             "parity_matched": True,
             "known_failure_matched": True,
             "checked_tasks": sample.checked,
@@ -6095,6 +6122,7 @@ def _seal_harbor_releases(
             encoding="utf-8",
         )
         (public_suite_dir / SPLITS).write_bytes(dump_splits(pub_splits_map))
+        _write_provision(public_suite_dir, pub_scenarios)
         if "NOTICE" in env_world_files:
             (public_suite_dir / "NOTICE").write_bytes(env_world_files["NOTICE"])
 
@@ -6113,6 +6141,7 @@ def _seal_harbor_releases(
             "world_runtime": WORLD_RUNTIME_HARBOR_BUNDLE,
             "parity_proof": {
                 "engine": ENV_PACKAGE_PROOF_ENGINE,
+                "fixture_digest": staged.package_digest,
                 "parity_matched": True,
                 "known_failure_matched": True,
                 "checked_tasks": len(pub_proof_scenarios),

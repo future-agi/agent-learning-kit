@@ -782,6 +782,13 @@ def test_certify_python_wheel_happy_path_and_artifacts(tmp_path: Path) -> None:
     assert proofs["parity_proof"]["engine"] == ENV_PACKAGE_PROOF_ENGINE
     assert proofs["parity_proof"]["parity_matched"] is True
     assert proofs["parity_proof"]["known_failure_matched"] is True
+    # Platform's env_package_contrast check requires a sha256 fixture_digest bound to the package.
+    assert proofs["parity_proof"]["fixture_digest"] == cert["package"]["digest"]
+    # Platform requires one persona per scenario, in suite order.
+    provision = json.loads((out_dir / "suite" / "provision.json").read_text())
+    assert [persona["scenario_key"] for persona in provision["personas"]] == [
+        entry["key"] for entry in suite_manifest["scenarios"]
+    ]
 
     # Verify public suite uses derived_from (not parent) and has zero withheld files/held-out keys.
     pub_manifest = json.loads((out_dir / "public_suite" / SUITE_MANIFEST).read_text())
