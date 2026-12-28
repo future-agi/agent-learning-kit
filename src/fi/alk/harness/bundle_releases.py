@@ -138,7 +138,7 @@ class _Release:
 
 def _world_clock(world: Any) -> str:
     """What the world's clock table reads; only asked of a world that keeps one."""
-    rows = world.store.query("SELECT * FROM clock LIMIT 1")
+    rows = world.store.records("clock")  # the store's own reader: a document store refuses a SELECT
     return str((rows[0] if rows else {}).get("now") or "").strip()
 
 

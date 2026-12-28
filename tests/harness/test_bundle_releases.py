@@ -42,6 +42,7 @@ from fi.alk.harness.releases import (
 )
 from fi.alk.harness.suite_splits import split_suite
 from fi.alk.harness.terminal_verdict import Status, reward_for
+from fi.alk.harness.world.stores import Held, StoreError
 
 ENV = "retail"
 # Three steps; its one sub-goal is verifier "both": the check decides failure, the judge a pass.
@@ -1089,11 +1090,11 @@ def test_a_release_without_a_brief_or_a_clock_serves_none(tmp_path):
     """Every release sealed before the brief was, and every environment `Served` holds that is not a sealed bundle
     (a built one has no `agent_brief` at all), serves "" and never fails."""
     class _Clocked:
-        def query(self, sql, params=()):
-            return [{"now": "2026-10-15T12:00:00Z"}]
+        def records(self, collection):
+            return [{"now": "2026-10-15T12:00:00Z"}] if collection == "clock" else []
 
     class _Stopped:
-        def query(self, sql, params=()):
+        def records(self, collection):
             return []
 
     assert _world_clock(SimpleNamespace(store=_Clocked())) == "2026-10-15T12:00:00Z"
@@ -1126,3 +1127,19 @@ def test_sealing_refuses_a_brief_over_its_limit(tmp_path):
     with pytest.raises(ReleaseError) as bad:
         designed.build_environment(here, tmp_path / "out")
     assert bad.value.code == "environment_agent_brief_invalid"
+
+
+def test_the_clock_is_read_from_a_store_that_takes_no_sql():
+    """A store with no query language refuses a SELECT, so the clock is read with the store's own `records`."""
+
+    class _Documents(Held):
+        engine = "documents"
+
+        def state(self):
+            return {"clock": [{"now": "2026-10-15T12:00:00Z"}]}
+
+    world = SimpleNamespace(store=_Documents())
+    with pytest.raises(StoreError):
+        world.store.query("SELECT * FROM clock LIMIT 1")
+    assert _world_clock(world) == "2026-10-15T12:00:00Z"
+    assert "clock reads 2026-10-15T12:00:00Z" in _brief_with_clock("Be kind.", _world_clock(world))
