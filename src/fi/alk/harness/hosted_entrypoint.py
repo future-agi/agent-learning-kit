@@ -3289,6 +3289,31 @@ async def run_job(
                 ),
             )
 
+        from .solvability import (
+            SolvabilityCoverageError,
+            verify_solvability_coverage,
+        )
+
+        require_solvability = bool(
+            (job.metadata or {}).get("require_solvability_coverage") is True
+            or os.environ.get("ALK_REQUIRE_SOLVABILITY_COVERAGE") == "1"
+        )
+        try:
+            await asyncio.to_thread(
+                verify_solvability_coverage,
+                work_directory,
+                bundle_dir,
+                job,
+                require_present=require_solvability,
+            )
+        except SolvabilityCoverageError as exc:
+            return await _fail(
+                domain=exc.domain,
+                fail_stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                code=exc.code,
+                message=exc.message,
+            )
+
         # 2. Preflight -- BEFORE any provision (§2e). `parallelism` is the RAW requested value
         # (never clamped), so an out-of-1..8 W fails HERE with `parallelism_out_of_range`, per
         # §2e.7, rather than being silently laundered into a valid one.

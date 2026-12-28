@@ -165,7 +165,7 @@ jobs:
       - name: Run the Node mark hook tests, failing if they skip
         shell: bash
         run: |
-          python -m pytest -q -rs tests/harness/test_simulation_mark_node.py | tee pytest.out
+          python -m pytest -q -rs tests/harness/test_simulation_mark_node.py tests/harness/test_tool_trace_node.py | tee pytest.out
           ! grep -q "skipped" pytest.out
 
   python-3-12-3:

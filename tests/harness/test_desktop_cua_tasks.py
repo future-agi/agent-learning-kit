@@ -481,3 +481,129 @@ def test_p2_2_desktop_cua_tool_specs_include_get_screen_size_and_terminate_block
     finally:
         ds.close()
 
+
+def test_desktop_reset_failure_marks_reset_failed_and_clears_terminated(
+    tmp_path: Path,
+) -> None:
+    """A mid-reset exception clears _terminated and latches _reset_failed until a clean reset()."""
+    ds = DesktopSession(
+        tmp_path / "desk_reset_fail",
+        width=1024,
+        height=768,
+        start_browser=False,
+        app=None,
+    )
+    try:
+        ds.execute_action({"action": "terminate", "status": "success"})
+        assert ds.terminated is True
+
+        def _boom() -> None:
+            raise RuntimeError("terminal boom")
+
+        ds._launch_workspace_terminal = _boom  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="terminal boom"):
+            ds.reset()
+
+        assert ds.terminated is False
+        assert ds.terminate_status is None
+        assert ds.reset_failed is not None and "terminal boom" in ds.reset_failed
+
+        # Subsequent execute_action and screenshot fail loud with desktop_reset_failed (never stale terminated).
+        with pytest.raises(RuntimeError, match="desktop_reset_failed"):
+            ds.execute_action({"action": "get_screen_size"})
+        with pytest.raises(RuntimeError, match="desktop_reset_failed"):
+            ds.screenshot()
+
+        # restore_surface_state does NOT relaunch terminal/app, so it must NOT clear _reset_failed.
+        ds.restore_surface_state({"workspace_files": {}})
+        assert ds.reset_failed is not None
+
+        # A subsequent clean reset() clears _reset_failed and restores actionability.
+        ds._launch_workspace_terminal = lambda: None  # type: ignore[method-assign]
+        ds.reset()
+        assert ds.reset_failed is None
+        assert ds.terminated is False
+        res = ds.execute_action({"action": "get_screen_size"})
+        assert res["ok"] is True
+    finally:
+        ds.close()
+
+
+def test_desktop_allow_post_terminate_harness_only_preserves_agent_block(
+    tmp_path: Path,
+) -> None:
+    """allow_post_terminate=True is honored ONLY for non-AGENT callers; AGENT and default stay blocked."""
+    from fi.alk.harness.world_door import AGENT
+
+    ds = DesktopSession(tmp_path / "desk_post_term", width=1024, height=768, start_browser=False)
+    try:
+        ds.execute_action({"action": "terminate", "status": "success"})
+        assert ds.terminated is True
+
+        # Default (allow_post_terminate=False) stays blocked.
+        with pytest.raises(ValueError, match="terminated"):
+            ds.execute_action({"action": "get_screen_size"})
+
+        # AGENT caller can NEVER bypass even with allow_post_terminate=True.
+        with pytest.raises(ValueError, match="terminated"):
+            ds.execute_action(
+                {"action": "get_screen_size"},
+                actor=AGENT,
+                allow_post_terminate=True,
+            )
+
+        # Harness caller with explicit allow_post_terminate=True succeeds.
+        res = ds.execute_action(
+            {"action": "get_screen_size"},
+            actor="harness",
+            allow_post_terminate=True,
+        )
+        assert res["ok"] is True
+        assert res["width"] == 1024
+        assert res["height"] == 768
+    finally:
+        ds.close()
+
+
+def test_capture_document_svg_triggers_save_even_after_desktop_terminate(
+    tmp_path: Path,
+) -> None:
+    """Terminated desktop episodes still receive harness Escape + Ctrl+S auto-save before SVG grading."""
+    from fi.alk.harness.surface_artifacts import capture_document
+
+    ds = DesktopSession(tmp_path / "desk_svg_term", width=1024, height=768, start_browser=False)
+    ds.workspace_dir.mkdir(parents=True, exist_ok=True)
+    svg_path = ds.workspace_dir / "design.svg"
+    sent_keys: list[str] = []
+
+    def _fake_xdotool(*args: str, timeout: float = 5.0) -> str:
+        del timeout
+        sent_keys.append(" ".join(args))
+        if "Control_L+s" in args:
+            svg_path.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
+                '<rect x="10" y="10" width="80" height="80" fill="#22c55e"/></svg>',
+                encoding="utf-8",
+            )
+        return ""
+
+    ds._xdotool = _fake_xdotool  # type: ignore[method-assign]
+    ds.app_exit_status = lambda: None  # type: ignore[method-assign]
+    try:
+        ds.execute_action({"action": "terminate", "status": "success"})
+        assert ds.terminated is True
+
+        arts = capture_document(
+            {"kind": "svg_file", "path": "design.svg", "save_wait_seconds": 0.5},
+            world=None,
+            browser=None,
+            desktop=ds,
+            output=tmp_path / "svg_out",
+        )
+        assert not arts.problem
+        assert arts.document is not None
+        assert any("Escape" in cmd for cmd in sent_keys)
+        assert any("Control_L+s" in cmd for cmd in sent_keys)
+    finally:
+        ds.close()
+

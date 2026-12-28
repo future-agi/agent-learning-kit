@@ -636,6 +636,7 @@ async def probe_chat_workflow(
     from .chat_call_runner import HostedChatCallRunner, _scenario_document, chat_conversation_timeout, handler_child_for
     from .handler_child import HandlerChannel
     from .hosted_scheduler import CallAborted
+    from .process_diagnostics import filter_harness_diagnostic_redactions
 
     # Each reply keeps the agent's own deadline (the runner applies it); the conversation gets one per turn.
     try:
@@ -644,7 +645,7 @@ async def probe_chat_workflow(
         turns = _DEFAULT_TURNS
     timeout = chat_conversation_timeout(job, timeout, turns)
     redactions = {
-        **(secret_values or {}),
+        **(filter_harness_diagnostic_redactions(secret_values, target_only=True) or {}),
         **(redaction_values or {}),
         **getattr(runtime, "_local_auth_values", {}),
     }

@@ -88,6 +88,7 @@ from .chat_call_runner import (
     tool_world,
 )
 from .contract import AgentContract
+from .cua_rl_lane import load_surface_reference_png
 from .episode_customer import CustomerTimeout
 from .episode_driver import Episode, PublicTool, default_step_limit
 from .handler_child import HandlerChannel, HandlerChild
@@ -163,42 +164,18 @@ def _load_surface_reference_png(
         if isinstance(st, Mapping)
         else getattr(st, "reference_image", None)
     )
-    if not isinstance(raw_name, str):
-        return None
-    cleaned = raw_name.strip()
-    if (
-        not cleaned
-        or cleaned in (".", "..")
-        or any(ch in cleaned for ch in ("/", "\\", "\0"))
-    ):
-        return None
-    candidate_keys = [
-        k
-        for k in (
-            task_key,
-            getattr(compiled, "source_scenario_key", None),
-            getattr(compiled, "scenario_key", None),
-        )
-        if isinstance(k, str) and k.strip()
-    ]
-    roots = (simulator_root / BUNDLE / "scenarios", simulator_root / "scenarios")
-    for base in roots:
-        if not base.is_dir():
-            continue
-        for key in candidate_keys:
-            folder = (base / key).resolve()
-            try:
-                folder.relative_to(base.resolve())
-            except ValueError:
-                continue
-            target = (folder / cleaned).resolve()
-            try:
-                target.relative_to(folder)
-            except ValueError:
-                continue
-            if target.is_file():
-                return target.read_bytes()
-    return None
+    candidate_keys = (
+        task_key,
+        getattr(compiled, "source_scenario_key", None),
+        getattr(compiled, "scenario_key", None),
+    )
+    return load_surface_reference_png(
+        (simulator_root / BUNDLE / "scenarios", simulator_root / "scenarios"),
+        raw_name,
+        candidate_keys,
+        max_bytes=None,
+        fail_open=False,
+    )
 
 
 class _TurnRefused(Exception):

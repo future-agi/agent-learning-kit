@@ -223,3 +223,29 @@ def test_surface_executor_observe_browser_and_desktop() -> None:
     assert d_obs["a11y_tree"] == [{"role": "window", "name": "Files"}]
     assert d_obs["viewport"] == {"width": 1440, "height": 900}
     assert desktop.actions == [({"action": "screenshot"}, AGENT)]
+
+
+def test_surface_executor_observe_uses_readonly_screenshot_when_desktop_terminated(
+    tmp_path: Any,
+) -> None:
+    from fi.alk.harness.desktop_door import DesktopSession
+
+    ds = DesktopSession(tmp_path / "desk_obs_term", width=1280, height=720, start_browser=False)
+    ds.screenshot = lambda: _PNG_1X1  # type: ignore[method-assign]
+    try:
+        executor = SurfaceExecutor(desktop=ds)
+        term = executor.run_agent_action("desktop_terminate", {"status": "success"})
+        assert term["terminated"] is True
+        assert len(ds.actions()) == 1
+
+        # Read-only observe succeeds via desktop.screenshot() without logging an AGENT screenshot row.
+        obs = executor.observe(a11y_nodes=0)
+        assert obs["screenshot_png"] == _PNG_1X1
+        assert obs["viewport"] == {"width": 1280, "height": 720}
+        assert len(ds.actions()) == 1
+
+        # Subsequent agent actions remain strictly blocked.
+        with pytest.raises(ValueError, match="terminated"):
+            executor.run_agent_action("desktop_get_screen_size", {})
+    finally:
+        ds.close()

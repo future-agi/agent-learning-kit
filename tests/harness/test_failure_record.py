@@ -296,3 +296,82 @@ def test_untyped_failure_records_nearest_diagnostic_code_or_cause(tmp_path):
         "agent",
         "chat_target_timeout",
     )
+
+
+def test_source_invariant_review_empty_diagnostic_and_failure_domain(tmp_path):
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import FailureDomain, HarnessFailure, HarnessStage
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="source_data_invariants",
+        code="source_invariant_review_empty",
+        message="Source data invariant review declared no executable check, so nothing was certified",
+    )
+    assert diagnostic.code == "source_invariant_review_empty"
+    assert diagnostic.domain is FailureDomain.INFRASTRUCTURE
+    assert diagnostic.retryable is False
+
+    failure = HarnessFailure(
+        domain=FailureDomain.INFRASTRUCTURE,
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        code="source_invariant_review_empty",
+        message=diagnostic.redacted_message,
+        retryable=False,
+    )
+    exc = RuntimeValidationError(
+        "environment",
+        diagnostic.redacted_message,
+        diagnostics=(diagnostic,),
+        failure=failure,
+    )
+    body = _written(tmp_path, "environment", exc)
+    assert body["domain"] == "harness"
+    assert body["code"] == "source_invariant_review_empty"
+
+
+def test_scenarios_ready_broken_carried_failure_records_harness_domain(tmp_path):
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import FailureDomain, HarnessFailure, HarnessStage
+
+    detail = "emergency-red-flag: ready: ReceiptFailure(domain='simulator', code='ready_broken')"
+    diag = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_SCENARIOS,
+        component="runtime_validation",
+        code="ready_condition_invalid",
+        message=detail,
+    )
+    failure = HarnessFailure(
+        domain=FailureDomain.SIMULATOR,
+        stage=HarnessStage.VALIDATING_SCENARIOS,
+        code="ready_broken",
+        message=detail,
+        retryable=False,
+        details={"scenario_keys": ["s1", "s2"], "phase": "ready"},
+    )
+    exc = RuntimeValidationError("scenarios", detail, diagnostics=(diag,), failure=failure)
+    body = _written(tmp_path, "scenarios", exc)
+    assert body["domain"] == "harness"
+    assert body["code"] == "ready_broken"
+    assert body["stage"] == "validating_scenarios"
+    assert body["phase"] == "scenarios"
+
+
+def test_scenarios_untyped_failure_records_harness_domain(tmp_path):
+    exc = RuntimeValidationError("scenarios", "untyped scenario phase failure", failure=None)
+    body = _written(tmp_path, "scenarios", exc)
+    assert body["domain"] == "harness"
+    assert body["phase"] == "scenarios"
+
+
+def test_scenarios_wrapping_agent_process_runtime_error_preserves_agent_domain(tmp_path):
+    """A ProcessRuntimeError on the agent process during reset in phase='scenarios' must stay domain='agent'."""
+    inner = ProcessRuntimeError("spawn", "spawn_failed", "agent crashed on reset", process="agent")
+    try:
+        raise RuntimeValidationError("scenarios", "reset failed") from inner
+    except RuntimeValidationError as exc:
+        body = _written(tmp_path, "scenarios", exc)
+    assert body["domain"] == "agent"
+    assert body["code"] == "spawn_failed"
+    assert body["process"] == "agent"
+    assert body["phase"] == "scenarios"
