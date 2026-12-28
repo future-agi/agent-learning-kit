@@ -3501,6 +3501,10 @@ class _ServedReleases:
         handles = served.task_handles(environment, split)
         return [{"key": split, "labels": {}, "start": 0, "count": len(handles)}]
 
+    def agent_brief(self, environment: str, episode: Any = None) -> str:
+        getter = getattr(self._served(), "agent_brief", None)
+        return str(getter(environment, episode) or "") if callable(getter) else ""
+
     def arm_weighted_reward(self, episode, **kwargs):
         arm = getattr(self._served(), "arm_weighted_reward", None)
         if callable(arm):
