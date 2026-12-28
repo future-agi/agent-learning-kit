@@ -769,6 +769,7 @@ def test_hook_module_imports_only_the_standard_library_and_uses_python_39_syntax
         "inspect",
         "json",
         "os",
+        "re",
         "shlex",
         "sys",
         "urllib.parse",
