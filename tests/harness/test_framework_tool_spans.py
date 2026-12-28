@@ -5669,3 +5669,102 @@ def test_another_framework_s_worker_and_control_pass_are_lent_beside_the_observe
 
     assert calls["askR1"].transferred and not calls["askR1"].delegated_to
     assert (bool(calls["sum"].parent_span_id), calls["sum"].relationship) == (True, "observed")
+
+
+def test_a_tool_span_carrying_otel_genai_events_records_arguments_and_result(tmp_path: Path) -> None:
+    _run(
+        tmp_path,
+        """
+        with span("invoke_agent assistant", **{"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": "assistant"}):
+            with span("execute_tool lookup_faq", **{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "lookup_faq"}) as s:
+                s.add_event("gen_ai.tool.message", {"role": "tool", "content": '{"topic": "return_policy"}', "id": "c1"})
+                s.add_event("gen_ai.choice", {"message": '[{"text": "Items can be returned within 30 days of purchase with a receipt."}]', "id": "c1"})
+                s.set_attribute("gen_ai.tool.status", "success")
+            with span("execute_tool list_faq_topics", **{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "list_faq_topics"}) as s:
+                s.add_event("gen_ai.tool.message", {"role": "tool", "content": '{}', "id": "c2"})
+                s.add_event("gen_ai.choice", {"message": '[{"text": "return_policy"}, {"text": "shipping_time"}]', "id": "c2"})
+                s.set_attribute("gen_ai.tool.status", "success")
+            with span("execute_tool get_limits", **{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "get_limits"}) as s:
+                s.add_event("gen_ai.tool.message", {"role": "tool", "content": '{"account": "a1"}', "id": "c3"})
+                s.add_event("gen_ai.choice", {"message": '[{"json": {"days": 30}}]', "id": "c3"})
+                s.set_attribute("gen_ai.tool.status", "success")
+            with span("execute_tool broken_tool", **{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "broken_tool"}) as s:
+                s.add_event("gen_ai.tool.message", {"role": "tool", "content": '{"x": 1}', "id": "c4"})
+                s.add_event("gen_ai.choice", {"message": '[{"text": "invalid topic"}]', "id": "c4"})
+                s.set_attribute("gen_ai.tool.status", "error")
+        """,
+    )
+    by_name = {row["name"]: row for row in _sealed(tmp_path)}
+    assert by_name["lookup_faq"]["arguments"] == {"topic": "return_policy"}
+    assert by_name["lookup_faq"]["result"] == "Items can be returned within 30 days of purchase with a receipt."
+    assert by_name["lookup_faq"]["ok"] is True
+    assert by_name["lookup_faq"]["agent"] == "assistant"
+    assert by_name["list_faq_topics"]["arguments"] == {}
+    assert by_name["list_faq_topics"]["result"] == "return_policy\nshipping_time"
+    assert by_name["get_limits"]["result"] == {"days": 30}
+    assert by_name["broken_tool"]["ok"] is False
+    assert by_name["broken_tool"]["error"] == "invalid topic"
+
+
+def test_a_tool_span_carrying_latest_otel_operation_details_records_arguments_and_result(tmp_path: Path) -> None:
+    _run(
+        tmp_path,
+        """
+        with span("execute_tool lookup_faq", **{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "lookup_faq"}) as s:
+            s.add_event(
+                "gen_ai.client.inference.operation.details",
+                {"gen_ai.input.messages": '[{"role": "tool", "parts": [{"type": "tool_call", "name": "lookup_faq", "id": "c1", "arguments": {"topic": "shipping_time"}}]}]'},
+            )
+            s.add_event(
+                "gen_ai.client.inference.operation.details",
+                {"gen_ai.output.messages": '[{"role": "tool", "parts": [{"type": "tool_call_response", "id": "c1", "response": [{"text": "3-5 business days"}]}]}]'},
+            )
+        with span(
+            "execute_tool attr_tool",
+            **{
+                "gen_ai.operation.name": "execute_tool",
+                "gen_ai.tool.name": "attr_tool",
+                "gen_ai.tool.call.arguments": '{"k": "v"}',
+                "gen_ai.tool.call.result": '[{"text": "done"}]',
+            },
+        ):
+            pass
+        """,
+    )
+    by_name = {row["name"]: row for row in _sealed(tmp_path)}
+    assert by_name["lookup_faq"]["arguments"] == {"topic": "shipping_time"}
+    assert by_name["lookup_faq"]["result"] == "3-5 business days"
+    assert by_name["attr_tool"]["arguments"] == {"k": "v"}
+    assert by_name["attr_tool"]["result"] == "done"
+
+
+def test_a_local_tool_recorded_by_both_tracer_and_genai_event_span_merges_once(tmp_path: Path) -> None:
+    _run(
+        tmp_path,
+        """
+        with span("invoke_agent assistant", **{"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": "assistant"}):
+            with span("execute_tool get_current_time", **{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "get_current_time"}) as s:
+                s.add_event("gen_ai.tool.message", {"role": "tool", "content": '{"timezone": "Europe/London"}', "id": "c1"})
+                s.add_event("gen_ai.choice", {"message": '[{"text": "Monday, 28 December 2026 18:30:16 GMT"}]', "id": "c1"})
+        """,
+    )
+    trace_file = tmp_path / "calls.jsonl"
+    with trace_file.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "name": "get_current_time",
+                    "arguments": {"timezone": "Europe/London"},
+                    "output": "Monday, 28 December 2026 18:30:16 GMT",
+                    "is_error": False,
+                    "at": time.time(),
+                }
+            )
+            + "\n"
+        )
+    rows = _sealed(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["name"] == "get_current_time"
+    assert rows[0]["arguments"] == {"timezone": "Europe/London"}
+    assert rows[0]["result"] == "Monday, 28 December 2026 18:30:16 GMT"
+    assert rows[0]["agent"] == "assistant"

@@ -1922,3 +1922,85 @@ def test_tool_trace_proxy_mcp_streamable_http_headers_and_405(monkeypatch):
     finally:
         proxy_server.shutdown()
         upstream.shutdown()
+
+
+def test_tool_trace_proxy_records_agent_tool_for_mcp_tools_call(monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib import request as url_request
+
+    from fi.alk.harness import tool_trace_proxy
+    from fi.alk.harness.world_door import HttpExecutor
+
+    seen_bodies: list[bytes] = []
+
+    class _Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            size = int(self.headers.get("content-length") or 0)
+            seen_bodies.append(self.rfile.read(size))
+            body = (
+                b'event: message\r\ndata: {"jsonrpc":"2.0","id":3,"result":'
+                b'{"content":[{"type":"text","text":"30 days"}],"isError":false}}\r\n\r\n'
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    log = MemoryLog()
+    door = WorldDoor(HttpExecutor(f"http://127.0.0.1:{upstream.server_port}"), log, DictRoster({}))
+    monkeypatch.setattr(tool_trace_proxy, "_door", lambda: door)
+    monkeypatch.setattr(tool_trace_proxy, "_channels_given", lambda: False)
+    proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), tool_trace_proxy.Handler)
+    threading.Thread(target=proxy_server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{proxy_server.server_port}"
+    try:
+        init_payload = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+        call_payload = (
+            b'{"jsonrpc":"2.0","id":3,"method":"tools/call",'
+            b'"params":{"name":"lookup_faq","arguments":{"topic":"return_policy"}}}'
+        )
+        for payload in (init_payload, call_payload):
+            req = url_request.Request(
+                f"{base}/mcp",
+                data=payload,
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            )
+            with url_request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200
+        assert seen_bodies == [init_payload, call_payload]
+        rows = log.rows()
+        assert len(rows) == 2
+        assert rows[0]["agent_tool"] is None
+        assert rows[1]["name"] == "mcp"
+        assert rows[1]["action"] == "mcp"
+        assert rows[1]["agent_tool"] == "lookup_faq"
+    finally:
+        proxy_server.shutdown()
+        upstream.shutdown()
+
+
+def test_tool_trace_proxy_extracts_mcp_tool_name_only_for_jsonrpc_tools_call():
+    from fi.alk.harness import tool_trace_proxy
+
+    assert (
+        tool_trace_proxy._mcp_tool_name(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "lookup_faq", "arguments": {"topic": "return_policy"}},
+            }
+        )
+        == "lookup_faq"
+    )
+    assert tool_trace_proxy._mcp_tool_name({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) == ""
+    assert tool_trace_proxy._mcp_tool_name({"method": "tools/call", "params": {"name": "lookup_faq"}}) == ""
+    assert tool_trace_proxy._mcp_tool_name({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "   "}}) == ""

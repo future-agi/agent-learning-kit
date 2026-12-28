@@ -1978,6 +1978,120 @@ def _action_log_rows(
     return logged_rows(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
 
 
+def _extract_mcp_jsonrpc_response(
+    raw_result: Any, request_id: Any = None
+) -> dict[str, Any] | None:
+    """Parse an MCP JSON-RPC 2.0 response from a direct dict, JSON string, or SSE (`text/event-stream`) payload."""
+    if isinstance(raw_result, dict):
+        return raw_result if raw_result.get("jsonrpc") == "2.0" else None
+    if not isinstance(raw_result, str) or not raw_result.strip():
+        return None
+    stripped = raw_result.strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0":
+            return parsed
+    candidates: list[dict[str, Any]] = []
+    data_lines: list[str] = []
+
+    def _flush() -> None:
+        if not data_lines:
+            return
+        payload = "\n".join(data_lines)
+        data_lines.clear()
+        try:
+            parsed_event = json.loads(payload)
+        except (ValueError, RecursionError):
+            return
+        if (
+            isinstance(parsed_event, dict)
+            and parsed_event.get("jsonrpc") == "2.0"
+            and ("result" in parsed_event or "error" in parsed_event)
+        ):
+            candidates.append(parsed_event)
+
+    for line in raw_result.splitlines():
+        if not line.strip():
+            _flush()
+        elif line.startswith("data:"):
+            value = line[5:]
+            if value.startswith(" "):
+                value = value[1:]
+            data_lines.append(value)
+    _flush()
+    if not candidates:
+        return None
+    if request_id is not None:
+        for candidate in reversed(candidates):
+            if candidate.get("id") == request_id:
+                return candidate
+    return candidates[-1]
+
+
+def _unwrap_mcp_tool_trace_record(
+    name: str,
+    arguments: dict[str, Any],
+    raw_result: Any,
+    ok: bool,
+    error: str,
+    refused: bool,
+) -> tuple[str, dict[str, Any], Any, bool, str, bool]:
+    """Unwrap a proxied MCP JSON-RPC `tools/call` row into the tool's own name, arguments, and result."""
+    if (
+        arguments.get("jsonrpc") != "2.0"
+        or arguments.get("method") != "tools/call"
+        or not isinstance(arguments.get("params"), dict)
+    ):
+        return name, arguments, _structured(raw_result), ok, error, refused
+    params = arguments["params"]
+    mcp_name = params.get("name")
+    if not isinstance(mcp_name, str) or not mcp_name.strip():
+        return name, arguments, _structured(raw_result), ok, error, refused
+    raw_args = params.get("arguments")
+    tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+    tool_name = mcp_name.strip()
+    if not ok:
+        return tool_name, tool_args, _structured(raw_result), ok, error, refused
+    rpc = _extract_mcp_jsonrpc_response(raw_result, request_id=arguments.get("id"))
+    if rpc is None:
+        return tool_name, tool_args, _structured(raw_result), ok, error, refused
+    if rpc.get("error") is not None:
+        rpc_error = rpc["error"]
+        message = (
+            rpc_error.get("message")
+            if isinstance(rpc_error, dict) and isinstance(rpc_error.get("message"), str)
+            else json.dumps(rpc_error, default=str)
+        )
+        return tool_name, tool_args, None, False, _truncate(str(message)), True
+    mcp_result = rpc.get("result")
+    if not isinstance(mcp_result, dict):
+        return tool_name, tool_args, _structured(mcp_result), ok, error, refused
+    content = mcp_result.get("content")
+    texts = (
+        [
+            item["text"]
+            for item in content
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+        if isinstance(content, list)
+        else []
+    )
+    text = "\n".join(texts)
+    if texts:
+        value = _structured(text)
+    elif mcp_result.get("structuredContent") is not None:
+        value = _structured(mcp_result["structuredContent"])
+    else:
+        value = _structured(mcp_result)
+    if mcp_result.get("isError") is True:
+        err_text = text or (str(value) if value is not None else "MCP tool error")
+        return tool_name, tool_args, value, False, _truncate(err_text), True
+    return tool_name, tool_args, value, ok, error, refused
+
+
 def collect_tool_trace_calls(
     runtime: EnvironmentRuntime,
     *,
@@ -2039,13 +2153,15 @@ def collect_tool_trace_calls(
         if not isinstance(arguments, dict):
             arguments = {}
         ok = logged_ok(record.get("ok", True))
-        result = _structured(record.get("result"))
         error = _truncate(str(record.get("error") or ""))
         raw_at = record.get("at")
         at = float(raw_at) if isinstance(raw_at, (int, float)) else 0.0
         # The door says what happened; a row from before it did reads any failure as a refusal.
         outcome = record.get("outcome")
         refused = outcome == "refused" if outcome else not ok
+        name, arguments, result, ok, error, refused = _unwrap_mcp_tool_trace_record(
+            name, arguments, record.get("result"), ok, error, refused
+        )
         row_call_id = _clean_call_execution_id(record.get("call_execution_id")) or active_call_id or ""
         calls.append(
             Call(
