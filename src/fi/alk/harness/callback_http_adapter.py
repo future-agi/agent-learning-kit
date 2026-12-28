@@ -50,6 +50,8 @@ _MESSAGES_PARAMS = ("messages", "history", "conversation")
 _THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
 _METADATA_PARAMS = ("metadata",)
 _MEDIA_PATH_PARAMS = ("media_path",)
+_MEDIA_PATHS_PARAMS = ("media_paths",)
+_MEDIA_PDF_PATH_PARAMS = ("media_pdf_path", "pdf_path")
 _MEDIA_PARAMS = ("media",)
 _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
 _MEDIA_INPUT_MODES = frozenset(("content_parts", "file_path", "both", "cli_arg"))
@@ -769,6 +771,64 @@ def _extract_media_entries(
     return entries
 
 
+def _media_input_accepts_pdf(payload: dict[str, Any]) -> bool:
+    """Return True iff media_input config explicitly declares PDF acceptance."""
+    sources: list[Any] = []
+    env_json = (os.environ.get("ALK_MEDIA_INPUT_JSON") or "").strip()
+    if env_json:
+        try:
+            sources.append(json.loads(env_json))
+        except ValueError:
+            pass
+    raw_meta = payload.get("metadata")
+    if isinstance(raw_meta, Mapping):
+        sources.append(raw_meta.get("media_input"))
+        sources.append(raw_meta)
+    for src in sources:
+        if not isinstance(src, Mapping):
+            continue
+        if src.get("accepts_pdf") is True:
+            return True
+        for list_key in ("accepted_mimes", "accepts", "formats"):
+            vals = src.get(list_key)
+            if isinstance(vals, (list, tuple, set)):
+                lowered = {str(v).strip().lower() for v in vals}
+                if "application/pdf" in lowered or "pdf" in lowered:
+                    return True
+    return False
+
+
+def _extract_media_paths_and_pdf(
+    payload: dict[str, Any],
+    media: list[dict[str, Any]],
+) -> tuple[list[str], str]:
+    """Return validated ``(media_paths, media_pdf_path)`` for multi-page documents."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for entry in media:
+        p = entry.get("path")
+        if isinstance(p, str) and p.strip():
+            norm = _validate_media_path(p)
+            if norm and norm not in seen:
+                seen.add(norm)
+                paths.append(norm)
+    raw_meta = payload.get("metadata")
+    pdf_path = ""
+    if isinstance(raw_meta, Mapping):
+        raw_paths = raw_meta.get("media_paths")
+        if isinstance(raw_paths, (list, tuple)):
+            for rp in raw_paths:
+                if isinstance(rp, str) and rp.strip():
+                    norm = _validate_media_path(rp)
+                    if norm and norm not in seen:
+                        seen.add(norm)
+                        paths.append(norm)
+        raw_pdf = raw_meta.get("media_pdf_path")
+        if isinstance(raw_pdf, str) and raw_pdf.strip():
+            pdf_path = _validate_media_path(raw_pdf)
+    return paths, pdf_path
+
+
 def _first_media_path(media: list[dict[str, Any]]) -> str:
     for entry in media:
         path = entry.get("path")
@@ -1261,8 +1321,21 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
         else []
     )
     media = _extract_media_entries(payload, raw_message_list)
-    media_path = _first_media_path(media) if allow_file_path else ""
+    media_paths, media_pdf_path = _extract_media_paths_and_pdf(payload, media)
+    accepts_pdf = _media_input_accepts_pdf(payload)
+    default_media_path = (
+        media_pdf_path
+        if (media_pdf_path and accepts_pdf)
+        else _first_media_path(media)
+    )
+    media_path = default_media_path if allow_file_path else ""
     effective_media = media if allow_file_path else []
+    effective_media_paths = media_paths if allow_file_path else []
+    effective_pdf_path = media_pdf_path if allow_file_path else ""
+    if allow_file_path and len(effective_media_paths) > 1:
+        metadata["media_paths"] = list(effective_media_paths)
+    if allow_file_path and effective_pdf_path:
+        metadata["media_pdf_path"] = effective_pdf_path
     media_path_params: tuple[str, ...] = (
         tuple(dict.fromkeys((path_param, *_MEDIA_PATH_PARAMS)))
         if path_param
@@ -1327,6 +1400,22 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
             if param_map[name].default is inspect.Parameter.empty:
                 bound_kwargs[name] = []
                 break
+    for name in _MEDIA_PATHS_PARAMS:
+        if name in param_map and name not in bound_kwargs:
+            if allow_file_path:
+                bound_kwargs[name] = effective_media_paths
+                break
+            if param_map[name].default is inspect.Parameter.empty:
+                bound_kwargs[name] = []
+                break
+    for name in _MEDIA_PDF_PATH_PARAMS:
+        if name in param_map and name not in bound_kwargs:
+            if allow_file_path:
+                bound_kwargs[name] = effective_pdf_path
+                break
+            if param_map[name].default is inspect.Parameter.empty:
+                bound_kwargs[name] = ""
+                break
     if not matched:
         for name in _PAYLOAD_PARAMS:
             if name in param_map and name not in bound_kwargs:
@@ -1335,7 +1424,13 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
                 break
     if not matched and any(
         name in bound_kwargs
-        for name in (*media_path_params, *_MEDIA_PARAMS, *_METADATA_PARAMS)
+        for name in (
+            *media_path_params,
+            *_MEDIA_PATHS_PARAMS,
+            *_MEDIA_PDF_PATH_PARAMS,
+            *_MEDIA_PARAMS,
+            *_METADATA_PARAMS,
+        )
     ):
         required_unmatched = [
             p
@@ -1389,6 +1484,10 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
         if allow_file_path and media:
             all_kw["media"] = effective_media
             all_kw["media_path"] = media_path
+            if effective_media_paths:
+                all_kw["media_paths"] = effective_media_paths
+            if effective_pdf_path:
+                all_kw["media_pdf_path"] = effective_pdf_path
             if path_param:
                 all_kw[path_param] = media_path
         return callback(**all_kw)

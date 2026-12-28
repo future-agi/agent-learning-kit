@@ -1191,6 +1191,12 @@ class HostedChatTarget:
             media_items = self._first_turn_media.get("media")
             if isinstance(media_items, list) and media_items:
                 turn_metadata["media"] = [dict(item) for item in media_items if isinstance(item, Mapping)]
+            media_paths = self._first_turn_media.get("media_paths")
+            if isinstance(media_paths, list) and media_paths:
+                turn_metadata["media_paths"] = [str(p) for p in media_paths if isinstance(p, str) and p.strip()]
+            media_pdf_path = self._first_turn_media.get("media_pdf_path")
+            if isinstance(media_pdf_path, str) and media_pdf_path.strip():
+                turn_metadata["media_pdf_path"] = media_pdf_path.strip()
             binding_override = self._first_turn_media.get("media_input")
             if isinstance(binding_override, Mapping) and binding_override:
                 turn_metadata["media_input"] = dict(binding_override)

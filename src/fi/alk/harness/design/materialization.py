@@ -65,6 +65,7 @@ CALIBRATION_FILE = "calibration.json"
 _PRIVATE_SPEC_STAGING_FILE = "materialization_spec.private.json"
 PREVIEW_DIR = ".previews"
 MATERIALIZE_CACHE_DIR = ".materialize-cache"
+MAX_MEDIA_PAGES = 20
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CURRENCY_TOKEN_RE_SRC = (
     r"(?:"
@@ -3039,7 +3040,66 @@ def _write_single_materialized_scenario(
 
     # Write media bytes if present.
     if has_media and media_bytes is not None:
-        (scenario_dir / media_filename).write_bytes(media_bytes)
+        media_dest = scenario_dir / media_filename
+        media_dest.write_bytes(media_bytes)
+        os.chmod(media_dest, 0o644)
+
+    # Multi-page document support (Option 2): write page_1.png .. page_N.png and optional
+    # document.pdf strictly under scenarios/<key>/, capped at MAX_MEDIA_PAGES.
+    raw_media_pages = _extract_attr_or_key(result, "media_pages", None)
+    pdf_bytes = _extract_attr_or_key(result, "pdf_bytes", None)
+    if isinstance(pdf_bytes, bytearray):
+        pdf_bytes = bytes(pdf_bytes)
+    public_media_pages: list[dict[str, Any]] = []
+    written_page_files: set[str] = set()
+    if (
+        isinstance(raw_media_pages, Sequence)
+        and not isinstance(raw_media_pages, (str, bytes))
+        and len(raw_media_pages) > 1
+    ):
+        for idx, page_item in enumerate(raw_media_pages[:MAX_MEDIA_PAGES]):
+            if not isinstance(page_item, Mapping):
+                continue
+            p_bytes = page_item.get("media_bytes")
+            if isinstance(p_bytes, bytearray):
+                p_bytes = bytes(p_bytes)
+            if not isinstance(p_bytes, bytes) or not p_bytes:
+                continue
+            raw_pnum = page_item.get("page_number")
+            page_num = (
+                int(raw_pnum)
+                if isinstance(raw_pnum, int) and not isinstance(raw_pnum, bool) and raw_pnum >= 1
+                else (idx + 1)
+            )
+            p_mime = str(page_item.get("media_mime") or "image/png").strip() or "image/png"
+            p_kind = str(page_item.get("media_kind") or "image").strip().lower() or "image"
+            p_ext = ".jpg" if "jpeg" in p_mime or "jpg" in p_mime else (".webp" if "webp" in p_mime else ".png")
+            p_fname = f"page_{page_num}{p_ext}"
+            p_dest = scenario_dir / p_fname
+            p_dest.write_bytes(p_bytes)
+            os.chmod(p_dest, 0o644)
+            written_page_files.add(p_fname)
+            public_media_pages.append(
+                {
+                    "page_number": page_num,
+                    "media_artifact_id": sha256_prefixed(p_bytes),
+                    "media_path": f"{SCENARIOS}/{key}/{p_fname}",
+                    "media_mime": p_mime,
+                    "media_kind": p_kind,
+                }
+            )
+    for stale_page in scenario_dir.glob("page_*.*"):
+        if stale_page.name not in written_page_files:
+            stale_page.unlink(missing_ok=True)
+
+    pdf_rel_path = ""
+    pdf_dest = scenario_dir / "document.pdf"
+    if len(public_media_pages) > 1 and isinstance(pdf_bytes, bytes) and len(pdf_bytes) > 0:
+        pdf_dest.write_bytes(pdf_bytes)
+        os.chmod(pdf_dest, 0o644)
+        pdf_rel_path = f"{SCENARIOS}/{key}/document.pdf"
+    else:
+        pdf_dest.unlink(missing_ok=True)
 
     # Write sealed ground_truth.json in the workspace scenario dir (moved to suite private/ during seal_design).
     (scenario_dir / "ground_truth.json").write_bytes(gt_bytes)
@@ -3100,6 +3160,10 @@ def _write_single_materialized_scenario(
     sample_rate = _extract_attr_or_key(result, "sample_rate", None)
     if sample_rate is not None:
         public_metadata["sample_rate"] = sample_rate
+    if len(public_media_pages) > 1:
+        public_metadata["page_count"] = len(public_media_pages)
+    if pdf_rel_path:
+        public_metadata["pdf_path"] = pdf_rel_path
     public_metadata["prompt_source"] = (
         "builder" if str(prompt_source or "").strip().lower() == "builder" else "default"
     )
@@ -3175,6 +3239,8 @@ def _write_single_materialized_scenario(
         "quality": public_quality,
         "metadata": public_metadata,
     }
+    if len(public_media_pages) > 1:
+        scenario_doc["media_pages"] = public_media_pages
     _atomic_write_json(scenario_dir / "scenario.json", scenario_doc)
 
     # Refresh scenarios.json index.
@@ -3197,6 +3263,11 @@ def _write_single_materialized_scenario(
         "ground_truth_digest": ground_truth_digest,
         "sub_goals": list(sub_goal_names),
     }
+    if len(public_media_pages) > 1:
+        summary["media_pages"] = public_media_pages
+        summary["page_count"] = len(public_media_pages)
+    if pdf_rel_path:
+        summary["pdf_path"] = pdf_rel_path
     if occluded_fields:
         summary["occluded_fields"] = occluded_fields
     return summary
@@ -4224,6 +4295,53 @@ def _verify_relative_media_path(suite_root: Path, media_path: str, expected_key:
     return target
 
 
+def _verify_media_pages_and_pdf(
+    suite_root: Path,
+    doc: Mapping[str, Any],
+    expected_key: str,
+    *,
+    error_prefix: str = "design",
+) -> None:
+    """Validate optional ``media_pages[]`` and ``metadata.pdf_path`` confinement and digests."""
+    raw_pages = doc.get("media_pages")
+    if raw_pages is not None:
+        if not isinstance(raw_pages, list):
+            raise ReleaseError(
+                f"{error_prefix}_media_invalid",
+                f"{expected_key}: media_pages must be a list",
+            )
+        if len(raw_pages) > MAX_MEDIA_PAGES:
+            raise ReleaseError(
+                f"{error_prefix}_media_invalid",
+                f"{expected_key}: media_pages exceeds maximum of {MAX_MEDIA_PAGES} pages",
+            )
+        for idx, page in enumerate(raw_pages):
+            if not isinstance(page, Mapping):
+                raise ReleaseError(
+                    f"{error_prefix}_media_invalid",
+                    f"{expected_key}: media_pages[{idx}] must be an object",
+                )
+            p_path = str(page.get("media_path") or "").strip()
+            p_aid = str(page.get("media_artifact_id") or "").strip()
+            if not p_path or not p_aid:
+                raise ReleaseError(
+                    f"{error_prefix}_media_invalid",
+                    f"{expected_key}: media_pages[{idx}] requires media_path and media_artifact_id",
+                )
+            p_file = _verify_relative_media_path(suite_root, p_path, expected_key)
+            actual_p_digest = sha256_prefixed(p_file.read_bytes())
+            if actual_p_digest != p_aid:
+                raise ReleaseError(
+                    f"{error_prefix}_media_digest_mismatch",
+                    f"{expected_key}: media_pages[{idx}] SHA-256 mismatch: expected {p_aid}, got {actual_p_digest}",
+                )
+
+    meta = doc.get("metadata") if isinstance(doc.get("metadata"), Mapping) else {}
+    pdf_path = str(meta.get("pdf_path") or "").strip()
+    if pdf_path:
+        _verify_relative_media_path(suite_root, pdf_path, expected_key)
+
+
 def verify_and_package_materialized_suite(
     suite_root: Path,
     environment_root: Path | None = None,
@@ -4394,6 +4512,7 @@ def verify_and_package_materialized_suite(
                     "design_media_digest_mismatch",
                     f"{key}: media SHA-256 mismatch: expected {media_artifact_id}, got {actual_media_digest}",
                 )
+            _verify_media_pages_and_pdf(suite_root, doc, key, error_prefix="design")
         elif media_kind == "":
             if media_path or media_artifact_id:
                 raise ReleaseError(
@@ -4696,6 +4815,7 @@ def verify_materialized_scenario_sealed(
                 "suite_scenario_unproved",
                 f"{entry_key}: media digest mismatch ({actual_media_digest} != {doc.get('media_artifact_id')})",
             )
+        _verify_media_pages_and_pdf(suite_root, doc, entry_key, error_prefix="suite")
 
     sealed_gt_rel = Path(PRIVATE_GROUND_TRUTH_DIR) / f"{entry_key}.json"
     sealed_gt = suite_root / sealed_gt_rel

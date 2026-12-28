@@ -150,6 +150,7 @@ def document_for(scenario: Scenario) -> dict:
         "media_kind",
         "media_mime",
         "media_path",
+        "media_pages",
         "ground_truth_digest",
         "verifier_id",
     ):
@@ -171,6 +172,7 @@ KEPT_SCENARIO_FIELDS = (
     "materialization_spec",
     "media_artifact_id",
     "media_path",
+    "media_pages",
     "ground_truth_digest",
     "verifier_id",
 )

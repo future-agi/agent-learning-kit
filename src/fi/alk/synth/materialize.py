@@ -344,6 +344,8 @@ class MaterializationResult(BaseModel):
     media_kind: MediaKind
     media_mime: str | None = None
     media_bytes: bytes | None = None
+    media_pages: list[dict[str, Any]] = Field(default_factory=list)
+    pdf_bytes: bytes | None = None
     sample_rate: int | None = None
     ground_truth: dict[str, Any]
     prompt: str
@@ -362,10 +364,11 @@ def compute_materialization_digest(
     ground_truth: Mapping[str, Any],
     prompt: str,
     verifier_id: str,
+    media_pages: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Compute a deterministic ``sha256:...`` digest over media bytes + canonical GT + prompt."""
     media_sha = hashlib.sha256(media_bytes).hexdigest() if media_bytes is not None else None
-    payload = {
+    payload: dict[str, Any] = {
         "media_kind": str(media_kind),
         "media_mime": media_mime,
         "media_sha256": media_sha,
@@ -374,6 +377,19 @@ def compute_materialization_digest(
         "prompt": str(prompt),
         "verifier_id": str(verifier_id),
     }
+    if media_pages and len(media_pages) > 1:
+        payload["media_pages_sha256"] = [
+            {
+                "page_number": int(page.get("page_number", idx + 1)),
+                "media_sha256": (
+                    hashlib.sha256(bytes(page["media_bytes"])).hexdigest()
+                    if isinstance(page.get("media_bytes"), (bytes, bytearray))
+                    else None
+                ),
+                "media_mime": page.get("media_mime"),
+            }
+            for idx, page in enumerate(media_pages)
+        ]
     digest_hex = hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
     return f"sha256:{digest_hex}"
 

@@ -227,10 +227,36 @@ def _extract_utterance(new_message: dict[str, Any], messages: list[Any]) -> str:
     return ""
 
 
-def _extract_media(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+def _media_input_accepts_pdf(payload: dict[str, Any]) -> bool:
+    sources: list[Any] = []
+    env_json = (os.environ.get("ALK_MEDIA_INPUT_JSON") or "").strip()
+    if env_json:
+        try:
+            sources.append(json.loads(env_json))
+        except ValueError:
+            pass
+    metadata = payload.get("metadata")
+    if isinstance(metadata, dict):
+        sources.append(metadata.get("media_input"))
+        sources.append(metadata)
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        if src.get("accepts_pdf") is True:
+            return True
+        for list_key in ("accepted_mimes", "accepts", "formats"):
+            vals = src.get(list_key)
+            if isinstance(vals, (list, tuple, set)):
+                lowered = {str(v).strip().lower() for v in vals}
+                if "application/pdf" in lowered or "pdf" in lowered:
+                    return True
+    return False
+
+
+def _extract_media(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]], list[str], str]:
     metadata = payload.get("metadata")
     if not isinstance(metadata, dict):
-        return "", []
+        return "", [], [], ""
     raw_media = metadata.get("media")
     if isinstance(raw_media, dict):
         entries = [dict(raw_media)]
@@ -238,13 +264,30 @@ def _extract_media(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
         entries = [dict(item) for item in raw_media if isinstance(item, dict)]
     else:
         entries = []
-    first_path = ""
+    media_paths: list[str] = []
+    seen: set[str] = set()
     for entry in entries:
         path = entry.get("path")
         if isinstance(path, str) and path.strip():
-            first_path = path.strip()
-            break
-    return first_path, entries
+            cleaned = path.strip()
+            if cleaned not in seen:
+                seen.add(cleaned)
+                media_paths.append(cleaned)
+    raw_paths = metadata.get("media_paths")
+    if isinstance(raw_paths, (list, tuple)):
+        for rp in raw_paths:
+            if isinstance(rp, str) and rp.strip():
+                cleaned = rp.strip()
+                if cleaned not in seen:
+                    seen.add(cleaned)
+                    media_paths.append(cleaned)
+    raw_pdf = metadata.get("media_pdf_path")
+    pdf_path = raw_pdf.strip() if isinstance(raw_pdf, str) and raw_pdf.strip() else ""
+    first_path = media_paths[0] if media_paths else ""
+    effective_path = (
+        pdf_path if (pdf_path and _media_input_accepts_pdf(payload)) else first_path
+    )
+    return effective_path, entries, media_paths, pdf_path
 
 
 def _expand_static_token(
@@ -316,7 +359,7 @@ def _invoke(
     new_message = payload.get("new_message")
     new_message = new_message if isinstance(new_message, dict) else {}
     utterance = _extract_utterance(new_message, messages)
-    media_path, media_entries = _extract_media(payload)
+    media_path, media_entries, media_paths, media_pdf_path = _extract_media(payload)
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     environment = {
         **os.environ,
@@ -326,6 +369,10 @@ def _invoke(
             messages, separators=(",", ":"), ensure_ascii=False
         ),
         "ALK_MEDIA_PATH": media_path,
+        "ALK_MEDIA_PATHS": json.dumps(
+            media_paths, separators=(",", ":"), ensure_ascii=False
+        ),
+        "ALK_MEDIA_PDF_PATH": media_pdf_path,
         "ALK_MEDIA_JSON": json.dumps(
             media_entries, separators=(",", ":"), ensure_ascii=False
         ),

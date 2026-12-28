@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import random
 import re
@@ -10,6 +11,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 from ...image_perturb import resolve_document_scan_profile
 from ...harness.corpora.latex import canonical_latex, normalize_latex
@@ -639,6 +642,69 @@ def build_document_corpus(
         )
 
 
+MAX_MULTIPAGE_DOCUMENT_PAGES = 20
+
+
+def _assemble_pdf_from_pngs(png_pages: Sequence[bytes]) -> bytes:
+    """Assemble degraded page PNG bytes into a multi-page PDF via Pillow (zero extra Chromium)."""
+    rgb_images: list[Image.Image] = []
+    try:
+        for raw in png_pages:
+            if not raw:
+                continue
+            with Image.open(io.BytesIO(raw)) as img:
+                rgb_images.append(img.convert("RGB"))
+        if not rgb_images:
+            return b""
+        buf = io.BytesIO()
+        first, *rest = rgb_images
+        first.save(
+            buf,
+            format="PDF",
+            save_all=True,
+            append_images=rest,
+            resolution=150.0,
+        )
+        return buf.getvalue()
+    finally:
+        for im in rgb_images:
+            im.close()
+
+
+def _mutations_for_page(
+    mutation_dicts: Sequence[dict[str, Any]],
+    *,
+    page_index: int,
+    page_field_keys: set[str],
+    field_pages: Mapping[str, int],
+) -> list[dict[str, Any]]:
+    """Route field- or page-targeted mutations to their owning page; keep global ops on all pages."""
+    routed: list[dict[str, Any]] = []
+    for raw_op in mutation_dicts:
+        op = dict(raw_op)
+        if op.get("page_index") is not None:
+            if int(op["page_index"]) == page_index:
+                routed.append(op)
+            continue
+        if op.get("page_number") is not None:
+            if int(op["page_number"]) == page_index + 1:
+                routed.append(op)
+            continue
+        target_field = op.get("target_field") or op.get("field")
+        if isinstance(target_field, str) and target_field.strip():
+            tf = target_field.strip()
+            if tf in page_field_keys:
+                routed.append(op)
+            elif tf in field_pages:
+                if int(field_pages[tf]) == page_index:
+                    routed.append(op)
+            elif page_index == 0:
+                routed.append(op)
+            continue
+        routed.append(op)
+    return routed
+
+
 def _run_document_gates_detailed(
     rendered: RenderedDocument,
     degraded: DegradedDocument,
@@ -842,6 +908,8 @@ def materialize_document(
             lang = tmpl_spec.language
 
         packet_meta: dict[str, Any] = {}
+        rendered_pages: list[RenderedDocument] = []
+        field_pages_map: dict[str, int] = {}
         try:
             if tmpl_spec is not None and tmpl_spec.data.get("is_multipage"):
                 from .render import ChromiumPagePool  # noqa: PLC0415
@@ -858,11 +926,13 @@ def materialize_document(
                     deadline_seconds=float(parsed.deadline_seconds),
                     renderer=pool_arg,
                 )
-                rendered = packet.pages[0]
+                rendered_pages = list(packet.pages[:MAX_MULTIPAGE_DOCUMENT_PAGES])
+                rendered = rendered_pages[0]
+                field_pages_map = dict(packet.field_pages)
                 packet_meta = {
-                    "page_count": packet.page_count,
+                    "page_count": len(rendered_pages),
                     "device_scale_factor": packet.device_scale_factor,
-                    "field_pages": dict(packet.field_pages),
+                    "field_pages": field_pages_map,
                     "carried_forward_fields": dict(packet.carried_forward_fields),
                 }
             else:
@@ -877,6 +947,7 @@ def materialize_document(
                     deadline_seconds=float(parsed.deadline_seconds),
                     renderer=renderer,
                 )
+                rendered_pages = [rendered]
         except PageRenderError as exc:
             gate_results = [
                 {
@@ -925,62 +996,285 @@ def materialize_document(
             )
             continue
 
-        degraded = degrade_document(
-            rendered,
-            profile=profile,
-            extra_operators=mutation_dicts or None,
-            seed=(attempt_seed ^ 0x9E3779B9) & 0xFFFFFFFF,
-        )
+        is_multipage_packet = len(rendered_pages) > 1
+        degraded_pages: list[DegradedDocument] = []
+        if is_multipage_packet:
+            for p_idx, page_rendered in enumerate(rendered_pages):
+                page_seed = (
+                    (attempt_seed ^ 0x9E3779B9) & 0xFFFFFFFF
+                    if p_idx == 0
+                    else (attempt_seed + p_idx * 9973) & 0xFFFFFFFF
+                )
+                page_muts = _mutations_for_page(
+                    mutation_dicts,
+                    page_index=p_idx,
+                    page_field_keys={el.key for el in page_rendered.gt_elements},
+                    field_pages=field_pages_map,
+                )
+                degraded_pages.append(
+                    degrade_document(
+                        page_rendered,
+                        profile=profile,
+                        extra_operators=page_muts or None,
+                        seed=page_seed,
+                    )
+                )
+            degraded = degraded_pages[0]
+        else:
+            degraded = degrade_document(
+                rendered,
+                profile=profile,
+                extra_operators=mutation_dicts or None,
+                seed=(attempt_seed ^ 0x9E3779B9) & 0xFFFFFFFF,
+            )
+            degraded_pages = [degraded]
 
         # Determine primary task family.
         if parsed.task_family is not None:
             task_family = parsed.task_family
         elif is_custom:
-            has_fields = any(el.role == "field" for el in rendered.gt_elements)
+            has_fields = any(
+                el.role == "field" for pg in rendered_pages for el in pg.gt_elements
+            )
             task_family = "fields" if has_fields else "page_ocr"
         else:
             task_family = default_task_families_for_domain(doc_family, (lang,))[0]
 
-        passed, gate_results = _run_document_gates_detailed(
-            rendered,
-            degraded,
-            font_paths=font_paths_tuple or None,
-            max_destroyed_fraction=float(parsed.max_destroyed_fraction),
-            task_family=task_family,
-            template_spec=tmpl_spec,
-        )
+        if is_multipage_packet:
+            # Merge surviving fields, occluded fields, field_metadata, page_text, layout_regions,
+            # damage_records, and annotations across ALL pages (Page 1..N).
+            fields_gt: dict[str, Any] = {}
+            field_types: dict[str, str] = {}
+            all_surviving_keys: set[str] = set()
+            raw_occluded_keys: list[str] = []
+            merged_field_metadata: dict[str, Any] = {}
+            merged_operators: list[dict[str, Any]] = []
+            merged_damage_records: list[dict[str, Any]] = []
+            merged_annotations: list[dict[str, Any]] = []
+            merged_dropped_keys: list[str] = []
+            merged_occlusion_fractions: dict[str, float] = {}
+            layout_regions: list[dict[str, Any]] = []
+            page_text_chunks: list[tuple[int, str]] = []
+            total_destroyed_sum = 0.0
 
-        surviving_fields, field_types = extract_fields_from_gt(degraded.surviving_elements)
-        # Destructive-occlusion GT contract (INV-3): occluded fields are explicitly ``None``
-        # so evaluators test unreadable/manual-review detection and NEVER hallucinated text.
-        fields_gt: dict[str, Any] = dict(surviving_fields)
-        for occ_key in degraded.occluded_fields:
-            fields_gt[occ_key] = None
-            if occ_key not in field_types:
-                orig_el = next((el for el in rendered.gt_elements if el.key == occ_key), None)
-                if orig_el is not None:
-                    field_types[occ_key] = orig_el.field_type
+            gate_results: list[dict[str, Any]] = []
+            all_pages_passed = True
 
-        page_text = extract_page_text_from_gt(degraded.surviving_elements)
-        if degraded.annotations:
-            ann_lines = [
-                f"[ANNOTATION] {str(a.get('text') or '').strip()}"
-                for a in degraded.annotations
-                if str(a.get("text") or "").strip()
+            for p_idx, (pg_rendered, pg_degraded) in enumerate(
+                zip(rendered_pages, degraded_pages, strict=True)
+            ):
+                page_number = p_idx + 1
+                pg_passed, pg_gates = _run_document_gates_detailed(
+                    pg_rendered,
+                    pg_degraded,
+                    font_paths=font_paths_tuple or None,
+                    max_destroyed_fraction=float(parsed.max_destroyed_fraction),
+                    task_family=task_family,
+                    template_spec=tmpl_spec,
+                )
+                for g in pg_gates:
+                    # Per-page structural/visual gates must pass on every page; task-family
+                    # presence on an individual page (e.g. a terms page with no fields) is
+                    # checked across the merged packet below.
+                    if g["gate"] in ("fields_present", "layout_regions_present"):
+                        continue
+                    tagged = dict(g)
+                    if p_idx > 0:
+                        tagged["gate"] = f"page_{page_number}_{g['gate']}"
+                    tagged_metrics = dict(tagged.get("metrics") or {})
+                    tagged_metrics["page_number"] = page_number
+                    tagged["metrics"] = tagged_metrics
+                    gate_results.append(tagged)
+                    if not tagged["passed"]:
+                        all_pages_passed = False
+
+                pg_surviving, pg_types = extract_fields_from_gt(
+                    pg_degraded.surviving_elements
+                )
+                fields_gt.update(pg_surviving)
+                field_types.update(pg_types)
+                all_surviving_keys.update(pg_surviving.keys())
+                for occ_key in pg_degraded.occluded_fields:
+                    if occ_key not in raw_occluded_keys:
+                        raw_occluded_keys.append(occ_key)
+                    if occ_key not in field_types:
+                        orig_el = next(
+                            (el for el in pg_rendered.gt_elements if el.key == occ_key),
+                            None,
+                        )
+                        if orig_el is not None:
+                            field_types[occ_key] = orig_el.field_type
+
+                for fk, fmeta in pg_degraded.field_metadata.items():
+                    entry = dict(fmeta) if isinstance(fmeta, Mapping) else {"value": fmeta}
+                    entry["page_number"] = page_number
+                    merged_field_metadata[fk] = entry
+
+                for op_rec in pg_degraded.operators_applied:
+                    op_copy = dict(op_rec)
+                    op_copy["page_number"] = page_number
+                    merged_operators.append(op_copy)
+                for dmg_rec in pg_degraded.damage_records:
+                    dmg_copy = dict(dmg_rec)
+                    dmg_copy["page_number"] = page_number
+                    merged_damage_records.append(dmg_copy)
+                for ann_rec in pg_degraded.annotations:
+                    ann_copy = dict(ann_rec)
+                    ann_copy["page_number"] = page_number
+                    merged_annotations.append(ann_copy)
+                for dk in pg_degraded.dropped_keys:
+                    if dk not in merged_dropped_keys:
+                        merged_dropped_keys.append(dk)
+                merged_occlusion_fractions.update(pg_degraded.occlusion_fractions)
+                total_destroyed_sum += float(pg_degraded.destroyed_fraction)
+
+                pg_text = extract_page_text_from_gt(pg_degraded.surviving_elements)
+                if pg_degraded.annotations:
+                    ann_lines = [
+                        f"[ANNOTATION] {str(a.get('text') or '').strip()}"
+                        for a in pg_degraded.annotations
+                        if str(a.get("text") or "").strip()
+                    ]
+                    if ann_lines:
+                        pg_text = (pg_text + "\n" + "\n".join(ann_lines)).strip()
+                page_text_chunks.append((page_number, pg_text))
+
+                for reg in extract_layout_regions_from_gt(
+                    pg_degraded.surviving_elements,
+                    width=pg_degraded.image_width,
+                    height=pg_degraded.image_height,
+                ):
+                    reg_copy = dict(reg)
+                    reg_copy["page_number"] = page_number
+                    layout_regions.append(reg_copy)
+
+            # A carried-forward header field visible on another page stays readable; only fields
+            # with zero unoccluded occurrences remain occluded (INV-3).
+            merged_occluded_fields: list[str] = [
+                k for k in raw_occluded_keys if k not in all_surviving_keys
             ]
-            if ann_lines:
-                page_text = (page_text + "\n" + "\n".join(ann_lines)).strip()
-        layout_regions = extract_layout_regions_from_gt(
-            degraded.surviving_elements,
-            width=degraded.image_width,
-            height=degraded.image_height,
-        )
+            for occ_key in merged_occluded_fields:
+                fields_gt[occ_key] = None
+
+            if task_family == "fields":
+                fields_ok = bool(fields_gt or merged_occluded_fields)
+                gate_results.append(
+                    {
+                        "gate": "fields_present",
+                        "passed": fields_ok,
+                        "reason": None if fields_ok else "no_surviving_fields",
+                        "metrics": {
+                            "surviving_fields": len(all_surviving_keys),
+                            "occluded_fields": len(merged_occluded_fields),
+                            "page_count": len(degraded_pages),
+                        },
+                    }
+                )
+                if not fields_ok:
+                    all_pages_passed = False
+            elif task_family == "layout":
+                layout_ok = bool(layout_regions)
+                gate_results.append(
+                    {
+                        "gate": "layout_regions_present",
+                        "passed": layout_ok,
+                        "reason": None if layout_ok else "no_surviving_layout_regions",
+                        "metrics": {
+                            "regions": len(layout_regions),
+                            "page_count": len(degraded_pages),
+                        },
+                    }
+                )
+                if not layout_ok:
+                    all_pages_passed = False
+
+            passed = all_pages_passed
+            # Join multi-page text with explicit "\n\n--- Page {n} ---\n\n" separators.
+            if page_text_chunks:
+                parts_joined: list[str] = [page_text_chunks[0][1]]
+                for pnum, chunk in page_text_chunks[1:]:
+                    parts_joined.append(f"\n\n--- Page {pnum} ---\n\n{chunk}")
+                page_text = "".join(parts_joined).strip()
+            else:
+                page_text = ""
+
+            eff_occluded_fields = merged_occluded_fields
+            eff_dropped_keys = merged_dropped_keys
+            eff_field_metadata = merged_field_metadata
+            eff_operators_applied = merged_operators
+            eff_damage_records = merged_damage_records
+            eff_annotations = merged_annotations
+            eff_destroyed_fraction = round(
+                total_destroyed_sum / max(1, len(degraded_pages)), 4
+            )
+            eff_occlusion_fractions = merged_occlusion_fractions
+            media_pages_payload: list[dict[str, Any]] = [
+                {
+                    "page_number": idx + 1,
+                    "media_bytes": pg_deg.png_bytes,
+                    "media_mime": "image/png",
+                    "media_kind": "image",
+                }
+                for idx, pg_deg in enumerate(degraded_pages)
+            ]
+            pdf_bytes_payload: bytes | None = _assemble_pdf_from_pngs(
+                [pg_deg.png_bytes for pg_deg in degraded_pages]
+            ) or None
+        else:
+            passed, gate_results = _run_document_gates_detailed(
+                rendered,
+                degraded,
+                font_paths=font_paths_tuple or None,
+                max_destroyed_fraction=float(parsed.max_destroyed_fraction),
+                task_family=task_family,
+                template_spec=tmpl_spec,
+            )
+
+            surviving_fields, field_types = extract_fields_from_gt(
+                degraded.surviving_elements
+            )
+            # Destructive-occlusion GT contract (INV-3): occluded fields are explicitly ``None``
+            # so evaluators test unreadable/manual-review detection and NEVER hallucinated text.
+            fields_gt = dict(surviving_fields)
+            for occ_key in degraded.occluded_fields:
+                fields_gt[occ_key] = None
+                if occ_key not in field_types:
+                    orig_el = next(
+                        (el for el in rendered.gt_elements if el.key == occ_key), None
+                    )
+                    if orig_el is not None:
+                        field_types[occ_key] = orig_el.field_type
+
+            page_text = extract_page_text_from_gt(degraded.surviving_elements)
+            if degraded.annotations:
+                ann_lines = [
+                    f"[ANNOTATION] {str(a.get('text') or '').strip()}"
+                    for a in degraded.annotations
+                    if str(a.get("text") or "").strip()
+                ]
+                if ann_lines:
+                    page_text = (page_text + "\n" + "\n".join(ann_lines)).strip()
+            layout_regions = extract_layout_regions_from_gt(
+                degraded.surviving_elements,
+                width=degraded.image_width,
+                height=degraded.image_height,
+            )
+            eff_occluded_fields = list(degraded.occluded_fields)
+            eff_dropped_keys = list(degraded.dropped_keys)
+            eff_field_metadata = dict(degraded.field_metadata)
+            eff_operators_applied = list(degraded.operators_applied)
+            eff_damage_records = list(degraded.damage_records)
+            eff_annotations = list(degraded.annotations)
+            eff_destroyed_fraction = degraded.destroyed_fraction
+            eff_occlusion_fractions = dict(degraded.occlusion_fractions)
+            media_pages_payload = []
+            pdf_bytes_payload = None
 
         is_indic = doc_family == "indic_letter" or is_indic_language(lang)
         if task_family == "fields":
             verifier_id = (
                 "document_fields_with_damage.v1"
-                if degraded.occluded_fields
+                if eff_occluded_fields
                 else "document_fields.v1"
             )
             key_list = ", ".join(sorted(fields_gt.keys()))
@@ -988,7 +1282,7 @@ def materialize_document(
                 f"Extract the following fields from this {doc_family.replace('_', ' ')} "
                 f"image and return a single JSON object with exact keys: {key_list}."
             )
-            if degraded.occluded_fields:
+            if eff_occluded_fields:
                 default_prompt += " Report null for any field that is torn off, redacted, or unreadable."
         elif task_family == "layout":
             verifier_id = "layout_detection.v1"
@@ -1011,7 +1305,7 @@ def materialize_document(
                 prompt = _ensure_prompt_has_field_keys(
                     parsed.prompt,
                     sorted(fields_gt.keys()),
-                    has_occluded=bool(degraded.occluded_fields),
+                    has_occluded=bool(eff_occluded_fields),
                 )
             elif task_family == "layout":
                 prompt = compose_framed_prompt(parsed.prompt, default_prompt)
@@ -1033,12 +1327,12 @@ def materialize_document(
             "field_types": field_types,
             "page_text": page_text,
             "layout_regions": layout_regions,
-            "occluded_fields": list(degraded.occluded_fields),
-            "dropped_keys": list(degraded.dropped_keys),
-            "field_metadata": dict(degraded.field_metadata),
-            "mutations_applied": list(degraded.operators_applied),
-            "damage_records": list(degraded.damage_records),
-            "annotations": list(degraded.annotations),
+            "occluded_fields": eff_occluded_fields,
+            "dropped_keys": eff_dropped_keys,
+            "field_metadata": eff_field_metadata,
+            "mutations_applied": eff_operators_applied,
+            "damage_records": eff_damage_records,
+            "annotations": eff_annotations,
             "verifier_id": verifier_id,
         }
         if packet_meta:
@@ -1059,6 +1353,7 @@ def materialize_document(
             ground_truth=ground_truth,
             prompt=prompt,
             verifier_id=verifier_id,
+            media_pages=media_pages_payload or None,
         )
 
         result_metadata: dict[str, Any] = {
@@ -1072,11 +1367,13 @@ def materialize_document(
             "perturb_profile": profile,
             "image_width": degraded.image_width,
             "image_height": degraded.image_height,
-            "destroyed_fraction": degraded.destroyed_fraction,
-            "occlusion_fractions": dict(degraded.occlusion_fractions),
+            "destroyed_fraction": eff_destroyed_fraction,
+            "occlusion_fractions": eff_occlusion_fractions,
             "seed": attempt_seed,
             "attempt": attempt,
         }
+        if len(degraded_pages) > 1:
+            result_metadata["page_count"] = len(degraded_pages)
         if verifier_config is not None:
             result_metadata["verifier_config"] = dict(verifier_config)
 
@@ -1084,6 +1381,8 @@ def materialize_document(
             media_kind="image",
             media_mime="image/png",
             media_bytes=degraded.png_bytes,
+            media_pages=media_pages_payload,
+            pdf_bytes=pdf_bytes_payload,
             sample_rate=None,
             ground_truth=ground_truth,
             prompt=prompt,

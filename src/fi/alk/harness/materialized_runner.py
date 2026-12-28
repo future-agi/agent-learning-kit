@@ -195,6 +195,9 @@ def is_materialized_bundle(bundle_dir: Path) -> bool:
     return False
 
 
+MAX_MEDIA_PAGES = 20
+
+
 @dataclass(frozen=True)
 class MediaInput:
     """First-turn multimodal input prepared by the controller for a materialized scenario."""
@@ -202,94 +205,93 @@ class MediaInput:
     content: str | list[dict[str, Any]]
     transcript_text: str
     media: tuple[dict[str, Any], ...] = ()
+    pdf_path: str = ""
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "content": self.content,
             "transcript_text": self.transcript_text,
             "media": [dict(item) for item in self.media],
         }
+        if len(self.media) > 1:
+            out["media_paths"] = [
+                str(item["path"]) for item in self.media if item.get("path")
+            ]
+        if self.pdf_path:
+            out["media_pdf_path"] = self.pdf_path
+        return out
 
 
-def has_private_ground_truth(bundle_dir: Path, source_key: str) -> bool:
-    """Return True iff controller-only ``private/ground_truth/<source_key>.json`` exists."""
-    if not source_key or "/" in source_key or "\\" in source_key or ".." in source_key:
-        return False
-    path = Path(bundle_dir) / PRIVATE_GROUND_TRUTH_REL / f"{source_key}.json"
-    return not path.is_symlink() and path.is_file()
-
-
-def stage_scenario_media(
+def _resolve_confined_scenario_media(
     bundle_dir: Path,
-    work_directory: Path,
-    source_key: str,
+    scenario_doc: Mapping[str, Any],
+    media_path: str,
     *,
-    scenario_doc: Mapping[str, Any] | None = None,
-    world_index: int | None = None,
-    user_resolver: Callable[[str], Any] | None = None,
-    chown: Callable[[Path, int, int], None] | None = None,
-) -> list[dict[str, Any]]:
-    """Copy ONLY ``scenarios/<key>/media.*`` into read-only ``<work_directory>/inputs/<key>/``.
-
-    Never exposes ``private/`` or ``bundle_dir/scenarios/`` to the agent user. Under
-    ``PER_USER`` isolation, the staged directory and file are owned by the controller and
-    group-readable (``0550`` / ``0440``) by ``svc-agent`` so the agent can read the input media
-    without modifying it or traversing other scenarios.
-    """
-    if not source_key or "/" in source_key or "\\" in source_key or ".." in source_key:
-        raise ValueError(f"unsafe scenario key for media staging: {source_key!r}")
-    root = Path(bundle_dir)
-    doc = dict(scenario_doc) if scenario_doc is not None else _load_scenario_doc(root, source_key)
-    media_kind = str(doc.get("media_kind") or "").strip().lower()
-    media_path = str(doc.get("media_path") or "").strip()
-    media_mime = str(doc.get("media_mime") or "").strip().lower()
-    if media_kind not in ("image", "audio") or not media_path:
-        return []
-    rel = Path(media_path)
+    source_key: str = "",
+) -> Path:
+    """Resolve ``media_path`` strictly inside ``bundle_dir/scenarios/<key>/`` (no symlinks/traversal)."""
+    cleaned = str(media_path or "").strip()
+    if not cleaned or "\\" in cleaned or "\x00" in cleaned:
+        raise ValueError(f"unsafe media_path: {media_path!r}")
+    rel = Path(cleaned)
     if (
         rel.is_absolute()
         or ".." in rel.parts
-        or len(rel.parts) < 2
+        or len(rel.parts) < 3
         or rel.parts[0] != "scenarios"
     ):
         raise ValueError(f"unsafe media_path: {media_path!r}")
-    src_path = root / rel
-    if src_path.is_symlink() or not src_path.is_file():
-        raise FileNotFoundError(f"scenario media file missing: {media_path!r}")
-    scenarios_root = (root / "scenarios").resolve()
-    try:
-        resolved_src = src_path.resolve(strict=True)
-        resolved_src.relative_to(scenarios_root)
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"unsafe media_path outside scenarios/: {media_path!r}") from exc
-    if len(rel.parts) < 3 or rel.parts[1] != source_key:
+    sc_key = (
+        str(source_key or "").strip()
+        or str(scenario_doc.get("scenario_key") or scenario_doc.get("key") or "").strip()
+    )
+    if sc_key and rel.parts[1] != sc_key:
         raise ValueError(
-            f"unsafe media_path {media_path!r} does not belong to scenario {source_key!r}"
+            f"unsafe media_path {media_path!r} does not belong to scenario {sc_key!r}"
         )
+    full_path = Path(bundle_dir) / rel
+    if full_path.is_symlink() or not full_path.is_file():
+        raise FileNotFoundError(f"scenario media file missing: {media_path!r}")
+    scenarios_root = (Path(bundle_dir) / "scenarios").resolve()
+    try:
+        resolved = full_path.resolve(strict=True)
+        resolved.relative_to(scenarios_root)
+        if sc_key:
+            resolved.relative_to((scenarios_root / sc_key).resolve())
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"unsafe media_path outside scenarios/: {media_path!r}"
+        ) from exc
+    return full_path
+
+
+def _stage_file_into_inputs(
+    src_path: Path,
+    dest_dir: Path,
+    *,
+    dest_name: str,
+) -> tuple[Path, bytes, str]:
     raw_bytes = src_path.read_bytes()
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
-    if media_kind == "image":
-        mime = media_mime or "image/png"
-    else:
-        mime = media_mime or f"audio/{_audio_format_for(media_mime, media_path)}"
-
-    inputs_root = Path(work_directory) / "inputs"
-    inputs_root.mkdir(parents=True, exist_ok=True)
-    scenario_dir = inputs_root / source_key
-    if scenario_dir.exists():
-        try:
-            scenario_dir.chmod(0o700)
-        except OSError:
-            pass
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = scenario_dir / rel.name
+    dest_path = dest_dir / dest_name
     if dest_path.exists():
         try:
             dest_path.chmod(0o600)
         except OSError:
             pass
     dest_path.write_bytes(raw_bytes)
+    return dest_path, raw_bytes, sha256_hex
 
+
+def _apply_staged_permissions(
+    inputs_root: Path,
+    scenario_dir: Path,
+    staged_files: Sequence[Path],
+    *,
+    world_index: int | None = None,
+    user_resolver: Callable[[str], Any] | None = None,
+    chown: Callable[[Path, int, int], None] | None = None,
+) -> None:
     from . import user_files
     from .bundle_v2 import ProcessUser
     from .privilege import IsolationMode, isolation_mode
@@ -311,24 +313,145 @@ def stage_scenario_media(
         if resolved is not None:
             chown_fn(scenario_dir, uid, resolved.pw_gid)
             scenario_dir.chmod(0o550)
-            chown_fn(dest_path, uid, resolved.pw_gid)
-            dest_path.chmod(0o440)
+            for fpath in staged_files:
+                chown_fn(fpath, uid, resolved.pw_gid)
+                fpath.chmod(0o440)
         else:
             scenario_dir.chmod(0o555)
-            dest_path.chmod(0o444)
+            for fpath in staged_files:
+                fpath.chmod(0o444)
     else:
         inputs_root.chmod(0o755)
         scenario_dir.chmod(0o555)
-        dest_path.chmod(0o444)
+        for fpath in staged_files:
+            fpath.chmod(0o444)
 
-    return [
-        {
-            "path": str(dest_path),
-            "mime": mime,
-            "sha256": sha256_hex,
-            "bytes": len(raw_bytes),
-        }
-    ]
+
+def has_private_ground_truth(bundle_dir: Path, source_key: str) -> bool:
+    """Return True iff controller-only ``private/ground_truth/<source_key>.json`` exists."""
+    if not source_key or "/" in source_key or "\\" in source_key or ".." in source_key:
+        return False
+    path = Path(bundle_dir) / PRIVATE_GROUND_TRUTH_REL / f"{source_key}.json"
+    return not path.is_symlink() and path.is_file()
+
+
+def stage_scenario_media(
+    bundle_dir: Path,
+    work_directory: Path,
+    source_key: str,
+    *,
+    scenario_doc: Mapping[str, Any] | None = None,
+    world_index: int | None = None,
+    user_resolver: Callable[[str], Any] | None = None,
+    chown: Callable[[Path, int, int], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Copy ONLY ``scenarios/<key>/media.*`` (plus ``page_*.png`` and ``document.pdf`` for
+    multi-page documents) into read-only ``<work_directory>/inputs/<key>/``.
+
+    Never exposes ``private/`` or ``bundle_dir/scenarios/`` to the agent user. Under
+    ``PER_USER`` isolation, the staged directory and files are owned by the controller and
+    group-readable (``0550`` / ``0440``) by ``svc-agent`` so the agent can read the input media
+    without modifying it or traversing other scenarios.
+    """
+    if not source_key or "/" in source_key or "\\" in source_key or ".." in source_key:
+        raise ValueError(f"unsafe scenario key for media staging: {source_key!r}")
+    root = Path(bundle_dir)
+    doc = dict(scenario_doc) if scenario_doc is not None else _load_scenario_doc(root, source_key)
+    media_kind = str(doc.get("media_kind") or "").strip().lower()
+    media_path = str(doc.get("media_path") or "").strip()
+    media_mime = str(doc.get("media_mime") or "").strip().lower()
+    if media_kind not in ("image", "audio") or not media_path:
+        return []
+
+    src_path = _resolve_confined_scenario_media(
+        root, doc, media_path, source_key=source_key
+    )
+    if media_kind == "image":
+        mime = media_mime or "image/png"
+    else:
+        mime = media_mime or f"audio/{_audio_format_for(media_mime, media_path)}"
+
+    inputs_root = Path(work_directory) / "inputs"
+    inputs_root.mkdir(parents=True, exist_ok=True)
+    scenario_dir = inputs_root / source_key
+    if scenario_dir.exists():
+        try:
+            scenario_dir.chmod(0o700)
+        except OSError:
+            pass
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_files: list[Path] = []
+    dest_path, raw_bytes, sha256_hex = _stage_file_into_inputs(
+        src_path, scenario_dir, dest_name=Path(media_path).name
+    )
+    staged_files.append(dest_path)
+
+    raw_pages = doc.get("media_pages")
+    staged_entries: list[dict[str, Any]] = []
+    if (
+        media_kind == "image"
+        and isinstance(raw_pages, Sequence)
+        and not isinstance(raw_pages, (str, bytes))
+        and len(raw_pages) > 1
+    ):
+        for idx, page in enumerate(raw_pages[:MAX_MEDIA_PAGES]):
+            if not isinstance(page, Mapping):
+                continue
+            p_path_str = str(page.get("media_path") or "").strip()
+            if not p_path_str:
+                continue
+            p_src = _resolve_confined_scenario_media(
+                root, doc, p_path_str, source_key=source_key
+            )
+            p_dest, p_bytes, p_sha = _stage_file_into_inputs(
+                p_src, scenario_dir, dest_name=Path(p_path_str).name
+            )
+            staged_files.append(p_dest)
+            p_num = page.get("page_number")
+            staged_entries.append(
+                {
+                    "path": str(p_dest),
+                    "mime": str(page.get("media_mime") or "image/png").strip() or "image/png",
+                    "sha256": p_sha,
+                    "bytes": len(p_bytes),
+                    "page_number": (
+                        int(p_num)
+                        if isinstance(p_num, int) and not isinstance(p_num, bool) and p_num >= 1
+                        else (idx + 1)
+                    ),
+                }
+            )
+    if not staged_entries:
+        staged_entries.append(
+            {
+                "path": str(dest_path),
+                "mime": mime,
+                "sha256": sha256_hex,
+                "bytes": len(raw_bytes),
+            }
+        )
+
+    meta = doc.get("metadata") if isinstance(doc.get("metadata"), Mapping) else {}
+    pdf_rel = str(meta.get("pdf_path") or "").strip()
+    if pdf_rel:
+        pdf_src = _resolve_confined_scenario_media(
+            root, doc, pdf_rel, source_key=source_key
+        )
+        pdf_dest, _, _ = _stage_file_into_inputs(
+            pdf_src, scenario_dir, dest_name=Path(pdf_rel).name
+        )
+        staged_files.append(pdf_dest)
+
+    _apply_staged_permissions(
+        inputs_root,
+        scenario_dir,
+        staged_files,
+        world_index=world_index,
+        user_resolver=user_resolver,
+        chown=chown,
+    )
+    return staged_entries
 
 
 def prepare_scenario_media_input(
@@ -340,7 +463,7 @@ def prepare_scenario_media_input(
     user_resolver: Callable[[str], Any] | None = None,
     chown: Callable[[Path, int, int], None] | None = None,
 ) -> MediaInput | None:
-    """Prepare ``MediaInput`` (multimodal content parts + agent-readable staged file path)."""
+    """Prepare ``MediaInput`` (multimodal content parts + agent-readable staged file path(s))."""
     root = Path(bundle_dir)
     try:
         scenario_doc = _load_scenario_doc(root, source_key)
@@ -359,10 +482,18 @@ def prepare_scenario_media_input(
     )
     if not staged_media and not isinstance(content, list):
         return None
+    staged_pdf_path = ""
+    meta = scenario_doc.get("metadata") if isinstance(scenario_doc.get("metadata"), Mapping) else {}
+    pdf_rel = str(meta.get("pdf_path") or "").strip()
+    if pdf_rel:
+        cand_pdf = Path(work_directory) / "inputs" / source_key / Path(pdf_rel).name
+        if cand_pdf.is_file() and not cand_pdf.is_symlink():
+            staged_pdf_path = str(cand_pdf)
     return MediaInput(
         content=content,
         transcript_text=transcript_text,
         media=tuple(staged_media),
+        pdf_path=staged_pdf_path,
     )
 
 
@@ -531,6 +662,40 @@ def build_materialized_corpus_episode(
     if cleaned_played_id:
         episode["played_media_artifact_id"] = cleaned_played_id
         episode["played_media_mime"] = cleaned_played_mime
+    raw_pages = scenario_doc.get("media_pages")
+    if (
+        isinstance(raw_pages, Sequence)
+        and not isinstance(raw_pages, (str, bytes))
+        and len(raw_pages) > 1
+    ):
+        receipt_pages: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_pages[:MAX_MEDIA_PAGES]):
+            if not isinstance(item, Mapping):
+                continue
+            aid = str(item.get("media_artifact_id") or "").strip()
+            if not aid:
+                continue
+            raw_pnum = item.get("page_number")
+            receipt_pages.append(
+                {
+                    "page_number": (
+                        int(raw_pnum)
+                        if isinstance(raw_pnum, int)
+                        and not isinstance(raw_pnum, bool)
+                        and raw_pnum >= 1
+                        else (idx + 1)
+                    ),
+                    "media_artifact_id": aid,
+                    "media_mime": (
+                        str(item.get("media_mime") or "image/png").strip() or "image/png"
+                    ),
+                    "media_kind": (
+                        str(item.get("media_kind") or "image").strip().lower() or "image"
+                    ),
+                }
+            )
+        if len(receipt_pages) > 1:
+            episode["media_pages"] = receipt_pages
     details = grade.details if isinstance(grade.details, Mapping) else {}
     for num_key in ("error_rate", "cer", "wer"):
         val = details.get(num_key)
@@ -964,28 +1129,51 @@ def _build_multimodal_user_content(
     media_path = str(scenario_doc.get("media_path") or "").strip()
     media_mime = str(scenario_doc.get("media_mime") or "").strip().lower()
 
-    if media_kind in ("image", "audio") and media_path:
-        rel = Path(media_path)
-        if (
-            rel.is_absolute()
-            or ".." in rel.parts
-            or len(rel.parts) < 2
-            or rel.parts[0] != "scenarios"
-        ):
-            raise ValueError(f"unsafe media_path: {media_path!r}")
-        full_path = bundle_dir / rel
-        if full_path.is_symlink() or not full_path.is_file():
-            raise FileNotFoundError(f"scenario media file missing: {media_path!r}")
-        scenarios_root = (bundle_dir / "scenarios").resolve()
-        try:
-            full_path.resolve(strict=True).relative_to(scenarios_root)
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"unsafe media_path outside scenarios/: {media_path!r}") from exc
-        sc_key = str(scenario_doc.get("scenario_key") or scenario_doc.get("key") or "").strip()
-        if sc_key and (len(rel.parts) < 3 or rel.parts[1] != sc_key):
-            raise ValueError(
-                f"unsafe media_path {media_path!r} does not belong to scenario {sc_key!r}"
+    # Multi-page document delivery: attach ALL N pages as sequential image_url content parts
+    # in page order (strictly confined inside bundle_dir/scenarios/<key>/, capped at 20 pages).
+    raw_pages = scenario_doc.get("media_pages")
+    if (
+        media_kind == "image"
+        and isinstance(raw_pages, Sequence)
+        and not isinstance(raw_pages, (str, bytes))
+        and len(raw_pages) > 1
+    ):
+        image_parts: list[dict[str, Any]] = []
+        total_bytes = 0
+        for page in raw_pages[:MAX_MEDIA_PAGES]:
+            if not isinstance(page, Mapping):
+                continue
+            p_path = str(page.get("media_path") or "").strip()
+            if not p_path:
+                raise ValueError("media_pages entry missing media_path")
+            full_page_path = _resolve_confined_scenario_media(
+                bundle_dir, scenario_doc, p_path
             )
+            page_bytes = full_page_path.read_bytes()
+            total_bytes += len(page_bytes)
+            p_mime = str(page.get("media_mime") or "image/png").strip().lower() or "image/png"
+            b64 = base64.b64encode(page_bytes).decode("ascii")
+            image_parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{p_mime};base64,{b64}"},
+                }
+            )
+        if image_parts:
+            content_multi: list[dict[str, Any]] = [
+                {"type": "text", "text": prompt},
+                *image_parts,
+            ]
+            label = (
+                f"[Attached {len(image_parts)} document pages ({total_bytes} bytes total)]\n\n"
+                f"{prompt}"
+            )
+            return content_multi, label
+
+    if media_kind in ("image", "audio") and media_path:
+        full_path = _resolve_confined_scenario_media(
+            bundle_dir, scenario_doc, media_path
+        )
         raw_bytes = full_path.read_bytes()
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         if media_kind == "image":
@@ -997,7 +1185,7 @@ def _build_multimodal_user_content(
                     "image_url": {"url": f"data:{mime};base64,{b64}"},
                 },
             ]
-            label = f"[Attached image: {rel.name} ({mime}, {len(raw_bytes)} bytes)]\n\n{prompt}"
+            label = f"[Attached image: {Path(media_path).name} ({mime}, {len(raw_bytes)} bytes)]\n\n{prompt}"
             return content, label
         audio_fmt = _audio_format_for(media_mime, media_path)
         mime = media_mime or f"audio/{audio_fmt}"
@@ -1008,7 +1196,7 @@ def _build_multimodal_user_content(
                 "input_audio": {"data": b64, "format": audio_fmt},
             },
         ]
-        label = f"[Attached audio: {rel.name} ({mime}, {len(raw_bytes)} bytes)]\n\n{prompt}"
+        label = f"[Attached audio: {Path(media_path).name} ({mime}, {len(raw_bytes)} bytes)]\n\n{prompt}"
         return content, label
 
     return prompt, prompt
