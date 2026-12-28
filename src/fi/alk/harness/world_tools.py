@@ -22,7 +22,7 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import timedelta
 from pathlib import Path
@@ -41,6 +41,7 @@ from fi.alk.harness.world.handler_child import (
 )
 from fi.alk.harness.world.handler_host import isolation_mode, run_handler
 from fi.alk.harness.world.runtime import WORLD_RULE, ToolError
+from fi.alk.harness.world.stores.pg_ops import insert_record, public_collections
 
 # A handler is a few statements against one world; anything slower is a broken handler, and
 # without a bound one stuck call would hold the world for the rest of the run.
@@ -73,6 +74,8 @@ class Db:
 
     def __init__(self, connection: psycopg.Connection) -> None:
         self._connection = connection
+        self.state: Any = None
+        self.session: dict[str, Any] = {}
 
     def query(self, sql: str, params: Any = ()) -> list[dict[str, Any]]:
         cursor = self._connection.execute(_postgres(sql), tuple(params))
@@ -88,8 +91,17 @@ class Db:
             0, int(self._connection.execute(_postgres(sql), tuple(params)).rowcount)
         )
 
+    def collections(self) -> list[str]:
+        return public_collections(self._connection, exclude_harness=True)
+
     def records(self, collection: str) -> list[dict[str, Any]]:
-        return self.query(f'SELECT * FROM "{collection}"')
+        cursor = self._connection.execute(
+            sql.SQL("SELECT * FROM {}").format(sql.Identifier(collection))
+        )
+        columns = [
+            getattr(column, "name", column[0]) for column in cursor.description or []
+        ]
+        return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
     def find(self, collection: str, **fields: Any) -> list[dict[str, Any]]:
         return [
@@ -97,6 +109,9 @@ class Db:
             for record in self.records(collection)
             if all(record.get(field) == value for field, value in fields.items())
         ]
+
+    def add(self, collection: str, record: Mapping[str, Any]) -> dict[str, Any]:
+        return insert_record(self._connection, collection, record)
 
 
 def load_handlers(

@@ -7661,12 +7661,20 @@ class CallRunnerImpl:
         )
         agent_session_error: _AgentSessionError | None = None
         if should_inspect_agent_log:
+            from .process_diagnostics import filter_harness_diagnostic_redactions
+
+            filtered_target_secrets = (
+                filter_harness_diagnostic_redactions(
+                    self._context.target_provider_secret_values, target_only=True
+                )
+                or {}
+            )
             # Prefix keys by source so overlapping env names across target, simulator, and local
             # auth maps never overwrite one another before redaction.
             secret_values = {
                 **{
                     f"target:{key}": value
-                    for key, value in self._context.target_provider_secret_values.items()
+                    for key, value in filtered_target_secrets.items()
                 },
                 **{
                     f"simulator:{key}": value

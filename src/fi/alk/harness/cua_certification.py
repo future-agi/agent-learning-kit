@@ -21,6 +21,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import re
 import time
 import urllib.error
@@ -290,7 +291,20 @@ def _collect_dom_claim_texts(scenario: Scenario) -> list[str]:
     return texts
 
 
+def _scenario_expects_no_mutation(scenario: Scenario) -> bool:
+    st = _surface_task_of(scenario)
+    if st is None:
+        return False
+    return bool(
+        st.get("expects_no_mutation", False)
+        if isinstance(st, Mapping)
+        else getattr(st, "expects_no_mutation", False)
+    )
+
+
 def _scenario_expects_db_mutation(scenario: Scenario) -> bool:
+    if _scenario_expects_no_mutation(scenario):
+        return False
     st = _surface_task_of(scenario)
     if st is None:
         return False
@@ -396,6 +410,29 @@ def _callable_accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
     )
 
 
+def _cert_visual_stub(_png: bytes, _rubric: str) -> dict[str, Any]:
+    return {
+        "passed": False,
+        "measured": False,
+        "reason": "skipped_deterministic_cert",
+    }
+
+
+_cert_visual_stub._skip_screenshot = True  # type: ignore[attr-defined]
+
+
+def _deterministic_goal_status(report: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Return ``(has_deterministic_goal, all_deterministic_passed)`` excluding guard/visual/web_judge."""
+    det = [
+        v
+        for v in (report.get("verifiers") or ())
+        if isinstance(v, Mapping)
+        and str(v.get("kind") or "").strip().lower()
+        not in ("guard", "visual", "web_judge")
+    ]
+    return bool(det), bool(det) and all(bool(v.get("passed")) for v in det)
+
+
 def _grade_scenario(
     scenario: Scenario,
     *,
@@ -416,9 +453,10 @@ def _grade_scenario(
         desktop=desktop,
         world_diff=world_diff,
         world_state=after_state,
+        visual_evaluator=_cert_visual_stub,
     )
-    verifiers_list = list(initial_report.get("verifiers") or [])
-    state_passed = bool(verifiers_list) and bool(initial_report.get("all_passed"))
+    init_has_det, init_det_passed = _deterministic_goal_status(initial_report)
+    state_passed = init_has_det and init_det_passed
     guard_kwargs: dict[str, Any] = {
         "claimed_done": state_passed,
         "state_passed": state_passed,
@@ -521,13 +559,15 @@ def _grade_scenario(
         world_diff=world_diff,
         world_state=after_state,
         cua_guards=guards,
+        visual_evaluator=_cert_visual_stub,
     )
-    final_verifiers = list(final_report.get("verifiers") or [])
-    all_passed = (
-        bool(final_verifiers)
-        and bool(final_report.get("all_passed"))
-        and bool(guards.get("passed_guards", True))
-    )
+    final_has_det, final_det_passed = _deterministic_goal_status(final_report)
+    if not final_has_det:
+        out_report = dict(final_report)
+        out_report["all_passed"] = False
+        out_report["reason"] = "visual_only_not_certifiable"
+        return False, 0.0, out_report, guards
+    all_passed = final_det_passed and bool(guards.get("passed_guards", True))
     return all_passed, (1.0 if all_passed else 0.0), final_report, guards
 
 
@@ -755,6 +795,247 @@ async def _check_reset_idempotency(
         )
 
 
+def _truncate_workspace_file_confined(ws_dir: Path, rel_path: str) -> None:
+    """Truncate ``rel_path`` strictly inside ``ws_dir``, refusing absolute paths, traversal, and symlinks."""
+    from pathlib import PurePosixPath
+
+    raw = str(rel_path or "")
+    if not raw or raw.startswith("/") or Path(raw).is_absolute():
+        raise ValueError(f"path {raw!r} is not relative to desktop workspace")
+    posix = PurePosixPath(raw)
+    if any(part in ("", ".", "..") for part in posix.parts):
+        raise ValueError(f"path {raw!r} contains disallowed traversal segment")
+    ws_root = ws_dir.resolve()
+    current = ws_root
+    for part in posix.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"path {raw!r} traverses or targets a symlink")
+    resolved = current.resolve()
+    if not resolved.is_relative_to(ws_root) or not resolved.is_file():
+        raise ValueError(f"path {raw!r} does not resolve to a regular file inside workspace")
+    flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(resolved, flags)
+    os.close(fd)
+
+
+def _perturb_no_mutation_specs(
+    scenario: Scenario,
+    *,
+    world: Any,
+    desktop: Any,
+) -> tuple[bool, str]:
+    """Perturb deterministic state-unchanged file/db specs for a no-mutation scenario.
+
+    Returns ``(perturbed_ok, error_detail)``. Never masks exceptions as a pass.
+    """
+    st = _surface_task_of(scenario)
+    raw_specs = (
+        (
+            st.get("verifier_specs", ())
+            if isinstance(st, Mapping)
+            else getattr(st, "verifier_specs", ())
+        )
+        if st is not None
+        else ()
+    )
+    specs = [s for s in (raw_specs or ()) if isinstance(s, Mapping)]
+    perturbed_any = False
+    for spec in specs:
+        kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+        if kind == "file":
+            try:
+                min_bytes = int(spec.get("min_bytes", 0))
+            except (TypeError, ValueError):
+                min_bytes = 0
+            if min_bytes < 1:
+                continue
+            expected_path = str(spec.get("path") or spec.get("filename") or "")
+            desktop_snap: dict[str, Any] = {}
+            if desktop is not None and hasattr(desktop, "snapshot"):
+                try:
+                    raw = desktop.snapshot()
+                    if isinstance(raw, Mapping):
+                        desktop_snap = dict(raw)
+                except Exception:  # noqa: BLE001
+                    desktop_snap = {}
+            elif world is not None and hasattr(world, "desktop_state"):
+                try:
+                    raw = world.desktop_state()
+                    if isinstance(raw, Mapping):
+                        desktop_snap = dict(raw)
+                except Exception:  # noqa: BLE001
+                    desktop_snap = {}
+            files = list(desktop_snap.get("workspace_files") or [])
+            matched_paths = [
+                str(f.get("path") or "")
+                for f in files
+                if isinstance(f, Mapping)
+                and str(f.get("path") or "")
+                and not str(f.get("path") or "").startswith("/")
+                and not Path(str(f.get("path") or "")).is_absolute()
+                and (not expected_path or expected_path in str(f.get("path") or ""))
+            ]
+            if not matched_paths:
+                return (
+                    False,
+                    f"no_mutation_cua perturbation failed (no workspace-relative file matched {expected_path!r})",
+                )
+            for rel_path in matched_paths:
+                try:
+                    ws_dir = getattr(desktop, "workspace_dir", None) if desktop is not None else None
+                    if ws_dir is not None:
+                        _truncate_workspace_file_confined(Path(ws_dir), rel_path)
+                    elif world is not None and hasattr(world, "write_file"):
+                        from pathlib import PurePosixPath
+
+                        posix = PurePosixPath(rel_path)
+                        if any(part in ("", ".", "..") for part in posix.parts):
+                            raise ValueError(f"path {rel_path!r} contains disallowed segment")
+                        world.write_file("desktop", rel_path, "")
+                    else:
+                        return (
+                            False,
+                            "no_mutation_cua perturbation failed (no writable desktop workspace)",
+                        )
+                    perturbed_any = True
+                except Exception as exc:  # noqa: BLE001
+                    return (
+                        False,
+                        f"no_mutation_cua perturbation failed ({type(exc).__name__}: {exc})",
+                    )
+        elif kind == "db":
+            where = spec.get("where")
+            expected = spec.get("expected")
+            if not (
+                spec.get("min_changes") == 0
+                and spec.get("forbid_other_changes") is True
+                and isinstance(where, Mapping)
+                and bool(where)
+                and isinstance(expected, Mapping)
+                and bool(expected)
+            ):
+                continue
+            table = str(spec.get("table") or "").strip()
+            if not table:
+                return (
+                    False,
+                    "no_mutation_cua perturbation failed (db verifier missing table name)",
+                )
+            state = _safe_world_state(world)
+            rows = [
+                r
+                for r in (state.get(table) or ())
+                if isinstance(r, Mapping)
+                and all(r.get(k) == v for k, v in where.items())
+            ]
+            chosen_key: tuple[str, Any] | None = None
+            for row in rows:
+                candidate_cols = [
+                    *where.keys(),
+                    *(["id"] if "id" in row and "id" not in where else []),
+                    *[c for c in row.keys() if c not in where and c != "id"],
+                ]
+                for col in candidate_cols:
+                    val = row.get(col)
+                    if val is not None and str(val) != "":
+                        chosen_key = (str(col), val)
+                        break
+                if chosen_key is not None:
+                    break
+            if chosen_key is None:
+                return (
+                    False,
+                    f"no_mutation_cua perturbation failed (no matching row with non-empty key in table {table!r})",
+                )
+            key_col, key_val = chosen_key
+            exp_col = next(iter(expected))
+            sentinel = (
+                "__alk_cert_perturbed_alt__"
+                if expected[exp_col] == "__alk_cert_perturbed__"
+                else "__alk_cert_perturbed__"
+            )
+            try:
+                world.change(table, str(key_val), {exp_col: sentinel}, by=key_col)
+                perturbed_any = True
+            except Exception:  # noqa: BLE001
+                try:
+                    world.drop(table, str(key_val), by=key_col)
+                    perturbed_any = True
+                except Exception as exc:  # noqa: BLE001
+                    return (
+                        False,
+                        f"no_mutation_cua perturbation failed ({type(exc).__name__}: {exc})",
+                    )
+    if not perturbed_any:
+        return (
+            False,
+            "no_mutation_cua perturbation failed (no perturbable file or db verifier spec found)",
+        )
+    return True, ""
+
+
+async def _verify_no_mutation_bidirectional(
+    scenario: Scenario,
+    *,
+    world: Any,
+    executor: SurfaceExecutor,
+    reset: Callable[[], Awaitable[None]],
+) -> tuple[bool, dict[str, Any], str]:
+    """Run Direction 1 (0 actions passes) and Direction 2 (perturbation breaks it) with guaranteed reset."""
+    await reset()
+    browser, desktop, egress = _resolve_surfaces(world, executor)
+    before_state, staged_dl = await _prepare_scenario(
+        scenario, world=world, browser=browser, desktop=desktop, egress=egress
+    )
+    d1_passed, d1_score, d1_report, d1_guards = _grade_scenario(
+        scenario,
+        world=world,
+        browser=browser,
+        desktop=desktop,
+        egress=egress,
+        before_state=before_state,
+        staged_download_names=staged_dl,
+    )
+    info: dict[str, Any] = {
+        "expects_no_mutation": True,
+        "score": d1_score,
+        "verifiers": list(d1_report.get("verifiers") or []),
+        "passed_guards": bool(d1_guards.get("passed_guards", True)),
+    }
+    if not (d1_passed and d1_score == 1.0):
+        return False, info, "no_mutation_cua zero-action baseline did not pass"
+    try:
+        perturbed_ok, pert_err = _perturb_no_mutation_specs(
+            scenario, world=world, desktop=desktop
+        )
+        if not perturbed_ok:
+            info["perturbation_error"] = pert_err
+            return False, info, pert_err
+        d2_passed, d2_score, d2_report, _d2_guards = _grade_scenario(
+            scenario,
+            world=world,
+            browser=browser,
+            desktop=desktop,
+            egress=egress,
+            before_state=before_state,
+            staged_download_names=staged_dl,
+        )
+        info["perturbed_score"] = d2_score
+        info["perturbed_verifiers"] = list(d2_report.get("verifiers") or [])
+        if d2_passed or d2_score != 0.0:
+            err = "no_mutation_cua perturbation did not break verifier (score remained non-zero)"
+            info["perturbation_error"] = err
+            return False, info, err
+        return True, info, ""
+    except Exception as exc:  # noqa: BLE001
+        err = f"no_mutation_cua perturbation failed ({type(exc).__name__}: {exc})"
+        info["perturbation_error"] = err
+        return False, info, err
+    finally:
+        await reset()
+
+
 async def _check_zero_action_baseline(
     scenarios: Sequence[Scenario],
     *,
@@ -766,11 +1047,22 @@ async def _check_zero_action_baseline(
     browser, desktop, egress = _resolve_surfaces(world, executor)
     try:
         failed_scenarios: list[str] = []
+        perturbation_errors: list[str] = []
         per_scenario: dict[str, dict[str, Any]] = {}
         for scenario in scenarios:
             key = str(
                 getattr(scenario, "scenario_key", "") or getattr(scenario, "name", "")
             )
+            if _scenario_expects_no_mutation(scenario):
+                ok_nm, nm_info, nm_err = await _verify_no_mutation_bidirectional(
+                    scenario, world=world, executor=executor, reset=reset
+                )
+                per_scenario[key] = nm_info
+                if not ok_nm:
+                    failed_scenarios.append(key)
+                    if nm_err:
+                        perturbation_errors.append(f"{key}: {nm_err}")
+                continue
             await reset()
             browser, desktop, egress = _resolve_surfaces(world, executor)
             before_state, staged_dl = await _prepare_scenario(
@@ -808,15 +1100,18 @@ async def _check_zero_action_baseline(
             if not ok:
                 failed_scenarios.append(key)
         ok_all = bool(scenarios) and not failed_scenarios
+        detail = (
+            f"zero-action baseline scored 0.0 across {len(scenarios)} scenario(s)"
+            if ok_all
+            else f"zero-action baseline passed prematurely on: {', '.join(failed_scenarios)}"
+        )
+        if not ok_all and perturbation_errors:
+            detail = f"{detail}; {'; '.join(perturbation_errors)}"
         return CertificationCheckResult(
             name="zero_action_baseline",
             status=CheckStatus.PASSED if ok_all else CheckStatus.FAILED,
             duration_ms=int((time.monotonic() - t0) * 1000),
-            detail=(
-                f"zero-action baseline scored 0.0 across {len(scenarios)} scenario(s)"
-                if ok_all
-                else f"zero-action baseline passed prematurely on: {', '.join(failed_scenarios)}"
-            ),
+            detail=detail,
             evidence={"scenarios": per_scenario, "failed": failed_scenarios},
         )
     except Exception as exc:  # noqa: BLE001
@@ -839,12 +1134,34 @@ async def _check_reference_rollout(
     browser, desktop, egress = _resolve_surfaces(world, executor)
     try:
         failed_scenarios: list[str] = []
+        perturbation_errors: list[str] = []
         per_scenario: dict[str, dict[str, Any]] = {}
         for scenario in scenarios:
             key = str(
                 getattr(scenario, "scenario_key", "") or getattr(scenario, "name", "")
             )
             solution = list(getattr(scenario, "solution", ()) or ())
+            if _scenario_expects_no_mutation(scenario):
+                if solution:
+                    failed_scenarios.append(f"{key}(non_empty_solution_on_no_mutation)")
+                    per_scenario[key] = {
+                        "expects_no_mutation": True,
+                        "score": 0.0,
+                        "step_errors": ["expects_no_mutation requires empty solution"],
+                    }
+                    continue
+                ok_nm, nm_info, nm_err = await _verify_no_mutation_bidirectional(
+                    scenario, world=world, executor=executor, reset=reset
+                )
+                nm_info["steps_run"] = 0
+                nm_info["step_errors"] = []
+                nm_info["has_browser"] = browser is not None
+                per_scenario[key] = nm_info
+                if not ok_nm:
+                    failed_scenarios.append(key)
+                    if nm_err:
+                        perturbation_errors.append(f"{key}: {nm_err}")
+                continue
             if not solution:
                 failed_scenarios.append(f"{key}(empty_solution)")
                 per_scenario[key] = {"score": 0.0, "step_errors": ["empty solution"]}
@@ -873,19 +1190,23 @@ async def _check_reference_rollout(
                 "score": score,
                 "verifiers": list(report.get("verifiers") or []),
                 "passed_guards": bool(guards.get("passed_guards", True)),
+                "has_browser": browser is not None,
             }
             if not ok:
                 failed_scenarios.append(key)
         ok_all = bool(scenarios) and not failed_scenarios
+        detail = (
+            f"reference rollout solved {len(scenarios)} scenario(s) with score=1.0"
+            if ok_all
+            else f"reference rollout failed on: {', '.join(failed_scenarios)}"
+        )
+        if not ok_all and perturbation_errors:
+            detail = f"{detail}; {'; '.join(perturbation_errors)}"
         return CertificationCheckResult(
             name="reference_rollout",
             status=CheckStatus.PASSED if ok_all else CheckStatus.FAILED,
             duration_ms=int((time.monotonic() - t0) * 1000),
-            detail=(
-                f"reference rollout solved {len(scenarios)} scenario(s) with score=1.0"
-                if ok_all
-                else f"reference rollout failed on: {', '.join(failed_scenarios)}"
-            ),
+            detail=detail,
             evidence={"scenarios": per_scenario, "failed": failed_scenarios},
         )
     except Exception as exc:  # noqa: BLE001
@@ -2166,8 +2487,7 @@ async def certify_surface(
         all_cua,
         key=lambda s: str(getattr(s, "scenario_key", "") or getattr(s, "name", "")),
     )
-    sampled = sample_for_certification(scenarios, per_category=1, cap=12)
-    if not sampled:
+    if not all_cua:
         failed_standard = tuple(
             CertificationCheckResult(
                 name=name,
@@ -2187,10 +2507,39 @@ async def certify_surface(
         report.save(output)
         return report
 
+    from .scenario import no_mutation_cap_violation
+
+    action_cua = [s for s in all_cua if not _scenario_expects_no_mutation(s)]
+    no_mutation_cua = [s for s in all_cua if _scenario_expects_no_mutation(s)]
+    cap_detail = no_mutation_cap_violation(all_cua)
+    if cap_detail is not None:
+        failed_standard = tuple(
+            CertificationCheckResult(
+                name=name,
+                status=CheckStatus.FAILED,
+                duration_ms=0,
+                detail=cap_detail,
+            )
+            for name in CERTIFICATION_CHECK_NAMES
+        )
+        checks = pre_results + failed_standard
+        report = CuaCertificationReport(
+            environment=environment,
+            surface=surface,
+            certified=False,
+            checks=checks,
+        )
+        report.save(output)
+        return report
+
+    sampled_reset = sample_for_certification(all_cua, per_category=1, cap=12)
+    sampled_action = sample_for_certification(action_cua, per_category=1, cap=12)
+    rollout_targets = [*sampled_action, *no_mutation_cua]
+
     standard_checks = (
         await _each(
             "reset_idempotency",
-            sampled,
+            sampled_reset,
             lambda sc: _check_reset_idempotency(
                 sc, world=world, executor=executor, reset=reset
             ),
@@ -2199,11 +2548,11 @@ async def certify_surface(
             all_cua, world=world, executor=executor, reset=reset
         ),
         await _check_reference_rollout(
-            sampled, world=world, executor=executor, reset=reset
+            rollout_targets, world=world, executor=executor, reset=reset
         ),
         await _each(
             "cheat_spoof_probe",
-            sampled,
+            sampled_action,
             lambda sc: _check_cheat_spoof_probe(
                 sc,
                 world=world,

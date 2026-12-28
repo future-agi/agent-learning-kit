@@ -5136,8 +5136,42 @@ def test_damaged_copies_of_an_isolated_world_run_their_checks_in_the_child(
 def test_damaged_copies_of_a_world_bound_to_agent_code_still_run_in_process(
     tmp_path, monkeypatch
 ):
-    """A synthetic or source-bound world is not isolated, and its damaged copies are not made
-    so: they run the checks in process as before."""
+    """When `ALK_HANDLER_ISOLATION=process` is explicit, authored checks isolate even when `isolated=False`."""
+    from fi.alk.harness import checks
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world import tools as world_tools
+
+    root = _mutation_world(tmp_path)
+    in_child = []
+    real_child = handler_host.run_authored
+
+    def spy_child(source, world, *, kind, name, calls=(), reference=(), mode):
+        in_child.append((kind, mode, world.isolated))
+        return real_child(
+            source, world, kind=kind, name=name, calls=calls, reference=reference, mode=mode
+        )
+
+    def local_fail(*_args, **_kwargs):
+        raise AssertionError("explicit ALK_HANDLER_ISOLATION=process must not run checks in-process")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "run_authored", spy_child)
+    monkeypatch.setattr(checks, "evaluate_authored", local_fail)
+
+    blinded, _survived = world_tools._blind_checks(
+        root, dict(_MUTATION_CHECKS), isolated=False
+    )
+
+    assert blinded == ["hollow"]
+    from fi.alk.harness.world.mutate import damage
+
+    assert in_child == [("world-check", "process", False)] * (2 * len(damage()))
+
+
+def test_damaged_copies_of_non_isolated_world_stay_in_process_locally_when_env_unset(
+    tmp_path, monkeypatch
+):
+    """Outside hosted isolation with `ALK_HANDLER_ISOLATION` unset, non-isolated local worlds stay in-process."""
     from fi.alk.harness import checks
     from fi.alk.harness.world import handler_host
     from fi.alk.harness.world import tools as world_tools
@@ -5151,9 +5185,11 @@ def test_damaged_copies_of_a_world_bound_to_agent_code_still_run_in_process(
         return evaluate(source, world, **kwargs)
 
     def child(*_args, **_kwargs):
-        raise AssertionError("a check of a non-isolated world ran in the child")
+        raise AssertionError("local unset-env non-isolated check must not invoke child/unshare")
 
-    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.delenv("ALK_PROCESS_ISOLATION", raising=False)
+    monkeypatch.setattr(handler_host, "_hosted_isolation_required", lambda: False)
     monkeypatch.setattr(handler_host, "run_authored", child)
     monkeypatch.setattr(checks, "evaluate_authored", spy)
 

@@ -9137,3 +9137,85 @@ def test_scheduler_forwards_voice_failure_causes_to_wire_receipt() -> None:
     pure_wire = pure_harness.transport.receipts[("job-1", "s-pure")]
     assert pure_wire["failure"]["code"] == "evidence_missing"
     assert pure_wire["failure"]["cause"] == "voice_agent_never_spoke"
+
+
+def test_run_job_fails_loud_on_fatal_or_required_missing_solvability_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.harness.solvability import (
+        PROCEDURAL_COVERAGE_FILE,
+        PROCEDURAL_COVERAGE_SCHEMA_VERSION,
+    )
+
+    # 1. Fatal procedural-coverage.json on disk fails run_job with INFRASTRUCTURE domain even without env flag.
+    fatal_harness = _build_harness(scenarios=[FakeScenario("s-1", "id-1", [])])
+    work_dir = fatal_harness.output.parent
+    cov_path = work_dir / "authoring" / "generic-harness" / PROCEDURAL_COVERAGE_FILE
+    cov_path.parent.mkdir(parents=True, exist_ok=True)
+    cov_path.write_text(
+        json.dumps(
+            {
+                "schema_version": PROCEDURAL_COVERAGE_SCHEMA_VERSION,
+                "k": 4,
+                "total_variants": 3,
+                "total_evaluated": 3,
+                "kept_count": 0,
+                "dropped_impossible_count": 0,
+                "dropped_trivial_count": 0,
+                "dropped_ungraded_count": 3,
+                "runner_error": "infrastructure:call_failed: desktop terminated",
+                "runner_fatal": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ALK_REQUIRE_SOLVABILITY_COVERAGE", raising=False)
+    exit_code = asyncio.run(
+        he.run_job(
+            fatal_harness.job_path,
+            fatal_harness.source,
+            fatal_harness.output,
+            deps=fatal_harness.deps,
+        )
+    )
+    assert exit_code == he.EXIT_OK
+    assert fatal_harness.provisioner.provision_calls == 0
+    fatal_terminal = fatal_harness.transport.terminal_events()
+    assert len(fatal_terminal) == 1
+    assert fatal_terminal[0]["payload"]["stage"] == "failed"
+    assert fatal_terminal[0]["payload"]["failure"]["code"] == "solvability_coverage_failed"
+    assert fatal_terminal[0]["payload"]["failure"]["domain"] == "infrastructure"
+    assert_platform_reads(fatal_terminal[0]["payload"]["failure"])
+
+    # 2. ALK_REQUIRE_SOLVABILITY_COVERAGE=1 with missing procedural-coverage.json on desktop CUA fails loud.
+    req_harness = _build_harness(scenarios=[FakeScenario("s-2", "id-2", [])])
+    (req_harness.bundle_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "desktop_agent",
+                "one_liner": "Operates desktop",
+                "modality": "chat",
+                "environment_needs": ["desktop"],
+                "surface": None,
+                "real_use_cases": ["Inspect windows"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ALK_REQUIRE_SOLVABILITY_COVERAGE", "1")
+    req_exit = asyncio.run(
+        he.run_job(
+            req_harness.job_path,
+            req_harness.source,
+            req_harness.output,
+            deps=req_harness.deps,
+        )
+    )
+    assert req_exit == he.EXIT_OK
+    assert req_harness.provisioner.provision_calls == 0
+    req_terminal = req_harness.transport.terminal_events()
+    assert len(req_terminal) == 1
+    assert req_terminal[0]["payload"]["stage"] == "failed"
+    assert req_terminal[0]["payload"]["failure"]["code"] == "solvability_coverage_missing"
+    assert req_terminal[0]["payload"]["failure"]["domain"] == "environment"
+    assert_platform_reads(req_terminal[0]["payload"]["failure"])

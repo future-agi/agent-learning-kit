@@ -4285,20 +4285,33 @@ def compose_bundle(
             ignore=lambda directory, names: [
                 name
                 for name in names
-                if name in left_out and Path(directory) == suite_root / SCENARIOS
+                if (name in left_out and Path(directory) == suite_root / SCENARIOS)
+                or name in _STRAY_NAMES
+                or name.endswith(_STRAY_SUFFIXES)
             ],
         )
         for name in (SUB_GOALS, "simulator_prompt.md"):
             if (suite_root / name).is_file():
                 shutil.copyfile(suite_root / name, staging / name)
-        shutil.copytree(world_root / WORLD / "handlers", staging / "handlers")
+        _bytecode_ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+        shutil.copytree(
+            world_root / WORLD / "handlers",
+            staging / "handlers",
+            ignore=_bytecode_ignore,
+        )
         server = staging / TOOL_SERVER_DIRECTORY
-        shutil.copytree(world_root / WORLD / "handlers", server / "handlers")
+        shutil.copytree(
+            world_root / WORLD / "handlers",
+            server / "handlers",
+            ignore=_bytecode_ignore,
+        )
         shutil.copyfile(world_root / TOOLS, server / TOOLS)
         if (world_root / SERVERS).is_file():
             shutil.copyfile(world_root / SERVERS, server / SERVERS)
         if (world_root / ATTACHED).is_dir():
-            shutil.copytree(world_root / ATTACHED, server / ATTACHED)
+            shutil.copytree(
+                world_root / ATTACHED, server / ATTACHED, ignore=_bytecode_ignore
+            )
         if site is not None:
             _copy_site_assets(world_root, server)
         if (world_root / REPLAY).exists() or (world_root / REPLAY).is_symlink():

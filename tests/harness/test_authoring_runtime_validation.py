@@ -6248,3 +6248,361 @@ def test_strict_pair_validation_still_rejects_the_same_case(tmp_path, monkeypatc
         _validate_invariants_with_stubs(
             tmp_path, monkeypatch, run_evidence={}, strict=True
         )
+
+
+@pytest.mark.parametrize(
+    ("case_name", "agent_source"),
+    [
+        (
+            "direct_print",
+            "print('Store loaded')\n\ndef run_agent(message: str) -> str:\n    return message\n",
+        ),
+        (
+            "setup_tracing",
+            "def setup_tracing():\n    print('tracing ready')\n\n"
+            "setup_tracing()\n\n"
+            "def run_agent(message: str) -> str:\n    return message\n",
+        ),
+        (
+            "otel_instrumentor",
+            "from openinference import OpenAIInstrumentor\n"
+            "OpenAIInstrumentor().instrument(tracer_provider=object())\n\n"
+            "def run_agent(message: str) -> str:\n    return message\n",
+        ),
+    ],
+)
+def test_probe_runtime_readiness_rejects_callable_only_python_command_before_false_pass(
+    tmp_path: Path, case_name: str, agent_source: str
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.authoring_runtime_validation import _probe_runtime_readiness
+    from fi.alk.harness.contract import AgentContract, Runtime, RuntimeInterface
+
+    source = tmp_path / f"src_{case_name}"
+    source.mkdir()
+    (source / "agent.py").write_text(agent_source, encoding="utf-8")
+    authoring = tmp_path / f"auth_{case_name}"
+    authoring.mkdir()
+
+    contract = AgentContract(
+        name="demo",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "agent.py"],
+            interface=RuntimeInterface(
+                kind="command",
+                protocol="fi.alk",
+                command_input={"mode": "stdin_text"},
+            ),
+        ),
+    )
+
+    factory_called = False
+
+    class _ExplodingFactory:
+        async def create(self, *_a, **_k):
+            nonlocal factory_called
+            factory_called = True
+            raise AssertionError("factory.create must not be called before CLI check fails")
+
+    runtime = SimpleNamespace(
+        endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:9999")}
+    )
+    job = SimpleNamespace(seed=0)
+    manifest = SimpleNamespace(digest="sha256:" + "0" * 64)
+
+    with pytest.raises(RuntimeValidationError, match="command-entrypoint-not-cli") as exc_info:
+        asyncio.run(
+            _probe_runtime_readiness(
+                job=job,
+                source=source,
+                authoring=authoring,
+                manifest=manifest,
+                contract=contract,
+                provider=SimpleNamespace(),
+                runtime=runtime,
+                factory=_ExplodingFactory(),
+                work=tmp_path,
+                values={},
+                redactions=[],
+            )
+        )
+    assert factory_called is False
+    assert exc_info.value.diagnostics
+    assert exc_info.value.diagnostics[0].code == "chat_ingress_failed"
+
+
+def test_validate_once_preserves_target_default_model_while_redacting_keys_simulator_and_build_inputs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fi.alk.harness import (
+        authoring_runtime_validation,
+        bundle_author_v2,
+        hosted_entrypoint,
+        input_requests,
+        process_preflight,
+        process_runtime,
+    )
+    from fi.alk.harness.bundle_v2 import BundleRuntimeV2, EvidenceSeam, RuntimeKindV2
+
+    # Reproduce l5-dspy: DEFAULT_MODEL + ANTHROPIC_API_KEY under target_provider,
+    # ALK_HARNESS_MODEL under simulator_provider, plus a long build_input value.
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    source = tmp_path / "source"
+    source.mkdir()
+    secrets_file = tmp_path / "secrets.json"
+    raw_secrets = {
+        "ANTHROPIC_API_KEY": "sk-ant-secret-key-9876543210",
+        "DEFAULT_MODEL": "claude-3-opus-20240229",
+        "ALK_HARNESS_MODEL": "gemini-sim-secret-2026",
+    }
+    secrets_file.write_text(json.dumps(raw_secrets), encoding="utf-8")
+
+    build_input_secret = "custom-long-build-input-token-012345"
+    monkeypatch.setattr(
+        input_requests,
+        "sync_non_secret_build_inputs",
+        lambda _job, _authoring: {"CUSTOM_TENANT_URL": build_input_secret},
+    )
+    purposes = {
+        "ANTHROPIC_API_KEY": "target_provider",
+        "DEFAULT_MODEL": "target_provider",
+        "ALK_HARNESS_MODEL": "simulator_provider",
+    }
+    monkeypatch.setattr(
+        hosted_entrypoint,
+        "job_secret_purposes",
+        lambda _job: purposes,
+    )
+
+    class _BoomProvider:
+        async def provision(self, *args, **kwargs):
+            log_dir = authoring / "generic-harness" / "process-logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "worlds-w0-agent-test.log").write_text(
+                "Configured DSPy with model: anthropic/claude-3-opus-20240229\n"
+                f"key=sk-ant-secret-key-9876543210 sim=gemini-sim-secret-2026 bi={build_input_secret}\n",
+                encoding="utf-8",
+            )
+            raise process_runtime.ProcessRuntimeError(
+                "start",
+                "readiness_timeout",
+                "Configured DSPy with model: anthropic/claude-3-opus-20240229 "
+                f"(key=sk-ant-secret-key-9876543210 sim=gemini-sim-secret-2026 bi={build_input_secret})",
+                process="agent",
+            )
+
+        async def close(self, **kwargs) -> None:
+            pass
+
+    monkeypatch.setattr(
+        authoring_runtime_validation,
+        "_runtime_provider",
+        lambda *a, **k: _BoomProvider(),
+    )
+    monkeypatch.setattr(
+        authoring_runtime_validation,
+        "_prepare_runtime_work",
+        lambda _job, _work, sp, **_k: sp,
+    )
+
+    def _author_bundle(**kwargs):
+        kwargs["output"].mkdir(parents=True, exist_ok=True)
+        (kwargs["output"] / "contract.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(
+            digest="sha256:t",
+            processes=(),
+            metadata={},
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+            ),
+        )
+
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", _author_bundle)
+    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
+
+    job = SimpleNamespace(
+        agent=SimpleNamespace(secret_refs={}),
+        scenario_count=1,
+        seed=0,
+        runtime=SimpleNamespace(cpu_units=4, memory_mb=8192),
+        metadata={"generic_harness_v1": True},
+    )
+    with pytest.raises(authoring_runtime_validation.RuntimeValidationError) as exc_info:
+        asyncio.run(
+            validate_once(
+                job,
+                source,
+                authoring,
+                secrets_path=secrets_file,
+            )
+        )
+
+    # 1. validate_once preserves DEFAULT_MODEL while redacting API key, simulator model, and long build_inputs.
+    err_text = str(exc_info.value)
+    assert "anthropic/claude-3-opus-20240229" in err_text
+    assert "sk-ant-secret-key-9876543210" not in err_text
+    assert "gemini-sim-secret-2026" not in err_text
+    assert build_input_secret not in err_text
+    evidence_blobs = "\n".join(
+        part
+        for part in (
+            exc_info.value.process_evidence,
+            exc_info.value.target_process_evidence,
+        )
+        if part
+    )
+    assert evidence_blobs
+    assert "anthropic/claude-3-opus-20240229" in evidence_blobs
+    assert "sk-ant-secret-key-9876543210" not in evidence_blobs
+    assert "gemini-sim-secret-2026" not in evidence_blobs
+    assert build_input_secret not in evidence_blobs
+
+    # 2. _build_step_evidence preserves DEFAULT_MODEL while redacting API key and simulator model.
+    evidence_text = process_runtime._build_step_evidence(
+        stdout=(
+            "Configured DSPy with model: anthropic/claude-3-opus-20240229\n"
+            "key=sk-ant-secret-key-9876543210 sim=gemini-sim-secret-2026\n"
+        ),
+        stderr='[anthropic/claude-3-opus-20240229] model "claude-3-opus-20240229" not found',
+        step=["uv", "run", "agent.py"],
+        process="agent",
+        attempt=0,
+        directory=tmp_path,
+        secret_values=raw_secrets,
+        retain_log=None,
+        secret_purposes=purposes,
+    )
+    assert "anthropic/claude-3-opus-20240229" in evidence_text
+    assert 'model "claude-3-opus-20240229" not found' in evidence_text
+    assert "sk-ant-secret-key-9876543210" not in evidence_text
+    assert "gemini-sim-secret-2026" not in evidence_text
+
+    # 3. _retain_process_log filters self._secret_values using self._secret_purposes.
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    agent_log = work_dir / "agent.log"
+    agent_log.write_text(
+        "Configured DSPy with model: anthropic/claude-3-opus-20240229\n"
+        "key=sk-ant-secret-key-9876543210 sim=gemini-sim-secret-2026\n",
+        encoding="utf-8",
+    )
+    retain_dir = tmp_path / "retained-logs"
+    provider = process_runtime.ProcessRuntimeProvider(generic_artifact_root=retain_dir)
+    provider._diagnostic_work_directory = work_dir
+    provider._secrets_loaded = True
+    provider._secret_values = dict(raw_secrets)
+    provider._secret_purposes = dict(purposes)
+    provider._retain_process_log(agent_log)
+    retained_logs = list(retain_dir.rglob("*.log"))
+    assert len(retained_logs) == 1
+    retained_text = retained_logs[0].read_text(encoding="utf-8")
+    assert "anthropic/claude-3-opus-20240229" in retained_text
+    assert "sk-ant-secret-key-9876543210" not in retained_text
+    assert "gemini-sim-secret-2026" not in retained_text
+def test_check_setups_preserves_bounded_simulator_failure_and_diagnostics_across_scenarios(
+    tmp_path, monkeypatch
+):
+    """Bug #18: multi-scenario ready_broken failures must preserve HarnessFailure(SIMULATOR, ready_broken),
+    bounded message (<=2000), merged scenario_keys, and ready_condition_invalid diagnostics."""
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness import (
+        authoring_runtime_validation as module,
+        bundle_author_v2,
+        hosted_entrypoint,
+        hosted_scheduler,
+        process_preflight,
+        source_data_invariants,
+    )
+    from fi.alk.harness.hosted_scheduler import ReceiptFailure
+    from fi.alk.harness.job import FailureDomain, HarnessStage
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    original = tmp_path / "execution-secrets.json"
+    original.write_text("{}")
+    runtime = SimpleNamespace(endpoints={}, world_index=0)
+    provider = SimpleNamespace(
+        provision=AsyncMock(return_value=[runtime]),
+        reset=AsyncMock(),
+        close=AsyncMock(),
+    )
+    world = SimpleNamespace()
+    world.read_only = lambda: world
+    factory = SimpleNamespace(create=AsyncMock(return_value=world))
+
+    def compile_bundle(*, output, **kwargs):
+        for key in ("case_alpha", "case_beta"):
+            folder = output / "scenarios" / key
+            (folder / "checks").mkdir(parents=True)
+            (folder / "scenario.json").write_text(
+                json.dumps({"scenario_key": key, "sub_goals": ["works"], "instruction": "test"})
+            )
+            (folder / "setup.py").write_text("def setup(world):\n    return None\n")
+            (folder / "ready.py").write_text("def ready(world):\n    return None\n")
+            (folder / "checks" / "works.py").write_text("def check(world, calls):\n    return True\n")
+        (output / "contract.json").write_text('{"modality":"chat","tools":[]}')
+        return SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL
+            )
+        )
+
+    long_detail = "RuntimeError: ready worker raised AttributeError " + ("x" * 1500)
+
+    async def phase(fn, target, *, phase, **kwargs):
+        if phase == "ready":
+            return SimpleNamespace(
+                value=None,
+                failure=ReceiptFailure(
+                    domain="simulator",
+                    stage="running",
+                    code="ready_broken",
+                    message=long_detail,
+                ),
+            )
+        return SimpleNamespace(value=True, failure=None)
+
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "_runtime_provider", lambda *args, **kwargs: provider)
+    monkeypatch.setattr(module, "play_this_attempt", AsyncMock())
+    monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", lambda *args: factory)
+    monkeypatch.setattr(hosted_scheduler, "_run_phase", phase)
+    monkeypatch.setattr(source_data_invariants, "check_invariants", AsyncMock())
+
+    job = SimpleNamespace(
+        job_id="validation-ready-broken",
+        agent=SimpleNamespace(secret_refs={}),
+        scenario_count=2,
+        seed=0,
+        runtime=SimpleNamespace(cpu_units=1, memory_mb=4096),
+        metadata={},
+    )
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            validate_once(
+                job,
+                tmp_path,
+                authoring,
+                secrets_path=original,
+                local_runtime=True,
+                skip_invariants=True,
+            )
+        )
+
+    err = exc_info.value
+    assert err.phase == "scenarios"
+    assert err.failure is not None
+    assert err.failure.code == "ready_broken"
+    assert err.failure.domain is FailureDomain.SIMULATOR
+    assert err.failure.stage is HarnessStage.VALIDATING_SCENARIOS
+    assert len(err.failure.message) <= 2000
+    assert err.failure.details.get("scenario_keys") == ["case_alpha", "case_beta"]
+    assert any(d.code == "ready_condition_invalid" for d in err.diagnostics)

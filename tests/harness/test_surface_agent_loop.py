@@ -1410,3 +1410,311 @@ def test_loop_reports_deadline_exceeded_when_later_turn_observe_crosses_run_dead
     assert res.status == "deadline_exceeded"
     assert res.turns == 1
     assert policy.closed is True
+
+
+def test_surface_agent_call_runner_loads_reference_image_slugged_and_caps_size(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import base64
+    from fi.alk.harness.cua_rl_lane import (
+        DEFAULT_MAX_REFERENCE_IMAGE_BYTES,
+        load_surface_reference_png,
+    )
+
+    class _Adapter:
+        async def upload_artifact(self, *_a: Any, **_k: Any) -> str:
+            return "sha256:t"
+
+    class _World:
+        def __init__(self) -> None:
+            self.browser_session = _FakeBrowser()
+            self.desktop_session = None
+
+    class _CapturingPolicy:
+        def __init__(self) -> None:
+            self.seen_tasks: list[dict[str, Any]] = []
+
+        async def act(self, obs, *, task, tools):
+            del obs, tools
+            self.seen_tasks.append(dict(task))
+            return PolicyTurn(actions=[], done=True, message="done")
+
+        async def close(self) -> None:
+            pass
+
+    ctx = _context(tmp_path / "run", connector="hosted_agent", environment_needs=["browser"])
+    scenarios_dir = ctx.bundle_dir / "scenarios"
+    # Invalid / non-dict scenario.json files must be skipped safely during slug scan.
+    bad_dir = scenarios_dir / "00_corrupt"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "scenario.json").write_text("{not-json", encoding="utf-8")
+    list_dir = scenarios_dir / "01_list"
+    list_dir.mkdir(parents=True)
+    (list_dir / "scenario.json").write_text("[]", encoding="utf-8")
+
+    # Slugged folder whose scenario_key matches "sc-ref".
+    slug_dir = scenarios_dir / "folder_slug"
+    slug_dir.mkdir(parents=True)
+    png_bytes = b"\x89PNG\r\n\x1a\nFAKEPNG"
+    (slug_dir / "ref.png").write_bytes(png_bytes)
+    (slug_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "sc-ref",
+                "name": "display-name",
+                "instruction": "Match the reference screenshot.",
+                "surface_task": {
+                    "category": "core_workflow",
+                    "reference_image": "  ref.png  ",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    scenario = SimpleNamespace(
+        scenario_key="sc-ref",
+        scenario_id="id-ref",
+        instruction="Match the reference screenshot.",
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-0",
+        bundle_digest="sha256:" + "0" * 64,
+        world_index=0,
+        state=RuntimeState.READY,
+        endpoints={},
+    )
+
+    policy = _CapturingPolicy()
+    runner = SurfaceAgentCallRunner(_Adapter(), ctx, policy_factory=lambda _s: policy)
+    outcome = asyncio.run(runner.run(scenario, runtime, world=_World()))
+    assert outcome.stop_reason == "completed"
+    assert len(policy.seen_tasks) == 1
+    assert policy.seen_tasks[0]["reference_png_b64"] == base64.b64encode(
+        png_bytes
+    ).decode("ascii")
+
+    # Oversized reference image fails open in SurfaceAgentCallRunner (no crash, key omitted)
+    # while load_surface_reference_png(..., fail_open=False) raises OSError for lane_releases.
+    monkeypatch.setattr(
+        "fi.alk.harness.surface_agent.DEFAULT_MAX_REFERENCE_IMAGE_BYTES", 4
+    )
+    policy2 = _CapturingPolicy()
+    runner2 = SurfaceAgentCallRunner(_Adapter(), ctx, policy_factory=lambda _s: policy2)
+    outcome2 = asyncio.run(runner2.run(scenario, runtime, world=_World()))
+    assert outcome2.stop_reason == "completed"
+    assert "reference_png_b64" not in policy2.seen_tasks[0]
+
+    with pytest.raises(OSError, match="exceeds max_bytes"):
+        load_surface_reference_png(
+            scenarios_dir,
+            "ref.png",
+            ("sc-ref",),
+            max_bytes=4,
+            fail_open=False,
+        )
+
+    # Unreadable file raises OSError when fail_open=False and returns None when fail_open=True.
+    ref_path = slug_dir / "ref.png"
+    original_open = Path.open
+
+    def _fail_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == ref_path.resolve():
+            raise PermissionError("denied")
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _fail_open)
+    assert (
+        load_surface_reference_png(
+            scenarios_dir,
+            "ref.png",
+            ("sc-ref",),
+            max_bytes=DEFAULT_MAX_REFERENCE_IMAGE_BYTES,
+            fail_open=True,
+        )
+        is None
+    )
+    with pytest.raises(OSError, match="denied"):
+        load_surface_reference_png(
+            scenarios_dir,
+            "ref.png",
+            ("sc-ref",),
+            max_bytes=None,
+            fail_open=False,
+        )
+
+
+def test_run_surface_episode_completes_cleanly_on_desktop_terminate(
+    tmp_path: Path,
+) -> None:
+    """Calling desktop_terminate with done=False (as ModelSurfacePolicy returns for any tool call)
+    must complete the episode cleanly instead of looping into observe() -> desktop already terminated.
+    """
+    from fi.alk.harness.desktop_door import DesktopSession
+    from fi.alk.harness.world_door import DESKTOP_CUA_TOOLS
+
+    ds = DesktopSession(tmp_path / "desk_term", width=1024, height=768, start_browser=False)
+    ds.screenshot = lambda: _PNG_1X1  # type: ignore[method-assign]
+    ds.a11y_tree = lambda max_nodes=250: []  # type: ignore[attr-defined]
+    try:
+        executor = SurfaceExecutor(desktop=ds)
+        policy = _ScriptedPolicy(
+            [
+                PolicyTurn(
+                    actions=[("desktop_terminate", {"status": "success"})],
+                    done=False,
+                    message="Done.",
+                    tokens=42,
+                )
+            ]
+        )
+        result = asyncio.run(
+            run_surface_episode(
+                policy,
+                executor,
+                task={"instruction": "Complete desktop task", "surface": "desktop"},
+                tools=DESKTOP_CUA_TOOLS,
+                max_steps=10,
+            )
+        )
+        assert result.status == "completed"
+        assert result.steps == 1
+        assert result.turns == 1
+        assert len(policy.seen_observations) == 1
+        assert ds.terminated is True
+        assert ds.terminate_status == "success"
+        assert [c.name for c in result.calls] == ["desktop_terminate"]
+        assert result.calls[0].ok is True
+        assert policy.closed is True
+    finally:
+        ds.close()
+
+
+def test_run_surface_episode_stops_trailing_actions_after_desktop_terminate(
+    tmp_path: Path,
+) -> None:
+    """Trailing actions in the same turn after desktop_terminate must not run against the terminated desktop."""
+    from fi.alk.harness.desktop_door import DesktopSession
+    from fi.alk.harness.world_door import DESKTOP_CUA_TOOLS
+
+    ds = DesktopSession(tmp_path / "desk_trail", width=1024, height=768, start_browser=False)
+    ds.screenshot = lambda: _PNG_1X1  # type: ignore[method-assign]
+    try:
+        executor = SurfaceExecutor(desktop=ds)
+        policy = _ScriptedPolicy(
+            [
+                PolicyTurn(
+                    actions=[
+                        ("desktop_wait", {"ms": 1}),
+                        ("desktop_terminate", {"status": "success"}),
+                        ("desktop_get_screen_size", {}),
+                    ],
+                    done=False,
+                )
+            ]
+        )
+        result = asyncio.run(
+            run_surface_episode(
+                policy,
+                executor,
+                task={"instruction": "Multi action then terminate", "surface": "desktop"},
+                tools=DESKTOP_CUA_TOOLS,
+                max_steps=10,
+            )
+        )
+        assert result.status == "completed"
+        assert result.steps == 2
+        assert [c.name for c in result.calls] == ["desktop_wait", "desktop_terminate"]
+        assert all(c.ok for c in result.calls)
+    finally:
+        ds.close()
+
+
+def test_run_surface_episode_continues_when_desktop_terminate_invalid_status(
+    tmp_path: Path,
+) -> None:
+    """Invalid desktop_terminate arguments feed back via last_results without ending the episode."""
+    from fi.alk.harness.desktop_door import DesktopSession
+    from fi.alk.harness.world_door import DESKTOP_CUA_TOOLS
+
+    ds = DesktopSession(tmp_path / "desk_bad_term", width=1024, height=768, start_browser=False)
+    ds.screenshot = lambda: _PNG_1X1  # type: ignore[method-assign]
+    try:
+        executor = SurfaceExecutor(desktop=ds)
+        policy = _ScriptedPolicy(
+            [
+                PolicyTurn(
+                    actions=[("desktop_terminate", {"status": "invalid"})],
+                    done=False,
+                ),
+                PolicyTurn(
+                    actions=[("desktop_terminate", {"status": "failure"})],
+                    done=False,
+                ),
+            ]
+        )
+        result = asyncio.run(
+            run_surface_episode(
+                policy,
+                executor,
+                task={"instruction": "Recover from bad terminate status", "surface": "desktop"},
+                tools=DESKTOP_CUA_TOOLS,
+                max_steps=10,
+            )
+        )
+        assert result.status == "completed"
+        assert result.turns == 2
+        assert result.steps == 2
+        assert result.calls[0].ok is False
+        assert "invalid terminate status" in result.calls[0].error
+        assert policy.seen_observations[1]["last_results"][0]["ok"] is False
+        assert result.calls[1].ok is True
+        assert ds.terminated is True
+        assert ds.terminate_status == "failure"
+    finally:
+        ds.close()
+
+
+def test_multi_trial_desktop_session_reset_between_solvability_trials(
+    tmp_path: Path,
+) -> None:
+    """Reusing one DesktopSession across multiple solvability trials resets termination cleanly."""
+    from fi.alk.harness.desktop_door import DesktopSession
+    from fi.alk.harness.world_door import DESKTOP_CUA_TOOLS
+
+    ds = DesktopSession(tmp_path / "desk_multi", width=1024, height=768, start_browser=False)
+    ds.screenshot = lambda: _PNG_1X1  # type: ignore[method-assign]
+    ds._launch_workspace_terminal = lambda: None  # type: ignore[method-assign]
+    try:
+        executor = SurfaceExecutor(desktop=ds)
+        for trial in range(2):
+            policy = _ScriptedPolicy(
+                [
+                    PolicyTurn(
+                        actions=[("desktop_get_screen_size", {})],
+                        done=False,
+                    ),
+                    PolicyTurn(
+                        actions=[("desktop_terminate", {"status": "success"})],
+                        done=False,
+                    ),
+                ]
+            )
+            result = asyncio.run(
+                run_surface_episode(
+                    policy,
+                    executor,
+                    task={"instruction": f"Trial {trial}", "surface": "desktop"},
+                    tools=DESKTOP_CUA_TOOLS,
+                    max_steps=10,
+                )
+            )
+            assert result.status == "completed"
+            assert result.steps == 2
+            assert ds.terminated is True
+            ds.reset()
+            assert ds.terminated is False
+            assert ds.terminate_status is None
+            assert ds.reset_failed is None
+    finally:
+        ds.close()
