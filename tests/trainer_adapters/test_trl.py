@@ -934,6 +934,67 @@ def test_trl_default_max_tool_calling_iterations_is_40_and_warns_on_length_clip(
     assert out_ok["alk_truncated"] == [None]
 
 
+def test_trl_cut_off_warnings_are_said_once_per_run() -> None:
+    """A run whose every step is cut off says so once for each kind of cut-off, not once a step; every batch still
+    marks its rows."""
+    from fi.alk.trainer_adapters.trl import make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, 2]}
+
+    class _Trainer:
+        """Calls a tool on every turn, so each step ends on whichever limit is tighter."""
+
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        _alk_batch_inputs = [{"task": "h0"}]
+
+        def __init__(self, *, max_completion_length: int, turns: int) -> None:
+            self.max_completion_length = max_completion_length
+            self.args = SimpleNamespace(max_tool_calling_iterations=turns)
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            return [[10] for _ in prompt_ids], [[-0.1] for _ in prompt_ids], None
+
+        def _parse_response(self, _tok, _ids, **_kw):
+            call = {"type": "function", "function": {"name": "refund", "arguments": {"order_id": "1"}}}
+            return {"role": "assistant", "content": "", "tool_calls": [call]}
+
+        def _get_tool_suffix_ids(self, _msgs):
+            return [20]
+
+    def steps(trainer: Any, count: int) -> tuple[list[str], list[Any]]:
+        """The cut-off warnings and the marks of ``count`` steps of one run, as a script with no filter sees them."""
+        Env = environment_factory(ENV, transport=Service(reward=1.0), keepalive_seconds=None, **KEYS)
+        rollout = make_rollout_func(Env)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            marks = [rollout([[{"role": "user", "content": ""}]], trainer)["alk_truncated"][0] for _ in range(count)]
+        return [str(w.message) for w in caught if "cut off by" in str(w.message)], marks
+
+    said, marks = steps(_Trainer(max_completion_length=200, turns=2), 2)
+    assert marks == ["max_tool_calling_iterations"] * 2
+    assert len(said) == 1 and "max_tool_calling_iterations=2" in said[0]
+
+    said, marks = steps(_Trainer(max_completion_length=4, turns=40), 2)
+    assert marks == ["max_completion_length"] * 2
+    assert len(said) == 1 and "max_completion_length=4" in said[0]
+
+    # One run cut off both ways says each once; a new run says it again.
+    trainer = _Trainer(max_completion_length=200, turns=2)
+    said, _ = steps(trainer, 1)
+    trainer.max_completion_length, trainer.args = 4, SimpleNamespace(max_tool_calling_iterations=40)
+    again, _ = steps(trainer, 2)
+    assert len(said) == 1 and len(again) == 1 and "max_completion_length=4" in again[0]
+    assert len(steps(_Trainer(max_completion_length=200, turns=2), 1)[0]) == 1
+
+
 def test_trl_weight_sync_callback_proves_update_and_catches_stale_vllm(
     monkeypatch,
 ) -> None:
@@ -1893,6 +1954,103 @@ def test_trl_default_system_prompt_leads_with_the_environments_agent_brief(caplo
         none = environment_factory(ENV, tools=tools, agent_brief="", transport=Service(), keepalive_seconds=None, **KEYS)
     assert _default_system_prompt(told) == brief + "\n\n" + _tool_use_prompt(told)
     assert _default_system_prompt(none) == _tool_use_prompt(none)
+
+
+def test_trl_each_episode_gets_the_clock_line_of_its_own_brief() -> None:
+    """Two episodes whose worlds stand at different dates are each told their own date, not the probe episode's:
+    the prompt is built after reset, from the brief in that episode's own listing."""
+    from fi.alk.trainer_adapters.trl import _default_system_prompt, _tool_use_prompt, make_rollout_func
+
+    def brief(sid: str) -> str:
+        return f"You are the clinic front desk.\n\nIt is day {sid} in this world."
+
+    class _ClockSvc(Service):
+        """Serves each session a brief closed with its own clock, and names the session in its observation."""
+
+        refuse_brief = ""  # the session whose own listing is refused
+
+        def request(self, method, url, *, headers, json_body=None):
+            status, body = super().request(method, url, headers=headers, json_body=json_body)
+            sid = headers.get("X-Session-ID", "")
+            if sid == self.refuse_brief and "/task_tools?format=openai" in url:
+                return 410, {"error": "session_expired", "message": "idle"}
+            if url.endswith("/prompt"):
+                return status, [{"type": "text", "text": f"session {sid}"}]
+            if "/task_tools" in url and "?format=openai" in url and isinstance(body, dict):
+                body["agent_brief"] = brief(sid)
+            return status, body
+
+    def listings(svc: Service) -> int:
+        return sum("/task_tools?format=openai" in url for url, _ in svc.calls)
+
+    seen: list[list[dict[str, Any]]] = []
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            seen.append(list(conversation))
+            return {"input_ids": [1, 2]}
+
+    class _Trainer:
+        _alk_batch_inputs = [{"task_index": 0}, {"task_index": 1}]
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            return [[10, 99] for _ in prompt_ids], None, None
+
+        def _parse_response(self, _tok, _ids, **_kw):
+            return {"role": "assistant", "content": "", "tool_calls": []}
+
+    def rollout(env_cls: Any) -> list[tuple[str, str]]:
+        """Each row's (system prompt, observation) as the model saw them."""
+        seen.clear()
+        make_rollout_func(env_cls)([[{"role": "user", "content": ""}] for _ in range(2)], _Trainer())
+        return [(rows[0]["content"], rows[-1]["content"]) for rows in seen[:2]]
+
+    served = environment_factory(ENV, transport=_ClockSvc(), keepalive_seconds=None, **KEYS)
+    how = _tool_use_prompt(served)
+    assert _default_system_prompt(served) == brief("sid-1") + "\n\n" + how  # the probe's, until an episode opens
+    told = rollout(served)
+    assert sorted(observation for _, observation in told) == ["session sid-2", "session sid-3"]
+    for system, observation in told:
+        assert system == brief(observation.removeprefix("session ")) + "\n\n" + how
+
+    # Opened without the round's prefetch, an episode still reads its own.
+    alone = served()
+    alone.reset(task_index=0)
+    assert _default_system_prompt(alone) == brief("sid-4") + "\n\n" + how
+    alone.get_reward()
+
+    # An episode whose own listing cannot be read is dropped like any episode that fails to open; the rest go on.
+    lost_svc = _ClockSvc()
+    lost = environment_factory(ENV, transport=lost_svc, keepalive_seconds=None, **KEYS)
+    lost_svc.refuse_brief = "sid-2"
+    seen.clear()
+    out = make_rollout_func(lost)([[{"role": "user", "content": ""}] for _ in range(2)], _Trainer())
+    assert sorted(out["rewards"], key=str) == [1.0, None]
+    kept = [rows[0]["content"] for rows in seen if rows[-1]["content"] == "session sid-3"]
+    assert kept == [brief("sid-3") + "\n\n" + how]
+    assert lost.gate.active == 0
+
+    # No brief: the prompt is the generic line and no episode asks for the listing that carries one.
+    plain_svc = Service()
+    plain = environment_factory(ENV, transport=plain_svc, keepalive_seconds=None, **KEYS)
+    probed = listings(plain_svc)
+    assert [system for system, _ in rollout(plain)] == [_tool_use_prompt(plain)] * 2
+    assert listings(plain_svc) == probed
+
+    # A brief the caller passed is used as given for every episode.
+    own_svc = _ClockSvc()
+    own = environment_factory(ENV, agent_brief="Mine.", transport=own_svc, keepalive_seconds=None, **KEYS)
+    probed = listings(own_svc)
+    assert [system for system, _ in rollout(own)] == ["Mine.\n\n" + _tool_use_prompt(own)] * 2
+    assert listings(own_svc) == probed
 
 
 def test_trl_default_system_prompt_uses_sanitized_tool_names() -> None:
