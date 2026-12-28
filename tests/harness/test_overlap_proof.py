@@ -12,7 +12,9 @@ from typing import Any
 import pytest
 
 from fi.alk.harness import authoring_runtime_validation as validation
-from fi.alk.harness import live_proof, overlap_proof, scenario_tools
+from fi.alk.harness import live_proof, overlap_proof
+from fi.alk.harness.scenario_tools import scenario_tools
+from test_actors_switch import PLACED, _environment
 from test_live_replay import _authoring, _edit
 
 PASSED: dict[str, Any] = {"assumed": [], "refused": [], "with_solution": [{"name": "c", "held": True}], "controls": []}
@@ -43,13 +45,15 @@ def _prove_all(root: Path, runtime: str) -> None:
     overlap_proof.keep(root, overlap_proof.stamps(root, runtime), {key: PASSED for key in EVERY})
 
 
-def _play(root: Path, monkeypatch, **options: Any) -> set[str] | None:
-    """One live pass over `root`; the keys it was asked to prove (None for every case), each of which passes."""
+def _play(root: Path, monkeypatch, results: dict[str, Any] | None = None, **options: Any) -> set[str] | None:
+    """One live pass over `root`; the keys it was asked to prove (None for every case). Each passes, but for the
+    `results` given."""
     seen: dict[str, Any] = {}
 
     async def prove_live(**kwargs):
         seen["keys"] = kwargs.get("keys")
-        return {key: PASSED for key in (EVERY if seen["keys"] is None else seen["keys"])}
+        played = EVERY if seen["keys"] is None else seen["keys"]
+        return {key: (results or {}).get(key, PASSED) for key in played}
 
     monkeypatch.setattr(live_proof, "prove_live", prove_live)
     asyncio.run(
@@ -83,6 +87,41 @@ def test_a_live_pass_skips_only_cases_proved_on_their_inputs_now(tmp_path, monke
     assert set(live_proof.load_live(root)) == {"k-lookup", "k-other"}
     # What that pass proved is kept with its new stamp: the next pass has nothing left to prove.
     assert _play(root, monkeypatch, runtime_key="r1") == set()
+
+
+@pytest.mark.parametrize(
+    "not_clean",
+    [
+        {**PASSED, "with_solution": [{"name": "c", "held": False}]},
+        {**PASSED, "refused": ["put"]},
+        {**PASSED, "assumed": ["put"]},
+        {**PASSED, "controls": [{"name": "n", "error": "TimeoutError"}]},
+    ],
+    ids=["failed", "refused", "assumed", "control-error"],
+)
+def test_a_case_the_live_pass_did_not_pass_is_played_again_next_round_though_nothing_changed(
+    tmp_path, monkeypatch, not_clean
+):
+    root = _authoring(tmp_path)
+
+    assert _play(root, monkeypatch, {"k-refund": not_clean}, runtime_key="r1") == EVERY
+    # The next repair round changed nothing: the two clean passes stand, the other case is played again.
+    assert _play(root, monkeypatch, runtime_key="r1") == {"k-refund"}
+    # It passed this time, so it is kept like the rest.
+    assert _play(root, monkeypatch, runtime_key="r1") == set()
+
+
+def test_keeping_a_proof_adds_to_the_file_and_rewrites_nothing(tmp_path, monkeypatch):
+    root = _authoring(tmp_path)
+    wanted = overlap_proof.stamps(root, "r1")
+    (root / overlap_proof.KEPT).write_text("a line cut short when the build was stopped\n", encoding="utf-8")
+    overlap_proof.keep(root, wanted, {"k-lookup": PASSED})
+    before = (root / overlap_proof.KEPT).read_bytes()
+
+    overlap_proof.keep(root, wanted, {"k-refund": PASSED})
+
+    assert (root / overlap_proof.KEPT).read_bytes().startswith(before)
+    assert _play(root, monkeypatch, runtime_key="r1") == {"k-other"}
 
 
 def test_a_case_with_no_kept_proof_is_proved(tmp_path, monkeypatch):
@@ -166,10 +205,14 @@ def _stack(tmp_path: Path, conformance: Any = True) -> tuple[Path, Path, Path]:
 
 
 def _beside(reviewing, output: Path, staging: Path, work: Path, spare: list) -> None:
+    """Run `reviewing` with the proofs beside it; a review held up past a minute fails with `TimeoutError`."""
     asyncio.run(
-        overlap_proof.prove_beside(
-            reviewing, output=output, staging=staging, spare=spare, provider=None, factory=None, work=work,
-            contract=None, runtime="r1", seed=0,
+        asyncio.wait_for(
+            overlap_proof.prove_beside(
+                reviewing, output=output, staging=staging, spare=spare, provider=None, factory=None, work=work,
+                contract=None, runtime="r1", seed=0,
+            ),
+            timeout=60,
         )
     )
 
@@ -205,6 +248,27 @@ def test_cases_proved_beside_the_review_are_kept_and_the_live_pass_skips_them(tm
     # Proved on a copy, stamped from the copy: the live pass over the real tree finds the same stamps.
     _edit(output, "refund", "Refund it, the payment failed.")
     assert _play(output, monkeypatch, runtime_key="r1") == {"k-refund"}
+    # A result taken from the proofs made during writing says so; one the live pass made itself does not.
+    assert {key: one.get(overlap_proof.DURING_WRITING) for key, one in live_proof.load_live(output).items()} == {
+        "k-lookup": True,
+        "k-other": True,
+    }
+    assert _play(output, monkeypatch, runtime_key="r1") == set()
+    assert live_proof.load_live(output)["k-refund"].get(overlap_proof.DURING_WRITING) is None
+
+
+def test_a_saved_case_is_taken_again_only_when_its_document_is_saved_again(tmp_path):
+    output, staging, _ = _stack(tmp_path)
+    seen: dict[str, tuple[int, int]] = {}
+
+    assert overlap_proof._snapshot(output, staging, seen, 10) == 3
+    assert overlap_proof._snapshot(output, staging, seen, 10) == 0
+    # One stat per case, however many files it holds: another file changing is left to the stamp in the live pass.
+    (output / "scenarios" / "lookup" / "notes.txt").write_text("added later", encoding="utf-8")
+    assert overlap_proof._snapshot(output, staging, seen, 10) == 0
+    _edit(output, "refund", "Refund it, the payment failed.")
+    assert overlap_proof._snapshot(output, staging, seen, 10) == 1
+    assert [one.name for one in (staging / "scenarios").iterdir()] == ["refund"]
 
 
 def test_only_a_clean_pass_beside_the_review_is_kept(tmp_path, monkeypatch, quick):
@@ -224,18 +288,23 @@ def test_only_a_clean_pass_beside_the_review_is_kept(tmp_path, monkeypatch, quic
 
 
 @pytest.mark.parametrize(
-    ("spare", "conformance", "why"),
+    ("spare", "build_record"),
     [
-        ([], True, "one runtime instance was provisioned"),
-        (["lane1"], False, "not proven isolated"),
-        (["lane1"], None, "not proven isolated"),
+        ([], {"conformance": True, "effective_parallelism": 2}),
+        (["lane1"], {"conformance": False, "effective_parallelism": 1}),
+        (["lane1"], {"conformance": None, "effective_parallelism": 2}),
+        # A record in a shape nobody expects turns the proofs off; it never stops the review.
+        (["lane1"], []),
+        (["lane1"], "not a record"),
     ],
 )
 def test_a_world_whose_instances_share_one_service_proves_nothing_beside_the_review(
-    tmp_path, monkeypatch, quick, capsys, spare, conformance, why
+    tmp_path, monkeypatch, quick, spare, build_record
 ):
-    output, staging, work = _stack(tmp_path, conformance)
+    output, staging, work = _stack(tmp_path)
+    (work / "artifacts" / "build.json").write_text(json.dumps(build_record), encoding="utf-8")
     calls: list[Any] = []
+    reviewed: list[str] = []
 
     async def prove_live(**kwargs):
         calls.append(kwargs)
@@ -243,44 +312,57 @@ def test_a_world_whose_instances_share_one_service_proves_nothing_beside_the_rev
 
     async def reviewing():
         await asyncio.sleep(0.1)
-        return "reviewed"
+        reviewed.append("to its end")
 
     monkeypatch.setattr(live_proof, "prove_live", prove_live)
     _beside(reviewing(), output, staging, work, spare)
 
+    assert reviewed == ["to its end"]
     assert calls == []
     assert not (output / overlap_proof.KEPT).exists()
-    printed = capsys.readouterr().out
-    assert "overlap live proof: off for this build:" in printed and why in printed
     # Today's path: the live pass after writing proves every case.
     assert _play(output, monkeypatch, runtime_key="r1") == EVERY
 
 
-def test_a_writer_never_waits_on_a_proof(tmp_path, monkeypatch, quick):
+def test_a_writer_never_waits_on_a_proof_and_neither_does_the_end_of_the_review(tmp_path, monkeypatch, quick):
     output, staging, work = _stack(tmp_path)
-    release = asyncio.Event()
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_CELL", "1000")
+    (tmp_path / "written").mkdir()
+    server, _ = scenario_tools(
+        _environment(tmp_path / "written"), tmp_path / "written", tmp_path / "written", wanted=10, can_save=False,
+        start_from=[],
+    )
+    writer = {one.name: one.handler for one in server.tools}
     in_flight: list[set[str]] = []
+    replies: list[dict[str, Any]] = []
 
     async def prove_live(**kwargs):
         in_flight.append(set(kwargs["keys"]))
-        await release.wait()
-        return {key: PASSED for key in kwargs["keys"]}
+        # This proof never ends.
+        await asyncio.Event().wait()
 
     async def writing():
         await _until(lambda: in_flight)
-        # A proof is in flight and will not end; saved cases go on changing beside it, and none is taken up.
+        # A writer's submit is answered while that proof is still held.
+        await writer["aim_for"]({"count": 10, "axes": {axis: ["plain"] for axis in PLACED}})
+        replies.append(
+            await asyncio.wait_for(
+                writer["submit_scenario"]({"name": "s9", "instruction": "Keep a note.", "coverage": PLACED}), timeout=30
+            )
+        )
+        # Saved cases go on changing beside it, and none is taken up: one spare instance, one case in flight.
         for name in ("lookup", "refund", "other"):
             _edit(output, name, "Written again while a proof runs.")
         await asyncio.sleep(0.05)
         assert len(in_flight) == 1 and len(in_flight[0]) == 1
-        release.set()
 
     monkeypatch.setattr(live_proof, "prove_live", prove_live)
+    # The review ends with that proof still in flight, and returns without it.
     _beside(writing(), output, staging, work, ["lane1"])
 
-    # Nothing a writer calls reaches the proofs: saved folders are found by listing them.
-    assert "overlap_proof" not in Path(scenario_tools.__file__).read_text(encoding="utf-8")
-    # The case proved before it was written again is proved again.
+    assert len(replies) == 1 and replies[0]["content"]
+    # The proof that never finished kept nothing: the live pass after writing proves every case.
+    assert not (output / overlap_proof.KEPT).exists()
     assert _play(output, monkeypatch, runtime_key="r1") == EVERY
 
 

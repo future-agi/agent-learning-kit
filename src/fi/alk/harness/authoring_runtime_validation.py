@@ -3399,7 +3399,10 @@ async def validate_once(
             )
             if overlap_output is not None and generic and not external_provider:
                 # Spare instances for the proofs: the review keeps the first to itself.
-                validation_parallelism = 1 + overlap_proof.lanes()
+                validation_parallelism = 1 + overlap_proof.spare_lanes(manifest)
+                if validation_parallelism == 1:
+                    # None is asked for, and why is logged: the review runs alone, as with the switch off.
+                    overlap_output = None
             preflight_bundle(
                 bundle,
                 manifest,
@@ -5357,6 +5360,7 @@ async def play_this_attempt(
         keys=keys,
     )
     if wanted is not None:
+        # Only clean passes are kept: a case that failed here is played again next pass, changed or not.
         overlap_proof.keep(authoring, wanted, live)
     if live:
         print(f"runtime validation: {live_proof.live_summary(live)}", flush=True)

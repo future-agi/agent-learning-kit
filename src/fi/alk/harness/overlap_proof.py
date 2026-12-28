@@ -26,12 +26,14 @@ from . import live_proof
 from .actors import ACTORS_FILE
 from .catalogue import CATALOGUE
 from .job import actors_on, current_actors_switch
-from .json_file import write_json_atomic
 
 SWITCH_ENV = "ALK_OVERLAP_LIVE_PROOF"
 LANES_ENV = "ALK_OVERLAP_LIVE_PROOF_LANES"
-# Each kept result with its stamp. Named like the live proofs file, so it is never an input a case is proved on.
-KEPT = ".futureagi-overlap-proofs.json"
+# Each kept result with its stamp, one line per proof, the latest line for a case winning. Named like the live proofs
+# file, so it is never an input a case is proved on.
+KEPT = ".futureagi-overlap-proofs.jsonl"
+# Set on a result proved on a spare instance while the suite was still being written.
+DURING_WRITING = "proved_during_writing"
 POLL_SECONDS = 5.0
 # Proofs made by another process are never kept: its kit and prover may differ.
 _PROCESS = uuid.uuid4().hex
@@ -39,6 +41,10 @@ _PROCESS = uuid.uuid4().hex
 
 def enabled() -> bool:
     return os.environ.get(SWITCH_ENV) == "1"
+
+
+def _off(why: str) -> None:
+    print(f"overlap live proof: off for this build: {why}", flush=True)
 
 
 def lanes() -> int:
@@ -49,6 +55,20 @@ def lanes() -> int:
     except ValueError:
         asked = 1
     return min(max(asked, 1), live_proof.prove_concurrency() - 1)
+
+
+def spare_lanes(manifest: Any) -> int:
+    """Spare instances the early review provisions: none, saying why, where no proof made on one could be reused. An
+    agent with declared workers seals every scenario's worker limits into its runtime, so the runtime a case is
+    proved on while the suite is written is never the one it ends on."""
+    from .call_runner import WORKER_LIMITS_FILE
+
+    if any(one["path"] == WORKER_LIMITS_FILE for one in manifest.model_dump(mode="json").get("files") or []):
+        _off("the agent declares workers, so its sealed runtime changes with every case written")
+        return 0
+    if not lanes():
+        _off("validation is held to one runtime instance")
+    return lanes()
 
 
 def runtime_key(manifest: Any) -> str:
@@ -87,18 +107,32 @@ def stamps(root: Path, runtime: str) -> dict[str, str]:
 
 
 def _kept(authoring: Path) -> dict[str, Any]:
+    """Each case's latest kept `{stamp, result}`; a line that cannot be read is skipped, so its case is proved."""
+    kept: dict[str, Any] = {}
     try:
-        value = json.loads((Path(authoring) / KEPT).read_text(encoding="utf-8"))
+        lines = (Path(authoring) / KEPT).read_text(encoding="utf-8").splitlines()
     except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
+        return kept
+    for line in lines:
+        try:
+            one = json.loads(line)
+            kept[one["key"]] = one
+        except (ValueError, KeyError, TypeError):
+            continue
+    return kept
 
 
 def keep(authoring: Path, wanted: Mapping[str, str], results: Mapping[str, Any]) -> None:
-    """Keep each result with the stamp its case had when it was proved."""
-    proved = {key: {"stamp": wanted[key], "result": result} for key, result in results.items() if key in wanted}
-    if proved:
-        write_json_atomic(Path(authoring) / KEPT, {**_kept(authoring), **proved})
+    """Keep each clean pass with the stamp its case had when it was proved, one appended line per case. A result
+    that failed, was refused, assumed a step or errored is never kept, so its case is proved again."""
+    lines = [
+        json.dumps({"key": key, "stamp": wanted[key], "result": result}) + "\n"
+        for key, result in results.items()
+        if key in wanted and _clean(result)
+    ]
+    if lines:
+        with (Path(authoring) / KEPT).open("a", encoding="utf-8") as handle:
+            handle.write("".join(lines))
 
 
 def unproven(authoring: Path, wanted: Mapping[str, str]) -> tuple[set[str], set[str]]:
@@ -115,39 +149,43 @@ def unproven(authoring: Path, wanted: Mapping[str, str]) -> tuple[set[str], set[
 def _unsafe(spare: list, work: Path) -> str | None:
     """Why this build proves nothing beside its review, or None. Proofs need an instance the review does not read,
     proven isolated from it: an agent that holds a fixed port, or serves as its own world, gets one instance."""
-    from .authoring_runtime_validation import _world_isolation_status
-    from .certification import CheckStatus
-
     if not spare:
         return "one runtime instance was provisioned, and the review reads it"
     try:
+        from .authoring_runtime_validation import _world_isolation_status
+        from .certification import CheckStatus
+
         built = json.loads((Path(work) / "artifacts" / "build.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        isolated = _world_isolation_status(built) is CheckStatus.PASSED
+    except Exception:  # noqa: BLE001 - a build record in any unexpected shape turns the proofs off, never the review
         return "the runtime's build record cannot be read"
-    if _world_isolation_status(built) is not CheckStatus.PASSED:
-        return "the runtime instances are not proven isolated from each other"
-    return None
+    return None if isolated else "the runtime instances are not proven isolated from each other"
 
 
-def _mark(folder: Path) -> tuple:
-    files = (path for path in sorted(folder.rglob("*")) if path.is_file())
-    return tuple((path.name, path.stat().st_size, path.stat().st_mtime_ns) for path in files)
-
-
-def _snapshot(output: Path, staging: Path, seen: dict[str, tuple], limit: int) -> int:
+def _snapshot(output: Path, staging: Path, seen: dict[str, tuple[int, int]], limit: int) -> int:
     """Copy up to `limit` saved case folders not yet tried as they are now, and the catalogue, into `staging`, which
     holds only them: what is proved and stamped is this copy, never a folder a writer may still change. Returns how
-    many it copied."""
+    many it copied. A case is tried again only when its scenario document is saved again, so a pass over a large
+    suite costs one stat per case; a change to another of its files is caught by its stamp in the live pass."""
     shutil.rmtree(staging / "scenarios", ignore_errors=True)
     (staging / "scenarios").mkdir()
+    try:
+        with os.scandir(Path(output) / "scenarios") as listed:
+            names = sorted(one.name for one in listed)
+    except OSError:
+        names = []
     copied = 0
-    for document in sorted((Path(output) / "scenarios").glob("*/scenario.json")):
-        folder = document.parent
-        mark = _mark(folder)
-        if seen.get(folder.name) == mark:
+    for name in names:
+        folder = Path(output) / "scenarios" / name
+        try:
+            saved = (folder / "scenario.json").stat()
+        except OSError:
             continue
-        seen[folder.name] = mark
-        shutil.copytree(folder, staging / "scenarios" / folder.name)
+        mark = (saved.st_mtime_ns, saved.st_size)
+        if seen.get(name) == mark:
+            continue
+        seen[name] = mark
+        shutil.copytree(folder, staging / "scenarios" / name)
         copied += 1
         if copied >= limit:
             break
@@ -175,26 +213,22 @@ async def prove_beside(
     seed: int,
 ) -> None:
     """Await `reviewing`; until it ends, prove saved cases on the `spare` instances and keep the passes. A proof that
-    cannot be made is left to the live pass after writing, and nothing here fails the review."""
+    cannot be made is left to the live pass after writing, and nothing here fails or delays the review."""
     review = asyncio.ensure_future(reviewing)
     why = _unsafe(spare, work)
     if why is not None:
-        print(f"overlap live proof: off for this build: {why}", flush=True)
-    seen: dict[str, tuple] = {}
-    failures = 0
-    while why is None and not review.done() and failures < 3:
-        try:
-            # Short of memory, or nothing new saved: wait, and never hold a writer up for either.
-            if live_proof._short_of_memory() or not await asyncio.to_thread(
-                _snapshot, output, staging, seen, len(spare)
-            ):
-                await asyncio.wait({review}, timeout=POLL_SECONDS)
-                continue
-            wanted = await asyncio.to_thread(stamps, staging, runtime)
-            kept = _kept(output)
-            todo = {key for key, stamp in wanted.items() if (kept.get(key) or {}).get("stamp") != stamp}
-            if not todo:
-                continue
+        _off(why)
+    seen: dict[str, tuple[int, int]] = {}
+    # The stamps kept so far, read once: this loop is the only writer of the file while it runs.
+    proved = {} if why else {key: one.get("stamp") for key, one in _kept(output).items()}
+
+    async def prove_some() -> bool:
+        """Prove up to one newly saved case per spare instance; False with nothing to do, or memory short."""
+        if live_proof._short_of_memory() or not await asyncio.to_thread(_snapshot, output, staging, seen, len(spare)):
+            return False
+        wanted = await asyncio.to_thread(stamps, staging, runtime)
+        todo = {key for key, stamp in wanted.items() if proved.get(key) != stamp}
+        if todo:
             results = await live_proof.prove_live(
                 authoring=staging,
                 contract=contract,
@@ -206,11 +240,26 @@ async def prove_beside(
                 seed=seed,
                 keys=todo,
             )
-            # Only a clean pass is kept: anything else is proved again by the live pass after writing.
-            keep(output, wanted, {key: one for key, one in results.items() if _clean(one)})
+            clean = {key: {**one, DURING_WRITING: True} for key, one in results.items() if _clean(one)}
+            keep(output, wanted, clean)
+            proved.update({key: wanted[key] for key in clean if key in wanted})
+        return True
+
+    failures = 0
+    while why is None and not review.done() and failures < 3:
+        batch = asyncio.ensure_future(prove_some())
+        await asyncio.wait({review, batch}, return_when=asyncio.FIRST_COMPLETED)
+        if not batch.done():
+            # The review ended first. It never waits for a proof in flight: the live pass after writing makes it.
+            batch.cancel()
+            break
+        try:
+            idle = not batch.result()
             failures = 0
         except Exception as exc:  # noqa: BLE001 - the live pass after writing proves whatever this did not
             failures += 1
+            idle = True
             print(f"overlap live proof: a batch was not proved ({type(exc).__name__})", flush=True)
+        if idle:
             await asyncio.wait({review}, timeout=POLL_SECONDS)
     await review
