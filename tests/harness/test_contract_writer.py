@@ -1991,29 +1991,25 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     # A composition's chat workspace is laid out from sealed release archives: the files are
     # copied as the releases hold them (contract.json among them), never written anew.
-    ("fi.alk.harness.composition_edit", "_lay_out", "shutil.copytree"): (
-        2,
-        "copies the suite's scenarios and the release's handlers from the archives",
+    ("fi.alk.harness.composition_edit", "_lay_out_world", "shutil.copytree"): (
+        1,
+        "copies the release's handlers from the archive",
     ),
-    ("fi.alk.harness.composition_edit", "_lay_out", "shutil.copyfile"): (
-        2,
-        "copies the suite's sub_goals.json and simulator prompt from the archive",
+    ("fi.alk.harness.composition_edit", "_lay_out_world", "shutil.copyfile"): (
+        1,
+        "copies the release's world files from the archive",
     ),
-    ("fi.alk.harness.composition_edit", "_lay_out", "_write_json"): (
+    ("fi.alk.harness.composition_edit", "_lay_out_world", "_write_json"): (
         1,
         "writes the generated contract for the agent's view of the release's tools",
     ),
-    ("fi.alk.harness.composition_edit", "_lay_out", "write_index"): (
+    ("fi.alk.harness.composition_edit", "_lay_out_world", "_lay_out_servers"): (
         1,
-        "writes the scenario index the builder reads",
+        "copies the release's servers.json and attached files from the archive",
     ),
     ("fi.alk.harness.composition_edit", "open_composition", "_lay_out"): (
         1,
         "opens the workspace: the layout above",
-    ),
-    ("fi.alk.harness.composition_edit", "_lay_out", "_lay_out_servers"): (
-        1,
-        "copies the release's servers.json and attached files from the archive",
     ),
     ("fi.alk.harness.composition_edit", "open_composition", "_lay_out_servers"): (
         1,

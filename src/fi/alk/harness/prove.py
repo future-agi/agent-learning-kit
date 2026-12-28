@@ -3164,6 +3164,42 @@ _ORIG_RUN_STEPS = run_steps
 _ORIG_LEAKS = leaks
 
 
+# Bump whenever a proof gate changes so carried proofs re-run.
+PROVER_VERSION = 1
+
+
+def _policy_checks(
+    scenario: Scenario,
+    catalogue: Catalogue,
+    contract: AgentContract | None,
+    world_root: Path,
+    source_root: Path | None,
+    conflict_judge: Callable[[str, str], tuple[bool | None, str]] | None = None,
+) -> list[PolicyCheck]:
+    rules = [str(one) for one in (getattr(contract, "hard_constraints", None) or [])] if contract is not None else []
+    if not rules:
+        return []
+    return policy_conflicts(
+        scenario,
+        catalogue,
+        rules,
+        world_root,
+        judge=conflict_judge,
+        source_root=source_root,
+        workers=getattr(contract, "workers", None) or (),
+    )
+
+
+def judge_cited_rules(scenarios: Sequence[Scenario], catalogue: Catalogue, world_root: Path) -> None:
+    """Judge each scenario's cited rules as `prove` does, for scenarios whose proof is reused: sealing asks
+    no judge (`releases._prove_all`), so a reused proof never did. Verdicts are kept beside the world."""
+    contract = load_proof_contract(world_root)
+    source_root = agent_source_root(world_root)
+    on = actors_on(current_actors_switch())
+    for scenario in scenarios:
+        _policy_checks(scenario if on else without_actors(scenario), catalogue, contract, world_root, source_root)
+
+
 def prove(
     scenario: Scenario,
     catalogue: Catalogue,
@@ -3237,20 +3273,7 @@ def prove(
     if source_root is None:
         source_root = _world_cache.source_root if use_cache else agent_source_root(world_root)
     proof.sources = resolve_sources(scenario, contract, world_root, source_root)
-    rules = [str(one) for one in (getattr(contract, "hard_constraints", None) or [])] if contract is not None else []
-    proof.policy_checks = (
-        policy_conflicts(
-            scenario,
-            catalogue,
-            rules,
-            world_root,
-            judge=conflict_judge,
-            source_root=source_root,
-            workers=getattr(contract, "workers", None) or (),
-        )
-        if rules
-        else []
-    )
+    proof.policy_checks = _policy_checks(scenario, catalogue, contract, world_root, source_root, conflict_judge)
     checks = checks_for(scenario, catalogue)
     proof.judged_goals = [
         name for name in scenario.sub_goals if (goal := catalogue.named(name)) is not None and not goal.check.strip()

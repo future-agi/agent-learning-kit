@@ -681,6 +681,7 @@ jobs:
               tests/harness/test_builder_chat.py \
               --deselect tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta \
               tests/harness/test_hosted_conversation.py \
+              tests/harness/test_suite_proof_reuse.py \
               tests/harness/test_design_check_and_loop_fixes.py \
               tests/harness/test_source_tool_evidence.py \
               tests/harness/test_source_directory_names.py \
