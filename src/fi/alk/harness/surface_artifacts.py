@@ -920,8 +920,14 @@ def capture_document(
             before_mtime_ns = before_stat.st_mtime_ns if before_stat is not None else None
             before_size = before_stat.st_size if before_stat is not None else None
             try:
-                desktop.execute_action({"action": "key", "key": "Escape"})
-                desktop.execute_action({"action": "key", "key": "Ctrl+s"})
+                desktop.execute_action(
+                    {"action": "key", "key": "Escape"},
+                    allow_post_terminate=True,
+                )
+                desktop.execute_action(
+                    {"action": "key", "key": "Ctrl+s"},
+                    allow_post_terminate=True,
+                )
             except Exception as exc:  # noqa: BLE001
                 return SurfaceArtifacts(
                     document=None,
