@@ -1020,9 +1020,11 @@ def _node_options_has_hook(node_options: str, hook: str) -> bool:
     return False
 
 
-def _node_hook_pairs(node_options: str) -> list:
-    """What the hooks named in NODE_OPTIONS need: the token for the tool-call hook, and the
-    ingest key for the mark hook. A Node process that loads neither is given nothing."""
+def _node_child_pairs(executables: object, node_options: str) -> list:
+    """What the hooks a Node child loads need: the token for the tool-call hook, and the ingest
+    key for the mark hook. A child that loads neither, or is not Node, is given nothing."""
+    if not _is_node_launch(executables):
+        return []
     pairs = []
     if _HOOK_AUTH_TOKEN and _node_options_has_hook(node_options, _NODE_TOOL_HOOK):
         pairs.append((_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN))
@@ -1031,9 +1033,7 @@ def _node_hook_pairs(node_options: str) -> list:
     return pairs
 
 
-def _should_propagate_to_node(executables: object, node_options: str) -> bool:
-    if not _node_hook_pairs(node_options):
-        return False
+def _is_node_launch(executables: object) -> bool:
     if isinstance(executables, (str, bytes, bytearray)):
         candidates = [executables]
     else:
@@ -1126,13 +1126,13 @@ def _install_child_env_hooks() -> None:
                     executable_list = args_list[1]
                     env_list = args_list[5]
                     pypath = _extract_from_env_list(env_list, "PYTHONPATH")
-                    node_options = _extract_from_env_list(env_list, "NODE_OPTIONS")
                     if _should_propagate_to_child(executable_list, argv, pypath):
                         pairs = _hook_propagation_pairs()
-                    elif _should_propagate_to_node(executable_list, node_options):
-                        pairs = _node_hook_pairs(node_options)
                     else:
-                        pairs = []
+                        pairs = _node_child_pairs(
+                            executable_list,
+                            _extract_from_env_list(env_list, "NODE_OPTIONS"),
+                        )
                     if pairs:
                         args_list[5] = _inject_env_list(env_list, pairs)
                 return orig_fork_exec(*args_list, **kwargs)
@@ -1155,13 +1155,10 @@ def _install_child_env_hooks() -> None:
                     path: object, argv: object, env: object, *rest: object, **kw: object
                 ) -> object:
                     pypath = _env_text(env, "PYTHONPATH")
-                    node_options = _env_text(env, "NODE_OPTIONS")
                     if _should_propagate_to_child(path, argv, pypath):
                         pairs = _hook_propagation_pairs()
-                    elif _should_propagate_to_node(path, node_options):
-                        pairs = _node_hook_pairs(node_options)
                     else:
-                        pairs = []
+                        pairs = _node_child_pairs(path, _env_text(env, "NODE_OPTIONS"))
                     if pairs:
                         env = _inject_env_mapping(env, pairs)
                     return fn(path, argv, env, *rest, **kw)  # type: ignore[operator]

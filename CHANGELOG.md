@@ -4,10 +4,6 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
-- A Node agent's simulation traces reach the simulation project (`fi.alk.harness.simulation_mark_node`,
-  `fi.alk.harness.simulation_mark_bootstrap`, TH-16369). The Node trace hook also covers the undici `Agent`, which
-  `@traceai/fi-core` 1.4.2 sends through, and a Node process that the command adapter starts now gets the ingest
-  key when it loads that hook. Before, such an agent's traces went out with its own keys, or not at all.
 - TRL trainer follow-ups (`fi.alk.trainer_adapters.trl`, TH-16696): each episode's default system prompt opens
   with the brief from its own listing, so its clock line is that episode's world's and not the probe episode's
   (one more listing read per episode, only when the environment serves a brief; a brief passed as `agent_brief=`
@@ -15,6 +11,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   cut-off warnings are said once per run for each kind, not once per batch; `alk_truncated` still marks every
   batch's rows. On a Postgres world, `records()` reads the one table asked for, so serving the clock line no
   longer reads every table at each episode open (`fi.alk.harness.world.stores.postgres`).
+- A Node agent's simulation traces reach the simulation project (`fi.alk.harness.simulation_mark_node`,
+  `fi.alk.harness.simulation_mark_bootstrap`, TH-16369). The Node trace hook also covers the undici `Agent`, which
+  `@traceai/fi-core` 1.4.2 sends through, and a Node process that the command adapter starts now gets the ingest
+  key when it loads that hook. Before, such an agent's traces went out with its own keys, or not at all.
 - Mark rollouts cut off by the episode budget (`fi.alk.trainer_adapters.trl`): a rollout batch from
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward
