@@ -990,7 +990,15 @@ class HarnessJob(BaseModel):
                 "runs this Compose project as is (it does where a Compose broker is set up), "
                 "every turn on this model gets the gateway's HTTP 501 until the agent's startup "
                 'adds set_default_openai_api("chat_completions"); where the kit builds the '
-                "services from source instead, it sets this itself."
+                "services from source instead, it sets this itself. "
+                "When a Docker Compose service uses LangChain init_chat_model() with a non-secret "
+                "config value against OPENAI_BASE_URL, LangChain rejects vertex_ai as a provider: "
+                f"use {_with_openai_prefix(target_model)} if the source splits on '/' and passes "
+                "model_provider= (e.g. provider, model = value.split('/', 1); "
+                "init_chat_model(model, model_provider=provider)), or "
+                f"openai:{target_model} if the source passes the string directly to "
+                "init_chat_model(value) without splitting. Do not attempt to edit target-provider "
+                "secret values."
             )
         if self.require_tool_workflow:
             instructions.append(

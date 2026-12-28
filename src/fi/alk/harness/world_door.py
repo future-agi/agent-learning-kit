@@ -2556,11 +2556,15 @@ class SurfaceExecutor:
         desktop = self._resolve_desktop()
         browser = self._resolve_browser()
         if desktop is not None and self.browser is None:
-            res = (
-                dict(desktop.execute_action({"action": "screenshot"}, actor=AGENT))
-                if hasattr(desktop, "execute_action")
-                else {}
-            )
+            desktop_terminated = bool(getattr(desktop, "terminated", False))
+            if desktop_terminated:
+                res = {}
+            else:
+                res = (
+                    dict(desktop.execute_action({"action": "screenshot"}, actor=AGENT))
+                    if hasattr(desktop, "execute_action")
+                    else {}
+                )
             raw_b64 = res.get("image_base64")
             if isinstance(raw_b64, str) and raw_b64:
                 png = base64.b64decode(raw_b64)

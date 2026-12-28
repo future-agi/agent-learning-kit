@@ -18,12 +18,15 @@ round it), so the code runs in a child process instead. `ALK_HANDLER_ISOLATION` 
 
 Any other value is refused. Outside bundle proofs, a local world's own agent bindings may run in process.
 
-The setting covers what reaches this module: an isolated world's handler calls, a release's tool
-server (`world_tools`), and the setup, readiness and checks run through `checks` and `folder`. Hosted
-and untrusted proofs always require the namespace; explicit `ALK_HANDLER_ISOLATION=process` is
-honored only inside trusted local entrypoints (`trusted_local_run`, such as local `design run` or
-local CLI runs without `ALK_PROCESS_ISOLATION=required`). Scheduled phases run in `phase_worker`
-with a separate OS identity. Only native HTTP phases need the world's network.
+The setting covers what reaches this module: an isolated world's handler calls (`world.isolated`
+governs handler dispatch via `execution_mode(world)`), a release's tool server (`world_tools`),
+and the setup, readiness and checks run through `checks` and `folder` (which use
+`authored_execution_mode(world)`, isolating authored code whenever `ALK_HANDLER_ISOLATION` is
+explicitly set or hosted isolation is required, regardless of `world.isolated`). Hosted and
+untrusted proofs always require the namespace; explicit `ALK_HANDLER_ISOLATION=process` is honored
+only inside trusted local entrypoints (`trusted_local_run`, such as local `design run` or local
+CLI runs without `ALK_PROCESS_ISOLATION=required`). Scheduled phases run in `phase_worker` with a
+separate OS identity. Only native HTTP phases need the world's network.
 
 The child reaches a handler's database, or setup and checks' documented world methods, only through
 requests this process answers on the real world. Messages are JSON lines (see `handler_child`);
@@ -51,7 +54,13 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
-from .handler_child import HOSTED_METHODS, AuthoredOutcome, decode, encode
+from .handler_child import (
+    DB_PUBLIC_METHODS,
+    HOSTED_METHODS,
+    AuthoredOutcome,
+    decode,
+    encode,
+)
 
 MODES = ("namespace", "process")
 # The explicit opt-out: the environment's code runs in the calling process.
@@ -176,6 +185,38 @@ def execution_mode(world: Any) -> str | None:
     if getattr(world, "requires_namespace", False) is True:
         if _allow_local_process_mode():
             return "process"
+        return "namespace"
+    return isolation_mode() if getattr(world, "isolated", False) else None
+
+
+def authored_execution_mode(world: Any) -> str | None:
+    """Select isolation mode for environment-authored setup, ready, and check code.
+
+    Unlike source-bound handlers (`world.isolated`), authored setup/ready/check code never
+    imports customer source code and only talks to the restricted `_World` RPC proxy.
+    - Worlds with `requires_namespace=True` always require `namespace` (unless
+      `_allow_local_process_mode()` applies); they never run in-process.
+    - When `ALK_HANDLER_ISOLATION` is explicitly set:
+      - Under hosted isolation (`_hosted_isolation_required()`), `namespace` is enforced
+        except for the explicit `in-process` test opt-out (consistent with `execution_mode`
+        and container-only per-user tests).
+      - Otherwise `isolation_mode()` is honored for ALL worlds regardless of `world.isolated`.
+    - When `ALK_HANDLER_ISOLATION` is unset:
+      - Under hosted isolation (`_hosted_isolation_required()`), require `namespace`.
+      - Locally outside hosted isolation (e.g., macOS CLI runs on source-bound worlds
+        without `unshare`), preserve `world.isolated` gating.
+    """
+    if getattr(world, "requires_namespace", False) is True:
+        if _allow_local_process_mode():
+            return "process"
+        return "namespace"
+    explicit = os.environ.get("ALK_HANDLER_ISOLATION", "").strip()
+    if explicit:
+        mode = isolation_mode()
+        if _hosted_isolation_required() and mode is not None:
+            return "namespace"
+        return mode
+    if _hosted_isolation_required():
         return "namespace"
     return isolation_mode() if getattr(world, "isolated", False) else None
 
@@ -322,7 +363,7 @@ def mountable_source(source: Path | None):
 
 
 def _command(mode: str, *, mapped_user: bool = False, source: bool = False) -> list[str]:
-    python = [sys.executable, "-I", "-c", _CHILD]
+    python = [sys.executable, "-B", "-I", "-c", _CHILD]
     if mode == "process":
         return python
     return namespace_command(python, mapped_user=mapped_user, source=source)
@@ -382,7 +423,11 @@ class _Child:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "LANG": "C.UTF-8",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                },
                 cwd=source_root or "/",
                 close_fds=True,
             )
@@ -506,15 +551,7 @@ def _close_all() -> None:
 
 def _answer(db: Any, request: dict[str, Any]) -> dict[str, Any]:
     method = request.get("method")
-    if method not in {
-        "query",
-        "one",
-        "execute",
-        "collections",
-        "records",
-        "find",
-        "add",
-    }:
+    if method not in DB_PUBLIC_METHODS:
         return {"error": {"type": "AttributeError", "message": f"db has no {method!r}"}}
     try:
         value = getattr(db, method)(

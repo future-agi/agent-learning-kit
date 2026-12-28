@@ -24,7 +24,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 import yaml
@@ -466,7 +466,9 @@ def _reuse_certified_bundle(
 
     temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
     shutil.rmtree(temporary)
-    shutil.copytree(frozen, temporary)
+    shutil.copytree(
+        frozen, temporary, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+    )
     if output.exists():
         backup = output.with_name(output.name + ".previous")
         if backup.exists():
@@ -4914,6 +4916,244 @@ def _discover_callback_entrypoint(
     return candidates[0]
 
 
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Constant) and test.value is False:
+        return True
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _iter_callable_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
+    """Yield module-scope statements descending into runtime control-flow blocks, never defs/classes."""
+    try_star = getattr(ast, "TryStar", ())
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, ast.If):
+            if not _is_type_checking_guard(stmt.test):
+                yield from _iter_callable_scope_stmts(stmt.body)
+            yield from _iter_callable_scope_stmts(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_callable_scope_stmts(stmt.body)
+        elif isinstance(stmt, ast.Try) or (try_star and isinstance(stmt, try_star)):
+            yield from _iter_callable_scope_stmts(stmt.body)
+            for handler in stmt.handlers:
+                yield from _iter_callable_scope_stmts(handler.body)
+            yield from _iter_callable_scope_stmts(stmt.orelse)
+            yield from _iter_callable_scope_stmts(stmt.finalbody)
+
+
+def _target_names(target: ast.expr) -> Iterator[str]:
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _target_names(elt)
+    elif isinstance(target, ast.Starred):
+        yield from _target_names(target.value)
+
+
+def _callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
+    resolved_root = root.resolve()
+    resolved_folder = run_folder.resolve()
+    if not resolved_folder.is_relative_to(resolved_root) or not resolved_folder.is_dir():
+        return []
+    roots: list[Path] = [resolved_folder]
+    pyproject = resolved_folder / "pyproject.toml"
+    if pyproject.is_file() and pyproject.stat().st_size <= 1_000_000:
+        try:
+            if sys.version_info >= (3, 11):
+                import tomllib
+            else:
+                from ._toml import tomllib
+            if tomllib is not None:
+                project = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                pkg_dir = (
+                    ((project.get("tool") or {}).get("setuptools") or {}).get(
+                        "package-dir"
+                    )
+                    if isinstance(project, dict)
+                    else None
+                )
+                if isinstance(pkg_dir, dict) and isinstance(pkg_dir.get(""), str):
+                    candidate = (resolved_folder / pkg_dir[""]).resolve()
+                    if (
+                        candidate.is_relative_to(resolved_root)
+                        and candidate.is_dir()
+                        and candidate not in roots
+                    ):
+                        roots.append(candidate)
+        except (OSError, ValueError, AttributeError):
+            pass
+    src_dir = (resolved_folder / "src").resolve()
+    if (
+        src_dir.is_relative_to(resolved_root)
+        and src_dir.is_dir()
+        and src_dir not in roots
+    ):
+        roots.append(src_dir)
+    return roots
+
+
+def verify_callable_entrypoint(
+    run_folder: Path,
+    entrypoint: str,
+    *,
+    root: Path,
+) -> tuple[Path | None, str | None]:
+    """Statically verify ``module:attr`` resolves to an in-repo Python module exporting ``attr``."""
+    raw = (entrypoint or "").strip()
+    if ":" not in raw:
+        return (
+            None,
+            f"callable-entrypoint-invalid: interface.entrypoint {raw!r} must use 'module:callable' format.",
+        )
+    module_part, attr_part = raw.split(":", 1)
+    module_parts = module_part.split(".")
+    attr_parts = attr_part.split(".")
+    if (
+        not module_part
+        or not attr_part
+        or not all(part.isidentifier() for part in module_parts)
+        or not all(part.isidentifier() for part in attr_parts)
+    ):
+        return (
+            None,
+            f"callable-entrypoint-invalid: interface.entrypoint {raw!r} must use valid Python identifiers ('module:callable').",
+        )
+    resolved_root = root.resolve()
+    import_roots = _callable_import_roots(run_folder, resolved_root)
+    resolved_path: Path | None = None
+    for base in import_roots:
+        for candidate in (
+            base.joinpath(*module_parts).with_suffix(".py"),
+            base.joinpath(*module_parts, "__init__.py"),
+        ):
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved.is_relative_to(resolved_root) and resolved.is_file():
+                resolved_path = resolved
+                break
+        if resolved_path is not None:
+            break
+    if resolved_path is None:
+        return (
+            None,
+            f"callable-entrypoint-invalid: module {module_part!r} for interface.entrypoint {raw!r} was not found.",
+        )
+    try:
+        if resolved_path.stat().st_size > 1_000_000:
+            return (
+                None,
+                f"callable-entrypoint-invalid: module {module_part!r} exceeds static verification size limit.",
+            )
+        text = resolved_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return (
+            None,
+            f"callable-entrypoint-invalid: module {module_part!r} could not be read.",
+        )
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        from .python_source import TokenBudget, newer_syntax
+
+        if newer_syntax(text, budget=TokenBudget(), line=exc.lineno) is not None:
+            return resolved_path, None
+        return (
+            None,
+            f"callable-entrypoint-invalid: module {module_part!r} has a Python syntax error.",
+        )
+    except ValueError:
+        return (
+            None,
+            f"callable-entrypoint-invalid: module {module_part!r} could not be parsed.",
+        )
+
+    target_name = attr_parts[0]
+    found_non_class = False
+    found_classes: list[ast.ClassDef] = []
+    for stmt in _iter_callable_scope_stmts(tree.body):
+        if isinstance(stmt, ast.ImportFrom) and any(
+            alias.name == "*" for alias in stmt.names
+        ):
+            return resolved_path, None
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name == "__getattr__"
+        ):
+            return resolved_path, None
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name == target_name
+        ):
+            found_non_class = True
+        elif isinstance(stmt, ast.ClassDef) and stmt.name == target_name:
+            found_classes.append(stmt)
+        elif isinstance(stmt, ast.Assign):
+            if any(
+                name == target_name
+                for target in stmt.targets
+                for name in _target_names(target)
+            ):
+                found_non_class = True
+        elif isinstance(stmt, ast.AnnAssign):
+            if any(name == target_name for name in _target_names(stmt.target)):
+                found_non_class = True
+        elif isinstance(stmt, ast.Import):
+            if any(
+                (alias.asname or alias.name.split(".", 1)[0]) == target_name
+                for alias in stmt.names
+            ):
+                found_non_class = True
+        elif isinstance(stmt, ast.ImportFrom):
+            if any(
+                (alias.asname or alias.name) == target_name for alias in stmt.names
+            ):
+                found_non_class = True
+
+    if len(attr_parts) == 1:
+        if found_non_class or found_classes:
+            return resolved_path, None
+        return (
+            None,
+            f"callable-entrypoint-invalid: symbol {attr_part!r} is not defined in module {module_part!r}.",
+        )
+
+    if found_non_class:
+        return resolved_path, None
+    member_name = attr_parts[1]
+    for cls in found_classes:
+        if cls.bases:
+            return resolved_path, None
+        for item in cls.body:
+            if (
+                isinstance(
+                    item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                )
+                and item.name == member_name
+            ):
+                return resolved_path, None
+            if isinstance(item, ast.Assign) and any(
+                name == member_name
+                for target in item.targets
+                for name in _target_names(target)
+            ):
+                return resolved_path, None
+            if isinstance(item, ast.AnnAssign) and any(
+                name == member_name for name in _target_names(item.target)
+            ):
+                return resolved_path, None
+    return (
+        None,
+        f"callable-entrypoint-invalid: symbol {attr_part!r} is not defined in module {module_part!r}.",
+    )
+
+
 def _callback_entrypoint(root: Path, *, input_policy: InputPolicy | None = None) -> str:
     """Find the callback promised by an explicitly callable runtime contract."""
     candidate = _discover_callback_entrypoint(root, input_policy=input_policy)
@@ -8082,10 +8322,18 @@ def resolve_environment_plan(
     )
     from .instrumentation_evidence import (
         langgraph_checkpoint_schemas,
+        uses_langchain_chat_models,
         uses_langgraph_postgres_checkpointer,
     )
 
     langgraph_postgres_checkpointer = uses_langgraph_postgres_checkpointer(agent_root)
+    langchain_gateway_model = uses_langchain_chat_models(agent_root) and (
+        job.routes_target_model_through_gateway()
+        or bool(
+            job.available_target_environment_names()
+            & {"OPENAI_BASE_URL", "OPENAI_API_BASE"}
+        )
+    )
     checkpoint_schemas = (
         langgraph_checkpoint_schemas(agent_root)
         if langgraph_postgres_checkpointer
@@ -8547,6 +8795,8 @@ def resolve_environment_plan(
                     _sdk_tracing_off_until_the_hook(environment)
             if langgraph_postgres_checkpointer:
                 environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
+            if langchain_gateway_model:
+                environment["ALK_LANGCHAIN_GATEWAY_MODEL"] = "1"
             if is_livekit and service_name == control_name:
                 environment.setdefault(
                     "LIVEKIT_AGENT_NAME",
@@ -8843,7 +9093,11 @@ def resolve_environment_plan(
             if not is_livekit and contract_modality == "chat" and not runtime_command
             else None
         )
-        is_graph = graph_entrypoint is not None and not discovered_callback
+        is_graph = (
+            graph_entrypoint is not None
+            and not discovered_callback
+            and not (contract_is_callback and contract_interface_entrypoint)
+        )
         is_callback = (
             not is_livekit
             and not is_graph
@@ -8978,6 +9232,8 @@ def resolve_environment_plan(
             _sdk_tracing_off_until_the_hook(environment)
         if langgraph_postgres_checkpointer:
             environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
+        if langchain_gateway_model:
+            environment["ALK_LANGCHAIN_GATEWAY_MODEL"] = "1"
         callback_entrypoint = (
             (
                 contract_interface_entrypoint
@@ -9783,7 +10039,16 @@ def resolve_environment_plan(
     trace_environment: dict[str, str] = {}
     # Read from the planned control process: a Compose command or Dockerfile CMD can be all that makes it Node.
     node_control = _node_control(processes, control_name)
-    if (runtime_model.command or compose) and not voice and not node_control:
+    if node_control and not voice:
+        processes = [
+            process.model_copy(
+                update={"environment": {**process.environment, **_NODE_TOOL_TRACE_ENVIRONMENT}}
+            )
+            if isinstance(process, SourceProcess) and process.name == control_name
+            else process
+            for process in processes
+        ]
+    elif (runtime_model.command or compose) and not voice:
         trace_environment = _source_tool_trace_environment(
             root,
             runtime_model,
@@ -9943,6 +10208,12 @@ _CALLBACK_SPAN_ENVIRONMENT = {
     "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl",
     "ALK_OBSERVE_FRAMEWORKS": "1",
     _SPANS_NEWLY_ON: "empty_list_only",
+}
+
+
+_NODE_TOOL_TRACE_ENVIRONMENT = {
+    "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl",
+    "ALK_NODE_TOOL_TRACE": "1",
 }
 
 
@@ -10254,9 +10525,17 @@ def _copy_scenarios(
         key = _folder_key(source_folder)
         if key in skip:
             if key in held and held[key].name not in written:
-                shutil.copytree(held[key], target / held[key].name)
+                shutil.copytree(
+                    held[key],
+                    target / held[key].name,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
             continue
-        shutil.copytree(source_folder, target / source_folder.name)
+        shutil.copytree(
+            source_folder,
+            target / source_folder.name,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
     for folder in sorted(path for path in target.iterdir() if path.is_dir()):
         document = folder / "scenario.json"
         if not document.is_file():
@@ -10317,7 +10596,11 @@ def _copy_chat_authoring(
         adopted.append("contract.json")
     handlers = authoring / "handlers"
     if handlers.is_dir():
-        shutil.copytree(handlers, staging / "handlers")
+        shutil.copytree(
+            handlers,
+            staging / "handlers",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
         adopted.append("handlers/")
     prompt = authoring / "simulator_prompt.md"
     if include_simulator and prompt.is_file():
@@ -10498,13 +10781,37 @@ def _with_source_tool_trace(
         }
         if bindings:
             environment["ALK_TOOL_TRACE_BINDINGS"] = json.dumps(bindings)
-        if bindings or "ALK_OBSERVE_FRAMEWORKS" in environment:
+        if bindings or {"ALK_OBSERVE_FRAMEWORKS", "ALK_NODE_TOOL_TRACE"} & environment.keys():
             environment["HARNESS_TOOL_TRACE"] = "{{WORLD_DIR}}/agent-tool-calls.jsonl"
         updated.append(process.model_copy(update={"environment": environment}))
     return tuple(updated)
 
 
+def _prune_bytecode_artifacts(root: Path) -> None:
+    """Remove non-symlink `__pycache__` directories and generated/handler `.pyc`/`.pyo` files.
+
+    Symlinks (and `__pycache__` directories containing symlinks) are preserved so
+    symlink enforcement in `_files()` and `preflight_bundle()` remains fail-closed.
+    Standalone `.pyc`/`.pyo` files outside `__pycache__`, `generated/`, and `handlers/`
+    are left intact so repositories shipping compiled bytecode modules are not stripped.
+    """
+    for path in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if path.is_symlink() or not path.exists():
+            continue
+        rel_parts = path.relative_to(root).parts
+        if path.is_file() and path.suffix in (".pyc", ".pyo"):
+            if (
+                "__pycache__" in rel_parts
+                or (rel_parts and rel_parts[0] in ("generated", "handlers"))
+            ):
+                path.unlink()
+        elif path.is_dir() and path.name == "__pycache__":
+            if not any(child.is_symlink() for child in path.rglob("*")):
+                shutil.rmtree(path)
+
+
 def _files(root: Path) -> list[BundleFileV2]:
+    _prune_bytecode_artifacts(root)
     records: list[BundleFileV2] = []
     for path in sorted(root.rglob("*")):
         if path.is_dir() or path == root / BUNDLE_V2_MANIFEST:
@@ -10673,7 +10980,25 @@ def _author_bundle_v2_impl(
             ):
                 # A source-owned framework server's API is deterministic; do not retain stale
                 # model-authored request shapes (an OpenAI chat route for ``langgraph dev``).
-                runtime = native_runtime
+                # Preserve only explicit selector/failure-rule overrides on the matching path.
+                native_interface = dict(native_runtime["interface"])
+                if (
+                    interface.get("protocol") == "json_template"
+                    and interface.get("path") == native_interface.get("path")
+                ):
+                    if (
+                        isinstance(interface.get("response_path"), str)
+                        and interface["response_path"].strip()
+                    ):
+                        native_interface["response_path"] = interface["response_path"]
+                    if (
+                        isinstance(interface.get("refusal_path"), str)
+                        and interface["refusal_path"].strip()
+                    ):
+                        native_interface["refusal_path"] = interface["refusal_path"]
+                    if interface.get("failure_rule") is not None:
+                        native_interface["failure_rule"] = interface["failure_rule"]
+                runtime = {**native_runtime, "interface": native_interface}
                 contract_body = {**contract_body, "runtime": runtime}
                 contract_interface_kind = "http"
         elif (
@@ -10757,6 +11082,10 @@ def _author_bundle_v2_impl(
             contract_modality == "chat"
             and contract_interface_kind == "callable"
             and runtime.get("command")
+            and not str(
+                (interface.get("entrypoint") if isinstance(interface, dict) else "")
+                or ""
+            ).strip()
             and _discover_callback_entrypoint(
                 run_folder,
                 input_policy=active_input_policy()
@@ -10984,7 +11313,12 @@ def _author_bundle_v2_impl(
             if not handlers_src.is_dir():
                 handlers_src = authoring_root / "handlers"
             if handlers_src.is_dir():
-                shutil.copytree(handlers_src, handlers_dest, dirs_exist_ok=True)
+                shutil.copytree(
+                    handlers_src,
+                    handlers_dest,
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
             else:
                 handlers_dest.mkdir(parents=True, exist_ok=True)
             tools_src = authoring_root / RELEASE_TOOLS_FILE
@@ -11510,7 +11844,11 @@ def reseal_scenarios(
     world_changed = False
     try:
         shutil.rmtree(staging)
-        shutil.copytree(bundle, staging)
+        shutil.copytree(
+            bundle,
+            staging,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
         (staging / BUNDLE_V2_MANIFEST).unlink()
         shutil.rmtree(staging / "scenarios", ignore_errors=True)
         _copy_scenarios(authoring_root, staging, count=count, skip=skip, sealed=bundle)
@@ -11717,7 +12055,11 @@ def _carry_contract(
     # As a build makes them: the authoring handlers, then one for each source tool entry.
     shutil.rmtree(staging / "handlers", ignore_errors=True)
     if (authoring / "handlers").is_dir():
-        shutil.copytree(authoring / "handlers", staging / "handlers")
+        shutil.copytree(
+            authoring / "handlers",
+            staging / "handlers",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
     _compile_source_tool_handlers(body, staging)
     if isinstance(metadata.get("provider_import"), dict):
         metadata["provider_import"] = {
@@ -11959,7 +12301,11 @@ def _recertify_scenarios(
         frozen = store / _CERTIFIED_BUNDLE_DIRECTORY
         if frozen.is_dir():
             shutil.rmtree(frozen)
-            shutil.copytree(authoring / "environment-bundle", frozen)
+            shutil.copytree(
+                authoring / "environment-bundle",
+                frozen,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            )
 
 
 def _load_job(path: Path) -> HarnessJob:

@@ -215,11 +215,12 @@ def test_isolated_check_exposes_only_the_world_api_and_keeps_stdout_protocol_cle
     ],
 )
 def test_isolated_check_preserves_in_process_verdicts(monkeypatch, body: str) -> None:
-    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
     source = f"def check(world, calls):\n    {body}\n"
     world = _world()
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     world.isolated = False
     local = run_check(source, world, [])
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
     world.isolated = True
 
     isolated = run_check(source, world, [])
