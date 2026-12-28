@@ -222,6 +222,7 @@ class _PrefetchedEpisode:
     episode: sdk.Episode | None = None
     prompt: str | None = None
     observation: sdk.Observation | None = None
+    agent_brief: str | None = None
     dropped: Dropped | None = None
     fatal_error: BaseException | None = None
 
@@ -346,8 +347,10 @@ class FutureAgiEnvironment:
     _tool_name_map: Mapping[str, str] = {}
     _listed_tool_schemas: Mapping[str, Mapping[str, Any]] = {}
     _speech_tool: str | None = None
-    # The environment's brief for its agent, read once from the probe episode's listing; None when it has none.
+    # The environment's brief for its agent, read from the probe episode's listing; None when it has none.
     _agent_brief: str | None = None
+    # True when the probe read that brief: each episode then reads its own, whose clock line is its own world's.
+    _brief_per_episode: bool = False
     _terminal_tool: str | None = None
     _terminal_arg: str | None = None
 
@@ -361,6 +364,7 @@ class FutureAgiEnvironment:
         self._initial_observation: sdk.Observation | None = None
         self._last_tool_media: tuple[Media, ...] = ()
         self._pending_answer: str | None = None
+        self._episode_brief: str | None = None
 
     @classmethod
     def prefetch(cls, tasks: Iterable[Any]) -> None:
@@ -429,7 +433,11 @@ class FutureAgiEnvironment:
                 else sdk.Observation(parts=(episode.prompt(),))
             )
             return _PrefetchedEpisode(
-                stack=stack, episode=episode, prompt=obs.text, observation=obs
+                stack=stack,
+                episode=episode,
+                prompt=obs.text,
+                observation=obs,
+                agent_brief=cls._read_episode_brief(episode),
             )
         except Exception as error:
             stack.close()
@@ -441,6 +449,17 @@ class FutureAgiEnvironment:
         except BaseException as fatal:
             stack.close()
             return _PrefetchedEpisode(fatal_error=fatal)
+
+    @classmethod
+    def _read_episode_brief(cls, episode: Any) -> str | None:
+        """This episode's own brief, from its own listing; None when the class reads none per episode."""
+        if not cls._brief_per_episode:
+            return None
+        # Read without noting the listing on the episode, so its terminal tool keeps the name it was opened with.
+        listing = episode._get_once(
+            f"{episode._base}/{episode._environment}/task_tools{episode._tools_query('openai')}"
+        )
+        return (str(listing.get("agent_brief") or "") or None) if isinstance(listing, Mapping) else None
 
     def _close(self) -> None:
         coordinator = getattr(type(self), "_coordinator", None)
@@ -474,6 +493,7 @@ class FutureAgiEnvironment:
         self._initial_observation = None
         self._last_tool_media = ()
         self._pending_answer = None
+        self._episode_brief = None
         coordinator = getattr(type(self), "_coordinator", None)
         if coordinator is not None:
             key = _task_key(task_index=task_index, task=task)
@@ -488,6 +508,7 @@ class FutureAgiEnvironment:
                     return None
                 self._stack = entry.stack
                 self._episode = entry.episode
+                self._episode_brief = entry.agent_brief
                 coordinator.register_active(self)
                 obs = entry.observation or (
                     sdk.Observation(parts=(entry.prompt,))
@@ -519,6 +540,7 @@ class FutureAgiEnvironment:
                 if hasattr(self._episode, "observation")
                 else sdk.Observation(parts=(self._episode.prompt(),))
             )
+            self._episode_brief = self._read_episode_brief(self._episode)
             self._initial_observation = obs
             return obs if obs.media else obs.text
         except Exception as error:
@@ -781,8 +803,9 @@ def environment_factory(
     When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
 
-    The probe's listing also carries the environment's ``agent_brief``, which opens the default system prompt for
-    every episode of this class. With ``tools=`` nothing reads it: pass ``agent_brief=`` too ("" for none).
+    The probe's listing also carries the environment's ``agent_brief``, which opens the default system prompt. When
+    the probe read one, each episode reads its own from its own listing (the clock line is that episode's world's).
+    With ``tools=`` nothing reads it: pass ``agent_brief=`` too ("" for none); a brief passed in is used as given.
 
     Weighted reward::
 
@@ -805,6 +828,7 @@ def environment_factory(
         round=round,
         checkpoint=checkpoint,
     )
+    brief_per_episode = False
     if tools is None:
         with sdk.episode(
             environment,
@@ -818,6 +842,7 @@ def environment_factory(
             openai_listing = probe._listing(format="openai")
             if agent_brief is None:
                 agent_brief = str(openai_listing.get("agent_brief") or "") or None
+                brief_per_episode = agent_brief is not None
             for entry in openai_listing.get("tools") or []:
                 if isinstance(entry, Mapping):
                     ename = str(_function_part(entry).get("name") or "")
@@ -882,6 +907,7 @@ def environment_factory(
     namespace["_listed_tool_schemas"] = listed_tool_schemas
     namespace["_speech_tool"] = speech_tool
     namespace["_agent_brief"] = agent_brief
+    namespace["_brief_per_episode"] = brief_per_episode
     namespace["_terminal_tool"] = terminal
     namespace["_terminal_arg"] = terminal_arg
     return type(
@@ -937,15 +963,16 @@ def _is_futureagi_environment(obj: Any) -> bool:
     return False
 
 
-def _default_system_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
+def _default_system_prompt(env: FutureAgiEnvironment | type[FutureAgiEnvironment]) -> str:
     """The environment's own brief for its agent when the listing served one (its role, the world's clock, what it
-    may do), then how to speak and end; the generic line alone only when the environment has no brief."""
-    brief = str(getattr(env_cls, "_agent_brief", None) or "").strip()
-    how = _tool_use_prompt(env_cls)
+    may do), then how to speak and end; the generic line alone only when the environment has no brief. An open
+    episode's own brief comes before its class's."""
+    brief = str(getattr(env, "_episode_brief", None) or getattr(env, "_agent_brief", None) or "").strip()
+    how = _tool_use_prompt(env)
     return f"{brief}\n\n{how}" if brief else how
 
 
-def _tool_use_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
+def _tool_use_prompt(env_cls: FutureAgiEnvironment | type[FutureAgiEnvironment]) -> str:
     # The platform's policy evaluation picks between the same two lines by the same test: an episode that takes
     # its answer in the terminal call and has nobody to speak to.
     if getattr(env_cls, "_terminal_arg", None) is not None and getattr(env_cls, "_speech_tool", None) is None:
@@ -970,13 +997,13 @@ def _tool_use_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
 
 
 def _with_default_system_prompt(
-    prompt: Any, env_cls: type[FutureAgiEnvironment]
+    prompt: Any, env: FutureAgiEnvironment | type[FutureAgiEnvironment]
 ) -> Any:
     if not isinstance(prompt, list):
         return prompt
     if any(isinstance(m, Mapping) and m.get("role") == "system" for m in prompt):
         return prompt
-    return [{"role": "system", "content": _default_system_prompt(env_cls)}, *prompt]
+    return [{"role": "system", "content": _default_system_prompt(env)}, *prompt]
 
 
 def _append_observation(
@@ -1294,6 +1321,16 @@ def _generate_single_turn_resilient(
     return out_ids, (out_lps if saw_lps else None), errors
 
 
+def _warn_once(trainer: Any, key: str, text: str) -> None:
+    """Warn once per run (per trainer) for each key; every batch still marks its rows in ``alk_truncated``."""
+    warned = getattr(trainer, "_alk_warned", None)
+    if warned is None:
+        warned = trainer._alk_warned = set()
+    if key not in warned:
+        warned.add(key)
+        warnings.warn(text, stacklevel=3)
+
+
 def _drop_rollout(env: FutureAgiEnvironment, reason: str, detail: str) -> None:
     env.dropped = Dropped(f"{reason}: {detail}")
     env._close()
@@ -1445,7 +1482,8 @@ def make_rollout_func(
             prompt_ids: list[list[int]] = []
             row_media: list[RowMedia] = []
             for i, obs in enumerate(observations):
-                base_prompt = _with_default_system_prompt(prompts[i], env_classes[i])
+                # Built from the episode reset just opened, so the brief (and its clock line) is this episode's own.
+                base_prompt = _with_default_system_prompt(prompts[i], envs[i])
                 aug_prompt = (
                     _append_observation(base_prompt, obs)
                     if obs is not None
@@ -1774,20 +1812,22 @@ def make_rollout_func(
                 for idx in range(len(envs))
             ]
             if capped:
-                warnings.warn(
+                _warn_once(
+                    trainer,
+                    "max_tool_calling_iterations",
                     f"{len(capped)} of {len(envs)} episodes were cut off by max_tool_calling_iterations={int(max_iters)} "
                     "before they ended themselves. A cut-off episode is graded on the world as it stood, so most read "
                     "as failed; increase max_tool_calling_iterations so episodes are not truncated",
-                    stacklevel=2,
                 )
             if clipped and max_completion_length is not None:
-                warnings.warn(
+                _warn_once(
+                    trainer,
+                    "max_completion_length",
                     f"{len(clipped)} of {len(envs)} episodes were cut off by "
                     f"max_completion_length={max_completion_length}. That is a budget for the whole episode "
                     "(every model turn plus every tool result and reply between them), not for one turn. "
                     "A cut-off episode is graded on the world as it stood, so most read as failed; "
                     "increase max_completion_length so episodes are not truncated",
-                    stacklevel=2,
                 )
 
             # Attach per-row media so TRL's old/ref log-prob passes (run right after rollout_func)
