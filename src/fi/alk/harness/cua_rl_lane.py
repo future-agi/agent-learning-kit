@@ -705,8 +705,22 @@ class CuaEpisode:
             self._last_dhash = dhash
 
             step_reward, newly_milestones = self._evaluate_step_milestones()
-            truncated = self._sequence >= self._max_steps
-            if truncated:
+            agent_terminated = bool(
+                ok
+                and (
+                    (
+                        tool == "desktop_terminate"
+                        and not (isinstance(out, Mapping) and out.get("ok") is False)
+                    )
+                    or (isinstance(out, Mapping) and out.get("terminated") is True)
+                )
+            )
+            truncated = (not agent_terminated) and (self._sequence >= self._max_steps)
+            done = agent_terminated or truncated
+            if agent_terminated:
+                self._closed = True
+                self._end_reason = EndReason.COMPLETED
+            elif truncated:
                 self._closed = True
                 self._end_reason = EndReason.STEP_LIMIT
 
@@ -724,8 +738,8 @@ class CuaEpisode:
                 action={"tool": tool, "arguments": args},
                 step_reward=step_reward,
                 terminal_reward=None,
-                done=truncated,
-                terminated=False,
+                done=done,
+                terminated=agent_terminated,
                 truncated=truncated,
                 milestones_achieved=sorted(self._achieved_milestones),
             )

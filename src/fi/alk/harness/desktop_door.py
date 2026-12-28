@@ -481,6 +481,7 @@ class DesktopSession:
         self._actions: list[dict[str, Any]] = []
         self._terminated: bool = False
         self._terminate_status: str | None = None
+        self._reset_failed: str | None = None
         self._display_num: int | None = None
         self._harness_xauth_dir: Path | None = None
         self._harness_xauthority: str | None = None
@@ -634,6 +635,12 @@ class DesktopSession:
         """
         with self._lock:
             return self._terminate_status
+
+    @property
+    def reset_failed(self) -> str | None:
+        """Error summary from the most recent failed ``reset()``, or ``None`` if healthy."""
+        with self._lock:
+            return self._reset_failed
 
     def screen_size(self) -> tuple[int, int]:
         """Return live ``(width, height)`` from Xvfb geometry, falling back to configured bounds."""
@@ -1252,6 +1259,12 @@ class DesktopSession:
     # -- screen capture & desktop actions ------------------------------------------------------
 
     def screenshot(self) -> bytes:
+        with self._lock:
+            reset_failed = self._reset_failed
+        if reset_failed is not None:
+            raise RuntimeError(
+                f"desktop_reset_failed: previous desktop reset failed ({reset_failed}); world must be replaced"
+            )
         scrot = shutil.which("scrot")
         env = self._harness_x11_env()
         tmp_dir = (
@@ -1340,26 +1353,45 @@ class DesktopSession:
         return done.stdout.strip()
 
     def execute_action(
-        self, payload: Mapping[str, Any], *, actor: str = "harness"
+        self,
+        payload: Mapping[str, Any],
+        *,
+        actor: str = "harness",
+        allow_post_terminate: bool = False,
     ) -> dict[str, Any]:
         """Execute one desktop action (Claude/OpenAI/Gemini CUA-compatible verbs) serialized under a lock.
 
         ``open_app`` and ``run_command`` are deliberately NOT offered: an agent with DISPLAY
         cannot ask the harness daemon to execute arbitrary shell commands.
         ``terminate`` records the stop signal only and NEVER sets an episode reward.
+        ``allow_post_terminate=True`` is a harness-only escape hatch (e.g. post-episode document
+        auto-save in ``surface_artifacts.capture_document``) and is ALWAYS ignored for ``actor == AGENT``.
         """
         with self._action_lock:
-            return self._execute_action_locked(payload, actor=actor)
+            return self._execute_action_locked(
+                payload,
+                actor=actor,
+                allow_post_terminate=allow_post_terminate,
+            )
 
     def _execute_action_locked(
-        self, payload: Mapping[str, Any], *, actor: str = "harness"
+        self,
+        payload: Mapping[str, Any],
+        *,
+        actor: str = "harness",
+        allow_post_terminate: bool = False,
     ) -> dict[str, Any]:
         kind = str(payload.get("action") or payload.get("type") or "").strip().lower()
         if not kind:
             raise ValueError("action is required")
         with self._lock:
+            reset_failed = self._reset_failed
             already_terminated = self._terminated
-        if already_terminated:
+        if reset_failed is not None:
+            raise RuntimeError(
+                f"desktop_reset_failed: previous desktop reset failed ({reset_failed}); world must be replaced"
+            )
+        if already_terminated and (actor == AGENT or not allow_post_terminate):
             raise ValueError(
                 "desktop session is already terminated; subsequent desktop actions are blocked"
             )
@@ -1993,38 +2025,48 @@ class DesktopSession:
         """Clean ALL workspace files (including dotfiles), close agent windows, clear clipboard,
         release held modifier keys, restart desktop-only terminal, reset browser context, and clear action logs."""
         with self._action_lock:
-            if self._app_proc is not None:
-                _kill_proc_group(self._app_proc)
-                self._app_proc = None
-            if self._terminal_proc is not None:
-                _kill_proc_group(self._terminal_proc)
-                self._terminal_proc = None
-            self._clean_desktop_runtime_state()
-            if self.workspace_dir.is_dir():
-                for child in self.workspace_dir.iterdir():
-                    if child.name == ".Xauthority":
-                        continue
-                    if child.is_dir():
-                        shutil.rmtree(child, ignore_errors=True)
+            try:
+                if self._app_proc is not None:
+                    _kill_proc_group(self._app_proc)
+                    self._app_proc = None
+                if self._terminal_proc is not None:
+                    _kill_proc_group(self._terminal_proc)
+                    self._terminal_proc = None
+                self._clean_desktop_runtime_state()
+                if self.workspace_dir.is_dir():
+                    for child in self.workspace_dir.iterdir():
+                        if child.name == ".Xauthority":
+                            continue
+                        if child.is_dir():
+                            shutil.rmtree(child, ignore_errors=True)
+                        else:
+                            child.unlink(missing_ok=True)
+                # Clean trial-created regular files under self._tmp_root via O_NOFOLLOW + dir_fd.
+                if self._can_inspect_shared_tmp():
+                    for abs_path in list(self._snapshot_tmp_paths().keys()):
+                        if abs_path not in self._tmp_baseline:
+                            self._safe_unlink_tmp_file(abs_path)
+                    self._tmp_baseline = self._snapshot_tmp_paths()
+                if self.browser is not None:
+                    self.browser.reset()
+                elif not self.start_browser:
+                    if self.app == "inkscape":
+                        self._launch_inkscape_app()
                     else:
-                        child.unlink(missing_ok=True)
-            # Clean trial-created regular files under self._tmp_root via O_NOFOLLOW + dir_fd.
-            if self._can_inspect_shared_tmp():
-                for abs_path in list(self._snapshot_tmp_paths().keys()):
-                    if abs_path not in self._tmp_baseline:
-                        self._safe_unlink_tmp_file(abs_path)
-                self._tmp_baseline = self._snapshot_tmp_paths()
-            if self.browser is not None:
-                self.browser.reset()
-            elif not self.start_browser:
-                if self.app == "inkscape":
-                    self._launch_inkscape_app()
-                else:
-                    self._launch_workspace_terminal()
-            with self._lock:
-                self._actions.clear()
-                self._terminated = False
-                self._terminate_status = None
+                        self._launch_workspace_terminal()
+            except Exception as exc:
+                with self._lock:
+                    self._actions.clear()
+                    self._terminated = False
+                    self._terminate_status = None
+                    self._reset_failed = f"{type(exc).__name__}: {exc}"
+                raise
+            else:
+                with self._lock:
+                    self._actions.clear()
+                    self._terminated = False
+                    self._terminate_status = None
+                    self._reset_failed = None
 
     def environment(self) -> dict[str, str]:
         display_num = (
