@@ -27,6 +27,7 @@ from .backends import (
 )
 from .actors import SEED_RECORDS_CONTEXT_ONLY, knowledge_roles, seed_records_loaded
 from .catalogue import Catalogue
+from .composition_edit import Composition, world_is_sealed
 from .config import SKILLS_ROOT, chosen_model, discovered_skills, load_skill
 from .contract import AgentContract
 from .scenario import Scenario, voicemail_enabled
@@ -42,6 +43,7 @@ from .scenarios import contract_flags, writer_worker
 from .session import Stage
 from .tools import TOOL_ENTRY_SCHEMA, module_problems, schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
+from .releases import reusable_proof_keys
 from .progress import (
     AsyncProgressBridge,
     active_progress,
@@ -52,7 +54,6 @@ from .progress import (
 )
 
 if TYPE_CHECKING:
-    from .composition_edit import Composition
     from .reviewed_build import ReviewedBuild
 
 BUILDER = "builder"
@@ -797,9 +798,7 @@ def suite_health(
             except (PreflightError, Exception) as failed:  # noqa: BLE001 - reported, not raised
                 problems.append(f"the sealed bundle does not verify: {failed}; save_changes with force reseals it")
     if prove_all:
-        from .composition_edit import world_is_sealed
-        from .prove import prove
-        from .releases import reusable_proof_keys
+        from .prove import judge_cited_rules, prove
 
         # Reuse unchanged composition proofs only while the working-copy world is the sealed one.
         reused = (
@@ -818,6 +817,8 @@ def suite_health(
         if reused and not world_is_sealed(composition):
             reused = set()
         to_prove = [one for one in kept if one.scenario_key not in reused]
+        # A reused proof skips the gates only: its cited rules are still judged, as every proof here was.
+        judge_cited_rules([one for one in kept if one.scenario_key in reused], catalogue, out)
         total = len(to_prove)
         for index, scenario in enumerate(to_prove, start=1):
             report_progress(f"proving {index} of {total}", on_progress=on_progress)

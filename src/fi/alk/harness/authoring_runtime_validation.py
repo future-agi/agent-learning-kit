@@ -26,7 +26,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-
 from . import (
     bundle_v2,
     call_runner,
@@ -63,6 +62,7 @@ from .failure_reasons import (
     reason_of,
 )
 from .prove import JUDGED_CODES
+from .releases import kit_version
 from .world.snapshot import world_state_digest
 from .catalogue import load_catalogue
 from .certification import CheckStatus
@@ -611,8 +611,6 @@ def _with_judge_check(checks, authoring: Path):
 
 
 def _harness_version() -> str | None:
-    from .releases import kit_version
-
     return kit_version()
 
 

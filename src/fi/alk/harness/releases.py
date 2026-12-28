@@ -32,11 +32,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
-
-if TYPE_CHECKING:
-    from .catalogue import Catalogue
-    from .scenario import Scenario
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
@@ -53,6 +49,9 @@ from pydantic import (
     model_validator,
 )
 
+import fi.alk
+
+from . import job as job_module
 from .bindings import AgentTool, ToolBinding, binding_problems
 from .bundle import _safe_relative
 from .bundle_v2 import (
@@ -65,6 +64,8 @@ from .bundle_v2 import (
     StartedCheck,
     _canonical_json,
 )
+from .catalogue import Catalogue, load_catalogue
+from .folder import read_folder
 from .mcp_stdio_plan import (
     STDIO_PLAN_ENV,
     WORLD_MCP_URL_ENV,
@@ -75,6 +76,7 @@ from .mcp_stdio_plan import (
     server_only_environment,
 )
 from .provider_import import ProfileCleaningRule
+from .scenario import Scenario
 
 ENVIRONMENT_RELEASE_SCHEMA = "futureagi.environment-release.v1"
 SUITE_RELEASE_SCHEMA = "futureagi.suite-release.v1"
@@ -1923,8 +1925,6 @@ RUNTIME_ENGINE = "postgres"
 
 def kit_version() -> str | None:
     """The installed kit's version, or None for a source tree, which has none."""
-    import fi.alk
-
     return None if fi.alk.__version__.startswith("0.0.0+") else fi.alk.__version__
 
 
@@ -1948,8 +1948,6 @@ def same_scenario(
     ):
         return False
     # Only scenario.json differs: the same scenario if both files read back as equal (write_folder adds newer defaults).
-    from .folder import read_folder
-
     return (
         read_folder(root, Path(path).name) == scenario
         and read_folder(parent_root, Path(parent_path).name) == scenario
@@ -1968,12 +1966,11 @@ def _parent_proofs(
     trusted_source: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
     """Parent SQLite and PostgreSQL proofs for scenarios whose proof inputs are unchanged."""
-    from . import job as job_module
-    from . import prove as prove_module
-    from .catalogue import load_catalogue
+    from . import prove as prove_module  # prove imports this module on its way in
 
     parent_root, parent_suite = parent
-    # A source tree has no version to name its code, so its proofs are never carried.
+    # A source tree has no version to name its code, and a suite sealed from source records none
+    # (`seal_suite_release`), so neither's proofs are carried.
     kit = kit_version()
     try:
         proofs = _read_json(parent_root / PROOFS, "suite_release_invalid")
@@ -2599,7 +2596,8 @@ def seal_suite_release(
     Only kit builds from packaged sources may set `trusted_source` to honor local isolation settings.
     `on_progress` runs at scenario boundaries on both engines; it may raise to stop validation.
     With `reuse_parent_proofs`, a scenario whose proof inputs are the parent's keeps the parent's
-    proof instead of being proved again (`_parent_proofs`).
+    proof instead of being proved again (`_parent_proofs`). Only a derived suite's `proofs.json`
+    names the kit that proved it, so only a derived parent's proofs are reused.
     """
     from .catalogue import load_catalogue
     from .folder import check_file_drift, read_folder
@@ -2718,8 +2716,7 @@ def seal_suite_release(
         if postgres_dsn
         else None
     )
-    from . import job as job_module
-    from . import prove as prove_module
+    from . import prove as prove_module  # prove imports this module on its way in
 
     (root / PROOFS).write_text(
         json.dumps(
@@ -2727,7 +2724,8 @@ def seal_suite_release(
                 "environment": environment.digest,
                 "policy_profile": profile.model_dump(mode="json"),
                 "prover_version": prove_module.PROVER_VERSION,
-                "kit_version": kit_version(),
+                # Only a derived suite, so one sealed from source keeps its digest across kit releases.
+                **({"kit_version": kit_version()} if parent else {}),
                 "actors": job_module.actors_on(job_module.current_actors_switch()),
                 "scenarios": proofs,
                 "runtime": runtime,
