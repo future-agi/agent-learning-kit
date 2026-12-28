@@ -1310,9 +1310,8 @@ def _review_while_writing(
             with tempfile.TemporaryDirectory(
                 prefix="early-review-", dir=output.parent
             ) as root:
-                # mkdtemp makes this 0700. The agent build runs as another OS user,
-                # so let it pass through, though not list it, as the per-user
-                # runner does (process_runtime._open_for_declared_users).
+                # mkdtemp makes this 0700; a declared agent user must pass through it
+                # (not list it), as in process_runtime._open_for_declared_users.
                 Path(root).chmod(0o711)
                 staging = Path(root) / "authoring"
                 shutil.copytree(
