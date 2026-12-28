@@ -1220,3 +1220,102 @@ def test_r2_f4_persona_of_redacts_held_out_outcome() -> None:
         persona={"name": "Auditor", "role": "Reviewer"},
     )
     assert persona_of(train_sc)["outcome"] == "Extracts invoice total accurately."
+
+
+def test_public_spec_strips_secret_oracle_keys_across_all_splits(
+    tmp_path: Path,
+) -> None:
+    # 1. Direct recursive sanitization strips all 6 secret oracle keys on BOTH train and test splits.
+    raw_directive = {
+        "type": "procedural_task",
+        "spec": {
+            "domain": "wordle",
+            "difficulty_tier": "medium",
+            "parameters": {
+                "hard_mode": True,
+                "target_word": "MATCH",
+                "solution": "(8 / (3 - 8 / 3))",
+                "solution_steps": ["8 / 3 = 8/3"],
+                "oracle_sql": "SELECT id FROM t;",
+                "hidden_seed_sql": "INSERT INTO t VALUES (1);",
+                "secret_seed": 999999,
+            },
+            "nested": [
+                {"keep": "ok", "target_word": "NIGHT", "oracle_sql": "SELECT 1;"}
+            ],
+        },
+    }
+    for split_name in ("train", "test"):
+        pub = mat_mod._public_materialization_spec_for_split(raw_directive, split_name)
+        dumped = json.dumps(pub)
+        for forbidden in (
+            "target_word",
+            "solution",
+            "solution_steps",
+            "oracle_sql",
+            "hidden_seed_sql",
+            "secret_seed",
+            "MATCH",
+            "NIGHT",
+        ):
+            assert forbidden not in dumped, (
+                f"{forbidden!r} leaked into {split_name} public_spec"
+            )
+    train_pub = mat_mod._public_materialization_spec_for_split(raw_directive, "train")
+    assert train_pub["spec"]["parameters"]["hard_mode"] is True
+    assert train_pub["spec"]["nested"] == [{"keep": "ok"}]
+
+    # 2. End-to-end Train Wordle materialization with explicit target_word strips it from
+    #    scenario.json while keeping the real target_word strictly in private/ground_truth/.
+    ws = tmp_path / "wordle_train_ws"
+    tools, world = _make_tools(ws, modality="procedural_sim", use_cases=["Wordle"])
+    try:
+        res = asyncio.run(
+            tools.materialize_scenario(
+                {
+                    "name": "Wordle Train Match",
+                    "scenario_key": "wordle_train_match",
+                    "brief": "Deduce a 5-letter target word in standard mode.",
+                    "passes_when": "Solves the 5-letter Wordle puzzle within 6 guesses.",
+                    "use_case": "Wordle",
+                    "split": "train",
+                    "sub_goals": ["solve_wordle"],
+                    "materialization": {
+                        "type": "procedural_task",
+                        "spec": {
+                            "domain": "wordle",
+                            "difficulty_tier": "medium",
+                            "parameters": {"target_word": "MATCH", "hard_mode": True},
+                        },
+                    },
+                }
+            )
+        )
+        assert not res.get("is_error"), res
+    finally:
+        world.close()
+
+    sc_doc = json.loads(
+        (ws / "scenarios" / "wordle_train_match" / "scenario.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "target_word" not in json.dumps(sc_doc)
+    assert "MATCH" not in json.dumps(sc_doc)
+    assert sc_doc["materialization_spec"]["spec"]["parameters"] == {"hard_mode": True}
+
+    summary = mat_mod.finalize_materialized_workspace(ws, modality="procedural_sim")
+    assert summary["materialized_count"] == 1
+    sealed_gt = json.loads(
+        (ws / "private" / "ground_truth" / "wordle_train_match.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert sealed_gt["target_word"] == "match"
+    sealed_doc = json.loads(
+        (ws / "scenarios" / "wordle_train_match" / "scenario.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "target_word" not in json.dumps(sealed_doc)
+    assert "MATCH" not in json.dumps(sealed_doc)

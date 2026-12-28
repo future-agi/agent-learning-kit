@@ -128,6 +128,20 @@ REQUIRED_MATERIALIZED_KEYS: tuple[str, ...] = (
 
 # Keys stripped from public `scenario.json` (and its nested `metadata`) so raw GT never
 # leaks into public scenario manifests (INV-2).
+# Secret oracle keys stripped recursively from public `materialization_spec` / `scenario.json`
+# across ALL splits (`train` and `test`) so oracle answers live exclusively under `private/ground_truth/`.
+_FORBIDDEN_PUBLIC_ORACLE_KEYS: frozenset[str] = frozenset(
+    {
+        "target_word",
+        "solution",
+        "solution_steps",
+        "oracle_sql",
+        "hidden_seed_sql",
+        "secret_seed",
+    }
+)
+
+# Forbidden raw ground-truth keys rejected inside public `scenario.json` (INV-2).
 _FORBIDDEN_PUBLIC_GT_KEYS: frozenset[str] = frozenset(
     {
         "ground_truth",
@@ -139,7 +153,7 @@ _FORBIDDEN_PUBLIC_GT_KEYS: frozenset[str] = frozenset(
         "optimal_certificate",
         "answer_key",
     }
-)
+) | _FORBIDDEN_PUBLIC_ORACLE_KEYS
 
 # Answer-bearing keys forbidden anywhere inside public `test`-split `scenario.json` (INV-2).
 _FORBIDDEN_TEST_ANSWER_KEYS: frozenset[str] = frozenset(
@@ -773,6 +787,7 @@ def _strip_forbidden_gt_recursive(value: Any) -> Any:
             str(k): _strip_forbidden_gt_recursive(v)
             for k, v in value.items()
             if str(k).lower() not in _FORBIDDEN_PUBLIC_GT_KEYS
+            and str(k).lower() not in _FORBIDDEN_PUBLIC_ORACLE_KEYS
             and "ground_truth" not in str(k).lower()
         }
     if isinstance(value, (list, tuple)):
@@ -785,8 +800,9 @@ def _public_materialization_spec_for_split(
 ) -> dict[str, Any]:
     """Return the INV-2-safe public `materialization_spec` for `scenario.json`.
 
-    - ``train`` split: preserves display & authoring fields while still stripping any
-      embedded raw ``ground_truth`` dicts.
+    - ``train`` split: preserves non-secret display & authoring fields while recursively
+      stripping raw ``ground_truth`` dicts and secret oracle keys (``target_word``,
+      ``solution``, ``solution_steps``, ``oracle_sql``, ``hidden_seed_sql``, ``secret_seed``).
     - ``test`` split (held-out): retains ONLY a strict non-answer display allowlist
       (``type``, ``domain``, and allowlisted ``spec`` display metadata with
       ``mutations``/``visual_mutations``/``perturbations`` narrowed to ``op``/``name``).

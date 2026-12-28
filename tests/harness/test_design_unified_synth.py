@@ -858,11 +858,17 @@ def test_p1_1_and_p2_1_held_out_test_specs_and_cost_metrics_never_leak_into_publ
         "type": "procedural_task",
         "spec": {"domain": "wordle", "difficulty_tier": "medium"},
     }
-    # Train split keeps authoring parameters while still never containing raw ground_truth
+    # Train split keeps non-secret authoring metadata while stripping secret oracle keys (`target_word`)
     sealed_train_doc = json.loads(
         (proc_suite / "scenarios" / "wordle-train-ex" / "scenario.json").read_text(encoding="utf-8")
     )
-    assert sealed_train_doc["materialization_spec"]["spec"]["parameters"]["target_word"] == "slate"
+    assert sealed_train_doc["materialization_spec"]["spec"]["domain"] == "wordle"
+    assert "target_word" not in json.dumps(sealed_train_doc["materialization_spec"])
+    assert "slate" not in json.dumps(sealed_train_doc["materialization_spec"])
+    train_gt = json.loads(
+        (proc_suite / "private" / "ground_truth" / "wordle-train-ex.json").read_text(encoding="utf-8")
+    )
+    assert train_gt["target_word"] == "slate"
 
     # Full original test spec is archived in private/specs/<key>.json with mode 0600
     private_spec = proc_suite / "private" / "specs" / "wordle-held-out.json"
