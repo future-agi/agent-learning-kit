@@ -1306,7 +1306,7 @@ test("an export through a package's own undici Agent is marked", async (t) => {
       collector,
       `const body = Buffer.from(${JSON.stringify(body)});
        await send(new Agent({ connect: { rejectUnauthorized: true } }), { path: "/tracer/v1/traces", body });
-       await send(new Agent(), { headers: new Map([["x-api-key", "customer-key"]]), body });
+       await send(new Agent(), { headers: new Map([["content-type", "application/json"], ["x-api-key", "customer-key"]]), body });
        await send(new Agent({ maxRedirections: 3 }), { body });`,
     ),
     envFor(collector, callFile),
