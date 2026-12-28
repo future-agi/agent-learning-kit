@@ -353,3 +353,84 @@ def test_rl_ineligible_reason_fails_closed_for_cua_surface_request_and_corrupt_m
         _ServedReleases._rl_ineligible_reason(corrupt_dir)
         == "cua_certification_missing"
     )
+
+
+def test_cua_episode_step_desktop_terminate_closes_episode_cleanly(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.cua_rl_lane import CuaEpisode
+    from fi.alk.harness.desktop_door import DesktopSession
+    from fi.alk.harness.episode_driver import EndReason, EpisodeClosed, ToolNotPermitted
+    from fi.alk.harness.scenario import Scenario
+
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+        b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    ds = DesktopSession(tmp_path / "desk_rl_term", width=1024, height=768, start_browser=False)
+    ds.screenshot = lambda: png_1x1  # type: ignore[method-assign]
+    ds.active_window = lambda: ""  # type: ignore[method-assign]
+    ds.windows = lambda: []  # type: ignore[method-assign]
+    ds.accessibility_tree = lambda max_nodes=80: []  # type: ignore[method-assign]
+
+    class _FakeDesktopWorld:
+        desktop_session = ds
+        browser_session = None
+
+        def state(self) -> dict[str, Any]:
+            return {}
+
+    try:
+        # Invalid desktop_terminate status is refused via schema check and leaves the episode open;
+        # valid terminate on the final allowed step is recorded as terminated=True, truncated=False.
+        ep = CuaEpisode(
+            episode_id="ep-desk-term",
+            scenario=Scenario(name="desk_case", instruction="Finish desktop task"),
+            world=_FakeDesktopWorld(),
+            mode="desktop",
+            trajectory_dir=tmp_path / "traj",
+            run_setup=False,
+            max_steps=2,
+        )
+        with pytest.raises(ToolNotPermitted):
+            ep.step(
+                action_id="act-term-bad",
+                tool="desktop_terminate",
+                arguments={"status": "invalid"},
+            )
+        assert ep._closed is False
+
+        first = ep.step(
+            action_id="act-size-1",
+            tool="desktop_get_screen_size",
+            arguments={},
+        )
+        assert first.public.ok is True
+        assert ep._closed is False
+
+        receipt = ep.step(
+            action_id="act-term-2",
+            tool="desktop_terminate",
+            arguments={"status": "success"},
+        )
+        assert receipt.public.ok is True
+        assert receipt.public.output["terminated"] is True
+        assert ep._closed is True
+        assert ep._end_reason is EndReason.COMPLETED
+        records = ep._writer.records()
+        assert len(records) == 2
+        assert records[1]["done"] is True
+        assert records[1]["terminated"] is True
+        assert records[1]["truncated"] is False
+        assert records[1]["observation"]["frame_ref"] is not None
+
+        # Subsequent steps fail with EpisodeClosed.
+        with pytest.raises(EpisodeClosed):
+            ep.step(
+                action_id="act-after-term",
+                tool="desktop_get_screen_size",
+                arguments={},
+            )
+    finally:
+        ds.close()

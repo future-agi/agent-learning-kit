@@ -1542,3 +1542,179 @@ def test_surface_agent_call_runner_loads_reference_image_slugged_and_caps_size(
             max_bytes=None,
             fail_open=False,
         )
+
+
+def test_run_surface_episode_completes_cleanly_on_desktop_terminate(
+    tmp_path: Path,
+) -> None:
+    """Calling desktop_terminate with done=False (as ModelSurfacePolicy returns for any tool call)
+    must complete the episode cleanly instead of looping into observe() -> desktop already terminated.
+    """
+    from fi.alk.harness.desktop_door import DesktopSession
+    from fi.alk.harness.world_door import DESKTOP_CUA_TOOLS
+
+    ds = DesktopSession(tmp_path / "desk_term", width=1024, height=768, start_browser=False)
+    ds.screenshot = lambda: _PNG_1X1  # type: ignore[method-assign]
+    ds.a11y_tree = lambda max_nodes=250: []  # type: ignore[attr-defined]
+    try:
+        executor = SurfaceExecutor(desktop=ds)
+        policy = _ScriptedPolicy(
+            [
+                PolicyTurn(
+                    actions=[("desktop_terminate", {"status": "success"})],
+                    done=False,
+                    message="Done.",
+                    tokens=42,
+                )
+            ]
+        )
+        result = asyncio.run(
+            run_surface_episode(
+                policy,
+                executor,
+                task={"instruction": "Complete desktop task", "surface": "desktop"},
+                tools=DESKTOP_CUA_TOOLS,
+                max_steps=10,
+            )
+        )
+        assert result.status == "completed"
+        assert result.steps == 1
+        assert result.turns == 1
+        assert len(policy.seen_observations) == 1
+        assert ds.terminated is True
+        assert ds.terminate_status == "success"
+        assert [c.name for c in result.calls] == ["desktop_terminate"]
+        assert result.calls[0].ok is True
+        assert policy.closed is True
+    finally:
+        ds.close()
+
+
+def test_run_surface_episode_stops_trailing_actions_after_desktop_terminate(
+    tmp_path: Path,
+) -> None:
+    """Trailing actions in the same turn after desktop_terminate must not run against the terminated desktop."""
+    from fi.alk.harness.desktop_door import DesktopSession
+    from fi.alk.harness.world_door import DESKTOP_CUA_TOOLS
+
+    ds = DesktopSession(tmp_path / "desk_trail", width=1024, height=768, start_browser=False)
+    ds.screenshot = lambda: _PNG_1X1  # type: ignore[method-assign]
+    try:
+        executor = SurfaceExecutor(desktop=ds)
+        policy = _ScriptedPolicy(
+            [
+                PolicyTurn(
+                    actions=[
+                        ("desktop_wait", {"ms": 1}),
+                        ("desktop_terminate", {"status": "success"}),
+                        ("desktop_get_screen_size", {}),
+                    ],
+                    done=False,
+                )
+            ]
+        )
+        result = asyncio.run(
+            run_surface_episode(
+                policy,
+                executor,
+                task={"instruction": "Multi action then terminate", "surface": "desktop"},
+                tools=DESKTOP_CUA_TOOLS,
+                max_steps=10,
+            )
+        )
+        assert result.status == "completed"
+        assert result.steps == 2
+        assert [c.name for c in result.calls] == ["desktop_wait", "desktop_terminate"]
+        assert all(c.ok for c in result.calls)
+    finally:
+        ds.close()
+
+
+def test_run_surface_episode_continues_when_desktop_terminate_invalid_status(
+    tmp_path: Path,
+) -> None:
+    """Invalid desktop_terminate arguments feed back via last_results without ending the episode."""
+    from fi.alk.harness.desktop_door import DesktopSession
+    from fi.alk.harness.world_door import DESKTOP_CUA_TOOLS
+
+    ds = DesktopSession(tmp_path / "desk_bad_term", width=1024, height=768, start_browser=False)
+    ds.screenshot = lambda: _PNG_1X1  # type: ignore[method-assign]
+    try:
+        executor = SurfaceExecutor(desktop=ds)
+        policy = _ScriptedPolicy(
+            [
+                PolicyTurn(
+                    actions=[("desktop_terminate", {"status": "invalid"})],
+                    done=False,
+                ),
+                PolicyTurn(
+                    actions=[("desktop_terminate", {"status": "failure"})],
+                    done=False,
+                ),
+            ]
+        )
+        result = asyncio.run(
+            run_surface_episode(
+                policy,
+                executor,
+                task={"instruction": "Recover from bad terminate status", "surface": "desktop"},
+                tools=DESKTOP_CUA_TOOLS,
+                max_steps=10,
+            )
+        )
+        assert result.status == "completed"
+        assert result.turns == 2
+        assert result.steps == 2
+        assert result.calls[0].ok is False
+        assert "invalid terminate status" in result.calls[0].error
+        assert policy.seen_observations[1]["last_results"][0]["ok"] is False
+        assert result.calls[1].ok is True
+        assert ds.terminated is True
+        assert ds.terminate_status == "failure"
+    finally:
+        ds.close()
+
+
+def test_multi_trial_desktop_session_reset_between_solvability_trials(
+    tmp_path: Path,
+) -> None:
+    """Reusing one DesktopSession across multiple solvability trials resets termination cleanly."""
+    from fi.alk.harness.desktop_door import DesktopSession
+    from fi.alk.harness.world_door import DESKTOP_CUA_TOOLS
+
+    ds = DesktopSession(tmp_path / "desk_multi", width=1024, height=768, start_browser=False)
+    ds.screenshot = lambda: _PNG_1X1  # type: ignore[method-assign]
+    ds._launch_workspace_terminal = lambda: None  # type: ignore[method-assign]
+    try:
+        executor = SurfaceExecutor(desktop=ds)
+        for trial in range(2):
+            policy = _ScriptedPolicy(
+                [
+                    PolicyTurn(
+                        actions=[("desktop_get_screen_size", {})],
+                        done=False,
+                    ),
+                    PolicyTurn(
+                        actions=[("desktop_terminate", {"status": "success"})],
+                        done=False,
+                    ),
+                ]
+            )
+            result = asyncio.run(
+                run_surface_episode(
+                    policy,
+                    executor,
+                    task={"instruction": f"Trial {trial}", "surface": "desktop"},
+                    tools=DESKTOP_CUA_TOOLS,
+                    max_steps=10,
+                )
+            )
+            assert result.status == "completed"
+            assert result.steps == 2
+            assert ds.terminated is True
+            ds.reset()
+            assert ds.terminated is False
+            assert ds.terminate_status is None
+            assert ds.reset_failed is None
+    finally:
+        ds.close()
