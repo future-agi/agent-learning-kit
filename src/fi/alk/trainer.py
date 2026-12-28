@@ -1007,11 +1007,13 @@ class Episode:
         listing = self._listing(format)
         return list(listing.get("tools") or [])
 
-    def _listing(self, format: str | None = None) -> Mapping[str, Any]:  # noqa: A002
+    def _listing(self, format: str | None = None, *, note: bool = True) -> Mapping[str, Any]:  # noqa: A002
+        """The tools listing. ``note=False`` only reads it: the episode keeps the terminal and speech tool it knows."""
         query = self._tools_query(format)
         body = self._get_once(f"{self._base}/{self._environment}/task_tools{query}")
         listing = body if isinstance(body, Mapping) else {}
-        _note_listing(self, listing)
+        if note:
+            _note_listing(self, listing)
         return listing
 
     # --- acting ------------------------------------------------------------------------

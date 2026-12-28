@@ -482,11 +482,22 @@ class PostgresStore(ContainerStore):
         in ``public``, exactly as before.
         """
         with self._reader_connect() as connection:
-            tables = self._tables(connection) if only is None else list(only)
-            if getattr(self, "_restore_as_role", False):
-                # Read as the world's role: a list that names the harness's own tables still reads the world's only.
-                tables = [table for table in tables if not is_harness_table(table)]
+            tables = self._worlds_own(self._tables(connection) if only is None else only)
             return {table: self._select_ordered(connection, table) for table in tables}
+
+    def _worlds_own(self, tables: Sequence[str]) -> list[str]:
+        """Read as the world's role: a list that names the harness's own tables still reads the world's only."""
+        if getattr(self, "_restore_as_role", False):
+            return [table for table in tables if not is_harness_table(table)]
+        return list(tables)
+
+    def records(self, collection: str) -> list[dict[str, Any]]:
+        """One collection's rows, reading that table alone: ``Held.records`` reads every table to return one.
+        The same rows ``state()`` gives for it, and none for a table ``state()`` does not list."""
+        with self._reader_connect() as connection:
+            if collection not in self._worlds_own(self._tables(connection)):
+                return []
+            return self._select_ordered(connection, collection)
 
     def columns(self, name: str) -> list[str]:
         """One table's columns, as the database's catalogue lists them."""
