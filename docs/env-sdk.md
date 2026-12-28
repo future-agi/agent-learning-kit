@@ -231,7 +231,7 @@ All local commands accept `--local-only`.
 | `alk env doctor [DIR]` | Validate `alk-env.toml`, licence policy, required extras/binaries, and isolation mode |
 | `alk env test [DIR] [--task ID] [--base PATH]` | Fast local checks C1–C5 on up to 5 tasks (1 reference run) without writing to disk |
 | `alk env certify [DIR] [--out DIR] [--base PATH]` | Full certification (C1–C8, 3 reference runs, reproducible archives, preview, and certificate) |
-| `alk env serve [DIR] [--port 8788]` | Serve the environment over ORS on loopback `127.0.0.1` only; prints throwaway `FI_API_KEY` and `FI_SECRET_KEY` exports |
+| `alk env serve [DIR] [--port 8788]` | Serve the environment over ORS on loopback `127.0.0.1` only; writes throwaway `FI_API_KEY` and `FI_SECRET_KEY` exports to a 0600 file and prints only its path (`source <path>`) |
 | `alk env list [--registry DIR] [--install-dir DIR]` | List installed `fi.alk.environments` packages, local folder-registry releases, and side-by-side installs |
 
 ---

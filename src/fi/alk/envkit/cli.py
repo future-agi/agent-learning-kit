@@ -1070,14 +1070,26 @@ def _cmd_serve(parsed: argparse.Namespace) -> int:
         port=parsed.port,
         expected_digest=verified_digest,
     )
+    # The keys go to a 0600 file, never to the terminal or logs; it is removed when serving stops.
+    credentials_dir = Path(tempfile.mkdtemp(prefix="alk-env-serve-"))
     try:
+        credentials_path = credentials_dir / "credentials.env"
+        fd = os.open(credentials_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as credentials_file:
+            credentials_file.write(
+                f"export FI_API_KEY={handle.api_key}\n"
+                f"export FI_SECRET_KEY={handle.secret_key}\n"
+            )
         envs_label = ", ".join(handle.environments) or "environment"
         print(f"Serving {envs_label} on http://{handle.host}:{handle.port}", flush=True)
-        print("Export these throwaway credentials for local trainer runs:", flush=True)
-        print(f"  export FI_API_KEY={handle.api_key}", flush=True)
-        print(f"  export FI_SECRET_KEY={handle.secret_key}", flush=True)
+        print(
+            f"Throwaway credentials for local trainer runs: {credentials_path} (mode 0600).",
+            flush=True,
+        )
+        print(f"  Load them with: source {credentials_path}", flush=True)
         _run_serve_server(handle)
     finally:
+        shutil.rmtree(credentials_dir, ignore_errors=True)
         handle.close()
     return 0
 

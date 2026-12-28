@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import sys
 import tarfile
 from collections.abc import Iterator, Mapping
@@ -1209,6 +1210,13 @@ def test_env_serve_refuses_non_loopback_host_and_invalid_port(
         _assert_actionable_error(capsys.readouterr().err)
 
 
+def _serve_credentials(out: str) -> str:
+    """Read the credentials file `alk env serve` printed; call while serving (it is removed after)."""
+    path = Path(out.split("Load them with: source ", 1)[1].split()[0])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    return path.read_text(encoding="utf-8")
+
+
 def test_env_serve_python_wheel_loads_real_package_task_runner_and_handles_missing_backend(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1221,6 +1229,8 @@ def test_env_serve_python_wheel_loads_real_package_task_runner_and_handles_missi
 
     def _inspect_serve_handle(handle: envkit_cli.ServeHandle) -> None:
         observed["handle"] = handle
+        observed["out"] = capsys.readouterr().out
+        observed["credentials"] = _serve_credentials(observed["out"])
         assert handle.host == "127.0.0.1"
         assert handle.port == 8791
         assert "parcel_desk" in handle.environments
@@ -1235,13 +1245,14 @@ def test_env_serve_python_wheel_loads_real_package_task_runner_and_handles_missi
     monkeypatch.setattr(envkit_cli, "_run_serve_server", _inspect_serve_handle)
 
     assert cli_main(["env", "serve", str(package_dir), "--port", "8791"]) == 0
-    serve_output = capsys.readouterr().out
+    serve_output = observed["out"] + capsys.readouterr().out
     assert "127.0.0.1:8791" in serve_output
-    assert "FI_API_KEY=" in serve_output
-    assert "FI_SECRET_KEY=" in serve_output
     handle = observed["handle"]
-    assert f"export FI_API_KEY={handle.api_key}" in serve_output
-    assert f"export FI_SECRET_KEY={handle.secret_key}" in serve_output
+    # The keys are in the 0600 file only, never on the terminal.
+    assert handle.api_key not in serve_output
+    assert handle.secret_key not in serve_output
+    assert f"export FI_API_KEY={handle.api_key}" in observed["credentials"]
+    assert f"export FI_SECRET_KEY={handle.secret_key}" in observed["credentials"]
     assert handle._closed is True
 
     monkeypatch.setattr(
@@ -1264,13 +1275,15 @@ def test_env_serve_release_pair_builds_ors_router_prints_keys_and_completes_trai
     fastapi_testclient = pytest.importorskip("fastapi.testclient")
     pkg = _build_release_pair_package(tmp_path / "ticket_pkg")
 
-    # 1. Verify CLI command binds 127.0.0.1 only, prints a throwaway key pair matching
+    # 1. Verify CLI command binds 127.0.0.1 only, writes a throwaway key pair (0600 file) matching
     #    trainer._headers, serves ORS routes via ors_router + BundleReleases, completes
     #    a full trainer episode (Flow F2), and closes cleanly when the server exits.
     observed: dict[str, Any] = {}
 
     def _drive_local_server(handle: envkit_cli.ServeHandle) -> None:
         observed["handle"] = handle
+        observed["out"] = capsys.readouterr().out
+        observed["credentials"] = _serve_credentials(observed["out"])
         assert handle.host == "127.0.0.1"
         assert handle.port == 8788
         assert handle.api_key != handle.secret_key
@@ -1327,11 +1340,13 @@ def test_env_serve_release_pair_builds_ors_router_prints_keys_and_completes_trai
     monkeypatch.setattr(envkit_cli, "_run_serve_server", _drive_local_server)
 
     exit_code = cli_main(["env", "serve", str(pkg), "--port", "8788"])
-    out = capsys.readouterr().out
+    out = observed["out"] + capsys.readouterr().out
     assert exit_code == 0
     handle = observed["handle"]
-    assert f"export FI_API_KEY={handle.api_key}" in out
-    assert f"export FI_SECRET_KEY={handle.secret_key}" in out
+    assert handle.api_key not in out
+    assert handle.secret_key not in out
+    assert f"export FI_API_KEY={handle.api_key}" in observed["credentials"]
+    assert f"export FI_SECRET_KEY={handle.secret_key}" in observed["credentials"]
     assert "http://127.0.0.1:8788" in out
     assert observed["graded"] is True
     assert observed["reward"] == 1.0
