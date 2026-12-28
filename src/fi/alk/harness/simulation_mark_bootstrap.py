@@ -56,7 +56,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import sys
 import urllib.parse
 
@@ -1126,8 +1125,11 @@ def _is_node_script(exe: str, search_path: str) -> bool:
         )
         runs_node = re.search(r"^\s*exec node\s", text, re.MULTILINE)
         interpreter = "node" if of_pnpm and runs_node else ""
-    program = shutil.which(interpreter, path=search_path) if interpreter else None
-    return _is_launcher_outside_cwd(program, _HOOKED_NODE_LAUNCHERS - {"bun"})
+    if not os.path.isabs(interpreter):
+        placed = [os.path.join(d, interpreter) for d in search_path.split(os.pathsep) if d]
+        runnable = [p for p in placed if os.path.isfile(p) and os.access(p, os.X_OK)]
+        interpreter = runnable[0] if interpreter and runnable else ""
+    return _is_launcher_outside_cwd(interpreter, _HOOKED_NODE_LAUNCHERS - {"bun"})
 
 
 def _is_node_launch(
