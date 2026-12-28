@@ -19,7 +19,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import tarfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
