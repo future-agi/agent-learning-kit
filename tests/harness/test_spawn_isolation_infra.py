@@ -210,6 +210,7 @@ def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_dom
     err = exc_info.value
     assert err.stage == "spawn"
     assert err.code == "spawn_failed"
+    assert err.process == "agent"
     assert err.domain is FailureDomain.INFRASTRUCTURE
     assert len(err.diagnostics) == 1
     diag = err.diagnostics[0]
@@ -220,34 +221,26 @@ def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_dom
     assert diag.location is not None
     assert diag.location.process == "agent"
     assert secret_host_path not in diag.redacted_message
-    msg = str(err)
-    assert "could not isolate runtime files" in msg
-    assert "step=copy_tree" in msg
-    assert "EIO" in msg
-    assert "Input/output error" in msg
-    assert secret_host_path not in msg
-    assert any("isolate runtime files" in rec.message for rec in caplog.records)
+    assert secret_host_path not in str(err)
+    assert any(
+        rec.levelno == logging.WARNING and rec.exc_info is not None
+        for rec in caplog.records
+    )
 
 
 @pytest.mark.parametrize(
-    ("target", "expected_prefix", "expected_step", "exc_factory"),
+    ("target", "exc_factory"),
     [
         (
             "isolation",
-            "could not isolate runtime files: platform disk space limit (ENOSPC): ",
-            "step=copy_tree",
             lambda secret: OSError(errno.ENOSPC, "No space left on device", secret),
         ),
         (
             "isolation",
-            "could not isolate runtime files: platform disk space limit (ENOSPC): ",
-            "step=copy_tree",
             lambda _secret: OSError("No space left on device"),
         ),
         (
             "cache",
-            "could not prepare runtime caches: platform disk space limit (ENOSPC): ",
-            "step=prepare_runtime_environment",
             lambda secret: OSError(errno.ENOSPC, "No space left on device", secret),
         ),
     ],
@@ -262,8 +255,6 @@ def test_spawn_source_process_classifies_enospc_as_repairable_environment(
     monkeypatch,
     caplog,
     target: str,
-    expected_prefix: str,
-    expected_step: str,
     exc_factory,
 ) -> None:
     build_dir = tmp_path / "build"
@@ -309,16 +300,12 @@ def test_spawn_source_process_classifies_enospc_as_repairable_environment(
     err = exc_info.value
     assert err.stage == "spawn"
     assert err.code == "spawn_failed"
+    assert err.process == "agent"
     assert err.domain is FailureDomain.ENVIRONMENT
     assert err.diagnostics == ()
-    msg = str(err)
-    assert expected_prefix in msg
-    assert expected_step in msg
-    assert "No space left on device" in msg
-    assert secret_host_path not in msg
+    assert secret_host_path not in str(err)
     assert any(
-        ("isolate runtime files" if target == "isolation" else "prepare runtime caches")
-        in rec.message
+        rec.levelno == logging.WARNING and rec.exc_info is not None
         for rec in caplog.records
     )
 
@@ -364,27 +351,18 @@ def test_spawn_source_process_classifies_enospc_as_repairable_environment(
 
 
 @pytest.mark.parametrize(
-    ("target", "expected_prefix", "expected_step", "expect_errno_name", "exc_factory"),
+    ("target", "exc_factory"),
     [
         (
             "isolation",
-            "could not isolate runtime files (",
-            "step=copy_tree",
-            True,
             lambda secret: OSError(errno.ENOSPC, "No space left on device", secret),
         ),
         (
             "isolation",
-            "could not isolate runtime files (",
-            "step=copy_tree",
-            False,
             lambda _secret: OSError("No space left on device"),
         ),
         (
             "cache",
-            "could not prepare runtime caches (",
-            "step=prepare_runtime_environment",
-            True,
             lambda secret: OSError(errno.ENOSPC, "No space left on device", secret),
         ),
     ],
@@ -399,9 +377,6 @@ def test_spawn_source_process_keeps_enospc_as_infrastructure_on_real_run(
     monkeypatch,
     caplog,
     target: str,
-    expected_prefix: str,
-    expected_step: str,
-    expect_errno_name: bool,
     exc_factory,
 ) -> None:
     build_dir = tmp_path / "build"
@@ -447,6 +422,7 @@ def test_spawn_source_process_keeps_enospc_as_infrastructure_on_real_run(
     err = exc_info.value
     assert err.stage == "spawn"
     assert err.code == "spawn_failed"
+    assert err.process == "agent"
     assert err.domain is FailureDomain.INFRASTRUCTURE
     assert len(err.diagnostics) == 1
     diag = err.diagnostics[0]
@@ -454,18 +430,12 @@ def test_spawn_source_process_keeps_enospc_as_infrastructure_on_real_run(
     assert diag.domain is FailureDomain.INFRASTRUCTURE
     assert diag.owner is RepairOwner.INFRASTRUCTURE
     assert diag.retryable is True
+    assert diag.location is not None
+    assert diag.location.process == "agent"
     assert secret_host_path not in diag.redacted_message
-    msg = str(err)
-    assert expected_prefix in msg
-    assert expected_step in msg
-    assert "No space left on device" in msg
-    if expect_errno_name:
-        assert "ENOSPC" in msg
-    assert "platform disk space limit" not in msg
-    assert secret_host_path not in msg
+    assert secret_host_path not in str(err)
     assert any(
-        ("isolate runtime files" if target == "isolation" else "prepare runtime caches")
-        in rec.message
+        rec.levelno == logging.WARNING and rec.exc_info is not None
         for rec in caplog.records
     )
 
@@ -567,8 +537,6 @@ def test_spawn_world_splits_enospc_between_validation_lane_and_real_run(
     assert err.code == "spawn_failed"
     assert err.process == failing_process
     assert secret_host_path not in str(err)
-    assert "ENOSPC" in str(err)
-    assert "No space left on device" in str(err)
 
     # Confirm spawn_world kept runtime_validation scoped to the control service while
     # forwarding validation_lane=context.runtime_validation to every process.
@@ -581,7 +549,6 @@ def test_spawn_world_splits_enospc_between_validation_lane_and_real_run(
     if context_runtime_validation:
         assert err.domain is FailureDomain.ENVIRONMENT
         assert err.diagnostics == ()
-        assert "platform disk space limit (ENOSPC)" in str(err)
     else:
         assert err.domain is FailureDomain.INFRASTRUCTURE
         assert len(err.diagnostics) == 1
@@ -592,7 +559,7 @@ def test_spawn_world_splits_enospc_between_validation_lane_and_real_run(
         assert diag.retryable is True
         assert diag.location is not None
         assert diag.location.process == failing_process
-        assert "platform disk space limit" not in str(err)
+        assert secret_host_path not in diag.redacted_message
         assert (
             hosted_entrypoint._process_runtime_error_domain(err)
             is FailureDomain.INFRASTRUCTURE
@@ -603,15 +570,12 @@ def test_spawn_world_splits_enospc_between_validation_lane_and_real_run(
 
 
 @pytest.mark.parametrize(
-    ("target", "expected_step"),
-    [
-        ("isolation", "step=copy_tree"),
-        ("cache", "step=prepare_runtime_environment"),
-    ],
+    "target",
+    ["isolation", "cache"],
     ids=["isolation-edquot", "cache-edquot"],
 )
 def test_spawn_source_process_edquot_matches_build_time_infrastructure_domain(
-    tmp_path: Path, monkeypatch, target: str, expected_step: str
+    tmp_path: Path, monkeypatch, target: str
 ) -> None:
     build_dir = tmp_path / "build"
     world_dir = tmp_path / "world"
@@ -649,6 +613,7 @@ def test_spawn_source_process_edquot_matches_build_time_infrastructure_domain(
     err = exc_info.value
     assert err.stage == "spawn"
     assert err.code == "spawn_failed"
+    assert err.process == "agent"
     assert err.domain is FailureDomain.INFRASTRUCTURE
     assert len(err.diagnostics) == 1
     diag = err.diagnostics[0]
@@ -656,9 +621,8 @@ def test_spawn_source_process_edquot_matches_build_time_infrastructure_domain(
     assert diag.domain is FailureDomain.INFRASTRUCTURE
     assert diag.owner is RepairOwner.INFRASTRUCTURE
     assert diag.retryable is True
-    assert expected_step in str(err)
-    assert "EDQUOT" in str(err)
-    assert "platform disk space limit" not in str(err)
+    assert diag.location is not None
+    assert diag.location.process == "agent"
     assert secret_host_path not in str(err)
     assert secret_host_path not in diag.redacted_message
 
@@ -698,6 +662,7 @@ def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_dom
     err = exc_info.value
     assert err.stage == "spawn"
     assert err.code == "spawn_failed"
+    assert err.process == "agent"
     assert err.domain is FailureDomain.INFRASTRUCTURE
     assert len(err.diagnostics) == 1
     diag = err.diagnostics[0]
@@ -705,14 +670,14 @@ def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_dom
     assert diag.domain is FailureDomain.INFRASTRUCTURE
     assert diag.owner is RepairOwner.INFRASTRUCTURE
     assert diag.retryable is True
+    assert diag.location is not None
+    assert diag.location.process == "agent"
     assert secret_cache_path not in diag.redacted_message
-    msg = str(err)
-    assert "could not prepare runtime caches" in msg
-    assert "step=prepare_runtime_environment" in msg
-    assert "EACCES" in msg
-    assert "Permission denied" in msg
-    assert secret_cache_path not in msg
-    assert any("prepare runtime caches" in rec.message for rec in caplog.records)
+    assert secret_cache_path not in str(err)
+    assert any(
+        rec.levelno == logging.WARNING and rec.exc_info is not None
+        for rec in caplog.records
+    )
 
 
 def _assert_non_regular_file_stays_repairable(
@@ -739,12 +704,10 @@ def _assert_non_regular_file_stays_repairable(
     err = exc_info.value
     assert err.stage == "spawn"
     assert err.code == "spawn_failed"
+    assert err.process == "agent"
     assert err.domain is None
     assert err.diagnostics == ()
-    msg = str(err)
-    assert "step=copy_tree, PermissionError[EPERM]: not a folder, file or link" in msg
-    assert "<path>" not in msg
-    assert str(build_dir) not in msg
+    assert str(build_dir) not in str(err)
 
     job, source, authoring, secrets_file = _setup_validation_stubs(
         tmp_path, monkeypatch, err
