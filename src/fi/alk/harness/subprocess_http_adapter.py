@@ -9,9 +9,10 @@ response.
 
 With ``ALK_SUBPROCESS_MODE=persistent`` the command is started once per conversation (the
 request's ``thread_id``) instead of once per turn. Each turn is written to its stdin as one JSON
-line, and stdout is read line by line until ``ALK_SUBPROCESS_END_MARKER``, until the completion
-rule in ``ALK_SUBPROCESS_FRAMES``, or, with neither, until stdout goes quiet. Output left over from
-an earlier turn (or a start-up banner) is dropped before each turn and counted in the turn's trace.
+line, and stdout is read line by line until ``ALK_SUBPROCESS_END_MARKER`` or until the completion
+rule in ``ALK_SUBPROCESS_FRAMES``; one of the two is required, because timing cannot tell where an
+unframed reply ends. Output left over from an earlier turn is dropped before each turn and counted
+in the turn's trace.
 A turn that does not complete in time stops that conversation's process tree so a late reply never
 reaches the next turn; the conversation's next process records that it is a restart.
 
@@ -156,21 +157,19 @@ def _persistent_spec() -> dict[str, Any] | None:
         or not isinstance(frames.get("text"), list)
     ):
         raise RuntimeError("ALK_SUBPROCESS_FRAMES must declare completion and text rules")
+    if not end_marker.strip() and frames is None:
+        raise RuntimeError(
+            "ALK_SUBPROCESS_MODE=persistent requires ALK_SUBPROCESS_END_MARKER or "
+            "ALK_SUBPROCESS_FRAMES"
+        )
     try:
         max_sessions = int(os.environ.get("ALK_SUBPROCESS_MAX_SESSIONS", "16"))
     except ValueError:
         max_sessions = 16
-    try:
-        quiet_seconds = float(os.environ.get("ALK_SUBPROCESS_QUIET_SECONDS", "0.3"))
-    except ValueError:
-        quiet_seconds = 0.3
-    if not math.isfinite(quiet_seconds) or quiet_seconds <= 0:
-        quiet_seconds = 0.3
     return {
         "end_marker": end_marker.strip() or None,
         "frames": frames,
         "max_sessions": max(1, max_sessions),
-        "quiet_seconds": min(quiet_seconds, 5.0),
     }
 
 
@@ -724,32 +723,15 @@ class _Session:
             f"persistent command {status} {when}" + (f": {detail}" if detail else "")
         )
 
-    def _settle(self, quiet: float) -> int:
-        """Drop what a new process prints before its first turn (a banner); how many lines."""
-        dropped = 0
-        deadline = time.monotonic() + max(quiet * 8, 2.0)
-        while time.monotonic() < deadline:
-            try:
-                line = self.lines.get(timeout=quiet)
-            except queue.Empty:
-                break
-            if line is _EOF:
-                self.lines.put(_EOF)
-                break
-            dropped += 1
-        return dropped
-
     def exchange(self, encoded: str, timeout: float) -> tuple[str, dict[str, Any]]:
         """Write one turn and read its reply; the reply and this turn's trace."""
         self.used = time.monotonic()
-        quiet = PERSISTENT["quiet_seconds"]
         first = self.turns == 0
         self.turns += 1
         trace: dict[str, Any] = {
             "process_started": first,
             "process_pid": self.process.pid,
-            "stale_lines_dropped": (self._settle(quiet) if first else 0)
-            + self.lines.drain(),
+            "stale_lines_dropped": self.lines.drain(),
         }
         if first and self.restarted_after:
             trace["restarted_after"] = self.restarted_after
@@ -770,15 +752,9 @@ class _Session:
                 raise TimeoutError(
                     f"persistent command did not finish its reply within {timeout:.0f}s"
                 )
-            # Without an end marker or frames, the reply is every line written until stdout
-            # goes quiet, so a reply of several lines is one reply.
-            settling = reducer is None and end_marker is None and bool(texts)
             try:
-                line = self.lines.get(timeout=min(remaining, quiet) if settling else remaining)
+                line = self.lines.get(timeout=remaining)
             except queue.Empty:
-                if settling:
-                    trace["reply_lines"] = len(texts)
-                    return "\n".join(texts), trace
                 continue
             if line is _EOF:
                 self.lines.put(_EOF)

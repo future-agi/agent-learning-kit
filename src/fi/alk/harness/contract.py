@@ -931,8 +931,8 @@ class RuntimeInterface(BaseModel):
         "({{new_message_content}}), a file path argument ({{input_file}}), or "
         "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the chat response on stdout. "
         "Use command with mode='persistent' for a long-running process that reads one JSON "
-        "line per turn on stdin and writes its reply on stdout (ended by end_marker, by "
-        "frames, or by stdout going quiet). Use mcp for an MCP stdio server command invoked "
+        "line per turn on stdin and writes its reply on stdout (ended by end_marker or by "
+        "frames; one of the two is required). Use mcp for an MCP stdio server command invoked "
         "via JSON-RPC tools/call. Use websocket for an existing WebSocket chat endpoint: "
         "protocol fi.alk, or json_template with request_template and frames or "
         "response_path for the agent's own messages. Startup commands and ACP are not "
@@ -1044,8 +1044,7 @@ class RuntimeInterface(BaseModel):
         default="",
         max_length=128,
         description="For mode='persistent' only: a stdout line exactly equal to this marker "
-        "ends the reply. Without it (and without frames) the reply is every line written "
-        "until stdout goes quiet.",
+        "ends the reply. A persistent command must declare end_marker or frames.",
     )
     frames: HTTPStreamSpec | None = Field(
         default=None,
@@ -1137,6 +1136,8 @@ class RuntimeInterface(BaseModel):
             self.command_input.mode is not CommandInputMode.STDIN_JSON
         ):
             raise ValueError("runtime_persistent_mode_requires_stdin_json")
+        if self.mode == "persistent" and not self.end_marker and self.frames is None:
+            raise ValueError("runtime_persistent_mode_requires_end_marker_or_frames")
         if self.end_marker and (
             self.mode != "persistent"
             or "\n" in self.end_marker

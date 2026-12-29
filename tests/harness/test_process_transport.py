@@ -59,6 +59,29 @@ def test_persistent_mode_is_a_mode_of_the_command_kind():
         RuntimeInterface(kind="command", frames=FRAME_SPEC)
 
 
+def test_persistent_mode_requires_an_end_marker_or_frames():
+    # Timing cannot tell where an unframed reply ends, so one explicit end is required.
+    with pytest.raises(
+        ValidationError, match="runtime_persistent_mode_requires_end_marker_or_frames"
+    ):
+        RuntimeInterface(kind="command", mode="persistent")
+    assert RuntimeInterface(kind="command", mode="persistent", end_marker=END_MARKER).frames is None
+    assert RuntimeInterface(kind="command", mode="persistent", frames=FRAME_SPEC).end_marker == ""
+
+
+def test_bridge_refuses_persistent_mode_without_an_end_marker_or_frames(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALK_SUBPROCESS_END_MARKER", raising=False)
+    monkeypatch.delenv("ALK_SUBPROCESS_FRAMES", raising=False)
+    with pytest.raises(
+        RuntimeError,
+        match="persistent requires ALK_SUBPROCESS_END_MARKER or ALK_SUBPROCESS_FRAMES",
+    ):
+        _start_bridge(monkeypatch, write_process_agent(tmp_path))
+    # A marker that is only whitespace is no marker.
+    with pytest.raises(RuntimeError, match="requires ALK_SUBPROCESS_END_MARKER"):
+        _start_bridge(monkeypatch, write_process_agent(tmp_path), ALK_SUBPROCESS_END_MARKER="  ")
+
+
 def test_bridge_environment_carries_the_persistent_settings():
     environment = _subprocess_adapter_environment(
         ["python", "agent.py"],
@@ -177,26 +200,53 @@ def _turn_trace(body):
     return body["metadata"]["persistent_process"]
 
 
-def test_banner_and_multi_line_replies_never_shift_to_the_next_turn(tmp_path, monkeypatch):
-    # No end marker and no frames: a start-up banner and a two-line reply, over three turns.
-    server, namespace = _start_bridge(monkeypatch, write_process_agent(tmp_path) + ["banner"])
+def test_a_slow_start_and_slow_lines_never_shift_replies_with_an_end_marker(
+    tmp_path, monkeypatch
+):
+    # The banner prints after the first turn was written, and a reply's two lines are 0.5s apart.
+    server, namespace = _start_bridge(
+        monkeypatch,
+        write_process_agent(tmp_path) + ["paced"],
+        ALK_SUBPROCESS_END_MARKER=END_MARKER,
+    )
     try:
         replies = []
         for text in ("one", "two", "three"):
             status, body = _post(server, "/invoke", _invoke("a", text))
             assert status == 200
             replies.append(body)
-        assert [body["content"] for body in replies] == [
+        own = [
             f"reply to {text!r}\nsecond line of reply to {text!r}"
             for text in ("one", "two", "three")
         ]
-        first = _turn_trace(replies[0])
-        assert first["process_started"] is True
-        assert first["stale_lines_dropped"] == 1  # the banner
-        assert first["reply_lines"] == 2
-        assert [_turn_trace(body)["process_started"] for body in replies[1:]] == [False, False]
-        assert [_turn_trace(body)["stale_lines_dropped"] for body in replies[1:]] == [0, 0]
+        # Every line up to the marker belongs to the turn that was waiting for it.
+        assert replies[0]["content"] == "agent ready\n" + own[0]
+        assert [body["content"] for body in replies[1:]] == own[1:]
+        assert [_turn_trace(body)["reply_lines"] for body in replies] == [3, 2, 2]
+        assert [_turn_trace(body)["process_started"] for body in replies] == [True, False, False]
+        assert [_turn_trace(body)["stale_lines_dropped"] for body in replies] == [0, 0, 0]
         assert replies[0]["events"][0]["name"] == "persistent_process_turn"
+    finally:
+        _stop(server, namespace)
+
+
+def test_a_slow_start_and_slow_frames_never_shift_replies_with_frames(tmp_path, monkeypatch):
+    server, namespace = _start_bridge(
+        monkeypatch,
+        write_process_agent(tmp_path) + ["pacedframes"],
+        ALK_SUBPROCESS_FRAMES=json.dumps(FRAME_SPEC),
+    )
+    try:
+        replies = []
+        for text in ("one", "two", "three"):
+            status, body = _post(server, "/invoke", _invoke("a", text))
+            assert status == 200
+            replies.append(body)
+        # The banner is no frame, so it is in no reply; each turn ends on its own "done".
+        assert [body["content"] for body in replies] == [
+            f"reply to {text!r}, continued" for text in ("one", "two", "three")
+        ]
+        assert [_turn_trace(body)["stale_lines_dropped"] for body in replies] == [0, 0, 0]
     finally:
         _stop(server, namespace)
 
@@ -222,7 +272,11 @@ def test_lines_left_over_from_a_turn_are_dropped_and_counted(tmp_path, monkeypat
 
 
 def test_an_over_long_line_fails_one_turn_and_never_becomes_two_replies(tmp_path, monkeypatch):
-    server, namespace = _start_bridge(monkeypatch, write_process_agent(tmp_path) + ["overlong"])
+    server, namespace = _start_bridge(
+        monkeypatch,
+        write_process_agent(tmp_path) + ["overlong"],
+        ALK_SUBPROCESS_END_MARKER=END_MARKER,
+    )
     try:
         status, body = _post(server, "/invoke", _invoke("a", "a long one"))
         assert status == 500
@@ -231,13 +285,16 @@ def test_an_over_long_line_fails_one_turn_and_never_becomes_two_replies(tmp_path
         status, body = _post(server, "/invoke", _invoke("a", "short"))
         assert status == 200
         assert body["content"] == "echo: short"
-        assert _turn_trace(body)["stale_lines_dropped"] == 1  # the first turn's own reply
+        # The first turn's own reply and its end marker.
+        assert _turn_trace(body)["stale_lines_dropped"] == 2
     finally:
         _stop(server, namespace)
 
 
 def test_the_line_buffer_holds_the_process_back_when_full(tmp_path, monkeypatch):
-    _server, namespace = _start_bridge(monkeypatch, write_process_agent(tmp_path))
+    _server, namespace = _start_bridge(
+        monkeypatch, write_process_agent(tmp_path), ALK_SUBPROCESS_END_MARKER=END_MARKER
+    )
     _server.server_close()
     namespace["MAX_QUEUED_LINES"] = 2
     lines = namespace["_Lines"]()
@@ -355,7 +412,9 @@ FRAME_CASES = [
 
 @pytest.mark.parametrize(("spec", "frames"), FRAME_CASES)
 def test_bridge_frames_read_like_the_shared_sse_reducer(tmp_path, monkeypatch, spec, frames):
-    _server, namespace = _start_bridge(monkeypatch, write_process_agent(tmp_path))
+    _server, namespace = _start_bridge(
+        monkeypatch, write_process_agent(tmp_path), ALK_SUBPROCESS_END_MARKER=END_MARKER
+    )
     _server.server_close()
 
     def shared():

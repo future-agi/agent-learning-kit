@@ -8,6 +8,7 @@ import http.cookies
 import os
 import re
 import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -3124,7 +3125,17 @@ def _artifact_list(value: Any) -> list[SimulationArtifact]:
 
 
 def _never_connected(exc: BaseException) -> bool:
-    """Whether ``exc`` means the connection to the agent was never opened."""
+    """Whether ``exc`` means the connection to the agent was never opened.
+
+    A failed TLS handshake or certificate check is not that: the agent's host answered.
+    """
+    cause: BaseException | None = exc
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, ssl.SSLError):
+            return False
+        seen.add(id(cause))
+        cause = cause.__cause__
     if isinstance(exc, httpx.ConnectError):
         return True
     if isinstance(exc, urllib.error.URLError) and not isinstance(

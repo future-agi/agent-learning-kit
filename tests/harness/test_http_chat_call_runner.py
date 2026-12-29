@@ -851,7 +851,21 @@ def test_real_transport_traces_flag_only_a_connection_that_never_opened() -> Non
         connection.close()
 
     threading.Thread(target=answer, daemon=True).start()
+    # The same for an https:// client.
+    plain_http = socket.create_server(("127.0.0.1", 0))
+
+    def answer_http():
+        connection, _ = plain_http.accept()
+        connection.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        connection.close()
+
+    threading.Thread(target=answer_http, daemon=True).start()
     try:
+        tls_http = trace_of(
+            HTTPAgentWrapper(
+                endpoint=f"https://127.0.0.1:{plain_http.getsockname()[1]}/chat", timeout=2
+            )
+        )
         refused_http = trace_of(
             HTTPAgentWrapper(endpoint=f"http://127.0.0.1:{port}/chat", timeout=2)
         )
@@ -880,6 +894,10 @@ def test_real_transport_traces_flag_only_a_connection_that_never_opened() -> Non
         slow.shutdown()
         slow.server_close()
         plain.close()
+        plain_http.close()
+    assert tls_http["success"] is False
+    assert tls_http["connect_failed"] is False
+    assert connection_problem(tls_http) is None
     assert refused_http["connect_failed"] is True
     assert connection_problem(refused_http).value == "chat_target_refused"
     assert refused_ws["connect_failed"] is True
@@ -891,6 +909,32 @@ def test_real_transport_traces_flag_only_a_connection_that_never_opened() -> Non
     assert tls_ws["connect_failed"] is False
     assert tls_ws["network_error"] is False
     assert connection_problem(tls_ws) is None
+
+
+def test_a_failed_tls_handshake_is_not_a_connection_that_never_opened() -> None:
+    import ssl
+
+    import httpx
+
+    from fi.simulate.agent.wrappers.http import _never_connected
+
+    def raised(cause: BaseException | None) -> httpx.ConnectError:
+        try:
+            raise httpx.ConnectError("connect failed") from cause
+        except httpx.ConnectError as exc:
+            return exc
+
+    def wrapped(cause: BaseException) -> OSError:
+        try:
+            raise OSError("transport") from cause
+        except OSError as exc:
+            return exc
+
+    assert _never_connected(raised(None)) is True
+    assert _never_connected(raised(ConnectionRefusedError())) is True
+    assert _never_connected(raised(ssl.SSLError("WRONG_VERSION_NUMBER"))) is False
+    # httpx wraps httpcore's error, which wraps the ssl one.
+    assert _never_connected(raised(wrapped(ssl.SSLCertVerificationError("bad cert")))) is False
 
 
 def test_http_chat_call_runner_reports_an_agent_error_as_the_agents(

@@ -23,7 +23,9 @@ PROCESS_AGENT = r'''
 import json, os, re, sys, time
 mode = sys.argv[1] if len(sys.argv) > 1 else "marker"
 memory = []
-if mode == "banner":
+if mode in ("paced", "pacedframes"):
+    # A slow start: the banner arrives after the first turn was written.
+    time.sleep(0.5)
     print("agent ready", flush=True)
 while True:
     line = sys.stdin.readline()
@@ -41,13 +43,21 @@ while True:
         reply = "echo: " + text
     if mode == "hang" or (mode == "slow" and "slow" in text):
         time.sleep(60)
-    elif mode == "banner":
-        print("reply to %r" % text)
+    elif mode == "paced":
+        print("reply to %r" % text, flush=True)
+        time.sleep(0.5)
         print("second line of reply to %r" % text)
+        print("<<END>>")
+    elif mode == "pacedframes":
+        print(json.dumps({"type": "delta", "text": "reply to %r" % text}), flush=True)
+        time.sleep(0.5)
+        print(json.dumps({"type": "delta", "text": ", continued"}))
+        print(json.dumps({"type": "done"}))
     elif mode == "overlong":
         if "long" in text:
             print("x" * (2 * 1024 * 1024))
         print(json.dumps({"content": reply, "pid": os.getpid()}))
+        print("<<END>>")
     elif mode == "badframe":
         if "bad" in text:
             print(json.dumps({"type": "delta", "text": 7}))
