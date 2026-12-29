@@ -1189,14 +1189,25 @@ def _saas_kit_css(
         )
     )
     kpi_cols = "1fr 1fr" if is_mobile else "repeat(4, 1fr)"
-    pad = "10px 12px" if is_mobile else "16px 22px"
+    pad = "12px 12px" if is_mobile else "16px 22px"
+    topnav_css = (
+        f"min-height: 52px; flex-shrink: 0; background: {theme.surface_bg}; "
+        f"border-bottom: 1px solid {theme.border}; padding: 8px 12px; "
+        "display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;"
+        if is_mobile
+        else (
+            f"height: 50px; flex-shrink: 0; background: {theme.surface_bg}; "
+            f"border-bottom: 1px solid {theme.border}; padding: 0 14px; "
+            "display: flex; align-items: center; justify-content: space-between; gap: 10px;"
+        )
+    )
     return f"""
     * {{ box-sizing: border-box; }}
     html, body {{
       margin: 0; padding: 0;
       width: 100%; height: 100%;
       background: {theme.page_bg}; color: {theme.text};
-      font-family: {theme.font_family}; font-size: 13px; line-height: 1.35;
+      font-family: {theme.font_family}; font-size: {"13px" if is_mobile else "13px"}; line-height: 1.35;
       overflow: hidden;
     }}
     .app-frame {{
@@ -1204,17 +1215,20 @@ def _saas_kit_css(
       display: flex; flex-direction: column; overflow: hidden; position: relative;
     }}
     .topnav {{
-      height: 50px; flex-shrink: 0;
-      background: {theme.surface_bg}; border-bottom: 1px solid {theme.border};
-      padding: 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      {topnav_css}
     }}
-    .topnav-left, .topnav-right {{ display: flex; align-items: center; gap: 10px; }}
+    .topnav-left {{ display: flex; align-items: center; gap: {"8px" if is_mobile else "10px"}; min-width: 0; }}
+    .topnav-right {{
+      display: flex; align-items: center; gap: 8px;
+      {"width: 100%; justify-content: space-between;" if is_mobile else ""}
+    }}
     .icon-btn {{
-      padding: 6px 10px; border: 1px solid {theme.border}; border-radius: {r}px;
+      padding: {"7px 10px" if is_mobile else "6px 10px"}; border: 1px solid {theme.border}; border-radius: {r}px;
       background: {theme.page_bg}; color: {theme.text}; font-size: 12px; font-weight: 600; cursor: pointer;
+      white-space: nowrap;
     }}
     .search-input {{
-      width: {"120px" if is_mobile else "260px"}; padding: 6px 10px;
+      {"flex: 1; min-width: 0; padding: 7px 10px;" if is_mobile else "width: 260px; padding: 6px 10px;"}
       border: 1px solid {theme.border}; border-radius: {r}px;
       background: {theme.page_bg}; color: {theme.text}; font-size: 12px;
     }}
@@ -1225,30 +1239,30 @@ def _saas_kit_css(
     .nav-item.active {{ background: rgba(255,255,255,0.16); font-weight: 700; }}
     .main {{
       flex: 1; min-width: 0; padding: {pad};
-      display: flex; flex-direction: column; gap: 12px; overflow: hidden; position: relative;
+      display: flex; flex-direction: column; gap: {"12px" if is_mobile else "12px"}; overflow: hidden; position: relative;
     }}
     .header-row {{
-      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      display: flex; justify-content: space-between; align-items: {"flex-start" if is_mobile else "center"}; gap: 8px;
       border-bottom: 1px solid {theme.border}; padding-bottom: 8px; flex-wrap: wrap;
     }}
-    .title-block h1 {{ margin: 0; font-size: {"16px" if is_mobile else "20px"}; font-weight: 700; }}
-    .subtitle {{ font-size: 11px; color: {theme.muted}; margin-top: 2px; }}
+    .title-block h1 {{ margin: 0; font-size: {"17px" if is_mobile else "20px"}; font-weight: 700; }}
+    .subtitle {{ font-size: {"12px" if is_mobile else "11px"}; color: {theme.muted}; margin-top: 2px; }}
     .badge {{
       display: inline-block; padding: 4px 10px; border-radius: {r}px;
       background: {theme.badge_bg}; color: {theme.badge_text}; font-size: 11px; font-weight: 600;
     }}
-    .kpi-grid {{ display: grid; grid-template-columns: {kpi_cols}; gap: 10px; }}
+    .kpi-grid {{ display: grid; grid-template-columns: {kpi_cols}; gap: {"8px" if is_mobile else "10px"}; }}
     .card {{
       background: {theme.surface_bg}; border: 1px solid {theme.border};
-      border-radius: {r}px; padding: {"8px 10px" if is_mobile else "12px 14px"};
+      border-radius: {r}px; padding: {"10px 10px" if is_mobile else "12px 14px"};
     }}
     .card-label {{ font-size: 11px; color: {theme.muted}; text-transform: uppercase; margin-bottom: 4px; }}
-    .card-value {{ font-size: {"15px" if is_mobile else "19px"}; font-weight: 700; font-family: {theme.mono_font_family}; }}
+    .card-value {{ font-size: {"17px" if is_mobile else "19px"}; font-weight: 700; font-family: {theme.mono_font_family}; }}
     .toolbar-row {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; position: relative; }}
     .chip-bar {{ display: flex; flex-wrap: wrap; gap: 6px; }}
     .filter-chip {{
-      padding: 4px 10px; border-radius: 999px; border: 1px solid {theme.border};
-      background: {theme.surface_bg}; color: {theme.text}; font-size: 11px; font-weight: 600; cursor: pointer;
+      padding: {"6px 10px" if is_mobile else "4px 10px"}; border-radius: 999px; border: 1px solid {theme.border};
+      background: {theme.surface_bg}; color: {theme.text}; font-size: {"12px" if is_mobile else "11px"}; font-weight: 600; cursor: pointer;
     }}
     .filter-chip.active {{ background: {accent}; color: #ffffff; border-color: {accent}; }}
     .tooltip-pill {{
@@ -1256,19 +1270,22 @@ def _saas_kit_css(
       background: #0f172a; color: #f8fafc; font-size: 11px; font-weight: 500;
     }}
     table {{ width: 100%; border-collapse: collapse; background: {theme.surface_bg}; }}
-    th, td {{ text-align: left; padding: {"5px 6px" if is_mobile else "8px 10px"}; border-bottom: 1px solid {theme.border}; font-size: {"11px" if is_mobile else "12px"}; }}
+    th, td {{ text-align: left; padding: {"7px 6px" if is_mobile else "8px 10px"}; border-bottom: 1px solid {theme.border}; font-size: {"11px" if is_mobile else "12px"}; }}
     th {{ background: {theme.page_bg}; color: {theme.muted}; font-weight: 700; }}
     th button.sort-btn {{
       background: none; border: none; padding: 0; color: inherit; font: inherit; font-weight: 700; cursor: pointer;
     }}
     td.num, th.num {{ text-align: right; font-family: {theme.mono_font_family}; }}
     .actions-bar {{
-      display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding-top: 6px;
+      display: flex; flex-wrap: wrap; gap: {"8px" if is_mobile else "10px"}; align-items: center; padding-top: 6px;
       position: relative;
     }}
     .btn {{
-      display: inline-block; padding: 8px 14px; border-radius: {r}px;
-      font-size: 12px; font-weight: 600; border: 1px solid {theme.border};
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: {"10px 12px" if is_mobile else "8px 14px"};
+      {"min-height: 40px;" if is_mobile else ""}
+      border-radius: {r}px;
+      font-size: {"13px" if is_mobile else "12px"}; font-weight: 600; border: 1px solid {theme.border};
       cursor: pointer; line-height: 1.2; font-family: inherit;
     }}
     .btn-primary {{ background: {accent}; color: #ffffff; border-color: {accent}; }}
@@ -1278,14 +1295,14 @@ def _saas_kit_css(
     .avatar {{
       width: 30px; height: 30px; border-radius: 50%; display: inline-flex;
       align-items: center; justify-content: center; font-weight: 700; font-size: 11px;
-      background: {accent}; color: #ffffff;
+      background: {accent}; color: #ffffff; flex-shrink: 0;
     }}
     /* Real stacking overlays so document.elementFromPoint detects genuine occlusion! */
     dialog.ui-modal {{
       position: fixed;
-      left: {"18px" if is_mobile else "480px"};
+      left: {"16px" if is_mobile else "480px"};
       top: {"220px" if is_mobile else "210px"};
-      width: {"336px" if is_mobile else "460px"};
+      width: {"343px" if is_mobile else "460px"};
       margin: 0; padding: 18px 20px;
       border: 1px solid {theme.border}; border-radius: 10px;
       background: {theme.surface_bg}; color: {theme.text};
@@ -1295,8 +1312,8 @@ def _saas_kit_css(
     .dropdown-menu {{
       position: absolute;
       left: 0px;
-      top: -6px;
-      width: 220px;
+      top: {"-4px" if is_mobile else "-6px"};
+      width: {"230px" if is_mobile else "220px"};
       background: {theme.surface_bg}; color: {theme.text};
       border: 1px solid {theme.border}; border-radius: 8px;
       box-shadow: 0 12px 28px rgba(0,0,0,0.28);
@@ -1304,14 +1321,13 @@ def _saas_kit_css(
       display: flex; flex-direction: column; gap: 4px;
     }}
     .dropdown-item {{
-      padding: 7px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;
+      padding: {"10px 12px" if is_mobile else "7px 10px"}; border-radius: 6px;
+      font-size: {"13px" if is_mobile else "12px"}; cursor: pointer;
       background: {theme.page_bg}; color: {theme.text}; border: none; text-align: left;
     }}
     .toast-banner {{
       position: absolute;
-      right: 12px;
-      bottom: 8px;
-      width: {"260px" if is_mobile else "340px"};
+      {"left: 12px; right: 12px; bottom: 12px; width: auto;" if is_mobile else "right: 12px; bottom: 8px; width: 340px;"}
       background: #0f172a; color: #f8fafc;
       border: 1px solid #334155; border-radius: 8px;
       padding: 10px 14px;
@@ -1320,8 +1336,8 @@ def _saas_kit_css(
       z-index: 800; font-size: 12px;
     }}
     .toast-dismiss {{
-      padding: 4px 8px; border-radius: 4px; border: 1px solid #475569;
-      background: #1e293b; color: #f8fafc; font-size: 11px; cursor: pointer;
+      padding: {"6px 10px" if is_mobile else "4px 8px"}; border-radius: 4px; border: 1px solid #475569;
+      background: #1e293b; color: #f8fafc; font-size: 11px; cursor: pointer; flex-shrink: 0;
     }}
     """
 
@@ -1791,6 +1807,7 @@ def build_saas_screen_spec(
         '<html lang="en">\n'
         "<head>\n"
         '<meta charset="utf-8" />\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1" />\n'
         f"<title>{_esc(profile.page_title)}</title>\n"
         f"<style>{_saas_kit_css(theme, accent=profile.accent_override, is_mobile=is_mobile, vp_w=vp_w, vp_h=vp_h)}</style>\n"
         "</head>\n"
@@ -1824,6 +1841,7 @@ def _wrap_html(theme: UITheme, title: str, body: str) -> str:
         '<html lang="en">\n'
         "<head>\n"
         '<meta charset="utf-8" />\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1" />\n'
         f"<title>{_esc(title)}</title>\n"
         f"<style>{_base_css(theme)}</style>\n"
         "</head>\n"
@@ -2564,9 +2582,10 @@ def build_ui_tasks(
                 target = rng.choice(pool)
             default_grounding_prompt = (
                 f"Locate the enabled, unoccluded '{target['label']}' control in this "
-                f"{image_width}x{image_height} interface screenshot. Return its click point "
-                f'{{"x": x, "y": y}} or bounding box {{"x1": x1, "y1": y1, "x2": x2, "y2": y2}} '
-                f"in pixel coordinates as a JSON object."
+                f"{image_width}x{image_height} pixels interface screenshot. Return a JSON object "
+                f'{{"x": <int px>, "y": <int px>, "bbox": [x1, y1, x2, y2]}} in raw pixel '
+                f"coordinates within (0..{image_width}, 0..{image_height}) "
+                f"(do NOT use 0-1000 normalized coordinates)."
             )
             prompt = (
                 compose_framed_prompt(cleaned_custom_prompt, default_grounding_prompt)

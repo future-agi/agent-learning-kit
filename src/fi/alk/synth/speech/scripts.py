@@ -10,6 +10,7 @@ disjoint sentence templates between ``train``/``validation`` and held-out ``test
 from __future__ import annotations
 
 import random
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -760,15 +761,49 @@ HARD_CONTENT_ALIASES: dict[str, str] = {
     "repair": "self_repair",
     "crosstalk": "crosstalk_trap",
     "crosstalk_trap": "crosstalk_trap",
+    "conflicting_crosstalk": "crosstalk_trap",
+    "competing_speaker": "crosstalk_trap",
+    "competing_speakers": "crosstalk_trap",
+    "competing_background_speaker": "crosstalk_trap",
+    "background_crosstalk": "crosstalk_trap",
+    "background_speaker": "crosstalk_trap",
+    "agent_crosstalk": "crosstalk_trap",
+    "conflicting_agent_crosstalk": "crosstalk_trap",
+    "call_center_crosstalk": "crosstalk_trap",
+    "conflicting_speaker": "crosstalk_trap",
 }
+
+_CROSSTALK_ALIAS_SUBSTRINGS: tuple[str, ...] = (
+    "crosstalk",
+    "competing_speaker",
+    "competing_background",
+    "background_speaker",
+    "conflicting_speaker",
+)
+
+
+def is_crosstalk_alias(value: Any) -> bool:
+    """Return True when ``value`` names a crosstalk / competing-speaker category or mutation."""
+    if not isinstance(value, str):
+        return False
+    cleaned = re.sub(r"[\s\-]+", "_", value.strip().lower()).strip("_")
+    if not cleaned:
+        return False
+    if HARD_CONTENT_ALIASES.get(cleaned) == "crosstalk_trap":
+        return True
+    return any(tok in cleaned for tok in _CROSSTALK_ALIAS_SUBSTRINGS)
 
 
 def resolve_hard_content_category(category: str, *, seed: int = 0) -> str:
-    """Resolve short aliases (``gstin``, ``pan``, ``ifsc``, ``lakh_crore``, ``otp``) or ``auto``."""
-    cleaned = str(category or "").strip().lower().replace("-", "_")
+    """Resolve short aliases (``gstin``, ``pan``, ``ifsc``, ``lakh_crore``, ``otp``, crosstalk) or ``auto``."""
+    cleaned = re.sub(r"[\s\-]+", "_", str(category or "").strip().lower()).strip("_")
     if cleaned == "auto":
         return HARD_CONTENT_CATEGORIES[int(seed) % len(HARD_CONTENT_CATEGORIES)]
-    return HARD_CONTENT_ALIASES.get(cleaned, cleaned)
+    if cleaned in HARD_CONTENT_ALIASES:
+        return HARD_CONTENT_ALIASES[cleaned]
+    if any(tok in cleaned for tok in _CROSSTALK_ALIAS_SUBSTRINGS):
+        return "crosstalk_trap"
+    return cleaned
 
 _EMAIL_NAMES: tuple[tuple[str, str], ...] = (
     ("r.sharma", "gmail.com"),
@@ -1040,6 +1075,7 @@ __all__ = [
     "from_scenario_spec",
     "generate_hard_spoken_script",
     "generate_speech_script",
+    "is_crosstalk_alias",
     "resolve_hard_content_category",
     "resolve_speech_language",
 ]

@@ -76,6 +76,7 @@ from .hosted_scheduler import (
     SubGoalResult,
 )
 from .job import FailureDomain, HarnessStage
+from .judge import UNMEASURED
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .releases import HOSTED_AGENT
 from .run.conversation import Exchange, Transcript
@@ -702,12 +703,31 @@ def load_bundle_answer_mapping(
     return mapping
 
 
+_MAX_CORPUS_PREDICTION_CHARS = 4000
+
+
+def _format_corpus_prediction(prediction: Any) -> str | None:
+    """Format and safely truncate the agent's extracted/raw prediction string for corpus_episode."""
+    if prediction is None:
+        return None
+    if isinstance(prediction, str):
+        text = prediction.strip()
+    elif isinstance(prediction, (dict, list, tuple)):
+        text = json.dumps(prediction, ensure_ascii=False, default=str).strip()
+    else:
+        text = str(prediction).strip()
+    if len(text) > _MAX_CORPUS_PREDICTION_CHARS:
+        return text[:_MAX_CORPUS_PREDICTION_CHARS] + "… [truncated]"
+    return text
+
+
 def build_materialized_corpus_episode(
     scenario_doc: Mapping[str, Any],
     grade: MaterializedGrade,
     *,
     played_media_artifact_id: str | None = None,
     played_media_mime: str | None = None,
+    prediction: Any = None,
 ) -> dict[str, Any]:
     """Build INV-2-safe ``corpus_episode`` media & verdict metadata for receipts.
 
@@ -791,6 +811,14 @@ def build_materialized_corpus_episode(
     err_unit = details.get("error_unit")
     if isinstance(err_unit, str) and err_unit.strip():
         episode["error_unit"] = err_unit.strip()
+    effective_prediction = (
+        prediction
+        if prediction is not None
+        else (details.get("prediction") if isinstance(details, Mapping) else None)
+    )
+    formatted_pred = _format_corpus_prediction(effective_prediction)
+    if formatted_pred is not None:
+        episode["prediction"] = formatted_pred
     return episode
 
 
@@ -1040,6 +1068,61 @@ def render_procedural_post_run_board(
     )
 
 
+_OVERALL_SUMMARY_GOAL_NAMES: frozenset[str] = frozenset(
+    {
+        "overall",
+        "accuracy",
+        "accuracy_check",
+        "solved",
+        "passed",
+        "pass",
+        "exact_match",
+    }
+)
+
+
+def is_overall_summary_sub_goal(
+    goal_name: str,
+    verifier_id: str,
+    default_name: str | None = None,
+) -> bool:
+    """Return True only when ``goal_name`` is an explicit overall-verdict alias for ``verifier_id``.
+
+    Unprefixed brief-specific trap names (e.g. ``chart_scale_attribution``) or unrun verifier IDs
+    (e.g. ``asr_error_rate.v1`` on a ``spoken_entities.v1`` scenario) MUST return False so they
+    cannot silently inherit ``grade.passed``.
+    """
+    raw = str(goal_name or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    vid_low = str(verifier_id or "").strip().lower()
+    def_low = (default_name or _default_sub_goal_name(verifier_id)).strip().lower()
+    if low in (def_low, vid_low) or low.replace(".", "_") == def_low:
+        return True
+    if low in _OVERALL_SUMMARY_GOAL_NAMES or low.startswith("overall_"):
+        return True
+    if low.startswith("solve_") and vid_low in (
+        "wordle_exact.v1",
+        "card_arithmetic.v1",
+        "card_expression_verifier.v1",
+        "sqlfix_result.v1",
+        "portsim_berth.v1",
+        "airops_recovery.v1",
+    ):
+        return True
+    if low == "page_ocr" and vid_low in (
+        "ocr_cer.v1",
+        "sarvam_ocr.v1",
+        "multilingual_ocr.v1",
+        "latex_ocr_cer.v1",
+    ):
+        return True
+    if low == "asr_wer" and vid_low in ("asr_error_rate.v1", "fleurs_asr.v1"):
+        return True
+    return False
+
+
 def build_materialized_verdict_parts(
     grade: MaterializedGrade,
     *,
@@ -1088,7 +1171,7 @@ def build_materialized_verdict_parts(
                         evidence=evidence,
                     )
                 )
-            else:
+            elif is_overall_summary_sub_goal(goal.name, grade.verifier_id, default_name):
                 assembled.append(
                     SubGoalResult(
                         name=goal.name,
@@ -1096,6 +1179,20 @@ def build_materialized_verdict_parts(
                         reason=grade.reason,
                         judged=False,
                         evidence=("overall",),
+                    )
+                )
+            else:
+                # P1-1: Unprefixed sub-goals that do not map to an emitted verifier check or an
+                # explicit overall-summary alias MUST NOT rubber-stamp grade.passed.
+                assembled.append(
+                    SubGoalResult(
+                        name=goal.name,
+                        held=None,
+                        reason=(
+                            f"{UNMEASURED}unmatched_sub_goal: {goal.name} did not match any emitted verifier check"
+                        ),
+                        judged=False,
+                        evidence=evidence,
                     )
                 )
         # P1-2: Always include the overall verifier sub-goal unless already declared, so
@@ -1931,6 +2028,59 @@ def _stringify_task_answer(val: Any) -> str:
     return str(val)
 
 
+_SINGULAR_SCALAR_ANSWER_KEYS: tuple[str, ...] = (
+    "answer",
+    "choice",
+    "option",
+    "value",
+    "prediction",
+    "selected",
+    "result",
+)
+
+
+def _unwrap_scalar_json_answer(
+    raw_answer: str,
+    *,
+    keys: tuple[str, ...] = _SINGULAR_SCALAR_ANSWER_KEYS,
+) -> str:
+    """Unwrap JSON wrapper objects like ``{"answer": "B"}`` or ``{"choice": "B"}`` for scalar verifiers."""
+    text = str(raw_answer or "").strip()
+    if not text:
+        return ""
+    parsed = _parse_optional_json_payload(text)
+    if isinstance(parsed, Mapping):
+        for key in keys:
+            val = parsed.get(key)
+            if val is not None and not isinstance(val, (dict, list)):
+                return str(val).strip()
+        for container_key in ("answers", "tasks"):
+            container = parsed.get(container_key)
+            if isinstance(container, Mapping) and len(container) == 1:
+                only_val = next(iter(container.values()))
+                if only_val is not None and not isinstance(only_val, (dict, list)):
+                    return str(only_val).strip()
+            if isinstance(container, list) and len(container) == 1:
+                only_val = container[0]
+                if only_val is not None and not isinstance(only_val, (dict, list)):
+                    return str(only_val).strip()
+    return text
+
+
+def _unwrap_bbox_json_answer(raw_answer: str) -> str:
+    """Unwrap ``{"answer": [...]}`` / ``{"answer": {"bbox": [...]}}`` wrappers for ``bbox_grounding.v1``."""
+    text = str(raw_answer or "").strip()
+    if not text:
+        return ""
+    parsed = _parse_optional_json_payload(text)
+    if isinstance(parsed, Mapping):
+        if "answer" in parsed and parsed["answer"] is not None:
+            return _stringify_task_answer(parsed["answer"])
+        if "bbox" in parsed or "box" in parsed or "rect" in parsed or "point" in parsed or ("x" in parsed and "y" in parsed):
+            return json.dumps(parsed)
+    return text
+
+
 def _extract_multitask_answer(
     raw_answer: str,
     parsed_json: Any,
@@ -1957,9 +2107,29 @@ def _extract_multitask_answer(
                 for key in lookup_keys:
                     if key in container:
                         return _stringify_task_answer(container[key])
+                if task_count == 1 and len(container) == 1:
+                    only_val = next(iter(container.values()))
+                    if only_val is not None:
+                        return _stringify_task_answer(only_val)
         for key in lookup_keys:
             if key in parsed_json:
                 return _stringify_task_answer(parsed_json[key])
+        if task_count == 1:
+            vid_low = str(task_verifier_id or "").strip().lower()
+            if vid_low == "bbox_grounding.v1":
+                if "answer" in parsed_json and parsed_json["answer"] is not None:
+                    return _stringify_task_answer(parsed_json["answer"])
+                if any(
+                    k in parsed_json
+                    for k in ("bbox", "box", "rect", "point", "click", "coords", "coordinate")
+                ) or ("x" in parsed_json and "y" in parsed_json) or all(
+                    k in parsed_json for k in ("x1", "y1", "x2", "y2")
+                ):
+                    return json.dumps(parsed_json)
+            else:
+                for singular_key in _SINGULAR_SCALAR_ANSWER_KEYS:
+                    if singular_key in parsed_json and parsed_json[singular_key] is not None:
+                        return _stringify_task_answer(parsed_json[singular_key])
     return str(raw_answer or "")
 
 
@@ -2500,6 +2670,46 @@ def _grade_single_materialized_response(
         ref_fields = ground_truth.get("fields")
         if ref_fields is None and isinstance(ground_truth.get("primary_reference"), Mapping):
             ref_fields = ground_truth["primary_reference"]
+        occluded_set = {
+            str(k)
+            for k in (ground_truth.get("occluded_fields") or ())
+            if isinstance(k, str) and k.strip()
+        }
+        overwritten_critical: list[str] = []
+        if isinstance(ref_fields, Mapping):
+            raw_field_meta = ground_truth.get("field_metadata")
+            if isinstance(raw_field_meta, Mapping):
+                for fk, fm in raw_field_meta.items():
+                    fks = str(fk)
+                    if (
+                        isinstance(fm, Mapping)
+                        and fm.get("was_overwritten") is True
+                        and fks in ref_fields
+                        and ref_fields[fks] is not None
+                        and fks not in occluded_set
+                        and fks not in overwritten_critical
+                    ):
+                        overwritten_critical.append(fks)
+            for rec_list in (ground_truth.get("damage_records"), ground_truth.get("mutations_applied")):
+                if isinstance(rec_list, Sequence) and not isinstance(rec_list, (str, bytes)):
+                    for rec in rec_list:
+                        if not isinstance(rec, Mapping):
+                            continue
+                        if str(rec.get("op") or rec.get("operator") or "").strip().lower() == "handwritten_overwrite":
+                            tf = str(rec.get("target_field") or "").strip()
+                            if (
+                                tf
+                                and tf in ref_fields
+                                and ref_fields[tf] is not None
+                                and tf not in occluded_set
+                                and tf not in overwritten_critical
+                            ):
+                                overwritten_critical.append(tf)
+        effective_critical_fields: list[str] = list(critical_fields)
+        for owf in overwritten_critical:
+            if owf not in effective_critical_fields:
+                effective_critical_fields.append(owf)
+
         meta: dict[str, Any] = dict(scenario_meta)
         for cfg_key in ("pass_threshold", "abs_tol", "rel_tol", "case_sensitive", "date_order"):
             if cfg_key in verifier_cfg:
@@ -2528,7 +2738,8 @@ def _grade_single_materialized_response(
         passed_override: bool | None = None
         extra_details: dict[str, Any] = {}
         reason_suffix = ""
-        if decision.graded and decision.status is not Status.ERRORED and critical_fields:
+        null_overwritten_fields: set[str] = set()
+        if decision.graded and decision.status is not Status.ERRORED and effective_critical_fields:
             raw_details = (
                 (decision.provenance or {}).get("details")
                 if isinstance(decision.provenance, Mapping)
@@ -2539,23 +2750,60 @@ def _grade_single_materialized_response(
                 if isinstance(raw_details, Mapping)
                 else {}
             )
+            parsed_pred = _parse_optional_json_payload(str(answer or ""))
+            for owf in overwritten_critical:
+                if not isinstance(parsed_pred, Mapping) or owf not in parsed_pred:
+                    null_overwritten_fields.add(owf)
+                else:
+                    pred_v = parsed_pred.get(owf)
+                    if pred_v is None or (
+                        isinstance(pred_v, str)
+                        and pred_v.strip().lower() in ("", "null", "none", "n/a", "na")
+                    ):
+                        null_overwritten_fields.add(owf)
             failed_critical = [
                 cf
-                for cf in critical_fields
-                if not (isinstance(field_matches, Mapping) and field_matches.get(cf) is True)
+                for cf in effective_critical_fields
+                if cf in null_overwritten_fields
+                or not (isinstance(field_matches, Mapping) and field_matches.get(cf) is True)
             ]
-            extra_details["critical_fields"] = list(critical_fields)
+            extra_details["critical_fields"] = list(effective_critical_fields)
+            if overwritten_critical:
+                extra_details["overwritten_critical_fields"] = list(overwritten_critical)
             if failed_critical:
                 passed_override = False
                 extra_details["critical_fields_failed"] = failed_critical
                 reason_suffix = f"; critical fields failed: {', '.join(failed_critical)}"
-        return _grade_from_decision(
+        grade = _grade_from_decision(
             verifier_id,
             decision,
             passed_override=passed_override,
             extra_details=extra_details or None,
             reason_suffix=reason_suffix,
         )
+        if null_overwritten_fields and grade.checks:
+            adjusted_checks = tuple(
+                MaterializedCheck(
+                    name=chk.name,
+                    held=False,
+                    reason=f"{chk.name.split(':', 1)[-1]}: overwritten critical field predicted null/empty",
+                )
+                if chk.name.startswith("field:") and chk.name.split(":", 1)[1] in null_overwritten_fields
+                else chk
+                for chk in grade.checks
+            )
+            return MaterializedGrade(
+                verifier_id=grade.verifier_id,
+                graded=grade.graded,
+                passed=grade.passed,
+                score=grade.score,
+                reason=grade.reason,
+                failure_code=grade.failure_code,
+                failure_detail=grade.failure_detail,
+                details=grade.details,
+                checks=adjusted_checks,
+            )
+        return grade
 
     if verifier_id in ("asr_error_rate.v1", "fleurs_asr.v1"):
         max_wer, max_wer_err = _parse_non_negative_float(verifier_cfg.get("max_wer"), "max_wer")
@@ -2686,7 +2934,7 @@ def _grade_single_materialized_response(
             family="numeric",
             language=language,
             script=script,
-            answer=str(answer or ""),
+            answer=_unwrap_scalar_json_answer(str(answer or "")),
             kind="number",
             reference=ref_num,
             image_size=image_size,
@@ -2723,10 +2971,11 @@ def _grade_single_materialized_response(
         ref_choice = ground_truth.get("reference")
         if ref_choice is None:
             ref_choice = ground_truth.get("primary_reference")
-        # Normalize common single-letter wrapping like "B." or "**B**" to "B" when unambiguous.
-        raw_ans = str(answer or "").strip()
+        # P0-1: Unwrap JSON wrapper objects like {"answer": "B"} / {"choice": "B"} before
+        # normalizing common single-letter wrapping like "B." or "**B**" to "B".
+        raw_ans = _unwrap_scalar_json_answer(str(answer or ""))
         m_choice = re.fullmatch(
-            r"(?:\*{1,2})?(?:answer\s*[:=-]\s*)?([A-D])(?:\)|\.)?(?:\*{1,2})?",
+            r"(?:\*{1,2})?(?:(?:answer|choice|option)\s*[:=-]\s*)?([A-D])(?:\)|\.)?(?:\*{1,2})?",
             raw_ans,
             re.IGNORECASE,
         )
@@ -2944,7 +3193,142 @@ def _grade_single_materialized_response(
             metadata=meta,
         )
         verifier_fn = resolve_verifier(verifier_id)
-        return _grade_from_decision(verifier_id, verifier_fn(record))
+        ent_grade = _grade_from_decision(verifier_id, verifier_fn(record))
+
+        raw_verifiers = ground_truth.get("verifiers")
+        companion_vids = {
+            str(v).strip().lower()
+            for v in (
+                raw_verifiers
+                if isinstance(raw_verifiers, Sequence) and not isinstance(raw_verifiers, (str, bytes))
+                else ()
+            )
+            if isinstance(v, str) and v.strip()
+        }
+        if "asr_error_rate.v1" in companion_vids and ent_grade.graded:
+            asr_candidates: list[str] = []
+            for field_name in ("reference", "spoken_form", "written_form", "romanized_form"):
+                val = ground_truth.get(field_name)
+                if isinstance(val, str) and val.strip() and val.strip() not in asr_candidates:
+                    asr_candidates.append(val.strip())
+            if asr_candidates:
+                err_unit = ground_truth.get("error_unit")
+                if err_unit not in ("cer", "wer"):
+                    err_unit = None
+                max_wer, max_wer_err = _parse_non_negative_float(verifier_cfg.get("max_wer"), "max_wer")
+                max_cer, max_cer_err = _parse_non_negative_float(verifier_cfg.get("max_cer"), "max_cer")
+                max_err_cfg, max_err_err = _parse_non_negative_float(
+                    verifier_cfg.get("max_error_rate"), "max_error_rate"
+                )
+                for err_msg in (max_wer_err, max_cer_err, max_err_err):
+                    if err_msg is not None:
+                        return MaterializedGrade(
+                            verifier_id=verifier_id,
+                            graded=False,
+                            passed=False,
+                            score=0.0,
+                            reason=f"{verifier_id}: invalid verifier_config ({err_msg})",
+                            failure_code="verifier_failed",
+                            failure_detail=err_msg,
+                        )
+                best_asr: Decision | None = None
+                best_asr_score = -1.0
+                for ref_text in asr_candidates:
+                    asr_rec = PredictionRecord(
+                        task=task_key,
+                        family="transcription",
+                        language=language,
+                        script=script,
+                        answer=str(answer or ""),
+                        kind="text",
+                        reference=ref_text,
+                        image_size=image_size,
+                        metadata=scenario_meta,
+                    )
+                    asr_dec = asr_verifier(asr_rec, error_unit=err_unit)
+                    sc_val = _decision_score(asr_dec)
+                    if best_asr is None or sc_val > best_asr_score:
+                        best_asr = asr_dec
+                        best_asr_score = sc_val
+                if best_asr is not None and best_asr.graded and best_asr.status is not Status.ERRORED:
+                    asr_raw = (
+                        (best_asr.provenance or {}).get("details")
+                        if isinstance(best_asr.provenance, Mapping)
+                        else {}
+                    )
+                    measured_err = (
+                        float(asr_raw["error_rate"])
+                        if isinstance(asr_raw, Mapping)
+                        and isinstance(asr_raw.get("error_rate"), (int, float))
+                        and not isinstance(asr_raw.get("error_rate"), bool)
+                        else None
+                    )
+                    measured_unit = (
+                        str(asr_raw.get("error_unit") or err_unit or "wer").lower()
+                        if isinstance(asr_raw, Mapping)
+                        else str(err_unit or "wer").lower()
+                    )
+                    effective_max_err = (
+                        max_cer
+                        if measured_unit == "cer" and max_cer is not None
+                        else (max_wer if max_wer is not None else max_err_cfg)
+                    )
+                    if effective_max_err is not None:
+                        asr_passed = bool(
+                            measured_err is not None and measured_err <= effective_max_err + 1e-12
+                        )
+                    else:
+                        asr_passed = best_asr.status is Status.PASSED
+                    asr_reason = (
+                        f"asr_error_rate.v1: {measured_unit}={measured_err:.3f}"
+                        if measured_err is not None
+                        else f"asr_error_rate.v1: score={best_asr_score:.3f}"
+                    )
+                    if effective_max_err is not None:
+                        asr_reason += f" (max={effective_max_err:.3f})"
+                    asr_check = MaterializedCheck(
+                        name="asr_error_rate.v1",
+                        held=asr_passed,
+                        reason=asr_reason,
+                    )
+                    merged_details = dict(ent_grade.details)
+                    merged_details["asr_error_rate"] = {
+                        "score": float(best_asr_score),
+                        "passed": asr_passed,
+                        "error_rate": measured_err,
+                        "error_unit": measured_unit,
+                        **(
+                            {"max_error_rate": float(effective_max_err)}
+                            if effective_max_err is not None
+                            else {}
+                        ),
+                    }
+                    if measured_err is not None:
+                        merged_details["error_rate"] = measured_err
+                        merged_details[measured_unit] = measured_err
+                    merged_details["error_unit"] = measured_unit
+                    merged_passed = (
+                        bool(ent_grade.passed and asr_passed)
+                        if effective_max_err is not None
+                        else ent_grade.passed
+                    )
+                    merged_reason = ent_grade.reason
+                    if effective_max_err is not None and not asr_passed:
+                        merged_reason = (
+                            f"{merged_reason}; {asr_reason}" if merged_reason else asr_reason
+                        )
+                    return MaterializedGrade(
+                        verifier_id=ent_grade.verifier_id,
+                        graded=ent_grade.graded,
+                        passed=merged_passed,
+                        score=ent_grade.score,
+                        reason=merged_reason,
+                        failure_code=ent_grade.failure_code,
+                        failure_detail=ent_grade.failure_detail,
+                        details=merged_details,
+                        checks=(*ent_grade.checks, asr_check),
+                    )
+        return ent_grade
 
     if verifier_id == "bbox_grounding.v1":
         ref_bbox = None
@@ -2962,7 +3346,7 @@ def _grade_single_materialized_response(
             family="grounding",
             language=language,
             script=script,
-            answer=str(answer or ""),
+            answer=_unwrap_bbox_json_answer(str(answer or "")),
             kind="boxes",
             reference=ref_bbox,
             image_size=image_size,
@@ -4035,6 +4419,7 @@ class MaterializedSuiteRunner:
             scenario_doc,
             grade,
             played_media_artifact_id=played_media_artifact_id,
+            prediction=final_answer,
         )
 
         return ResultReceipt(

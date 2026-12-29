@@ -978,4 +978,392 @@ def test_r3_p1_1_generate_speech_rows_single_utterance_crosstalk_trap_prompt(tmp
     assert res_utt.metadata.get("has_crosstalk") is True
 
 
+# ---------------------------------------------------------------------------
+# 6. Wave-2 Lane 3: Crosstalk aliases, dual WER+entities grading, & acoustic diversity
+# ---------------------------------------------------------------------------
+
+
+def test_wave2_p1_crosstalk_aliases_synthesize_competing_speaker_everywhere(
+    tmp_path: Path,
+) -> None:
+    """P1: All crosstalk aliases map cleanly to crosstalk_trap and synthesize a 3rd competing speaker."""
+    from fi.alk.synth.speech.dialogue import generate_dialogue_script
+    from fi.alk.synth.speech.scripts import (
+        generate_hard_spoken_script,
+        is_crosstalk_alias,
+        resolve_hard_content_category,
+    )
+
+    aliases = (
+        "conflicting_crosstalk",
+        "competing_speaker",
+        "background_crosstalk",
+        "agent_crosstalk",
+        "crosstalk",
+        "call_center_crosstalk",
+        "conflicting-agent-crosstalk",
+        "competing background speaker",
+    )
+    for idx, alias in enumerate(aliases):
+        assert is_crosstalk_alias(alias) is True, f"alias not recognized: {alias}"
+        assert resolve_hard_content_category(alias, seed=idx) == "crosstalk_trap"
+        hard_sc = generate_hard_spoken_script(category=alias, split="test", seed=100 + idx, language="hinglish")
+        assert hard_sc.crosstalk_text.strip() != ""
+        assert hard_sc.crosstalk_snr_db is not None
+
+        dlg_sc = generate_dialogue_script(
+            domain="hinglish_support",
+            split="test",
+            seed=200 + idx,
+            language="hinglish",
+            n_turns=6,
+            include_crosstalk=False,
+            hard_content_category=alias,
+        )
+        assert dlg_sc.crosstalk_text.strip() != ""
+        assert dlg_sc.crosstalk_snr_db is not None
+        # Competing speaker digits must differ from caller's target OTP
+        assert dlg_sc.entities["otp"] not in dlg_sc.crosstalk_text
+
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+
+    # 1. Dialogue with hard_content_category="conflicting_crosstalk" (S4 #5 regression!)
+    res_s4_5 = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "hard_content_category": "conflicting_crosstalk",
+            "tts_backend": "cartesia",
+        },
+        seed=501,
+        split="test",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_s4_5.quality["passed"] is True, f"crosstalk dialogue failed critic: {res_s4_5.quality}"
+    assert res_s4_5.metadata["has_crosstalk"] is True
+    assert res_s4_5.metadata["distinct_voice_count"] == 3
+    assert res_s4_5.metadata["crosstalk_voice_id"] not in (
+        res_s4_5.metadata["speaker_voices"]["caller"],
+        res_s4_5.metadata["speaker_voices"]["agent"],
+    )
+    assert "crosstalk" in res_s4_5.prompt.lower() or "foreground" in res_s4_5.prompt.lower()
+
+    # 2. Dialogue with call_center_crosstalk mutation (S4 #6 regression!)
+    res_s4_6 = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "mutations": [{"op": "call_center_crosstalk", "snr_db": 10.5}],
+            "tts_backend": "cartesia",
+        },
+        seed=502,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_s4_6.quality["passed"] is True, f"S4 #6 crosstalk mutation failed critic: {res_s4_6.quality}"
+    assert res_s4_6.metadata["has_crosstalk"] is True
+    assert res_s4_6.metadata["distinct_voice_count"] == 3
+    assert any(
+        m.get("operator") == "call_center_crosstalk" and m.get("synthesized_competing_speaker") is True
+        for m in res_s4_6.ground_truth["mutations_applied"]
+    )
+
+    # 3. Custom dialogue_turns + hard_content_category="competing_speaker"
+    custom_turns = [
+        {"speaker": "agent", "text": "Namaste, priority GST helpdesk bol raha hoon, please verify your GSTIN and OTP."},
+        {"speaker": "caller", "text": "Ji mera GSTIN two seven A A B C U nine six zero three R one Z five aur OTP seven four two nine hai."},
+        {"speaker": "agent", "text": "Thank you, tax profile verified. Please confirm the settlement amount."},
+        {"speaker": "caller", "text": "Settlement amount do lakh chaalis hazaar rupaye hai, please abhi process kar dijiye."},
+        {"speaker": "agent", "text": "Confirmed, two lakh forty thousand rupees settlement is queued."},
+        {"speaker": "caller", "text": "Dhanyavaad, UTR SMS par bhej dena."},
+    ]
+    res_custom_ct = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "dialogue_turns": custom_turns,
+            "hard_content_category": "competing_speaker",
+            "entities": {"otp": "7429", "amount": "240000"},
+            "tts_backend": "cartesia",
+        },
+        seed=503,
+        split="test",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_custom_ct.quality["passed"] is True, f"custom crosstalk failed critic: {res_custom_ct.quality}"
+    assert res_custom_ct.metadata["has_crosstalk"] is True
+    assert res_custom_ct.metadata["distinct_voice_count"] == 3
+
+    # 4. Single-utterance with conflicting_crosstalk alias
+    res_single_ct = materialize_utterance(
+        {
+            "domain": "hinglish_support",
+            "hard_content_category": "conflicting_crosstalk",
+            "tts_backend": "cartesia",
+        },
+        seed=504,
+        split="test",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_single_ct.quality["passed"] is True, f"single crosstalk failed: {res_single_ct.quality}"
+    assert res_single_ct.metadata["has_crosstalk"] is True
+
+
+def test_wave2_p1_dual_spoken_entities_and_asr_wer_grading(tmp_path: Path) -> None:
+    """P1: S4 dialogues emit dual spoken_entities.v1 + asr_error_rate.v1 and grade caller-only WER cleanly."""
+    from fi.alk.harness.corpora.verdict import asr_verifier
+
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+    res = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "max_wer": 0.10,
+            "tts_backend": "cartesia",
+        },
+        seed=601,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res.quality["passed"] is True
+    assert res.verifier_id == "spoken_entities.v1"
+    assert res.ground_truth["verifiers"] == ["spoken_entities.v1", "asr_error_rate.v1"]
+    assert res.ground_truth["error_unit"] == "wer"
+    assert res.ground_truth["verifier_config"]["max_wer"] == pytest.approx(0.10)
+    assert res.ground_truth["target_speaker"] == "caller"
+    # Reference transcript must contain caller turns only (NOT agent greeting)
+    agent_text = next(
+        t["text"] for t in res.ground_truth["turns"] if t["speaker"] == "agent"
+    )
+    assert agent_text.lower() not in res.ground_truth["spoken_form"].lower()
+
+    # Joint JSON answer with exact caller transcript + exact entities passes BOTH verifiers
+    joint_good = json.dumps(
+        {
+            "transcript": res.ground_truth["spoken_form"],
+            "entities": res.ground_truth["entities"],
+        }
+    )
+    ent_dec = spoken_entities_verifier(
+        PredictionRecord(
+            task="s4_dual_good_ent",
+            family="spoken_entities",
+            language="hi_in",
+            script="Latn",
+            answer=joint_good,
+            kind="fields",
+            reference=res.ground_truth["entities"],
+        )
+    )
+    asr_dec = asr_verifier(
+        PredictionRecord(
+            task="s4_dual_good_asr",
+            family="transcription",
+            language="hi_in",
+            script="Latn",
+            answer=joint_good,
+            kind="text",
+            reference=res.ground_truth["reference"],
+            error_unit=res.ground_truth["error_unit"],
+            metadata={"max_wer": 0.10},
+        )
+    )
+    assert ent_dec.status == Status.PASSED
+    assert ent_dec.score == pytest.approx(1.0)
+    assert asr_dec.status == Status.PASSED
+    assert asr_dec.score == pytest.approx(1.0)
+
+    # Joint JSON answer with correct entities BUT polluted/wrong transcript fails asr_error_rate.v1!
+    joint_bad_tx = json.dumps(
+        {
+            "transcript": f"{agent_text} completely fabricated wrong transcript words here",
+            "entities": res.ground_truth["entities"],
+        }
+    )
+    ent_dec_2 = spoken_entities_verifier(
+        PredictionRecord(
+            task="s4_dual_bad_tx_ent",
+            family="spoken_entities",
+            language="hi_in",
+            script="Latn",
+            answer=joint_bad_tx,
+            kind="fields",
+            reference=res.ground_truth["entities"],
+        )
+    )
+    asr_dec_2 = asr_verifier(
+        PredictionRecord(
+            task="s4_dual_bad_tx_asr",
+            family="transcription",
+            language="hi_in",
+            script="Latn",
+            answer=joint_bad_tx,
+            kind="text",
+            reference=res.ground_truth["reference"],
+            error_unit=res.ground_truth["error_unit"],
+            metadata={"max_wer": 0.10},
+        )
+    )
+    assert ent_dec_2.status == Status.PASSED
+    assert asr_dec_2.status == Status.FAILED
+
+    # When entity_extraction=False, verifiers contains ONLY asr_error_rate.v1
+    res_asr_only = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "entity_extraction": False,
+            "tts_backend": "cartesia",
+        },
+        seed=602,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_asr_only.verifier_id == "asr_error_rate.v1"
+    assert res_asr_only.ground_truth["verifiers"] == ["asr_error_rate.v1"]
+
+
+def test_wave2_p2_both_legs_telephony_and_acoustic_profile_diversity(tmp_path: Path) -> None:
+    """P2: Both caller and agent legs are telephony-coded, and acoustic profiles/soundscapes diversify."""
+    from fi.alk.synth.materialize import UtteranceMaterializationSpec
+    from fi.alk.synth.speech.dialogue import generate_dialogue_script, synthesize_dialogue
+
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+
+    # 1. Both caller AND agent stems pass through G.711 telephony bandpass at 16 kHz
+    dlg_script = generate_dialogue_script(
+        domain="hinglish_support",
+        split="train",
+        seed=701,
+        language="hinglish",
+        n_turns=6,
+    )
+    dlg_res = synthesize_dialogue(
+        dlg_script.turns,
+        backend,
+        target_speaker="caller",
+        target_sr=16_000,
+        expected_snr_db=14.0,
+        soundscape="office_hum",
+        seed=701,
+        split="train",
+        lang="hinglish",
+        cache=None,
+        entities=dlg_script.entities,
+    )
+    assert dlg_res.metadata["all_speakers_telephony"] is True
+    assert dlg_res.metadata["codec"] == "g711_ulaw"
+    for spk in ("caller", "agent"):
+        assert dlg_res.metadata["channel_telemetry"][spk]["codec"] == "g711_ulaw"
+        stem = dlg_res.speaker_stems[spk].astype(np.float64)
+        spec_mag = np.abs(np.fft.rfft(stem)) ** 2
+        freqs = np.fft.rfftfreq(stem.size, d=1.0 / 16_000.0)
+        in_band = float(np.sum(spec_mag[(freqs >= 300.0) & (freqs <= 3400.0)]))
+        out_of_band = float(np.sum(spec_mag[(freqs < 200.0) | (freqs > 4200.0)]))
+        assert in_band > 20.0 * out_of_band, f"{spk} stem was not telephony band-limited"
+
+    # 2. All 6 requested acoustic presets/soundscapes honor distinct channels, RIRs, SNRs & pass critic
+    presets = (
+        "office_hum",
+        "street_traffic",
+        "car_cabin",
+        "cafe_babble",
+        "clean_telephony",
+        "voip_jitter",
+    )
+    seen_soundscapes: set[str] = set()
+    seen_rirs: set[str | None] = set()
+    seen_snrs: set[float] = set()
+    for idx, preset in enumerate(presets):
+        res_p = materialize_speech(
+            {
+                "domain": "hinglish_support",
+                "mode": "dialogue",
+                "n_turns": 6,
+                "acoustic_profile": preset,
+                "tts_backend": "cartesia",
+            },
+            seed=710 + idx,
+            split="train",
+            tts_backend=backend,
+            cache_dir=tmp_path / "cache",
+        )
+        assert res_p.quality["passed"] is True, f"preset {preset} failed critic: {res_p.quality}"
+        assert res_p.metadata["acoustic_preset"] == preset
+        assert res_p.metadata["soundscape"] == preset
+        assert res_p.metadata["all_speakers_telephony"] is True
+        assert res_p.metadata["channel_telemetry"]["caller"]["codec"] == "g711_ulaw"
+        assert res_p.metadata["channel_telemetry"]["agent"]["codec"] == "g711_ulaw"
+        seen_soundscapes.add(res_p.metadata["soundscape"])
+        seen_rirs.add(res_p.metadata["speaker_rir_presets"]["caller"])
+        seen_snrs.add(float(res_p.metadata["expected_snr_db"]))
+        if preset == "clean_telephony":
+            assert res_p.metadata["realised_loss_rate"] == pytest.approx(0.0)
+            assert res_p.metadata["expected_snr_db"] >= 22.0
+            assert res_p.metadata["speaker_rir_presets"]["caller"] is None
+        if preset == "voip_jitter":
+            assert res_p.metadata["voip_jitter_applied"] is True
+            assert res_p.metadata["channel_telemetry"]["caller"]["jitter_events"] > 0
+        if preset == "car_cabin":
+            assert res_p.metadata["speaker_rir_presets"]["caller"] == "car_cabin"
+
+    assert len(seen_soundscapes) == 6
+    assert len(seen_rirs) >= 3  # None, car_cabin, call_center_hall
+    assert len(seen_snrs) >= 4
+
+    # 3. Brief/prompt cues select matching acoustic preset on generic telephony_8k
+    res_voip_brief = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "acoustic_profile": "telephony_8k",
+            "brief": "VoIP jitter & G.711 PLC over corporate banking helpdesk",
+            "tts_backend": "cartesia",
+        },
+        seed=730,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_voip_brief.quality["passed"] is True
+    assert res_voip_brief.metadata["acoustic_preset"] == "voip_jitter"
+    assert res_voip_brief.metadata["voip_jitter_applied"] is True
+
+    # 4. Generic telephony_8k across multiple seeds diversifies (never stamps car_cabin+12dB everywhere)
+    #    and Pydantic UtteranceMaterializationSpec without explicit acoustic_profile stays telephony!
+    rot_presets: set[str] = set()
+    rot_snrs: set[float] = set()
+    for s in range(740, 750):
+        typed_spec = UtteranceMaterializationSpec(
+            domain="hinglish_support",
+            mode="dialogue",
+            n_turns=6,
+            tts_backend="cartesia",
+        )
+        res_rot = materialize_speech(
+            typed_spec,
+            seed=s,
+            split="train",
+            tts_backend=backend,
+            cache_dir=tmp_path / "cache",
+        )
+        assert res_rot.quality["passed"] is True, f"seed {s} failed critic: {res_rot.quality}"
+        assert res_rot.metadata["all_speakers_telephony"] is True
+        rot_presets.add(res_rot.metadata["acoustic_preset"])
+        rot_snrs.add(float(res_rot.metadata["expected_snr_db"]))
+    assert len(rot_presets) >= 3, f"expected diverse seeded presets, got {rot_presets}"
+    assert len(rot_snrs) >= 4, f"expected diverse seeded SNRs, got {rot_snrs}"
+
+
+
 

@@ -1299,8 +1299,53 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
 asr_verifier.verifier_id = "asr_error_rate.v1"  # type: ignore[attr-defined]
 
 
+def _extract_mcq_choice_from_json(raw_pred: str) -> str | None:
+    """Extract a single MCQ choice string from a JSON object response when unambiguous.
+
+    Supports singular keys (``answer``, ``choice``, ``option``, ``selected``, ``value``),
+    single-key dicts (e.g. ``{"task_0_mcq": "B"}``), and single-entry ``{"answers": ...}``
+    wrappers while failing closed on ambiguous multi-key objects without a recognized key.
+    """
+    if "{" not in raw_pred:
+        return None
+    obj, _err = _parse_json_object(raw_pred)
+    if obj is None:
+        return None
+
+    # Unwrap single-level {"answers": ...} or {"tasks": ...} wrappers if present.
+    for container_key in ("answers", "tasks"):
+        if container_key in obj and len(obj) == 1:
+            inner = obj[container_key]
+            if isinstance(inner, str):
+                return inner.strip()
+            if isinstance(inner, dict):
+                obj = inner
+                break
+            if isinstance(inner, list) and len(inner) == 1 and isinstance(inner[0], str):
+                return inner[0].strip()
+
+    for key in ("answer", "choice", "option", "selected", "value"):
+        if key in obj:
+            val = obj[key]
+            if isinstance(val, str):
+                return val.strip()
+            return None
+
+    if len(obj) == 1:
+        sole_val = next(iter(obj.values()))
+        if isinstance(sole_val, str):
+            return sole_val.strip()
+    return None
+
+
 def mcq_vqa_verifier(record: PredictionRecord) -> Decision:
-    """Multiple-choice VQA verifier: exact uppercase letter match + raw overlong guard."""
+    """Multiple-choice VQA verifier: exact uppercase letter match + raw overlong guard.
+
+    Accepts both bare choice strings (``"B"``) and single-question JSON wrappers such as
+    ``{"answer": "B"}``, ``{"choice": "B"}``, ``{"option": "B"}``, ``{"selected": "B"}``,
+    ``{"value": "B"}``, or unambiguous single-key dicts while preserving strict uppercase
+    matching and the raw overlong guard.
+    """
     if record.reference is None or not isinstance(record.reference, str):
         return Decision(
             status=Status.ERRORED,
@@ -1316,12 +1361,16 @@ def mcq_vqa_verifier(record: PredictionRecord) -> Decision:
         )
     raw_pred = str(record.answer or "")
     overlong = is_overlong(raw_pred, raw_ref)
-    exact = (raw_pred.strip() == raw_ref) and not overlong
+    extracted = None if overlong else _extract_mcq_choice_from_json(raw_pred)
+    candidate = extracted if extracted is not None else raw_pred.strip()
+    exact = (candidate == raw_ref) and not overlong
+    provenance = {"details": {"extracted_from_json": True}} if extracted is not None else None
     return scored_decision(
         passed=exact,
         score=1.0 if exact else 0.0,
         verifier=verifier_id_of(mcq_vqa_verifier),
         gate=overlong,
+        provenance=provenance,
     )
 
 
@@ -2613,11 +2662,14 @@ def _extract_numeric_answer(
         obj, err = _parse_json_object(text)
         if obj is None:
             return None, False, err or "invalid_json"
-        if "answer" in obj:
-            inner = obj["answer"]
-        elif "value" in obj:
-            inner = obj["value"]
-        else:
+        inner: Any = None
+        found_key = False
+        for num_key in ("answer", "value", "choice", "option", "selected"):
+            if num_key in obj:
+                inner = obj[num_key]
+                found_key = True
+                break
+        if not found_key:
             return None, False, "missing_answer_key"
         if isinstance(inner, bool) or inner is None or isinstance(inner, (list, dict)):
             return None, False, "invalid_number"

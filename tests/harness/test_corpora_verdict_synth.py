@@ -868,3 +868,191 @@ def test_p1_3_damage_verifier_exempts_derivable_occluded_fields() -> None:
         "line_1_total",
     }
 
+
+# ---------------------------------------------------------------------------
+# Wave-2 Lane 1: P0-1 (MCQ/VQA JSON wrappers) & P0-2 (bbox coordinate frames)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_mcq_numeric_and_table_qa_accept_singular_json_wrappers() -> None:
+    """P0-1: Single-question JSON wrappers (answer/choice/option/selected/value) pass cleanly."""
+    from fi.alk.harness.corpora._verdict_vqa import table_qa_verifier
+    from fi.alk.harness.corpora.verdict import grade_multi_task, mcq_vqa_verifier
+
+    def _mcq(ans: str, ref: str = "B") -> Any:
+        return mcq_vqa_verifier(
+            PredictionRecord(
+                task="s7_mcq",
+                family="ui_action_mcq",
+                language="en",
+                script="Latn",
+                answer=ans,
+                kind="choice",
+                reference=ref,
+            )
+        )
+
+    # All singular JSON wrapper shapes pass exact uppercase match
+    for payload in (
+        '{"answer": "B"}',
+        '```json\n{"answer": "B"}\n```',
+        '{"choice": "B"}',
+        '{"option": "B"}',
+        '{"selected": "B"}',
+        '{"value": "B"}',
+        '{"task_0_mcq": "B"}',
+        '{"answers": {"task_0_mcq": "B"}}',
+        '{"answer": "B", "reasoning": "Left of Assign to Me"}',
+    ):
+        dec = _mcq(payload, "B")
+        assert dec.status is Status.PASSED, f"Expected PASS for {payload!r}, got {dec}"
+        assert dec.score == pytest.approx(1.0)
+
+    # Strict uppercase, wrong letter, ambiguous multi-key, and overlong guard STILL fail closed!
+    for bad_payload in (
+        '{"answer": "b"}',
+        '{"answer": "A"}',
+        '{"task_0": "A", "task_1": "B"}',
+        '{"answer": 123}',
+        json.dumps({"answer": "B", "pad": "x" * 1050}),
+    ):
+        dec = _mcq(bad_payload, "B")
+        assert dec.status is Status.FAILED, f"Expected FAIL for {bad_payload!r}, got {dec}"
+        assert dec.score == pytest.approx(0.0)
+
+    # numeric_answer.v1 accepts answer/value/choice/option/selected while still rejecting {"other": 42}
+    for num_payload in ('{"answer": 42.5}', '{"value": "42.5"}', '{"choice": 42.5}', '{"option": "42.5"}'):
+        dec_n = numeric_answer_verifier(_number_record(num_payload, 42.5))
+        assert dec_n.status is Status.PASSED
+    assert numeric_answer_verifier(_number_record('{"other": 42.5}', 42.5)).status is Status.FAILED
+
+    # table_qa.v1 accepts {"answer": [...]} / {"value": [...]} wrappers
+    ref_cells = [{"row": "EMEA", "col": "Revenue", "value": 42.5, "type": "decimal"}]
+    for tbl_payload in (
+        json.dumps({"answer": [{"row": "EMEA", "col": "Revenue", "value": 42.5}]}),
+        json.dumps({"value": [{"row": "EMEA", "col": "Revenue", "value": 42.5}]}),
+        json.dumps({"answer": {"EMEA": {"Revenue": 42.5}}}),
+    ):
+        dec_t = table_qa_verifier(
+            PredictionRecord(
+                task="t_wrap",
+                family="table_qa",
+                language="en",
+                script="Latn",
+                answer=tbl_payload,
+                kind="table",
+                reference=ref_cells,
+            )
+        )
+        assert dec_t.status is Status.PASSED
+
+    # Multi-task dicts remain 100% intact
+    multi_tasks = [
+        {"task_id": "task_0", "verifier_id": "mcq_vqa.v1", "expected": "B", "required": True},
+        {"task_id": "task_1", "verifier_id": "numeric_answer.v1", "expected": 99.5, "required": True},
+    ]
+    dec_multi = grade_multi_task(multi_tasks, json.dumps({"task_0": "B", "task_1": 99.5}))
+    assert dec_multi.status is Status.PASSED
+    dec_single_wrapped = grade_multi_task(
+        [{"task_id": "task_0_mcq", "verifier_id": "mcq_vqa.v1", "expected": "D", "required": True}],
+        json.dumps({"answer": "D"}),
+    )
+    assert dec_single_wrapped.status is Status.PASSED
+
+
+def test_p0_2_bbox_grounding_coordinate_frames_and_anti_weakening_guards() -> None:
+    """P0-2: Live S7 0-1000 rescaling, explicit normalized tags, box_2d, and disabled-lookalike rejection."""
+    from fi.alk.harness.corpora._verdict_vqa import bbox_grounding_verifier
+
+    def _grade(ans: str, ref: list[float], *, w: int = 1440, h: int = 900) -> Any:
+        return bbox_grounding_verifier(
+            PredictionRecord(
+                task="s7_bg",
+                family="ui_grounding",
+                language="en",
+                script="Latn",
+                answer=ans,
+                kind="bbox",
+                reference=ref,
+                image_size=(w, h),
+                metadata={"image_width": w, "image_height": h, "iou_threshold": 0.5},
+            )
+        )
+
+    # 1. Live S7 #2 (correct target in 0-1000 frame on 1440x900) -> PASS with IoU ~0.96
+    d_s7_2 = _grade(
+        json.dumps({"x": 206, "y": 530, "bbox": [161, 511, 250, 548], "label": "Create Cluster"}),
+        [232, 460, 360, 492],
+    )
+    assert d_s7_2.status is Status.PASSED
+    assert d_s7_2.score is not None and d_s7_2.score > 0.9
+    assert d_s7_2.provenance["details"]["coord_space"] == "normalized_1000_inferred"
+
+    # 2. Live S7 #3 (correct modal target in 0-1000 frame on 1440x900) -> PASS with IoU ~0.95
+    d_s7_3 = _grade(
+        json.dumps({"x": 592, "y": 339, "bbox": [545, 322, 638, 356], "label": "Deploy Release"}),
+        [785, 289, 919, 321],
+    )
+    assert d_s7_3.status is Status.PASSED
+    assert d_s7_3.score is not None and d_s7_3.score > 0.9
+
+    # 3. Live S7 #1 & #4 (genuine trap failures: clicked disabled look-alike in 0-1000) -> STILL FAIL!
+    d_s7_1 = _grade(
+        json.dumps({"x": 409, "y": 528, "bbox": [359, 511, 459, 546]}),
+        [239, 455, 445, 483],
+    )
+    assert d_s7_1.status is Status.FAILED and d_s7_1.score == pytest.approx(0.0)
+
+    d_s7_4 = _grade(
+        json.dumps({"x": 375, "y": 530, "bbox": [325, 512, 424, 548], "label": "Assign Reviewer"}),
+        [239, 455, 445, 483],
+    )
+    assert d_s7_4.status is Status.FAILED and d_s7_4.score == pytest.approx(0.0)
+
+    # 4. Explicit normalized tags: coord_space=normalized_1000, normalized=true, [0,1] floats, Gemini box_2d
+    assert _grade(
+        json.dumps({"x": 206, "y": 530, "coord_space": "normalized_1000"}),
+        [232, 460, 360, 492],
+    ).status is Status.PASSED
+    assert _grade(
+        json.dumps({"x": 0.205, "y": 0.529, "normalized": True}),
+        [232, 460, 360, 492],
+    ).status is Status.PASSED
+    assert _grade(
+        json.dumps({"bbox": [0.161, 0.511, 0.250, 0.547]}),
+        [232, 460, 360, 492],
+    ).status is Status.PASSED
+    assert _grade(
+        json.dumps({"box_2d": [321, 545, 357, 638]}),
+        [785, 289, 919, 321],
+    ).status is Status.PASSED
+
+    # 5. Anti-weakening guards:
+    # (a) Explicit coord_space="pixels" refuses 0-1000 rescaling fallback
+    assert _grade(
+        json.dumps({"bbox": [161, 511, 250, 548], "coord_space": "pixels"}),
+        [232, 460, 360, 492],
+    ).status is Status.FAILED
+    # (b) Out-of-range normalized declaration fails closed
+    assert _grade(
+        json.dumps({"bbox": [161, 511, 1200, 548], "coord_space": "normalized_1000"}),
+        [232, 460, 360, 492],
+    ).status is Status.FAILED
+    # (c) Untagged bare point at a wrong pixel position (400, 520) does NOT falsely rescale onto [500, 450, 650, 490]
+    assert _grade(
+        json.dumps({"x": 400, "y": 520}),
+        [500, 450, 650, 490],
+    ).status is Status.FAILED
+    # (d) Wrong pixel-sized button [160, 510, 290, 542] fails strict 0-1000 IoU >= 0.70 guard
+    assert _grade(
+        json.dumps({"bbox": [160, 510, 290, 542]}),
+        [232, 460, 360, 492],
+    ).status is Status.FAILED
+
+    # 6. INV-2 safety: no GT coordinates leaked in provenance
+    for dec in (d_s7_2, d_s7_1):
+        blob = json.dumps(dec.provenance)
+        for secret in ("232", "460", "360", "492", "239", "455", "445", "483"):
+            assert secret not in blob
+
+

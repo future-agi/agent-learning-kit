@@ -22,10 +22,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..corpora.verdict import _parse_decimal
+from ..folder import is_empty_setup_source
 from ..materialized_runner import (
     MaterializedGrade,
     _match_check_for_goal,
     grade_materialized_response,
+    is_overall_summary_sub_goal,
 )
 
 ALIGNMENT_REPORT_FILENAME = "alignment_report.json"
@@ -713,7 +715,13 @@ def extract_brief_claims(scenario_doc: Mapping[str, Any]) -> list[BriefClaim]:
             spaced_low,
         ):
             _add("RequiresFraction", True, source, "requires_fraction")
-        if re.search(r"\bbetween\b", spaced_low) and re.search(
+        # Scope SQL BugClass extraction so non-SQL OCR/ASR briefs (e.g. "difference between CGST and SGST")
+        # never emit spurious SQL claims.
+        explicit_mod = str(scenario_doc.get("modality") or "").strip().lower()
+        is_sql_context = explicit_mod not in ("ocr_document", "speech_asr", "multimodal_vqa") and bool(
+            re.search(r"\b(?:sql|sqlite|postgres|query|select|where|join|table|column)\b", all_text, re.IGNORECASE)
+        )
+        if is_sql_context and re.search(r"\bbetween\b", spaced_low) and re.search(
             r"\b(?:sql|date|window|settlement|query|timestamp)\b", spaced_low
         ):
             _add("BugClass", {"sql_constructs": ["BETWEEN"]}, source, "BETWEEN")
@@ -1773,6 +1781,278 @@ def _audit_vqa_and_ui_stage_b(
     return checks
 
 
+_SQL_DDL_SKIP_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "create",
+        "table",
+        "if",
+        "not",
+        "exists",
+        "primary",
+        "key",
+        "foreign",
+        "references",
+        "unique",
+        "check",
+        "constraint",
+        "index",
+        "null",
+        "default",
+        "integer",
+        "int",
+        "bigint",
+        "smallint",
+        "text",
+        "real",
+        "numeric",
+        "float",
+        "double",
+        "decimal",
+        "boolean",
+        "bool",
+        "date",
+        "datetime",
+        "timestamp",
+        "varchar",
+        "char",
+        "blob",
+        "autoincrement",
+    }
+)
+
+_SQL_GENERIC_BRIEF_WORDS: frozenset[str] = frozenset(
+    {
+        "value",
+        "values",
+        "semantics",
+        "handling",
+        "behavior",
+        "behaviour",
+        "check",
+        "checks",
+        "comparison",
+        "comparisons",
+        "fix",
+        "bug",
+        "bugs",
+        "trap",
+        "traps",
+        "row",
+        "rows",
+        "result",
+        "results",
+        "entry",
+        "entries",
+        "field",
+        "fields",
+        "column",
+        "columns",
+        "table",
+        "tables",
+        "query",
+        "queries",
+        "join",
+        "joins",
+        "filter",
+        "filters",
+        "predicate",
+        "predicates",
+        "aggregation",
+        "rollup",
+        "safe",
+        "null",
+        "nulls",
+        "sqlite",
+        "sql",
+        "data",
+        "records",
+        "items",
+    }
+)
+
+
+def _extract_ddl_columns(ddl_sql: str) -> set[str]:
+    """Extract lowercase column identifiers declared inside CREATE TABLE (...) statements."""
+    cols: set[str] = set()
+    if not ddl_sql:
+        return cols
+    for block_match in re.finditer(
+        r"CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+[`\"'\[]?[A-Za-z_][A-Za-z0-9_]*[`\"'\]]?\s*\((.*?)\)\s*;",
+        ddl_sql,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        body = block_match.group(1)
+        for raw_part in body.split(","):
+            part = raw_part.strip()
+            if not part:
+                continue
+            m_col = re.match(r"^[`\"'\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"'\]]?\s+([A-Za-z_]+)", part)
+            if not m_col:
+                continue
+            cname = m_col.group(1).lower()
+            if cname not in _SQL_DDL_SKIP_KEYWORDS:
+                cols.add(cname)
+    return cols
+
+
+def _extract_sqlfix_claimed_columns(
+    scenario_doc: Mapping[str, Any],
+    ddl_cols: set[str],
+) -> list[str]:
+    """Extract concrete column/concept targets explicitly named in a SQLFix brief/title."""
+    text_parts = [
+        str(scenario_doc.get(k) or "")
+        for k in ("name", "brief", "description", "tests")
+        if isinstance(scenario_doc.get(k), str) and scenario_doc.get(k)
+    ]
+    combined = " \n ".join(text_parts)
+    if not combined.strip():
+        return []
+    spaced_low = re.sub(r"[_/-]+", " ", combined).lower()
+    claimed: list[str] = []
+
+    def _add_col(token: str) -> None:
+        tok = token.strip().lower()
+        if len(tok) < 3 or tok in _SQL_GENERIC_BRIEF_WORDS or tok in _SQL_DDL_SKIP_KEYWORDS:
+            return
+        if tok not in claimed:
+            claimed.append(tok)
+
+    # 1. Any DDL column (or its non-generic root stem like "discount" from "discount_pct")
+    #    explicitly named in the brief/title!
+    for col in sorted(ddl_cols):
+        if len(col) >= 4 and re.search(rf"\b{re.escape(col)}\b", combined, flags=re.IGNORECASE):
+            _add_col(col)
+            continue
+        stem = col.split("_", 1)[0]
+        if (
+            "_" in col
+            and len(stem) >= 5
+            and stem not in _SQL_GENERIC_BRIEF_WORDS
+            and re.search(rf"\b{re.escape(stem)}\b", spaced_low)
+        ):
+            _add_col(stem)
+
+    # 2. Explicit "NULL <concept>" / "NULL-semantics <concept>" / "column `<col>`" / backticked identifiers
+    for pat in (
+        r"\bnull(?:[\s_-]+semantics?)?\s+([a-z][a-z0-9_]{2,})\b",
+        r"\b(?:column|field)\s+[`'\"]([a-z][a-z0-9_]{2,})[`'\"]",
+        r"`([a-z][a-z0-9_]{2,})`",
+    ):
+        for m in re.finditer(pat, combined, flags=re.IGNORECASE):
+            _add_col(m.group(1))
+
+    return claimed
+
+
+_HYBRID_ERP_TOOL_KEYWORDS: tuple[str, ...] = (
+    "lookup_po",
+    "check_gstin",
+    "post_invoice",
+    "flag_discrepancy",
+    "purchase_order",
+    "invoice",
+    "vendor",
+    "gstin",
+    "erp",
+)
+
+
+def _audit_hybrid_world_seeding_stage_b(
+    scenario_doc: Mapping[str, Any],
+    ground_truth: Mapping[str, Any],
+    *,
+    world_dir: str | Path | None,
+) -> list[AlignmentCheck]:
+    """P0-4: BLOCK hybrid tool-use + document scenarios if setup.py is an EMPTY_SETUP no-op
+    AND the invoice's po_number does not exist in seed/world-ir.json."""
+    if world_dir is None:
+        return []
+    root = Path(world_dir)
+    if not root.is_dir():
+        return []
+
+    world_ir_path = (
+        root / "seed" / "world-ir.json"
+        if (root / "seed" / "world-ir.json").is_file()
+        else (root / "world-ir.json" if (root / "world-ir.json").is_file() else None)
+    )
+    has_erp_tools = False
+    tools_path = root / "tools.json"
+    if tools_path.is_file():
+        try:
+            raw_tools = json.loads(tools_path.read_text(encoding="utf-8"))
+            if isinstance(raw_tools, list):
+                for item in raw_tools:
+                    if not isinstance(item, Mapping):
+                        continue
+                    tname = str(item.get("name") or "").strip().lower()
+                    if any(kw in tname for kw in _HYBRID_ERP_TOOL_KEYWORDS):
+                        has_erp_tools = True
+                        break
+        except (OSError, ValueError):
+            has_erp_tools = False
+
+    if world_ir_path is None and not has_erp_tools:
+        return []
+
+    fields = ground_truth.get("fields") if isinstance(ground_truth.get("fields"), Mapping) else {}
+    po_number = str(fields.get("po_number") or ground_truth.get("po_number") or "").strip()
+    if not po_number:
+        return []
+
+    scenario_key = str(
+        scenario_doc.get("scenario_key") or scenario_doc.get("key") or ""
+    ).strip()
+    if not scenario_key:
+        return []
+    setup_path = root / "scenarios" / scenario_key / "setup.py"
+    setup_source = ""
+    if setup_path.is_file():
+        try:
+            setup_source = setup_path.read_text(encoding="utf-8")
+        except OSError:
+            setup_source = ""
+    setup_is_empty = is_empty_setup_source(setup_source)
+
+    po_in_base_world = False
+    if world_ir_path is not None:
+        try:
+            ir_text = world_ir_path.read_text(encoding="utf-8")
+            ir_obj = json.loads(ir_text)
+            if isinstance(ir_obj, Mapping) and isinstance(ir_obj.get("tables"), list):
+                for tbl in ir_obj["tables"]:
+                    if not isinstance(tbl, Mapping):
+                        continue
+                    for row in tbl.get("rows") or ():
+                        if not isinstance(row, Mapping):
+                            continue
+                        vals = row.get("values") if isinstance(row.get("values"), Mapping) else row
+                        for v in vals.values():
+                            raw_v = v.get("value") if isinstance(v, Mapping) and "state" in v else v
+                            if raw_v is not None and str(raw_v).strip() == po_number:
+                                po_in_base_world = True
+                                break
+                        if po_in_base_world:
+                            break
+                    if po_in_base_world:
+                        break
+        except (OSError, ValueError):
+            po_in_base_world = False
+
+    seeded_ok = (not setup_is_empty) or po_in_base_world
+    return [
+        AlignmentCheck(
+            id="hybrid.world_seeding",
+            stage="B",
+            claim="hybrid document scenario seeds its invoice PO/world state in setup.py or base world-ir.json",
+            observed=f"setup_empty={setup_is_empty}, po_in_base_world={po_in_base_world}",
+            verdict="PASS" if seeded_ok else "FAIL",
+            severity="BLOCK",
+        )
+    ]
+
+
 def _audit_procedural_stage_b(
     scenario_doc: Mapping[str, Any],
     ground_truth: Mapping[str, Any],
@@ -1927,10 +2207,18 @@ def _audit_procedural_stage_b(
             )
         )
 
-    # 3. SQLFix narrative vs buggy_sql
+    # 3. SQLFix narrative vs buggy_sql & oracle_sql (including S10 #12 decoy-column check!)
+    buggy_sql = str(ground_truth.get("buggy_sql") or "")
+    oracle_sql = ""
+    for sk in ("fixed_sql", "solution_sql", "reference_sql", "oracle_sql"):
+        sv = ground_truth.get(sk)
+        if isinstance(sv, str) and sv.strip():
+            oracle_sql = sv.strip()
+            break
+    is_sqlfix = verifier_id == "sqlfix_result.v1" or bool(buggy_sql)
+
     for claim in _get_claims(claims, "BugClass"):
         constructs = list(claim.value.get("sql_constructs") or ())
-        buggy_sql = str(ground_truth.get("buggy_sql") or "")
         if constructs and buggy_sql:
             missing = [c for c in constructs if c.lower() not in buggy_sql.lower()]
             checks.append(
@@ -1944,6 +2232,47 @@ def _audit_procedural_stage_b(
                 )
             )
 
+    if is_sqlfix and (buggy_sql or oracle_sql):
+        sql_corpus = f"{buggy_sql}\n{oracle_sql}".lower()
+        ddl_sql = str(ground_truth.get("ddl_sql") or "")
+        ddl_cols = _extract_ddl_columns(ddl_sql)
+        claimed_cols = _extract_sqlfix_claimed_columns(scenario_doc, ddl_cols)
+        if claimed_cols:
+            missing_cols = [
+                col
+                for col in claimed_cols
+                if not re.search(rf"\b{re.escape(col)}[a-z0-9_]*\b", sql_corpus)
+            ]
+            checks.append(
+                AlignmentCheck(
+                    id="proc.sqlfix_column_alignment",
+                    stage="B",
+                    claim=f"SQLFix brief columns/concepts {claimed_cols} referenced in buggy_sql or oracle_sql",
+                    observed="present" if not missing_cols else f"missing_from_sql={missing_cols}",
+                    verdict="PASS" if not missing_cols else "FAIL",
+                    severity="BLOCK",
+                )
+            )
+        brief_title = " ".join(
+            str(scenario_doc.get(k) or "")
+            for k in ("name", "brief", "description")
+            if isinstance(scenario_doc.get(k), str)
+        )
+        if re.search(r"\bnull(?:[\s_-]+semantics?|[\s_-]+values?|[\s_-]+handling)\b", brief_title, re.IGNORECASE):
+            has_null_concept = bool(
+                re.search(r"\b(?:null|coalesce|ifnull|nullif|not\s+in)\b", sql_corpus, re.IGNORECASE)
+            )
+            checks.append(
+                AlignmentCheck(
+                    id="proc.sqlfix_null_concept",
+                    stage="B",
+                    claim="SQLFix NULL-semantics brief references NULL/COALESCE/IFNULL/NOT IN in SQL",
+                    observed=f"has_null_concept={has_null_concept}",
+                    verdict="PASS" if has_null_concept else "FAIL",
+                    severity="BLOCK",
+                )
+            )
+
     return checks
 
 
@@ -1952,11 +2281,43 @@ def _audit_procedural_stage_b(
 # ---------------------------------------------------------------------------
 
 
+def _bbox_to_xyxy_list(raw_bbox: Any) -> list[float] | None:
+    if isinstance(raw_bbox, list) and raw_bbox and isinstance(raw_bbox[0], (list, dict)):
+        raw_bbox = raw_bbox[0]
+    if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+        try:
+            vals = [float(v) for v in raw_bbox]
+        except (TypeError, ValueError):
+            return None
+        if vals[2] > vals[0] and vals[3] > vals[1]:
+            return vals
+        return None
+    if isinstance(raw_bbox, Mapping):
+        if all(k in raw_bbox for k in ("x1", "y1", "x2", "y2")):
+            try:
+                vals = [float(raw_bbox[k]) for k in ("x1", "y1", "x2", "y2")]
+                return vals if vals[2] > vals[0] and vals[3] > vals[1] else None
+            except (TypeError, ValueError):
+                return None
+        if all(k in raw_bbox for k in ("x", "y", "width", "height")):
+            try:
+                x, y = float(raw_bbox["x"]), float(raw_bbox["y"])
+                w, h = float(raw_bbox["width"]), float(raw_bbox["height"])
+                return [x, y, x + w, y + h] if w > 0 and h > 0 else None
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 def _oracle_answer_for_single(
     verifier_id: str,
     ground_truth: Mapping[str, Any],
+    *,
+    instruction: str = "",
+    inside_multitask: bool = False,
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Construct the exact positive oracle answer & procedural_state for one verifier."""
+    """Construct the exact positive oracle answer & procedural_state for one verifier
+    in the EXACT agent-facing JSON prompt shape (P0-3)."""
     vid = verifier_id.strip().lower()
 
     if vid in ("document_fields.v1", "document_fields_with_damage.v1"):
@@ -1970,12 +2331,20 @@ def _oracle_answer_for_single(
             str(k): (None if (vid == "document_fields_with_damage.v1" and str(k) in occ) else v)
             for k, v in ref_fields.items()
         }
+        if (
+            instruction
+            and re.search(r"""["']fields["']\s*:""", instruction)
+            and "fields" not in ans_obj
+        ):
+            return json.dumps({"fields": ans_obj}, default=str), None
         return json.dumps(ans_obj, default=str), None
 
     if vid in ("asr_error_rate.v1", "fleurs_asr.v1"):
         for k in ("reference", "spoken_form", "written_form", "romanized_form"):
             val = ground_truth.get(k)
             if isinstance(val, str) and val.strip():
+                if instruction and re.search(r"""["']transcript["']\s*:""", instruction):
+                    return json.dumps({"transcript": val.strip()}, ensure_ascii=False), None
                 return val.strip(), None
         return None, None
 
@@ -1987,10 +2356,51 @@ def _oracle_answer_for_single(
             or ground_truth.get("primary_reference")
         )
         if isinstance(ref_ent, Mapping):
-            return json.dumps(dict(ref_ent), default=str), None
+            ent_dict = dict(ref_ent)
+            if not any(k in ("transcript", "entities") for k in ent_dict):
+                ref_transcript = str(
+                    ground_truth.get("reference")
+                    or ground_truth.get("spoken_form")
+                    or ground_truth.get("written_form")
+                    or ""
+                ).strip()
+                return (
+                    json.dumps(
+                        {"transcript": ref_transcript, "entities": ent_dict},
+                        default=str,
+                        ensure_ascii=False,
+                    ),
+                    None,
+                )
+            return json.dumps(ent_dict, default=str, ensure_ascii=False), None
         return None, None
 
-    if vid in ("numeric_answer.v1", "mcq_vqa.v1", "exact_match.v1"):
+    if vid == "mcq_vqa.v1":
+        ref_val = ground_truth.get("reference")
+        if ref_val is None:
+            ref_val = ground_truth.get("primary_reference")
+        if ref_val is None:
+            ref_val = ground_truth.get("value")
+        if ref_val is None:
+            return None, None
+        ref_str = str(ref_val).strip()
+        if inside_multitask:
+            return ref_str, None
+        return json.dumps({"answer": ref_str}), None
+
+    if vid == "numeric_answer.v1":
+        ref_val = ground_truth.get("reference")
+        if ref_val is None:
+            ref_val = ground_truth.get("primary_reference")
+        if ref_val is None:
+            ref_val = ground_truth.get("value")
+        if ref_val is None:
+            return None, None
+        if inside_multitask:
+            return str(ref_val), None
+        return json.dumps({"answer": ref_val}, default=str), None
+
+    if vid == "exact_match.v1":
         ref_val = ground_truth.get("reference")
         if ref_val is None:
             ref_val = ground_truth.get("primary_reference")
@@ -2006,9 +2416,16 @@ def _oracle_answer_for_single(
                 break
         if ref_bbox is None:
             return None, None
-        # Handle single bbox [x1,y1,x2,y2], dict bbox, or list of bboxes
-        if isinstance(ref_bbox, list) and ref_bbox and isinstance(ref_bbox[0], (list, dict)):
-            return json.dumps(ref_bbox[0]), None
+        xyxy = _bbox_to_xyxy_list(ref_bbox)
+        if xyxy is not None:
+            cx = round((xyxy[0] + xyxy[2]) / 2.0, 2)
+            cy = round((xyxy[1] + xyxy[3]) / 2.0, 2)
+            return json.dumps({"x": cx, "y": cy, "bbox": xyxy}), None
+        if isinstance(ref_bbox, (list, tuple)) and len(ref_bbox) == 2:
+            try:
+                return json.dumps({"x": float(ref_bbox[0]), "y": float(ref_bbox[1])}), None
+            except (TypeError, ValueError):
+                pass
         return json.dumps(ref_bbox), None
 
     if vid in ("layout_detection.v1", "layout_detection_f1.v1"):
@@ -2095,17 +2512,39 @@ def _construct_oracle_answer(
     scenario_doc: Mapping[str, Any],
     ground_truth: Mapping[str, Any],
 ) -> tuple[str | None, dict[str, Any] | None]:
+    instruction = _agent_instruction(scenario_doc)
     raw_tasks = ground_truth.get("tasks")
     if isinstance(raw_tasks, list) and len(raw_tasks) > 0:
         parent_vid = str(
             scenario_doc.get("verifier_id") or ground_truth.get("verifier_id") or "multimodal_vqa.v1"
         ).strip()
+        # P0-3: When a scenario wraps a single task inside `tasks: [task]`, exercise the exact
+        # single-task agent-facing JSON shape (e.g. {"answer": "B"} or {"x":..,"y":..,"bbox":[..]})
+        # unless the instruction explicitly demands the multi-task {"answers": {...}} container!
+        if (
+            len(raw_tasks) == 1
+            and isinstance(raw_tasks[0], Mapping)
+            and not re.search(r"""["']answers["']\s*:""", instruction)
+        ):
+            only_task = raw_tasks[0]
+            sub_vid = str(only_task.get("verifier_id") or parent_vid).strip()
+            return _oracle_answer_for_single(
+                sub_vid,
+                only_task,
+                instruction=instruction,
+                inside_multitask=False,
+            )
         answers_map: dict[str, Any] = {}
         for idx, task in enumerate(raw_tasks):
             if not isinstance(task, Mapping):
                 return None, None
             sub_vid = str(task.get("verifier_id") or parent_vid).strip()
-            sub_ans, _ = _oracle_answer_for_single(sub_vid, task)
+            sub_ans, _ = _oracle_answer_for_single(
+                sub_vid,
+                task,
+                instruction=instruction,
+                inside_multitask=True,
+            )
             if sub_ans is None:
                 return None, None
             task_key = next(
@@ -2122,7 +2561,12 @@ def _construct_oracle_answer(
     verifier_id = str(
         scenario_doc.get("verifier_id") or ground_truth.get("verifier_id") or "exact_match.v1"
     ).strip()
-    return _oracle_answer_for_single(verifier_id, ground_truth)
+    return _oracle_answer_for_single(
+        verifier_id,
+        ground_truth,
+        instruction=instruction,
+        inside_multitask=False,
+    )
 
 
 def _parse_finite_nonneg_float(raw: Any) -> float | None:
@@ -2484,10 +2928,61 @@ def _negative_procedural_state(
     return None
 
 
-def _declared_structured_sub_goals(scenario_doc: Mapping[str, Any]) -> list[str]:
+def _declared_resolvable_sub_goals(
+    scenario_doc: Mapping[str, Any],
+    ground_truth: Mapping[str, Any],
+    *,
+    world_dir: str | Path | None = None,
+) -> list[str]:
+    """Return declared sub-goals that must resolve to an emitted corpus verifier check.
+
+    P0-7 + P1-1: Covers BOTH prefixed (`field:`, `entity:`, `check:`) AND unprefixed
+    sub-goals (e.g. `asr_error_rate.v1` on a `spoken_entities.v1` scenario or S6
+    `chart_scale_attribution`), exempting only:
+    - hybrid world-predicate sub-goals (`state:`, `calls:`)
+    - explicit overall-verdict summary aliases (`is_overall_summary_sub_goal`)
+    - sub-goals backed by a real deterministic Python check file under `scenarios/<key>/checks/`.
+    """
     raw = scenario_doc.get("sub_goals")
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return []
+    verifier_id = str(
+        scenario_doc.get("verifier_id") or ground_truth.get("verifier_id") or ""
+    ).strip()
+    scenario_key = str(
+        scenario_doc.get("scenario_key") or scenario_doc.get("key") or ""
+    ).strip()
+    checks_dir = (
+        Path(world_dir) / "scenarios" / scenario_key / "checks"
+        if world_dir is not None and scenario_key
+        else None
+    )
+    private_checks_dir = (
+        Path(world_dir) / "private" / "checks" / scenario_key
+        if world_dir is not None and scenario_key
+        else None
+    )
+    code_backed_catalogue_names: set[str] = set()
+    if world_dir is not None:
+        cat_path = Path(world_dir) / "sub_goals.json"
+        if cat_path.is_file():
+            try:
+                cat_obj = json.loads(cat_path.read_text(encoding="utf-8"))
+                if isinstance(cat_obj, Mapping) and isinstance(cat_obj.get("sub_goals"), list):
+                    for sg in cat_obj["sub_goals"]:
+                        if not isinstance(sg, Mapping):
+                            continue
+                        sg_name = str(sg.get("name") or "").strip()
+                        if not sg_name:
+                            continue
+                        if (
+                            sg.get("private_check") is True
+                            or str(sg.get("verifier") or "").strip().lower() == "code"
+                            or bool(str(sg.get("check") or "").strip())
+                        ):
+                            code_backed_catalogue_names.add(sg_name)
+            except (OSError, ValueError):
+                pass
     out: list[str] = []
     for item in raw:
         name = (
@@ -2498,14 +2993,29 @@ def _declared_structured_sub_goals(scenario_doc: Mapping[str, Any]) -> list[str]
         if not name:
             continue
         low = name.lower()
-        if low.startswith(("field:", "entity:", "check:")):
-            out.append(name)
+        if low.startswith(("state:", "calls:")):
+            continue
+        if is_overall_summary_sub_goal(name, verifier_id):
+            continue
+        # Free-form human prose labels containing whitespace (e.g. "Zero berth overlap") are
+        # descriptive tags, not machine-resolvable verifier check IDs.
+        if " " in name and not low.startswith(("field:", "entity:", "check:")):
+            continue
+        if checks_dir is not None and (checks_dir / f"{name}.py").is_file():
+            continue
+        if private_checks_dir is not None and (private_checks_dir / f"{name}.py").is_file():
+            continue
+        if name in code_backed_catalogue_names:
+            continue
+        out.append(name)
     return out
 
 
 def _audit_stage_c(
     scenario_doc: Mapping[str, Any],
     ground_truth: Mapping[str, Any],
+    *,
+    world_dir: str | Path | None = None,
 ) -> tuple[list[AlignmentCheck], MaterializedGrade | None]:
     checks: list[AlignmentCheck] = []
     positive_grade: MaterializedGrade | None = None
@@ -2589,18 +3099,20 @@ def _audit_stage_c(
         )
     )
 
-    # P0-7: Sub-goal resolution against real emitted verifier checks
-    structured_goals = _declared_structured_sub_goals(scenario_doc)
-    if structured_goals:
+    # P0-7 + P1-1: Sub-goal resolution against real emitted verifier checks (prefixed & unprefixed)
+    resolvable_goals = _declared_resolvable_sub_goals(
+        scenario_doc, ground_truth, world_dir=world_dir
+    )
+    if resolvable_goals:
         emitted_checks = positive_grade.checks if positive_grade is not None else ()
         unresolved = [
-            g for g in structured_goals if _match_check_for_goal(g, emitted_checks) is None
+            g for g in resolvable_goals if _match_check_for_goal(g, emitted_checks) is None
         ]
         checks.append(
             AlignmentCheck(
                 id="subgoal.resolution",
                 stage="C",
-                claim=f"all structured sub-goals resolve to emitted verifier checks ({len(structured_goals)} declared)",
+                claim=f"all declared sub-goals resolve to emitted verifier checks ({len(resolvable_goals)} declared)",
                 observed="all_resolved" if not unresolved else f"unresolved={unresolved}",
                 verdict="PASS" if not unresolved else "FAIL",
                 severity="BLOCK",
@@ -2615,29 +3127,83 @@ def _audit_stage_c(
 # ---------------------------------------------------------------------------
 
 
+_OCR_DIGEST_EXCLUDED_KEYS: frozenset[str] = frozenset(
+    {
+        "irn",
+        "_gt_nonce",
+        "occluded_fields",
+        "damage_records",
+        "field_metadata",
+        "mutations_applied",
+        "annotations",
+        "stamp",
+        "stamp_text",
+        "was_overwritten",
+    }
+)
+
+
+def _extract_ocr_core_fields(ground_truth: Mapping[str, Any]) -> dict[str, str]:
+    """Extract normalized non-null core document field values excluding IRN and damage/stamp metadata."""
+    fields = ground_truth.get("fields") if isinstance(ground_truth.get("fields"), Mapping) else {}
+    occluded = {
+        str(k).strip().lower()
+        for k in (ground_truth.get("occluded_fields") or ())
+        if isinstance(k, str)
+    }
+    core_fields: dict[str, str] = {}
+    for k, v in sorted(fields.items()):
+        ks = str(k).strip()
+        low = ks.lower()
+        if (
+            not ks
+            or v is None
+            or low in _OCR_DIGEST_EXCLUDED_KEYS
+            or low in occluded
+            or low in FORBIDDEN_ANSWER_KEY_NAMES
+        ):
+            continue
+        val_str = _normalize_ws(str(v))
+        if val_str:
+            core_fields[low] = val_str
+    return core_fields
+
+
 def core_ground_truth_digest(
     scenario_doc: Mapping[str, Any],
     ground_truth: Mapping[str, Any],
 ) -> str:
-    """Compute a deterministic digest of core semantic GT content for cross-scenario clone detection."""
+    """Compute a deterministic digest of core semantic GT content for cross-scenario clone detection.
+
+    P0-6: For OCR documents, hashes core content fields (excluding ``irn``, ``_gt_nonce``,
+    ``occluded_fields``, and damage/stamp metadata — keeping ``invoice_number``, ``subtotal``,
+    ``grand_total``, ``vendor_name``, ``vendor_gstin``, ``report_id``, ``patient_name``, and
+    sorted non-null core field values) so near-identical base documents with differing IRNs
+    cannot evade clone detection.
+    """
     modality = _infer_modality(scenario_doc, ground_truth)
     core: dict[str, Any] = {"modality": modality}
 
     if modality == "ocr_document":
-        fields = ground_truth.get("fields") if isinstance(ground_truth.get("fields"), Mapping) else {}
-        id_keys = {
-            k: str(fields[k]).strip()
-            for k in ("irn", "invoice_number", "invoice_no", "report_id")
-            if fields.get(k) not in (None, "")
-        }
-        if id_keys:
-            core["identifiers"] = id_keys
-        elif fields:
-            core["fields"] = {
-                str(k): str(v)
-                for k, v in sorted(fields.items())
-                if str(k).lower() not in FORBIDDEN_ANSWER_KEY_NAMES and v is not None
+        core_fields = _extract_ocr_core_fields(ground_truth)
+        if core_fields:
+            key_anchors = {
+                k: core_fields[k]
+                for k in (
+                    "invoice_number",
+                    "invoice_no",
+                    "subtotal",
+                    "grand_total",
+                    "vendor_name",
+                    "vendor_gstin",
+                    "report_id",
+                    "patient_name",
+                )
+                if k in core_fields
             }
+            if key_anchors:
+                core["anchors"] = key_anchors
+            core["fields"] = core_fields
         else:
             text_ref = (
                 ground_truth.get("page_text")
@@ -2649,7 +3215,9 @@ def core_ground_truth_digest(
                 core["page_text"] = _normalize_ws(str(text_ref))
             else:
                 core["payload"] = {
-                    k: v for k, v in ground_truth.items() if k != "_gt_nonce"
+                    k: v
+                    for k, v in ground_truth.items()
+                    if str(k).lower() not in _OCR_DIGEST_EXCLUDED_KEYS
                 }
     elif modality == "speech_asr":
         ref = (
@@ -2709,7 +3277,6 @@ def audit_materialized_scenario(
     world_dir: str | Path | None = None,
 ) -> AlignmentReport:
     """Run Stages A, B, and C brief-vs-content alignment & oracle checks on one scenario."""
-    del world_dir  # Reserved for optional hybrid world-check hooks in Glue Wave
     scenario_key = str(
         scenario_doc.get("scenario_key") or scenario_doc.get("key") or "unnamed_scenario"
     ).strip()
@@ -2719,6 +3286,11 @@ def audit_materialized_scenario(
     checks: list[AlignmentCheck] = []
     if modality == "ocr_document":
         checks.extend(_audit_document_stage_b(scenario_doc, ground_truth, claims))
+        checks.extend(
+            _audit_hybrid_world_seeding_stage_b(
+                scenario_doc, ground_truth, world_dir=world_dir
+            )
+        )
     elif modality == "speech_asr":
         checks.extend(_audit_speech_stage_b(scenario_doc, ground_truth, claims))
     elif modality == "multimodal_vqa":
@@ -2726,7 +3298,7 @@ def audit_materialized_scenario(
     elif modality == "procedural_sim":
         checks.extend(_audit_procedural_stage_b(scenario_doc, ground_truth, claims))
 
-    stage_c_checks, _ = _audit_stage_c(scenario_doc, ground_truth)
+    stage_c_checks, _ = _audit_stage_c(scenario_doc, ground_truth, world_dir=world_dir)
     checks.extend(stage_c_checks)
 
     blocking_ids = tuple(
@@ -2773,7 +3345,8 @@ def audit_materialized_suite(
     """Audit every scenario in a suite plus cross-scenario / cross-split GT uniqueness (P0-4)."""
     per_scenario: dict[str, AlignmentReport] = {}
     suite_checks: list[AlignmentCheck] = []
-    digest_owners: dict[str, list[tuple[str, str]]] = {}
+    digest_owners: dict[str, list[int]] = {}
+    entry_meta: list[tuple[str, str, str, dict[str, str], dict[str, str]]] = []
 
     for idx, raw_entry in enumerate(scenarios):
         sc_doc, gt_doc = _unpack_suite_entry(raw_entry)
@@ -2785,12 +3358,77 @@ def audit_materialized_suite(
 
         split = str(sc_doc.get("split") or "unspecified").strip().lower()
         digest = core_ground_truth_digest(sc_doc, gt_doc)
-        digest_owners.setdefault(digest, []).append((key, split))
+        digest_owners.setdefault(digest, []).append(idx)
+
+        modality = report.modality
+        ocr_core: dict[str, str] = {}
+        doc_ids: dict[str, str] = {}
+        if modality == "ocr_document":
+            ocr_core = _extract_ocr_core_fields(gt_doc)
+            raw_fields = gt_doc.get("fields") if isinstance(gt_doc.get("fields"), Mapping) else {}
+            for id_k in ("invoice_number", "invoice_no", "irn", "report_id"):
+                val = raw_fields.get(id_k)
+                if val not in (None, ""):
+                    norm_v = _normalize_ws(str(val))
+                    if norm_v:
+                        doc_ids[id_k] = norm_v
+        entry_meta.append((key, split, modality, ocr_core, doc_ids))
+
+    # Union-find over exact core GT digests, shared unique document IDs (invoice_number/irn/report_id),
+    # and high-overlap near-identical OCR documents (catches S1 #7/#8 where 66/73 fields match even
+    # when party names, GSTINs, and IRN differ!).
+    n_entries = len(entry_meta)
+    parent = list(range(n_entries))
+
+    def _find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def _union(i: int, j: int) -> None:
+        ri, rj = _find(i), _find(j)
+        if ri != rj:
+            parent[max(ri, rj)] = min(ri, rj)
+
+    for idxs in digest_owners.values():
+        for other in idxs[1:]:
+            _union(idxs[0], other)
+
+    id_owners: dict[tuple[str, str], list[int]] = {}
+    for idx, (_k, _sp, mod, _core, doc_ids) in enumerate(entry_meta):
+        if mod != "ocr_document":
+            continue
+        for id_k, id_v in doc_ids.items():
+            id_owners.setdefault((id_k, id_v), []).append(idx)
+    for idxs in id_owners.values():
+        for other in idxs[1:]:
+            _union(idxs[0], other)
+
+    ocr_indices = [i for i, item in enumerate(entry_meta) if item[2] == "ocr_document" and len(item[3]) >= 8]
+    for pos_a in range(len(ocr_indices)):
+        ia = ocr_indices[pos_a]
+        core_a = entry_meta[ia][3]
+        for pos_b in range(pos_a + 1, len(ocr_indices)):
+            ib = ocr_indices[pos_b]
+            if _find(ia) == _find(ib):
+                continue
+            core_b = entry_meta[ib][3]
+            shared_keys = set(core_a) & set(core_b)
+            if len(shared_keys) < 8:
+                continue
+            same_count = sum(1 for k in shared_keys if core_a[k] == core_b[k])
+            if (same_count / len(shared_keys)) >= 0.75:
+                _union(ia, ib)
+
+    clusters: dict[int, list[tuple[str, str]]] = {}
+    for idx, (key, split, _mod, _core, _doc_ids) in enumerate(entry_meta):
+        clusters.setdefault(_find(idx), []).append((key, split))
 
     duplicate_groups: list[str] = []
     cross_split_groups: list[str] = []
     group_idx = 0
-    for _digest, owners in sorted(digest_owners.items()):
+    for _root, owners in sorted(clusters.items()):
         if len(owners) > 1:
             group_idx += 1
             keys_str = ",".join(f"{k}({sp})" for k, sp in owners)
@@ -2806,7 +3444,7 @@ def audit_materialized_suite(
             stage="C",
             claim="all scenarios have unique core ground-truth digests (zero cross-split clones)",
             observed=(
-                f"unique={len(digest_owners)}/{len(scenarios)}"
+                f"unique={len(clusters)}/{len(scenarios)}"
                 if not duplicate_groups
                 else f"duplicates={len(duplicate_groups)}, cross_split={len(cross_split_groups)} ({'; '.join(duplicate_groups)})"
             ),

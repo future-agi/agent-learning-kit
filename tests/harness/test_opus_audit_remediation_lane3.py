@@ -1263,5 +1263,781 @@ def test_s1_tax_regime_comparative_use_case_does_not_emit_contradictory_claims()
         assert [c for c in claims if c.kind == "TaxRegime"] == []
 
 
+# ---------------------------------------------------------------------------
+# Wave-2 Lane 4 Regression Tests (P0-1, P0-3, P0-4, P0-5, P0-6, and P1s)
+# ---------------------------------------------------------------------------
+
+
+def test_w2_p0_1_singular_answer_key_parsing_and_corpus_episode_prediction() -> None:
+    from fi.alk.harness.materialized_runner import (
+        build_materialized_corpus_episode,
+        grade_materialized_response,
+    )
+
+    # 1. Single-task mcq_vqa.v1 (direct AND wrapped inside tasks=[...], exact S7 #5/#6 shape!)
+    for gt in (
+        {"verifier_id": "mcq_vqa.v1", "reference": "B"},
+        {
+            "verifier_id": "mcq_vqa.v1",
+            "tasks": [
+                {
+                    "task_id": "ui_action_mcq",
+                    "verifier_id": "mcq_vqa.v1",
+                    "prompt": 'Return {"answer": "<option>"}',
+                    "reference": "B",
+                    "required": True,
+                }
+            ],
+        },
+    ):
+        sc = {"scenario_key": "s7_mcq", "verifier_id": "mcq_vqa.v1"}
+        for valid_ans in (
+            '{"answer": "B"}',
+            '{"choice": "b"}',
+            '```json\n{"answer": "B"}\n```',
+        ):
+            g = grade_materialized_response(sc, gt, answer=valid_ans)
+            assert g.graded is True and g.passed is True, f"Expected PASS for {valid_ans!r}: {g}"
+        g_wrong = grade_materialized_response(sc, gt, answer='{"answer": "C"}')
+        assert g_wrong.graded is True and g_wrong.passed is False
+
+    # 2. Single-task numeric_answer.v1 with {"answer": 42.5}
+    g_num = grade_materialized_response(
+        {"scenario_key": "s6_num", "verifier_id": "numeric_answer.v1"},
+        {"verifier_id": "numeric_answer.v1", "reference": 42.5},
+        answer='{"answer": 42.5}',
+    )
+    assert g_num.graded is True and g_num.passed is True
+
+    # 3. Single-task bbox_grounding.v1 with {"bbox": ...}, {"x":..,"y":..,"bbox":..}, and {"answer": ...}
+    bbox_gt = {
+        "verifier_id": "bbox_grounding.v1",
+        "tasks": [
+            {
+                "task_id": "ground_btn",
+                "verifier_id": "bbox_grounding.v1",
+                "target_bbox": [100, 200, 260, 244],
+                "required": True,
+            }
+        ],
+    }
+    for valid_bbox in (
+        '{"bbox": [100, 200, 260, 244]}',
+        '{"x": 180, "y": 222, "bbox": [100, 200, 260, 244]}',
+        '{"answer": [100, 200, 260, 244]}',
+    ):
+        g_box = grade_materialized_response(
+            {"scenario_key": "s7_box", "verifier_id": "bbox_grounding.v1"},
+            bbox_gt,
+            answer=valid_bbox,
+        )
+        assert g_box.graded is True and g_box.passed is True, f"Failed on {valid_bbox!r}: {g_box}"
+
+    # 4. corpus_episode["prediction"] populated & safely truncated
+    ep = build_materialized_corpus_episode(
+        {"scenario_key": "s7_mcq", "split": "test", "media_kind": "image"},
+        g_num,
+        prediction='{"answer": 42.5}',
+    )
+    assert ep["prediction"] == '{"answer": 42.5}'
+    assert ep["reference_redacted"] is True
+
+    huge_ep = build_materialized_corpus_episode(
+        {"scenario_key": "s7_huge", "split": "train"},
+        g_num,
+        prediction="X" * 5000,
+    )
+    assert huge_ep["prediction"].endswith("… [truncated]")
+    assert len(huge_ep["prediction"]) < 4050
+
+
+def test_w2_p0_3_stage_c_positive_control_uses_agent_facing_json_shapes() -> None:
+    from fi.alk.harness.design.alignment_gate import _construct_oracle_answer
+
+    # 1. Single-task MCQ (both direct and tasks=[1]) -> {"answer": "B"}
+    mcq_sc = {
+        "scenario_key": "s7_mcq_ctrl",
+        "modality": "multimodal_vqa",
+        "verifier_id": "mcq_vqa.v1",
+        "instruction": 'Identify the toolbar button and return {"answer": "<option>"}.',
+    }
+    mcq_gt = {
+        "verifier_id": "mcq_vqa.v1",
+        "tasks": [
+            {
+                "task_id": "t0",
+                "verifier_id": "mcq_vqa.v1",
+                "prompt": "Identify the toolbar button",
+                "reference": "B",
+                "required": True,
+            }
+        ],
+    }
+    mcq_ans, _ = _construct_oracle_answer(mcq_sc, mcq_gt)
+    assert mcq_ans is not None and json.loads(mcq_ans) == {"answer": "B"}
+    rep_mcq = audit_materialized_scenario(mcq_sc, mcq_gt)
+    assert rep_mcq.blocked is False
+    assert next(c for c in rep_mcq.checks if c.id == "oracle.positive_control").verdict == "PASS"
+
+    # 2. Bbox grounding -> {"x": cx, "y": cy, "bbox": [x1, y1, x2, y2]}
+    bbox_sc = {
+        "scenario_key": "s7_bbox_ctrl",
+        "modality": "multimodal_vqa",
+        "verifier_id": "bbox_grounding.v1",
+        "instruction": 'Return {"x": ..., "y": ..., "bbox": [x1, y1, x2, y2]}.',
+    }
+    bbox_gt = {
+        "verifier_id": "bbox_grounding.v1",
+        "target_bbox": [100, 200, 260, 240],
+    }
+    bbox_ans, _ = _construct_oracle_answer(bbox_sc, bbox_gt)
+    assert bbox_ans is not None and json.loads(bbox_ans) == {
+        "x": 180.0,
+        "y": 220.0,
+        "bbox": [100.0, 200.0, 260.0, 240.0],
+    }
+    rep_bbox = audit_materialized_scenario(bbox_sc, bbox_gt)
+    assert rep_bbox.blocked is False
+
+    # 3. spoken_entities.v1 -> {"transcript": ..., "entities": {...}}
+    sp_sc = {
+        "scenario_key": "s4_ent_ctrl",
+        "modality": "speech_asr",
+        "verifier_id": "spoken_entities.v1",
+        "instruction": 'Return JSON {"transcript": "...", "entities": {"gstin": "..."}}.',
+    }
+    sp_gt = {
+        "verifier_id": "spoken_entities.v1",
+        "reference": "Mera GSTIN 27AABCU9603R1ZM hai.",
+        "entities": {"gstin": "27AABCU9603R1ZM"},
+    }
+    sp_ans, _ = _construct_oracle_answer(sp_sc, sp_gt)
+    assert sp_ans is not None and json.loads(sp_ans) == {
+        "transcript": "Mera GSTIN 27AABCU9603R1ZM hai.",
+        "entities": {"gstin": "27AABCU9603R1ZM"},
+    }
+    rep_sp = audit_materialized_scenario(sp_sc, sp_gt)
+    assert rep_sp.blocked is False
+
+    # 4. OCR prompt requesting nested {"fields": {...}} catches parser mismatch in Stage C!
+    nested_ocr_sc = {
+        "scenario_key": "ocr_nested_mismatch",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "instruction": 'Return JSON {"fields": {"invoice_number": "..."}}.',
+    }
+    nested_ocr_gt = {
+        "verifier_id": "document_fields.v1",
+        "fields": {"invoice_number": "INV-100"},
+    }
+    nested_ans, _ = _construct_oracle_answer(nested_ocr_sc, nested_ocr_gt)
+    assert nested_ans is not None and json.loads(nested_ans) == {
+        "fields": {"invoice_number": "INV-100"}
+    }
+    rep_nested = audit_materialized_scenario(nested_ocr_sc, nested_ocr_gt)
+    assert rep_nested.blocked is True
+    assert "oracle.positive_control" in rep_nested.blocking_check_ids
+
+
+def test_w2_p0_4_hybrid_world_auto_seeding_setup_py_and_alignment_gate_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness.folder import EMPTY_SETUP, is_empty_setup_source
+
+    ws = tmp_path / "s2_hybrid_ws"
+    (ws / "seed").mkdir(parents=True, exist_ok=True)
+    # Seed a base world-ir.json matching S2 (3 ERP tables, unrelated base PO)
+    world_ir = {
+        "schema_version": "futureagi.world-ir.v1",
+        "tables": [
+            {
+                "source_name": "vendors",
+                "rows": [
+                    {
+                        "identity": "v-1",
+                        "values": {
+                            "gstin": {"state": "present", "logical_type": "string", "value": "27BASE0000A1Z5"},
+                            "vendor_name": {"state": "present", "logical_type": "string", "value": "Base Vendor"},
+                            "active": {"state": "present", "logical_type": "boolean", "value": True},
+                            "status": {"state": "present", "logical_type": "string", "value": "active"},
+                        },
+                    }
+                ],
+            },
+            {
+                "source_name": "purchase_orders",
+                "rows": [
+                    {
+                        "identity": "po-1",
+                        "values": {
+                            "po_number": {"state": "present", "logical_type": "string", "value": "PO-BASE-001"},
+                            "vendor_gstin": {"state": "present", "logical_type": "string", "value": "27BASE0000A1Z5"},
+                            "amount": {"state": "present", "logical_type": "number", "value": 50000.0},
+                            "currency": {"state": "present", "logical_type": "string", "value": "INR"},
+                            "status": {"state": "present", "logical_type": "string", "value": "open"},
+                        },
+                    }
+                ],
+            },
+            {
+                "source_name": "posted_invoices",
+                "rows": [
+                    {
+                        "identity": "inv-1",
+                        "values": {
+                            "invoice_number": {"state": "present", "logical_type": "string", "value": "INV-BASE-001"},
+                            "po_number": {"state": "present", "logical_type": "string", "value": "PO-BASE-001"},
+                            "vendor_gstin": {"state": "present", "logical_type": "string", "value": "27BASE0000A1Z5"},
+                            "grand_total": {"state": "present", "logical_type": "number", "value": 50000.0},
+                            "status": {"state": "present", "logical_type": "string", "value": "posted"},
+                        },
+                    }
+                ],
+            },
+        ],
+    }
+    (ws / "seed" / "world-ir.json").write_text(json.dumps(world_ir), encoding="utf-8")
+
+    # Also verify P2-5: mutates_state inferred cleanly for ERP tools
+    erp_tools = [
+        {"name": "lookup_po", "description": "Lookup PO", "parameters": {"type": "object"}},
+        {"name": "check_gstin", "description": "Check GSTIN", "parameters": {"type": "object"}},
+        {"name": "post_invoice", "description": "Post invoice", "parameters": {"type": "object"}},
+        {"name": "flag_discrepancy", "description": "Flag discrepancy", "parameters": {"type": "object"}},
+    ]
+    mat_mod.ensure_materialization_world(ws, "s2_ap", world_bindings={"tool_specs": erp_tools})
+    loaded_tools = {t.name: t.mutates_state for t in load_tools(ws)}
+    assert loaded_tools == {
+        "lookup_po": False,
+        "check_gstin": False,
+        "post_invoice": True,
+        "flag_discrepancy": True,
+    }
+
+    mat_mod.configure_materialization_workspace(
+        ws, design_name="s2_ap", modality="ocr_document", args={"domain": "invoice"}
+    )
+
+    scenario_cases = [
+        ("clean_match", "Clean Tally Invoice Posting", "PO matches invoice; post to ERP.", "PO/2025-26/9612", "INV-9612", "27AABCU9603R1ZM", "100000.00"),
+        ("dup_invoice", "Duplicate Invoice Double Posting Prevention", "Duplicate invoice already posted; prevent double posting.", "PO/2025-26/9613", "INV-9613", "27AABCU9603R1ZN", "80000.00"),
+        ("po_mismatch", "PO Amount Mismatch Hold", "PO amount mismatch against invoice total; flag discrepancy.", "PO/2025-26/9614", "INV-9614", "27AABCU9603R1ZP", "200000.00"),
+        ("inactive_gstin", "Inactive Vendor GSTIN Discrepancy Hold", "Inactive vendor GSTIN; flag hold.", "PO/2025-26/9615", "INV-9615", "27AABCU9603R1ZQ", "60000.00"),
+    ]
+
+    class _MockWorld:
+        def __init__(self) -> None:
+            self.tables: dict[str, list[dict[str, Any]]] = {
+                "vendors": [],
+                "purchase_orders": [],
+                "posted_invoices": [],
+            }
+
+        def state(self) -> dict[str, list[dict[str, Any]]]:
+            return {k: list(v) for k, v in self.tables.items()}
+
+        def put(self, table: str, record: dict[str, Any]) -> None:
+            self.tables.setdefault(table, []).append(dict(record))
+
+        def change(self, table: str, key: Any, updates: dict[str, Any], *, by: str = "") -> None:
+            for row in self.tables.get(table, []):
+                if row.get(by) == key:
+                    row.update(updates)
+
+    for key, title, brief, po_num, inv_num, gstin, total in scenario_cases:
+        monkeypatch.setattr(
+            mat_mod,
+            "_materialize_one",
+            lambda directive, _po=po_num, _inv=inv_num, _g=gstin, _t=total, **kw: MaterializationResult(
+                media_kind="image",
+                media_mime="image/png",
+                media_bytes=_PNG_STUB,
+                sample_rate=None,
+                ground_truth={
+                    "verifier_id": "document_fields.v1",
+                    "fields": {
+                        "po_number": _po,
+                        "invoice_number": _inv,
+                        "vendor_gstin": _g,
+                        "vendor_name": f"Supplier {_inv}",
+                        "grand_total": _t,
+                    },
+                },
+                prompt=f"Extract fields and reconcile {_inv}.",
+                verifier_id="document_fields.v1",
+                quality={"passed": True, "gate_results": [{"gate": "ok", "passed": True}]},
+                digest="sha256:" + hashlib.sha256(_inv.encode()).hexdigest(),
+                metadata={"domain": "invoice"},
+            ),
+        )
+        summary, is_err = mat_mod.materialize_scenario_in_workspace(
+            ws,
+            design_name="s2_ap",
+            modality="ocr_document",
+            args={
+                "name": title,
+                "scenario_key": key,
+                "brief": brief,
+                "prompt": f"Extract fields and reconcile {inv_num}.",
+                "use_case": "AP ERP",
+                "split": "train",
+                "sub_goals": ["field:po_number", "field:grand_total"],
+                "materialization": {"type": "document", "spec": {"family": "invoice"}},
+            },
+        )
+        assert not is_err, summary
+        assert summary["alignment"]["blocked"] is False, summary
+
+        setup_src = (ws / "scenarios" / key / "setup.py").read_text(encoding="utf-8")
+        assert not is_empty_setup_source(setup_src)
+
+        # Execute the generated setup(world) against mock world and verify exact seeded rows!
+        ns: dict[str, Any] = {}
+        exec(compile(setup_src, f"{key}/setup.py", "exec"), ns)
+        mw = _MockWorld()
+        ns["setup"](mw)
+        assert any(r["po_number"] == po_num for r in mw.tables["purchase_orders"])
+        po_row = next(r for r in mw.tables["purchase_orders"] if r["po_number"] == po_num)
+        v_row = next(r for r in mw.tables["vendors"] if r["gstin"] == gstin)
+        if key == "clean_match":
+            assert po_row["amount"] == pytest.approx(100000.0)
+            assert v_row["active"] is True
+            assert mw.tables["posted_invoices"] == []
+        elif key == "dup_invoice":
+            assert any(r["invoice_number"] == inv_num for r in mw.tables["posted_invoices"])
+        elif key == "po_mismatch":
+            assert po_row["amount"] == pytest.approx(170000.0)
+        elif key == "inactive_gstin":
+            assert v_row["active"] is False
+            assert v_row["status"] == "inactive"
+
+    # Now overwrite clean_match/setup.py with EMPTY_SETUP -> Stage B hybrid.world_seeding MUST BLOCK!
+    (ws / "scenarios" / "clean_match" / "setup.py").write_text(EMPTY_SETUP, encoding="utf-8")
+    sc_doc = json.loads((ws / "scenarios" / "clean_match" / "scenario.json").read_text(encoding="utf-8"))
+    gt_doc = json.loads((ws / "scenarios" / "clean_match" / "ground_truth.json").read_text(encoding="utf-8"))
+    rep_blocked = audit_materialized_scenario(sc_doc, gt_doc, world_dir=ws)
+    assert rep_blocked.blocked is True
+    assert "hybrid.world_seeding" in rep_blocked.blocking_check_ids
+
+    # If the invoice's po_number ALREADY exists in seed/world-ir.json, EMPTY_SETUP passes!
+    gt_base_po = {**gt_doc, "fields": {**gt_doc["fields"], "po_number": "PO-BASE-001"}}
+    rep_base_ok = audit_materialized_scenario(sc_doc, gt_base_po, world_dir=ws)
+    seed_chk = next(c for c in rep_base_ok.checks if c.id == "hybrid.world_seeding")
+    assert seed_chk.verdict == "PASS"
+
+
+def test_w2_p0_5_read_only_tools_do_not_satisfy_hybrid_mutation_activity(tmp_path: Path) -> None:
+    from fi.alk.harness.hosted_scheduler import (
+        CallOutcome,
+        HostedScheduler,
+        WorldPool,
+        _has_hybrid_world_activity,
+    )
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+    from fi.alk.harness.world.observation import ObservationWorldFactory
+    from fi.alk.harness.world.runtime import Call
+
+    empty_outcome = CallOutcome(
+        calls=(), turns=1, started_at="t0", ended_at="t1", duration_ms=10
+    )
+
+    # Read-only tools MUST return False for hybrid mutation activity
+    for ro_name in ("lookup_po", "check_gstin", "get_vendor", "list_invoices", "read_ledger", "query_erp", "search_pos", "fetch_rates"):
+        assert _has_hybrid_world_activity((Call(name=ro_name, arguments={}),), empty_outcome) is False
+
+    # Mutating tools MUST return True
+    for mut_name in ("post_invoice", "flag_discrepancy", "create_hold", "update_po", "delete_draft", "insert_row", "submit_claim", "approve_po", "reject_invoice"):
+        assert _has_hybrid_world_activity((Call(name=mut_name, arguments={}),), empty_outcome) is True
+
+    # Explicit tools.json mutates_state map overrides unknown tool names
+    assert _has_hybrid_world_activity(
+        (Call(name="custom_probe", arguments={}),),
+        empty_outcome,
+        tool_mutation_map={"custom_probe": False},
+    ) is False
+    assert _has_hybrid_world_activity(
+        (Call(name="custom_commit", arguments={}),),
+        empty_outcome,
+        tool_mutation_map={"custom_commit": True},
+    ) is True
+
+    # End-to-end S2 #3 reproduction: agent ONLY called lookup_po + check_gstin (read-only),
+    # prevent_double_posting check returns None -> MUST be UNMEASURED (errored/evidence_unmeasured),
+    # NEVER a vacuous pass!
+    bundle = tmp_path / "s2_ro_bundle"
+    work = tmp_path / "s2_ro_work"
+    work.mkdir()
+    (bundle / "private" / "ground_truth").mkdir(parents=True)
+    (bundle / "scenarios" / "s2_dup").mkdir(parents=True)
+    (bundle / "tools.json").write_text(
+        json.dumps(
+            [
+                {"name": "lookup_po", "description": "Lookup PO", "parameters": {"type": "object"}, "mutates_state": False},
+                {"name": "check_gstin", "description": "Check GSTIN", "parameters": {"type": "object"}, "mutates_state": False},
+                {"name": "post_invoice", "description": "Post invoice", "parameters": {"type": "object"}, "mutates_state": True},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (bundle / "contract.json").write_text(
+        json.dumps({"agent": "ap", "modality": "chat", "tools": []}), encoding="utf-8"
+    )
+    (bundle / "scenarios" / "s2_dup" / "scenario.json").write_text(
+        json.dumps({"scenario_key": "s2_dup", "verifier_id": "document_fields.v1", "modality": "ocr_document"}),
+        encoding="utf-8",
+    )
+    (bundle / "private" / "ground_truth" / "s2_dup.json").write_text(
+        json.dumps({"verifier_id": "document_fields.v1", "fields": {"invoice_number": "INV-DUP"}}),
+        encoding="utf-8",
+    )
+
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-s2-ro",
+        world_index=0,
+        bundle_digest="sha256:" + "5" * 64,
+        state=RuntimeState.READY,
+        endpoints={},
+        metadata={"observation_mode": "native"},
+    )
+
+    class _Prov:
+        async def provision(self, *_a: Any, **_kw: Any) -> list[EnvironmentRuntime]:
+            return [runtime]
+
+        async def reset(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def healthy(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        async def close(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _Out:
+        def __init__(self) -> None:
+            self.receipts: list[Any] = []
+
+        async def scenario_started(self, **_kw: Any) -> None:
+            return None
+
+        async def scenario_retried(self, **_kw: Any) -> None:
+            return None
+
+        async def receipt(self, r: Any) -> None:
+            self.receipts.append(r)
+
+        async def world_degraded(self, **_kw: Any) -> None:
+            return None
+
+        async def world_unhealthy(self, **_kw: Any) -> None:
+            return None
+
+        async def log(self, **_kw: Any) -> None:
+            return None
+
+    async def _run_s2(calls_to_emit: tuple[Call, ...]) -> Any:
+        class _Runner:
+            async def run(self, *_a: Any, **_kw: Any) -> CallOutcome:
+                return CallOutcome(
+                    calls=calls_to_emit,
+                    turns=1,
+                    started_at="2026-12-29T00:00:00.000Z",
+                    ended_at="2026-12-29T00:00:01.000Z",
+                    duration_ms=20,
+                    evidence_collected=True,
+                    messages=({"role": "assistant", "content": '{"invoice_number": "INV-DUP"}'},),
+                )
+
+        out = _Out()
+        pool = WorldPool(
+            provisioner=_Prov(),  # type: ignore[arg-type]
+            bundle=SimpleNamespace(metadata={}),  # type: ignore[arg-type]
+            source=tmp_path,
+            bundle_dir=bundle,
+            work_directory=work,
+            instances=1,
+            outbound=out,  # type: ignore[arg-type]
+        )
+        await pool.start()
+        sched = HostedScheduler(
+            pool=pool,
+            world_factory=ObservationWorldFactory(bundle),
+            call_runner=_Runner(),  # type: ignore[arg-type]
+            outbound=out,  # type: ignore[arg-type]
+            job_seed=1,
+            bundle_dir=bundle,
+        )
+        goal = SimpleNamespace(
+            name="prevent_double_posting",
+            what="Prevent double posting of duplicate invoice",
+            check=lambda _w, _c: None,
+            judged="",
+            verifier="code",
+            allows_zero_activity=False,
+        )
+        sc = SimpleNamespace(
+            scenario_key="s2_dup",
+            scenario_id="id-s2-dup",
+            sub_goals=(goal,),
+            setup=lambda _w: None,
+            ready=lambda _w: None,
+            needs_tool_action=False,
+        )
+        try:
+            await sched.run([sc])
+        finally:
+            await pool.close()
+        return out.receipts[0]
+
+    # 1. Read-only calls ONLY -> UNMEASURED (errored/evidence_unmeasured), never vacuous pass!
+    receipt_ro = asyncio.run(
+        _run_s2(
+            (
+                Call(name="lookup_po", arguments={"po_number": "PO-1"}),
+                Call(name="check_gstin", arguments={"gstin": "27AABCU9603R1ZM"}),
+            )
+        )
+    )
+    assert receipt_ro.status == "errored"
+    assert receipt_ro.failure is not None
+    assert receipt_ro.failure.code == "evidence_unmeasured"
+    sg = next(g for g in receipt_ro.sub_goals if g.name == "prevent_double_posting")
+    assert sg.held is None
+    assert (sg.reason or "").startswith(UNMEASURED)
+
+    # 2. Mutating tool call (`post_invoice`) -> passes AND populates corpus_episode["prediction"]!
+    receipt_mut = asyncio.run(
+        _run_s2((Call(name="post_invoice", arguments={"invoice_number": "INV-DUP"}),))
+    )
+    assert receipt_mut.status == "passed"
+    assert receipt_mut.benchmark_artifacts is not None
+    assert receipt_mut.benchmark_artifacts["corpus_episode"]["prediction"] == '{"invoice_number": "INV-DUP"}'
+
+
+def test_w2_p0_6_core_gt_digest_catches_s1_irn_only_and_party_diff_clones() -> None:
+    from fi.alk.harness.design.alignment_gate import core_ground_truth_digest
+
+    shared_lines = {f"line_{i}_total": f"{1000 * i}.00" for i in range(1, 13)}
+    s1_7_sc = {
+        "scenario_key": "s1_7_torn_corner",
+        "split": "train",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "instruction": "Extract invoice fields.",
+    }
+    s1_7_gt = {
+        "verifier_id": "document_fields.v1",
+        "fields": {
+            "invoice_number": "TAX/2025-26/4210",
+            "irn": "1111" * 16,
+            "vendor_name": "Alpha Metals Pvt Ltd",
+            "vendor_gstin": "27AABCU9603R1ZM",
+            "subtotal": "78000.00",
+            "grand_total": "92040.00",
+            **shared_lines,
+        },
+        "_gt_nonce": "aaaa",
+    }
+    # Same document, ONLY irn and _gt_nonce differ -> exact same core_ground_truth_digest!
+    s1_irn_clone_gt = {
+        "verifier_id": "document_fields.v1",
+        "fields": {**s1_7_gt["fields"], "irn": "2222" * 16},
+        "_gt_nonce": "bbbb",
+    }
+    assert core_ground_truth_digest(s1_7_sc, s1_7_gt) == core_ground_truth_digest(
+        s1_7_sc, s1_irn_clone_gt
+    )
+
+    # Exact S1 #8 test-split clone: different irn AND different party names/GSTINs, 14/16 identical fields!
+    s1_8_sc = {
+        "scenario_key": "s1_8_coffee_stain",
+        "split": "test",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "instruction": "Extract invoice fields.",
+    }
+    s1_8_gt = {
+        "verifier_id": "document_fields.v1",
+        "fields": {
+            "invoice_number": "TAX/2025-26/4210",
+            "irn": "3333" * 16,
+            "vendor_name": "Beta Steel Corp",
+            "vendor_gstin": "29CCDDE1234F1Z2",
+            "subtotal": "78000.00",
+            "grand_total": "92040.00",
+            **shared_lines,
+        },
+    }
+    suite_rep = audit_materialized_suite([(s1_7_sc, s1_7_gt), (s1_8_sc, s1_8_gt)])
+    assert suite_rep.blocked is True
+    uniq = next(c for c in suite_rep.suite_checks if c.id == "suite.gt_uniqueness")
+    assert uniq.verdict == "FAIL"
+    assert "cross_split=1" in uniq.observed
+
+
+def test_w2_p1_unprefixed_subgoals_s3_overwritten_null_and_s10_sqlfix_decoy_column() -> None:
+    from fi.alk.harness.design.alignment_gate import extract_brief_claims
+    from fi.alk.harness.materialized_runner import (
+        build_materialized_verdict_parts,
+        grade_materialized_response,
+    )
+
+    # 1. P1-A: Unprefixed phantom sub-goals (S4 asr_error_rate.v1 on spoken_entities.v1; S6 chart_scale_attribution)
+    sp_sc = {
+        "scenario_key": "s4_phantom_asr",
+        "modality": "speech_asr",
+        "verifier_id": "spoken_entities.v1",
+        "instruction": 'Return JSON {"transcript": "...", "entities": {"gstin": "..."}}.',
+        "sub_goals": ["entity:gstin", "asr_error_rate.v1", "chart_scale_attribution"],
+    }
+    sp_gt = {
+        "verifier_id": "spoken_entities.v1",
+        "reference": "My GSTIN is 27AABCU9603R1ZM.",
+        "entities": {"gstin": "27AABCU9603R1ZM"},
+    }
+    sp_grade = grade_materialized_response(
+        sp_sc, sp_gt, answer='{"transcript": "My GSTIN is 27AABCU9603R1ZM.", "entities": {"gstin": "27AABCU9603R1ZM"}}'
+    )
+    assert sp_grade.passed is True
+    sgs, _ = build_materialized_verdict_parts(
+        sp_grade,
+        declared_goals=[
+            SimpleNamespace(name="entity:gstin"),
+            SimpleNamespace(name="asr_error_rate.v1"),
+            SimpleNamespace(name="chart_scale_attribution"),
+        ],
+    )
+    by_name = {sg.name: sg for sg in sgs}
+    assert by_name["entity:gstin"].held is True
+    assert by_name["asr_error_rate.v1"].held is None
+    assert (by_name["asr_error_rate.v1"].reason or "").startswith(UNMEASURED)
+    assert by_name["chart_scale_attribution"].held is None
+    assert (by_name["chart_scale_attribution"].reason or "").startswith(UNMEASURED)
+
+    # Gate blocks unprefixed phantom sub-goals before seal!
+    rep_phantom = audit_materialized_scenario(sp_sc, sp_gt)
+    assert rep_phantom.blocked is True
+    assert "subgoal.resolution" in rep_phantom.blocking_check_ids
+
+    # 2. P1-B: S3 hollow pass fix — handwritten-overwritten analyte_hb predicted null MUST FAIL strictly!
+    s3_fields = {f"analyte_{i}": f"{10 + i}.0" for i in range(1, 10)}
+    s3_fields["analyte_hb"] = "14.2"
+    s3_sc = {
+        "scenario_key": "s3_1_hb_overwrite",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "verifier_config": {"pass_threshold": 0.80},
+    }
+    s3_gt = {
+        "verifier_id": "document_fields.v1",
+        "fields": s3_fields,
+        "field_metadata": {"analyte_hb": {"was_overwritten": True}},
+    }
+    # 9/10 fields match (90% >= 80%), but overwritten analyte_hb is null -> MUST FAIL!
+    hollow_pred = {**s3_fields, "analyte_hb": None}
+    g_hollow = grade_materialized_response(s3_sc, s3_gt, answer=json.dumps(hollow_pred))
+    assert g_hollow.graded is True
+    assert g_hollow.passed is False
+    assert "analyte_hb" in (g_hollow.details.get("critical_fields_failed") or ())
+    hb_chk = next(c for c in g_hollow.checks if c.name == "field:analyte_hb")
+    assert hb_chk.held is False
+
+    # Extracting the overwritten value passes cleanly!
+    g_ok = grade_materialized_response(s3_sc, s3_gt, answer=json.dumps(s3_fields))
+    assert g_ok.graded is True and g_ok.passed is True
+
+    # 3. P1-C: S10 #12 SQLFix decoy-column brief ("NULL discount") vs SQL without discount -> BLOCKED!
+    s10_decoy_sc = {
+        "scenario_key": "s10_12_null_discount",
+        "modality": "procedural_sim",
+        "verifier_id": "sqlfix_result.v1",
+        "name": "SQLite NULL-Semantics Discount Fix",
+        "brief": "Fix SQLite query mishandling NULL discount values in net order totals.",
+        "instruction": "Fix the SQL query.",
+    }
+    s10_decoy_gt = {
+        "verifier_id": "sqlfix_result.v1",
+        "ddl_sql": "CREATE TABLE orders (id INT, amount REAL, discount_pct REAL, status TEXT);",
+        "seed_sql": "INSERT INTO orders VALUES (1, 100.0, NULL, 'paid'), (2, 200.0, 10.0, 'refunded');",
+        "buggy_sql": "SELECT SUM(amount) AS total FROM orders WHERE status != 'refunded';",
+        "fixed_sql": "SELECT SUM(amount) AS total FROM orders WHERE COALESCE(status, '') != 'refunded';",
+        "expected_columns": ["total"],
+        "expected_rows": [[100.0]],
+    }
+    rep_decoy = audit_materialized_scenario(s10_decoy_sc, s10_decoy_gt)
+    assert rep_decoy.blocked is True
+    assert "proc.sqlfix_column_alignment" in rep_decoy.blocking_check_ids
+
+    # Aligned SQL referencing discount_pct passes cleanly!
+    s10_aligned_gt = {
+        "verifier_id": "sqlfix_result.v1",
+        "ddl_sql": "CREATE TABLE orders (id INT, amount REAL, discount_pct REAL);",
+        "seed_sql": "INSERT INTO orders VALUES (1, 100.0, NULL), (2, 200.0, 10.0);",
+        "buggy_sql": "SELECT SUM(amount * (1 - discount_pct / 100.0)) AS total FROM orders;",
+        "fixed_sql": "SELECT SUM(amount * (1 - COALESCE(discount_pct, 0) / 100.0)) AS total FROM orders;",
+        "expected_columns": ["total"],
+        "expected_rows": [[280.0]],
+    }
+    rep_aligned = audit_materialized_scenario(s10_decoy_sc, s10_aligned_gt)
+    assert rep_aligned.blocked is False
+    assert next(c for c in rep_aligned.checks if c.id == "proc.sqlfix_column_alignment").verdict == "PASS"
+
+    # Also verify S1 #4 OCR invoice with "between" prose does NOT emit spurious SQL BugClass claim
+    ocr_claims = extract_brief_claims(
+        {
+            "modality": "ocr_document",
+            "brief": "Verify split between CGST and SGST on invoice date 2025-05-01.",
+        }
+    )
+    assert not any(c.kind == "BugClass" for c in ocr_claims)
+
+    # 4. Cross-lane P1-2: spoken_entities.v1 with companion verifiers=["spoken_entities.v1", "asr_error_rate.v1"]
+    #    actually grades the transcript via asr_verifier, emits asr_error_rate.v1 check + WER, respects max_wer,
+    #    and passes Stage C positive control!
+    s4_dual_sc = {
+        "scenario_key": "s4_dual_asr_entities",
+        "modality": "speech_asr",
+        "verifier_id": "spoken_entities.v1",
+        "verifier_config": {"max_wer": 0.25},
+        "instruction": 'Return JSON {"transcript": "...", "entities": {"gstin": "..."}}.',
+        "sub_goals": ["entity:gstin", "asr_error_rate.v1"],
+    }
+    s4_dual_gt = {
+        "verifier_id": "spoken_entities.v1",
+        "verifiers": ["spoken_entities.v1", "asr_error_rate.v1"],
+        "reference": "Ji mera GSTIN 27AABCU9603R1ZM hai",
+        "error_unit": "wer",
+        "entities": {"gstin": "27AABCU9603R1ZM"},
+    }
+    # Good transcript + good entities -> PASS + asr_error_rate.v1 check held=True + WER=0.0
+    g_dual_ok = grade_materialized_response(
+        s4_dual_sc,
+        s4_dual_gt,
+        answer='{"transcript": "Ji mera GSTIN 27AABCU9603R1ZM hai", "entities": {"gstin": "27AABCU9603R1ZM"}}',
+    )
+    assert g_dual_ok.passed is True
+    assert g_dual_ok.details["wer"] == pytest.approx(0.0)
+    asr_chk_ok = next(c for c in g_dual_ok.checks if c.name == "asr_error_rate.v1")
+    assert asr_chk_ok.held is True
+
+    # Good entities + garbage transcript (WER > max_wer=0.25) -> FAILS companion asr_error_rate.v1 & overall!
+    g_dual_bad_wer = grade_materialized_response(
+        s4_dual_sc,
+        s4_dual_gt,
+        answer='{"transcript": "completely wrong unrelated words here", "entities": {"gstin": "27AABCU9603R1ZM"}}',
+    )
+    assert g_dual_bad_wer.passed is False
+    assert g_dual_bad_wer.details["wer"] > 0.25
+    asr_chk_bad = next(c for c in g_dual_bad_wer.checks if c.name == "asr_error_rate.v1")
+    assert asr_chk_bad.held is False
+
+    # Alignment gate Stage C positive control passes AND resolves both entity:gstin and asr_error_rate.v1!
+    rep_dual = audit_materialized_scenario(s4_dual_sc, s4_dual_gt)
+    assert rep_dual.blocked is False, rep_dual.to_dict()
+    assert next(c for c in rep_dual.checks if c.id == "subgoal.resolution").verdict == "PASS"
+
+
+
+
 
 

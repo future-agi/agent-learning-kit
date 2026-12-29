@@ -32,13 +32,19 @@ QAType = Literal[
     "legend_mapping",
     "dual_axis_readoff",
     "dual_axis_peak_bar",
+    "dual_axis_secondary_readoff",
     "waterfall_bridge",
+    "waterfall_bridge_step",
     "heatmap_cell",
+    "heatmap_cell_lookup",
     "outlier_identification",
     "event_value",
+    "timeseries_event_value",
     "red_kpi_minus_table",
     "footnote_restatement",
+    "table_footnote_restatement",
     "cross_panel_waterfall_table",
+    "regional_growth_spread",
     "table_extraction",
 ]
 
@@ -63,9 +69,37 @@ ALL_QA_TYPES: tuple[QAType, ...] = (
 ALL_DASHBOARD_QA_TYPES: tuple[QAType, ...] = (
     "red_kpi_minus_table",
     "dual_axis_peak_bar",
+    "dual_axis_secondary_readoff",
     "footnote_restatement",
+    "table_footnote_restatement",
     "cross_panel_waterfall_table",
+    "waterfall_bridge_step",
+    "heatmap_cell_lookup",
+    "timeseries_event_value",
+    "regional_growth_spread",
     "table_extraction",
+)
+
+_DEFAULT_NUMERIC_DASHBOARD_QA_POOL: tuple[QAType, ...] = (
+    "footnote_restatement",
+    "red_kpi_minus_table",
+    "dual_axis_peak_bar",
+    "cross_panel_waterfall_table",
+    "waterfall_bridge_step",
+    "dual_axis_secondary_readoff",
+    "heatmap_cell_lookup",
+    "regional_growth_spread",
+    "table_footnote_restatement",
+    "timeseries_event_value",
+)
+
+_GENERIC_DASHBOARD_TITLES: frozenset[str] = frozenset(
+    {
+        "executive revenue & operations intelligence",
+        "global commercial performance dashboard",
+        "enterprise saas financial & telemetry cockpit",
+        "quarterly margin, pipeline & cloud ops review",
+    }
 )
 
 _ALL_KNOWN_QA_TYPES: frozenset[str] = frozenset(ALL_QA_TYPES) | frozenset(ALL_DASHBOARD_QA_TYPES)
@@ -1253,16 +1287,238 @@ def generate_chart_qa(
 # ---------------------------------------------------------------------------
 
 
+def _extract_dashboard_brief_context(
+    dashboard: Any,
+    *,
+    brief: str | None = None,
+    spec: Any = None,
+) -> tuple[str, list[str] | None]:
+    """Collect scenario brief text and optional explicit question_types from ``brief``/``spec``."""
+    parts: list[str] = []
+    explicit_qtypes: list[str] | None = None
+
+    if isinstance(brief, str) and brief.strip():
+        parts.append(brief.strip())
+
+    if spec is not None:
+        if isinstance(spec, dict):
+            extra = spec.get("extra") if isinstance(spec.get("extra"), dict) else {}
+            for src in (spec, extra):
+                for key in ("question_types", "qa_types"):
+                    raw_qt = src.get(key)
+                    if (
+                        explicit_qtypes is None
+                        and isinstance(raw_qt, Sequence)
+                        and not isinstance(raw_qt, (str, bytes))
+                        and len(raw_qt) > 0
+                    ):
+                        explicit_qtypes = [str(x).strip() for x in raw_qt if str(x).strip()]
+                for tkey in ("brief", "prompt", "title", "scenario_name", "description"):
+                    val = src.get(tkey)
+                    if isinstance(val, str) and val.strip():
+                        parts.append(val.strip())
+        else:
+            extra = getattr(spec, "extra", None)
+            extra_d = extra if isinstance(extra, dict) else {}
+            for src_val in (
+                getattr(spec, "qa_types", None),
+                getattr(spec, "question_types", None),
+                extra_d.get("question_types"),
+                extra_d.get("qa_types"),
+            ):
+                if (
+                    explicit_qtypes is None
+                    and isinstance(src_val, Sequence)
+                    and not isinstance(src_val, (str, bytes))
+                    and len(src_val) > 0
+                ):
+                    explicit_qtypes = [str(x).strip() for x in src_val if str(x).strip()]
+            for attr in ("brief", "prompt", "title"):
+                val = getattr(spec, attr, None)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+            for tkey in ("brief", "prompt", "title", "scenario_name", "description"):
+                val = extra_d.get(tkey)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+
+    dash_title = str(getattr(dashboard, "title", "") or "").strip()
+    if dash_title and dash_title.casefold() not in _GENERIC_DASHBOARD_TITLES:
+        parts.append(dash_title)
+
+    return " ".join(parts).casefold(), explicit_qtypes
+
+
+def _select_dashboard_qa_order(
+    dashboard: Any,
+    *,
+    rng: random.Random,
+    brief: str | None = None,
+    spec: Any = None,
+) -> list[QAType]:
+    """Select diverse, brief-aligned dashboard QA templates deterministically."""
+    brief_low, explicit_qtypes = _extract_dashboard_brief_context(
+        dashboard, brief=brief, spec=spec
+    )
+    if explicit_qtypes:
+        unknown = [t for t in explicit_qtypes if t not in ALL_DASHBOARD_QA_TYPES]
+        if unknown:
+            raise ValueError(
+                f"Unknown QA type: {unknown[0]!r}; supported: {sorted(ALL_DASHBOARD_QA_TYPES)}"
+            )
+        return [t for t in explicit_qtypes]  # type: ignore[misc]
+
+    prioritized: list[QAType] = []
+
+    def _add(qtype: QAType) -> None:
+        if qtype not in prioritized:
+            prioritized.append(qtype)
+
+    if brief_low:
+        # Dual-axis / secondary scale attribution
+        if any(
+            kw in brief_low
+            for kw in (
+                "dual-axis",
+                "dual axis",
+                "secondary axis",
+                "secondary scale",
+                "scale attribution",
+                "right-axis",
+                "right axis",
+                "operating margin",
+                "margin trend",
+            )
+        ):
+            _add("dual_axis_peak_bar")
+            _add("dual_axis_secondary_readoff")
+
+        # Waterfall / EBITDA bridge / step delta
+        if any(
+            kw in brief_low
+            for kw in (
+                "waterfall",
+                "ebitda",
+                "bridge",
+                "step delta",
+                "net variance",
+                "net movement",
+            )
+        ):
+            _add("waterfall_bridge_step")
+            _add("cross_panel_waterfall_table")
+
+        # Heatmap / retention / cohort matrix
+        if any(
+            kw in brief_low
+            for kw in (
+                "heatmap",
+                "retention",
+                "cohort",
+                "color scale",
+                "color-scale",
+            )
+        ):
+            _add("heatmap_cell_lookup")
+
+        # Time-series / latency / release events / SLA
+        if any(
+            kw in brief_low
+            for kw in (
+                "timeseries",
+                "time-series",
+                "time series",
+                "latency",
+                "release event",
+                "event marker",
+                "annotated event",
+            )
+        ):
+            _add("timeseries_event_value")
+
+        # Footnotes / restatements / carve-outs / currency / rebates / provisions
+        if any(
+            kw in brief_low
+            for kw in (
+                "footnote",
+                "restat",
+                "carve-out",
+                "carveout",
+                "currency",
+                "override",
+                "provision",
+                "rebate",
+                "one-off",
+                "one-time",
+                "asterisk",
+            )
+        ):
+            if any(
+                kw in brief_low
+                for kw in ("emea", "rebate", "currency", "one-off", "one-time", "recurring", "table")
+            ):
+                _add("table_footnote_restatement")
+                _add("footnote_restatement")
+            else:
+                _add("footnote_restatement")
+                _add("table_footnote_restatement")
+
+        # Red KPI badge / negative KPI / ARR delta
+        if any(
+            kw in brief_low
+            for kw in (
+                "red kpi",
+                "red delta",
+                "red-badge",
+                "red badge",
+                "negative kpi",
+                "negative margin",
+                "arr delta",
+                "underperforming",
+            )
+        ):
+            _add("red_kpi_minus_table")
+
+        # Regional table / growth spread / dense matrix / pagination
+        if any(
+            kw in brief_low
+            for kw in (
+                "regional breakdown",
+                "regional table",
+                "regional matrix",
+                "regional growth",
+                "paginat",
+                "cell lookup",
+                "cell extraction",
+                "growth spread",
+                "table cell",
+                "cross-lookup",
+            )
+        ):
+            _add("regional_growth_spread")
+            _add("red_kpi_minus_table")
+
+    # Fill remaining slots from a seed-shuffled numeric pool so distinct seeds vary cleanly.
+    remaining: list[QAType] = [q for q in _DEFAULT_NUMERIC_DASHBOARD_QA_POOL if q not in prioritized]
+    rng.shuffle(remaining)
+    return [*prioritized, *remaining]
+
+
 def generate_dashboard_qa(
     dashboard: Any,
     *,
     seed: int = 42,
     qa_types: Sequence[str] | None = None,
     max_questions: int = 3,
+    brief: str | None = None,
+    spec: Any = None,
 ) -> list[ChartQA]:
     """Generate multi-hop cross-panel Q&A with explicit ``evidence_panels`` for a BI dashboard.
 
-    Raises ``ValueError`` on any unknown QA type.
+    When ``qa_types`` is omitted, selects brief-aligned and seed-diverse templates across all
+    6 dashboard panels (dual-axis, waterfall bridge, regional table, heatmap, annotated
+    time-series, KPI cards, and answer-changing footnotes) while remaining 100% deterministic
+    from ground-truth panel data. Raises ``ValueError`` on any unknown QA type.
     """
     rng = random.Random(int(seed))
     target = max(1, int(max_questions))
@@ -1275,12 +1531,7 @@ def generate_dashboard_qa(
             )
         ordered: list[QAType] = [t for t in qa_types]  # type: ignore[misc]
     else:
-        ordered = [
-            "footnote_restatement",
-            "red_kpi_minus_table",
-            "dual_axis_peak_bar",
-            "cross_panel_waterfall_table",
-        ]
+        ordered = _select_dashboard_qa_order(dashboard, rng=rng, brief=brief, spec=spec)
 
     panels_by_id = {p.panel_id: p for p in dashboard.panels}
     out: list[ChartQA] = []
@@ -1345,6 +1596,33 @@ def generate_dashboard_qa(
                         evidence_panels=ev_panels,
                     )
 
+        elif q_type == "dual_axis_secondary_readoff":
+            dual_p = panels_by_id.get("dual_axis_panel")
+            if dual_p is not None and dual_p.chart is not None:
+                base = make_dual_axis_readoff_qa(dual_p.chart, rng)
+                if base is not None:
+                    ev_panels = ("dual_axis_panel",)
+                    cat = str(base.metadata.get("category") or "")
+                    sec_ser = str(base.metadata.get("series") or dual_p.chart.series[1].name)
+                    sec_unit = dual_p.chart.secondary_unit or "%"
+                    qa = ChartQA(
+                        qa_type="dual_axis_secondary_readoff",
+                        prompt=(
+                            f"In the '{dual_p.title}' dual-axis panel of '{dashboard.title}', "
+                            f"reading strictly from the right-hand Y-axis ({sec_unit}), what is "
+                            f"the '{sec_ser}' value in {cat}? Return only the numeric value."
+                        ),
+                        reference=base.reference,
+                        kind="number",
+                        verifier_id="numeric_answer.v1",
+                        metadata={
+                            **base.metadata,
+                            "qa_type": "dual_axis_secondary_readoff",
+                            "evidence_panels": list(ev_panels),
+                        },
+                        evidence_panels=ev_panels,
+                    )
+
         elif q_type == "footnote_restatement":
             if dashboard.footnotes:
                 fn = dashboard.footnotes[0]
@@ -1362,6 +1640,37 @@ def generate_dashboard_qa(
                     verifier_id="numeric_answer.v1",
                     metadata={
                         "qa_type": "footnote_restatement",
+                        "evidence_panels": list(ev_panels),
+                        "footnote_marker": fn.marker,
+                        "raw_value": fn.raw_value,
+                        "adjustment_amount": fn.adjustment_amount,
+                        "restated_value": fn.restated_value,
+                        "footnote_flipped_answer": abs(fn.restated_value - fn.raw_value) > 1e-6,
+                        "unit": fn.unit,
+                        "abs_tol": 0.05,
+                        "rel_tol": 0.01,
+                    },
+                    evidence_panels=ev_panels,
+                )
+
+        elif q_type == "table_footnote_restatement":
+            if len(dashboard.footnotes) >= 2:
+                fn = dashboard.footnotes[1]
+                ev_panels = (fn.target_panel_id, "footnotes_panel")
+                q = (
+                    f"In '{dashboard.title}', applying footnote '{fn.marker}' at the bottom of "
+                    f"the dashboard to the Regional Financial Breakdown table, what is the "
+                    f"restated recurring {fn.target_metric} Revenue (in {fn.unit})? "
+                    "Return only the numeric value."
+                )
+                qa = ChartQA(
+                    qa_type="table_footnote_restatement",
+                    prompt=q,
+                    reference=_clean_number(fn.restated_value),
+                    kind="number",
+                    verifier_id="numeric_answer.v1",
+                    metadata={
+                        "qa_type": "table_footnote_restatement",
                         "evidence_panels": list(ev_panels),
                         "footnote_marker": fn.marker,
                         "raw_value": fn.raw_value,
@@ -1404,6 +1713,121 @@ def generate_dashboard_qa(
                     },
                     evidence_panels=ev_panels,
                 )
+
+        elif q_type == "waterfall_bridge_step":
+            wf_p = panels_by_id.get("waterfall_panel")
+            if wf_p is not None and wf_p.chart is not None:
+                base = make_waterfall_bridge_qa(wf_p.chart, rng)
+                if base is not None:
+                    ev_panels = ("waterfall_panel",)
+                    step_name = str(base.metadata.get("step_category") or "")
+                    unit_text = _unit_phrase(wf_p.chart.unit)
+                    qa = ChartQA(
+                        qa_type="waterfall_bridge_step",
+                        prompt=(
+                            f"In the '{wf_p.title}' waterfall panel of '{dashboard.title}', what "
+                            f"is the cumulative {wf_p.chart.y_label}{unit_text} immediately after "
+                            f"applying bridge step '{step_name}'? Return only the numeric value."
+                        ),
+                        reference=base.reference,
+                        kind="number",
+                        verifier_id="numeric_answer.v1",
+                        metadata={
+                            **base.metadata,
+                            "qa_type": "waterfall_bridge_step",
+                            "evidence_panels": list(ev_panels),
+                        },
+                        evidence_panels=ev_panels,
+                    )
+
+        elif q_type == "heatmap_cell_lookup":
+            hm_p = panels_by_id.get("heatmap_panel")
+            if hm_p is not None and hm_p.chart is not None:
+                base = make_heatmap_cell_qa(hm_p.chart, rng)
+                if base is not None:
+                    ev_panels = ("heatmap_panel",)
+                    row_name = str(base.metadata.get("row") or "")
+                    col_name = str(base.metadata.get("col") or "")
+                    unit_text = _unit_phrase(hm_p.chart.unit)
+                    qa = ChartQA(
+                        qa_type="heatmap_cell_lookup",
+                        prompt=(
+                            f"In the '{hm_p.title}' heatmap panel of '{dashboard.title}', what is "
+                            f"the {hm_p.chart.y_label}{unit_text} at row '{row_name}' and column "
+                            f"'{col_name}'? Return only the numeric value."
+                        ),
+                        reference=base.reference,
+                        kind="number",
+                        verifier_id="numeric_answer.v1",
+                        metadata={
+                            **base.metadata,
+                            "qa_type": "heatmap_cell_lookup",
+                            "evidence_panels": list(ev_panels),
+                        },
+                        evidence_panels=ev_panels,
+                    )
+
+        elif q_type == "timeseries_event_value":
+            ts_p = panels_by_id.get("timeseries_panel")
+            if ts_p is not None and ts_p.chart is not None:
+                base = make_event_value_qa(ts_p.chart, rng)
+                if base is not None:
+                    ev_panels = ("timeseries_panel",)
+                    ev_label = str(base.metadata.get("event_label") or "")
+                    unit_text = _unit_phrase(ts_p.chart.unit)
+                    qa = ChartQA(
+                        qa_type="timeseries_event_value",
+                        prompt=(
+                            f"In the '{ts_p.title}' panel of '{dashboard.title}', what is the "
+                            f"{ts_p.chart.y_label}{unit_text} at the annotated event '{ev_label}'? "
+                            "Return only the numeric value."
+                        ),
+                        reference=base.reference,
+                        kind="number",
+                        verifier_id="numeric_answer.v1",
+                        metadata={
+                            **base.metadata,
+                            "qa_type": "timeseries_event_value",
+                            "evidence_panels": list(ev_panels),
+                        },
+                        evidence_panels=ev_panels,
+                    )
+
+        elif q_type == "regional_growth_spread":
+            if len(dashboard.table_rows) >= 2:
+                rows_sorted = sorted(
+                    dashboard.table_rows,
+                    key=lambda r: float(r["Growth (%)"]),
+                )
+                lo_row = rows_sorted[0]
+                hi_row = rows_sorted[-1]
+                lo_reg = str(lo_row["Region"])
+                hi_reg = str(hi_row["Region"])
+                spread = round(float(hi_row["Growth (%)"]) - float(lo_row["Growth (%)"]), 2)
+                if lo_reg != hi_reg:
+                    ev_panels = ("table_panel",)
+                    q = (
+                        f"In the Regional Financial Breakdown table of '{dashboard.title}', "
+                        f"what is the spread in 'Growth (%)' between '{hi_reg}' and '{lo_reg}' "
+                        f"('{hi_reg}' minus '{lo_reg}')? Return only the numeric value."
+                    )
+                    qa = ChartQA(
+                        qa_type="regional_growth_spread",
+                        prompt=q,
+                        reference=_clean_number(spread),
+                        kind="number",
+                        verifier_id="numeric_answer.v1",
+                        metadata={
+                            "qa_type": "regional_growth_spread",
+                            "evidence_panels": list(ev_panels),
+                            "high_region": hi_reg,
+                            "low_region": lo_reg,
+                            "unit": "%",
+                            "abs_tol": 0.05,
+                            "rel_tol": 0.01,
+                        },
+                        evidence_panels=ev_panels,
+                    )
 
         elif q_type == "table_extraction":
             if dashboard.table_cells:

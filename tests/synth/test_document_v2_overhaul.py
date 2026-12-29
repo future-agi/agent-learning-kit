@@ -1406,3 +1406,288 @@ def test_r2_p1_3_table_cell_and_column_total_overrides_render_in_html() -> None:
     assert tmpl.data["rows"][0]["value_strs"][0] == "$1,234.56"
     assert tmpl.data["col_total_strs"][0] == "$9,876.54"
 
+
+# ---------------------------------------------------------------------------
+# Wave-2 Lane 2 Regression Tests (v14 Audit: P0-6 Seed Collision, S3 Panels,
+# Post-Override H/L Flag Recomputation, Torn-Corner Occlusion, S1 #9 Overwrite)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_6_retry_attempt_and_page_seeds_never_collide(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-6: Retry attempt seeds use domain-separated hashing so seed N retry never clones seed N+1."""
+    # 1. Pure mathematical collision-freedom across 1,000 sequential scenario seeds x 5 retries.
+    base_seeds = set(range(1000))
+    seen_retry_seeds: set[int] = set()
+    for s in range(1000):
+        assert factory._derive_attempt_seed(s, 0) == s
+        for attempt in range(1, 6):
+            derived = factory._derive_attempt_seed(s, attempt)
+            assert derived == factory._derive_attempt_seed(s, attempt)  # deterministic
+            assert derived not in base_seeds, f"retry ({s}, {attempt}) collided with base seed {derived}"
+            assert derived not in seen_retry_seeds, f"duplicate retry seed {derived} for ({s}, {attempt})"
+            seen_retry_seeds.add(derived)
+        p0 = factory._derive_page_seed(s, 0)
+        p1 = factory._derive_page_seed(s, 1)
+        p2 = factory._derive_page_seed(s, 2)
+        assert len({p0, p1, p2}) == 3
+        assert p1 != factory._derive_page_seed(s + 1, 1)
+
+    # 2. End-to-end: forced attempt=0 gate failure on seed=107 must NOT clone seed=108 attempt=0.
+    orig_gates = factory._run_document_gates_detailed
+    fail_once = {"triggered": False}
+
+    def _fail_first_call(*args: Any, **kwargs: Any) -> tuple[bool, list[dict[str, Any]]]:
+        if not fail_once["triggered"]:
+            fail_once["triggered"] = True
+            return False, [{"gate": "synthetic_retry_trigger", "passed": False, "reason": "forced_retry", "metrics": {}}]
+        return orig_gates(*args, **kwargs)
+
+    with render.ChromiumPagePool() as pool:
+        monkeypatch.setattr(factory, "_run_document_gates_detailed", _fail_first_call)
+        res_107 = factory.materialize_document(
+            {"family": "invoice", "perturb_profile": "clean", "max_retries": 2},
+            seed=107,
+            split="train",
+            renderer=pool,
+        )
+        monkeypatch.setattr(factory, "_run_document_gates_detailed", orig_gates)
+        res_108 = factory.materialize_document(
+            {"family": "invoice", "perturb_profile": "clean", "max_retries": 2},
+            seed=108,
+            split="test",
+            renderer=pool,
+        )
+
+    assert res_107.quality["passed"] is True
+    assert res_108.quality["passed"] is True
+    assert res_107.metadata["attempt"] == 1
+    assert res_108.metadata["attempt"] == 0
+    assert res_107.metadata["seed"] != res_108.metadata["seed"]
+    assert res_107.ground_truth["fields"]["invoice_number"] != res_108.ground_truth["fields"]["invoice_number"]
+    assert res_107.ground_truth["fields"]["grand_total"] != res_108.ground_truth["fields"]["grand_total"]
+
+
+def test_p1_s3_clinical_lab_panel_diversity_explicit_and_brief_driven() -> None:
+    """P1 (S3): Lab reports render authentic requested panels (Renal, Lipid, Thyroid, Vitamin, Coag, BMP, Urinalysis)."""
+    assert set(templates.CLINICAL_LAB_PANELS.keys()) >= {
+        "cbc",
+        "lft",
+        "kft",
+        "lipid",
+        "thyroid",
+        "vitamin",
+        "coagulation",
+        "metabolic",
+        "diabetes",
+        "inflammatory",
+        "urinalysis",
+    }
+    assert templates.resolve_lab_panels(panels=["renal", "thyroid"]) == ("kft", "thyroid")
+    assert templates.resolve_lab_panels(brief="Lipid Thyroid Verified Stamp Scan") == ("lipid", "thyroid")
+    assert templates.resolve_lab_panels(brief="Hepatic Renal Kalam Corrections") == ("kft", "lft")
+    assert templates.resolve_lab_panels(brief="Inflammatory Vitamins Torn Corner") == ("vitamin", "inflammatory")
+    assert templates.resolve_lab_panels(brief="Coagulation PT/INR & D-Dimer") == ("coagulation",)
+    assert templates.resolve_lab_panels(brief="Clean clinical pathology scan") == ()
+
+    panel_cases = (
+        ({"panels": ["renal"]}, {"analyte_creat", "analyte_urea", "analyte_egfr"}, "Kidney Function Test (KFT)"),
+        (
+            {"prompt": "Extract fields from this Lipid Thyroid Verified Stamp Scan report."},
+            {"analyte_tchol", "analyte_ldl", "analyte_tsh", "analyte_ft4"},
+            "Thyroid Function Panel",
+        ),
+        (
+            {"prompt": "Inflammatory Vitamins clinical pathology report."},
+            {"analyte_crp", "analyte_vitd", "analyte_vitb12", "analyte_ferr"},
+            "Iron & Vitamin Studies",
+        ),
+        (
+            {"panel_types": ["coagulation"]},
+            {"analyte_pt", "analyte_inr", "analyte_aptt", "analyte_ddimer"},
+            "Coagulation Profile",
+        ),
+        (
+            {"extra": {"panels": ["metabolic", "diabetes"]}},
+            {"analyte_fbs", "analyte_hba1c", "analyte_na", "analyte_k"},
+            "Basic Metabolic Panel (BMP)",
+        ),
+        (
+            {"brief": "Quantitative urinalysis with uACR."},
+            {"analyte_usg", "analyte_uph", "analyte_uacr"},
+            "Quantitative Urinalysis",
+        ),
+    )
+
+    with render.ChromiumPagePool() as pool:
+        for spec_extra, expected_keys, expected_panel_name in panel_cases:
+            res = factory.materialize_document(
+                {"family": "lab_report", "perturb_profile": "clean", **spec_extra},
+                seed=42,
+                split="train",
+                renderer=pool,
+            )
+            assert res.quality["passed"] is True, f"{spec_extra} failed: {res.quality}"
+            fields = res.ground_truth["fields"]
+            missing = expected_keys - set(fields.keys())
+            assert not missing, f"{spec_extra} missing {missing}; got {sorted(fields.keys())}"
+            assert expected_panel_name in (res.metadata.get("panels") or ()), res.metadata
+            # Every panel guarantees testable H/L abnormal flags.
+            flags = {k: v for k, v in fields.items() if k.startswith("analyte_") and k.endswith("_flag")}
+            assert "H" in flags.values() and "L" in flags.values(), f"missing H/L flags for {spec_extra}: {flags}"
+
+        # Unspecified default stays multi-panel (CBC + LFT).
+        res_default = factory.materialize_document(
+            {"family": "lab_report", "perturb_profile": "clean"},
+            seed=42,
+            split="train",
+            renderer=pool,
+        )
+        assert res_default.quality["passed"] is True
+        assert "Complete Blood Count (CBC)" in (res_default.metadata.get("panels") or ())
+        assert "Liver Function Test (LFT)" in (res_default.metadata.get("panels") or ())
+
+        # Multi-page clinical lab report honors explicit panels too.
+        res_mp = factory.materialize_document(
+            {
+                "family": "lab_report",
+                "template_variant": "lab_report_multipage_clinical",
+                "panels": ["kft", "lipid", "thyroid", "coagulation"],
+                "perturb_profile": "clean",
+            },
+            seed=43,
+            split="test",
+            renderer=pool,
+        )
+        assert res_mp.quality["passed"] is True, res_mp.quality
+        mp_keys = set(res_mp.ground_truth["fields"].keys())
+        assert {"analyte_creat", "analyte_tchol", "analyte_tsh", "analyte_inr"} <= mp_keys
+
+
+def test_p1_s3_post_overwrite_recomputes_analyte_hl_flags_and_marks_critical() -> None:
+    """P1 (S3): Handwritten pen overwrite on lab analytes recomputes H/L flags and marks field critical."""
+    with render.ChromiumPagePool() as pool:
+        # 1. Low (printed L) -> Normal: stale L flag MUST be removed from GT.
+        res_l_to_n = factory.materialize_document(
+            {
+                "family": "lab_report",
+                "perturb_profile": "clean",
+                "field_overrides": {"analyte_hb": "10.2"},  # ref 12.0 - 16.5 -> L
+                "mutations": [
+                    {"op": "handwritten_overwrite", "target_field": "analyte_hb", "corrected_text": "14.2"}
+                ],
+            },
+            seed=55,
+            split="train",
+            renderer=pool,
+        )
+        assert res_l_to_n.quality["passed"] is True, res_l_to_n.quality
+        assert res_l_to_n.ground_truth["fields"]["analyte_hb"] == "14.2"
+        assert "analyte_hb_flag" not in res_l_to_n.ground_truth["fields"]
+        assert res_l_to_n.ground_truth["field_metadata"]["analyte_hb_flag"]["removed_stale_flag"] is True
+        assert "analyte_hb" in res_l_to_n.ground_truth["verifier_config"]["critical_fields"]
+
+        # 2. Normal (no printed flag) -> High: H flag MUST be added to GT.
+        res_n_to_h = factory.materialize_document(
+            {
+                "family": "lab_report",
+                "perturb_profile": "clean",
+                "field_overrides": {"analyte_hb": "14.0"},
+                "mutations": [
+                    {"op": "handwritten_overwrite", "target_field": "analyte_hb", "corrected_text": "19.8"}
+                ],
+            },
+            seed=56,
+            split="train",
+            renderer=pool,
+        )
+        assert res_n_to_h.quality["passed"] is True, res_n_to_h.quality
+        assert res_n_to_h.ground_truth["fields"]["analyte_hb"] == "19.8"
+        assert res_n_to_h.ground_truth["fields"].get("analyte_hb_flag") == "H"
+
+        # 3. High (printed H) -> Low: flag MUST flip from H to L (on WBC).
+        res_h_to_l = factory.materialize_document(
+            {
+                "family": "lab_report",
+                "perturb_profile": "clean",
+                "field_overrides": {"analyte_wbc": "15.20"},  # ref 4.00 - 11.00 -> H
+                "mutations": [
+                    {"op": "handwritten_overwrite", "target_field": "analyte_wbc", "corrected_text": "2.40"}
+                ],
+            },
+            seed=57,
+            split="test",
+            renderer=pool,
+        )
+        assert res_h_to_l.quality["passed"] is True, res_h_to_l.quality
+        assert res_h_to_l.ground_truth["fields"]["analyte_wbc"] == "2.40"
+        assert res_h_to_l.ground_truth["fields"].get("analyte_wbc_flag") == "L"
+        assert "analyte_wbc" in res_h_to_l.ground_truth["verifier_config"]["critical_fields"]
+
+
+def test_p1_torn_corner_populates_occluded_fields_and_invoice_overwrite_coherence() -> None:
+    """P1 (S3 #5 / S1 #7 / S1 #9): torn_corner always populates occluded_fields; grand_total overwrite stays coherent."""
+    with render.ChromiumPagePool() as pool:
+        # 1. Lab report torn_corner across default + all 4 explicit corners always populates occluded_fields.
+        for corner in (None, "top_left", "top_right", "bottom_left", "bottom_right"):
+            op = {"op": "torn_corner"} if corner is None else {"op": "torn_corner", "corner": corner}
+            res_tc = factory.materialize_document(
+                {
+                    "family": "lab_report",
+                    "prompt": "Inflammatory Vitamins Torn Corner Occlusion clinical lab report.",
+                    "perturb_profile": "clean",
+                    "mutations": [op],
+                },
+                seed=77,
+                split="train",
+                renderer=pool,
+            )
+            assert res_tc.quality["passed"] is True, f"corner={corner} failed: {res_tc.quality}"
+            occ = res_tc.ground_truth["occluded_fields"]
+            assert len(occ) >= 1, f"corner={corner} left occluded_fields empty"
+            for ok in occ:
+                assert res_tc.ground_truth["fields"][ok] is None
+            assert res_tc.verifier_id == "document_fields_with_damage.v1"
+
+        # 2. Multi-page GST invoice torn corner populates occluded_fields with non-derivable fields.
+        res_mp_tc = factory.materialize_document(
+            {
+                "family": "invoice",
+                "template_variant": "invoice_gst_tally",
+                "perturb_profile": "clean",
+                "mutations": [{"op": "torn_corner", "corner": "top_right"}],
+            },
+            seed=107,
+            split="train",
+            renderer=pool,
+        )
+        assert res_mp_tc.quality["passed"] is True, res_mp_tc.quality
+        assert len(res_mp_tc.ground_truth["occluded_fields"]) >= 1
+        assert res_mp_tc.verifier_id == "document_fields_with_damage.v1"
+
+        # 3. S1 #9: handwritten_overwrite on grand_total scales invoice coherently & drops stale amount_in_words.
+        res_inv = factory.materialize_document(
+            {
+                "family": "invoice",
+                "template_variant": "invoice_gst_zoho",
+                "perturb_profile": "clean",
+                "mutations": [
+                    {"op": "handwritten_overwrite", "target_field": "grand_total", "corrected_text": "₹58,420.00"}
+                ],
+            },
+            seed=109,
+            split="train",
+            renderer=pool,
+        )
+        assert res_inv.quality["passed"] is True, res_inv.quality
+        inv_fields = res_inv.ground_truth["fields"]
+        tax_dec = factory._parse_gst_decimal(inv_fields["tax_amount"])
+        grand_dec = factory._parse_gst_decimal(inv_fields["grand_total"])
+        assert grand_dec == factory._parse_gst_decimal("58420.00")
+        assert tax_dec is not None and tax_dec < grand_dec
+        assert "amount_in_words" not in inv_fields
+        assert res_inv.ground_truth["field_metadata"]["amount_in_words"]["superseded_by_overwrite"] == "grand_total"
+        assert "grand_total" in res_inv.ground_truth["verifier_config"]["critical_fields"]
+
+

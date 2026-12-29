@@ -44,7 +44,7 @@ from .indic_numbers import (
     spell_id_for_speech,
 )
 from .normalize import normalize_utterance
-from .scripts import resolve_hard_content_category, resolve_speech_language
+from .scripts import is_crosstalk_alias, resolve_hard_content_category, resolve_speech_language
 from .tts_base import TtsBackend, TtsDiskCache
 from .tts_cloud import resolve_script_gated_lang, select_script_gated_voice
 
@@ -227,6 +227,45 @@ def _normalize_hard_categories(raw: str | Sequence[str] | None, *, seed: int) ->
     return tuple(resolved)
 
 
+def build_conflicting_crosstalk(
+    *,
+    entities: Mapping[str, Any] | None = None,
+    seed: int = 0,
+    language: str = "en-IN",
+) -> tuple[str, float]:
+    """Build deterministic conflicting-number background agent crosstalk text & target SNR (dB).
+
+    Ensures distractor OTP and settlement amount strictly differ from the foreground caller's
+    entities so the competing speaker acts as a true numeric interference trap.
+    """
+    _ = language
+    rng = random.Random(int(seed) ^ 0xC4057A1)
+    ent = entities if isinstance(entities, Mapping) else {}
+
+    raw_otp = "".join(ch for ch in str(ent.get("otp") or "") if ch.isdigit())
+    if len(raw_otp) >= 6:
+        fake_otp = f"{(int(raw_otp[:6]) + rng.randint(111_111, 555_555)) % 900_000 + 100_000}"
+    elif len(raw_otp) >= 4:
+        fake_otp = f"{(int(raw_otp[:4]) + rng.randint(113, 887)) % 9_000 + 1_000}"
+    else:
+        fake_otp = f"{rng.randint(1000, 9999)}"
+
+    raw_amt = "".join(ch for ch in str(ent.get("amount") or "") if ch.isdigit())
+    if raw_amt:
+        base_amt = max(50_000, int(raw_amt))
+        fake_amt = base_amt + rng.choice((65_000, 85_000, 125_000))
+    else:
+        fake_amt = rng.choice((215_000, 340_000, 565_000))
+
+    desk_num = rng.choice(("four", "seven", "nine", "twelve"))
+    crosstalk_text = (
+        f"Agent desk {desk_num} verifying OTP {spell_id_for_speech(fake_otp)} "
+        f"for {number_to_indian_english_words(fake_amt)} rupees."
+    )
+    crosstalk_snr_db = round(float(rng.uniform(10.0, 12.0)), 2)
+    return crosstalk_text, crosstalk_snr_db
+
+
 def generate_dialogue_script(
     *,
     domain: str = "banking_ivr",
@@ -257,7 +296,9 @@ def generate_dialogue_script(
     agent_lang = "en-IN" if use_hinglish else eff_language
     cats = _normalize_hard_categories(hard_content_category, seed=int(seed))
 
-    if "crosstalk_trap" in cats:
+    if "crosstalk_trap" in cats or (
+        isinstance(hard_content_category, str) and is_crosstalk_alias(hard_content_category)
+    ):
         include_crosstalk = True
     if "self_repair" in cats:
         include_repair = True
@@ -443,13 +484,11 @@ def generate_dialogue_script(
     crosstalk_text = ""
     crosstalk_snr_db: float | None = None
     if include_crosstalk:
-        fake_otp = f"{(int(final_otp) + 317) % 9000 + 1000}"
-        fake_amt = final_amt + 85_000
-        crosstalk_text = (
-            f"Agent desk seven verifying OTP {spell_id_for_speech(fake_otp)} "
-            f"for {number_to_indian_english_words(fake_amt)} rupees."
+        crosstalk_text, crosstalk_snr_db = build_conflicting_crosstalk(
+            entities=entities,
+            seed=int(seed),
+            language=eff_language,
         )
-        crosstalk_snr_db = round(float(rng.uniform(10.0, 12.0)), 2)
 
     return DialogueScript(
         domain=domain,
@@ -466,6 +505,100 @@ def generate_dialogue_script(
     )
 
 
+_TELEPHONY_CHANNELS: frozenset[str] = frozenset(
+    {
+        "telephony",
+        "telephony_8k",
+        "call_center",
+        "pstn",
+        "clean_telephony",
+        "voip_jitter",
+        "voip",
+        "agent_telephony",
+    }
+)
+
+_SOUNDSCAPE_LAYER_MAP: dict[str, str] = {
+    "street_traffic": "street_traffic",
+    "traffic": "street_traffic",
+    "noisy_street": "street_traffic",
+    "cafe_babble": "cafe_babble",
+    "call_center": "cafe_babble",
+    "babble": "cafe_babble",
+    "office_hum": "office_hum",
+    "office": "office_hum",
+    "mains_hum": "office_hum",
+    "car_interior": "car_interior",
+    "car_cabin": "car_interior",
+    "car": "car_interior",
+    "clean_telephony": "office_hum",
+    "voip_jitter": "office_hum",
+    "voip": "office_hum",
+}
+
+
+def _apply_voip_jitter_8k(
+    pcm_8k: np.ndarray,
+    *,
+    seed: int,
+    jitter_prob: float = 0.045,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Simulate deterministic VoIP jitter-buffer micro-retiming on 20 ms 8 kHz frames.
+
+    Randomly stretches or trims a small fraction of 20 ms frames by 5–10 ms using smooth
+    2 ms Hann crossfades (zero clicks/clipping), preserving total sample length.
+    """
+    arr = np.asarray(pcm_8k, dtype=np.float32).reshape(-1)
+    n = arr.size
+    frame_len = 160  # 20 ms @ 8 kHz
+    xfade = 16  # 2 ms crossfade
+    if n < frame_len * 4:
+        return arr, {"jitter_applied": True, "jitter_events": 0, "jitter_ms_p95": 0.0}
+
+    rng = np.random.default_rng(int(seed) ^ 0x7019)
+    fade_out = np.linspace(1.0, 0.0, xfade, dtype=np.float32)
+    fade_in = 1.0 - fade_out
+
+    chunks: list[np.ndarray] = []
+    jitter_deltas_ms: list[float] = []
+    pos = 0
+    while pos < n:
+        end = min(n, pos + frame_len)
+        frame = arr[pos:end]
+        pos = end
+        if frame.size == frame_len and rng.random() < float(jitter_prob):
+            delta = int(rng.integers(40, 81))  # 5–10 ms @ 8 kHz
+            if rng.random() < 0.5:
+                # Buffer underrun micro-stretch: smoothly repeat tail segment
+                tail = frame[-delta:].copy()
+                if tail.size >= xfade:
+                    tail[:xfade] = tail[:xfade] * fade_in + frame[-xfade:] * fade_out
+                chunks.append(np.concatenate((frame, tail)))
+            else:
+                # Buffer overrun micro-trim: drop `delta` samples from middle with crossfade
+                keep_left = max(xfade, (frame_len - delta) // 2)
+                keep_right = max(xfade, frame_len - delta - keep_left)
+                left = frame[:keep_left].copy()
+                right = frame[-keep_right:].copy()
+                blend = left[-xfade:] * fade_out + right[:xfade] * fade_in
+                chunks.append(np.concatenate((left[:-xfade], blend, right[xfade:])))
+            jitter_deltas_ms.append(1000.0 * float(delta) / 8000.0)
+        else:
+            chunks.append(frame)
+
+    out = np.concatenate(chunks) if chunks else arr
+    if out.size < n:
+        out = np.pad(out, (0, n - out.size))
+    elif out.size > n:
+        out = out[:n]
+    p95 = float(np.percentile(jitter_deltas_ms, 95)) if jitter_deltas_ms else 0.0
+    return out.astype(np.float32, copy=False), {
+        "jitter_applied": True,
+        "jitter_events": len(jitter_deltas_ms),
+        "jitter_ms_p95": round(p95, 2),
+    }
+
+
 def _apply_speaker_channel_clean(
     pcm: np.ndarray,
     *,
@@ -480,18 +613,21 @@ def _apply_speaker_channel_clean(
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Apply speaker-specific physical channel (speech + pre-codec env mutations -> G.711 codec)."""
     out = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    chan_key = str(channel or "telephony").strip().lower()
     telemetry: dict[str, Any] = {
-        "channel": channel,
+        "channel": chan_key,
         "rir_preset": rir_preset,
         "agc": bool(use_agc),
         "pre_codec_mutations": [],
         "realised_loss_rate": 0.0,
+        "jitter_applied": False,
+        "jitter_events": 0,
     }
     if out.size == 0:
         return out, telemetry
     cur_sr = int(sample_rate)
 
-    if channel in ("telephony", "telephony_8k", "call_center", "pstn"):
+    if chan_key in _TELEPHONY_CHANNELS:
         if rir_preset:
             out = _perturb.apply_room_rir(out, preset=rir_preset, sample_rate=cur_sr, seed=seed + 11)
         if pre_codec_mutations:
@@ -508,10 +644,13 @@ def _apply_speaker_channel_clean(
         out = _codec.butterworth_bandpass(out, sample_rate=cur_sr, low_hz=300.0, high_hz=3400.0, order=4)
         if use_agc:
             out = _codec.apply_agc(out, sample_rate=cur_sr, attack_ms=5.0, release_ms=300.0)
-        # 8 kHz G.711 μ-law roundtrip + quiet-line-capped (<= 3%) Gilbert-Elliott PLC
+        # 8 kHz G.711 μ-law roundtrip + optional VoIP jitter + quiet-line-capped (<= 3%) Gilbert-Elliott PLC
         pcm_8k = _codec.resample_pcm(out, cur_sr, 8000) if cur_sr != 8000 else out
         pcm_8k = _codec.g711_ulaw_roundtrip(pcm_8k)
-        eff_loss = max(0.0, float(loss_avg))
+        if chan_key in ("voip_jitter", "voip"):
+            pcm_8k, jitter_tel = _apply_voip_jitter_8k(pcm_8k, seed=seed + 43)
+            telemetry.update(jitter_tel)
+        eff_loss = 0.0 if chan_key == "clean_telephony" else max(0.0, float(loss_avg))
         loss_rec: dict[str, Any] | None = None
         if eff_loss > 0.0:
             def _realized_loss(rec: Mapping[str, Any] | None, default: float = 0.0) -> float:
@@ -641,8 +780,12 @@ def synthesize_dialogue(
         else None
     )
 
-    channels = dict(speaker_channels or {"caller": "telephony", "agent": "headset"})
-    rir_map = dict(speaker_rir_presets or {"caller": "call_center_hall", "agent": None})
+    channels = dict(speaker_channels or {"caller": "telephony", "agent": "telephony"})
+    rir_map = dict(
+        speaker_rir_presets
+        if speaker_rir_presets is not None
+        else {"caller": "call_center_hall", "agent": None}
+    )
     agc_set = {str(s) for s in agc_speakers}
 
     # Assign strictly distinct deterministic voices per speaker when turn.voice is omitted.
@@ -758,11 +901,26 @@ def synthesize_dialogue(
     # Step 3: Apply independent per-speaker channel chains BEFORE mixing
     processed_by_speaker: dict[str, np.ndarray] = {}
     channel_telemetry: dict[str, dict[str, Any]] = {}
+    effective_channels: dict[str, str] = {}
     pre_codec_applied: list[dict[str, Any]] = []
     for idx, spk in enumerate(speakers_ordered):
-        chan = channels.get(spk, "telephony" if spk == target_speaker else "headset")
-        rir_preset = rir_map.get(spk, "call_center_hall" if chan.startswith("telephony") else None)
+        chan = str(channels.get(spk, "telephony")).strip().lower()
+        effective_channels[spk] = chan
+        if spk in rir_map:
+            rir_preset = rir_map[spk]
+        elif spk == target_speaker and chan in _TELEPHONY_CHANNELS and chan != "clean_telephony":
+            rir_preset = "call_center_hall"
+        else:
+            rir_preset = None
         spk_pre_muts = pre_codec_mutations if spk == target_speaker else ()
+        if chan == "clean_telephony":
+            spk_loss_avg = 0.0
+        elif chan in ("voip_jitter", "voip"):
+            spk_loss_avg = 0.020 if spk == target_speaker else 0.008
+        elif spk == target_speaker:
+            spk_loss_avg = 0.015
+        else:
+            spk_loss_avg = 0.005
         proc, chan_tel = _apply_speaker_channel_clean(
             dry_by_speaker[spk].astype(np.float32),
             sample_rate=sr,
@@ -772,6 +930,7 @@ def synthesize_dialogue(
             seed=int(seed) + 503 * (idx + 1),
             pre_codec_mutations=spk_pre_muts,
             background_clips=background_clips,
+            loss_avg=spk_loss_avg,
         )
         processed_by_speaker[spk] = proc
         channel_telemetry[spk] = chan_tel
@@ -792,8 +951,8 @@ def synthesize_dialogue(
     # 300-3400 Hz bandpass + 8 kHz G.711 codec when target_speaker is on telephony (matching
     # acoustic.py & crosstalk_stem), calibrate it FIRST, then add crosstalk at its own SNR
     # without rescaling the combined stem afterwards (so crosstalk SNR stays exact).
-    target_chan = channels.get(target_speaker, "telephony")
-    target_is_telephony = target_chan in ("telephony", "telephony_8k", "call_center", "pstn")
+    target_chan = effective_channels.get(target_speaker, "telephony")
+    target_is_telephony = target_chan in _TELEPHONY_CHANNELS
 
     def _bandlimit_for_telephony(sig: np.ndarray, expected_len: int | None = None) -> np.ndarray:
         arr = np.asarray(sig, dtype=np.float32).reshape(-1)
@@ -810,11 +969,13 @@ def synthesize_dialogue(
                 arr = arr[:expected_len]
         return arr.astype(np.float32, copy=False)
 
+    soundscape_clean = str(soundscape or "cafe_babble").strip().lower().replace("-", "_")
+    soundscape_layer_kind = _SOUNDSCAPE_LAYER_MAP.get(soundscape_clean, soundscape_clean)
     soundscape_noise = np.zeros(total_samples, dtype=np.float64)
     if eff_expected_snr_db is not None:
         _, sc_noise = _perturb.apply_soundscape_layer(
             clean_target_stem,
-            kind=soundscape,
+            kind=soundscape_layer_kind,
             sample_rate=sr,
             snr_db=float(eff_expected_snr_db),
             background_clips=background_clips,
@@ -959,21 +1120,29 @@ def synthesize_dialogue(
     distinct_voice_ids = set(speaker_voice_cache.values())
     if ct_voice_used:
         distinct_voice_ids.add(ct_voice_used)
+    any_telephony_codec = any(t.get("codec") == "g711_ulaw" for t in channel_telemetry.values())
+    all_telephony_codec = bool(channel_telemetry) and all(
+        t.get("codec") == "g711_ulaw" for t in channel_telemetry.values()
+    )
+    voip_jitter_applied = any(bool(t.get("jitter_applied")) for t in channel_telemetry.values())
     meta: dict[str, Any] = {
-        "speaker_channels": channels,
+        "speaker_channels": effective_channels,
         "speaker_rir_presets": rir_map,
         "speaker_voices": dict(speaker_voice_cache),
         "speaker_languages": dict(speaker_lang_cache),
         "speaker_count": len(speakers_ordered),
         "distinct_voice_count": len(distinct_voice_ids),
         "crosstalk_voice_id": ct_voice_used,
+        "codec": "g711_ulaw" if any_telephony_codec else None,
+        "all_speakers_telephony": all_telephony_codec,
+        "voip_jitter_applied": voip_jitter_applied,
         "tts_backend": tts_backend.name,
         "tts_voice_id": target_voice_id,
         "tts_voice_ids": all_used_voice_ids,
         "tts_model_id": synth_meta.get("model_id", ""),
         "tts_language": synth_meta.get("language", target_eff_lang),
         "agc_speakers": sorted(agc_set),
-        "soundscape": soundscape,
+        "soundscape": soundscape_clean,
         "soundscape_telephony_bandlimited": bool(target_is_telephony and eff_expected_snr_db is not None),
         "expected_snr_db": eff_expected_snr_db,
         "measured_voiced_snr_db": round(measured_snr, 3),
@@ -1017,6 +1186,7 @@ __all__ = [
     "DialogueResult",
     "DialogueScript",
     "DialogueTurn",
+    "build_conflicting_crosstalk",
     "generate_dialogue_script",
     "parse_dialogue_turns",
     "synthesize_dialogue",

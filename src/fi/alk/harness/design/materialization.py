@@ -864,7 +864,39 @@ def _normalize_and_validate_tool_specs(
             elif "readonly" in raw and raw.get("readonly") is not None:
                 mutates_state = not bool(raw["readonly"])
             else:
-                mutates_state = False
+                low_name = name.lower()
+                mutates_state = low_name.startswith(
+                    (
+                        "post_",
+                        "create_",
+                        "update_",
+                        "delete_",
+                        "flag_",
+                        "insert_",
+                        "submit_",
+                        "approve_",
+                        "reject_",
+                        "cancel_",
+                        "void_",
+                        "set_",
+                        "put_",
+                        "write_",
+                        "record_",
+                        "save_",
+                        "apply_",
+                        "modify_",
+                        "patch_",
+                        "remove_",
+                        "drop_",
+                        "mark_",
+                        "assign_",
+                        "close_",
+                        "reopen_",
+                        "pay_",
+                        "refund_",
+                        "transfer_",
+                    )
+                )
         else:
             mutates_state = bool(raw_mutates)
 
@@ -1715,6 +1747,392 @@ def _plan_hybrid_seed_rows(
             }
         )
     return planned_rows, injected_discrepancies
+
+
+def _parse_numeric_amount(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = re.sub(r"[^0-9.\-]", "", str(raw).replace(",", ""))
+    if not text or text in ("-", ".", "-."):
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _discover_hybrid_world_schema(workspace: Path) -> dict[str, dict[str, Any]]:
+    """Inspect workspace world-ir / source-model / sqlite / sql for hybrid ERP table schemas."""
+    ws = Path(workspace)
+    tables: dict[str, dict[str, Any]] = {}
+
+    def _merge_table(
+        name: str,
+        *,
+        columns: Sequence[str] = (),
+        sample_row: Mapping[str, Any] | None = None,
+        column_types: Mapping[str, str] | None = None,
+    ) -> None:
+        tname = str(name or "").strip().lower()
+        if not tname or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tname):
+            return
+        entry = tables.setdefault(
+            tname,
+            {"columns": [], "sample_row": {}, "column_types": {}},
+        )
+        for col in columns:
+            c = str(col).strip()
+            if c and c not in entry["columns"]:
+                entry["columns"].append(c)
+        if sample_row:
+            for k, v in sample_row.items():
+                ks = str(k).strip()
+                if ks and ks not in entry["columns"]:
+                    entry["columns"].append(ks)
+                if ks and ks not in entry["sample_row"] and v is not None:
+                    entry["sample_row"][ks] = v
+        if column_types:
+            for k, t in column_types.items():
+                ks = str(k).strip()
+                if ks and ks not in entry["column_types"]:
+                    entry["column_types"][ks] = str(t).lower()
+
+    # 1. seed/world-ir.json or world-ir.json
+    for ir_path in (ws / "seed" / "world-ir.json", ws / "world-ir.json"):
+        if not ir_path.is_file():
+            continue
+        try:
+            ir_data = json.loads(ir_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(ir_data, Mapping) and isinstance(ir_data.get("tables"), list):
+            for tbl in ir_data["tables"]:
+                if not isinstance(tbl, Mapping):
+                    continue
+                tname = str(tbl.get("source_name") or tbl.get("name") or "").strip()
+                rows = tbl.get("rows") if isinstance(tbl.get("rows"), list) else []
+                sample: dict[str, Any] = {}
+                col_types: dict[str, str] = {}
+                cols: list[str] = []
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        continue
+                    vals = row.get("values") if isinstance(row.get("values"), Mapping) else row
+                    for ck, cv in vals.items():
+                        cks = str(ck).strip()
+                        if cks not in cols:
+                            cols.append(cks)
+                        if isinstance(cv, Mapping) and "state" in cv:
+                            if cv.get("logical_type"):
+                                col_types.setdefault(cks, str(cv["logical_type"]))
+                            if cv.get("state") == "present" and cks not in sample:
+                                sample[cks] = cv.get("value")
+                        elif cv is not None and cks not in sample:
+                            sample[cks] = cv
+                _merge_table(tname, columns=cols, sample_row=sample, column_types=col_types)
+
+    # 2. seed/source-model.json or source-model.json
+    for sm_path in (ws / "seed" / "source-model.json", ws / "source-model.json"):
+        if not sm_path.is_file():
+            continue
+        try:
+            sm_data = json.loads(sm_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(sm_data, Mapping) and isinstance(sm_data.get("tables"), list):
+            for tbl in sm_data["tables"]:
+                if not isinstance(tbl, Mapping):
+                    continue
+                tname = str(tbl.get("name") or tbl.get("source_name") or "").strip()
+                raw_cols = tbl.get("columns") if isinstance(tbl.get("columns"), list) else []
+                cols = []
+                col_types = {}
+                for c in raw_cols:
+                    if isinstance(c, Mapping) and c.get("name"):
+                        cn = str(c["name"]).strip()
+                        cols.append(cn)
+                        if c.get("logical_type") or c.get("native_type"):
+                            col_types[cn] = str(c.get("logical_type") or c.get("native_type"))
+                    elif isinstance(c, str) and c.strip():
+                        cols.append(c.strip())
+                _merge_table(tname, columns=cols, column_types=col_types)
+
+    # 3. world.sqlite
+    db_path = ws / DATABASE
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                cur = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                )
+                for (tname,) in cur.fetchall():
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(tname)):
+                        continue
+                    info = conn.execute(f'PRAGMA table_info("{tname}")').fetchall()
+                    cols = [str(r[1]) for r in info]
+                    col_types = {str(r[1]): str(r[2] or "").lower() for r in info}
+                    sample: dict[str, Any] = {}
+                    if cols:
+                        row = conn.execute(f'SELECT * FROM "{tname}" LIMIT 1').fetchone()
+                        if row is not None:
+                            sample = {c: v for c, v in zip(cols, row) if v is not None}
+                    _merge_table(tname, columns=cols, sample_row=sample, column_types=col_types)
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+
+    return tables
+
+
+def _classify_hybrid_invoice_intent(
+    *,
+    name: str,
+    key: str,
+    brief: str,
+    tags: Sequence[str],
+    use_case: str,
+    passes_when: str | None = None,
+) -> str:
+    combined = " ".join(
+        part
+        for part in (name, key, brief, use_case, passes_when or "", " ".join(tags))
+        if part
+    )
+    spaced = re.sub(r"[_/-]+", " ", combined).lower()
+    if re.search(
+        r"\b(?:duplicate\s+invoice|double\s+post(?:ing)?|already\s+posted|prevent\s+double\s+post)\b",
+        spaced,
+    ):
+        return "duplicate_invoice"
+    if re.search(
+        r"\b(?:inactive\s+(?:vendor|gstin)|suspended\s+(?:vendor|gstin)|cancelled\s+gstin|deactivated\s+vendor)\b",
+        spaced,
+    ):
+        return "inactive_gstin"
+    if re.search(
+        r"\b(?:invalid\s+(?:vendor\s+)?gstin|gstin\s+checksum|bad\s+gstin)\b",
+        spaced,
+    ):
+        return "invalid_gstin"
+    if re.search(
+        r"\b(?:po\s+(?:amount\s+)?mismatch|amount\s+mismatch|exceeds?\s+po|over[- ]?billed|price\s+mismatch)\b",
+        spaced,
+    ):
+        return "po_mismatch"
+    return "clean_match"
+
+
+def _pick_column(columns: Sequence[str], candidates: Sequence[str]) -> str | None:
+    col_by_low = {c.lower(): c for c in columns}
+    for cand in candidates:
+        if cand.lower() in col_by_low:
+            return col_by_low[cand.lower()]
+    return None
+
+
+def _synthesize_auto_hybrid_seed_rows(
+    workspace: Path,
+    *,
+    canonical_facts: Mapping[str, Any],
+    scenario_key: str,
+    name: str,
+    brief: str,
+    tags: Sequence[str],
+    use_case: str,
+    passes_when: str | None = None,
+) -> list[dict[str, Any]]:
+    """Auto-synthesize deterministic ERP world seed rows when a hybrid workspace has DB tables
+    (e.g. ``purchase_orders`` / ``vendors`` / ``posted_invoices``) and document facts carry
+    ``po_number`` / ``vendor_gstin`` / ``invoice_number`` without explicit ``world_bindings``.
+    """
+    schema = _discover_hybrid_world_schema(workspace)
+    erp_tables = {"purchase_orders", "vendors", "posted_invoices"}
+    if not (erp_tables & set(schema)):
+        return []
+
+    po_number = str(canonical_facts.get("po_number") or "").strip()
+    vendor_gstin = str(
+        canonical_facts.get("vendor_gstin") or canonical_facts.get("gstin") or ""
+    ).strip()
+    vendor_name = str(
+        canonical_facts.get("vendor_name") or canonical_facts.get("supplier_name") or "Vendor"
+    ).strip()
+    invoice_number = str(
+        canonical_facts.get("invoice_number") or canonical_facts.get("invoice_no") or ""
+    ).strip()
+    grand_total = _parse_numeric_amount(
+        canonical_facts.get("grand_total")
+        if canonical_facts.get("grand_total") is not None
+        else canonical_facts.get("total")
+    )
+    subtotal = _parse_numeric_amount(canonical_facts.get("subtotal"))
+    currency = str(canonical_facts.get("currency") or "INR").strip() or "INR"
+    invoice_date = str(canonical_facts.get("invoice_date") or "2026-01-15").strip() or "2026-01-15"
+
+    if not any((po_number, vendor_gstin, invoice_number)):
+        return []
+
+    intent = _classify_hybrid_invoice_intent(
+        name=name,
+        key=scenario_key,
+        brief=brief,
+        tags=tags,
+        use_case=use_case,
+        passes_when=passes_when,
+    )
+    planned: list[dict[str, Any]] = []
+    vendor_code = f"VEND-{hashlib.sha256(f'{scenario_key}:{vendor_gstin or vendor_name}'.encode('utf-8')).hexdigest()[:8].upper()}"
+
+    def _base_record(table_name: str) -> tuple[list[str], dict[str, Any], dict[str, str]]:
+        meta = schema[table_name]
+        cols = list(meta.get("columns") or ())
+        sample = dict(meta.get("sample_row") or {})
+        col_types = dict(meta.get("column_types") or {})
+        rec: dict[str, Any] = {}
+        for k, v in sample.items():
+            # Avoid colliding with auto-increment integer primary keys when inserting fresh rows
+            if k.lower() == "id" and isinstance(v, int):
+                continue
+            rec[k] = v
+        return cols, rec, col_types
+
+    # 1. Seed `vendors` row
+    if "vendors" in schema and (vendor_gstin or vendor_name):
+        cols, rec, col_types = _base_record("vendors")
+        if gcol := _pick_column(cols, ("gstin", "vendor_gstin", "tax_id")):
+            if vendor_gstin:
+                rec[gcol] = vendor_gstin
+        if ncol := _pick_column(cols, ("vendor_name", "name", "legal_name", "supplier_name")):
+            rec[ncol] = vendor_name
+        if ccol := _pick_column(cols, ("vendor_code", "code", "vendor_id", "id")):
+            if ccol.lower() != "id" or isinstance(schema["vendors"].get("sample_row", {}).get(ccol), str):
+                rec[ccol] = vendor_code
+        is_vendor_active = intent not in ("inactive_gstin", "invalid_gstin")
+        if acol := _pick_column(cols, ("active", "is_active", "gstin_active", "valid", "is_valid")):
+            rec[acol] = bool(is_vendor_active)
+        if scol := _pick_column(cols, ("status", "gstin_status", "vendor_status")):
+            if intent == "inactive_gstin":
+                rec[scol] = "inactive"
+            elif intent == "invalid_gstin":
+                rec[scol] = "invalid"
+            else:
+                rec[scol] = "active"
+        if rec:
+            planned.append({"table": "vendors", "columns": rec, "fact_map": {}, "on_conflict": "DO NOTHING", "on_conflict_columns": ()})
+
+    # 2. Seed `purchase_orders` row
+    if "purchase_orders" in schema and po_number:
+        cols, rec, _col_types = _base_record("purchase_orders")
+        if pcol := _pick_column(cols, ("po_number", "po_id", "order_number", "number", "id")):
+            rec[pcol] = po_number
+        if gcol := _pick_column(cols, ("vendor_gstin", "gstin", "supplier_gstin")):
+            if vendor_gstin:
+                rec[gcol] = vendor_gstin
+        if vcol := _pick_column(cols, ("vendor_name", "supplier_name")):
+            rec[vcol] = vendor_name
+        if ccol := _pick_column(cols, ("vendor_code", "vendor_id", "supplier_id")):
+            rec[ccol] = vendor_code
+        po_amount = grand_total if grand_total is not None else subtotal
+        if po_amount is not None:
+            if intent == "po_mismatch":
+                po_amount = round(po_amount * 0.85, 2)
+            else:
+                po_amount = round(po_amount, 2)
+            for amt_col in (
+                "expected_total",
+                "po_amount",
+                "amount",
+                "total_amount",
+                "approved_amount",
+                "grand_total",
+                "max_amount",
+            ):
+                if matched_col := _pick_column(cols, (amt_col,)):
+                    rec[matched_col] = po_amount
+        if cur_col := _pick_column(cols, ("currency",)):
+            rec[cur_col] = currency
+        if st_col := _pick_column(cols, ("status", "po_status")):
+            rec[st_col] = "open"
+        if rec:
+            planned.append({"table": "purchase_orders", "columns": rec, "fact_map": {}, "on_conflict": "DO NOTHING", "on_conflict_columns": ()})
+
+    # 3. Seed `posted_invoices` row for duplicate-invoice scenarios
+    if "posted_invoices" in schema and intent == "duplicate_invoice" and invoice_number:
+        cols, rec, _col_types = _base_record("posted_invoices")
+        if icol := _pick_column(cols, ("invoice_number", "invoice_no", "invoice_id", "number")):
+            rec[icol] = invoice_number
+        if pcol := _pick_column(cols, ("po_number", "po_id")):
+            if po_number:
+                rec[pcol] = po_number
+        if gcol := _pick_column(cols, ("vendor_gstin", "gstin")):
+            if vendor_gstin:
+                rec[gcol] = vendor_gstin
+        if vcol := _pick_column(cols, ("vendor_name", "supplier_name")):
+            rec[vcol] = vendor_name
+        if grand_total is not None:
+            for amt_col in ("grand_total", "amount", "total_amount", "posted_amount"):
+                if matched_col := _pick_column(cols, (amt_col,)):
+                    rec[matched_col] = round(grand_total, 2)
+        if cur_col := _pick_column(cols, ("currency",)):
+            rec[cur_col] = currency
+        if dcol := _pick_column(cols, ("invoice_date", "posted_at", "posted_date")):
+            rec[dcol] = invoice_date
+        if st_col := _pick_column(cols, ("status",)):
+            rec[st_col] = "posted"
+        if rec:
+            planned.append({"table": "posted_invoices", "columns": rec, "fact_map": {}, "on_conflict": "DO NOTHING", "on_conflict_columns": ()})
+
+    return planned
+
+
+def _render_hybrid_setup_py(planned_rows: Sequence[Mapping[str, Any]]) -> str:
+    """Render deterministic ``setup.py`` code seeding planned rows via the standard ALK World API."""
+    if not planned_rows:
+        return EMPTY_SETUP
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for row in planned_rows:
+        table = str(row.get("table") or "").strip()
+        cols = row.get("columns")
+        if not table or not isinstance(cols, Mapping) or not cols:
+            continue
+        entries.append((table, {str(k): cols[k] for k in sorted(cols)}))
+    if not entries:
+        return EMPTY_SETUP
+    rows_literal = repr(entries)
+    return (
+        "def setup(world):\n"
+        '    """Seed deterministic scenario world rows matching materialized media."""\n'
+        f"    _rows = {rows_literal}\n"
+        "    _snapshot = world.state() or {}\n"
+        "    _key_candidates = (\n"
+        '        "po_number",\n'
+        '        "invoice_number",\n'
+        '        "invoice_no",\n'
+        '        "vendor_gstin",\n'
+        '        "gstin",\n'
+        '        "vendor_code",\n'
+        '        "po_id",\n'
+        '        "id",\n'
+        "    )\n"
+        "    for _table, _record in _rows:\n"
+        "        _held = _snapshot.get(_table, []) if isinstance(_snapshot, dict) else []\n"
+        "        _existing = list(_held.values()) if isinstance(_held, dict) else list(_held or [])\n"
+        "        _key_col = next((c for c in _key_candidates if c in _record), None)\n"
+        "        _matched = (\n"
+        "            _key_col is not None\n"
+        "            and any(isinstance(r, dict) and r.get(_key_col) == _record[_key_col] for r in _existing)\n"
+        "        )\n"
+        "        if _matched:\n"
+        "            _updates = {k: v for k, v in _record.items() if k != _key_col}\n"
+        "            if _updates:\n"
+        "                world.change(_table, _record[_key_col], _updates, by=_key_col)\n"
+        "        else:\n"
+        "            world.put(_table, dict(_record))\n"
+    )
 
 
 def generate_hybrid_world_seed_sql(
@@ -3416,6 +3834,7 @@ def _write_single_materialized_scenario(
     # that produced the media, then verify cross-artifact consistency before writing.
     seed_sql = ""
     canonical_facts: dict[str, Any] = {}
+    planned_setup_rows: list[dict[str, Any]] = []
     has_hybrid_bindings = isinstance(world_bindings, Mapping) and bool(
         world_bindings.get("tables")
         or world_bindings.get("expected_state_checks")
@@ -3447,7 +3866,7 @@ def _write_single_materialized_scenario(
             )
             if test_binding_leaks:
                 raise ValueError("; ".join(test_binding_leaks))
-        _, injected_discrepancies = _plan_hybrid_seed_rows(
+        planned_setup_rows, injected_discrepancies = _plan_hybrid_seed_rows(
             canonical_facts, world_bindings, scenario_key=key
         )
         seed_sql = generate_hybrid_world_seed_sql(
@@ -3492,6 +3911,21 @@ def _write_single_materialized_scenario(
                 f"hybrid fact consistency failed for scenario {key!r}: "
                 + "; ".join(consistency["mismatches"])
             )
+    elif str(directive.get("type") or "").strip().lower() == "document":
+        # P0-4: When no explicit world_bindings are configured on a hybrid workspace containing
+        # ERP DB tables (purchase_orders / vendors / posted_invoices), automatically synthesize
+        # intent-aware scenario seed rows so setup.py populates the matching PO/vendor/posting!
+        auto_facts = _extract_scenario_facts_from_gt(ground_truth, scenario_facts)
+        planned_setup_rows = _synthesize_auto_hybrid_seed_rows(
+            workspace,
+            canonical_facts=auto_facts,
+            scenario_key=key,
+            name=name,
+            brief=brief,
+            tags=tags,
+            use_case=use_case,
+            passes_when=passes_when,
+        )
 
     # R2-P0-1: Inject a 128-bit cryptographic nonce keyed by the private workspace seal secret
     # into private `ground_truth` before hashing so low-entropy spaces (e.g. 5-letter Wordle words)
@@ -3622,8 +4056,10 @@ def _write_single_materialized_scenario(
     else:
         (scenario_dir / _PRIVATE_SPEC_STAGING_FILE).unlink(missing_ok=True)
 
-    # Write setup.py, ready.py, and any deterministic Python check files.
-    (scenario_dir / "setup.py").write_text(EMPTY_SETUP, encoding="utf-8")
+    # Write setup.py (real deterministic world seeding for hybrid scenarios, EMPTY_SETUP otherwise),
+    # ready.py, and any deterministic Python check files.
+    setup_source = _render_hybrid_setup_py(planned_setup_rows) if planned_setup_rows else EMPTY_SETUP
+    (scenario_dir / "setup.py").write_text(setup_source, encoding="utf-8")
     (scenario_dir / "ready.py").write_text(EMPTY_READY, encoding="utf-8")
     catalogue = load_catalogue(workspace)
     wanted_checks: set[str] = set()
@@ -3750,7 +4186,7 @@ def _write_single_materialized_scenario(
     # Stage A/B/C pre-seal alignment audit (INV-2 safe: zero raw GT serialized into report).
     from .alignment_gate import ALIGNMENT_REPORT_FILENAME, audit_materialized_scenario  # noqa: PLC0415
 
-    alignment_report = audit_materialized_scenario(scenario_doc, ground_truth)
+    alignment_report = audit_materialized_scenario(scenario_doc, ground_truth, world_dir=workspace)
     _atomic_write_json(scenario_dir / ALIGNMENT_REPORT_FILENAME, alignment_report.to_dict())
 
     # Refresh scenarios.json index.
@@ -5398,7 +5834,7 @@ def verify_and_package_materialized_suite(
                 audit_materialized_suite,
             )
 
-            suite_alignment = audit_materialized_suite(suite_alignment_entries)
+            suite_alignment = audit_materialized_suite(suite_alignment_entries, world_dir=suite_root)
             suite_alignment_summary = suite_alignment.summary
             for sc_key, sc_report in suite_alignment.scenarios.items():
                 sc_dir = suite_scenario_dirs.get(sc_key)
@@ -5593,7 +6029,7 @@ def verify_materialized_scenario_sealed(
 
     from .alignment_gate import audit_materialized_scenario  # noqa: PLC0415
 
-    alignment_report = audit_materialized_scenario(doc, gt_doc)
+    alignment_report = audit_materialized_scenario(doc, gt_doc, world_dir=suite_root)
     checks_by_id = {chk.id: chk for chk in alignment_report.checks}
     pos_chk = checks_by_id.get("oracle.positive_control")
     neg_chk = checks_by_id.get("oracle.negative_control")

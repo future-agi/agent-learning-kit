@@ -111,6 +111,349 @@ _VALID_GST_SLABS: frozenset[Decimal] = frozenset(
 )
 _NON_INR_CURRENCY_RE = re.compile(r"(?:[$€£¥]|\b(?:USD|EUR|GBP|JPY|AUD|CAD)\b)", re.IGNORECASE)
 _PLACEHOLDER_GST_ID_RE = re.compile(r"^(?:BUY|VEN|GST|TAX|IRN)-\d{3,6}$", re.IGNORECASE)
+_ANALYTE_REF_RANGE_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*-\s*(-?\d+(?:\.\d+)?)\s*$")
+_DERIVABLE_LINE_TOTAL_RE = re.compile(r"^(?:line|item)_\d+_total$")
+_TORN_CORNER_NAMES: tuple[str, ...] = ("top_left", "top_right", "bottom_left", "bottom_right")
+
+
+def _derive_attempt_seed(seed: int, attempt: int) -> int:
+    """Derive a deterministic, collision-free seed for retry ``attempt`` of ``seed``.
+
+    Keeps ``attempt == 0`` equal to ``int(seed)`` for first-try determinism and uses a
+    domain-separated blake2b hash for retries (``attempt > 0``) so retries on seed ``N``
+    can NEVER collide with ``attempt == 0`` of seed ``N + 1`` (P0-6).
+    """
+    base = int(seed)
+    att = int(attempt)
+    if att == 0:
+        return base
+    digest = hashlib.blake2b(
+        f"doc_attempt:{base}:{att}".encode("utf-8"),
+        digest_size=4,
+    ).digest()
+    derived = int.from_bytes(digest, "big")
+    if derived == base:
+        derived = (derived ^ 0x9E3779B9) & 0xFFFFFFFF
+    return derived
+
+
+def _derive_page_seed(attempt_seed: int, page_index: int) -> int:
+    """Derive a deterministic, collision-free per-page degradation seed."""
+    base = int(attempt_seed)
+    p_idx = int(page_index)
+    if p_idx == 0:
+        return (base ^ 0x9E3779B9) & 0xFFFFFFFF
+    digest = hashlib.blake2b(
+        f"doc_page:{base}:{p_idx}".encode("utf-8"),
+        digest_size=4,
+    ).digest()
+    return int.from_bytes(digest, "big")
+
+
+def _is_overwritten_field_meta(meta: Any) -> bool:
+    return isinstance(meta, Mapping) and (
+        str(meta.get("source") or "").lower() == "handwritten_overwrite"
+        or bool(meta.get("overwritten"))
+        or bool(meta.get("was_overwritten"))
+        or "original_value" in meta
+    )
+
+
+def _extract_grand_total_overwrite_hint(
+    mutation_dicts: Sequence[Mapping[str, Any]],
+    field_overrides: Mapping[str, Any] | None,
+) -> Decimal | None:
+    """Return explicit numeric target for a ``grand_total`` handwritten overwrite when safe to scale."""
+    ovr = field_overrides or {}
+    for k in ovr:
+        kn = str(k or "").strip().lower()
+        if kn in ("subtotal", "tax_amount", "grand_total", "total") or re.match(
+            r"^(?:line|item)_\d+_", kn
+        ):
+            return None
+    for op in mutation_dicts:
+        if str(op.get("op") or "").strip().lower() != "handwritten_overwrite":
+            continue
+        tf = str(op.get("target_field") or op.get("field") or "").strip().lower()
+        if tf != "grand_total":
+            continue
+        for val_key in ("corrected_text", "new_value", "corrected", "replacement", "text"):
+            raw_v = op.get(val_key)
+            if raw_v is not None and str(raw_v).strip():
+                dec = _parse_gst_decimal(raw_v)
+                if dec is not None and dec > Decimal("0"):
+                    return dec
+    return None
+
+
+def _reconcile_post_overwrite_lab_flags(
+    fields_gt: dict[str, Any],
+    field_types: dict[str, str],
+    field_metadata: dict[str, Any],
+    tmpl_spec: RenderedTemplateSpec | None,
+    *,
+    field_pages: dict[str, int] | None = None,
+) -> None:
+    """Recompute ``analyte_*_flag`` (H/L, or remove stale flag when normal) after handwritten overwrites."""
+    if tmpl_spec is None or tmpl_spec.family != "lab_report":
+        return
+    analytes = tmpl_spec.data.get("analytes")
+    if not isinstance(analytes, Sequence):
+        return
+    analyte_by_key: dict[str, Mapping[str, Any]] = {
+        str(a.get("gt_key") or "").strip(): a
+        for a in analytes
+        if isinstance(a, Mapping) and str(a.get("gt_key") or "").strip()
+    }
+    for fk, fmeta in list(field_metadata.items()):
+        if not _is_overwritten_field_meta(fmeta):
+            continue
+        analyte = analyte_by_key.get(fk)
+        if analyte is None:
+            continue
+        raw_val = fields_gt.get(fk)
+        if raw_val is None:
+            continue
+        num_val = _parse_gst_decimal(raw_val)
+        if num_val is None:
+            continue
+        m_ref = _ANALYTE_REF_RANGE_RE.fullmatch(str(analyte.get("reference_range") or ""))
+        if not m_ref:
+            continue
+        lo_v = Decimal(m_ref.group(1))
+        hi_v = Decimal(m_ref.group(2))
+        if num_val > hi_v:
+            new_flag = "H"
+        elif num_val < lo_v:
+            new_flag = "L"
+        else:
+            new_flag = "N"
+        flag_key = str(analyte.get("flag_gt_key") or f"{fk}_flag")
+        old_flag = str(fields_gt.get(flag_key) or analyte.get("flag") or "N")
+        if new_flag in ("H", "L"):
+            fields_gt[flag_key] = new_flag
+            field_types[flag_key] = "string"
+            if field_pages is not None and fk in field_pages:
+                field_pages[flag_key] = field_pages[fk]
+            if old_flag != new_flag:
+                field_metadata[flag_key] = {
+                    "recomputed_from_overwrite": True,
+                    "source_field": fk,
+                    "previous_flag": old_flag,
+                    "recomputed_flag": new_flag,
+                }
+        else:
+            had_flag = flag_key in fields_gt
+            fields_gt.pop(flag_key, None)
+            field_types.pop(flag_key, None)
+            if field_pages is not None:
+                field_pages.pop(flag_key, None)
+            if had_flag or old_flag in ("H", "L"):
+                field_metadata[flag_key] = {
+                    "recomputed_from_overwrite": True,
+                    "source_field": fk,
+                    "previous_flag": old_flag,
+                    "recomputed_flag": "N",
+                    "removed_stale_flag": True,
+                }
+
+
+def _reconcile_post_overwrite_invoice_words(
+    fields_gt: dict[str, Any],
+    field_types: dict[str, str],
+    field_metadata: dict[str, Any],
+    *,
+    field_pages: dict[str, int] | None = None,
+) -> None:
+    """Drop stale printed ``amount_in_words`` from GT when ``grand_total`` was overwritten in pen."""
+    if not _is_overwritten_field_meta(field_metadata.get("grand_total")):
+        return
+    if "amount_in_words" not in fields_gt:
+        return
+    if _is_overwritten_field_meta(field_metadata.get("amount_in_words")):
+        return
+    printed_words = fields_gt.pop("amount_in_words")
+    field_types.pop("amount_in_words", None)
+    if field_pages is not None:
+        field_pages.pop("amount_in_words", None)
+    field_metadata["amount_in_words"] = {
+        "superseded_by_overwrite": "grand_total",
+        "printed_value": printed_words,
+    }
+
+
+def _corner_coords(corner: str, width: float, height: float) -> tuple[float, float]:
+    if corner == "top_left":
+        return (0.0, 0.0)
+    if corner == "top_right":
+        return (width, 0.0)
+    if corner == "bottom_left":
+        return (0.0, height)
+    return (width, height)
+
+
+def _pick_torn_corner_field_and_corner(
+    page_rendered: RenderedDocument,
+    *,
+    requested_corner: str | None = None,
+    all_page_field_counts: Mapping[str, int] | None = None,
+) -> tuple[str | None, str | None]:
+    """Select the closest reachable non-derivable field (and corner) for ``torn_corner``."""
+    w = max(1.0, float(page_rendered.image_width))
+    h = max(1.0, float(page_rendered.image_height))
+    field_els = [
+        el
+        for el in page_rendered.gt_elements
+        if el.role == "field"
+        and not _DERIVABLE_LINE_TOTAL_RE.fullmatch(el.key)
+        and not el.key.endswith("_flag")
+    ]
+    if not field_els:
+        field_els = [el for el in page_rendered.gt_elements if el.role == "field"]
+    if not field_els:
+        return None, None
+
+    # Prefer fields unique to this page on multi-page packets so occlusion is not rescued by page 2.
+    if all_page_field_counts:
+        unique_els = [el for el in field_els if int(all_page_field_counts.get(el.key, 1)) == 1]
+        if unique_els:
+            field_els = unique_els
+
+    def _dist_and_reachable(el: Any, corner_name: str) -> tuple[bool, float]:
+        kx, ky = _corner_coords(corner_name, w, h)
+        bx0, by0, bx1, by1 = (float(v) for v in el.bbox)
+        cx = 0.5 * (bx0 + bx1)
+        cy = 0.5 * (by0 + by1)
+        nx = abs(cx - kx) / w
+        ny = abs(cy - ky) / h
+        # torn_corner caps legs at 40% of W/H; centroid inside u+v < 1 requires nx/0.4 + ny/0.4 < 1.
+        reachable = nx <= 0.36 and ny <= 0.36 and (nx + ny) <= 0.38
+        return reachable, (nx * nx + ny * ny)
+
+    norm_req = str(requested_corner or "").strip().lower()
+    if norm_req in _TORN_CORNER_NAMES:
+        scored = [(_dist_and_reachable(el, norm_req), el) for el in field_els]
+        reachable_cands = [(d, el) for (ok, d), el in scored if ok]
+        if reachable_cands:
+            reachable_cands.sort(key=lambda item: item[0])
+            return reachable_cands[0][1].key, norm_req
+
+    # Fall back to whichever corner has the closest reachable non-derivable field.
+    best_reach: tuple[float, str, str] | None = None
+    best_any: tuple[float, str, str] | None = None
+    for corner_name in _TORN_CORNER_NAMES:
+        for el in field_els:
+            ok, dist_sq = _dist_and_reachable(el, corner_name)
+            if ok and (best_reach is None or dist_sq < best_reach[0]):
+                best_reach = (dist_sq, el.key, corner_name)
+            if best_any is None or dist_sq < best_any[0]:
+                best_any = (dist_sq, el.key, corner_name)
+    if best_reach is not None:
+        return best_reach[1], best_reach[2]
+    if best_any is not None:
+        return best_any[1], best_any[2]
+    return None, None
+
+
+def _anchor_torn_corner_ops(
+    ops: Sequence[dict[str, Any]],
+    *,
+    page_rendered: RenderedDocument,
+    all_page_field_counts: Mapping[str, int] | None = None,
+    force_retarget: bool = False,
+) -> list[dict[str, Any]]:
+    """Anchor untargeted ``torn_corner`` ops to a reachable corner field so occlusion is real."""
+    anchored: list[dict[str, Any]] = []
+    for raw_op in ops:
+        op = dict(raw_op)
+        if str(op.get("op") or "").strip().lower() == "torn_corner":
+            raw_sev = next(
+                (op.get(k) for k in ("severity", "fraction", "size", "ratio") if op.get(k) is not None),
+                None,
+            )
+            is_zero_sev = False
+            if raw_sev is not None:
+                try:
+                    is_zero_sev = float(raw_sev) <= 0.0
+                except (TypeError, ValueError):
+                    is_zero_sev = False
+            has_target = bool(str(op.get("target_field") or op.get("field") or "").strip())
+            if not is_zero_sev and (force_retarget or not has_target):
+                req_corner = None if force_retarget else op.get("corner")
+                picked_field, picked_corner = _pick_torn_corner_field_and_corner(
+                    page_rendered,
+                    requested_corner=str(req_corner) if req_corner is not None else None,
+                    all_page_field_counts=all_page_field_counts,
+                )
+                if picked_field:
+                    op["target_field"] = picked_field
+                    op.pop("field", None)
+                    if picked_corner:
+                        op["corner"] = picked_corner
+                    if force_retarget:
+                        for sk in ("severity", "fraction", "size", "ratio"):
+                            if sk in op and op[sk] is not None:
+                                try:
+                                    if float(op[sk]) < 0.25:
+                                        op[sk] = 0.30
+                                except (TypeError, ValueError):
+                                    pass
+        anchored.append(op)
+    return anchored
+
+
+def _has_active_torn_corner(ops: Sequence[Mapping[str, Any]]) -> bool:
+    for op in ops:
+        if str(op.get("op") or "").strip().lower() != "torn_corner":
+            continue
+        raw_sev = next(
+            (op.get(k) for k in ("severity", "fraction", "size", "ratio") if op.get(k) is not None),
+            None,
+        )
+        if raw_sev is not None:
+            try:
+                if float(raw_sev) <= 0.0:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        return True
+    return False
+
+
+def _reconcile_torn_corner_occlusions(
+    degraded: DegradedDocument,
+    fields_gt: dict[str, Any],
+    occluded_fields: list[str],
+    field_types: dict[str, str],
+    rendered: RenderedDocument,
+    *,
+    surviving_anywhere: set[str] | frozenset[str] | None = None,
+) -> None:
+    """Ensure fields overlapped by ``torn_corner`` / ``black_redaction`` are marked occluded."""
+    destructive_targets = {
+        str(rec.get("target_field") or "").strip()
+        for rec in degraded.damage_records
+        if str(rec.get("op") or "").strip().lower() in ("torn_corner", "black_redaction")
+        and str(rec.get("target_field") or "").strip()
+    }
+    has_destructive = any(
+        str(rec.get("op") or "").strip().lower() in ("torn_corner", "black_redaction")
+        for rec in degraded.damage_records
+    )
+    if not has_destructive:
+        return
+    survived_other_page = surviving_anywhere or frozenset()
+    for fk in list(fields_gt.keys()):
+        if fk in occluded_fields or fields_gt.get(fk) is None or fk in survived_other_page:
+            continue
+        occ_frac = float(degraded.occlusion_fractions.get(fk, 0.0))
+        if occ_frac >= 0.15 or (fk in destructive_targets and occ_frac > 0.0):
+            occluded_fields.append(fk)
+            fields_gt[fk] = None
+            if fk not in field_types:
+                orig_el = next((el for el in rendered.gt_elements if el.key == fk), None)
+                if orig_el is not None:
+                    field_types[fk] = orig_el.field_type
 
 
 def _parse_gst_decimal(raw: Any) -> Decimal | None:
@@ -518,6 +861,13 @@ def _build_rows_for_document(
     for tf in task_families:
         if tf == "fields":
             fields, field_types = extract_fields_from_gt(degraded.surviving_elements)
+            if degraded.field_metadata:
+                _reconcile_post_overwrite_lab_flags(
+                    fields,
+                    field_types,
+                    dict(degraded.field_metadata),
+                    template_spec,
+                )
             if not fields:
                 continue
             key_list = ", ".join(sorted(fields.keys()))
@@ -667,6 +1017,9 @@ def generate_document_rows(spec: SynthSpec) -> tuple[list[SynthRow], QualityStat
     perturb_params = spec.extra.get("perturb_params")
     font_paths = tuple(str(p) for p in (spec.extra.get("font_paths") or ()))
     katex_dir = spec.extra.get("katex_dir")
+    lab_panels = spec.extra.get("panels")
+    lab_panel_types = spec.extra.get("panel_types")
+    lab_brief = spec.extra.get("brief") or spec.domain
     max_retries = int(spec.extra.get("max_retries", 3))
     deadline_seconds = float(spec.extra.get("render_deadline_seconds", 60.0))
     max_destroyed_fraction = float(
@@ -694,13 +1047,16 @@ def generate_document_rows(spec: SynthSpec) -> tuple[list[SynthRow], QualityStat
         base_seed = spec.task_seed(idx)
 
         def _generate_one(
-            attempt_seed: int,
+            raw_attempt_seed: int,
             *,
             _family: str = doc_family,
             _split: str = split,
             _lang: str = lang,
             _profile: str = doc_profile,
+            _base_seed: int = base_seed,
         ) -> tuple[RenderedTemplateSpec, RenderedDocument, DegradedDocument] | _CandidateRenderFailure:
+            attempt_idx = max(0, int(raw_attempt_seed) - int(_base_seed))
+            attempt_seed = _derive_attempt_seed(_base_seed, attempt_idx)
             diff_rng = random.Random(attempt_seed ^ 0x5A5A5A5A)
             doc_diff = (
                 spec.difficulty
@@ -716,6 +1072,9 @@ def generate_document_rows(spec: SynthSpec) -> tuple[list[SynthRow], QualityStat
                 field_schema=spec.field_schema,
                 katex_dir=katex_dir,
                 font_paths=font_paths,
+                panels=lab_panels if _family == "lab_report" else None,
+                panel_types=lab_panel_types if _family == "lab_report" else None,
+                brief=str(lab_brief) if _family == "lab_report" and lab_brief else None,
             )
             try:
                 rendered = render_document_html(
@@ -930,9 +1289,42 @@ def _prepare_multipage_mutations(
         "closing_balance",
         "invoice_number",
     )
+    field_page_counts: dict[str, int] = {}
+    for pg in rendered_pages:
+        seen_on_page = {el.key for el in pg.gt_elements if el.role == "field"}
+        for k in seen_on_page:
+            field_page_counts[k] = field_page_counts.get(k, 0) + 1
+
     for idx, raw_op in enumerate(mutation_dicts):
         op = dict(raw_op)
         op_name = str(op.get("op") or "").strip().lower()
+        if (
+            op_name == "torn_corner"
+            and op.get("page_index") is None
+            and op.get("page_number") is None
+            and not str(op.get("target_field") or op.get("field") or "").strip()
+            and rendered_pages
+        ):
+            raw_sev = next(
+                (op.get(k) for k in ("severity", "fraction", "size", "ratio") if op.get(k) is not None),
+                None,
+            )
+            zero_sev = False
+            if raw_sev is not None:
+                try:
+                    zero_sev = float(raw_sev) <= 0.0
+                except (TypeError, ValueError):
+                    zero_sev = False
+            if not zero_sev:
+                picked_field, picked_corner = _pick_torn_corner_field_and_corner(
+                    rendered_pages[0],
+                    requested_corner=str(op.get("corner")) if op.get("corner") is not None else None,
+                    all_page_field_counts=field_page_counts,
+                )
+                if picked_field:
+                    op["target_field"] = picked_field
+                    if picked_corner:
+                        op["corner"] = picked_corner
         if (
             op_name == "handwritten_overwrite"
             and op.get("page_index") is None
@@ -1149,8 +1541,17 @@ def _run_document_gates_detailed(
             and (template_spec is None or template_spec.family != "latex_sheet")
         )
     )
+    dropped_key_set = set(degraded.dropped_keys)
+    has_dropped_layout_block = any(
+        el.role != "field" and el.key in dropped_key_set for el in rendered.gt_elements
+    )
     enforce_text_consistency = bool(
-        is_v2_photo or (not is_custom_html and rendered_text_covers_fields)
+        (is_v2_photo or (not is_custom_html and rendered_text_covers_fields))
+        and not (
+            task_family != "page_ocr"
+            and has_dropped_layout_block
+            and degraded.occluded_fields
+        )
     )
     critic_reasons = critique_document(
         degraded.png_bytes,
@@ -1201,11 +1602,28 @@ def materialize_document(
     Supports both built-in families (8 templates + ``field_overrides`` + ``field_schema`` +
     ``language`` + ``template_variant``) and arbitrary ``custom_html`` with ``data-gt`` elements.
     """
-    parsed = (
-        spec
-        if isinstance(spec, DocumentMaterializationSpec)
-        else DocumentMaterializationSpec.model_validate(spec)
-    )
+    raw_panels: Any = None
+    raw_panel_types: Any = None
+    raw_brief: str | None = None
+    if isinstance(spec, DocumentMaterializationSpec):
+        parsed = spec
+    else:
+        spec_dict = dict(spec)
+        raw_extra = spec_dict.pop("extra", None)
+        extra_map = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
+        raw_panels = (
+            spec_dict.pop("panels", None)
+            or spec_dict.pop("panel", None)
+            or spec_dict.pop("lab_panels", None)
+            or extra_map.get("panels")
+            or extra_map.get("panel")
+            or extra_map.get("lab_panels")
+        )
+        raw_panel_types = spec_dict.pop("panel_types", None) or extra_map.get("panel_types")
+        brief_cand = spec_dict.pop("brief", None) or extra_map.get("brief")
+        if brief_cand is not None and str(brief_cand).strip():
+            raw_brief = str(brief_cand).strip()
+        parsed = DocumentMaterializationSpec.model_validate(spec_dict)
     eff_split = str(split or "train").strip().lower() or "train"
     if eff_split in ("val", "dev"):
         eff_split = "validation"
@@ -1233,9 +1651,19 @@ def materialize_document(
 
     last_result: MaterializationResult | None = None
     attempts = 1 if is_custom else max(1, int(parsed.max_retries) + 1)
+    mutation_target_fields = [
+        str(m.get("target_field") or m.get("field") or "").strip()
+        for m in mutation_dicts
+        if str(m.get("target_field") or m.get("field") or "").strip()
+    ]
+    grand_total_overwrite_hint = (
+        _extract_grand_total_overwrite_hint(mutation_dicts, parsed.field_overrides)
+        if doc_family == "invoice"
+        else None
+    )
 
     for attempt in range(attempts):
-        attempt_seed = int(seed) + attempt
+        attempt_seed = _derive_attempt_seed(seed, attempt)
         tmpl_spec: RenderedTemplateSpec | None = None
         if is_custom:
             assert parsed.custom_html is not None
@@ -1269,6 +1697,20 @@ def materialize_document(
                 "template_variant": parsed.template_variant,
                 "field_overrides": parsed.field_overrides or None,
             }
+            if doc_family == "lab_report":
+                if raw_panels is not None:
+                    tmpl_kwargs["panels"] = raw_panels
+                if raw_panel_types is not None:
+                    tmpl_kwargs["panel_types"] = raw_panel_types
+                eff_brief = raw_brief or (
+                    parsed.prompt.strip() if parsed.prompt and parsed.prompt.strip() else None
+                )
+                if eff_brief:
+                    tmpl_kwargs["brief"] = eff_brief
+                if mutation_target_fields:
+                    tmpl_kwargs["target_fields"] = mutation_target_fields
+            if doc_family == "invoice" and grand_total_overwrite_hint is not None:
+                tmpl_kwargs["grand_total_hint"] = grand_total_overwrite_hint
             for opt_attr in (
                 "n_items",
                 "line_count",
@@ -1395,16 +1837,18 @@ def materialize_document(
                 attempt_seed=attempt_seed,
             )
             first_page_by_field: dict[str, int] = {}
+            packet_field_counts: dict[str, int] = {}
             for p_idx, page_rendered in enumerate(rendered_pages):
+                page_seen_fields: set[str] = set()
                 for el in page_rendered.gt_elements:
                     if el.key not in first_page_by_field:
                         first_page_by_field[el.key] = p_idx
+                    if el.role == "field":
+                        page_seen_fields.add(el.key)
+                for fk in page_seen_fields:
+                    packet_field_counts[fk] = packet_field_counts.get(fk, 0) + 1
             for p_idx, page_rendered in enumerate(rendered_pages):
-                page_seed = (
-                    (attempt_seed ^ 0x9E3779B9) & 0xFFFFFFFF
-                    if p_idx == 0
-                    else (attempt_seed + p_idx * 9973) & 0xFFFFFFFF
-                )
+                page_seed = _derive_page_seed(attempt_seed, p_idx)
                 page_muts = _mutations_for_page(
                     prepared_muts,
                     page_index=p_idx,
@@ -1413,14 +1857,35 @@ def materialize_document(
                     field_pages=field_pages_map,
                     first_page_by_field=first_page_by_field,
                 )
-                degraded_pages.append(
-                    degrade_document(
+                page_muts = _anchor_torn_corner_ops(
+                    page_muts,
+                    page_rendered=page_rendered,
+                    all_page_field_counts=packet_field_counts,
+                )
+                pg_deg = degrade_document(
+                    page_rendered,
+                    profile=profile,
+                    extra_operators=page_muts or None,
+                    seed=page_seed,
+                )
+                if (
+                    _has_active_torn_corner(page_muts)
+                    and not pg_deg.occluded_fields
+                    and any(el.role == "field" for el in page_rendered.gt_elements)
+                ):
+                    retargeted = _anchor_torn_corner_ops(
+                        page_muts,
+                        page_rendered=page_rendered,
+                        all_page_field_counts=packet_field_counts,
+                        force_retarget=True,
+                    )
+                    pg_deg = degrade_document(
                         page_rendered,
                         profile=profile,
-                        extra_operators=page_muts or None,
+                        extra_operators=retargeted or None,
                         seed=page_seed,
                     )
-                )
+                degraded_pages.append(pg_deg)
             degraded = degraded_pages[0]
         else:
             single_muts = _mutations_for_page(
@@ -1430,12 +1895,33 @@ def materialize_document(
                 page_field_keys={el.key for el in rendered.gt_elements},
                 field_pages={},
             )
+            single_muts = _anchor_torn_corner_ops(
+                single_muts,
+                page_rendered=rendered,
+            )
+            single_seed = _derive_page_seed(attempt_seed, 0)
             degraded = degrade_document(
                 rendered,
                 profile=profile,
                 extra_operators=single_muts or None,
-                seed=(attempt_seed ^ 0x9E3779B9) & 0xFFFFFFFF,
+                seed=single_seed,
             )
+            if (
+                _has_active_torn_corner(single_muts)
+                and not degraded.occluded_fields
+                and any(el.role == "field" for el in rendered.gt_elements)
+            ):
+                retargeted_single = _anchor_torn_corner_ops(
+                    single_muts,
+                    page_rendered=rendered,
+                    force_retarget=True,
+                )
+                degraded = degrade_document(
+                    rendered,
+                    profile=profile,
+                    extra_operators=retargeted_single or None,
+                    seed=single_seed,
+                )
             degraded_pages = [degraded]
 
         # Determine primary task family.
@@ -1650,6 +2136,28 @@ def materialize_document(
             ]
             for occ_key in merged_occluded_fields:
                 fields_gt[occ_key] = None
+            for pg_rendered, pg_degraded in zip(rendered_pages, degraded_pages, strict=True):
+                _reconcile_torn_corner_occlusions(
+                    pg_degraded,
+                    fields_gt,
+                    merged_occluded_fields,
+                    field_types,
+                    pg_rendered,
+                    surviving_anywhere=all_surviving_keys,
+                )
+            _reconcile_post_overwrite_lab_flags(
+                fields_gt,
+                field_types,
+                merged_field_metadata,
+                tmpl_spec,
+                field_pages=field_pages_map,
+            )
+            _reconcile_post_overwrite_invoice_words(
+                fields_gt,
+                field_types,
+                merged_field_metadata,
+                field_pages=field_pages_map,
+            )
 
             # Reconcile cross-page field_pages so every graded field points to an actual surviving
             # page (when visible) and only keys present in fields_gt remain in field_pages.
@@ -1865,6 +2373,24 @@ def materialize_document(
             eff_occluded_fields = list(degraded.occluded_fields)
             eff_dropped_keys = list(degraded.dropped_keys)
             eff_field_metadata = dict(degraded.field_metadata)
+            _reconcile_torn_corner_occlusions(
+                degraded,
+                fields_gt,
+                eff_occluded_fields,
+                field_types,
+                rendered,
+            )
+            _reconcile_post_overwrite_lab_flags(
+                fields_gt,
+                field_types,
+                eff_field_metadata,
+                tmpl_spec,
+            )
+            _reconcile_post_overwrite_invoice_words(
+                fields_gt,
+                field_types,
+                eff_field_metadata,
+            )
             eff_operators_applied = list(degraded.operators_applied)
             eff_damage_records = list(degraded.damage_records)
             eff_annotations = list(degraded.annotations)
@@ -2001,6 +2527,13 @@ def materialize_document(
         verifier_config: dict[str, Any] | None = None
         if task_family == "fields":
             critical_fields = [k for k in _CRITICAL_DOCUMENT_FIELDS if k in fields_gt]
+            for ov_k, ov_meta in eff_field_metadata.items():
+                if (
+                    _is_overwritten_field_meta(ov_meta)
+                    and ov_k in fields_gt
+                    and ov_k not in critical_fields
+                ):
+                    critical_fields.append(ov_k)
             verifier_config = {
                 "pass_threshold": DEFAULT_DOCUMENT_PASS_THRESHOLD,
                 "critical_fields": critical_fields,
@@ -2069,6 +2602,10 @@ def materialize_document(
             )
         if verifier_config is not None:
             result_metadata["verifier_config"] = dict(verifier_config)
+        if tmpl_spec is not None and tmpl_spec.data.get("panels"):
+            result_metadata["panels"] = list(tmpl_spec.data["panels"])
+        if tmpl_spec is not None and tmpl_spec.data.get("panel_ids"):
+            result_metadata["panel_ids"] = list(tmpl_spec.data["panel_ids"])
 
         result = MaterializationResult(
             media_kind="image",

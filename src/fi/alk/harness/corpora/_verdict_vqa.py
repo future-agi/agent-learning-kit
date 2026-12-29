@@ -174,6 +174,96 @@ def _coerce_gt_boxes(raw: Any) -> list[tuple[float, float, float, float]] | None
     return None
 
 
+_EXPLICIT_COORD_SPACE_ALIASES: dict[str, str] = {
+    "pixel": "pixels",
+    "pixels": "pixels",
+    "px": "pixels",
+    "raw": "pixels",
+    "absolute": "pixels",
+    "normalized_01": "normalized_01",
+    "norm_01": "normalized_01",
+    "0-1": "normalized_01",
+    "0_1": "normalized_01",
+    "fraction": "normalized_01",
+    "relative": "normalized_01",
+    "normalized_1000": "normalized_1000",
+    "norm_1000": "normalized_1000",
+    "0-1000": "normalized_1000",
+    "0_1000": "normalized_1000",
+    "1000": "normalized_1000",
+    "gemini_1000": "normalized_1000",
+    "normalized_1000_yx": "normalized_1000_yx",
+    "ymin_xmin_ymax_xmax": "normalized_1000_yx",
+    "yxyx_1000": "normalized_1000_yx",
+    "yxyx": "normalized_1000_yx",
+}
+
+
+def _resolve_image_dimensions(record: PredictionRecord) -> tuple[float, float] | None:
+    """Resolve ``(image_width, image_height)`` from ``record.metadata`` or ``record.image_size``."""
+    meta = record.metadata if isinstance(record.metadata, Mapping) else {}
+    for w_key, h_key in (
+        ("image_width", "image_height"),
+        ("viewport_width", "viewport_height"),
+        ("canvas_width", "canvas_height"),
+        ("page_width", "page_height"),
+    ):
+        w_val = _as_finite_float(meta.get(w_key))
+        h_val = _as_finite_float(meta.get(h_key))
+        if w_val is not None and h_val is not None and w_val > 0.0 and h_val > 0.0:
+            return (w_val, h_val)
+    if record.image_size is not None and len(record.image_size) == 2:
+        w_val = _as_finite_float(record.image_size[0])
+        h_val = _as_finite_float(record.image_size[1])
+        if w_val is not None and h_val is not None and w_val > 0.0 and h_val > 0.0:
+            return (w_val, h_val)
+    return None
+
+
+def _extract_declared_coord_space(
+    obj: Any,
+    coords: tuple[float, ...],
+) -> str | None:
+    """Detect explicit coordinate-frame declarations in a parsed JSON grounding payload."""
+    if not isinstance(obj, Mapping):
+        return None
+    for key in ("coord_space", "coordinate_space", "coord_frame", "frame", "units", "scale"):
+        raw_val = obj.get(key)
+        if isinstance(raw_val, str) and raw_val.strip():
+            norm = raw_val.strip().lower().replace(" ", "_")
+            if norm in _EXPLICIT_COORD_SPACE_ALIASES:
+                return _EXPLICIT_COORD_SPACE_ALIASES[norm]
+            if norm == "normalized":
+                max_c = max(coords) if coords else 0.0
+                return "normalized_01" if max_c <= 1.0 else "normalized_1000"
+        elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            if float(raw_val) == 1000.0:
+                return "normalized_1000"
+            if float(raw_val) == 1.0:
+                return "normalized_01"
+    raw_norm = obj.get("normalized")
+    if isinstance(raw_norm, bool):
+        if not raw_norm:
+            return "pixels"
+        max_c = max(coords) if coords else 0.0
+        return "normalized_01" if max_c <= 1.0 else "normalized_1000"
+    if "box_2d" in obj and isinstance(obj["box_2d"], Sequence) and not isinstance(obj["box_2d"], (str, bytes)):
+        return "normalized_1000_yx"
+    return None
+
+
+def _extract_companion_point(obj: Any) -> tuple[float, float] | None:
+    """Extract optional top-level ``(x, y)`` click point accompanying a ``bbox`` payload."""
+    if not isinstance(obj, Mapping):
+        return None
+    if "x" in obj and "y" in obj:
+        x = _as_finite_float(obj["x"])
+        y = _as_finite_float(obj["y"])
+        if x is not None and y is not None:
+            return (x, y)
+    return None
+
+
 def _extract_pred_geometry_from_obj(
     obj: Any,
 ) -> tuple[str, tuple[float, ...]] | None:
@@ -184,7 +274,7 @@ def _extract_pred_geometry_from_obj(
                 res = _extract_pred_geometry_from_obj(obj[nested_key])
                 if res is not None:
                     return res
-        for nested_key in ("bbox", "box", "rect"):
+        for nested_key in ("bbox", "box", "rect", "box_2d"):
             if nested_key in obj:
                 res = _extract_pred_geometry_from_obj(obj[nested_key])
                 if res is not None:
@@ -230,11 +320,13 @@ def _extract_pred_geometry_from_obj(
     return None
 
 
-def _parse_bbox_or_point_prediction(raw: str) -> tuple[str | None, tuple[float, ...] | None, str | None]:
-    """Parse a predicted point or bounding box from raw text, JSON, or a fenced block."""
+def _parse_bbox_or_point_prediction(
+    raw: str,
+) -> tuple[str | None, tuple[float, ...] | None, str | None, str | None, tuple[float, float] | None]:
+    """Parse predicted point/bbox plus optional declared coord_space and companion point."""
     text = unicodedata.normalize("NFC", raw or "").strip()
     if not text:
-        return None, None, "empty_answer"
+        return None, None, "empty_answer", None, None
 
     candidates: list[str] = []
     if "```" in text:
@@ -252,7 +344,9 @@ def _parse_bbox_or_point_prediction(raw: str) -> tuple[str | None, tuple[float, 
         if obj is not None:
             geom = _extract_pred_geometry_from_obj(obj)
             if geom is not None:
-                return geom[0], geom[1], None
+                declared_space = _extract_declared_coord_space(obj, geom[1])
+                companion_pt = _extract_companion_point(obj) if geom[0] == "bbox" else None
+                return geom[0], geom[1], None, declared_space, companion_pt
 
     # Fallback: extract bracketed/parenthesized 4-tuple or 2-tuple from prose.
     m4 = _TUPLE_4_RE.search(text)
@@ -261,23 +355,68 @@ def _parse_bbox_or_point_prediction(raw: str) -> tuple[str | None, tuple[float, 
         if all(v is not None for v in vals):
             x1, y1, x2, y2 = vals  # type: ignore[misc]
             if x2 > x1 and y2 > y1:
-                return "bbox", (x1, y1, x2, y2), None
+                return "bbox", (x1, y1, x2, y2), None, None, None
 
     m2 = _TUPLE_2_RE.search(text)
     if m2:
         x = _as_finite_float(m2.group(1))
         y = _as_finite_float(m2.group(2))
         if x is not None and y is not None:
-            return "point", (x, y), None
+            return "point", (x, y), None, None, None
 
-    return None, None, "invalid_prediction_format"
+    return None, None, "invalid_prediction_format", None, None
+
+
+def _convert_coords_to_pixels(
+    kind: str,
+    coords: tuple[float, ...],
+    *,
+    img_w: float,
+    img_h: float,
+    coord_space: str,
+) -> tuple[float, ...] | None:
+    """Convert normalized coordinates into image pixel space, returning None if out of range."""
+    if coord_space == "pixels":
+        return coords
+    if coord_space == "normalized_01":
+        if any(v < 0.0 or v > 1.0 for v in coords):
+            return None
+        if kind == "point":
+            return (coords[0] * img_w, coords[1] * img_h)
+        x1, y1, x2, y2 = coords
+        return (x1 * img_w, y1 * img_h, x2 * img_w, y2 * img_h)
+    if coord_space == "normalized_1000":
+        if any(v < 0.0 or v > 1000.0 for v in coords):
+            return None
+        sx = img_w / 1000.0
+        sy = img_h / 1000.0
+        if kind == "point":
+            return (coords[0] * sx, coords[1] * sy)
+        x1, y1, x2, y2 = coords
+        return (x1 * sx, y1 * sy, x2 * sx, y2 * sy)
+    if coord_space == "normalized_1000_yx":
+        if kind != "bbox" or len(coords) != 4 or any(v < 0.0 or v > 1000.0 for v in coords):
+            return None
+        ymin, xmin, ymax, xmax = coords
+        sx = img_w / 1000.0
+        sy = img_h / 1000.0
+        return (xmin * sx, ymin * sy, xmax * sx, ymax * sy)
+    return None
 
 
 def bbox_grounding_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
     """Coordinate / bounding-box UI grounding verifier (``bbox_grounding.v1``).
 
-    Accepts either a predicted click point ``[x, y]`` / ``{"x": x, "y": y}`` or a
-    predicted bounding box ``[x1, y1, x2, y2]`` / ``{"x1": ..., "y1": ..., "x2": ..., "y2": ...}``.
+    Accepts pixel coordinates as primary: either a predicted click point
+    ``[x, y]`` / ``{"x": x, "y": y}`` or a predicted bounding box
+    ``[x1, y1, x2, y2]`` / ``{"x1": ..., "y1": ..., "x2": ..., "y2": ...}``.
+
+    When image dimensions are known, also supports:
+    * Explicit coordinate-frame tags (``coord_space`` / ``normalized`` / ``box_2d``)
+    * Unambiguous ``[0, 1]`` float normalized coordinates
+    * High-precision ``0..1000`` bbox rescaling (requiring strict ``IoU >= max(iou_threshold, 0.70)``
+      and companion-point consistency so wrong-button / disabled-lookalike clicks still fail)
+
     Passes when a predicted point falls inside the GT box (score ``1.0``) or a predicted
     bbox achieves ``IoU >= iou_threshold`` (default ``0.5``, score ``IoU``).
 
@@ -298,7 +437,9 @@ def bbox_grounding_verifier(record: PredictionRecord, **kwargs: Any) -> Decision
     if not math.isfinite(iou_threshold) or not (0.0 < iou_threshold <= 1.0):
         return _verifier_error()
 
-    pred_kind, pred_coords, parse_err = _parse_bbox_or_point_prediction(str(record.answer or ""))
+    pred_kind, pred_coords, parse_err, declared_space, companion_pt = (
+        _parse_bbox_or_point_prediction(str(record.answer or ""))
+    )
     if pred_kind is None or pred_coords is None:
         return scored_decision(
             passed=False,
@@ -314,8 +455,108 @@ def bbox_grounding_verifier(record: PredictionRecord, **kwargs: Any) -> Decision
             },
         )
 
+    img_dims = _resolve_image_dimensions(record)
+
+    # 1. Explicit coordinate-space declaration (pixels, normalized_01, normalized_1000, box_2d)
+    if declared_space is not None and declared_space != "pixels":
+        if img_dims is None:
+            return scored_decision(
+                passed=False,
+                score=0.0,
+                verifier=verifier_id_of(bbox_grounding_verifier),
+                threshold=1.0 if pred_kind == "point" else iou_threshold,
+                provenance={
+                    "details": {
+                        "parsed_ok": True,
+                        "prediction_kind": pred_kind,
+                        "coord_space": declared_space,
+                        "reason": "missing_image_dimensions_for_normalization",
+                    }
+                },
+            )
+        converted = _convert_coords_to_pixels(
+            pred_kind,
+            pred_coords,
+            img_w=img_dims[0],
+            img_h=img_dims[1],
+            coord_space=declared_space,
+        )
+        if converted is None:
+            return scored_decision(
+                passed=False,
+                score=0.0,
+                verifier=verifier_id_of(bbox_grounding_verifier),
+                threshold=1.0 if pred_kind == "point" else iou_threshold,
+                provenance={
+                    "details": {
+                        "parsed_ok": False,
+                        "prediction_kind": pred_kind,
+                        "coord_space": declared_space,
+                        "reason": "invalid_normalized_range",
+                    }
+                },
+            )
+        if pred_kind == "point":
+            hit = any(_cua_point_in_bbox(converted, box) for box in gt_boxes)
+            return scored_decision(
+                passed=hit,
+                score=1.0 if hit else 0.0,
+                verifier=verifier_id_of(bbox_grounding_verifier),
+                threshold=1.0,
+                provenance={
+                    "details": {
+                        "parsed_ok": True,
+                        "prediction_kind": "point",
+                        "coord_space": declared_space,
+                        "point_inside": hit,
+                        "reason": "ok" if hit else "point_outside_target",
+                    }
+                },
+            )
+        best_iou = max(_cua_bbox_iou(converted, box) for box in gt_boxes)
+        best_iou = max(0.0, min(1.0, float(best_iou)))
+        passed = best_iou >= iou_threshold
+        return scored_decision(
+            passed=passed,
+            score=best_iou,
+            verifier=verifier_id_of(bbox_grounding_verifier),
+            threshold=iou_threshold,
+            provenance={
+                "details": {
+                    "parsed_ok": True,
+                    "prediction_kind": "bbox",
+                    "coord_space": declared_space,
+                    "iou": round(best_iou, 6),
+                    "iou_threshold": iou_threshold,
+                    "reason": "ok" if passed else "iou_below_threshold",
+                }
+            },
+        )
+
+    # 2. Primary path: raw pixel coordinates
     if pred_kind == "point":
         hit = any(_cua_point_in_bbox(pred_coords, box) for box in gt_boxes)
+        coord_space_used = "pixels"
+        # Unambiguous untagged [0, 1] float normalized point fallback when raw pixel misses
+        if (
+            not hit
+            and declared_space is None
+            and img_dims is not None
+            and img_dims[0] >= 10.0
+            and img_dims[1] >= 10.0
+            and all(0.0 <= v <= 1.0 for v in pred_coords)
+            and any(0.0 < v < 1.0 for v in pred_coords)
+        ):
+            scaled_pt = _convert_coords_to_pixels(
+                "point",
+                pred_coords,
+                img_w=img_dims[0],
+                img_h=img_dims[1],
+                coord_space="normalized_01",
+            )
+            if scaled_pt is not None:
+                hit = any(_cua_point_in_bbox(scaled_pt, box) for box in gt_boxes)
+                coord_space_used = "normalized_01"
         score = 1.0 if hit else 0.0
         return scored_decision(
             passed=hit,
@@ -326,6 +567,7 @@ def bbox_grounding_verifier(record: PredictionRecord, **kwargs: Any) -> Decision
                 "details": {
                     "parsed_ok": True,
                     "prediction_kind": "point",
+                    "coord_space": coord_space_used,
                     "point_inside": hit,
                     "reason": "ok" if hit else "point_outside_target",
                 }
@@ -335,6 +577,86 @@ def bbox_grounding_verifier(record: PredictionRecord, **kwargs: Any) -> Decision
     best_iou = max(_cua_bbox_iou(pred_coords, box) for box in gt_boxes)
     best_iou = max(0.0, min(1.0, float(best_iou)))
     passed = best_iou >= iou_threshold
+    coord_space_used = "pixels"
+
+    if not passed and declared_space is None and img_dims is not None:
+        img_w, img_h = img_dims
+        # Unambiguous untagged [0, 1] float normalized bbox
+        if (
+            img_w >= 10.0
+            and img_h >= 10.0
+            and all(0.0 <= v <= 1.0 for v in pred_coords)
+            and any(0.0 < v < 1.0 for v in pred_coords)
+        ):
+            scaled_01 = _convert_coords_to_pixels(
+                "bbox",
+                pred_coords,
+                img_w=img_w,
+                img_h=img_h,
+                coord_space="normalized_01",
+            )
+            if scaled_01 is not None:
+                iou_01 = max(0.0, min(1.0, float(max(_cua_bbox_iou(scaled_01, b) for b in gt_boxes))))
+                if iou_01 >= iou_threshold or iou_01 > best_iou:
+                    best_iou = iou_01
+                    passed = best_iou >= iou_threshold
+                    coord_space_used = "normalized_01"
+
+        # High-precision untagged 0..1000 bbox fallback (requires IoU >= max(iou_threshold, 0.70)
+        # plus companion-point consistency so pixel-space wrong buttons never falsely pass).
+        if (
+            not passed
+            and (img_w != 1000.0 or img_h != 1000.0)
+            and all(0.0 <= v <= 1000.0 for v in pred_coords)
+        ):
+            strict_1000_thresh = max(iou_threshold, 0.70)
+            scaled_1000 = _convert_coords_to_pixels(
+                "bbox",
+                pred_coords,
+                img_w=img_w,
+                img_h=img_h,
+                coord_space="normalized_1000",
+            )
+            if scaled_1000 is not None:
+                iou_1000 = max(
+                    0.0, min(1.0, float(max(_cua_bbox_iou(scaled_1000, b) for b in gt_boxes)))
+                )
+                pt_ok = True
+                if companion_pt is not None:
+                    scaled_pt = _convert_coords_to_pixels(
+                        "point",
+                        companion_pt,
+                        img_w=img_w,
+                        img_h=img_h,
+                        coord_space="normalized_1000",
+                    )
+                    pt_ok = scaled_pt is not None and any(
+                        _cua_point_in_bbox(scaled_pt, b) for b in gt_boxes
+                    )
+                if iou_1000 >= strict_1000_thresh and pt_ok:
+                    best_iou = iou_1000
+                    passed = True
+                    coord_space_used = "normalized_1000_inferred"
+
+            # Untagged 0..1000 [ymin, xmin, ymax, xmax] when raw pixel IoU == 0 and unambiguous
+            if not passed and best_iou == 0.0 and companion_pt is None:
+                strict_yx_thresh = max(iou_threshold, 0.75)
+                scaled_yx = _convert_coords_to_pixels(
+                    "bbox",
+                    pred_coords,
+                    img_w=img_w,
+                    img_h=img_h,
+                    coord_space="normalized_1000_yx",
+                )
+                if scaled_yx is not None:
+                    iou_yx = max(
+                        0.0, min(1.0, float(max(_cua_bbox_iou(scaled_yx, b) for b in gt_boxes)))
+                    )
+                    if iou_yx >= strict_yx_thresh:
+                        best_iou = iou_yx
+                        passed = True
+                        coord_space_used = "normalized_1000_yx_inferred"
+
     return scored_decision(
         passed=passed,
         score=best_iou,
@@ -344,6 +666,7 @@ def bbox_grounding_verifier(record: PredictionRecord, **kwargs: Any) -> Decision
             "details": {
                 "parsed_ok": True,
                 "prediction_kind": "bbox",
+                "coord_space": coord_space_used,
                 "iou": round(best_iou, 6),
                 "iou_threshold": iou_threshold,
                 "reason": "ok" if passed else "iou_below_threshold",
@@ -399,8 +722,25 @@ def _extract_table_cells(
     - list of row dicts ``[{"Region": "North", "Q1": 100}, ...]``
     - nested mapping ``{"North": {"Q1": 100, "Q2": 120}}``
     """
-    if isinstance(raw, Mapping) and "cells" in raw and isinstance(raw["cells"], Sequence):
-        raw = raw["cells"]
+    if isinstance(raw, Mapping):
+        for wrap_key in ("cells", "rows", "table", "answer", "value"):
+            if (
+                wrap_key in raw
+                and isinstance(raw[wrap_key], Sequence)
+                and not isinstance(raw[wrap_key], (str, bytes))
+            ):
+                raw = raw[wrap_key]
+                break
+        else:
+            if len(raw) == 1:
+                sole_key, sole_val = next(iter(raw.items()))
+                if (
+                    sole_key in ("answer", "value", "table", "cells", "rows")
+                    and isinstance(sole_val, Mapping)
+                    and sole_val
+                    and all(isinstance(v, Mapping) for v in sole_val.values())
+                ):
+                    raw = sole_val
 
     items: list[tuple[str, str, str, str, Any, str | None]] = []
 

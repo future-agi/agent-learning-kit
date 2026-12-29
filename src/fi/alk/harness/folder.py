@@ -340,6 +340,38 @@ def clean_scenario_document(document: dict[str, Any]) -> dict[str, Any]:
     return {key: cleaned[key] for key in document}
 
 
+def is_empty_setup_source(source: str | None) -> bool:
+    """Return True when ``setup.py`` source is blank, ``EMPTY_SETUP``, or an AST no-op."""
+    text = (source or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if text in ("", EMPTY_SETUP.strip()):
+        return True
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+    setup_fns = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "setup"
+    ]
+    if len(setup_fns) != 1 or len(tree.body) != 1:
+        return False
+    for stmt in setup_fns[0].body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            if stmt.value.value is Ellipsis or isinstance(stmt.value.value, str):
+                continue
+            return False
+        if isinstance(stmt, ast.Return) and (
+            stmt.value is None
+            or (isinstance(stmt.value, ast.Constant) and stmt.value.value is None)
+        ):
+            continue
+        return False
+    return True
+
+
 def has_setup(scenario: Scenario) -> bool:
     """Whether a case changes the world before it runs: setup code that is neither blank nor the no-op this writer puts
     in its place (`EMPTY_SETUP`), whatever newlines it was written with."""

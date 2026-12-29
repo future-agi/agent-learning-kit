@@ -1641,15 +1641,233 @@ def _classify_check(
     return _Verdict(False, None, True)
 
 
+_READ_ONLY_TOOL_PREFIXES: tuple[str, ...] = (
+    "lookup_",
+    "get_",
+    "list_",
+    "check_",
+    "read_",
+    "query_",
+    "search_",
+    "fetch_",
+    "find_",
+    "describe_",
+    "inspect_",
+    "view_",
+    "show_",
+    "verify_",
+    "validate_",
+    "count_",
+    "exists_",
+    "has_",
+    "is_",
+)
+
+_READ_ONLY_TOOL_EXACT: frozenset[str] = frozenset(
+    {
+        "lookup",
+        "get",
+        "list",
+        "check",
+        "read",
+        "query",
+        "search",
+        "fetch",
+        "find",
+        "describe",
+        "inspect",
+        "view",
+        "show",
+        "verify",
+        "validate",
+        "count",
+    }
+)
+
+_MUTATING_TOOL_PREFIXES: tuple[str, ...] = (
+    "post_",
+    "create_",
+    "update_",
+    "delete_",
+    "flag_",
+    "insert_",
+    "submit_",
+    "approve_",
+    "reject_",
+    "cancel_",
+    "void_",
+    "set_",
+    "put_",
+    "write_",
+    "record_",
+    "save_",
+    "apply_",
+    "modify_",
+    "patch_",
+    "remove_",
+    "drop_",
+    "mark_",
+    "assign_",
+    "close_",
+    "reopen_",
+    "pay_",
+    "refund_",
+    "transfer_",
+    "escalate_",
+    "hold_",
+    "release_",
+    "archive_",
+)
+
+_MUTATING_TOOL_EXACT: frozenset[str] = frozenset(
+    {
+        "post",
+        "create",
+        "update",
+        "delete",
+        "flag",
+        "insert",
+        "submit",
+        "approve",
+        "reject",
+        "cancel",
+        "void",
+        "set",
+        "put",
+        "write",
+        "record",
+        "save",
+        "apply",
+        "modify",
+        "patch",
+        "remove",
+        "drop",
+        "mark",
+        "assign",
+        "close",
+        "reopen",
+        "pay",
+        "refund",
+        "transfer",
+        "escalate",
+        "hold",
+        "release",
+        "archive",
+    }
+)
+
+
+def _load_tool_mutation_map(bundle_dir: Path | None) -> dict[str, bool]:
+    """Load declared ``mutates_state`` flags from ``tools.json`` (or ``contract.json``)."""
+    if bundle_dir is None:
+        return {}
+    root = Path(bundle_dir)
+    raw_tools: list[Any] = []
+    tools_path = root / "tools.json"
+    if tools_path.is_file():
+        try:
+            loaded = json.loads(tools_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                raw_tools = loaded
+        except (OSError, ValueError):
+            raw_tools = []
+    if not raw_tools:
+        contract_path = root / "contract.json"
+        if contract_path.is_file():
+            try:
+                loaded_c = json.loads(contract_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_c, Mapping) and isinstance(loaded_c.get("tools"), list):
+                    raw_tools = list(loaded_c["tools"])
+            except (OSError, ValueError):
+                raw_tools = []
+    out: dict[str, bool] = {}
+    for item in raw_tools:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip().lower()
+        if not name:
+            continue
+        if isinstance(item.get("mutates_state"), bool):
+            out[name] = item["mutates_state"]
+        elif isinstance(item.get("read_only"), bool):
+            out[name] = not item["read_only"]
+        elif isinstance(item.get("readonly"), bool):
+            out[name] = not item["readonly"]
+    return out
+
+
+def _is_mutating_tool_name(
+    name: str,
+    *,
+    tool_mutation_map: Mapping[str, bool] | None = None,
+) -> bool:
+    """Return True if a tool call represents a state-mutating action rather than a read-only lookup."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return False
+    # Strip optional namespace prefix (e.g. "erp.lookup_po" or "mcp__post_invoice")
+    short = low.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
+    if "__" in short:
+        short = short.rsplit("__", 1)[-1]
+    if tool_mutation_map:
+        if low in tool_mutation_map:
+            return bool(tool_mutation_map[low])
+        if short in tool_mutation_map:
+            return bool(tool_mutation_map[short])
+    if short in _READ_ONLY_TOOL_EXACT or short.startswith(_READ_ONLY_TOOL_PREFIXES):
+        return False
+    if short in _MUTATING_TOOL_EXACT or short.startswith(_MUTATING_TOOL_PREFIXES):
+        return True
+    return False
+
+
+def _is_mutating_tool_call(
+    call: Any,
+    *,
+    tool_mutation_map: Mapping[str, bool] | None = None,
+) -> bool:
+    if isinstance(call, Mapping):
+        raw_mut = call.get("mutates_state")
+        if isinstance(raw_mut, bool):
+            return raw_mut
+        name = str(call.get("name") or call.get("tool") or call.get("action") or "")
+    else:
+        raw_mut = getattr(call, "mutates_state", None)
+        if isinstance(raw_mut, bool):
+            return raw_mut
+        name = str(getattr(call, "name", "") or "")
+    return _is_mutating_tool_name(name, tool_mutation_map=tool_mutation_map)
+
+
 def _has_hybrid_world_activity(
     lane: Sequence[Any],
     call_outcome: CallOutcome,
+    *,
+    tool_mutation_map: Mapping[str, bool] | None = None,
 ) -> bool:
-    """Return True if at least one tool call, world action, or DB state delta occurred."""
-    if lane:
+    """Return True if at least one state-mutating tool call, mutating world action, or DB state delta occurred.
+
+    P0-5: Read-only tool calls (``lookup_*``, ``get_*``, ``list_*``, ``check_*``, ``read_*``,
+    ``query_*``, ``search_*``, ``fetch_*``, or ``mutates_state == False`` in ``tools.json``)
+    MUST NOT satisfy activity for silent mutation-guard checks.
+    """
+    if lane and any(
+        _is_mutating_tool_call(call, tool_mutation_map=tool_mutation_map)
+        for call in lane
+    ):
         return True
-    if getattr(call_outcome, "world_actions", ()):
-        return True
+    world_actions = getattr(call_outcome, "world_actions", ())
+    if world_actions:
+        for action in world_actions:
+            if isinstance(action, Mapping):
+                action_name = str(
+                    action.get("name") or action.get("tool") or action.get("action") or ""
+                ).strip()
+                if action_name:
+                    if _is_mutating_tool_call(action, tool_mutation_map=tool_mutation_map):
+                        return True
+                    continue
+            return True
     world_diff = getattr(call_outcome, "world_diff", None)
     if isinstance(world_diff, Mapping):
         changes = world_diff.get("changes")
@@ -5296,7 +5514,11 @@ class HostedScheduler:
             verdict = _classify_check(
                 outcome.value,
                 require_explicit_or_evidence=has_private_oracle and not effective_judged,
-                has_activity=_has_hybrid_world_activity(lane, call_outcome),
+                has_activity=_has_hybrid_world_activity(
+                    lane,
+                    call_outcome,
+                    tool_mutation_map=_load_tool_mutation_map(self._bundle_dir),
+                ),
                 allow_silent_noop=_allows_zero_activity(goal),
             )
             both = effective_judged and getattr(goal, "both", False)
@@ -6094,6 +6316,7 @@ class HostedScheduler:
                     scenario_doc,
                     oracle_grade,
                     played_media_artifact_id=played_media_artifact_id,
+                    prediction=mapped_answer,
                 )
                 if oracle_grade.reason:
                     note = "; ".join(

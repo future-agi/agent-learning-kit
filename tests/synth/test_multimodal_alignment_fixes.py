@@ -508,3 +508,199 @@ def test_r2_p1_2_ui_target_label_deduplicates_nav_items_and_filter_chips(
         assert len(hits) == 1, f"target_label={target_lbl!r} collided with nav/chip controls: {hits}"
 
 
+# ---------------------------------------------------------------------------
+# 5. Wave-2 Lane 1 Regression Tests (P0-1, P0-2 Mobile+Prompt, P1 S6 Variety)
+# ---------------------------------------------------------------------------
+
+
+def test_wave2_p0_1_mcq_json_answer_grades_passed_via_materialized_runner() -> None:
+    """P0-1 end-to-end: S7 agent output {'answer': 'B'} grades PASSED via materialized_runner."""
+    gt = {
+        "verifier_id": "mcq_vqa.v1",
+        "primary_reference": "B",
+        "reference": "B",
+        "tasks": [
+            {
+                "task_id": "task_0_mcq",
+                "task_kind": "mcq",
+                "family": "ui_action_mcq",
+                "reference": "B",
+                "expected": "B",
+                "kind": "choice",
+                "verifier_id": "mcq_vqa.v1",
+                "required": True,
+            }
+        ],
+    }
+    for payload in ('{"answer": "B"}', '{"choice": "B"}', '{"option": "B"}', "B"):
+        grade = grade_materialized_response(
+            {"scenario_key": "s7_mcq_live", "verifier_id": "mcq_vqa.v1"},
+            gt,
+            answer=payload,
+        )
+        assert grade.graded is True
+        assert grade.passed is True, f"Expected PASS for {payload!r}, got {grade}"
+        assert grade.score == pytest.approx(1.0)
+
+    bad = grade_materialized_response(
+        {"scenario_key": "s7_mcq_live", "verifier_id": "mcq_vqa.v1"},
+        gt,
+        answer='{"answer": "A"}',
+    )
+    assert bad.graded is True and bad.passed is False
+
+
+def test_wave2_p0_2_ui_grounding_prompt_contract_and_native_mobile_375x812_layout(
+    live_chromium: str,
+) -> None:
+    """P0-2: Grounding prompt specifies WxH pixels + pixel-space JSON; mobile renders at 1:1 375x812."""
+    from fi.alk.synth.multimodal.ui import build_saas_screen_spec, render_ui_screen
+
+    mobile_spec = build_saas_screen_spec(
+        skin="billing",
+        seed=202,
+        split="test",
+        viewport_preset="mobile_375",
+        overlays=("toast",),
+        disabled_lookalike=True,
+        target_label="Upgrade Plan",
+    )
+    assert 'name="viewport"' in mobile_spec.html
+    rendered, err = render_ui_screen(mobile_spec, seed=202, task_types=("grounding",))
+    assert err is None and rendered is not None
+    assert (rendered.image_width, rendered.image_height) == (375, 812)
+
+    # Native 1:1 mobile viewport (NOT shrunk 981x2123 desktop canvas!)
+    vp = rendered.readback["viewport"]
+    assert int(round(float(vp["width"]))) == 375
+    assert int(round(float(vp["height"]))) == 812
+
+    g_task = rendered.tasks[0]
+    assert "375x812 pixels" in g_task.prompt
+    assert "(0..375, 0..812)" in g_task.prompt
+    assert '"bbox": [x1, y1, x2, y2]' in g_task.prompt
+    assert "0-1000" in g_task.prompt
+
+    # Touch-friendly mobile button height (was 12px before viewport meta fix, now >= 36px!)
+    x1, y1, x2, y2 = g_task.reference
+    assert (y2 - y1) >= 36, f"Mobile button too small: height={y2 - y1}px, bbox={g_task.reference}"
+    assert (x2 - x1) >= 80
+
+
+def test_wave2_p1_s6_dashboard_qa_brief_alignment_and_seed_diversity(
+    live_chromium: str,
+) -> None:
+    """P1 (S6): Dashboard QA matches brief intent across all panels and varies across seeds."""
+    from fi.alk.harness.corpora.verdict import PredictionRecord, resolve_verifier
+    from fi.alk.harness.terminal_verdict import Status
+    from fi.alk.synth.multimodal.dashboard import generate_dashboard_spec, render_dashboard
+    from fi.alk.synth.multimodal.qa import ALL_DASHBOARD_QA_TYPES, generate_dashboard_qa
+
+    dash = generate_dashboard_spec(seed=2026, split="train")
+
+    # 1. Brief-specific routing selects genuinely distinct, brief-matched question types
+    brief_expectations = [
+        (
+            "Inspect the dual-axis revenue vs operating margin secondary scale attribution.",
+            {"dual_axis_peak_bar", "dual_axis_secondary_readoff"},
+        ),
+        (
+            "Analyze the Quarterly EBITDA waterfall bridge step delta and net variance.",
+            {"waterfall_bridge_step", "cross_panel_waterfall_table"},
+        ),
+        (
+            "Check the regional retention heatmap matrix for cohort retention values.",
+            {"heatmap_cell_lookup"},
+        ),
+        (
+            "Inspect the platform latency time-series release event markers.",
+            {"timeseries_event_value"},
+        ),
+        (
+            "Identify the APAC carve-out footnote restatement for March revenue.",
+            {"footnote_restatement"},
+        ),
+        (
+            "Audit the one-time EMEA rebate footnote restatement in the regional table.",
+            {"table_footnote_restatement"},
+        ),
+        (
+            "Reconcile the red KPI delta badge alert against regional table performance.",
+            {"red_kpi_minus_table"},
+        ),
+        (
+            "Evaluate regional breakdown table growth spread across regions.",
+            {"regional_growth_spread"},
+        ),
+    ]
+    for brief_text, expected_primary in brief_expectations:
+        qas = generate_dashboard_qa(dash, seed=77, max_questions=2, brief=brief_text)
+        assert len(qas) == 2
+        assert qas[0].qa_type in expected_primary, (
+            f"Brief {brief_text!r} selected {qas[0].qa_type!r}, expected one of {expected_primary}"
+        )
+        # Determinism check
+        qas_repeat = generate_dashboard_qa(dash, seed=77, max_questions=2, brief=brief_text)
+        assert [(q.qa_type, q.prompt, q.reference) for q in qas] == [
+            (q.qa_type, q.prompt, q.reference) for q in qas_repeat
+        ]
+
+    # 2. Seed diversity: 10 distinct seeds without brief/qa_types yield diverse pairs (>= 6 distinct types)
+    seen_types: set[str] = set()
+    seen_pairs: set[tuple[str, str]] = set()
+    for s in range(101, 111):
+        d_s = generate_dashboard_spec(seed=s, split="train")
+        qas_s = generate_dashboard_qa(d_s, seed=s ^ 0x3A4B5C6D, max_questions=2)
+        assert len(qas_s) == 2
+        seen_types.update(q.qa_type for q in qas_s)
+        seen_pairs.add((qas_s[0].qa_type, qas_s[1].qa_type))
+    assert len(seen_types) >= 6, f"Expected >=6 distinct dashboard QA types across 10 seeds, got {seen_types}"
+    assert len(seen_pairs) >= 5, f"Expected varied question pairs across 10 seeds, got {seen_pairs}"
+
+    # 3. Every single template in ALL_DASHBOARD_QA_TYPES grades 1.0 and passes critique_vqa cleanly
+    rendered, err = render_dashboard(dash, seed=2026)
+    assert err is None and rendered is not None
+    all_qas = generate_dashboard_qa(
+        dash,
+        seed=2026,
+        qa_types=list(ALL_DASHBOARD_QA_TYPES),
+        max_questions=len(ALL_DASHBOARD_QA_TYPES),
+    )
+    assert {q.qa_type for q in all_qas} == set(ALL_DASHBOARD_QA_TYPES)
+    for qa in all_qas:
+        verifier = resolve_verifier(qa.verifier_id)
+        ans_str = json.dumps(qa.reference) if qa.kind == "table" else str(qa.reference)
+        dec = verifier(
+            PredictionRecord(
+                task=f"dash:{qa.qa_type}",
+                family=f"dashboard_{qa.qa_type}",
+                language="en",
+                script="Latn",
+                answer=ans_str,
+                kind=qa.kind,
+                reference=qa.reference,
+                metadata=qa.metadata,
+            )
+        )
+        assert dec.status is Status.PASSED and dec.score == pytest.approx(1.0), (
+            f"QA {qa.qa_type} failed self-grade: {dec}"
+        )
+
+    full_gt = {
+        **rendered.ground_truth,
+        "tasks": [
+            {
+                "qa_type": q.qa_type,
+                "reference": q.reference,
+                "verifier_id": q.verifier_id,
+                "kind": q.kind,
+                "evidence_panels": list(q.evidence_panels),
+                "metadata": dict(q.metadata),
+            }
+            for q in all_qas
+        ],
+    }
+    assert critique_vqa(full_gt) == []
+
+
+

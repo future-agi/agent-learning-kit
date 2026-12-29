@@ -26,8 +26,10 @@ from typing import Any
 from ._pools import (
     DOCUMENT_FAMILIES,
     INDIC_LANGUAGE_SCRIPTS,
+    LAB_ANALYTE_CATALOG,
     CustomFieldEntry,
     format_money,
+    generate_custom_field_values,
     normalize_language_code,
     sample_article_data,
     sample_bank_statement_data,
@@ -654,6 +656,11 @@ _TEMPLATE_CONTROL_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "state_codes",
         "page_count",
         "reverse_charge_bool",
+        "panels",
+        "panel_types",
+        "panel",
+        "lab_panels",
+        "brief",
     }
 )
 
@@ -2598,6 +2605,697 @@ def _inline_seal_and_signature_svg(org_name: str, accent: str = "#1e3a8a") -> st
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Clinical Pathology Lab Panel Catalogue & Brief-Driven Selection (S3)
+# ---------------------------------------------------------------------------
+
+_BASE_ANALYTES_BY_CODE: dict[str, dict[str, Any]] = {
+    str(item["code"]).upper(): dict(item) for item in LAB_ANALYTE_CATALOG
+}
+
+
+def _cat_items(*codes: str, panel_override: str | None = None) -> tuple[dict[str, Any], ...]:
+    out: list[dict[str, Any]] = []
+    for c in codes:
+        if c in _BASE_ANALYTES_BY_CODE:
+            item = dict(_BASE_ANALYTES_BY_CODE[c])
+            if panel_override:
+                item["panel"] = panel_override
+            out.append(item)
+    return tuple(out)
+
+
+CLINICAL_LAB_PANELS: dict[str, tuple[dict[str, Any], ...]] = {
+    "cbc": _cat_items(
+        "HB", "WBC", "PLT", "RBC", "PCV", "MCV", "MCH", "MCHC", "RDW",
+        "NEUT", "LYMPH", "MONO", "EOS", "BASO", "MPV", "ESR",
+    ),
+    "lft": _cat_items(
+        "TBIL", "DBIL", "IBIL", "SGOT", "SGPT", "ALP", "GGT", "TPROT", "ALB", "GLOB",
+    ),
+    "kft": (
+        *_cat_items("CREAT", "UREA", "BUN", "EGFR", "URIC", "CALC", "PHOS"),
+        *_cat_items("NA", "K", "CL", panel_override="Kidney Function Test (KFT)"),
+    ),
+    "lipid": _cat_items(
+        "TCHOL", "LDL", "HDL", "TRIG", "VLDL", "NHDL", "CHOL_R",
+    ),
+    "thyroid": _cat_items(
+        "TSH", "FT4", "FT3", "T3", "T4",
+    ),
+    "vitamin": (
+        *_cat_items("VITD", "VITB12", "FERR", "IRON", "TIBC"),
+        {"code": "TSAT", "name": "Transferrin Saturation", "panel": "Iron & Vitamin Studies", "unit": "%", "lo": 20.0, "hi": 50.0, "dec": 1},
+        {"code": "FOLATE", "name": "Serum Folate (Vitamin B9)", "panel": "Iron & Vitamin Studies", "unit": "ng/mL", "lo": 3.1, "hi": 20.5, "dec": 1},
+    ),
+    "coagulation": (
+        {"code": "PT", "name": "Prothrombin Time (PT)", "panel": "Coagulation Profile", "unit": "sec", "lo": 11.0, "hi": 13.5, "dec": 1},
+        {"code": "INR", "name": "International Normalized Ratio (INR)", "panel": "Coagulation Profile", "unit": "ratio", "lo": 0.85, "hi": 1.15, "dec": 2},
+        {"code": "APTT", "name": "Activated Partial Thromboplastin Time (aPTT)", "panel": "Coagulation Profile", "unit": "sec", "lo": 25.0, "hi": 36.0, "dec": 1},
+        {"code": "FIB", "name": "Plasma Fibrinogen", "panel": "Coagulation Profile", "unit": "mg/dL", "lo": 200.0, "hi": 400.0, "dec": 0},
+        {"code": "DDIMER", "name": "D-Dimer (Quantitative)", "panel": "Coagulation Profile", "unit": "ng/mL FEU", "lo": 0.0, "hi": 500.0, "dec": 0},
+        {"code": "TT", "name": "Thrombin Time (TT)", "panel": "Coagulation Profile", "unit": "sec", "lo": 14.0, "hi": 21.0, "dec": 1},
+    ),
+    "metabolic": (
+        *_cat_items(
+            "FBS", "HBA1C", "NA", "K", "CL", "HCO3", "BUN", "CREAT", "CALC",
+            panel_override="Basic Metabolic Panel (BMP)",
+        ),
+        {"code": "MG", "name": "Serum Magnesium (Mg2+)", "panel": "Basic Metabolic Panel (BMP)", "unit": "mg/dL", "lo": 1.7, "hi": 2.4, "dec": 2},
+    ),
+    "diabetes": (
+        *_cat_items("FBS", "HBA1C", "PPBS", "EAG", "INSUL"),
+        {"code": "CPEPT", "name": "Fasting C-Peptide", "panel": "Glycaemic & Metabolic Panel", "unit": "ng/mL", "lo": 0.8, "hi": 3.1, "dec": 2},
+        {"code": "FRUCT", "name": "Serum Fructosamine", "panel": "Glycaemic & Metabolic Panel", "unit": "umol/L", "lo": 200.0, "hi": 285.0, "dec": 0},
+    ),
+    "inflammatory": (
+        *_cat_items("CRP", "ESR", panel_override="Inflammatory & Cardiac Markers"),
+        {"code": "PCT", "name": "Procalcitonin (PCT)", "panel": "Inflammatory & Cardiac Markers", "unit": "ng/mL", "lo": 0.0, "hi": 0.5, "dec": 2},
+        {"code": "IL6", "name": "Interleukin-6 (IL-6)", "panel": "Inflammatory & Cardiac Markers", "unit": "pg/mL", "lo": 0.0, "hi": 7.0, "dec": 1},
+        {"code": "RF", "name": "Rheumatoid Factor (RF)", "panel": "Inflammatory & Cardiac Markers", "unit": "IU/mL", "lo": 0.0, "hi": 14.0, "dec": 1},
+        {"code": "LDH", "name": "Lactate Dehydrogenase (LDH)", "panel": "Inflammatory & Cardiac Markers", "unit": "U/L", "lo": 140.0, "hi": 280.0, "dec": 0},
+    ),
+    "electrolytes": (
+        *_cat_items("NA", "K", "CL", "HCO3"),
+        {"code": "MG", "name": "Serum Magnesium (Mg2+)", "panel": "Serum Electrolytes", "unit": "mg/dL", "lo": 1.7, "hi": 2.4, "dec": 2},
+    ),
+    "urinalysis": (
+        {"code": "USG", "name": "Urine Specific Gravity", "panel": "Quantitative Urinalysis", "unit": "ratio", "lo": 1.005, "hi": 1.030, "dec": 3},
+        {"code": "UPH", "name": "Urine pH", "panel": "Quantitative Urinalysis", "unit": "pH", "lo": 4.8, "hi": 7.4, "dec": 1},
+        {"code": "UPROT", "name": "Urine Protein (Spot)", "panel": "Quantitative Urinalysis", "unit": "mg/dL", "lo": 0.0, "hi": 14.0, "dec": 1},
+        {"code": "UGLU", "name": "Urine Glucose (Quantitative)", "panel": "Quantitative Urinalysis", "unit": "mg/dL", "lo": 0.0, "hi": 15.0, "dec": 1},
+        {"code": "UACR", "name": "Urine Albumin-Creatinine Ratio (uACR)", "panel": "Quantitative Urinalysis", "unit": "mg/g", "lo": 0.0, "hi": 30.0, "dec": 1},
+        {"code": "UWBC", "name": "Urine Leucocytes (Microscopy)", "panel": "Quantitative Urinalysis", "unit": "/HPF", "lo": 0.0, "hi": 5.0, "dec": 0},
+        {"code": "URBC", "name": "Urine Erythrocytes (Microscopy)", "panel": "Quantitative Urinalysis", "unit": "/HPF", "lo": 0.0, "hi": 2.0, "dec": 0},
+    ),
+}
+
+_LAB_PANEL_ALIASES: dict[str, str] = {
+    "cbc": "cbc",
+    "complete_blood_count": "cbc",
+    "hematology": "cbc",
+    "haematology": "cbc",
+    "hemogram": "cbc",
+    "haemogram": "cbc",
+    "blood_count": "cbc",
+    "lft": "lft",
+    "liver": "lft",
+    "liver_function": "lft",
+    "hepatic": "lft",
+    "kft": "kft",
+    "rft": "kft",
+    "renal": "kft",
+    "kidney": "kft",
+    "kidney_function": "kft",
+    "renal_function": "kft",
+    "lipid": "lipid",
+    "lipids": "lipid",
+    "lipid_profile": "lipid",
+    "cholesterol": "lipid",
+    "thyroid": "thyroid",
+    "tft": "thyroid",
+    "thyroid_function": "thyroid",
+    "vitamin": "vitamin",
+    "vitamins": "vitamin",
+    "iron": "vitamin",
+    "iron_studies": "vitamin",
+    "vitamin_iron": "vitamin",
+    "iron_vitamin": "vitamin",
+    "micronutrient": "vitamin",
+    "anemia": "vitamin",
+    "anaemia": "vitamin",
+    "coagulation": "coagulation",
+    "coag": "coagulation",
+    "clotting": "coagulation",
+    "hemostasis": "coagulation",
+    "pt_inr": "coagulation",
+    "metabolic": "metabolic",
+    "bmp": "metabolic",
+    "cmp": "metabolic",
+    "basic_metabolic": "metabolic",
+    "comprehensive_metabolic": "metabolic",
+    "diabetes": "diabetes",
+    "diabetic": "diabetes",
+    "hba1c": "diabetes",
+    "glycaemic": "diabetes",
+    "glycemic": "diabetes",
+    "glucose": "diabetes",
+    "inflammatory": "inflammatory",
+    "inflammation": "inflammatory",
+    "crp": "inflammatory",
+    "cardiac_markers": "inflammatory",
+    "electrolyte": "electrolytes",
+    "electrolytes": "electrolytes",
+    "urinalysis": "urinalysis",
+    "urine": "urinalysis",
+}
+
+_LAB_PANEL_BRIEF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("kft", re.compile(r"\b(?:renal|kft|rft|kidney|creatinine|egfr|urea|nephrology)\b", re.IGNORECASE)),
+    ("lipid", re.compile(r"\b(?:lipids?|cholesterol|triglycerides?|hdl|ldl|dyslipidemia)\b", re.IGNORECASE)),
+    ("thyroid", re.compile(r"\b(?:thyroid|tft|tsh|ft3|ft4|thyroxine|triiodothyronine)\b", re.IGNORECASE)),
+    ("vitamin", re.compile(r"\b(?:vitamins?|iron|ferritin|tibc|vitd|vitb12|b12|folate|micronutrients?)\b", re.IGNORECASE)),
+    ("coagulation", re.compile(r"\b(?:coagulation|coag|clotting|pt/inr|\binr\b|aptt|d-dimer|ddimer|fibrinogen|hemostasis)\b", re.IGNORECASE)),
+    ("urinalysis", re.compile(r"\b(?:urinalysis|urine|uacr|microalbumin)\b", re.IGNORECASE)),
+    ("metabolic", re.compile(r"\b(?:metabolic|bmp|cmp|electrolytes?)\b", re.IGNORECASE)),
+    ("diabetes", re.compile(r"\b(?:diabetes|diabetic|hba1c|glycaemic|glycemic|blood\s+sugar|insulin)\b", re.IGNORECASE)),
+    ("inflammatory", re.compile(r"\b(?:inflammatory|inflammation|hs-crp|crp|procalcitonin|rheumatoid)\b", re.IGNORECASE)),
+    ("lft", re.compile(r"\b(?:liver|hepatic|lft|bilirubin|sgot|sgpt|transaminase)\b", re.IGNORECASE)),
+    ("cbc", re.compile(r"\b(?:cbc|complete\s+blood\s+count|ha?ematology|ha?emogram|ha?emoglobin|platelet|wbc)\b", re.IGNORECASE)),
+)
+_LAB_MULTIPANEL_RE = re.compile(
+    r"\b(?:multi[\s-]?panel|full\s+panel|comprehensive(?:\s+panel|\s+lab|\s+pathology)?)\b",
+    re.IGNORECASE,
+)
+_DEFAULT_MULTIPANEL_ORDER: tuple[str, ...] = ("cbc", "lft", "kft", "lipid", "thyroid", "metabolic")
+
+_ANALYTE_KEY_TO_PANEL: dict[str, str] = {}
+_ANALYTE_CODE_REGEXES: list[tuple[str, re.Pattern[str]]] = []
+for _pid, _pitems in CLINICAL_LAB_PANELS.items():
+    for _pitem in _pitems:
+        _code_low = str(_pitem["code"]).lower()
+        _gkey = f"analyte_{_code_low}"
+        if _gkey not in _ANALYTE_KEY_TO_PANEL:
+            _ANALYTE_KEY_TO_PANEL[_gkey] = _pid
+            if len(_code_low) >= 2:
+                _ANALYTE_CODE_REGEXES.append(
+                    (_gkey, re.compile(rf"\b{re.escape(_code_low)}\b", re.IGNORECASE))
+                )
+
+
+def _extract_brief_priority_analyte_keys(brief: str | None) -> list[str]:
+    if not brief or not str(brief).strip():
+        return []
+    text = str(brief)
+    return [gk for gk, pat in _ANALYTE_CODE_REGEXES if pat.search(text)]
+
+
+def _normalize_panel_token(token: str) -> str | None:
+    cleaned = re.sub(r"[^a-z0-9]+", "_", str(token or "").strip().lower()).strip("_")
+    if not cleaned:
+        return None
+    if cleaned in _LAB_PANEL_ALIASES:
+        return _LAB_PANEL_ALIASES[cleaned]
+    if cleaned in CLINICAL_LAB_PANELS:
+        return cleaned
+    return None
+
+
+def _parse_explicit_panels(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        for part in re.split(r"[,+/;|]+|\band\b", raw, flags=re.IGNORECASE):
+            if part.strip():
+                tokens.append(part.strip())
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                for part in re.split(r"[,+/;|]+", item):
+                    if part.strip():
+                        tokens.append(part.strip())
+    resolved: list[str] = []
+    for tok in tokens:
+        mapped = _normalize_panel_token(tok)
+        if mapped is None:
+            for pid, pat in _LAB_PANEL_BRIEF_PATTERNS:
+                if pat.search(tok) and pid not in resolved:
+                    resolved.append(pid)
+        elif mapped not in resolved:
+            resolved.append(mapped)
+    return resolved
+
+
+def resolve_lab_panels(
+    *,
+    panels: Any = None,
+    panel_types: Any = None,
+    brief: str | None = None,
+    template_family: str | None = None,
+    field_overrides: Mapping[str, Any] | None = None,
+    field_schema: Mapping[str, Any] | None = None,
+    target_fields: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve requested clinical pathology panels from explicit params, field hints, or brief text.
+
+    Returns an ordered deduplicated tuple of canonical panel IDs from ``CLINICAL_LAB_PANELS``.
+    Returns ``()`` when nothing specifies a panel (caller falls back to default multi-panel).
+    """
+    ovr = dict(field_overrides or {})
+    selected: list[str] = []
+
+    def _add(pid: str) -> None:
+        if pid in CLINICAL_LAB_PANELS and pid not in selected:
+            selected.append(pid)
+
+    # 1. Explicit panel arguments or control overrides.
+    for raw_src in (
+        panels,
+        panel_types,
+        ovr.get("panels"),
+        ovr.get("panel_types"),
+        ovr.get("panel"),
+        ovr.get("lab_panels"),
+    ):
+        for pid in _parse_explicit_panels(raw_src):
+            _add(pid)
+
+    # 2. Specific analyte keys referenced in field_overrides, field_schema, or mutation targets.
+    analyte_key_hints: list[str] = []
+    for src_keys in (ovr.keys(), (field_schema or {}).keys(), target_fields or ()):
+        for k in src_keys:
+            kn = str(k or "").strip().lower()
+            if kn.endswith("_flag"):
+                kn = kn[: -len("_flag")]
+            if kn in _ANALYTE_KEY_TO_PANEL:
+                analyte_key_hints.append(kn)
+
+    # 3. Natural-language brief / prompt / template_family matching (only if no explicit panels
+    #    were already forced, OR combine explicit brief from overrides).
+    text_sources = [
+        str(s).strip()
+        for s in (brief, ovr.get("brief"), template_family)
+        if s is not None and str(s).strip()
+    ]
+    combined_text = " ".join(text_sources)
+    has_multipanel_request = False
+    if not selected and combined_text:
+        for pid, pat in _LAB_PANEL_BRIEF_PATTERNS:
+            if pat.search(combined_text):
+                _add(pid)
+        if _LAB_MULTIPANEL_RE.search(combined_text):
+            has_multipanel_request = True
+
+    for ak in analyte_key_hints:
+        _add(_ANALYTE_KEY_TO_PANEL[ak])
+
+    if has_multipanel_request:
+        for pid in _DEFAULT_MULTIPANEL_ORDER:
+            _add(pid)
+
+    return tuple(selected)
+
+
+def _sample_panel_selected_lab_data(
+    rng: random.Random,
+    *,
+    requested_panels: Sequence[str],
+    n_analytes: int | None = None,
+    max_analytes: int | None = None,
+    difficulty: str = "medium",
+    field_schema: Mapping[str, Any] | None = None,
+    priority_gt_keys: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Build clinical pathology lab report data using panel-specific authentic analytes."""
+    base_data = sample_clinical_lab_report_data(
+        rng,
+        n_analytes=n_analytes if not requested_panels else 26,
+        difficulty=difficulty,
+        field_schema=field_schema,
+    )
+    if not requested_panels:
+        panel_names = list(dict.fromkeys(str(a["panel"]) for a in base_data["analytes"]))
+        base_data["panels"] = panel_names
+        base_data["panel_ids"] = list(
+            dict.fromkeys(
+                _ANALYTE_KEY_TO_PANEL.get(str(a["gt_key"]).lower(), "cbc")
+                for a in base_data["analytes"]
+            )
+        )
+        return base_data
+
+    prio_set = {
+        str(k).strip().lower().removesuffix("_flag")
+        for k in (priority_gt_keys or ())
+        if str(k).strip()
+    }
+
+    # Gather unique analytes per requested panel so balanced truncation never drops a panel.
+    panel_buckets: list[tuple[str, list[dict[str, Any]]]] = []
+    seen_codes: set[str] = set()
+    for pid in requested_panels:
+        items_for_panel: list[dict[str, Any]] = []
+        for item in CLINICAL_LAB_PANELS.get(pid, ()):
+            code = str(item["code"]).upper()
+            if code in seen_codes:
+                continue
+            seen_codes.add(code)
+            items_for_panel.append(dict(item))
+        if items_for_panel:
+            panel_buckets.append((pid, items_for_panel))
+
+    cap = max_analytes
+    if n_analytes is not None:
+        eff_target = max(4, int(n_analytes))
+        if cap is not None:
+            eff_target = min(cap, eff_target)
+    else:
+        eff_target = None
+
+    total_avail = sum(len(b) for _, b in panel_buckets)
+    limit = eff_target if eff_target is not None else (cap if cap is not None and total_avail > cap else total_avail)
+
+    if total_avail <= limit:
+        chosen_items: list[dict[str, Any]] = [
+            item for _, bucket in panel_buckets for item in bucket
+        ]
+        # If caller explicitly asked for MORE analytes than the chosen panels hold, supplement cleanly.
+        if eff_target is not None and len(chosen_items) < eff_target:
+            for item in LAB_ANALYTE_CATALOG:
+                code = str(item["code"]).upper()
+                if code in seen_codes:
+                    continue
+                seen_codes.add(code)
+                chosen_items.append(dict(item))
+                if len(chosen_items) >= eff_target:
+                    break
+    else:
+        # Balanced quota allocation across ALL requested panels, keeping priority keys first.
+        chosen_by_panel: list[list[dict[str, Any]]] = [[] for _ in panel_buckets]
+        remaining_by_panel: list[list[dict[str, Any]]] = []
+        for b_idx, (_, bucket) in enumerate(panel_buckets):
+            prio_items = [it for it in bucket if f"analyte_{str(it['code']).lower()}" in prio_set]
+            rest_items = [it for it in bucket if f"analyte_{str(it['code']).lower()}" not in prio_set]
+            for it in prio_items:
+                if sum(len(c) for c in chosen_by_panel) < limit:
+                    chosen_by_panel[b_idx].append(it)
+            remaining_by_panel.append(rest_items)
+        # Round-robin across panels so every requested panel gets strong representation.
+        progressed = True
+        while sum(len(c) for c in chosen_by_panel) < limit and progressed:
+            progressed = False
+            for b_idx, rem in enumerate(remaining_by_panel):
+                if rem and sum(len(c) for c in chosen_by_panel) < limit:
+                    chosen_by_panel[b_idx].append(rem.pop(0))
+                    progressed = True
+        chosen_items = [it for group in chosen_by_panel for it in group]
+
+    analytes: list[dict[str, Any]] = []
+    for idx, item in enumerate(chosen_items):
+        lo = float(item["lo"])
+        hi = float(item["hi"])
+        span = max(0.1, hi - lo)
+        dec = int(item["dec"])
+        roll = rng.random()
+        if roll < 0.16:
+            val = hi + rng.uniform(0.10 * span, 0.42 * span)
+            flag = "H"
+        elif roll < 0.28 and lo > 0.0:
+            val = max(0.01, lo - rng.uniform(0.10 * span, 0.32 * span))
+            flag = "L"
+        else:
+            val = rng.uniform(lo + 0.06 * span, hi - 0.06 * span)
+            flag = "N"
+        val_str = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
+        ref_str = (
+            f"{lo:.{dec}f} - {hi:.{dec}f}"
+            if dec > 0
+            else f"{int(round(lo))} - {int(round(hi))}"
+        )
+        gt_key = f"analyte_{str(item['code']).lower()}"
+        analytes.append(
+            {
+                "index": idx,
+                "code": str(item["code"]),
+                "gt_key": gt_key,
+                "flag_gt_key": f"{gt_key}_flag",
+                "name": str(item["name"]),
+                "panel": str(item["panel"]),
+                "value": val_str,
+                "unit": str(item["unit"]),
+                "reference_range": ref_str,
+                "flag": flag,
+                "is_abnormal": flag in ("H", "L"),
+            }
+        )
+
+    # Guarantee at least one High ('H') and one Low ('L') abnormal analyte within visible window.
+    window_len = min(len(analytes), 28)
+    has_hi = any(a["flag"] == "H" for a in analytes[:window_len])
+    has_lo = any(a["flag"] == "L" for a in analytes[:window_len])
+    if not has_hi and window_len > 0:
+        cand_idx = next((i for i in range(window_len) if analytes[i]["flag"] == "N"), 0)
+        item = chosen_items[cand_idx]
+        lo, hi, dec = float(item["lo"]), float(item["hi"]), int(item["dec"])
+        span = max(0.1, hi - lo)
+        val = hi + rng.uniform(0.12 * span, 0.38 * span)
+        analytes[cand_idx]["value"] = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
+        analytes[cand_idx]["flag"] = "H"
+        analytes[cand_idx]["is_abnormal"] = True
+    if not has_lo and window_len > 1:
+        cand_idx = next(
+            (
+                i
+                for i in range(window_len)
+                if analytes[i]["flag"] == "N" and float(chosen_items[i]["lo"]) > 0.0
+            ),
+            None,
+        )
+        if cand_idx is not None:
+            item = chosen_items[cand_idx]
+            lo, hi, dec = float(item["lo"]), float(item["hi"]), int(item["dec"])
+            span = max(0.1, hi - lo)
+            val = max(0.01, lo - rng.uniform(0.10 * span, 0.30 * span))
+            analytes[cand_idx]["value"] = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
+            analytes[cand_idx]["flag"] = "L"
+            analytes[cand_idx]["is_abnormal"] = True
+
+    abnormal_count = sum(1 for a in analytes if a["is_abnormal"])
+    panel_id_set = set(requested_panels)
+    if panel_id_set == {"urinalysis"}:
+        sample_type = "Midstream Clean-Catch Urine (Sterile Container)"
+    elif panel_id_set == {"coagulation"}:
+        sample_type = "Citrated Platelet-Poor Plasma (3.2% Sodium Citrate)"
+    elif panel_id_set <= {"lipid", "thyroid", "kft", "lft", "vitamin", "inflammatory", "electrolytes"}:
+        sample_type = "Serum (Fasting 10-12 Hours)"
+    else:
+        sample_type = base_data["sample_type"]
+
+    lab_builtin_keys = frozenset(
+        {
+            "lab_name",
+            "nabl_accreditation",
+            "report_id",
+            "patient_name",
+            "uhid",
+            "patient_age",
+            "patient_sex",
+            "sample_date",
+            "report_date",
+            "referring_doctor",
+            "pathologist_name",
+            "pathologist_reg_no",
+            *(a["gt_key"] for a in analytes),
+            *(a["flag_gt_key"] for a in analytes if a["is_abnormal"]),
+        }
+    )
+    lab_aliases: dict[str, tuple[str, str]] = {
+        a["flag_gt_key"]: ("string", str(a["flag"])) for a in analytes
+    }
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol="₹",
+        builtin_gt_keys=lab_builtin_keys,
+        builtin_aliases=lab_aliases,
+    )
+    out = dict(base_data)
+    out["analytes"] = analytes
+    out["abnormal_count"] = abnormal_count
+    out["sample_type"] = sample_type
+    out["custom_fields"] = custom_fields
+    out["panels"] = list(dict.fromkeys(str(a["panel"]) for a in analytes))
+    out["panel_ids"] = list(dict.fromkeys(requested_panels))
+    return out
+
+
+def _calibrate_invoice_scale_for_overwrite(
+    data: dict[str, Any],
+    target_grand: Decimal,
+    *,
+    family: str,
+    rng: random.Random,
+) -> dict[str, Any]:
+    """Scale printed invoice lines near ``target_grand`` when pen overwrite targets ``grand_total``.
+
+    Prevents absurd 100x contradictions (e.g. tax exceeding overwritten grand_total) while keeping
+    the printed grand_total strictly distinct (~4-8% higher/lower) with exact GST arithmetic.
+    """
+    cent = Decimal("0.01")
+    if target_grand <= Decimal("0"):
+        return data
+    printed_grand = _parse_override_decimal(data.get("grand_total"))
+    printed_tax = _parse_override_decimal(data.get("tax_amount"))
+    if printed_grand is None or printed_grand <= Decimal("0"):
+        return data
+    rel_diff = abs(target_grand - printed_grand) / printed_grand
+    tax_exceeds = printed_tax is not None and printed_tax >= target_grand
+    if not tax_exceeds and rel_diff <= Decimal("0.30"):
+        return data
+
+    lines = data.get("lines")
+    if not isinstance(lines, Sequence) or not lines:
+        return data
+
+    # Target printed grand_total ~4-8% above target_grand so handwritten override looks like
+    # a realistic post-billing discount/rounding correction and tax never exceeds target_grand.
+    bump = Decimal(str(round(rng.uniform(1.04, 1.08), 4)))
+    desired_printed_grand = (target_grand * bump).quantize(cent, rounding=ROUND_HALF_UP)
+    scale = desired_printed_grand / printed_grand
+    if scale <= Decimal("0"):
+        return data
+
+    out = dict(data)
+    lines_copy = [dict(ln) for ln in lines]
+    is_gst_doc = bool(family == "gst_invoice" or out.get("is_gst"))
+    symbol = str(out.get("currency_symbol") or ("₹" if is_gst_doc else "$"))
+
+    def _fmt(v: Decimal) -> str:
+        return format_indian_currency(v) if is_gst_doc else format_money(v, symbol)
+
+    if family == "gst_invoice":
+        v_sc = str(out["vendor"]["state_code"])
+        b_sc = str(out["buyer"]["state_code"])
+        is_inter = bool(out.get("is_inter_state"))
+        new_sub = Decimal("0.00")
+        new_cgst = Decimal("0.00")
+        new_sgst = Decimal("0.00")
+        new_igst = Decimal("0.00")
+        hsn_agg: dict[tuple[str, int], dict[str, Decimal]] = {}
+        for ln in lines_copy:
+            qty = max(1, int(ln.get("qty") or 1))
+            old_up = Decimal(str(ln["unit_price"]))
+            new_up = max(Decimal("1.00"), (old_up * scale).quantize(cent, rounding=ROUND_HALF_UP))
+            taxable = (new_up * qty).quantize(cent, rounding=ROUND_HALF_UP)
+            gst_rate = int(ln["gst_rate"])
+            sp = compute_gst_split(taxable, gst_rate, v_sc, b_sc)
+            line_cgst = sp["cgst"]
+            line_sgst = sp["sgst"]
+            if not is_inter and line_cgst > line_sgst and new_cgst > new_sgst:
+                line_cgst, line_sgst = line_sgst, line_cgst
+            ln["unit_price"] = new_up
+            ln["unit_price_str"] = format_indian_currency(new_up)
+            ln["taxable"] = taxable
+            ln["taxable_str"] = format_indian_currency(taxable)
+            ln["cgst"] = line_cgst
+            ln["sgst"] = line_sgst
+            ln["igst"] = sp["igst"]
+            ln["line_gross"] = (taxable + sp["total_tax"]).quantize(cent, rounding=ROUND_HALF_UP)
+            ln["line_gross_str"] = format_indian_currency(ln["line_gross"])
+            new_sub += taxable
+            new_cgst += line_cgst
+            new_sgst += line_sgst
+            new_igst += sp["igst"]
+            hk = (str(ln["hsn"]), gst_rate)
+            if hk not in hsn_agg:
+                hsn_agg[hk] = {
+                    "taxable": Decimal("0.00"),
+                    "cgst": Decimal("0.00"),
+                    "sgst": Decimal("0.00"),
+                    "igst": Decimal("0.00"),
+                    "total_tax": Decimal("0.00"),
+                }
+            hsn_agg[hk]["taxable"] += taxable
+            hsn_agg[hk]["cgst"] += line_cgst
+            hsn_agg[hk]["sgst"] += line_sgst
+            hsn_agg[hk]["igst"] += sp["igst"]
+            hsn_agg[hk]["total_tax"] += sp["total_tax"]
+        new_tax = (new_cgst + new_sgst + new_igst).quantize(cent, rounding=ROUND_HALF_UP)
+        is_rcm = str(out.get("reverse_charge", "")).strip().lower() in ("yes", "true", "1")
+        new_grand = new_sub if is_rcm else (new_sub + new_tax).quantize(cent, rounding=ROUND_HALF_UP)
+        # Ensure printed grand_total stays strictly different from target_grand.
+        if abs(new_grand - target_grand) < Decimal("1.00") and lines_copy:
+            lines_copy[0]["unit_price"] = (lines_copy[0]["unit_price"] + Decimal("50.00")).quantize(
+                cent, rounding=ROUND_HALF_UP
+            )
+            return _calibrate_invoice_scale_for_overwrite(
+                {**out, "lines": lines_copy, "grand_total": new_grand, "tax_amount": new_tax},
+                target_grand,
+                family=family,
+                rng=rng,
+            )
+        out["lines"] = lines_copy
+        out["subtotal"] = new_sub
+        out["subtotal_str"] = format_indian_currency(new_sub)
+        out["cgst_total"] = new_cgst
+        out["cgst_total_str"] = format_indian_currency(new_cgst)
+        out["sgst_total"] = new_sgst
+        out["sgst_total_str"] = format_indian_currency(new_sgst)
+        out["igst_total"] = new_igst
+        out["igst_total_str"] = format_indian_currency(new_igst)
+        out["tax_amount"] = new_tax
+        out["tax_amount_str"] = format_indian_currency(new_tax)
+        out["grand_total"] = new_grand
+        out["grand_total_str"] = format_indian_currency(new_grand)
+        out["amount_in_words"] = amount_to_indian_words(new_grand)
+        out["hsn_summary"] = [
+            {
+                "hsn": hc,
+                "gst_rate": rp,
+                "taxable": agg["taxable"],
+                "taxable_str": format_indian_currency(agg["taxable"]),
+                "cgst_rate": 0 if is_inter else rp / 2,
+                "sgst_rate": 0 if is_inter else rp / 2,
+                "igst_rate": rp if is_inter else 0,
+                "cgst": agg["cgst"],
+                "cgst_str": format_indian_currency(agg["cgst"]),
+                "sgst": agg["sgst"],
+                "sgst_str": format_indian_currency(agg["sgst"]),
+                "igst": agg["igst"],
+                "igst_str": format_indian_currency(agg["igst"]),
+                "total_tax": agg["total_tax"],
+                "total_tax_str": format_indian_currency(agg["total_tax"]),
+            }
+            for (hc, rp), agg in sorted(hsn_agg.items())
+        ]
+        return out
+
+    # Single-page invoice (GST or non-GST)
+    new_sub = Decimal("0.00")
+    for ln in lines_copy:
+        qty = max(1, int(ln.get("qty") or 1))
+        old_up = Decimal(str(ln["unit_price"]))
+        new_up = max(Decimal("1.00"), (old_up * scale).quantize(cent, rounding=ROUND_HALF_UP))
+        lt = (new_up * qty).quantize(cent, rounding=ROUND_HALF_UP)
+        ln["unit_price"] = new_up
+        ln["unit_price_str"] = _fmt(new_up)
+        ln["line_total"] = lt
+        ln["line_total_str"] = _fmt(lt)
+        new_sub += lt
+    if out.get("is_gst"):
+        sp = compute_gst_split(
+            new_sub,
+            Decimal(str(out["tax_rate_pct"])),
+            str(out["vendor"]["state_code"]),
+            str(out["buyer"]["state_code"]),
+        )
+        out["cgst_total"] = sp["cgst"]
+        out["cgst_total_str"] = format_indian_currency(sp["cgst"])
+        out["sgst_total"] = sp["sgst"]
+        out["sgst_total_str"] = format_indian_currency(sp["sgst"])
+        out["igst_total"] = sp["igst"]
+        out["igst_total_str"] = format_indian_currency(sp["igst"])
+        new_tax = sp["total_tax"]
+    else:
+        new_tax = (new_sub * Decimal(str(out["tax_rate_pct"])) / Decimal(100)).quantize(
+            cent, rounding=ROUND_HALF_UP
+        )
+    is_rcm = bool(
+        out.get("is_gst")
+        and str(out.get("reverse_charge", "")).strip().lower() in ("yes", "true", "1")
+    )
+    new_grand = new_sub if is_rcm else (new_sub + new_tax).quantize(cent, rounding=ROUND_HALF_UP)
+    out["lines"] = lines_copy
+    out["subtotal"] = new_sub
+    out["subtotal_str"] = _fmt(new_sub)
+    out["tax_amount"] = new_tax
+    out["tax_amount_str"] = _fmt(new_tax)
+    out["grand_total"] = new_grand
+    out["grand_total_str"] = _fmt(new_grand)
+    return out
+
+
 def _build_lab_report_html(
     data: dict[str, Any],
     variant: str,
@@ -2622,15 +3320,28 @@ def _build_lab_report_html(
     mono_stack = f"'{css_names['mono']}'"
 
     lab = data["lab"]
-    # Display up to 28 analytes in a clean 2-column pathology panel grid so single-page never overflows.
+    # Display up to 28 analytes in a clean 1- or 2-column pathology panel grid so single-page never overflows.
     analytes = list(data["analytes"][:28])
-    mid = (len(analytes) + 1) // 2
-    left_rows = analytes[:mid]
-    right_rows = analytes[mid:]
+    panel_names = list(dict.fromkeys(str(a["panel"]) for a in analytes))
+    panel_subtitle = " · ".join(panel_names) if panel_names else "Clinical Pathology"
+    use_single_col = len(analytes) <= 10
+    if use_single_col:
+        left_rows = analytes
+        right_rows: list[dict[str, Any]] = []
+    else:
+        mid = (len(analytes) + 1) // 2
+        left_rows = analytes[:mid]
+        right_rows = analytes[mid:]
 
     def _render_subtable(rows: Sequence[dict[str, Any]], tbl_key: str) -> str:
         trs = []
+        last_panel = ""
         for a in rows:
+            if a["panel"] != last_panel:
+                last_panel = a["panel"]
+                trs.append(
+                    f'<tr class="panel-hdr"><td colspan="5">{_esc(last_panel)}</td></tr>'
+                )
             flag_cls = "flag-hi" if a["flag"] == "H" else ("flag-lo" if a["flag"] == "L" else "flag-ok")
             flag_txt = a["flag"] if a["is_abnormal"] else ""
             flag_key = str(a.get("flag_gt_key") or f"{a['gt_key']}_flag")
@@ -2654,23 +3365,40 @@ def _build_lab_report_html(
             f'<tbody>{"".join(trs)}</tbody></table>'
         )
 
+    panels_markup = (
+        f'<div class="panels-1col">{_render_subtable(left_rows, "blk_panel_left")}</div>'
+        if use_single_col
+        else (
+            '<div class="panels-2col">'
+            f'{_render_subtable(left_rows, "blk_panel_left")}'
+            f'{_render_subtable(right_rows, "blk_panel_right")}'
+            "</div>"
+        )
+    )
+
     css = font_css + f"""
-body {{ font-family: {font_stack}; padding: 16px 20px; font-size: 10.5px; line-height: 1.3; }}
-.report {{ border: 1.5px solid {accent}; padding: 14px 16px; background: #ffffff; }}
-.lab-hdr {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2.5px solid {accent}; padding-bottom: 8px; margin-bottom: 10px; }}
+body {{ font-family: {font_stack}; padding: 14px 18px; margin: 0; box-sizing: border-box; font-size: 10.5px; line-height: 1.28; }}
+.report {{ box-sizing: border-box; min-height: calc(100vh - 28px); display: flex; flex-direction: column; border: 1.5px solid {accent}; padding: 14px 16px; background: #ffffff; }}
+.lab-hdr {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2.5px solid {accent}; padding-bottom: 7px; margin-bottom: 8px; }}
 .lab-title {{ font-size: 16px; font-weight: 700; color: {accent}; }}
+.lab-panels-sub {{ font-size: 9.5px; color: #334155; font-weight: 600; margin-top: 2px; }}
 .nabl-badge {{ font-family: {mono_stack}; font-size: 10px; background: {tint}; border: 1px solid {accent}; color: {accent}; padding: 3px 6px; font-weight: 700; }}
-.pt-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 12px; background: {tint}; border: 1px solid #cbd5e1; padding: 7px 10px; margin-bottom: 10px; font-size: 10.5px; }}
+.pt-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 12px; background: {tint}; border: 1px solid #cbd5e1; padding: 7px 10px; margin-bottom: 9px; font-size: 10.5px; }}
 .panels-2col {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: start; }}
-table.lab-tbl {{ width: 100%; border-collapse: collapse; font-size: 9.5px; }}
+.panels-1col {{ width: 100%; }}
+table.lab-tbl {{ width: 100%; border-collapse: collapse; font-size: 9.4px; }}
 table.lab-tbl th {{ background: {accent}; color: #ffffff; padding: 4px 4px; text-align: left; font-size: 9px; }}
-table.lab-tbl td {{ border-bottom: 1px solid #e2e8f0; padding: 3.5px 4px; }}
+table.lab-tbl td {{ border-bottom: 1px solid #e2e8f0; padding: 3.2px 4px; }}
+.panels-1col table.lab-tbl {{ font-size: 10.5px; }}
+.panels-1col table.lab-tbl td {{ padding: 6px 6px; }}
+table.lab-tbl tr.panel-hdr td {{ background: {tint}; color: {accent}; font-weight: 700; border-top: 1px solid {accent}; font-size: 8.8px; padding: 3px 4px; }}
+.panels-1col table.lab-tbl tr.panel-hdr td {{ font-size: 10px; padding: 5px 6px; }}
 table.lab-tbl td.aval {{ font-family: {mono_stack}; font-weight: 700; text-align: right; white-space: nowrap; }}
 table.lab-tbl td.aflag {{ font-weight: 700; text-align: center; width: 18px; }}
 table.lab-tbl td.flag-hi {{ color: #b91c1c; }}
 table.lab-tbl td.flag-lo {{ color: #1d4ed8; }}
 table.lab-tbl td.aunit, table.lab-tbl td.aref {{ color: #475569; white-space: nowrap; font-size: 8.8px; }}
-.sig-footer {{ display: flex; justify-content: space-between; align-items: center; margin-top: 10px; border-top: 1px solid #cbd5e1; padding-top: 7px; font-size: 10px; }}
+.sig-footer {{ margin-top: auto; display: flex; justify-content: space-between; align-items: flex-end; border-top: 1px solid #cbd5e1; padding-top: 8px; font-size: 10px; }}
 """
     body_html = (
         '<div class="report">'
@@ -2678,6 +3406,7 @@ table.lab-tbl td.aunit, table.lab-tbl td.aref {{ color: #475569; white-space: no
         '<div data-gt="blk_title" data-gt-role="title" data-gt-type="string">'
         f'<div class="lab-title" data-gt="lab_name" data-gt-role="field" data-gt-type="string">{_esc(lab["name"])}</div>'
         f'<div>{_esc(lab["address"])}</div>'
+        f'<div class="lab-panels-sub">Department of Clinical Pathology · {_esc(panel_subtitle)}</div>'
         "</div>"
         '<div style="text-align:right;" data-gt="blk_nabl" data-gt-role="text" data-gt-type="string">'
         f'<div class="nabl-badge">NABL: <span data-gt="nabl_accreditation" data-gt-role="field" data-gt-type="string">{_esc(data["nabl_accreditation"])}</span></div>'
@@ -2692,10 +3421,7 @@ table.lab-tbl td.aunit, table.lab-tbl td.aref {{ color: #475569; white-space: no
         f'<div>Reported: <span data-gt="report_date" data-gt-role="field" data-gt-type="date">{_esc(data["report_date"])}</span></div>'
         f'<div>Ref. By: <span data-gt="referring_doctor" data-gt-role="field" data-gt-type="string">{_esc(data["referring_doctor"])}</span></div>'
         "</div>"
-        '<div class="panels-2col">'
-        f'{_render_subtable(left_rows, "blk_panel_left")}'
-        f'{_render_subtable(right_rows, "blk_panel_right")}'
-        "</div>"
+        f"{panels_markup}"
         f'{_render_custom_fields_table(data["custom_fields"])}'
         '<div class="sig-footer" data-gt="blk_footer" data-gt-role="caption" data-gt-type="string">'
         f'<div>Sample: {_esc(data["sample_type"])}. Flag H = High, L = Low vs Biological Reference Interval.</div>'
@@ -3401,6 +4127,11 @@ def build_multipage_document_template(
     page_count: int | None = None,
     reverse_charge: bool | None = None,
     field_overrides: Mapping[str, Any] | None = None,
+    panels: Any = None,
+    panel_types: Any = None,
+    brief: str | None = None,
+    target_fields: Sequence[str] | None = None,
+    grand_total_hint: Decimal | float | str | None = None,
 ) -> RenderedTemplateSpec:
     """Build a production-grade multi-page A4 (``<section class="page">``) document template.
 
@@ -3464,6 +4195,12 @@ def build_multipage_document_template(
             difficulty=difficulty,
             field_schema=field_schema,
         )
+        if grand_total_hint is not None:
+            parsed_hint = _parse_override_decimal(grand_total_hint)
+            if parsed_hint is not None:
+                data = _calibrate_invoice_scale_for_overwrite(
+                    data, parsed_hint, family="gst_invoice", rng=rng
+                )
         data = _apply_field_overrides("gst_invoice", data, ovr or None)
         html_doc, w, h, pinned, n_pages = _build_gst_invoice_multipage_html(
             data,
@@ -3485,8 +4222,29 @@ def build_multipage_document_template(
         variant = "bank_stmt_multipage_ledger"
         out_family = "bank_statement"
     elif fam in ("lab_report", "clinical_lab_report"):
-        data = sample_clinical_lab_report_data(
-            rng, n_analytes=eff_n_items, difficulty=difficulty, field_schema=field_schema
+        req_panels = resolve_lab_panels(
+            panels=panels,
+            panel_types=panel_types,
+            brief=brief,
+            template_family=family,
+            field_overrides=ovr,
+            field_schema=field_schema,
+            target_fields=target_fields,
+        )
+        prio_keys = [
+            *ovr.keys(),
+            *(field_schema or {}).keys(),
+            *(target_fields or ()),
+            *_extract_brief_priority_analyte_keys(brief),
+        ]
+        data = _sample_panel_selected_lab_data(
+            rng,
+            requested_panels=req_panels,
+            n_analytes=eff_n_items,
+            max_analytes=None,
+            difficulty=difficulty,
+            field_schema=field_schema,
+            priority_gt_keys=prio_keys,
         )
         data = _apply_field_overrides("lab_report", data, ovr or None)
         html_doc, w, h, pinned, n_pages = _build_multipage_lab_report_html(
@@ -3546,6 +4304,11 @@ def build_document_template(
     state_codes: Sequence[str | int] | Mapping[str, Any] | None = None,
     page_count: int | None = None,
     reverse_charge: bool | None = None,
+    panels: Any = None,
+    panel_types: Any = None,
+    brief: str | None = None,
+    target_fields: Sequence[str] | None = None,
+    grand_total_hint: Decimal | float | str | None = None,
 ) -> RenderedTemplateSpec:
     """Build a complete, 100% offline HTML document for ``family`` and ``split``."""
     if family not in DOCUMENT_FAMILIES:
@@ -3590,6 +4353,11 @@ def build_document_template(
                 page_count=page_count,
                 reverse_charge=reverse_charge,
                 field_overrides=field_overrides,
+                panels=panels,
+                panel_types=panel_types,
+                brief=brief,
+                target_fields=target_fields,
+                grand_total_hint=grand_total_hint,
             )
     else:
         variant = select_template_variant(family, split, rng)
@@ -3651,6 +4419,12 @@ def build_document_template(
                 reverse_charge=eff_rcm,
                 n_items=eff_n,
             )
+            if grand_total_hint is not None:
+                parsed_hint = _parse_override_decimal(grand_total_hint)
+                if parsed_hint is not None:
+                    data = _calibrate_invoice_scale_for_overwrite(
+                        data, parsed_hint, family="invoice", rng=rng
+                    )
             data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, pinned_paths = _build_invoice_html(
                 data, variant, bucket=bucket, role_paths=role_paths
@@ -3688,8 +4462,33 @@ def build_document_template(
                 data, variant, bucket=bucket, role_paths=role_paths
             )
         elif family == "lab_report":
-            data = sample_clinical_lab_report_data(
-                rng, n_analytes=26, difficulty=eff_diff, field_schema=field_schema
+            ovr_dict = dict(field_overrides or {})
+            eff_n_lab = _coerce_optional_int(
+                n_items if n_items is not None else (line_count if line_count is not None else ovr_dict.get("n_items"))
+            )
+            req_panels = resolve_lab_panels(
+                panels=panels,
+                panel_types=panel_types,
+                brief=brief,
+                template_family=template_variant or family,
+                field_overrides=ovr_dict,
+                field_schema=field_schema,
+                target_fields=target_fields,
+            )
+            prio_keys = [
+                *ovr_dict.keys(),
+                *(field_schema or {}).keys(),
+                *(target_fields or ()),
+                *_extract_brief_priority_analyte_keys(brief),
+            ]
+            data = _sample_panel_selected_lab_data(
+                rng,
+                requested_panels=req_panels,
+                n_analytes=eff_n_lab if req_panels else (eff_n_lab or 26),
+                max_analytes=28,
+                difficulty=eff_diff,
+                field_schema=field_schema,
+                priority_gt_keys=prio_keys,
             )
             data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, pinned_paths = _build_lab_report_html(
@@ -3726,6 +4525,7 @@ def build_document_template(
 
 
 __all__ = [
+    "CLINICAL_LAB_PANELS",
     "DOCUMENT_FAMILIES",
     "TEMPLATE_VARIANTS_BY_FAMILY",
     "V2_MULTIPAGE_VARIANTS",
@@ -3734,6 +4534,7 @@ __all__ = [
     "build_multipage_document_template",
     "is_non_document_decision_key",
     "prepare_custom_document_html",
+    "resolve_lab_panels",
     "resolve_pinned_font_paths",
     "select_template_variant",
 ]

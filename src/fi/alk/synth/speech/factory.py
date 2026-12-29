@@ -10,6 +10,8 @@ Parquet rows, and seals an ``asr_error_rate.v1`` ALK corpus bundle enforcing
 from __future__ import annotations
 
 import json
+import math
+import random
 import re
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -46,6 +48,7 @@ from .acoustic import (
     run_audio_critic,
 )
 from .dialogue import (
+    build_conflicting_crosstalk,
     generate_dialogue_script,
     parse_dialogue_turns,
     synthesize_dialogue,
@@ -56,6 +59,7 @@ from .scripts import (
     from_scenario_spec,
     generate_hard_spoken_script,
     generate_speech_script,
+    is_crosstalk_alias,
     resolve_hard_content_category,
     resolve_speech_language,
 )
@@ -70,6 +74,328 @@ from .tts_cloud import resolve_script_gated_lang, select_script_gated_voice
 
 SPEECH_FACTORY_VERSION = "1.0.0"
 DEFAULT_ASR_PROMPT = "Transcribe the spoken audio verbatim."
+
+# Diverse telephony / acoustic dialogue presets honored from explicit spec, mutations,
+# brief/prompt cues, or deterministic seeded rotation (never stamping identical car_cabin +
+# 12 dB cafe_babble onto every call).
+_DIALOGUE_ACOUSTIC_PRESETS: dict[str, dict[str, Any]] = {
+    "office_hum": {
+        "base_profile": "office",
+        "soundscape": "office_hum",
+        "caller_rir": "call_center_hall",
+        "agent_rir": None,
+        "caller_channel": "telephony",
+        "agent_channel": "telephony",
+        "snr_range": (14.5, 17.5),
+    },
+    "street_traffic": {
+        "base_profile": "noisy_street",
+        "soundscape": "street_traffic",
+        "caller_rir": None,
+        "agent_rir": None,
+        "caller_channel": "telephony",
+        "agent_channel": "telephony",
+        "snr_range": (10.5, 13.5),
+    },
+    "car_cabin": {
+        "base_profile": "telephony_8k",
+        "soundscape": "car_cabin",
+        "caller_rir": "car_cabin",
+        "agent_rir": None,
+        "caller_channel": "telephony",
+        "agent_channel": "telephony",
+        "snr_range": (11.0, 14.0),
+    },
+    "cafe_babble": {
+        "base_profile": "call_center",
+        "soundscape": "cafe_babble",
+        "caller_rir": "call_center_hall",
+        "agent_rir": None,
+        "caller_channel": "telephony",
+        "agent_channel": "telephony",
+        "snr_range": (11.0, 13.5),
+    },
+    "clean_telephony": {
+        "base_profile": "telephony_8k",
+        "soundscape": "clean_telephony",
+        "caller_rir": None,
+        "agent_rir": None,
+        "caller_channel": "clean_telephony",
+        "agent_channel": "clean_telephony",
+        "snr_range": (22.0, 26.0),
+    },
+    "voip_jitter": {
+        "base_profile": "telephony_8k",
+        "soundscape": "voip_jitter",
+        "caller_rir": None,
+        "agent_rir": None,
+        "caller_channel": "voip_jitter",
+        "agent_channel": "telephony",
+        "snr_range": (15.0, 18.5),
+    },
+}
+
+_DIALOGUE_ROTATION_PRESETS: tuple[str, ...] = (
+    "office_hum",
+    "street_traffic",
+    "car_cabin",
+    "cafe_babble",
+    "clean_telephony",
+    "voip_jitter",
+)
+
+_PRESET_NAME_ALIASES: dict[str, str] = {
+    "office_hum": "office_hum",
+    "office": "office_hum",
+    "office_noise": "office_hum",
+    "mains_hum": "office_hum",
+    "street_traffic": "street_traffic",
+    "street": "street_traffic",
+    "traffic": "street_traffic",
+    "noisy_street": "street_traffic",
+    "street_noise": "street_traffic",
+    "car_cabin": "car_cabin",
+    "car_interior": "car_cabin",
+    "car": "car_cabin",
+    "cafe_babble": "cafe_babble",
+    "call_center": "cafe_babble",
+    "babble": "cafe_babble",
+    "clean_telephony": "clean_telephony",
+    "clean_pstn": "clean_telephony",
+    "quiet_telephony": "clean_telephony",
+    "voip_jitter": "voip_jitter",
+    "voip": "voip_jitter",
+    "voip_plc": "voip_jitter",
+}
+
+_SINGLE_PROFILE_EXTRAS: dict[str, tuple[str, dict[str, Any] | None]] = {
+    "office_hum": ("office", None),
+    "street_traffic": ("noisy_street", None),
+    "car_cabin": ("telephony_8k", {"rir_preset": "car_cabin"}),
+    "car_interior": ("telephony_8k", {"rir_preset": "car_cabin"}),
+    "cafe_babble": ("call_center", {"rir_preset": "call_center_hall"}),
+    "clean_telephony": (
+        "telephony_8k",
+        {"rir_preset": None, "noise_snr_db": 32.0, "packet_loss_avg": 0.0},
+    ),
+    "voip_jitter": (
+        "telephony_8k",
+        {"rir_preset": None, "packet_loss_avg": 0.020, "packet_loss_burst_ms": 80.0},
+    ),
+    "voip": (
+        "telephony_8k",
+        {"rir_preset": None, "packet_loss_avg": 0.020, "packet_loss_burst_ms": 80.0},
+    ),
+}
+
+
+def _resolve_speech_acoustic_profile(raw_profile: str) -> tuple[str, dict[str, Any] | None]:
+    """Map canonical or extended acoustic profile names to ``(synth_profile, overrides)``."""
+    cleaned = str(raw_profile or "").strip().lower().replace("-", "_")
+    if cleaned in _SINGLE_PROFILE_EXTRAS:
+        base, ov = _SINGLE_PROFILE_EXTRAS[cleaned]
+        return base, (dict(ov) if ov is not None else None)
+    return resolve_synth_acoustic_profile(cleaned), None
+
+
+def _spec_requests_crosstalk(
+    data: Mapping[str, Any],
+    mutation_dicts: Sequence[Mapping[str, Any]],
+) -> tuple[bool, float | None]:
+    """Return ``(wants_crosstalk, snr_db_hint)`` from flags, hard categories, or mutations."""
+    wants = bool(data.get("include_crosstalk", False))
+    snr_hint: float | None = (
+        float(data["crosstalk_snr_db"]) if data.get("crosstalk_snr_db") is not None else None
+    )
+
+    hard_cat = data.get("hard_content_category")
+    cats_raw: list[str] = []
+    if isinstance(hard_cat, str) and hard_cat.strip():
+        cats_raw = [p.strip() for p in hard_cat.split(",") if p.strip()]
+    elif isinstance(hard_cat, Sequence) and not isinstance(hard_cat, (str, bytes)):
+        cats_raw = [str(p).strip() for p in hard_cat if str(p).strip()]
+    for c in cats_raw:
+        if is_crosstalk_alias(c) or resolve_hard_content_category(c) == "crosstalk_trap":
+            wants = True
+
+    for m in mutation_dicts:
+        op_name = str(m.get("op") or m.get("operator") or "").strip().lower()
+        if op_name == "call_center_crosstalk" or is_crosstalk_alias(op_name):
+            wants = True
+            if snr_hint is None and m.get("snr_db") is not None:
+                snr_hint = max(10.0, float(m["snr_db"]))
+    return wants, snr_hint
+
+
+def _infer_dialogue_acoustic_preset(
+    data: Mapping[str, Any],
+    *,
+    raw_profile: str,
+    mutation_dicts: Sequence[Mapping[str, Any]],
+    wants_crosstalk: bool,
+    seed: int,
+) -> str:
+    """Resolve a diverse dialogue acoustic preset from explicit spec, mutations, brief cues, or seed."""
+    # Tier 1a: explicit soundscape
+    raw_soundscape = str(data.get("soundscape") or "").strip().lower().replace("-", "_")
+    if raw_soundscape in _PRESET_NAME_ALIASES:
+        return _PRESET_NAME_ALIASES[raw_soundscape]
+
+    # Tier 1b: specific acoustic_profile (beyond generic telephony_8k / pstn_8khz)
+    raw_prof_clean = str(raw_profile or "").strip().lower().replace("-", "_")
+    if raw_prof_clean in _PRESET_NAME_ALIASES:
+        return _PRESET_NAME_ALIASES[raw_prof_clean]
+
+    # Tier 2: mutation cues
+    for m in mutation_dicts:
+        op_name = str(m.get("op") or m.get("operator") or "").strip().lower()
+        if op_name in ("street_horn_burst", "doppler_passby", "modulated_traffic"):
+            return "street_traffic"
+        if op_name == "packet_loss_jitter":
+            return "voip_jitter"
+        if op_name == "mains_hum":
+            return "office_hum"
+        if op_name == "room_rir":
+            rir_p = str(m.get("preset") or "").strip().lower()
+            if rir_p == "car_cabin":
+                return "car_cabin"
+            if rir_p == "call_center_hall":
+                return "cafe_babble"
+        if op_name == "soundscape":
+            kind = str(m.get("kind") or "").strip().lower().replace("-", "_")
+            if kind in _PRESET_NAME_ALIASES:
+                return _PRESET_NAME_ALIASES[kind]
+
+    if wants_crosstalk:
+        return "cafe_babble"
+
+    # Tier 3: brief / title / description / prompt cues
+    cue_parts = [
+        str(data.get(k) or "")
+        for k in ("brief", "title", "scenario_title", "description", "prompt")
+        if data.get(k)
+    ]
+    cue_text = " ".join(cue_parts).lower()
+    if cue_text:
+        if re.search(r"\b(voip|jitter|packet[\s_-]*loss|plc)\b", cue_text):
+            return "voip_jitter"
+        if re.search(r"\b(car[\s_-]*cabin|in[\s_-]*car|vehicle|highway|driving|cabin\s+reverb)\b", cue_text):
+            return "car_cabin"
+        if re.search(r"\b(street|traffic|roadside|horn|outdoor)\b", cue_text):
+            return "street_traffic"
+        if re.search(r"\b(office|cubicle|hvac|mains[\s_-]*hum|desk\s+hum)\b", cue_text):
+            return "office_hum"
+        if re.search(
+            r"\b(clean[\s_-]*telephony|quiet[\s_-]*line|clean[\s_-]*pstn|clean\s+narrowband)\b",
+            cue_text,
+        ):
+            return "clean_telephony"
+        if re.search(
+            r"\b(cafe|café|babble|call[\s_-]*center|call[\s_-]*centre|helpdesk|crosstalk|competing\s+speaker)\b",
+            cue_text,
+        ):
+            return "cafe_babble"
+
+    # Tier 4: deterministic seeded rotation across all 6 diverse presets
+    rot_rng = random.Random(int(seed) ^ 0xAC0571C)
+    return rot_rng.choice(_DIALOGUE_ROTATION_PRESETS)
+
+
+def _resolve_dialogue_acoustics(
+    data: Mapping[str, Any],
+    *,
+    raw_profile: str,
+    target_speaker: str,
+    mutation_dicts: Sequence[Mapping[str, Any]],
+    wants_crosstalk: bool,
+    seed: int,
+) -> dict[str, Any]:
+    """Compute effective profile, soundscape, RIR map, speaker channels, and SNR for a dialogue."""
+    raw_prof_clean = str(raw_profile or "telephony_8k").strip().lower().replace("-", "_")
+    base_profile, _ = _resolve_speech_acoustic_profile(raw_prof_clean)
+    if base_profile not in SYNTH_ACOUSTIC_PROFILES:
+        base_profile = "telephony_8k"
+
+    preset_name = _infer_dialogue_acoustic_preset(
+        data,
+        raw_profile=raw_prof_clean,
+        mutation_dicts=mutation_dicts,
+        wants_crosstalk=wants_crosstalk,
+        seed=seed,
+    )
+    preset = _DIALOGUE_ACOUSTIC_PRESETS[preset_name]
+
+    # Soundscape: explicit spec overrides preset default
+    explicit_soundscape = str(data.get("soundscape") or "").strip().lower().replace("-", "_")
+    soundscape = explicit_soundscape or str(preset["soundscape"])
+
+    # SNR: explicit spec overrides preset seeded range (clamped >= 10 dB target-speaker floor)
+    if data.get("expected_snr_db") is not None:
+        expected_snr_db = max(10.0, float(data["expected_snr_db"]))
+    else:
+        snr_rng = random.Random(int(seed) ^ 0x5A4D8)
+        lo_snr, hi_snr = preset["snr_range"]
+        expected_snr_db = round(float(snr_rng.uniform(lo_snr, hi_snr)), 1)
+
+    # Speaker channels: explicit spec overrides; non-telephony clean/studio uses headset unless telephony=True
+    explicit_channels = data.get("speaker_channels")
+    if isinstance(explicit_channels, Mapping) and explicit_channels:
+        speaker_channels = dict(explicit_channels)
+    elif raw_prof_clean in ("clean", "studio") and not bool(data.get("telephony", False)):
+        speaker_channels = {target_speaker: "headset", "agent": "headset"}
+    else:
+        speaker_channels = {
+            target_speaker: str(preset["caller_channel"]),
+            "agent": str(preset["agent_channel"]),
+        }
+
+    # Speaker RIR presets: explicit spec overrides preset default
+    explicit_rirs = data.get("speaker_rir_presets")
+    if isinstance(explicit_rirs, Mapping):
+        speaker_rir_presets = dict(explicit_rirs)
+    else:
+        speaker_rir_presets = {
+            target_speaker: preset["caller_rir"],
+            "agent": preset["agent_rir"],
+        }
+
+    return {
+        "acoustic_profile": base_profile,
+        "acoustic_preset": preset_name,
+        "soundscape": soundscape,
+        "expected_snr_db": expected_snr_db,
+        "speaker_channels": speaker_channels,
+        "speaker_rir_presets": speaker_rir_presets,
+    }
+
+
+def _build_verifiers_list(
+    verifier_id: str,
+    *,
+    has_entities: bool,
+) -> list[str]:
+    """Emit dual ``['spoken_entities.v1', 'asr_error_rate.v1']`` whenever entity extraction runs."""
+    if verifier_id == "spoken_entities.v1" and has_entities:
+        return ["spoken_entities.v1", "asr_error_rate.v1"]
+    if verifier_id == "asr_error_rate.v1":
+        return ["asr_error_rate.v1"]
+    if has_entities:
+        return list(dict.fromkeys([verifier_id, "spoken_entities.v1", "asr_error_rate.v1"]))
+    return [verifier_id]
+
+
+def _extract_verifier_config_for_gt(data: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Propagate optional ``verifier_config`` / ``max_wer`` / ``max_cer`` into ground truth."""
+    cfg: dict[str, Any] = {}
+    raw_vc = data.get("verifier_config")
+    if isinstance(raw_vc, Mapping):
+        for k, v in raw_vc.items():
+            if v is not None:
+                cfg[str(k)] = v
+    for key in ("max_wer", "max_cer"):
+        if data.get(key) is not None and key not in cfg:
+            cfg[key] = float(data[key])
+    return cfg or None
 
 
 def _default_dialogue_asr_prompt(target_speaker: str) -> str:
@@ -413,7 +739,7 @@ def generate_speech_rows(
         raise ValueError(
             f"generate_speech_rows requires modality='speech_asr', got {spec.modality!r}"
         )
-    profile = resolve_synth_acoustic_profile(spec.perturb_profile)
+    profile, profile_extra_overrides = _resolve_speech_acoustic_profile(spec.perturb_profile)
     if profile not in SYNTH_ACOUSTIC_PROFILES:
         raise ValueError(
             f"Unknown speech perturb_profile {spec.perturb_profile!r}; "
@@ -428,11 +754,11 @@ def generate_speech_rows(
     cache = TtsDiskCache(cache_dir) if cache_dir is not None else None
     eff_policy = render_policy_for_profile(profile, base=render_policy)
     extra = spec.extra if isinstance(spec.extra, Mapping) else {}
-    acoustic_overrides = (
-        dict(extra["acoustic_overrides"])
-        if isinstance(extra.get("acoustic_overrides"), Mapping)
-        else None
+    acoustic_overrides: dict[str, Any] | None = (
+        dict(profile_extra_overrides) if profile_extra_overrides is not None else None
     )
+    if isinstance(extra.get("acoustic_overrides"), Mapping):
+        acoustic_overrides = {**(acoustic_overrides or {}), **dict(extra["acoustic_overrides"])}
     spec_mutations = _extract_spec_mutations(extra)
     is_dialogue_mode = bool(extra.get("dialogue")) or str(extra.get("mode") or "").strip().lower() == "dialogue"
 
@@ -449,17 +775,21 @@ def generate_speech_rows(
     if is_dialogue_mode:
         dialogue_cfg = extra.get("dialogue") if isinstance(extra.get("dialogue"), Mapping) else {}
         n_turns = int(dialogue_cfg.get("n_turns", extra.get("n_turns", 6)))
-        expected_snr_db = (
-            float(dialogue_cfg["expected_snr_db"])
-            if dialogue_cfg.get("expected_snr_db") is not None
-            else 12.0
-        )
-        soundscape = str(dialogue_cfg.get("soundscape") or ("street_traffic" if profile == "noisy_street" else "cafe_babble"))
         verifier_override = str(extra.get("verifier_id") or "").strip()
+        merged_dlg_data = {**extra, **dialogue_cfg}
+        wants_ct, ct_snr_hint = _spec_requests_crosstalk(merged_dlg_data, spec_mutations)
         for i, doc_id in enumerate(doc_ids):
             split = split_map[doc_id]
             base_seed = spec.task_seed(i)
             lang = _select_language(spec, base_seed)
+            ac = _resolve_dialogue_acoustics(
+                merged_dlg_data,
+                raw_profile=spec.perturb_profile,
+                target_speaker=str(merged_dlg_data.get("target_speaker") or "caller"),
+                mutation_dicts=spec_mutations,
+                wants_crosstalk=wants_ct,
+                seed=base_seed,
+            )
             dlg_script = generate_dialogue_script(
                 domain=spec.domain,
                 split=split,
@@ -468,17 +798,21 @@ def generate_speech_rows(
                 n_turns=n_turns,
                 include_barge_in=bool(dialogue_cfg.get("include_barge_in", True)),
                 include_repair=bool(dialogue_cfg.get("include_repair", True)),
-                include_crosstalk=bool(dialogue_cfg.get("include_crosstalk", False)),
+                include_crosstalk=wants_ct,
+                hard_content_category=merged_dlg_data.get("hard_content_category"),
             )
+            eff_ct_snr = ct_snr_hint if ct_snr_hint is not None else dlg_script.crosstalk_snr_db
             dlg_res = synthesize_dialogue(
                 dlg_script.turns,
                 backend,
                 target_speaker=dlg_script.target_speaker,
+                speaker_channels=ac["speaker_channels"],
+                speaker_rir_presets=ac["speaker_rir_presets"],
                 target_sr=eff_policy.audio_sample_rate,
-                expected_snr_db=expected_snr_db,
-                soundscape=soundscape,
+                expected_snr_db=ac["expected_snr_db"],
+                soundscape=ac["soundscape"],
                 crosstalk_text=dlg_script.crosstalk_text,
-                crosstalk_snr_db=dlg_script.crosstalk_snr_db,
+                crosstalk_snr_db=eff_ct_snr,
                 seed=base_seed,
                 split=split,
                 lang=lang,
@@ -488,11 +822,22 @@ def generate_speech_rows(
             out_pcm = dlg_res.mixed_pcm
             out_sr = dlg_res.sample_rate
             mut_records: list[dict[str, Any]] = []
-            if spec_mutations:
+            non_ct_muts = [
+                m
+                for m in spec_mutations
+                if not (
+                    dlg_script.crosstalk_text
+                    and (
+                        str(m.get("op") or m.get("operator") or "").strip().lower() == "call_center_crosstalk"
+                        or is_crosstalk_alias(str(m.get("op") or m.get("operator") or ""))
+                    )
+                )
+            ]
+            if non_ct_muts:
                 out_pcm, out_sr, mut_records = apply_acoustic_mutations(
                     out_pcm,
                     sample_rate=out_sr,
-                    mutations=spec_mutations,
+                    mutations=non_ct_muts,
                     seed=base_seed,
                 )
             from ...harness.corpora.render import encode_pcm16_wav  # noqa: PLC0415
@@ -500,6 +845,7 @@ def generate_speech_rows(
             wav_bytes = encode_pcm16_wav(out_pcm, out_sr) if mut_records else dlg_res.wav_bytes
             corpus_lang = _normalize_corpus_language(lang)
             verifier_id = verifier_override or ("spoken_entities.v1" if dlg_script.entities and extra.get("entity_extraction") else "asr_error_rate.v1")
+            verifiers_list = _build_verifiers_list(verifier_id, has_entities=bool(dlg_script.entities))
             ref_payload: Any = (
                 dlg_script.entities if verifier_id == "spoken_entities.v1" else dlg_res.ground_truth["spoken_form"]
             )
@@ -528,6 +874,8 @@ def generate_speech_rows(
                 prompt = _default_dialogue_asr_prompt(dlg_script.target_speaker)
             else:
                 prompt = DEFAULT_ASR_PROMPT
+            if dlg_script.crosstalk_text:
+                prompt = _ensure_crosstalk_focus_prompt(prompt)
             labels = {
                 "domain": spec.domain,
                 "template_family": f"{spec.domain}_{split}_dialogue",
@@ -537,9 +885,11 @@ def generate_speech_rows(
             }
             metadata = {
                 **dlg_res.metadata,
-                "acoustic_profile": profile,
+                "acoustic_profile": ac["acoustic_profile"],
+                "acoustic_preset": ac["acoustic_preset"],
                 "domain": spec.domain,
                 "mutations": mut_records,
+                "verifiers": verifiers_list,
                 "tts_backend": backend.name,
                 "tts_license_spdx": backend.license_spdx,
             }
@@ -777,7 +1127,7 @@ def build_speech_corpus(
         tts_backend=tts_backend,
         cache_dir=cache_dir,
     )
-    resolved_profile = resolve_synth_acoustic_profile(spec.perturb_profile)
+    resolved_profile, _ = _resolve_speech_acoustic_profile(spec.perturb_profile)
     eff_policy = render_policy_for_profile(resolved_profile, base=render_policy)
 
     rows, stats = generate_speech_rows(
@@ -878,6 +1228,13 @@ def _spec_to_mapping(spec: Mapping[str, Any] | Any) -> dict[str, Any]:
         "telephony",
         "strict_tts",
         "prefer_tts_backend",
+        "brief",
+        "title",
+        "scenario_title",
+        "description",
+        "max_wer",
+        "max_cer",
+        "verifier_config",
     ):
         val = getattr(spec, attr, None)
         if val is not None and attr not in out:
@@ -994,18 +1351,45 @@ def materialize_dialogue(
         )
     cache = TtsDiskCache(cache_dir) if cache_dir is not None else None
     target_speaker = str(data.get("target_speaker") or "caller")
-    profile = resolve_synth_acoustic_profile(str(data.get("acoustic_profile") or "telephony_8k"))
+    acoustic_profile_explicit = (
+        bool(
+            ("acoustic_profile" in spec and str(spec.get("acoustic_profile") or "").strip())
+            or ("perturb_profile" in spec and str(spec.get("perturb_profile") or "").strip())
+        )
+        if isinstance(spec, Mapping)
+        else (
+            bool(
+                {"acoustic_profile", "perturb_profile"}
+                & set(getattr(spec, "model_fields_set", frozenset()))
+            )
+            if hasattr(spec, "model_fields_set")
+            else bool(str(data.get("acoustic_profile") or "").strip())
+        )
+    )
+    raw_profile = (
+        str(data.get("acoustic_profile") or "telephony_8k")
+        if acoustic_profile_explicit
+        else "telephony_8k"
+    )
+    mutation_dicts = _extract_spec_mutations(data)
+    wants_crosstalk, ct_snr_hint = _spec_requests_crosstalk(data, mutation_dicts)
+
+    ac = _resolve_dialogue_acoustics(
+        data,
+        raw_profile=raw_profile,
+        target_speaker=target_speaker,
+        mutation_dicts=mutation_dicts,
+        wants_crosstalk=wants_crosstalk,
+        seed=int(seed),
+    )
+    profile = ac["acoustic_profile"]
+    acoustic_preset = ac["acoustic_preset"]
     default_sr = 8_000 if profile == "telephony_8k" and data.get("target_sample_rate") is None else 16_000
     target_sr = int(data.get("target_sample_rate") or default_sr)
-    expected_snr_db = (
-        max(10.0, float(data["expected_snr_db"])) if data.get("expected_snr_db") is not None else 12.0
-    )
-    default_soundscape = (
-        "street_traffic"
-        if profile == "noisy_street"
-        else ("office_hum" if profile == "office" else "cafe_babble")
-    )
-    soundscape = str(data.get("soundscape") or default_soundscape)
+    expected_snr_db = float(ac["expected_snr_db"])
+    soundscape = str(ac["soundscape"])
+    speaker_channels = ac["speaker_channels"]
+    speaker_rir_presets = ac["speaker_rir_presets"]
     include_barge_in = bool(data.get("include_barge_in", True))
     raw_turns = data.get("dialogue_turns") if data.get("dialogue_turns") is not None else data.get("turns")
 
@@ -1022,9 +1406,16 @@ def materialize_dialogue(
         )
         entities = dict(data.get("entities") or {})
         crosstalk_text = str(data.get("crosstalk_text") or "")
-        crosstalk_snr_db = (
-            float(data["crosstalk_snr_db"]) if data.get("crosstalk_snr_db") is not None else None
-        )
+        crosstalk_snr_db = ct_snr_hint
+        if wants_crosstalk and not crosstalk_text.strip():
+            gen_ct_text, gen_ct_snr = build_conflicting_crosstalk(
+                entities=entities,
+                seed=int(seed),
+                language=language,
+            )
+            crosstalk_text = gen_ct_text
+            if crosstalk_snr_db is None:
+                crosstalk_snr_db = gen_ct_snr
     elif _looks_like_multiline_dialogue(data.get("text")):
         turns = parse_dialogue_turns(
             str(data["text"]),
@@ -1034,9 +1425,16 @@ def materialize_dialogue(
         )
         entities = dict(data.get("entities") or {})
         crosstalk_text = str(data.get("crosstalk_text") or "")
-        crosstalk_snr_db = (
-            float(data["crosstalk_snr_db"]) if data.get("crosstalk_snr_db") is not None else None
-        )
+        crosstalk_snr_db = ct_snr_hint
+        if wants_crosstalk and not crosstalk_text.strip():
+            gen_ct_text, gen_ct_snr = build_conflicting_crosstalk(
+                entities=entities,
+                seed=int(seed),
+                language=language,
+            )
+            crosstalk_text = gen_ct_text
+            if crosstalk_snr_db is None:
+                crosstalk_snr_db = gen_ct_snr
     else:
         default_n_turns = 8 if data.get("n_turns") is None and domain.lower().startswith("hinglish") else 6
         dlg_script = generate_dialogue_script(
@@ -1048,7 +1446,7 @@ def materialize_dialogue(
             target_speaker=target_speaker,
             include_barge_in=include_barge_in,
             include_repair=bool(data.get("include_repair", True)),
-            include_crosstalk=bool(data.get("include_crosstalk", False)),
+            include_crosstalk=wants_crosstalk,
             hard_content_category=data.get("hard_content_category"),
         )
         turns = dlg_script.turns
@@ -1056,32 +1454,34 @@ def materialize_dialogue(
         if isinstance(data.get("entities"), Mapping):
             entities.update(data["entities"])
         crosstalk_text = str(data.get("crosstalk_text") or dlg_script.crosstalk_text)
-        crosstalk_snr_db = (
-            float(data["crosstalk_snr_db"])
-            if data.get("crosstalk_snr_db") is not None
-            else dlg_script.crosstalk_snr_db
-        )
+        crosstalk_snr_db = ct_snr_hint if ct_snr_hint is not None else dlg_script.crosstalk_snr_db
 
-    mutation_dicts = _extract_spec_mutations(data)
     pre_codec_muts: list[dict[str, Any]] = []
     post_codec_muts: list[dict[str, Any]] = []
+    promoted_crosstalk_records: list[dict[str, Any]] = []
     for m in mutation_dicts:
         op_name = str(m.get("op") or m.get("operator") or "").strip().lower()
+        if crosstalk_text.strip() and (op_name == "call_center_crosstalk" or is_crosstalk_alias(op_name)):
+            promoted_crosstalk_records.append(
+                {
+                    "operator": "call_center_crosstalk",
+                    "requested_op": op_name,
+                    "stage_position": "pre_codec",
+                    "snr_db": float(crosstalk_snr_db if crosstalk_snr_db is not None else 10.0),
+                    "synthesized_competing_speaker": True,
+                }
+            )
+            continue
         if op_name in _PRE_CODEC_MUTATION_OPS:
             pre_codec_muts.append(m)
         else:
             post_codec_muts.append(m)
 
-    speaker_rir_presets = data.get("speaker_rir_presets")
-    if speaker_rir_presets is None:
-        caller_rir = "car_cabin" if profile in ("telephony_8k", "noisy_street") else "call_center_hall"
-        speaker_rir_presets = {target_speaker: caller_rir, "agent": None}
-
     dlg_res = synthesize_dialogue(
         turns,
         backend,
         target_speaker=target_speaker,
-        speaker_channels=data.get("speaker_channels"),
+        speaker_channels=speaker_channels,
         speaker_rir_presets=speaker_rir_presets,
         target_sr=target_sr,
         expected_snr_db=expected_snr_db,
@@ -1099,7 +1499,10 @@ def materialize_dialogue(
 
     out_pcm = dlg_res.mixed_pcm
     out_sr = dlg_res.sample_rate
-    mut_records: list[dict[str, Any]] = list(dlg_res.metadata.get("pre_codec_mutations") or ())
+    mut_records: list[dict[str, Any]] = [
+        *list(dlg_res.metadata.get("pre_codec_mutations") or ()),
+        *promoted_crosstalk_records,
+    ]
     if post_codec_muts:
         out_pcm, out_sr, post_records = apply_acoustic_mutations(
             out_pcm,
@@ -1120,12 +1523,24 @@ def materialize_dialogue(
     if isinstance(raw_overlap_band, Sequence) and not isinstance(raw_overlap_band, (str, bytes)) and len(raw_overlap_band) == 2:
         expected_overlap_band = (float(raw_overlap_band[0]), float(raw_overlap_band[1]))
 
+    # When both soundscape noise and competing-speaker crosstalk are mixed into noise_stem,
+    # their combined power sets the expected voiced SNR for audio_critic verification.
+    ct_expected_snr = dlg_res.metadata.get("expected_crosstalk_snr_db")
+    if ct_expected_snr is not None and expected_snr_db is not None:
+        critic_expected_snr_db: float | None = -10.0 * math.log10(
+            10.0 ** (-float(expected_snr_db) / 10.0) + 10.0 ** (-float(ct_expected_snr) / 10.0)
+        )
+    elif ct_expected_snr is not None:
+        critic_expected_snr_db = float(ct_expected_snr)
+    else:
+        critic_expected_snr_db = expected_snr_db
+
     critic_gate = run_audio_critic(
         out_pcm,
         out_sr,
         clean_stem=dlg_res.clean_target_stem if not post_codec_muts else None,
         noise_stem=dlg_res.noise_stem if not post_codec_muts else None,
-        expected_snr_db=expected_snr_db if not post_codec_muts else None,
+        expected_snr_db=critic_expected_snr_db if not post_codec_muts else None,
         is_dialogue=True,
         clipping_mutation_active=clipping_active,
         expected_overlap_band=expected_overlap_band,
@@ -1142,20 +1557,26 @@ def materialize_dialogue(
     else:
         verifier_id = "asr_error_rate.v1"
 
-    verifiers_list = (
-        ["spoken_entities.v1", "asr_error_rate.v1"]
-        if entities
-        else [verifier_id]
-    )
+    verifiers_list = _build_verifiers_list(verifier_id, has_entities=bool(entities))
 
     raw_custom_prompt = str(data.get("prompt") or "").strip()
+    has_crosstalk_active = bool(crosstalk_text and crosstalk_text.strip())
     is_multi_speaker_dialogue = (
         int(dlg_res.metadata.get("speaker_count", 1)) > 1
-        or bool(crosstalk_text and crosstalk_text.strip())
+        or has_crosstalk_active
     )
     if verifier_id == "spoken_entities.v1" and entities:
+        base_for_entities = raw_custom_prompt
+        if has_crosstalk_active:
+            base_for_entities = _ensure_crosstalk_focus_prompt(
+                base_for_entities
+                or (
+                    f"Transcribe only the {target_speaker}'s spoken turns verbatim and extract "
+                    f"the {target_speaker}'s spoken entities."
+                )
+            )
         prompt = _ensure_spoken_entities_prompt(
-            raw_custom_prompt,
+            base_for_entities,
             sorted(entities.keys()),
             target_speaker=target_speaker,
             is_dialogue=is_multi_speaker_dialogue,
@@ -1168,8 +1589,12 @@ def materialize_dialogue(
             if is_multi_speaker_dialogue
             else raw_custom_prompt
         )
+        if has_crosstalk_active:
+            prompt = _ensure_crosstalk_focus_prompt(prompt)
     elif is_multi_speaker_dialogue:
         prompt = _default_dialogue_asr_prompt(target_speaker)
+        if has_crosstalk_active:
+            prompt = _ensure_crosstalk_focus_prompt(prompt)
     else:
         prompt = DEFAULT_ASR_PROMPT
 
@@ -1183,6 +1608,9 @@ def materialize_dialogue(
         "verifiers": verifiers_list,
         "mutations_applied": mut_records,
     }
+    vc_for_gt = _extract_verifier_config_for_gt(data)
+    if vc_for_gt:
+        ground_truth["verifier_config"] = vc_for_gt
     digest = compute_materialization_digest(
         media_kind="audio",
         media_mime="audio/wav",
@@ -1217,6 +1645,7 @@ def materialize_dialogue(
             "domain": domain,
             "language": corpus_lang,
             "acoustic_profile": profile,
+            "acoustic_preset": acoustic_preset,
             "tts_backend": backend.name,
             "tts_license_spdx": backend.license_spdx,
             "silence_ratio": round(silence_ratio, 4),
@@ -1275,16 +1704,21 @@ def materialize_utterance(
         language_explicit=language_explicit,
     )
 
-    profile = resolve_synth_acoustic_profile(parsed.acoustic_profile or "clean") or "clean"
+    profile, profile_extra_overrides = _resolve_speech_acoustic_profile(parsed.acoustic_profile or "clean")
+    if not profile:
+        profile = "clean"
     if profile not in SYNTH_ACOUSTIC_PROFILES:
         raise ValueError(
             f"Unknown speech acoustic_profile {parsed.acoustic_profile!r}; "
             f"expected one of {tuple(SYNTH_ACOUSTIC_PROFILES)}"
         )
 
-    acoustic_overrides: dict[str, Any] | None = None
+    acoustic_overrides: dict[str, Any] | None = (
+        dict(profile_extra_overrides) if profile_extra_overrides is not None else None
+    )
     if telephony_flag and SYNTH_ACOUSTIC_PROFILES[profile].get("codec") is None:
         acoustic_overrides = {
+            **(acoustic_overrides or {}),
             "bandpass": (300.0, 3400.0),
             "codec": "g711_ulaw",
             "codec_sr": 8000,
@@ -1324,6 +1758,14 @@ def materialize_utterance(
             resolved_cat = resolve_hard_content_category(hard_content_cat, seed=attempt_seed)
             script = generate_hard_spoken_script(
                 category=resolved_cat,
+                split=eff_split,
+                seed=attempt_seed,
+                language=eff_lang_input,
+                domain=parsed.domain,
+            )
+        elif not is_authored and bool(raw_data.get("include_crosstalk", False)):
+            script = generate_hard_spoken_script(
+                category="crosstalk_trap",
                 split=eff_split,
                 seed=attempt_seed,
                 language=eff_lang_input,
@@ -1498,11 +1940,7 @@ def materialize_utterance(
         else:
             verifier_id = "asr_error_rate.v1"
 
-        verifiers_list = (
-            ["spoken_entities.v1", "asr_error_rate.v1"]
-            if merged_entities
-            else [verifier_id]
-        )
+        verifiers_list = _build_verifiers_list(verifier_id, has_entities=bool(merged_entities))
 
         raw_custom_prompt = str(parsed.prompt or "").strip()
         has_crosstalk_trap = bool(script.crosstalk_text and script.crosstalk_text.strip()) or any(
@@ -1533,6 +1971,9 @@ def materialize_utterance(
             "verifiers": verifiers_list,
             "mutations_applied": applied_muts,
         }
+        vc_for_gt = _extract_verifier_config_for_gt(raw_data)
+        if vc_for_gt:
+            ground_truth["verifier_config"] = vc_for_gt
         if script.romanized_form:
             ground_truth["romanized_form"] = script.romanized_form
         if merged_entities:
