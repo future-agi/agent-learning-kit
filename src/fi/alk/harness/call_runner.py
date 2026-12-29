@@ -1981,33 +1981,35 @@ def _action_log_rows(
 
 def _extract_mcp_jsonrpc_response(raw_result: Any, request_id: Any = None) -> dict[str, Any] | None:
     """The JSON-RPC 2.0 response in a proxied MCP answer: a JSON body, or the events of an SSE (`text/event-stream`)
-    one, where the response to `request_id` is taken before any other; None when it holds none. An SSE line ends only
-    at CR or LF: `splitlines` also breaks on characters a JSON string may hold as they are (U+2028, U+0085)."""
-    if isinstance(raw_result, dict):
-        return (
-            raw_result
-            if raw_result.get("jsonrpc") == "2.0" and ("result" in raw_result or "error" in raw_result)
-            else None
-        )
-    if not isinstance(raw_result, str):
-        return None
-    events: list[list[str]] = [[]]
-    for line in re.split(r"\r\n|\n|\r", raw_result):
-        if not line:
-            events.append([])
-        elif line.startswith("data:"):
-            events[-1].append(line[5:].removeprefix(" "))
+    one, matching `request_id` when known; None when it holds none. An SSE line ends only at CR or LF: `splitlines`
+    also breaks on characters a JSON string may hold as they are (U+2028, U+0085)."""
     responses: list[dict[str, Any]] = []
-    for payload in (raw_result, *("\n".join(lines) for lines in events if lines)):
-        try:
-            parsed = json.loads(payload)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0" and ("result" in parsed or "error" in parsed):
-            responses.append(parsed)
-    own = [one for one in responses if request_id is not None and one.get("id") == request_id]
-    answered = own or responses
-    return answered[-1] if answered else None
+    if isinstance(raw_result, dict):
+        if raw_result.get("jsonrpc") == "2.0" and ("result" in raw_result or "error" in raw_result):
+            responses.append(raw_result)
+    elif isinstance(raw_result, str):
+        events: list[list[str]] = [[]]
+        for line in re.split(r"\r\n|\n|\r", raw_result):
+            if not line:
+                events.append([])
+            elif line.startswith("data:"):
+                events[-1].append(line[5:].removeprefix(" "))
+        for payload in (raw_result, *("\n".join(lines) for lines in events if lines)):
+            try:
+                parsed = json.loads(payload)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0" and ("result" in parsed or "error" in parsed):
+                responses.append(parsed)
+    else:
+        return None
+    if request_id is not None:
+        responses = [
+            one
+            for one in responses
+            if one.get("id") == request_id and type(one.get("id")) is type(request_id)
+        ]
+    return responses[-1] if responses else None
 
 
 def _unwrap_mcp_tool_call(

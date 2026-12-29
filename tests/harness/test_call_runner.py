@@ -8966,7 +8966,7 @@ def test_tool_trace_unwraps_mcp_streamable_http_tools_call_rows(monkeypatch) -> 
             "mcp",
             None,
             {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "missing"}}},
-            sse_tool_error,
+            sse_tool_error.replace('"id":5', '"id":8'),
             True,
             "",
             8.0,
@@ -9124,3 +9124,49 @@ def test_mcp_world_row_and_otel_span_merge_into_one_attributed_call(monkeypatch,
     assert call.ok is True
     assert call.worker_id == "assistant"
     assert call.runtime_ids["event_id"] == "0000000000000002"
+
+
+def test_extract_mcp_jsonrpc_response_requires_matching_id_when_known() -> None:
+    sse_other_id = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":999,"result":{"content":[{"type":"text","text":"other answer"}],"isError":false}}\r\n\r\n'
+    )
+    sse_multiple = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":77,"result":{"content":[{"type":"text","text":"own answer"}],"isError":false}}\r\n\r\n'
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":999,"result":{"content":[{"type":"text","text":"later other answer"}],"isError":false}}\r\n\r\n'
+    )
+    dict_other_id = {
+        "jsonrpc": "2.0",
+        "id": 999,
+        "result": {"content": [{"type": "text", "text": "other dict"}], "isError": False},
+    }
+
+    assert cr._extract_mcp_jsonrpc_response(sse_other_id, 77) is None
+    assert cr._extract_mcp_jsonrpc_response(dict_other_id, 77) is None
+    assert cr._extract_mcp_jsonrpc_response(json.dumps(dict_other_id), 77) is None
+
+    # Unknown/absent request id keeps returning the last response.
+    unknown_sse = cr._extract_mcp_jsonrpc_response(sse_other_id, None)
+    assert unknown_sse is not None and unknown_sse["id"] == 999
+    unknown_dict = cr._extract_mcp_jsonrpc_response(dict_other_id, None)
+    assert unknown_dict == dict_other_id
+
+    # Matching id wins even when a later event belongs to another call.
+    matched = cr._extract_mcp_jsonrpc_response(sse_multiple, 77)
+    assert matched is not None and matched["id"] == 77
+
+    # Unwrapping a call whose request id is missing from the SSE body leaves raw_result intact.
+    tool_args, result, ok, error = cr._unwrap_mcp_tool_call(
+        {
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+        },
+        sse_other_id,
+        True,
+        "",
+    )
+    assert (tool_args, result, ok, error) == ({"topic": "billing"}, sse_other_id, True, "")
