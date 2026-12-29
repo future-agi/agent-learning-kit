@@ -762,16 +762,29 @@ def _adapt_entrypoint(obj: Any) -> Any:
     return obj
 
 
-def _load_callback() -> Any:
-    target = os.environ["ALK_CALLBACK_ENTRYPOINT"]
+class _CallbackNotCallableError(RuntimeError):
+    """Raised when the resolved callback entrypoint object is not callable."""
+
+
+def _parse_callback_entrypoint(target: str) -> tuple[str, list[str]] | None:
+    """Split ``module:attr.path`` into ``(module_name, parts)``, or None when malformed."""
     module_name, separator, attribute = target.partition(":")
     if not separator or not module_name or not attribute:
+        return None
+    parts = [part for part in attribute.split(".") if part]
+    if not parts:
+        return None
+    return module_name, parts
+
+
+def _load_callback() -> Any:
+    target = os.environ["ALK_CALLBACK_ENTRYPOINT"]
+    parsed = _parse_callback_entrypoint(target)
+    if parsed is None:
         raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
+    module_name, parts = parsed
     try:
         obj: Any = importlib.import_module(module_name)
-        parts = [part for part in attribute.split(".") if part]
-        if not parts:
-            raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
         parent: Any = None
         for part in parts:
             parent = obj
@@ -827,7 +840,9 @@ def _load_callback() -> Any:
             "command instead of kind='callable'"
         ) from None
     if not callable(obj):
-        raise RuntimeError(f"callback entrypoint is not callable: {target!r}")
+        raise _CallbackNotCallableError(
+            f"callback entrypoint is not callable: {target!r}"
+        )
     return _adapt_hayhooks_method(obj)
 
 
@@ -1566,20 +1581,18 @@ def _compiled_langgraph_target(obj: Any) -> Any:
 
 
 def _cached_entrypoint_object() -> Any:
-    target = os.environ.get("ALK_CALLBACK_ENTRYPOINT", "")
-    module_name, separator, attribute = target.partition(":")
-    if not separator or not module_name or not attribute:
+    parsed = _parse_callback_entrypoint(os.environ.get("ALK_CALLBACK_ENTRYPOINT", ""))
+    if parsed is None:
         return None
+    module_name, parts = parsed
     obj: Any = sys.modules.get(module_name)
     if obj is None:
         return None
-    parts = [part for part in attribute.split(".") if part]
-    if not parts:
-        return None
     for part in parts:
-        if not hasattr(obj, part):
+        try:
+            obj = getattr(obj, part)
+        except AttributeError:
             return None
-        obj = getattr(obj, part)
     return obj
 
 
@@ -1596,12 +1609,8 @@ def main() -> None:
         callback: Any = None
         try:
             callback = _load_callback()
-        except RuntimeError as exc:
-            target = os.environ.get("ALK_CALLBACK_ENTRYPOINT", "")
-            if (
-                langgraph_source is None
-                or str(exc) != f"callback entrypoint is not callable: {target!r}"
-            ):
+        except _CallbackNotCallableError:
+            if langgraph_source is None:
                 raise
             graph = _compiled_langgraph_target(_cached_entrypoint_object())
             if graph is None:
