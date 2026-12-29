@@ -12,18 +12,20 @@ All notable release changes for Agent Learning Kit are tracked here.
   `fi.alk.harness.compose_discovery`, `fi.alk.harness.source_schema.live`,
   `fi.alk.harness.generated_runtime`):
   - Callback adapter regressions and Hayhooks dispatch: bind `user_prompt` when required or defaulted to
-    `None` or `""` (keeping any non-empty text default as configured, when no primary prompt or other
-    unbound required parameter is present), so callables such as `def f(request, user_prompt=None)` and
-    `def f(request, user_prompt="")` keep receiving their primary argument while `def f(user_prompt="",
-    messages=None)` and `def f(state=None, user_prompt="")` still receive the utterance; unify
-    `_can_fill_with_introspection`/`_call_with_introspection` and `_can_fill_hayhooks_method`/
-    `_call_hayhooks_method` behind shared planners; keep Pydantic AI `Agent` subclasses that override `run`
-    or `run_sync` with custom signatures or plain `str`/`dict` results on the plain callback path while
-    keeping framework `Agent` runs wrapped; prefer overridden `run_chat_completion`/
-    `run_chat_completion_async` ahead of `run_api`/`run_api_async` on Hayhooks wrappers and pick the
-    highest-priority fillable run method lazily (deferring `**kwargs`-only chat methods whose parameters
-    are hidden behind any other fillable method, and falling back to plain `run` when overridden Hayhooks
-    methods require unfillable parameters).
+    `None` or empty/whitespace-only text (keeping non-empty text and non-string defaults such as `0` or
+    `b""` as configured, when no primary prompt or other unbound required parameter is present), so
+    callables such as `def f(request, user_prompt=None)` and `def f(request, user_prompt="")` keep
+    receiving their primary argument while `def f(user_prompt="", messages=None)` and `def f(state=None,
+    user_prompt=" ")` still receive the utterance; unify `_can_fill_with_introspection`/
+    `_call_with_introspection` and `_load_callback`/`_can_fill_hayhooks_method`/`_call_hayhooks_method`
+    behind shared planners; keep Pydantic AI `Agent` subclasses that override `run` or `run_sync` with
+    custom signatures or plain `str`/`dict` results on the plain callback path while keeping framework
+    `Agent` runs wrapped; prefer overridden `run_chat_completion`/`run_chat_completion_async` ahead of
+    `run_api`/`run_api_async` on Hayhooks wrappers only when the shared planner knows the method delivers
+    the user's message to `messages` or a named non-`model`/`body` parameter (deferring `()`, `(model)`,
+    `(body)`, `(*args)`, and `**kwargs`-only chat methods until no other method can be filled, using
+    introspection when a `**kwargs` chat method names another parameter, and falling back to plain `run`
+    when overridden Hayhooks methods cannot be filled).
   - MCP, stdio, world, and Node hook follow-ups: match JSON-RPC ids in `_extract_mcp_jsonrpc_response` when
     `request_id` is known (preferring exact id matches, then string/int equivalents, then null/missing-id
     responses and `"server-error"` error replies, then the last unmatched error even when unmatched results

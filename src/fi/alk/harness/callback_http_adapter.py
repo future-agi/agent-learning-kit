@@ -168,60 +168,86 @@ def _hayhooks_method_name(method: Any, method_name: str | None = None) -> str:
     return raw if isinstance(raw, str) else ""
 
 
+_HAYHOOKS_CHAT_META_PARAMS = ("model", "body")
+
+
 def _plan_hayhooks_call(
-    sig: inspect.Signature,
     method: Any,
     payload: dict[str, Any],
     method_name: str | None = None,
     *,
     probe: bool = False,
-) -> tuple[list[Any], dict[str, Any]]:
-    """Build ``(pos_args, kw_args)`` for calling a Hayhooks run method with ``payload``."""
+) -> tuple[list[Any], dict[str, Any], bool] | None:
+    """Build ``(pos_args, kw_args, delivers_message)`` for a Hayhooks method, or ``None``."""
     name = _hayhooks_method_name(method, method_name)
+    is_chat = name in _HAYHOOKS_RUN_METHODS and "chat_completion" in name
+    try:
+        sig = inspect.signature(method)
+    except (TypeError, ValueError):
+        utterance, _, _ = _utterance_and_messages(payload)
+        arg = (
+            None
+            if probe
+            else (_build_agent_input(payload) if AgentInput is not None else utterance)
+        )
+        return [arg], {}, not is_chat
     params = sig.parameters
     takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-    if (
-        name in _HAYHOOKS_RUN_METHODS
-        and "chat_completion" in name
-        and ("messages" in params or takes_any)
-    ):
+    only_chat_meta = not any(
+        p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        and p.name not in _HAYHOOKS_CHAT_META_PARAMS
+        for p in params.values()
+    )
+    if is_chat and ("messages" in params or (takes_any and only_chat_meta)):
         _, messages, _ = _utterance_and_messages(payload)
         arguments: dict[str, Any] = {"model": _HAYHOOKS_MODEL, "messages": messages}
         arguments["body"] = {**arguments, "stream": False}
-        return [], {
+        pos_args: list[Any] = []
+        kw_args = {
             arg: arguments[arg]
             for arg in arguments
             if takes_any or arg in params
         }
-    return _plan_introspection_call(sig, method, payload, probe=probe)
+        use_chat_branch = True
+    else:
+        pos_args, kw_args = _plan_introspection_call(sig, method, payload, probe=probe)
+        use_chat_branch = False
+    try:
+        bound = sig.bind(*pos_args, **kw_args)
+    except TypeError:
+        return None
+    if not is_chat:
+        delivers_message = True
+    elif use_chat_branch:
+        delivers_message = "messages" in params
+    else:
+        delivers_message = any(
+            param_name not in _HAYHOOKS_CHAT_META_PARAMS
+            and not (param_name in _THREAD_PARAMS and param_name in kw_args)
+            and params[param_name].kind
+            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            for param_name in bound.arguments
+        )
+    return pos_args, kw_args, delivers_message
 
 
 def _call_hayhooks_method(
     method: Any, payload: dict[str, Any], method_name: str | None = None
 ) -> Any:
     """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
-    try:
-        sig = inspect.signature(method)
-    except (TypeError, ValueError):
-        return _call_with_introspection(method, payload)
-    pos_args, kw_args = _plan_hayhooks_call(sig, method, payload, method_name)
+    plan = _plan_hayhooks_call(method, payload, method_name)
+    if plan is None:
+        raise TypeError(
+            "cannot satisfy required parameters of "
+            f"{_hayhooks_method_name(method, method_name) or method!r}"
+        )
+    pos_args, kw_args, _ = plan
     return method(*pos_args, **kw_args)
 
 
 def _can_fill_hayhooks_method(method: Any, method_name: str | None = None) -> bool:
     """Whether the adapter can satisfy every required parameter of a candidate wrapper method."""
-    try:
-        sig = inspect.signature(method)
-    except (TypeError, ValueError):
-        return True
-    pos_args, kw_args = _plan_hayhooks_call(
-        sig, method, _PROBE_PAYLOAD, method_name, probe=True
-    )
-    try:
-        sig.bind(*pos_args, **kw_args)
-    except TypeError:
-        return False
-    return True
+    return _plan_hayhooks_call(method, _PROBE_PAYLOAD, method_name, probe=True) is not None
 
 
 def _adapt_hayhooks_method(method: Any, method_name: str | None = None) -> Any:
@@ -974,27 +1000,18 @@ def _load_callback() -> Any:
                         if first_callable is None:
                             first_callable = candidate
                             first_name = method_name
-                        if _can_fill_hayhooks_method(candidate, method_name):
-                            if (
-                                method_name in _HAYHOOKS_RUN_METHODS
-                                and "chat_completion" in method_name
-                            ):
-                                try:
-                                    cand_params = inspect.signature(
-                                        candidate
-                                    ).parameters
-                                except (TypeError, ValueError):
-                                    cand_params = {}
-                                if "messages" not in cand_params and any(
-                                    p.kind is inspect.Parameter.VAR_KEYWORD
-                                    for p in cand_params.values()
-                                ):
-                                    if deferred_chat is None:
-                                        deferred_chat = (candidate, method_name)
-                                    continue
-                            bound = candidate
-                            bound_name = method_name
-                            break
+                        plan = _plan_hayhooks_call(
+                            candidate, _PROBE_PAYLOAD, method_name, probe=True
+                        )
+                        if plan is None:
+                            continue
+                        if not plan[2]:
+                            if deferred_chat is None:
+                                deferred_chat = (candidate, method_name)
+                            continue
+                        bound = candidate
+                        bound_name = method_name
+                        break
                     if bound is None and deferred_chat is not None:
                         bound, bound_name = deferred_chat
                     if bound is None:
@@ -1519,7 +1536,7 @@ def _match_introspection_params(
             if (
                 _is_required_param(param)
                 or param.default is None
-                or (isinstance(param.default, str) and param.default == "")
+                or (isinstance(param.default, str) and not param.default.strip())
             ):
                 bound[name] = "utterance"
                 matched = True
