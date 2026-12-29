@@ -1099,7 +1099,7 @@ def test_explicit_promptless_router_worker_preserves_four_nodes(tmp_path: Path) 
     assert agent["behaviour"][1]["transitions"] == ["compliance"]
     assert agent["behaviour"][1]["instructions"] == (
         "You are a senior Billing & Revenue Operations specialist.\n"
-        "[Skill: refund-policy]\n"
+        "[Dynamic: _load_skill(refund-policy)]\n"
         "Always check account status and 90-day credit limits before issuing credits."
     )
     assert agent["behaviour"][2]["transitions"] == ["compliance"]
@@ -1505,13 +1505,13 @@ def test_sequential_pipeline_with_covered_root_emits_no_synthetic_main(tmp_path:
 
 
 # ---------------------------------------------------------------------------
-# TH-16852: Clean extraction of Python string concatenations with helper calls
+# Clean extraction of Python string concatenations with dynamic calls
 # ---------------------------------------------------------------------------
 
 
 _EXPECTED_BILLING_PROMPT = (
     "You are a senior Billing & Revenue Operations specialist.\n"
-    "[Skill: refund-policy]\n"
+    "[Dynamic: _load_skill(refund-policy)]\n"
     "Always check account status and 90-day credit limits before issuing credits."
 )
 
@@ -1552,14 +1552,6 @@ _EXPECTED_BILLING_PROMPT = (
             id="multiline-unparenthesized-kwarg-with-comma",
         ),
         pytest.param(
-            'PROMPT = (\n'
-            '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
-            '    + self._load_skill(name="refund-policy")\n'
-            '    + "\\nAlways check account status and 90-day credit limits before issuing credits."\n'
-            ').strip()',
-            id="method-skill-loader-with-strip",
-        ),
-        pytest.param(
             'PROMPT = "\\n".join([\n'
             '    "You are a senior Billing & Revenue Operations specialist.",\n'
             '    _load_skill("refund-policy"),\n'
@@ -1571,22 +1563,29 @@ _EXPECTED_BILLING_PROMPT = (
             'PROMPT = f"""You are a senior Billing & Revenue Operations specialist.\n'
             '{_load_skill("refund-policy")}\n'
             'Always check account status and 90-day credit limits before issuing credits."""',
-            id="fstring-with-skill-loader",
+            id="fstring-with-call",
         ),
     ],
 )
 def test_mixed_python_concat_prompt_is_cleaned_and_idempotent(raw: str) -> None:
     from fi.alk.providers.agent import _clean_prompt_text
 
-    cleaned = _clean_prompt_text(raw)
+    cleaned = _clean_prompt_text(raw, from_source=True)
     assert cleaned == _EXPECTED_BILLING_PROMPT
-    assert "_load_skill" not in cleaned
     assert "\\n" not in cleaned
-    assert _clean_prompt_text(cleaned) == cleaned
+    assert _clean_prompt_text(cleaned, from_source=True) == cleaned
 
-    # Also verify through build_authored_agent on a worker unit.
+    # Also verify through build_authored_agent on a source-backed worker unit.
     agent = build_authored_agent(
-        _contract(workers=[{"id": "billing", "instructions": raw}])
+        _contract(
+            workers=[
+                {
+                    "id": "billing",
+                    "instructions": raw,
+                    "prompt_from": [{"path": "graph.py", "start_line": 1, "end_line": 3}],
+                }
+            ]
+        )
     )
     billing_unit = next(u for u in agent["behaviour"] if u["id"] == "billing")
     assert billing_unit["instructions"] == _EXPECTED_BILLING_PROMPT
@@ -1597,8 +1596,32 @@ def test_mixed_python_concat_prompt_is_cleaned_and_idempotent(raw: str) -> None:
     [
         pytest.param(
             'PROMPT = "You are a specialist." + _load_skill("refund-policy") + "Always verify."',
-            "You are a specialist. [Skill: refund-policy] Always verify.",
+            "You are a specialist. [Dynamic: _load_skill(refund-policy)] Always verify.",
             id="spacing-inserted-when-abutting",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist." + get_skill("refund-policy") + "Always verify."',
+            "You are a specialist. [Dynamic: get_skill(refund-policy)] Always verify.",
+            id="uniform-placeholder-across-callee-names",
+        ),
+        pytest.param(
+            'PROMPT = f"You are a specialist.\\n{_load_skill(\'refund-policy\')}\\nBe concise."',
+            "You are a specialist.\n[Dynamic: _load_skill(refund-policy)]\nBe concise.",
+            id="fstring-load-skill-uniform-placeholder",
+        ),
+        pytest.param(
+            'PROMPT = f"You are a specialist.\\n{get_skill(\'refund-policy\')}\\nBe concise."',
+            "You are a specialist.\n[Dynamic: get_skill(refund-policy)]\nBe concise.",
+            id="fstring-get-skill-uniform-placeholder",
+        ),
+        pytest.param(
+            'PROMPT = (\n'
+            '    "You are a specialist.\\n"\n'
+            '    + self._load_skill(name="refund-policy")\n'
+            '    + "\\nBe concise."\n'
+            ').strip()',
+            "You are a specialist.\n[Dynamic: self._load_skill(refund-policy)]\nBe concise.",
+            id="method-call-with-strip",
         ),
         pytest.param(
             'PROMPT = "You are a specialist.\\n" + get_policy("returns") + "\\nBe concise."',
@@ -1622,8 +1645,23 @@ def test_mixed_python_concat_prompt_is_cleaned_and_idempotent(raw: str) -> None:
         ),
         pytest.param(
             'PROMPT = "You are a specialist.\\n" + get_loader().load_skills("billing", "tax")',
-            "You are a specialist.\n[Skill: billing, tax]",
-            id="chained-call-multiple-skills",
+            "You are a specialist.\n[Dynamic: get_loader().load_skills(billing, tax)]",
+            id="chained-call-multiple-args",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + get_policy("refund-" + "policy")',
+            "You are a specialist.\n[Dynamic: get_policy(refund-policy)]",
+            id="call-with-static-plus-arg",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + get_policy("refund-" + DYNAMIC_SUFFIX)',
+            "You are a specialist.\n[Dynamic: get_policy]",
+            id="call-refuses-dynamic-arg-expression",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + get_policy(f"refund-{DYNAMIC_SUFFIX}")',
+            "You are a specialist.\n[Dynamic: get_policy]",
+            id="call-refuses-unresolved-fstring-arg",
         ),
         pytest.param(
             '    "Line one.\\n"\n    "Line two."',
@@ -1632,8 +1670,8 @@ def test_mixed_python_concat_prompt_is_cleaned_and_idempotent(raw: str) -> None:
         ),
         pytest.param(
             'PROMPT = "You are a specialist." + _load_skill("refund-policy").strip() + "Always verify."',
-            "You are a specialist. [Skill: refund-policy] Always verify.",
-            id="stripped-skill-loader-preserves-spacing",
+            "You are a specialist. [Dynamic: _load_skill(refund-policy)] Always verify.",
+            id="stripped-call-preserves-spacing",
         ),
         pytest.param(
             'PROMPT = "You are a specialist.\\n" + get_policy("returns").strip() + "\\nBe concise."',
@@ -1650,22 +1688,42 @@ def test_mixed_python_concat_prompt_is_cleaned_and_idempotent(raw: str) -> None:
 def test_dynamic_concat_variants_clean_predictably(raw: str, expected: str) -> None:
     from fi.alk.providers.agent import _clean_prompt_text
 
-    assert _clean_prompt_text(raw) == expected
+    assert _clean_prompt_text(raw, from_source=True) == expected
+
+
+def test_reader_written_quoted_multiline_instructions_stay_verbatim_as_on_dev() -> None:
+    """Reader-written instructions without prompt_from must not be merged as Python implicit
+    string concatenation, preserving exact dev behaviour and setup_hash."""
+    raw = '"Be polite."\n"Never share account data."'
+    agent = build_authored_agent(
+        _contract(
+            tools=[{"name": "t1"}],
+            workers=[{"id": "helper", "tools": ["t1"], "instructions": raw}],
+        )
+    )
+    assert agent["behaviour"][1]["instructions"] == raw
+    assert (
+        agent["setup_hash"]
+        == "sh1:8c7b459b6e6c84fed9fb0e9b587d26d4785ed0cc83d21d8ff4f6d7e27cb1166b"
+    )
+
+    single = build_authored_agent(_contract(system_prompt_excerpt=raw))
+    assert single["behaviour"][0]["instructions"] == raw
 
 
 def test_long_plus_chains_evaluate_iteratively_without_recursion_error() -> None:
     import ast
 
-    from fi.alk.providers.agent import _clean_prompt_text, _string_value
+    from fi.alk.providers.agent import _clean_prompt_text, string_value
 
     # Left-nested 2000-term chain parsed directly from Python AST.
     left_node: ast.AST = ast.Constant(value="a")
     for _ in range(1999):
         left_node = ast.BinOp(left=left_node, op=ast.Add(), right=ast.Constant(value="b"))
-    left_result = _string_value(left_node)
+    left_result = string_value(left_node)
     assert left_result == "a" + "b" * 1999
 
-    # Right-nested 2000-term chain mixed with a skill loader (would blow a left-only loop).
+    # Right-nested 2000-term chain mixed with a call (would blow a left-only loop).
     right_node: ast.AST = ast.Constant(value="z")
     for _ in range(1999):
         right_node = ast.BinOp(left=ast.Constant(value="x"), op=ast.Add(), right=right_node)
@@ -1679,12 +1737,12 @@ def test_long_plus_chains_evaluate_iteratively_without_recursion_error() -> None
         op=ast.Add(),
         right=ast.BinOp(left=ast.Constant(value="\n"), op=ast.Add(), right=right_node),
     )
-    mixed_result = _string_value(mixed_right)
-    assert mixed_result == "Start\n[Skill: refund-policy]\n" + "x" * 1999 + "z"
+    mixed_result = string_value(mixed_right)
+    assert mixed_result == "Start\n[Dynamic: _load_skill(refund-policy)]\n" + "x" * 1999 + "z"
 
     # Also verify a long parsed snippet via _clean_prompt_text.
     parsed_chain = "PROMPT = " + " + ".join(['"a"'] * 500) + ' + _load_skill("p")'
-    assert _clean_prompt_text(parsed_chain) == "a" * 500 + " [Skill: p]"
+    assert _clean_prompt_text(parsed_chain) == "a" * 500 + " [Dynamic: _load_skill(p)]"
 
 
 @pytest.mark.parametrize(
@@ -1706,7 +1764,10 @@ def test_long_plus_chains_evaluate_iteratively_without_recursion_error() -> None
         pytest.param("1 + 2", id="arithmetic-sum"),
         pytest.param("PROMPT = a + b", id="assigned-identifier-sum"),
         pytest.param('PROMPT = "a" + 1', id="invalid-str-plus-int"),
-        pytest.param("PROMPT = build_prompt()", id="standalone-non-skill-call"),
+        pytest.param("PROMPT = build_prompt()", id="standalone-call"),
+        pytest.param('PROMPT = _load_skill("refund-policy")', id="standalone-load-skill-call"),
+        pytest.param('PROMPT = get_skill("refund-policy")', id="standalone-get-skill-call"),
+        pytest.param('PROMPT = _load_skill("refund-policy").strip()', id="standalone-stripped-call"),
         pytest.param('{"role": "billing", "rule": "verify"}', id="json-prompt"),
         pytest.param(
             'You are a Python tutor.\n```python\nx = "a" + "b"\n```',
@@ -1719,4 +1780,4 @@ def test_normal_prose_markdown_and_non_string_expressions_are_not_corrupted(
 ) -> None:
     from fi.alk.providers.agent import _clean_prompt_text
 
-    assert _clean_prompt_text(prose) == prose
+    assert _clean_prompt_text(prose, from_source=True) == prose

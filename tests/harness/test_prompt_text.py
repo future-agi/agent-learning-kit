@@ -1492,7 +1492,7 @@ def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
 
 
 # ---------------------------------------------------------------------------
-# TH-16852: Worker prompt_from static + mixed concatenation extraction
+# Worker prompt_from static + mixed concatenation extraction
 # ---------------------------------------------------------------------------
 
 
@@ -1505,6 +1505,11 @@ def test_copy_prompt_extracts_clean_text_for_worker_prompt_from(tmp_path) -> Non
         'MIXED_WORKER = (\n'
         '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
         '    + _load_skill("refund-policy")\n'
+        '    + f"\\nAlways check account status and {LIMIT_DAYS}-day credit limits before issuing credits."\n'
+        ')\n'
+        'ALT_MIXED_WORKER = (\n'
+        '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+        '    + get_skill("refund-policy")\n'
         '    + f"\\nAlways check account status and {LIMIT_DAYS}-day credit limits before issuing credits."\n'
         ')\n'
     )
@@ -1528,6 +1533,10 @@ def test_copy_prompt_extracts_clean_text_for_worker_prompt_from(tmp_path) -> Non
                 id="billing_tight",
                 prompt_from=[PromptSource(path="workers.py", start_line=6, end_line=8)],
             ),
+            DeclaredWorker(
+                id="billing_alt",
+                prompt_from=[PromptSource(path="workers.py", start_line=10, end_line=14)],
+            ),
         ],
     )
     as_text: list[str] = []
@@ -1536,11 +1545,17 @@ def test_copy_prompt_extracts_clean_text_for_worker_prompt_from(tmp_path) -> Non
     assert contract.workers[1].instructions == "Billing & Revenue Operations specialist."
     expected_mixed = (
         "You are a senior Billing & Revenue Operations specialist.\n"
-        "[Skill: refund-policy]\n"
+        "[Dynamic: _load_skill(refund-policy)]\n"
+        "Always check account status and 90-day credit limits before issuing credits."
+    )
+    expected_alt = (
+        "You are a senior Billing & Revenue Operations specialist.\n"
+        "[Dynamic: get_skill(refund-policy)]\n"
         "Always check account status and 90-day credit limits before issuing credits."
     )
     assert contract.workers[2].instructions == expected_mixed
     assert contract.workers[3].instructions == expected_mixed
+    assert contract.workers[4].instructions == expected_alt
 
 
 def test_copy_prompt_resolves_static_module_constant_in_plus_chain(tmp_path) -> None:
@@ -1574,7 +1589,7 @@ def test_plain_strings_dynamic_concat_mode_and_control_char_rejection() -> None:
     dynamic = prompt_text_mod.plain_strings(tree, allow_dynamic_concat=True)
     expected = (
         "You are a senior Billing & Revenue Operations specialist.\n"
-        "[Skill: refund-policy]\n"
+        "[Dynamic: _load_skill(refund-policy)]\n"
         "Always check account status and 90-day credit limits before issuing credits."
     )
     assert prompt_text_mod.prompt_text(lines, 1, 5, dynamic) == expected
@@ -1583,6 +1598,31 @@ def test_plain_strings_dynamic_concat_mode_and_control_char_rejection() -> None:
     assert prompt_text_mod.prompt_text(lines, 2, 2, dynamic) is None
     # Control characters are still rejected in dynamic mode.
     assert prompt_text_mod.prompt_text(lines, 6, 6, dynamic) is None
+
+
+def test_shared_binding_lookup_enforces_shadowing_and_budget_in_dynamic_concat() -> None:
+    big = "x" * 10_000
+    over_cap_expr = " + ".join(["BIG"] * 110) + ' + get_policy("a")'
+    source = (
+        f'BIG = "{big}"\n'
+        'TEAM = "Ops"\n'
+        'def build(TEAM):\n'
+        '    prompt = "Team: " + TEAM + get_policy("a")\n'
+        f'OVER_CAP = {over_cap_expr}\n'
+    )
+    lines = source.split("\n")
+    tree = prompt_text_mod.python_tree(lines)
+    assert tree is not None
+    bindings = prompt_text_mod.module_bindings(tree)
+    dynamic = prompt_text_mod.plain_strings(
+        tree, bindings=bindings, allow_dynamic_concat=True
+    )
+    # Shadowed TEAM inside build(TEAM) must remain a dynamic reference, not resolve to "Ops".
+    assert prompt_text_mod.prompt_text(lines, 4, 4, dynamic) == (
+        "Team: [Dynamic: TEAM] [Dynamic: get_policy(a)]"
+    )
+    # Over-budget binding expansion stops at the shared cap.
+    assert prompt_text_mod.prompt_text(lines, 5, 5, dynamic) is None
 
 
 def test_worker_prompt_masked_beside_secret_name_is_never_saved_as_bare_text(
@@ -1605,11 +1645,11 @@ def test_worker_prompt_masked_beside_secret_name_is_never_saved_as_bare_text(
     assert contract.workers[0].instructions == f'DOOR_PASSWORD = "{secret}"'
 
 
-def test_submit_contract_end_to_end_langgraph_supervisor_and_worker_skill_prompt(
+def test_submit_contract_end_to_end_router_and_worker_prompt_concat(
     tmp_path,
 ) -> None:
-    """End-to-end TH-16851 + TH-16852: submit_contract -> saved contract.json ->
-    build_authored_agent preserves the 4-node supervisor graph and clean worker prompt."""
+    """End-to-end submit_contract -> saved contract.json -> build_authored_agent
+    preserves an explicit router node and cleans mixed worker prompt concatenations."""
     (tmp_path / "graph.py").write_text(
         'BILLING_PROMPT = (\n'
         '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
@@ -1685,7 +1725,7 @@ def test_submit_contract_end_to_end_langgraph_supervisor_and_worker_skill_prompt
     saved = json.loads((destination / "contract.json").read_text(encoding="utf-8"))
     expected_billing = (
         "You are a senior Billing & Revenue Operations specialist.\n"
-        "[Skill: refund-policy]\n"
+        "[Dynamic: _load_skill(refund-policy)]\n"
         "Always check account status and 90-day credit limits before issuing credits."
     )
     billing_saved = next(w for w in saved["workers"] if w["id"] == "billing")
