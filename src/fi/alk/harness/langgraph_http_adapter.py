@@ -513,7 +513,10 @@ def _reply_text(value: Any) -> str:
 
 
 def _load_graph() -> Any:
-    graph = globals().get("_PRELOADED_GRAPH")
+    try:
+        graph = _PRELOADED_GRAPH  # noqa: F821
+    except NameError:
+        graph = None
     if graph is None:
         declaration = os.environ["ALK_LANGGRAPH_ENTRYPOINT"]
         relative, attribute = declaration.rsplit(":", 1)
