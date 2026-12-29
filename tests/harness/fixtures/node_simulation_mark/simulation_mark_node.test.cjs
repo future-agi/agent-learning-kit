@@ -1672,7 +1672,7 @@ test("the ingest pair leaves the environment when the hook does not act", async 
   }
 });
 
-test("both Node hooks share one program-lists module", () => {
+test("both Node hooks share one frozen program-checks module without mutable Sets", () => {
   const harnessDir = path.dirname(HOOK);
   const shared = require(path.join(harnessDir, "node_hook_programs.cjs"));
   for (const file of [path.basename(HOOK), "tool_trace_node.cjs"]) {
@@ -1680,8 +1680,41 @@ test("both Node hooks share one program-lists module", () => {
     assert.ok(source.includes('require("./node_hook_programs.cjs")'), file);
     assert.ok(!/const\s+(?:SYSTEM_SHELLS|PACKAGE_MANAGER_FILES|PKG_MANAGER_FILES|TOOLCHAIN_NAMES)\s*=/.test(source), file);
   }
-  assert.deepEqual(
-    [...shared.NODE_PROGRAMS, ...shared.PACKAGE_MANAGER_PROGRAMS, "bun"].sort(),
-    [...shared.TOOLCHAIN_NAMES].sort(),
+  assert.equal(Object.isFrozen(shared), true);
+  assert.equal(
+    Object.values(shared).some((val) => val instanceof Set),
+    false,
   );
+  const groups = shared.listProgramGroups();
+  assert.equal(Object.isFrozen(groups), true);
+  assert.deepEqual(
+    [...groups.nodePrograms, ...groups.packageManagerPrograms, "bun"].sort(),
+    [...groups.toolchainNames].sort(),
+  );
+  // Attempting to overwrite exports, mutate returned snapshots, or tamper with Set.prototype.has
+  // does not alter check decisions.
+  assert.throws(() => {
+    shared.isNodeProgram = () => true;
+  }, TypeError);
+  assert.throws(() => {
+    groups.nodePrograms.push("evil");
+  }, TypeError);
+  const copy = [...groups.nodePrograms];
+  copy.push("evil");
+  const origSetHas = Set.prototype.has;
+  try {
+    Set.prototype.has = () => true;
+    assert.equal(shared.isNodeProgram("evil"), false);
+    assert.equal(shared.isNodeProgram("node"), true);
+    assert.equal(shared.isPackageManagerProgram("evil"), false);
+    assert.equal(shared.isPackageManagerProgram("pnpm"), true);
+    assert.equal(shared.isToolchainName("evil"), false);
+    assert.equal(shared.isToolchainName("bun"), true);
+    assert.equal(shared.isSystemShell("/tmp/fake-sh"), false);
+    assert.equal(shared.isSystemShell("/bin/sh"), true);
+    assert.equal(shared.isPackageManagerFile("/tmp/evil"), false);
+    assert.equal(shared.isPackageManagerFile("/usr/local/bin/pnpm"), true);
+  } finally {
+    Set.prototype.has = origSetHas;
+  }
 });

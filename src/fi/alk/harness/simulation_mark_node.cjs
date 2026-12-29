@@ -57,11 +57,11 @@ const util = require("node:util");
 const workerThreads = require("node:worker_threads");
 const zlib = require("node:zlib");
 const {
-  NODE_PROGRAMS,
-  PACKAGE_MANAGER_PROGRAMS,
   SCRIPT_START_BYTES,
-  SYSTEM_SHELLS,
+  isNodeProgram,
   isPackageManagerFile,
+  isPackageManagerProgram,
+  isSystemShell,
 } = require("./node_hook_programs.cjs");
 
 const CALL_FILE = "FI_SIMULATION_CALL_FILE";
@@ -1769,7 +1769,7 @@ function passToNodeChildren({ apiKey, secretKey }) {
 
   const namesOf = (asked, program) => [asked, program].map((one) => path.basename(one).toLowerCase());
   const isNode = (asked, program) =>
-    program === nodeFile || namesOf(asked, program).some((name) => NODE_PROGRAMS.has(name));
+    program === nodeFile || namesOf(asked, program).some((name) => isNodeProgram(name));
 
   /** The start of the file as text, or nothing when it cannot be read. */
   function startOf(file) {
@@ -1798,7 +1798,7 @@ function passToNodeChildren({ apiKey, secretKey }) {
     let [interpreter = "", ...rest] = line.trim().split(/\s+/);
     if (path.basename(interpreter) === "env") {
       interpreter = rest.find((word) => !word.startsWith("-") && !word.includes("=")) || "";
-    } else if (SYSTEM_SHELLS.has(interpreter)) {
+    } else if (isSystemShell(interpreter)) {
       const dir = path.dirname(file);
       const ofPnpm = path.basename(dir) === ".bin" && !existsSync(path.join(dir, "node"));
       interpreter = ofPnpm && /^\s*exec node\s/m.test(text) ? "node" : "";
@@ -1813,7 +1813,7 @@ function passToNodeChildren({ apiKey, secretKey }) {
     if (forked && !options.execPath) return true;
     if (options.shell && !forked) {
       if (!isPackageManager) return false;
-      return options.shell === true || SYSTEM_SHELLS.has(programOf(String(options.shell), options, env));
+      return options.shell === true || isSystemShell(programOf(String(options.shell), options, env));
     }
     const asked = String(forked ? options.execPath : file);
     const found = fileOf(asked, options, env);
@@ -1822,7 +1822,7 @@ function passToNodeChildren({ apiKey, secretKey }) {
     if (!own && isNode(asked, program)) return true;
     if (!own && isPackageManager) {
       const names = namesOf(asked, program);
-      if (SYSTEM_SHELLS.has(program) || names.some((name) => PACKAGE_MANAGER_PROGRAMS.has(name))) return true;
+      if (isSystemShell(program) || names.some((name) => isPackageManagerProgram(name))) return true;
     }
     return isNodeScript(program, options, env);
   }

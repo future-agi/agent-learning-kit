@@ -284,10 +284,13 @@ def test_the_script_rules_of_both_mark_hooks_match() -> None:
             "-e",
             (
                 "const p = require(process.argv[1]);\n"
+                "const g = p.listProgramGroups();\n"
                 "console.log(JSON.stringify({\n"
-                "  shells: [...p.SYSTEM_SHELLS],\n"
+                "  frozen: Object.isFrozen(p),\n"
+                "  setsExported: Object.values(p).some((v) => v instanceof Set),\n"
+                "  shells: [...g.systemShells],\n"
                 "  start: p.SCRIPT_START_BYTES,\n"
-                "  toolchain: [...p.TOOLCHAIN_NAMES],\n"
+                "  toolchain: [...g.toolchainNames],\n"
                 "}));\n"
             ),
             str(shared),
@@ -298,6 +301,8 @@ def test_the_script_rules_of_both_mark_hooks_match() -> None:
         timeout=30,
     )
     loaded = json.loads(result.stdout)
+    assert loaded["frozen"] is True
+    assert loaded["setsExported"] is False
     assert set(loaded["shells"]) == bootstrap._SYSTEM_SHELLS
     assert int(loaded["start"]) == bootstrap._SCRIPT_START_BYTES
     assert set(loaded["toolchain"]) == bootstrap._HOOKED_NODE_LAUNCHERS

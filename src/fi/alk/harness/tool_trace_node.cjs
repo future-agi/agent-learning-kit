@@ -34,9 +34,9 @@ if (!globalThis[INSTALLED_KEY]) {
   const nodeUrl = require("node:url");
   const { familyForSpecifier } = require("./tool_trace_node_family.cjs");
   const {
-    SYSTEM_SHELLS,
-    TOOLCHAIN_NAMES,
     isPackageManagerFile,
+    isSystemShell,
+    isToolchainName,
   } = require("./node_hook_programs.cjs");
 
   const createHmac = crypto.createHmac;
@@ -541,7 +541,7 @@ if (!globalThis[INSTALLED_KEY]) {
         if (resolvedForkExec === SELF_EXEC) return true;
         const forkBase = path.basename(options.execPath).toLowerCase();
         const forkResolvedBase = path.basename(resolvedForkExec).toLowerCase();
-        return TOOLCHAIN_NAMES.has(forkBase) || TOOLCHAIN_NAMES.has(forkResolvedBase);
+        return isToolchainName(forkBase) || isToolchainName(forkResolvedBase);
       }
       return true;
     }
@@ -552,7 +552,7 @@ if (!globalThis[INSTALLED_KEY]) {
     if (useShell) {
       if (typeof options.shell === "string") {
         const resolvedShell = resolveExecutablePath(options.shell, childEnv.PATH);
-        return Boolean(resolvedShell && SYSTEM_SHELLS.has(resolvedShell));
+        return Boolean(resolvedShell && isSystemShell(resolvedShell));
       }
       return true;
     }
@@ -561,10 +561,10 @@ if (!globalThis[INSTALLED_KEY]) {
     if (resolved === SELF_EXEC) return true;
     const base = path.basename(file).toLowerCase();
     const resolvedBase = path.basename(resolved).toLowerCase();
-    if (TOOLCHAIN_NAMES.has(base) || TOOLCHAIN_NAMES.has(resolvedBase)) {
+    if (isToolchainName(base) || isToolchainName(resolvedBase)) {
       return true;
     }
-    if (SYSTEM_SHELLS.has(file) || SYSTEM_SHELLS.has(resolved)) {
+    if (isSystemShell(file) || isSystemShell(resolved)) {
       return true;
     }
     return false;
