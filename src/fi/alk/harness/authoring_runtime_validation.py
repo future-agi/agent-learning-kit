@@ -2567,34 +2567,21 @@ def early_readiness_refusal(
     )
     if decision.action is not RepairAction.REJECT:
         return None
-    if any(item.code == "unsupported_source_construct" for item in diagnostics):
-        from . import features, kit_adapt
+    resolved_reason = (
+        reason_of(exc)
+        if any(item.code == "unsupported_source_construct" for item in diagnostics)
+        else None
+    )
+    if (
+        resolved_reason is not None
+        and resolved_reason.code is ReasonCode.SOURCE_SCHEMA_UNSUPPORTED
+    ):
+        from . import features
 
-        async def _noop_validate(*_args, **_kwargs):
-            return None
-
-        adapt_ctx = kit_adapt.AdaptContext(
-            job=job,
-            source=source,
-            authoring=authoring,
-            exc=exc,
-            diagnostics=tuple(diagnostics),
-            validate=_noop_validate,
-            headroom=lambda: None,
-        )
-        if any(
-            features.enabled(adapter.feature, job) and adapter.applies(adapt_ctx)
-            for adapter in kit_adapt.ADAPTERS
-        ):
+        if features.enabled("live_schema", job):
             return None
     if exc.failure is not None:
         return exc.failure
-    resolved_reason = (
-        reason_of(exc)
-        if exc.reason is None
-        and any(item.code == "unsupported_source_construct" for item in diagnostics)
-        else None
-    )
     code = (
         exc.reason.code.value
         if exc.reason is not None
