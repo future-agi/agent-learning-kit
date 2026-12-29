@@ -7,10 +7,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 - Callback adapter regression fixes and round follow-ups (`fi.alk.harness.callback_http_adapter`,
   `fi.alk.harness.call_runner`, `fi.alk.harness.subprocess_http_adapter`, `fi.alk.harness.world.tools`,
   `fi.alk.harness.build`, `fi.alk.harness.node_hook_programs`, `fi.alk.harness.process_runtime`,
-  `fi.alk.harness.contract`, `fi.alk.harness.js_scan`, `fi.alk.harness.framework_servers`,
-  `fi.alk.harness.runtime_repair`, `fi.alk.harness.tools`, `fi.alk.harness.node_native_addons`,
-  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.compose_discovery`,
-  `fi.alk.harness.source_schema.live`, `fi.alk.harness.generated_runtime`):
+  `fi.alk.harness.framework_servers`, `fi.alk.harness.runtime_repair`, `fi.alk.harness.tools`,
+  `fi.alk.harness.node_native_addons`, `fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.compose_discovery`, `fi.alk.harness.source_schema.live`,
+  `fi.alk.harness.generated_runtime`):
   - Callback adapter regressions and Hayhooks dispatch: bind `user_prompt` only when no primary payload,
     message, or prompt parameter is present so callables such as `def f(request, user_prompt=None)` keep
     receiving their primary argument; keep Pydantic AI `Agent` subclasses that override `run` or `run_sync`
@@ -18,23 +18,23 @@ All notable release changes for Agent Learning Kit are tracked here.
     `Agent` runs wrapped; prefer overridden `run_chat_completion`/`run_chat_completion_async` ahead of
     `run_api`/`run_api_async` on Hayhooks wrappers and pick the highest-priority fillable run method
     (falling back to plain `run` when overridden Hayhooks methods require unfillable parameters).
-  - MCP, stdio, world, and Node hook follow-ups: require matching JSON-RPC ids (value and type) in
-    `_extract_mcp_jsonrpc_response` when `request_id` is known; send empty input (EOF) rather than a blank
+  - MCP, stdio, world, and Node hook follow-ups: match JSON-RPC ids in `_extract_mcp_jsonrpc_response` when
+    `request_id` is known (preferring exact id matches, then string/int equivalents, then null/missing-id
+    responses, without borrowing another call's non-null id); send empty input (EOF) rather than a blank
     line for empty `stdin_text` utterances while keeping non-empty utterances newline-terminated; emit a
     one-line build note when a `filesystem` store with a variable `configured_by` drops non-empty
-    `base_environment` records; move duplicated Node hook program lists into shared
-    `node_hook_programs.cjs`; raise structured `JsonRpcErrorEnvelopeError` with `.code` and refuse stdio
-    JSON-RPC 2.0 and ACP servers at contract and validation time while preserving multi-mode CLIs, ACP
-    clients, and valid MCP, HTTP, callable, and LangGraph agents.
+    `base_environment` records; move duplicated Node hook program checks into a frozen shared
+    `node_hook_programs.cjs` module with private program sets; raise structured `JsonRpcErrorEnvelopeError`
+    with `.code` for JSON-RPC 2.0 error envelopes.
   - Node authoring, Dockerfile, Compose discovery, and Python admissibility follow-ups: restore
     `callable-entrypoint-missing` advice on mixed Python and Node repositories with setup enabled and raise
     `NODE_CALLABLE_REFUSAL` in `bundle_author_v2`; move lockfile package presence scanning into
-    `node_native_addons`; inherit `ENTRYPOINT`/`CMD` across Dockerfile `FROM <stage>` stages and allow
-    `/tini-static` and entrypoint shell scripts in runner checks; deduplicate Node manifest, runner, and
-    disk-full helpers and drop redundant aliases; unify contained file walking and Compose detection in
-    `compose_discovery` (with `COMPOSE_MAX_BYTES` 2 MiB parity and a `services` byte pre-check that skips
-    non-Compose YAML parses); align `_source_has_python_escape_hatch` to `COMPOSE_WALK_MAX_DIRS`; and read
-    simple `[tool.poetry.dependencies].python` constraints in `_pyproject_admits_native_python`.
+    `node_native_addons`; inherit `ENTRYPOINT`, `CMD`, `WORKDIR`, and `ENV` across Dockerfile `FROM <stage>`
+    stages and allow `/tini-static` and entrypoint shell scripts in runner checks; deduplicate Node manifest,
+    runner, and disk-full helpers and drop redundant aliases; unify contained file walking and Compose
+    detection in `compose_discovery` (with `COMPOSE_MAX_BYTES` 2 MiB parity and a `services` byte pre-check
+    that skips non-Compose YAML parses); align `_source_has_python_escape_hatch` to `COMPOSE_WALK_MAX_DIRS`;
+    and read simple `[tool.poetry.dependencies].python` constraints in `_pyproject_admits_native_python`.
 - Reject unprovisioned Python minors in hosted runs without repair loops
   (`fi.alk.harness.compose_discovery`, `fi.alk.harness.generated_runtime`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`,
