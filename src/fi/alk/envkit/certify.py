@@ -2434,6 +2434,17 @@ def _seal_python_wheel_environment(
         json.dumps(tools_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+    policy_payload = {
+        "domain": manifest.domain.value,
+        "title": manifest.title,
+        "summary": manifest.summary,
+        "policy": manifest.summary or manifest.title,
+        "wiki": manifest.summary or manifest.title,
+    }
+    (env_dir / "policy.json").write_text(
+        json.dumps(policy_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
     world_dir = env_dir / WORLD
     world_dir.mkdir(parents=True, exist_ok=True)
     world_entrypoints: dict[str, Any] = {
@@ -2605,6 +2616,25 @@ def _seal_python_wheel_releases(
         shutil.copyfile(decision.source_path, dest)
 
     (suite_dir / SPLITS).write_bytes(dump_splits(suite_splits_map))
+    full_personas = [
+        {
+            "scenario_key": task.id,
+            "scenario_name": f"{manifest.title} · {task.id}",
+            "name": manifest.title,
+            "situation": (
+                str(task.prompt)[:500]
+                if task.split == TRAIN
+                else f"Held-out evaluation task ({task.id})"
+            ),
+            "outcome": "Verified by sealed env_package verifier.",
+        }
+        for task in ordered_tasks
+    ]
+    (suite_dir / PROVISION).write_text(
+        json.dumps({"personas": full_personas}, indent=2, sort_keys=True, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
 
     full_proof_scenarios = {
         item.task.id: {
@@ -2620,6 +2650,7 @@ def _seal_python_wheel_releases(
         "world_runtime": ENV_PACKAGE_WORLD_RUNTIME,
         "parity_proof": {
             "engine": ENV_PACKAGE_PROOF_ENGINE,
+            "fixture_digest": staged.package_digest,
             "parity_matched": True,
             "known_failure_matched": True,
             "checked_tasks": sample.checked,
@@ -2710,6 +2741,21 @@ def _seal_python_wheel_releases(
             pub_splits_map[task.id] = TRAIN
 
         (public_suite_dir / SPLITS).write_bytes(dump_splits(pub_splits_map))
+        pub_personas = [
+            {
+                "scenario_key": task.id,
+                "scenario_name": f"{manifest.title} · {task.id}",
+                "name": manifest.title,
+                "situation": str(task.prompt)[:500],
+                "outcome": "Verified by sealed env_package verifier.",
+            }
+            for task in train_tasks
+        ]
+        (public_suite_dir / PROVISION).write_text(
+            json.dumps({"personas": pub_personas}, indent=2, sort_keys=True, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
 
         pub_proof_scenarios = {
             task.id: {
@@ -2726,6 +2772,7 @@ def _seal_python_wheel_releases(
             "world_runtime": ENV_PACKAGE_WORLD_RUNTIME,
             "parity_proof": {
                 "engine": ENV_PACKAGE_PROOF_ENGINE,
+                "fixture_digest": staged.package_digest,
                 "parity_matched": True,
                 "known_failure_matched": True,
                 "checked_tasks": len(pub_proof_scenarios),
@@ -5910,6 +5957,17 @@ def _seal_harbor_releases(
         json.dumps(list(tool_definitions), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+    harbor_policy_payload = {
+        "domain": manifest.domain.value,
+        "title": manifest.title,
+        "summary": manifest.summary,
+        "policy": manifest.summary or manifest.title,
+        "wiki": manifest.summary or manifest.title,
+    }
+    (env_dir / "policy.json").write_text(
+        json.dumps(harbor_policy_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
 
     env_manifest_raw: dict[str, Any] = {
         "schema_version": ENVIRONMENT_RELEASE_SCHEMA,
@@ -5992,6 +6050,25 @@ def _seal_harbor_releases(
         encoding="utf-8",
     )
     (suite_dir / SPLITS).write_bytes(dump_splits(suite_splits_map))
+    harbor_full_personas = [
+        {
+            "scenario_key": spec.task_id,
+            "scenario_name": f"{manifest.title} · {spec.task_id}",
+            "name": manifest.title,
+            "situation": (
+                str(getattr(spec, "instruction", "") or spec.task_id)[:500]
+                if suite_splits_map.get(spec.task_id) == TRAIN
+                else f"Held-out evaluation task ({spec.task_id})"
+            ),
+            "outcome": "Verified by sealed harbor verifier.",
+        }
+        for spec in ordered_specs
+    ]
+    (suite_dir / PROVISION).write_text(
+        json.dumps({"personas": harbor_full_personas}, indent=2, sort_keys=True, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
 
     outcome_by_id = {item.spec.task_id: item for item in outcomes}
     full_proof_scenarios = {
@@ -6008,6 +6085,7 @@ def _seal_harbor_releases(
         "world_runtime": WORLD_RUNTIME_HARBOR_BUNDLE,
         "parity_proof": {
             "engine": ENV_PACKAGE_PROOF_ENGINE,
+            "fixture_digest": staged.package_digest,
             "parity_matched": True,
             "known_failure_matched": True,
             "checked_tasks": sample.checked,
@@ -6095,6 +6173,21 @@ def _seal_harbor_releases(
             encoding="utf-8",
         )
         (public_suite_dir / SPLITS).write_bytes(dump_splits(pub_splits_map))
+        harbor_pub_personas = [
+            {
+                "scenario_key": spec.task_id,
+                "scenario_name": f"{manifest.title} · {spec.task_id}",
+                "name": manifest.title,
+                "situation": str(getattr(spec, "instruction", "") or spec.task_id)[:500],
+                "outcome": "Verified by sealed harbor verifier.",
+            }
+            for spec in train_specs
+        ]
+        (public_suite_dir / PROVISION).write_text(
+            json.dumps({"personas": harbor_pub_personas}, indent=2, sort_keys=True, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
         if "NOTICE" in env_world_files:
             (public_suite_dir / "NOTICE").write_bytes(env_world_files["NOTICE"])
 
@@ -6113,6 +6206,7 @@ def _seal_harbor_releases(
             "world_runtime": WORLD_RUNTIME_HARBOR_BUNDLE,
             "parity_proof": {
                 "engine": ENV_PACKAGE_PROOF_ENGINE,
+                "fixture_digest": staged.package_digest,
                 "parity_matched": True,
                 "known_failure_matched": True,
                 "checked_tasks": len(pub_proof_scenarios),

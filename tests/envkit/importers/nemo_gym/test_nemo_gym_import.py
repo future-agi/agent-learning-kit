@@ -428,8 +428,8 @@ def test_materialize_deterministic_package_withholding_pack_and_execute(
     assert UPSTREAM_LOCK_FILENAME in env_paths
     assert "data/tasks.json" not in env_paths
     assert any(p.endswith("held/tasks/train_tasks.json") for p in withheld_paths)
-    assert "held/answers.json" in withheld_paths
-    assert "held/answers.json" not in env_paths
+    assert any(p.endswith("held/tasks/answers.json") for p in withheld_paths)
+    assert not any(p.endswith("answers.json") for p in env_paths)
     assert all("/held/" not in p and not p.startswith("held/") for p in env_paths)
 
     canaries = [
@@ -447,8 +447,10 @@ def test_materialize_deterministic_package_withholding_pack_and_execute(
         for canary in canaries:
             assert canary not in text, f"Canary {canary!r} leaked into public file {decision.path!r}"
 
-    # Verify canaries ARE present in held/answers.json
-    answers_text = (dest / "held" / "answers.json").read_text(encoding="utf-8")
+    # Verify canaries ARE present in src/<pkg>/held/tasks/answers.json
+    answers_files = list(dest.glob("src/*/held/tasks/answers.json"))
+    assert len(answers_files) == 1
+    answers_text = answers_files[0].read_text(encoding="utf-8")
     for canary in canaries[:6]:
         assert canary in answers_text
 
@@ -459,7 +461,7 @@ def test_materialize_deterministic_package_withholding_pack_and_execute(
     assert packed.environment_archive_path.is_file()
     with tarfile.open(packed.environment_archive_path, "r:gz") as tf:
         env_members = tf.getnames()
-        assert "held/answers.json" not in env_members
+        assert not any(m.endswith("answers.json") for m in env_members)
         for member in tf.getmembers():
             if member.isfile():
                 extracted = tf.extractfile(member)

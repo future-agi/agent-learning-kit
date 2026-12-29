@@ -17,6 +17,7 @@ import inspect
 import json
 import logging
 import sys
+from collections.abc import Mapping
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -434,14 +435,28 @@ class HostedAgentCallRunner:
         source_key = (
             getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
         )
-        conversation_scenario = _conversation_scenario(
-            _with_scenario_edits(
-                _scenario_document(self._context.bundle_dir, source_key),
-                getattr(self._context.job, "metadata", None),
-                source_key,
-                scenario.scenario_key,
-            )
+        document = _with_scenario_edits(
+            _scenario_document(self._context.bundle_dir, source_key),
+            getattr(self._context.job, "metadata", None),
+            source_key,
+            scenario.scenario_key,
         )
+        if is_benchmark_world and not str(document.get("instruction") or "").strip():
+            bench_obs = (runtime.metadata or {}).get("benchmark_observation")
+            obs_prompt = (
+                str(
+                    bench_obs.get("prompt") or bench_obs.get("instruction") or ""
+                ).strip()
+                if isinstance(bench_obs, Mapping)
+                else ""
+            )
+            fallback_instruction = (
+                str(document.get("prompt") or document.get("user_instruction") or "").strip()
+                or obs_prompt
+            )
+            if fallback_instruction:
+                document = {**document, "instruction": fallback_instruction}
+        conversation_scenario = _conversation_scenario(document)
         mcp_url = endpoint.address.rstrip("/")
         if not mcp_url.endswith(MCP_PATH):
             mcp_url = mcp_url + MCP_PATH

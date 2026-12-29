@@ -783,11 +783,14 @@ class HttpFetcher:
         kind_seg = "datasets" if ref.source_kind is SourceKind.HF_DATASET else "spaces"
         base_url = f"https://huggingface.co/api/{kind_seg}/{ref.repo}/tree/{ref.revision}"
         if ref.subpath:
-            base_url = f"{base_url}/{_quote_posix_path(ref.subpath)}"
-        next_url: str | None = f"{base_url}?recursive=true"
+            subpath_url = f"{base_url}/{_quote_posix_path(ref.subpath)}"
+            next_url: str | None = f"{subpath_url}?recursive=true"
+        else:
+            next_url = f"{base_url}?recursive=true"
 
         results: list[tuple[str, int]] = []
         seen_pages = 0
+        fallback_to_parent = False
         while next_url is not None:
             seen_pages += 1
             if seen_pages > 200:
@@ -797,7 +800,25 @@ class HttpFetcher:
                     "Narrow the import using '#subpath'.",
                     exit_code=2,
                 )
-            payload, headers = self._get_json(next_url, source_kind=ref.source_kind)
+            try:
+                payload, headers = self._get_json(next_url, source_kind=ref.source_kind)
+            except UpstreamImportError as exc:
+                if (
+                    ref.subpath
+                    and not fallback_to_parent
+                    and seen_pages == 1
+                    and exc.code is ImportErrorCode.UPSTREAM_GONE
+                ):
+                    # Single-file '#subpath' (e.g. '#music.parquet') returns 404 on HF /tree/<rev>/<file>.
+                    # Query its parent directory once and let _filter_subpath select the exact file.
+                    fallback_to_parent = True
+                    parent_dir = str(PurePosixPath(ref.subpath).parent)
+                    if parent_dir in ("", "."):
+                        next_url = base_url
+                    else:
+                        next_url = f"{base_url}/{_quote_posix_path(parent_dir)}"
+                    continue
+                raise
             if not isinstance(payload, list):
                 raise UpstreamImportError(
                     ImportErrorCode.FORMAT_UNRECOGNIZED,
@@ -909,7 +930,12 @@ class HttpFetcher:
     ) -> bytes:
         """Download one file from a pinned ``UpstreamRef`` with size and SHA-256 verification."""
         clean_path = validate_safe_relpath(path)
-        upstream_path = f"{ref.subpath}/{clean_path}" if ref.subpath else clean_path
+        if not ref.subpath:
+            upstream_path = clean_path
+        elif clean_path == ref.subpath or clean_path == PurePosixPath(ref.subpath).name and "." in PurePosixPath(ref.subpath).name:
+            upstream_path = ref.subpath
+        else:
+            upstream_path = f"{ref.subpath}/{clean_path}"
         quoted_path = _quote_posix_path(upstream_path)
 
         if ref.source_kind is SourceKind.HF_DATASET:
@@ -954,7 +980,12 @@ class HttpFetcher:
     ) -> Iterator[Mapping[str, Any]]:
         """Stream JSONL rows over SSRF-validated HTTP, stopping immediately at ``remaining``."""
         clean_path = validate_safe_relpath(rel_path)
-        upstream_path = f"{ref.subpath}/{clean_path}" if ref.subpath else clean_path
+        if not ref.subpath:
+            upstream_path = clean_path
+        elif clean_path == ref.subpath or clean_path == PurePosixPath(ref.subpath).name and "." in PurePosixPath(ref.subpath).name:
+            upstream_path = ref.subpath
+        else:
+            upstream_path = f"{ref.subpath}/{clean_path}"
         quoted_path = _quote_posix_path(upstream_path)
         if ref.source_kind is SourceKind.HF_DATASET:
             url = f"https://huggingface.co/datasets/{ref.repo}/resolve/{ref.revision}/{quoted_path}"

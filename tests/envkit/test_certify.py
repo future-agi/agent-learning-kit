@@ -3309,3 +3309,45 @@ def test_validate_base_package_fails_closed_unmeasured_on_unreadable_tasks(
     assert err_code == "base_tasks_unmeasurable"
     assert "entrypoints.tasks" in err_detail
 
+
+def test_certified_releases_include_platform_register_contract_files(
+    tmp_path: Path,
+) -> None:
+    """Platform register_release requires policy.json, provision.json, and parity_proof.fixture_digest."""
+    pkg_dir = _build_python_wheel_package(
+        tmp_path / "contract_pkg",
+        name="@acme/platform-contract",
+        train=2,
+        test=2,
+    )
+    out_dir = tmp_path / "out"
+    result = certify_package(pkg_dir, output_dir=out_dir)
+    assert result.exit_code == EXIT_CERTIFIED, result
+
+    env_tar = out_dir / ENVIRONMENT_RELEASE_ARCHIVE
+    with tarfile.open(env_tar, "r:gz") as tf:
+        assert "policy.json" in tf.getnames()
+        policy = json.loads(tf.extractfile("policy.json").read().decode("utf-8"))
+        assert policy["title"] == "Parcel desk"
+
+    for archive_name in (SUITE_RELEASE_ARCHIVE, PUBLIC_SUITE_RELEASE_ARCHIVE):
+        suite_tar = out_dir / archive_name
+        with tarfile.open(suite_tar, "r:gz") as tf:
+            names = set(tf.getnames())
+            assert "provision.json" in names
+            assert "proofs.json" in names
+            proofs = json.loads(tf.extractfile("proofs.json").read().decode("utf-8"))
+            assert proofs["parity_proof"]["fixture_digest"].startswith("sha256:")
+            provision = json.loads(
+                tf.extractfile("provision.json").read().decode("utf-8")
+            )
+            personas = provision["personas"]
+            assert len(personas) >= 2
+            # Held-out test tasks must never leak their raw prompt into provision.json
+            for persona in personas:
+                if str(persona["scenario_key"]).startswith("test"):
+                    assert str(persona["situation"]).startswith(
+                        "Held-out evaluation task"
+                    )
+
+

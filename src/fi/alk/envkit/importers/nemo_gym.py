@@ -976,7 +976,9 @@ class Tasks(TaskSource):
         root = _find_package_root()
         train_path = Path(__file__).resolve().with_name("train_tasks.json")
         test_path = Path(__file__).resolve().with_name("test_tasks.json")
-        answers_path = root / "held" / "answers.json"
+        answers_path = Path(__file__).resolve().with_name("answers.json")
+        if not answers_path.is_file():
+            answers_path = root / "held" / "answers.json"
 
         public_payload = (
             json.loads(train_path.read_text(encoding="utf-8"))
@@ -1143,7 +1145,7 @@ def _render_alk_env_toml(
 ) -> str:
     mod_list = ", ".join(_toml_str(m) for m in modalities)
     withheld_list = ", ".join(
-        _toml_str(p) for p in ("held/**", f"src/{pkg_mod}/held/**")
+        _toml_str(p) for p in (f"src/{pkg_mod}/held/**",)
     )
     lines = [
         'schema = "futureagi.env-package.v1"',
@@ -1431,7 +1433,6 @@ class NemoGymImporter:
         held_pkg = pkg_root / "held"
         tasks_pkg = held_pkg / "tasks"
         (dest_path / "data").mkdir(parents=True, exist_ok=True)
-        (dest_path / "held").mkdir(parents=True, exist_ok=True)
         tasks_pkg.mkdir(parents=True, exist_ok=True)
 
         (dest_path / "alk-env.toml").write_text(
@@ -1491,8 +1492,10 @@ class NemoGymImporter:
             encoding="utf-8",
         )
 
-        # ALL withheld answers / NEMO_HIDE fields strictly under held/answers.json.
-        (dest_path / "held" / "answers.json").write_text(
+        # ALL withheld answers / NEMO_HIDE fields strictly inside tasks subpackage
+        # so certify C5 treats them as TaskSource data (checking Task.private isolation)
+        # rather than raw grader source literals.
+        (tasks_pkg / "answers.json").write_text(
             json.dumps(
                 {"tasks": sanitize_json_value(answers_map)},
                 sort_keys=True,
