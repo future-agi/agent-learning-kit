@@ -178,7 +178,13 @@ def _copy_folder(source_fd: int, destination_fd: int, ignore: frozenset[str]) ->
             os.symlink(os.readlink(name, dir_fd=source_fd), name, dir_fd=destination_fd)
             continue
         # O_NOFOLLOW: an entry swapped for a link since the listing fails here with ELOOP.
-        fd = os.open(name, os.O_RDONLY | _NO_LINK, dir_fd=source_fd)
+        # Opening a Unix socket fails before fstat with EOPNOTSUPP on macOS or ENXIO on Linux.
+        try:
+            fd = os.open(name, os.O_RDONLY | _NO_LINK, dir_fd=source_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ENXIO, errno.EOPNOTSUPP):
+                raise OSError(errno.EPERM, _NON_REGULAR_FILE_ERROR, name) from exc
+            raise
         try:
             info = os.fstat(fd)
             if stat.S_ISDIR(info.st_mode):

@@ -61,8 +61,8 @@ All notable release changes for Agent Learning Kit are tracked here.
   `spawn_source_process` now logs and reports the failing step, error class, symbolic `errno`, and `strerror`
   without host paths, and attaches a retryable `runtime_spawn_infrastructure_failed` diagnostic so transient
   disk errors get bounded infrastructure retries with zero `runtime_repair` loops. Build-created non-regular
-  file errors (`not a folder, file or link`) and unrelated spawn errors (port conflicts, stdio MCP rewrites,
-  managed-engine spawn) keep their existing recovery paths.
+  file errors (FIFOs and Unix sockets, `not a folder, file or link`) and unrelated spawn errors (port
+  conflicts, stdio MCP rewrites, managed-engine spawn) keep their existing recovery paths.
 - Serve an environment's agent brief with the task listing (`fi.alk.harness.ors_routes`,
   `fi.alk.harness.bundle_releases`): a packaged environment's `sample_agent.md` is sealed into its release as
   `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,

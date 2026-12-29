@@ -4629,13 +4629,14 @@ def _format_os_error(exc: OSError, *, step: str) -> str:
     """Format an ``OSError`` with step, error class, symbolic errno, and strerror without host paths."""
     err_name = type(exc).__name__
     err_code = errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno is not None else ""
-    reason = (exc.strerror or "").strip()
-    if not reason:
+    reason = (exc.strerror or "").strip() if isinstance(exc.strerror, str) else ""
+    if not reason and isinstance(exc.errno, int):
+        try:
+            reason = os.strerror(exc.errno).strip()
+        except (ValueError, OverflowError):
+            reason = ""
+    if not reason and exc.filename is None and exc.filename2 is None:
         reason = str(exc).strip()
-    if exc.filename:
-        reason = reason.replace(str(exc.filename), "<path>")
-    if exc.filename2:
-        reason = reason.replace(str(exc.filename2), "<path>")
     reason = reason[:200] or err_name
     code_part = f"[{err_code}]" if err_code else ""
     return f"step={step}, {err_name}{code_part}: {reason}"

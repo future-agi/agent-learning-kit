@@ -7,6 +7,8 @@ import errno
 import json
 import logging
 import os
+import socket
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -240,16 +242,13 @@ def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_dom
     assert any("prepare runtime caches" in rec.message for rec in caplog.records)
 
 
-def test_spawn_source_process_keeps_build_non_regular_file_error_repairable(
-    tmp_path: Path, monkeypatch
+def _assert_non_regular_file_stays_repairable(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    build_dir: Path,
+    world_dir: Path,
 ) -> None:
-    build_dir = tmp_path / "build"
-    world_dir = tmp_path / "world"
-    build_dir.mkdir()
-    world_dir.mkdir()
-    (build_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
-    os.mkfifo(build_dir / "build.fifo")
-
     with pytest.raises(ProcessRuntimeError) as exc_info:
         pr.spawn_source_process(
             _agent_process(),
@@ -269,8 +268,10 @@ def test_spawn_source_process_keeps_build_non_regular_file_error_repairable(
     assert err.code == "spawn_failed"
     assert err.domain is None
     assert err.diagnostics == ()
-    assert "step=copy_tree" in str(err)
-    assert "not a folder, file or link" in str(err)
+    msg = str(err)
+    assert "step=copy_tree, PermissionError[EPERM]: not a folder, file or link" in msg
+    assert "<path>" not in msg
+    assert str(build_dir) not in msg
 
     job, source, authoring, secrets_file = _setup_validation_stubs(
         tmp_path, monkeypatch, err
@@ -309,6 +310,108 @@ def test_spawn_source_process_keeps_build_non_regular_file_error_repairable(
             val_err, job=job, source=source, authoring=authoring
         )
         is None
+    )
+
+
+def test_spawn_source_process_keeps_build_non_regular_file_error_repairable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    build_dir = tmp_path / "build"
+    world_dir = tmp_path / "world"
+    build_dir.mkdir()
+    world_dir.mkdir()
+    (build_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    os.mkfifo(build_dir / "f")
+
+    _assert_non_regular_file_stays_repairable(
+        tmp_path, monkeypatch, build_dir=build_dir, world_dir=world_dir
+    )
+
+
+def test_spawn_source_process_keeps_build_unix_socket_error_repairable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Keep the Unix socket path short so bind() stays well below AF_UNIX sun_path limits.
+    with tempfile.TemporaryDirectory(prefix="alks-") as short_root:
+        build_dir = Path(short_root) / "b"
+        world_dir = Path(short_root) / "w"
+        build_dir.mkdir()
+        world_dir.mkdir()
+        (build_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(str(build_dir / "s"))
+        finally:
+            sock.close()
+
+        _assert_non_regular_file_stays_repairable(
+            tmp_path, monkeypatch, build_dir=build_dir, world_dir=world_dir
+        )
+
+
+@pytest.mark.parametrize(
+    "open_errno",
+    [errno.ENXIO, errno.EOPNOTSUPP],
+    ids=["linux-enxio", "macos-eopnotsupp"],
+)
+def test_copy_tree_normalizes_socket_open_errors_to_non_regular_file_error(
+    tmp_path: Path, monkeypatch, open_errno: int
+) -> None:
+    build_dir = tmp_path / "build"
+    dest_dir = tmp_path / "dest"
+    build_dir.mkdir()
+    (build_dir / "s").write_text("placeholder\n", encoding="utf-8")
+
+    real_open = os.open
+
+    def fake_open(path, flags, *args, **kwargs):
+        if path == "s" and kwargs.get("dir_fd") is not None:
+            raise OSError(open_errno, os.strerror(open_errno), "s")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fake_open)
+
+    with pytest.raises(PermissionError) as exc_info:
+        user_files.copy_tree(build_dir, dest_dir, ignore=frozenset())
+
+    assert user_files.is_non_regular_file_error(exc_info.value)
+    assert exc_info.value.filename == "s"
+
+
+def test_format_os_error_preserves_short_filenames_and_omits_host_paths() -> None:
+    fifo_err = PermissionError(errno.EPERM, "not a folder, file or link", "f")
+    assert pr._format_os_error(fifo_err, step="copy_tree") == (
+        "step=copy_tree, PermissionError[EPERM]: not a folder, file or link"
+    )
+
+    sock_err = PermissionError(errno.EPERM, "not a folder, file or link", "s")
+    assert pr._format_os_error(sock_err, step="copy_tree") == (
+        "step=copy_tree, PermissionError[EPERM]: not a folder, file or link"
+    )
+
+    enospc_err = OSError(
+        errno.ENOSPC, "No space left on device", "/private/var/run/secret/app.py"
+    )
+    enospc_msg = pr._format_os_error(enospc_err, step="copy_tree")
+    assert enospc_msg == "step=copy_tree, OSError[ENOSPC]: No space left on device"
+    assert "/private/var/run/secret" not in enospc_msg
+
+    xdev_err = OSError(
+        errno.EXDEV, "Invalid cross-device link", "/secret/src", None, "/secret/dst"
+    )
+    xdev_msg = pr._format_os_error(xdev_err, step="copy_tree")
+    assert xdev_msg == "step=copy_tree, OSError[EXDEV]: Invalid cross-device link"
+    assert "/secret/src" not in xdev_msg
+    assert "/secret/dst" not in xdev_msg
+
+    empty_strerror_err = OSError(errno.EIO, "", "/secret/host/path")
+    empty_msg = pr._format_os_error(empty_strerror_err, step="copy_tree")
+    assert empty_msg == f"step=copy_tree, OSError[EIO]: {os.strerror(errno.EIO)}"
+    assert "/secret/host/path" not in empty_msg
+
+    custom_err = OSError("runtime directory must not be a symlink")
+    assert pr._format_os_error(custom_err, step="check_runtime_dir") == (
+        "step=check_runtime_dir, OSError: runtime directory must not be a symlink"
     )
 
 
