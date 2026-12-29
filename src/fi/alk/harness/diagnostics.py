@@ -114,6 +114,11 @@ _POLICIES = MappingProxyType(
             owner=RepairOwner.INFRASTRUCTURE,
             retryable=False,
         ),
+        "runtime_spawn_infrastructure_failed": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+            retryable=True,
+        ),
         "schema_type_mismatch": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.COMPILER,
