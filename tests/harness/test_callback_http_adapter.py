@@ -1842,6 +1842,185 @@ def test_http_adapter_serves_pydantic_ai_and_openai_agents_end_to_end(tmp_path):
         next(oai_served, None)
 
 
+@pytest.mark.parametrize(
+    ("entrypoint", "expected"),
+    [
+        ("pyd_sub_fixture:SyncStrAgent", "sync-str:hello"),
+        ("pyd_sub_fixture:SyncStrAgent.run", "sync-str:hello"),
+        ("pyd_sub_fixture:sync_str_agent", "sync-str:hello"),
+        ("pyd_sub_fixture:sync_str_agent.run", "sync-str:hello"),
+        ("pyd_sub_fixture:AsyncStrAgent", "async-str:hello"),
+        ("pyd_sub_fixture:async_str_agent", "async-str:hello"),
+        ("pyd_sub_fixture:async_str_agent.run", "async-str:hello"),
+        ("pyd_sub_fixture:AsyncDictAgent", "async-dict:hello"),
+        ("pyd_sub_fixture:async_dict_agent", "async-dict:hello"),
+        ("pyd_sub_fixture:async_dict_agent.run", "async-dict:hello"),
+        ("pyd_sub_fixture:RunSyncStrAgent.run_sync", "run-sync-str:hello"),
+        ("pyd_sub_fixture:run_sync_str_agent.run_sync", "run-sync-str:hello"),
+        ("pyd_sub_fixture:AsyncKwargsStrAgent", "kw-str:hello"),
+        ("pyd_sub_fixture:async_kwargs_str_agent.run", "kw-str:hello"),
+        ("pyd_sub_fixture:HistoryStrAgent", "hist-str:hello"),
+        ("pyd_sub_fixture:history_str_agent", "hist-str:hello"),
+        ("pyd_sub_fixture:history_str_agent.run", "hist-str:hello"),
+    ],
+)
+def test_pydantic_ai_subclass_with_overridden_run_or_run_sync_uses_plain_path(
+    tmp_path, monkeypatch, entrypoint, expected
+):
+    _write_stand_in_pydantic_ai(tmp_path)
+    (tmp_path / "pyd_sub_fixture.py").write_text(
+        "from pydantic_ai import Agent\n"
+        "\n"
+        "class SyncStrAgent(Agent):\n"
+        "    def run(self, message):\n"
+        "        return f'sync-str:{message}'\n"
+        "\n"
+        "class AsyncStrAgent(Agent):\n"
+        "    async def run(self, message):\n"
+        "        return f'async-str:{message}'\n"
+        "\n"
+        "class AsyncDictAgent(Agent):\n"
+        "    async def run(self, message):\n"
+        "        return {'content': f'async-dict:{message}'}\n"
+        "\n"
+        "class RunSyncStrAgent(Agent):\n"
+        "    def run_sync(self, message):\n"
+        "        return f'run-sync-str:{message}'\n"
+        "\n"
+        "class AsyncKwargsStrAgent(Agent):\n"
+        "    async def run(self, user_prompt, **kwargs):\n"
+        "        return f'kw-str:{user_prompt}'\n"
+        "\n"
+        "class HistoryStrAgent(Agent):\n"
+        "    async def run(self, user_prompt=None, *, message_history=None):\n"
+        "        return f'hist-str:{user_prompt}'\n"
+        "\n"
+        "sync_str_agent = SyncStrAgent()\n"
+        "async_str_agent = AsyncStrAgent()\n"
+        "async_dict_agent = AsyncDictAgent()\n"
+        "run_sync_str_agent = RunSyncStrAgent()\n"
+        "async_kwargs_str_agent = AsyncKwargsStrAgent()\n"
+        "history_str_agent = HistoryStrAgent()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_modules("pydantic_ai", "pyd_sub_fixture"):
+        module = _load_fresh_adapter_module(
+            monkeypatch,
+            entrypoint,
+            module_name=f"cb_pai_sub_{entrypoint.replace(':', '_').replace('.', '_')}",
+        )
+        cb = module._load_callback()
+        turn1 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert turn1["content"] == expected
+        turn2 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": turn1["content"]},
+                    {"role": "user", "content": "next"},
+                ],
+                "new_message": {"role": "user", "content": "next"},
+            },
+        )
+        assert turn2["content"] == expected.replace("hello", "next")
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        "pyd_fw_sub:DomainAgent",
+        "pyd_fw_sub:domain_agent",
+        "pyd_fw_sub:domain_agent.run",
+        "pyd_fw_sub:domain_agent.run_sync",
+        "pyd_fw_sub:delegating_agent",
+        "pyd_fw_sub:delegating_agent.run",
+        "pyd_fw_sub:delegating_agent.run_sync",
+    ],
+)
+def test_pydantic_ai_non_overriding_and_delegating_subclasses_keep_framework_wrapping(
+    tmp_path, monkeypatch, entrypoint
+):
+    _write_stand_in_pydantic_ai(tmp_path)
+    (tmp_path / "pyd_fw_sub.py").write_text(
+        "from pydantic_ai import Agent\n"
+        "\n"
+        "class DomainAgent(Agent):\n"
+        "    def __init__(self):\n"
+        "        super().__init__(system_prompt='Be brief.')\n"
+        "\n"
+        "class DelegatingAgent(Agent):\n"
+        "    def __init__(self):\n"
+        "        super().__init__(system_prompt='Be brief.')\n"
+        "        self.seen = []\n"
+        "\n"
+        "    async def run(\n"
+        "        self,\n"
+        "        user_prompt=None,\n"
+        "        *,\n"
+        "        message_history=None,\n"
+        "        conversation_id=None,\n"
+        "        deps=None,\n"
+        "        capabilities=None,\n"
+        "    ):\n"
+        "        self.seen.append(user_prompt)\n"
+        "        return await super().run(\n"
+        "            user_prompt,\n"
+        "            message_history=message_history,\n"
+        "            conversation_id=conversation_id,\n"
+        "            deps=deps,\n"
+        "            capabilities=capabilities,\n"
+        "        )\n"
+        "\n"
+        "domain_agent = DomainAgent()\n"
+        "delegating_agent = DelegatingAgent()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_modules("pydantic_ai", "pyd_fw_sub"):
+        module = _load_fresh_adapter_module(
+            monkeypatch,
+            entrypoint,
+            module_name=f"cb_pai_fw_{entrypoint.replace(':', '_').replace('.', '_')}",
+        )
+        cb = module._load_callback()
+        turn1 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert turn1["content"] == "turn=1:hello"
+        turn2 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": turn1["content"]},
+                    {"role": "user", "content": "follow up"},
+                ],
+                "new_message": {"role": "user", "content": "follow up"},
+            },
+        )
+        assert turn2["content"] == "turn=2:follow up"
+
+
 # --- A record that names its speaker is read by the shared rule, whatever its kind. ---
 
 
