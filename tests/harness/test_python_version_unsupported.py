@@ -2098,26 +2098,55 @@ def test_hosted_truncated_escape_hatch_walk_fails_open_as_repairable(
     assert _source_has_python_escape_hatch(repo, repo, max_dirs=5) is False
     assert _source_has_python_escape_hatch(repo, repo, max_dirs=3) is True
 
-    # End-to-end hosted plan stays repairable when the default walk budget is exceeded.
+    # With COMPOSE_WALK_MAX_DIRS (4096), a 600-dir hosted 3.15-only repo is refused early
+    # instead of truncating at the old 500-dir limit.
     monkeypatch.undo()
     _set_hosted_env(monkeypatch)
-    large_repo = tmp_path / "large"
-    large_repo.mkdir()
-    (large_repo / "agent.py").write_text("print(1)\n", encoding="utf-8")
-    (large_repo / "pyproject.toml").write_text(
+    repo_600 = tmp_path / "repo_600"
+    repo_600.mkdir()
+    (repo_600 / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (repo_600 / "pyproject.toml").write_text(
         '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.15.*"\n',
         encoding="utf-8",
     )
-    (large_repo / ".python-version").write_text("3.15\n", encoding="utf-8")
-    for idx in range(505):
-        (large_repo / f"sub_{idx:03d}").mkdir()
+    (repo_600 / ".python-version").write_text("3.15\n", encoding="utf-8")
+    for idx in range(600):
+        (repo_600 / f"sub_{idx:03d}").mkdir()
 
-    assert repo_admits_shipped_python(large_repo, large_repo) is True
+    assert _source_has_python_escape_hatch(repo_600, repo_600, max_dirs=500) is True
+    assert _source_has_python_escape_hatch(repo_600, repo_600) is False
+    assert repo_admits_shipped_python(repo_600, repo_600) is False
+    with pytest.raises(BundleAuthorError) as refused_exc:
+        _plan_python(
+            repo_600,
+            name="agent",
+            root=repo_600,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert refused_exc.value.reason is not None
+    assert refused_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+    # End-to-end hosted plan stays repairable when the configured walk budget is exceeded.
+    monkeypatch.setattr(gr, "COMPOSE_WALK_MAX_DIRS", 5)
+    truncated_repo = tmp_path / "truncated"
+    truncated_repo.mkdir()
+    (truncated_repo / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (truncated_repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.15.*"\n',
+        encoding="utf-8",
+    )
+    (truncated_repo / ".python-version").write_text("3.15\n", encoding="utf-8")
+    for idx in range(10):
+        (truncated_repo / f"sub_{idx:02d}").mkdir()
+
+    assert repo_admits_shipped_python(truncated_repo, truncated_repo) is True
     with pytest.raises(BundleAuthorError) as plan_exc:
         _plan_python(
-            large_repo,
+            truncated_repo,
             name="agent",
-            root=large_repo,
+            root=truncated_repo,
             entry="agent.py",
             control=True,
             needs_secrets=False,

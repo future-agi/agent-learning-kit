@@ -31,7 +31,11 @@ from packaging.utils import canonicalize_name
 if TYPE_CHECKING:
     from packaging.specifiers import SpecifierSet
 
-from .compose_discovery import ancestor_dirs_within, has_compose_file
+from .compose_discovery import (
+    COMPOSE_WALK_MAX_DIRS,
+    ancestor_dirs_within,
+    has_compose_file,
+)
 from .diagnostics import DiagnosticLocation, RepairOwner
 from .failure_reasons import (
     FailureReason,
@@ -560,7 +564,7 @@ def _source_has_python_escape_hatch(
     current_root: Path,
     *,
     max_depth: int = 4,
-    max_dirs: int = 500,
+    max_dirs: int | None = None,
 ) -> bool:
     """Return True when the repository has a Compose file or another runnable Python package
     (outside ``current_root``) that admits at least one shipped Python minor, or when the
@@ -580,11 +584,12 @@ def _source_has_python_escape_hatch(
     if not repo_root.is_dir():
         return False
 
+    effective_max_dirs = COMPOSE_WALK_MAX_DIRS if max_dirs is None else max_dirs
     keep_dirs = ancestor_dirs_within(repo_root, (active_root,))
     if has_compose_file(
         repo_root,
         keep_dirs=keep_dirs,
-        max_dirs=max_dirs,
+        max_dirs=effective_max_dirs,
     ):
         return True
 
@@ -592,7 +597,7 @@ def _source_has_python_escape_hatch(
     queue: deque[tuple[Path, int]] = deque([(repo_root, 0)])
     visited = 0
     while queue:
-        if visited >= max_dirs:
+        if visited >= effective_max_dirs:
             return True
         folder, depth = queue.popleft()
         visited += 1
