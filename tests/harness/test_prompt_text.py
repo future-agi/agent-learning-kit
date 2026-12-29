@@ -1561,18 +1561,39 @@ def test_copy_prompt_extracts_clean_text_for_worker_prompt_from(tmp_path) -> Non
 def test_copy_prompt_keeps_plain_literal_worker_prompt_as_written_with_dev_hash(
     tmp_path,
 ) -> None:
-    """Plain-literal worker prompt_from copies stay as written so saved worker.instructions
-    and setup_hash match dev exactly, while dynamic expressions are saved cleaned."""
+    """Plain worker prompt_from copies (literals, indented triple-quoted strings, code-like
+    strings, parenthesised literals, bare statements, plain text files, and YAML values) stay
+    as written so saved worker.instructions, behaviour text, and setup_hash match dev exactly,
+    while prompts built with calls, joins, or + CONST save dedented/stripped resolved text."""
     (tmp_path / "prompts.py").write_text(
         'F = "Hi"\n'
-        'MULTI = """\n    You help.\n    Be brief.\n"""\n'
+        'class A:\n'
+        '    P = """\n'
+        '    You are a bot.\n'
+        '      Be kind.\n'
+        '    """\n'
+        'CODE = "x = \'1\'"\n'
+        'PAREN = (\n'
+        '    "You are a bot. "\n'
+        '    "Be kind."\n'
+        ')\n'
+        '"A."\n'
+        '"B."\n'
         'PLUS = "You are a bot. " + "Be brief."\n'
         'FSTR = f"Today is {today}."\n'
-        'DYN = "You are a bot. " + load_rules("refund")\n',
+        'RULE = "Be kind."\n'
+        'DYN_CALL = "You are a bot. " + load_rules("refund")\n'
+        'DYN_JOIN = "\\n".join(["Hi.", rules()])\n'
+        'DYN_CONST = "Hi " + RULE\n',
         encoding="utf-8",
         newline="",
     )
-    (tmp_path / "note.md").write_text("# Billing\nBe brief.\n", encoding="utf-8", newline="")
+    (tmp_path / "p.txt").write_text(
+        '"Be polite."\n"Never share."\n', encoding="utf-8", newline=""
+    )
+    (tmp_path / "p.yml").write_text(
+        "instructions: |\n  You are a bot.\n  Be kind.\n", encoding="utf-8", newline=""
+    )
 
     plain_cases = [
         (
@@ -1585,35 +1606,67 @@ def test_copy_prompt_keeps_plain_literal_worker_prompt_as_written_with_dev_hash(
         ),
         (
             "prompts.py",
-            2,
-            5,
-            'MULTI = """\n    You help.\n    Be brief.\n"""',
-            "You help.\nBe brief.",
-            "sh1:a44d7bea76679f8bb6ef5c018eb90b0b2743d93c0d7a64e9a44d37b3aebee946",
+            3,
+            6,
+            '    P = """\n    You are a bot.\n      Be kind.\n    """',
+            "You are a bot.\n  Be kind.",
+            "sh1:098faeda0251ec261a2c515afabc9c047ec58fb187b6aedfbccd0b0684c96869",
         ),
         (
             "prompts.py",
-            6,
-            6,
+            7,
+            7,
+            'CODE = "x = \'1\'"',
+            "x = '1'",
+            "sh1:93ab1240437de1325972a485837d5eb4cc2d434b32a63e072805746b60fb1b09",
+        ),
+        (
+            "prompts.py",
+            8,
+            11,
+            'PAREN = (\n    "You are a bot. "\n    "Be kind."\n)',
+            "You are a bot. Be kind.",
+            "sh1:3951e0119823a2af84bddcbedd1034bba3d976f9d549b10eaa275e55f448082b",
+        ),
+        (
+            "prompts.py",
+            12,
+            13,
+            '"A."\n"B."',
+            '"A."\n"B."',
+            "sh1:b2bef55c80b0a2f04fcb2e189309813bb809cca6f408d6dd3ace9761e3594948",
+        ),
+        (
+            "prompts.py",
+            14,
+            14,
             'PLUS = "You are a bot. " + "Be brief."',
             "You are a bot. Be brief.",
-            "sh1:96a0768481f6ea0cd80c5d7161ceb429d821c4d9b7192fad552fe30fe47a287f",
+            "sh1:29cae643c231c14bbc3abba952cb58613dc82877f3ef74be222f8da2b398d471",
         ),
         (
             "prompts.py",
-            7,
-            7,
+            15,
+            15,
             'FSTR = f"Today is {today}."',
             "Today is {today}.",
-            "sh1:ad32bf16608306ec2adec99c4435f3ec9478ab2b803c78db445fde05a4afc2db",
+            "sh1:d99350d10b5194ed2aeb680465c9d9e064d587c80a023e1fd0206579decfee66",
         ),
         (
-            "note.md",
+            "p.txt",
             1,
             2,
-            "# Billing\nBe brief.",
-            "# Billing\nBe brief.",
-            "sh1:260716cb13a7760a77e2cc82fd18958e090264d3752ed7ae466c2c3eb3c38235",
+            '"Be polite."\n"Never share."',
+            '"Be polite."\n"Never share."',
+            "sh1:9a213f58844842c9c372285ba6f619688e962d9105bd8f643e634074ce55f093",
+        ),
+        (
+            "p.yml",
+            1,
+            3,
+            "instructions: |\n  You are a bot.\n  Be kind.",
+            "You are a bot.\nBe kind.",
+            "sh1:4efe2eb973d005a0c2015a9d509b2f199b8d50ffb3c30bab4ff5908188a457df",
         ),
     ]
     for path, start_line, end_line, expected_saved, expected_unit, expected_hash in plain_cases:
@@ -1634,23 +1687,51 @@ def test_copy_prompt_keeps_plain_literal_worker_prompt_as_written_with_dev_hash(
         assert agent["behaviour"][1]["instructions"] == expected_unit
         assert agent["setup_hash"] == expected_hash
 
-    dynamic_contract = AgentContract(
+    dynamic_cases = [
+        (17, 17, "You are a bot. [Dynamic: load_rules(refund)]"),
+        (18, 18, "Hi.\n[Dynamic: rules]"),
+        (19, 19, "Hi Be kind."),
+    ]
+    for start_line, end_line, expected_text in dynamic_cases:
+        dynamic_contract = AgentContract(
+            agent="ops",
+            workers=[
+                DeclaredWorker(
+                    id="w",
+                    prompt_from=[
+                        PromptSource(
+                            path="prompts.py", start_line=start_line, end_line=end_line
+                        )
+                    ],
+                )
+            ],
+        )
+        assert _copy_prompt(dynamic_contract, tmp_path, as_text=[]) == []
+        assert dynamic_contract.workers[0].instructions == expected_text
+        dynamic_agent = build_authored_agent(dynamic_contract.model_dump(mode="json"))
+        assert dynamic_agent["behaviour"][1]["instructions"] == expected_text
+
+    # Multi-part worker prompt combining an indented triple-quoted part with a dynamic part
+    # dedents and strips each resolved part before joining.
+    multi_contract = AgentContract(
         agent="ops",
         workers=[
             DeclaredWorker(
                 id="w",
-                prompt_from=[PromptSource(path="prompts.py", start_line=8, end_line=8)],
+                prompt_from=[
+                    PromptSource(path="prompts.py", start_line=3, end_line=6),
+                    PromptSource(path="prompts.py", start_line=17, end_line=17),
+                ],
             )
         ],
     )
-    assert _copy_prompt(dynamic_contract, tmp_path, as_text=[]) == []
-    assert dynamic_contract.workers[0].instructions == (
-        "You are a bot. [Dynamic: load_rules(refund)]"
+    assert _copy_prompt(multi_contract, tmp_path, as_text=[]) == []
+    expected_multi = (
+        "You are a bot.\n  Be kind.\n\nYou are a bot. [Dynamic: load_rules(refund)]"
     )
-    dynamic_agent = build_authored_agent(dynamic_contract.model_dump(mode="json"))
-    assert dynamic_agent["behaviour"][1]["instructions"] == (
-        "You are a bot. [Dynamic: load_rules(refund)]"
-    )
+    assert multi_contract.workers[0].instructions == expected_multi
+    multi_agent = build_authored_agent(multi_contract.model_dump(mode="json"))
+    assert multi_agent["behaviour"][1]["instructions"] == expected_multi
 
 
 def test_copy_prompt_resolves_static_module_constant_in_plus_chain(tmp_path) -> None:

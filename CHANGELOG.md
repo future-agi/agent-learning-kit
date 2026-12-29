@@ -12,9 +12,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   `behaviour` and `setup_hash` identical for all other topologies. Dynamic prompt evaluation
   (uniform `[Dynamic: ...]` call placeholders, `join()`, multiline concatenation parsing, and
   shared budgeted binding resolution) applies only to worker prompts copied from source
-  (`worker.prompt_from`) that resolve something beyond plain literals, leaving plain-literal
-  `worker.prompt_from` copies, main prompts, and reader-written `worker.instructions` with
-  identical saved text and `setup_hash` to prior behavior.
+  (`worker.prompt_from`) whose text could not already be read by prior prompt cleaning; only
+  those prompts re-hash on the next read, while plain literals, triple-quoted strings,
+  parenthesised literals, plain text files, YAML values, main prompts, and reader-written
+  `worker.instructions` keep identical saved text, behaviour text, and `setup_hash`.
 - Reject unprovisioned Python minors in hosted runs without repair loops
   (`fi.alk.harness.compose_discovery`, `fi.alk.harness.generated_runtime`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`,

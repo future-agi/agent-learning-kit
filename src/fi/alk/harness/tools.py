@@ -1902,7 +1902,16 @@ def _copy_prompt(
                     )
                     and _redact(list(w_plain)) == list(w_plain)
                 ):
-                    worker.instructions = "\n\n".join(w_plain)
+                    resolved_parts = [
+                        cleaned
+                        for text in w_plain
+                        if (cleaned := textwrap.dedent(text).strip())
+                    ]
+                    if (
+                        resolved_parts
+                        and _redact(list(resolved_parts)) == list(resolved_parts)
+                    ):
+                        worker.instructions = "\n\n".join(resolved_parts)
             copied_sources.extend(worker.prompt_from)
 
     if copied_sources and not problems and contract.hard_constraints:
