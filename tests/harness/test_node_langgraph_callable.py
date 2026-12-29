@@ -185,7 +185,12 @@ def test_accept_contract_rejects_uninstalled_langgraphjs_cli_and_npx_package_spe
             require_setup_contract=True,
         )
         assert not _is_accepted(result), f"expected refusal for {bad_runtime['command']}"
-        assert "runtime_node_command_required" in _result_text(result)
+        text = _result_text(result)
+        assert "runtime_node_command_required" in text
+        if "missing-chat-interface" in text:
+            assert text.index("runtime_node_command_required") < text.index(
+                "missing-chat-interface"
+            )
         assert not (out / "contract.json").exists()
 
 
@@ -897,3 +902,98 @@ def test_mixed_python_node_repos_and_dev_recovery_paths_stay_unchanged(
         )
         is None
     )
+
+
+def test_mixed_python_langgraph_node_repo_runtime_plan_patch_keeps_dev_behavior(
+    tmp_path: Path,
+) -> None:
+    """Mixed Python langgraph.json + Node package.json/server.js RUNTIME_PLAN patch with
+    language='', Node command, and callable interface (no entrypoint) stays accepted as on dev
+    because _callable_graph_without_callback drops the command and serves the Python graph."""
+    mixed = tmp_path / "mixed-py-lg-node"
+    mixed.mkdir()
+    (mixed / "agent.py").write_text("graph = object()\n", encoding="utf-8")
+    (mixed / "requirements.txt").write_text("langgraph\n", encoding="utf-8")
+    (mixed / "langgraph.json").write_text(
+        json.dumps({"graphs": {"support": "./agent.py:graph"}}),
+        encoding="utf-8",
+    )
+    (mixed / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "mixed-app",
+                "packageManager": "npm@10.8.2",
+                "scripts": {"start": "node server.js"},
+                "dependencies": {"express": "^4.18.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mixed / "server.js").write_text(
+        "const http = require('http');\nhttp.createServer((q, r) => r.end('ok')).listen(3000);\n",
+        encoding="utf-8",
+    )
+    base = AgentContract(
+        agent="mixed-app",
+        modality="chat",
+        data_store=DataStore(kind="none"),
+        runtime=Runtime(
+            language="",
+            execution="auto",
+            command=["node", "server.js"],
+            interface=RuntimeInterface(
+                kind="http",
+                protocol="json_template",
+                port=3000,
+                path="/chat",
+                request_template={"message": "{{new_message_content}}"},
+                response_path="reply",
+            ),
+        ),
+    )
+    base_hash = _contract_hash(base)
+
+    for cmd in (["node", "server.js"], ["npm", "start"]):
+        repaired = validate_runtime_plan_patch(
+            mixed,
+            base,
+            RuntimePlanPatch(
+                mode=RuntimeRepairMode.RUNTIME_PLAN,
+                base_contract_hash=base_hash,
+                diagnostic_codes=("generated_runtime_plan_invalid",),
+                runtime=Runtime(
+                    language="",
+                    execution="auto",
+                    command=cmd,
+                    interface=RuntimeInterface(kind="callable", protocol="fi.alk"),
+                ),
+                evidence_paths=("langgraph.json",),
+                summary=f"Keep Python LangGraph callable despite {cmd}",
+            ),
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )
+        assert repaired.runtime is not None
+        assert repaired.runtime.interface is not None
+        assert repaired.runtime.interface.kind == "callable"
+        assert repaired.runtime.command == cmd
+
+    # Explicit language='node' on the same mixed repo is still refused as Node-only callable.
+    with pytest.raises(ValueError, match="runtime_node_http_interface_required"):
+        validate_runtime_plan_patch(
+            mixed,
+            base,
+            RuntimePlanPatch(
+                mode=RuntimeRepairMode.RUNTIME_PLAN,
+                base_contract_hash=base_hash,
+                diagnostic_codes=("generated_runtime_plan_invalid",),
+                runtime=Runtime(
+                    language="node",
+                    execution="auto",
+                    command=["node", "server.js"],
+                    interface=RuntimeInterface(kind="callable", protocol="fi.alk"),
+                ),
+                evidence_paths=("langgraph.json",),
+                summary="Explicit Node language cannot use callable",
+            ),
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )

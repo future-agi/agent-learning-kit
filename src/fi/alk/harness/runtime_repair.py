@@ -4593,7 +4593,9 @@ def validate_runtime_plan_patch(
         raise ValueError(placeholder_problem)
     if candidate.modality == "chat":
         from .bundle_author_v2 import (
+            _NODE_LANGUAGES,
             BundleAuthorError,
+            _callable_graph_without_callback,
             _discover_callback_entrypoint,
             _is_langgraphjs_config,
         )
@@ -4604,7 +4606,17 @@ def validate_runtime_plan_patch(
             and candidate.runtime.interface is not None
             and candidate.runtime.interface.kind == "callable"
         ):
-            if _is_node_runtime(candidate.runtime):
+            _, callable_folder = _chat_ingress_scope(root, candidate.runtime)
+            declared_node = (
+                candidate.runtime.language or ""
+            ).strip().lower() in _NODE_LANGUAGES
+            if declared_node or (
+                _is_node_runtime(candidate.runtime)
+                and _callable_graph_without_callback(
+                    root, callable_folder, candidate.runtime.model_dump()
+                )
+                is None
+            ):
                 raise ValueError(
                     "runtime_node_http_interface_required: Node.js/JavaScript/TypeScript "
                     "agents do not support interface.kind='callable'; declare an "
@@ -4612,7 +4624,6 @@ def validate_runtime_plan_patch(
                 )
             explicit_ep = (candidate.runtime.interface.entrypoint or "").strip()
             if not explicit_ep:
-                _, callable_folder = _chat_ingress_scope(root, candidate.runtime)
                 try:
                     discovered_callback = _discover_callback_entrypoint(callable_folder)
                 except BundleAuthorError:

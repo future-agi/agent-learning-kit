@@ -973,7 +973,13 @@ def _checked_against_source(
         problems.append(unanswered)
     stage_ended("runtime", None)
     if problems:
-        return _problems(problems, arrived)
+        return _problems(
+            sorted(
+                problems,
+                key=lambda item: not item.startswith("runtime_node_command_required:"),
+            ),
+            arrived,
+        )
     instrumentation = saved_instrumentation(
         source_root, runtime, subfolder, reached=reached, found=instrumentation
     )

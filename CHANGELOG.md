@@ -54,11 +54,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 - Reject uninstalled native Node LangGraph.js CLI commands and Node-only `callable` ingress earlier
   (`fi.alk.harness.framework_servers`, `fi.alk.harness.tools`, `fi.alk.harness.runtime_repair`,
   `fi.alk.harness.bundle_author_v2`): contract acceptance and runtime repair now reject native Node
-  `npx @langchain/langgraph-cli dev` / `dlx` commands and locked Node packages invoking `langgraphjs dev`
-  without `@langchain/langgraph-cli`, refuse `interface.kind="callable"` on Node-only runtimes and JS-only
-  `langgraph.json` repositories, and raise `runtime_node_http_interface_required` before Python callback
-  discovery at bundle compile time. Bun, unlocked/nested npm binaries, mixed Python+Node repositories, and
-  existing runtime repair recovery paths are unchanged.
+  `npx @langchain/langgraph-cli dev` / `dlx` commands and locked Node packages (or unlocked packages
+  declaring no dependencies or workspaces) invoking `langgraphjs dev` without `@langchain/langgraph-cli`,
+  refuse `interface.kind="callable"` on Node-only runtimes and JS-only `langgraph.json` repositories,
+  and raise `runtime_node_http_interface_required` before Python callback discovery at bundle compile
+  time. Bun, unlocked packages with dependencies or workspaces, nested npm binaries, mixed Python+Node
+  repositories, and existing runtime repair recovery paths are unchanged.
 
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with
