@@ -9157,6 +9157,83 @@ def test_extract_mcp_jsonrpc_response_requires_matching_id_when_known() -> None:
     matched = cr._extract_mcp_jsonrpc_response(sse_multiple, 77)
     assert matched is not None and matched["id"] == 77
 
+    # Matching result wins over a null-id or missing-id error in the same stream.
+    null_id_error = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "parse failed"},
+    }
+    missing_id_error = {
+        "jsonrpc": "2.0",
+        "error": {"code": -32600, "message": "invalid request"},
+    }
+    own_result = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {"content": [{"type": "text", "text": "matched"}], "isError": False},
+    }
+    sse_match_and_null_err = (
+        f"event: message\r\ndata: {json.dumps(own_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(null_id_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_match_and_null_err, 5) == own_result
+
+    # String/int equivalent id matches when exact type is absent, without treating bool as int.
+    str_id_result = {
+        "jsonrpc": "2.0",
+        "id": "5",
+        "result": {"content": [{"type": "text", "text": "str five"}], "isError": False},
+    }
+    int_id_result = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {"content": [{"type": "text", "text": "int five"}], "isError": False},
+    }
+    bool_id_result = {
+        "jsonrpc": "2.0",
+        "id": True,
+        "result": {"content": [{"type": "text", "text": "bool one"}], "isError": False},
+    }
+    assert cr._extract_mcp_jsonrpc_response(str_id_result, 5) == str_id_result
+    assert cr._extract_mcp_jsonrpc_response(int_id_result, "5") == int_id_result
+    assert cr._extract_mcp_jsonrpc_response(bool_id_result, 1) is None
+    assert cr._extract_mcp_jsonrpc_response(int_id_result, True) is None
+    # Exact type match beats coerced match when both appear in the same stream.
+    sse_exact_and_coerced = (
+        f"event: message\r\ndata: {json.dumps(int_id_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(str_id_result)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_exact_and_coerced, 5) == int_id_result
+
+    # Null-id and missing-id errors and results are accepted as fallback when no matching id exists.
+    null_id_result = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "result": {"content": [{"type": "text", "text": "null id ok"}], "isError": False},
+    }
+    missing_id_result = {
+        "jsonrpc": "2.0",
+        "result": {"content": [{"type": "text", "text": "missing id ok"}], "isError": False},
+    }
+    assert cr._extract_mcp_jsonrpc_response(null_id_error, 5) == null_id_error
+    assert cr._extract_mcp_jsonrpc_response(missing_id_error, 5) == missing_id_error
+    assert cr._extract_mcp_jsonrpc_response(null_id_result, 5) == null_id_result
+    assert cr._extract_mcp_jsonrpc_response(missing_id_result, 5) == missing_id_result
+
+    # Unwrapping a null-id JSON-RPC error marks the call failed; a different non-null id leaves raw_result intact.
+    _, err_res, err_ok, err_msg = cr._unwrap_mcp_tool_call(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+        },
+        null_id_error,
+        True,
+        "",
+    )
+    assert (err_res, err_ok, err_msg) == (None, False, "parse failed")
+
     # Unwrapping a call whose request id is missing from the SSE body leaves raw_result intact.
     tool_args, result, ok, error = cr._unwrap_mcp_tool_call(
         {

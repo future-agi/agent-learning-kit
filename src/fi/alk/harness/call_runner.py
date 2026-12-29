@@ -1979,6 +1979,17 @@ def _action_log_rows(
     return logged_rows(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
 
 
+def _mcp_jsonrpc_id_equivalent(response_id: Any, request_id: Any) -> bool:
+    """Whether a JSON-RPC response id matches `request_id` across string/int coercion (never bool)."""
+    if isinstance(response_id, bool) or isinstance(request_id, bool):
+        return False
+    if isinstance(response_id, int) and isinstance(request_id, str):
+        return str(response_id) == request_id
+    if isinstance(response_id, str) and isinstance(request_id, int):
+        return response_id == str(request_id)
+    return False
+
+
 def _extract_mcp_jsonrpc_response(raw_result: Any, request_id: Any = None) -> dict[str, Any] | None:
     """The JSON-RPC 2.0 response in a proxied MCP answer: a JSON body, or the events of an SSE (`text/event-stream`)
     one, matching `request_id` when known; None when it holds none. An SSE line ends only at CR or LF: `splitlines`
@@ -2003,13 +2014,24 @@ def _extract_mcp_jsonrpc_response(raw_result: Any, request_id: Any = None) -> di
                 responses.append(parsed)
     else:
         return None
-    if request_id is not None:
-        responses = [
-            one
-            for one in responses
-            if one.get("id") == request_id and type(one.get("id")) is type(request_id)
-        ]
-    return responses[-1] if responses else None
+    if request_id is None:
+        return responses[-1] if responses else None
+    exact = [
+        one
+        for one in responses
+        if "id" in one and type(one["id"]) is type(request_id) and one["id"] == request_id
+    ]
+    if exact:
+        return exact[-1]
+    coerced = [
+        one
+        for one in responses
+        if "id" in one and _mcp_jsonrpc_id_equivalent(one["id"], request_id)
+    ]
+    if coerced:
+        return coerced[-1]
+    unidentified = [one for one in responses if one.get("id") is None]
+    return unidentified[-1] if unidentified else None
 
 
 def _unwrap_mcp_tool_call(
