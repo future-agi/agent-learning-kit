@@ -992,7 +992,13 @@ def test_runtime_patch_keeps_a_runner_the_repository_itself_starts_with(
 
 @pytest.mark.parametrize(
     "source_kind",
-    ["package_script", "dockerfile", "current_command", "node_modules_bin"],
+    [
+        "package_script",
+        "dockerfile",
+        "dockerfile_final_stage_entrypoint",
+        "current_command",
+        "node_modules_bin",
+    ],
 )
 @pytest.mark.parametrize(
     "repaired_command",
@@ -1021,6 +1027,15 @@ def test_runtime_patch_allows_hoisted_runner_launched_by_source_or_installed_bin
     elif source_kind == "dockerfile":
         (tmp_path / "Dockerfile").write_text(
             "FROM node:22\nCMD tsx src/agent.ts\n", encoding="utf-8"
+        )
+    elif source_kind == "dockerfile_final_stage_entrypoint":
+        (tmp_path / "Dockerfile").write_text(
+            'FROM node:22 AS build\n'
+            'CMD ["node", "build.js"]\n'
+            'FROM node:22-slim\n'
+            'ENTRYPOINT ["tsx"]\n'
+            'CMD ["src/agent.ts"]\n',
+            encoding="utf-8",
         )
     elif source_kind == "current_command":
         current_command = ["npx", "tsx", "src/old.ts"]
@@ -1053,6 +1068,61 @@ def test_runtime_patch_allows_hoisted_runner_launched_by_source_or_installed_bin
         patch,
         allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
     )
+
+
+@pytest.mark.parametrize(
+    "bad_command",
+    [
+        ["tsx", "src/agent.ts"],
+        ["./node_modules/.bin/tsx", "src/agent.ts"],
+        ["node", "--import", "tsx", "src/agent.ts"],
+    ],
+)
+def test_runtime_patch_ignores_earlier_dockerfile_build_stage_runner(
+    tmp_path: Path, bad_command: list[str]
+) -> None:
+    """Only the final Dockerfile stage's launch command can authorize a runner."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "agent.ts").write_text(
+        "console.log('ready');\n", encoding="utf-8"
+    )
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "multi-stage-agent",
+                "dependencies": {"@langchain/langgraph-cli": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "Dockerfile").write_text(
+        "FROM node:22 AS build\n"
+        "CMD tsx src/agent.ts\n"
+        "FROM node:22-slim\n"
+        'CMD ["node", "dist/agent.js"]\n',
+        encoding="utf-8",
+    )
+    http_iface = RuntimeInterface(kind="http", port=3000, path="/chat")
+    contract = AgentContract(
+        agent="multi-stage-agent",
+        runtime=Runtime(
+            language="node", command=["node", "dist/agent.js"], interface=http_iface
+        ),
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=Runtime(language="node", command=bad_command, interface=http_iface),
+        evidence_paths=("package.json", "Dockerfile", "src/agent.ts"),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Switch to tsx from the build stage.",
+    )
+    with pytest.raises(ValueError, match="^runtime_repair_node_package_not_declared:"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )
 
 
 @pytest.mark.parametrize(

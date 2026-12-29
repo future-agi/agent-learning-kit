@@ -29,7 +29,12 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 from .backends import SessionSpec, tool, tool_server
 from .backends.base import ToolSpec
 from .backends.files import file_tools, secret_text
-from .bundle_author_v2 import node_declared_packages, node_preload_packages
+from .bundle_author_v2 import (
+    BundleAuthorError,
+    dockerfile_run,
+    node_declared_packages,
+    node_preload_packages,
+)
 from .contract import (
     AgentContract,
     CommandInputMode,
@@ -89,8 +94,6 @@ _NODE_RUNNER_WRAPPER_SUBCOMMANDS = {
     "yarn": {"dlx", "exec"},
 }
 _NODE_COMMAND_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_DOCKERFILE_LAUNCH_RE = re.compile(r"^\s*(CMD|ENTRYPOINT)\s+(.+)$", re.IGNORECASE)
-_LARGEST_DOCKERFILE_BYTES = 1_048_576
 _SAFE_RUNNER_FLAGS = frozenset({"--no-sync", "--frozen", "--offline", "--quiet", "-q"})
 UNSUPPORTED_CHAT_INGRESS_CODE = "unsupported_chat_ingress"
 DEFAULT_RUNTIME_REPAIR_ATTEMPT_TIMEOUT_SECONDS = 900.0
@@ -3891,70 +3894,31 @@ def _shell_command_packages(text: str) -> set[str]:
 def _dockerfile_launched_packages(
     root: Path, folders: Sequence[Path], dockerfile: str = ""
 ) -> set[str]:
-    """Node preload/runner packages launched by CMD/ENTRYPOINT in in-repo Dockerfiles."""
+    """Node preload/runner packages launched by the final stage of the active in-repo Dockerfile."""
     candidates: list[Path] = []
     if dockerfile:
         candidates.append(root / dockerfile)
     candidates.extend(folder / "Dockerfile" for folder in folders)
     seen: set[Path] = set()
-    packages: set[str] = set()
     for path in candidates:
         try:
             resolved = path.resolve()
-            if (
-                resolved in seen
-                or not resolved.is_relative_to(root)
-                or not resolved.is_file()
-            ):
-                continue
-            seen.add(resolved)
-            with resolved.open("rb") as handle:
-                raw = handle.read(_LARGEST_DOCKERFILE_BYTES + 1)
-            if len(raw) > _LARGEST_DOCKERFILE_BYTES:
-                continue
-            text = raw.decode("utf-8", errors="replace")
-        except OSError:
+        except (OSError, RuntimeError):
             continue
-        joined: list[str] = []
-        buf = ""
-        for raw_line in text.splitlines():
-            stripped = raw_line.rstrip()
-            if not buf and stripped.lstrip().startswith("#"):
-                continue
-            if stripped.endswith("\\"):
-                buf += stripped[:-1].rstrip() + " "
-            else:
-                joined.append((buf + stripped).strip())
-                buf = ""
-        if buf.strip():
-            joined.append(buf.strip())
-        last_entrypoint: list[str] = []
-        last_cmd: list[str] = []
-        for line in joined:
-            match = _DOCKERFILE_LAUNCH_RE.match(line)
-            if not match:
-                continue
-            kind, body = match.group(1).upper(), match.group(2).strip()
-            if not body:
-                continue
-            if body.startswith("["):
-                try:
-                    parsed = json.loads(body)
-                except ValueError:
-                    continue
-                if isinstance(parsed, list) and all(
-                    isinstance(item, str) for item in parsed
-                ):
-                    packages.update(_node_command_packages(parsed))
-                    if kind == "ENTRYPOINT":
-                        last_entrypoint = parsed
-                    else:
-                        last_cmd = parsed
-            else:
-                packages.update(_shell_command_packages(body))
-        if last_entrypoint and last_cmd:
-            packages.update(_node_command_packages([*last_entrypoint, *last_cmd]))
-    return packages
+        if resolved in seen or not resolved.is_relative_to(root):
+            continue
+        seen.add(resolved)
+        try:
+            command = dockerfile_run(
+                path.parent, dockerfile_path=path, source_root=root
+            )
+        except BundleAuthorError:
+            return set()
+        if command:
+            return set(_node_command_packages(command))
+        if resolved.is_file():
+            return set()
+    return set()
 
 
 def _bin_installed_node_packages(root: Path, folders: Sequence[Path]) -> set[str]:

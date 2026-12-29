@@ -4773,7 +4773,7 @@ def _parse_dockerfile_spec(
     )
 
 
-def _dockerfile_run(
+def dockerfile_run(
     root: Path,
     project: Path | None = None,
     entry: Path | None = None,
@@ -4782,6 +4782,7 @@ def _dockerfile_run(
     dockerfile_path: Path | None = None,
     source_root: Path | None = None,
 ) -> list[str] | None:
+    """Return the final-stage launch command from a Dockerfile, or None when absent."""
     return _parse_dockerfile_spec(
         root,
         project=project,
@@ -4790,6 +4791,9 @@ def _dockerfile_run(
         dockerfile_path=dockerfile_path,
         source_root=source_root,
     ).command
+
+
+_dockerfile_run = dockerfile_run
 
 
 def _undeclared_node_dockerfile_run(
