@@ -97,9 +97,11 @@ _NODE_RUNNER_WRAPPER_SUBCOMMANDS = {
     "yarn": {"dlx", "exec"},
 }
 _NODE_COMMAND_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_NODE_ENTRYPOINT_WRAPPERS = frozenset({"tini", "dumb-init", "docker-entrypoint.sh"})
+_TINI_VALUE_OPTIONS = frozenset({"-e", "-p"})
+_NODE_ENTRYPOINT_WRAPPERS = frozenset({"tini", "tini-static", "dumb-init"})
 _NODE_ENTRYPOINT_WRAPPER_VALUE_OPTIONS = {
-    "tini": frozenset({"-e", "-p"}),
+    "tini": _TINI_VALUE_OPTIONS,
+    "tini-static": _TINI_VALUE_OPTIONS,
     "dumb-init": frozenset({"-r", "--rewrite"}),
 }
 _SAFE_RUNNER_FLAGS = frozenset({"--no-sync", "--frozen", "--offline", "--quiet", "-q"})
@@ -3834,6 +3836,13 @@ def _validate_observed_change(
     return observed_command_grounded, observed_http_only
 
 
+def _is_entrypoint_shell_script(name: str) -> bool:
+    """Whether ``name`` is a container entrypoint shell script (e.g. ``entrypoint.sh``)."""
+    return name == "entrypoint.sh" or name.endswith(
+        ("-entrypoint.sh", "_entrypoint.sh")
+    )
+
+
 def _node_command_packages(command: Sequence[str]) -> list[str]:
     """Node preload packages and TypeScript runner packages required by ``command``."""
     tokens = list(command)
@@ -3843,6 +3852,12 @@ def _node_command_packages(command: Sequence[str]) -> list[str]:
             tokens = tokens[1:]
         elif head in {"env", "cross-env", "exec", "corepack"}:
             tokens = tokens[1:]
+        elif _is_entrypoint_shell_script(head):
+            tokens = (
+                tokens[2:]
+                if len(tokens) > 1 and tokens[1] == "--"
+                else tokens[1:]
+            )
         elif head in _NODE_ENTRYPOINT_WRAPPERS:
             value_options = _NODE_ENTRYPOINT_WRAPPER_VALUE_OPTIONS.get(
                 head, frozenset()

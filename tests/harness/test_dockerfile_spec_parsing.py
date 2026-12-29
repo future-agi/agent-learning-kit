@@ -141,6 +141,71 @@ CMD ["python", "main.py"]
         _dockerfile_run(bad)
 
 
+def test_multistage_from_stage_inherits_cmd_and_entrypoint_until_overridden(
+    tmp_path: Path,
+) -> None:
+    inherit_cmd = tmp_path / "inherit_cmd"
+    inherit_cmd.mkdir()
+    _write_dockerfile(
+        inherit_cmd,
+        'FROM node:22 AS base\nCMD ["tsx", "src/agent.ts"]\nFROM base\nCOPY . .\n',
+    )
+    assert _dockerfile_run(inherit_cmd) == ["tsx", "src/agent.ts"]
+
+    inherit_ep = tmp_path / "inherit_ep"
+    inherit_ep.mkdir()
+    _write_dockerfile(
+        inherit_ep,
+        'FROM node:22 AS base\nENTRYPOINT ["tsx"]\nFROM base AS run\nCMD ["src/agent.ts"]\n',
+    )
+    assert _dockerfile_run(inherit_ep) == ["tsx", "src/agent.ts"]
+
+    transitive = tmp_path / "transitive"
+    transitive.mkdir()
+    _write_dockerfile(
+        transitive,
+        (
+            "FROM --platform=linux/amd64 node:22 AS Base\n"
+            'ENTRYPOINT ["tsx"]\n'
+            "FROM BASE AS mid\n"
+            'CMD ["src/agent.ts"]\n'
+            "FROM mid\n"
+            "COPY . .\n"
+        ),
+    )
+    assert _dockerfile_run(transitive) == ["tsx", "src/agent.ts"]
+
+    override_cmd = tmp_path / "override_cmd"
+    override_cmd.mkdir()
+    _write_dockerfile(
+        override_cmd,
+        'FROM node:22 AS base\nCMD ["tsx", "src/agent.ts"]\nFROM base\nCMD ["node", "dist/agent.js"]\n',
+    )
+    assert _dockerfile_run(override_cmd) == ["node", "dist/agent.js"]
+
+    override_ep = tmp_path / "override_ep"
+    override_ep.mkdir()
+    _write_dockerfile(
+        override_ep,
+        (
+            "FROM node:22 AS base\n"
+            'ENTRYPOINT ["tsx"]\n'
+            'CMD ["src/agent.ts"]\n'
+            "FROM base\n"
+            'ENTRYPOINT ["node", "dist/agent.js"]\n'
+        ),
+    )
+    assert _dockerfile_run(override_ep) == ["node", "dist/agent.js"]
+
+    unrelated_final = tmp_path / "unrelated_final"
+    unrelated_final.mkdir()
+    _write_dockerfile(
+        unrelated_final,
+        'FROM node:22 AS base\nCMD ["tsx", "src/agent.ts"]\nFROM node:22-slim\nCOPY . .\n',
+    )
+    assert _dockerfile_run(unrelated_final) is None
+
+
 def _harness_job(job_id: str) -> object:
     from fi.alk.harness.job import HarnessJob
 

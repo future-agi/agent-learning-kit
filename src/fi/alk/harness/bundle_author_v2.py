@@ -5327,6 +5327,21 @@ def _resolve_dockerfile_workdir(
     return candidate
 
 
+def _parse_dockerfile_from(rest: str) -> tuple[str, str | None]:
+    """Return ``(base_name, stage_alias)`` (both casefolded) from a Dockerfile ``FROM`` clause."""
+    tokens = rest.split()
+    idx = 0
+    while idx < len(tokens) and tokens[idx].startswith("--"):
+        idx += 1
+    if idx >= len(tokens):
+        return "", None
+    base = tokens[idx].casefold()
+    stage: str | None = None
+    if idx + 2 < len(tokens) and tokens[idx + 1].upper() == "AS":
+        stage = tokens[idx + 2].casefold()
+    return base, stage
+
+
 def _parse_dockerfile_spec(
     root: Path,
     project: Path | None = None,
@@ -5350,6 +5365,14 @@ def _parse_dockerfile_spec(
         return _DockerfileSpec(command=None, env={})
 
     root_resolved = root.resolve()
+    stages: dict[
+        str,
+        tuple[
+            tuple[bool, list[str], str] | None,
+            tuple[bool, list[str], str] | None,
+        ],
+    ] = {}
+    current_stage: str | None = None
     entrypoint: tuple[bool, list[str], str] | None = None
     cmd: tuple[bool, list[str], str] | None = None
     env: dict[str, str] = {}
@@ -5364,8 +5387,15 @@ def _parse_dockerfile_spec(
             continue
         instr, rest = parts[0].upper(), parts[1].strip()
         if instr == "FROM":
-            entrypoint = None
-            cmd = None
+            if current_stage is not None:
+                stages[current_stage] = (entrypoint, cmd)
+            base_stage, current_stage = _parse_dockerfile_from(rest)
+            inherited = stages.get(base_stage)
+            if inherited is not None:
+                entrypoint, cmd = inherited
+            else:
+                entrypoint = None
+                cmd = None
             env = {}
             workdir_path = root_resolved
             workdir_set = False
