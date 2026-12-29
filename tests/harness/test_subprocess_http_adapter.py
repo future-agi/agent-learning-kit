@@ -495,7 +495,7 @@ def test_bug26_subprocess_adapter_rejects_raw_jsonrpc_error_envelopes(
 
     assert status == 500
     assert body["content"] == ""
-    assert "JSON-RPC 2.0 protocol error" in body["error"]
+    assert "JSON-RPC 2.0 error envelope" in body["error"]
 
 
 @pytest.mark.parametrize(

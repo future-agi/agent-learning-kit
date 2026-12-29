@@ -139,36 +139,75 @@ _TRACING_BANNER = re.compile(
     re.MULTILINE,
 )
 _NPM_SCRIPT_BANNER_LINE = re.compile(r"^>\s+\S+")
+_JSONRPC_ERROR_KEYS = frozenset({"jsonrpc", "id", "error"})
+_JSONRPC_ERROR_FIELD_KEYS = frozenset({"code", "message", "data"})
+_JSONRPC_NOTIFICATION_KEYS = frozenset({"jsonrpc", "method", "params"})
 
 
-def _extract_jsonrpc_error(obj: Any) -> str | None:
-    if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0" or "result" in obj:
+def _jsonrpc_error_object_detail(obj: Any) -> str | None:
+    """Return a concise description when ``obj`` is a strict JSON-RPC 2.0 Section 5 error object."""
+    if not isinstance(obj, dict) or obj.keys() != _JSONRPC_ERROR_KEYS:
         return None
-    err = obj.get("error")
-    if not isinstance(err, dict):
+    if obj["jsonrpc"] != "2.0":
         return None
-    code = err.get("code")
-    message = err.get("message")
+    req_id = obj["id"]
+    if req_id is not None and (
+        isinstance(req_id, bool) or not isinstance(req_id, (str, int))
+    ):
+        return None
+    error = obj["error"]
+    if not isinstance(error, dict) or not (error.keys() <= _JSONRPC_ERROR_FIELD_KEYS):
+        return None
+    code = error.get("code")
+    message = error.get("message")
     if isinstance(code, bool) or not isinstance(code, int) or not isinstance(message, str):
         return None
-    summary = f"code={code} message={message!r}"
-    data = err.get("data")
-    if data is not None:
-        data_text = data if isinstance(data, str) else json.dumps(data, separators=(",", ":"))
-        summary += f" data={data_text[:200]!r}"
-    return summary
+    detail = f"code={code}, message={message[:200]}"
+    data = error.get("data")
+    if isinstance(data, str) and data.strip():
+        detail += f": {data.strip()[:200]}"
+    return detail
+
+
+def _is_jsonrpc_notification(obj: Any) -> bool:
+    """Return True when ``obj`` is a strict JSON-RPC 2.0 Section 4.1 notification."""
+    return (
+        isinstance(obj, dict)
+        and obj.get("jsonrpc") == "2.0"
+        and isinstance(obj.get("method"), str)
+        and bool(obj["method"])
+        and obj.keys() <= _JSONRPC_NOTIFICATION_KEYS
+    )
+
+
+def _jsonrpc_error_value_detail(parsed: Any) -> tuple[bool, str | None]:
+    """Return ``(valid_frame, first_error_detail)`` for a parsed JSON-RPC frame or batch."""
+    single = _jsonrpc_error_object_detail(parsed)
+    if single is not None:
+        return True, single
+    if _is_jsonrpc_notification(parsed):
+        return True, None
+    if isinstance(parsed, list) and parsed:
+        first_detail: str | None = None
+        for elem in parsed:
+            elem_detail = _jsonrpc_error_object_detail(elem)
+            if elem_detail is not None:
+                if first_detail is None:
+                    first_detail = elem_detail
+                continue
+            if not _is_jsonrpc_notification(elem):
+                return False, None
+        return True, first_detail
+    return False, None
 
 
 def _jsonrpc_error_detail(text: str) -> str | None:
-    """Return a summary when ``text`` is purely raw JSON-RPC 2.0 protocol error envelope(s).
-
-    Accepts a single JSON-RPC 2.0 error object, a JSON-RPC 2.0 error batch array, or an NDJSON
-    stream of JSON-RPC 2.0 envelopes with no ``result`` (optionally preceded by npm/yarn/pnpm
-    ``> pkg@ver start`` script banner lines). Returns ``None`` for prose or markdown mentioning
-    JSON-RPC or whenever any ``result`` payload is present.
-    """
+    """Return a detail string when the entire reply consists strictly of JSON-RPC 2.0 error
+    envelope object(s) (optionally preceded by npm/yarn/pnpm ``> pkg@ver start`` script banner
+    lines or accompanied by JSON-RPC notifications, across a single object, batch array, or
+    NDJSON lines)."""
     cleaned = _ANSI.sub("", text).strip()
-    if not cleaned:
+    if not cleaned or len(cleaned) > 100_000:
         return None
     lines = cleaned.splitlines()
     start = 0
@@ -179,43 +218,30 @@ def _jsonrpc_error_detail(text: str) -> str | None:
             continue
         break
     payload = "\n".join(lines[start:]).strip()
-    if not payload or payload[0] not in "{[":
+    if not payload or not payload.startswith(("{", "[")):
         return None
     try:
         parsed = json.loads(payload)
     except ValueError:
-        parsed = None
-    if isinstance(parsed, dict):
-        return _extract_jsonrpc_error(parsed)
-    if isinstance(parsed, list) and parsed:
-        if not all(isinstance(item, dict) and item.get("jsonrpc") == "2.0" for item in parsed):
+        non_empty = [line.strip() for line in payload.splitlines() if line.strip()]
+        if len(non_empty) < 2:
             return None
-        if any("result" in item for item in parsed):
-            return None
-        for item in parsed:
-            detail = _extract_jsonrpc_error(item)
-            if detail is not None:
-                return detail
-        return None
-    non_empty = [line.strip() for line in payload.splitlines() if line.strip()]
-    if len(non_empty) < 2:
-        return None
-    frames: list[dict[str, Any]] = []
-    for line in non_empty:
-        try:
-            frame = json.loads(line)
-        except ValueError:
-            return None
-        if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
-            return None
-        if "result" in frame:
-            return None
-        frames.append(frame)
-    for frame in frames:
-        detail = _extract_jsonrpc_error(frame)
-        if detail is not None:
-            return detail
-    return None
+        first_detail: str | None = None
+        for line in non_empty:
+            if not line.startswith(("{", "[")):
+                return None
+            try:
+                item = json.loads(line)
+            except ValueError:
+                return None
+            valid, line_detail = _jsonrpc_error_value_detail(item)
+            if not valid:
+                return None
+            if first_detail is None and line_detail is not None:
+                first_detail = line_detail
+        return first_detail
+    valid, detail = _jsonrpc_error_value_detail(parsed)
+    return detail if valid else None
 
 
 def _response_text(stdout: str, stderr: str) -> str:
@@ -229,7 +255,7 @@ def _response_text(stdout: str, stderr: str) -> str:
         jsonrpc_error = _jsonrpc_error_detail(reply)
         if jsonrpc_error is not None:
             raise RuntimeError(
-                "submitted command returned a JSON-RPC 2.0 protocol error instead of a chat "
+                "submitted command returned a JSON-RPC 2.0 error envelope instead of a chat "
                 f"response ({jsonrpc_error}); stdio JSON-RPC/ACP/MCP servers cannot be driven "
                 "as plain-text command chat interfaces"
             )
