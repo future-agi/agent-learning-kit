@@ -294,7 +294,7 @@ def test_spawn_source_process_classifies_enospc_as_repairable_environment(
                 secret_purposes={},
                 runner=_fake_runner,
                 user_resolver=lambda _name: None,
-                runtime_validation=True,
+                validation_lane=True,
             )
 
     err = exc_info.value
@@ -416,7 +416,7 @@ def test_spawn_source_process_keeps_enospc_as_infrastructure_on_real_run(
                 secret_purposes={},
                 runner=_fake_runner,
                 user_resolver=lambda _name: None,
-                runtime_validation=False,
+                validation_lane=False,
             )
 
     err = exc_info.value
@@ -607,7 +607,7 @@ def test_spawn_source_process_edquot_matches_build_time_infrastructure_domain(
             secret_purposes={},
             runner=_fake_runner,
             user_resolver=lambda _name: None,
-            runtime_validation=True,
+            validation_lane=True,
         )
 
     err = exc_info.value
