@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import copy
 import dataclasses
 import importlib
 import inspect
@@ -24,7 +25,7 @@ import time
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args
 
 # Main thread only: with livekit installed this import registers plugins.
 try:
@@ -43,6 +44,7 @@ _PROMPT_PARAMS = (
     "goal",
     "input",
     "text",
+    "user_prompt",
 )
 _MESSAGES_PARAMS = ("messages", "history", "conversation")
 _THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
@@ -377,6 +379,247 @@ def _text_of(content: Any, depth: int = 0) -> str:
 # --- end text_of ---
 
 
+DEFAULT_MAX_THREADS = 256
+
+
+def _read_max_threads() -> int:
+    raw = os.environ.get("ALK_CALLBACK_MAX_THREADS")
+    if raw is None:
+        return DEFAULT_MAX_THREADS
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        # A typo must not remove the limit: keep the default and say so.
+        print(
+            f"callback_max_threads_invalid value={raw!r} using={DEFAULT_MAX_THREADS}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return DEFAULT_MAX_THREADS
+    return value
+
+
+# Read once: the most threads a wrapped framework agent keeps its own state for.
+MAX_THREADS: int = _read_max_threads()
+
+
+def _spoken(role: str, content: Any) -> list[dict[str, str]]:
+    """One turn's words as a message, or nothing for a turn with no text."""
+    text = _extract_content_blocks(content or "").strip()
+    return [{"role": role, "content": text}] if text else []
+
+
+def _split_turn(payload: dict[str, Any]) -> tuple[str, list[dict[str, str]], str]:
+    """The caller's new words, what both sides said before them, and the thread."""
+    utterance, messages, thread_id = _utterance_and_messages(payload)
+    said: list[dict[str, str]] = []
+    for message in messages:
+        if _is_caller_turn(message):
+            said += _spoken("user", message.get("content"))
+        elif _is_agent_turn(message):
+            said += _spoken("assistant", message.get("content"))
+    if said and said[-1:] == _spoken("user", utterance):
+        said.pop()
+    return utterance, said, thread_id.strip()
+
+
+class _ThreadStates:
+    """A framework agent's own state after each thread's last two turns.
+
+    The kit's messages hold what was said, not the agent's tool calls, its context or the agent
+    a handoff left in charge. A state is given back only for exactly the conversation it was
+    saved after; for any other, the history is rebuilt from the messages. Two turns are kept so
+    that a turn sent again starts from the state before it, not from its first attempt.
+    """
+
+    def __init__(self) -> None:
+        self._threads: dict[str, list[tuple[list[dict[str, str]], Any]]] = {}
+
+    def after(self, thread_id: str, said: list[dict[str, str]]) -> Any:
+        for saved_said, state in self._threads.get(thread_id, ()):
+            if saved_said == said:
+                return state
+        return None
+
+    def save(
+        self,
+        thread_id: str,
+        said: list[dict[str, str]],
+        utterance: str,
+        reply: str,
+        state: Any,
+    ) -> None:
+        if not thread_id:
+            return
+        before = [turn for turn in self._threads.pop(thread_id, ()) if turn[0] == said]
+        while len(self._threads) >= MAX_THREADS:
+            del self._threads[next(iter(self._threads))]
+        now_said = [*said, *_spoken("user", utterance), *_spoken("assistant", reply)]
+        self._threads[thread_id] = [*before, (now_said, state)]
+
+
+def _default_schema_instance(schema: Any) -> Any:
+    """Construct ``schema()`` when ``schema`` is a zero-arg dataclass or Pydantic BaseModel."""
+    if not isinstance(schema, type):
+        return None
+    is_supported = dataclasses.is_dataclass(schema)
+    if not is_supported:
+        try:
+            from pydantic import BaseModel
+
+            is_supported = issubclass(schema, BaseModel)
+        except Exception:  # noqa: BLE001 - pydantic optional or non-class schema
+            is_supported = False
+    if not is_supported:
+        return None
+    try:
+        return schema()
+    except Exception:  # noqa: BLE001 - required fields or validation prevent zero-arg defaults
+        return None
+
+
+def _is_loaded_instance(obj: Any, module_name: str, class_name: str) -> bool:
+    """Whether ``obj`` is an instance of a class of a module the entrypoint has imported."""
+    cls = getattr(sys.modules.get(module_name), class_name, None)
+    return isinstance(cls, type) and isinstance(obj, cls)
+
+
+def _is_pydantic_ai_agent(obj: Any) -> bool:
+    return _is_loaded_instance(
+        obj, "pydantic_ai.agent", "AbstractAgent"
+    ) or _is_loaded_instance(obj, "pydantic_ai", "Agent")
+
+
+def _pydantic_ai_history(agent: Any, said: list[dict[str, str]]) -> dict[str, Any]:
+    """The run arguments that continue what was said.
+
+    Pydantic AI leaves the agent's ``system_prompt`` out of a run that is given a history, so it
+    is put back: by the framework's own capability, or before 1.86 from the agent's fixed prompts.
+    """
+    if not said:
+        return {}
+    messages = importlib.import_module("pydantic_ai.messages")
+    history: list[Any] = [
+        messages.ModelRequest(parts=[messages.UserPromptPart(content=turn["content"])])
+        if turn["role"] == "user"
+        else messages.ModelResponse(parts=[messages.TextPart(content=turn["content"])])
+        for turn in said
+    ]
+    if "capabilities" in inspect.signature(agent.run).parameters:
+        try:
+            reinject = importlib.import_module(
+                "pydantic_ai.capabilities"
+            ).ReinjectSystemPrompt
+        except (ImportError, AttributeError):
+            reinject = None
+        if reinject is not None:
+            return {
+                "message_history": history,
+                "capabilities": [reinject()],
+            }
+    # Pydantic AI < 1.86 (before pydantic_ai.capabilities.ReinjectSystemPrompt) exposes
+    # static system_prompt values only on the private _system_prompts attribute.
+    prompts = [
+        messages.SystemPromptPart(content=prompt)
+        for prompt in getattr(agent, "_system_prompts", ())
+    ]
+    if prompts:
+        history.insert(0, messages.ModelRequest(parts=prompts))
+    return {"message_history": history}
+
+
+def _wrap_pydantic_ai_agent(agent: Any) -> Any:
+    """Serve a Pydantic AI ``Agent``: each turn runs it on the conversation so far."""
+    accepts_conversation_id = (
+        "conversation_id" in inspect.signature(agent.run).parameters
+    )
+    threads = _ThreadStates()
+
+    async def _run_pydantic_ai_agent(payload: dict[str, Any]) -> dict[str, Any]:
+        utterance, said, thread_id = _split_turn(payload)
+        state = threads.after(thread_id, said)
+        if state is None:
+            kwargs = _pydantic_ai_history(agent, said)
+            deps = _default_schema_instance(getattr(agent, "deps_type", None))
+        else:
+            kwargs = {"message_history": list(state[0])}
+            deps = copy.copy(state[1])
+        if deps is not None:
+            kwargs["deps"] = deps
+        if thread_id and accepts_conversation_id:
+            kwargs["conversation_id"] = thread_id
+        result = await agent.run(utterance, **kwargs)
+        body = _json_body(result)
+        state = (list(result.all_messages()), deps)
+        threads.save(thread_id, said, utterance, body["content"], state)
+        return body
+
+    return _run_pydantic_ai_agent
+
+
+def _openai_agent_context_schema(agent: Any) -> type | None:
+    """Infer a zero-arg constructible context schema from ``Agent[TContext]`` or its handoffs."""
+    candidates: list[Any] = [agent]
+    for item in getattr(agent, "handoffs", ()) or ():
+        candidates.append(item)
+        nested = getattr(item, "agent", None)
+        if nested is None:
+            ref = getattr(item, "_agent_ref", None)
+            nested = ref() if callable(ref) else None
+        if nested is not None:
+            candidates.append(nested)
+    for candidate in candidates:
+        orig = getattr(candidate, "__orig_class__", None)
+        if orig is None:
+            continue
+        for arg in get_args(orig):
+            if _default_schema_instance(arg) is not None:
+                return arg
+    return None
+
+
+def _wrap_openai_agent(root_agent: Any) -> Any:
+    """Serve an OpenAI Agents SDK ``Agent``: each turn runs it on the conversation so far."""
+    runner = importlib.import_module("agents").Runner
+    context_schema = _openai_agent_context_schema(root_agent)
+    threads = _ThreadStates()
+
+    async def _run_openai_agent(payload: dict[str, Any]) -> dict[str, Any]:
+        utterance, said, thread_id = _split_turn(payload)
+        state = threads.after(thread_id, said)
+        if state is None:
+            agent, items = root_agent, said
+            context = _default_schema_instance(context_schema)
+        else:
+            agent, items, context = state
+            context = copy.copy(context)
+        items = [*items, {"role": "user", "content": utterance}]
+        result = await runner.run(agent, items, context=context)
+        body = _json_body(result)
+        state = (result.last_agent, result.to_input_list(), context)
+        threads.save(thread_id, said, utterance, body["content"], state)
+        return body
+
+    return _run_openai_agent
+
+
+def _adapt_entrypoint(obj: Any) -> Any:
+    """Serve a framework's agent object, or its bound ``run`` or ``run_sync``; else ``obj``."""
+    if callable(obj):
+        owner = getattr(obj, "__self__", None)
+        is_run = getattr(obj, "__name__", None) in ("run", "run_sync")
+        if is_run and _is_pydantic_ai_agent(owner):
+            return _wrap_pydantic_ai_agent(owner)
+        return obj
+    if _is_pydantic_ai_agent(obj):
+        return _wrap_pydantic_ai_agent(obj)
+    if _is_loaded_instance(obj, "agents", "Agent"):
+        return _wrap_openai_agent(obj)
+    return obj
+
+
 def _load_callback() -> Any:
     target = os.environ["ALK_CALLBACK_ENTRYPOINT"]
     module_name, separator, attribute = target.partition(":")
@@ -433,6 +676,7 @@ def _load_callback() -> Any:
                         f"specify module:Class.method (public methods: {', '.join(methods) or 'none'})"
                     )
                 obj = bound
+        obj = _adapt_entrypoint(obj)
     except SystemExit as exc:
         raise RuntimeError(
             f"callback entrypoint {target!r} invoked sys.exit({exc.code!r}) "
@@ -607,7 +851,15 @@ def _reply_text(value: Any) -> str:
 
 # Keys a callback's dict commonly puts its answer under, read in this order when it
 # has no ``content`` or ``message``.
-_ANSWER_KEYS = ("output", "result", "response", "text", "answer", "final_result")
+_ANSWER_KEYS = (
+    "output",
+    "result",
+    "response",
+    "text",
+    "answer",
+    "final_result",
+    "final_output",
+)
 
 # Keys a flat reply never sends: a model's reasoning and its signatures.
 _REASONING_KEYS = frozenset(
@@ -689,12 +941,25 @@ def _speaks(value: Mapping) -> bool:
     )
 
 
-def _object_text(value: Any) -> str:
+def _is_record(value: Any) -> bool:
+    """A structured answer: a dict, a number, bytes, a model or a dataclass, not a flag."""
+    if isinstance(value, (bool, type)):
+        return False
+    return (
+        isinstance(value, (dict, int, float, bytes, bytearray))
+        or callable(getattr(value, "model_dump", None))
+        or dataclasses.is_dataclass(value)
+    )
+
+
+def _object_text(value: Any, depth: int = 0) -> str:
     """The reply in an object that is not a dict.
 
     A number is its digits and bytes are their text. A message, a block or a list of
-    them is read by the shared rule; else a ``text``, ``output``, ``result`` or
-    ``response`` field is (a LlamaIndex ``Response`` keeps its text in ``response``).
+    them is read by the shared rule; else a ``text``, ``output``, ``result``, ``response``
+    or ``final_output`` field is (a LlamaIndex ``Response`` keeps its text in ``response``,
+    Pydantic AI in ``output``, and OpenAI Agents SDK in ``final_output``): the first that
+    holds text, else the first that holds a structured answer.
     Any other object's printed form is never the reply. An object whose printed form
     is the default ``<... object at 0x...>`` is a class the entrypoint did not run, and
     is said so.
@@ -709,10 +974,22 @@ def _object_text(value: Any) -> str:
         or getattr(value, "content", None) is not None
     ):
         return _reply_text(value)
-    for attr in ("text", "output", "result", "response"):
+    record: Any = None
+    for attr in ("text", "output", "result", "response", "final_output"):
         candidate = getattr(value, attr, None)
         if isinstance(candidate, (str, list)):
             return _reply_text(candidate)
+        if record is None and candidate is not value and _is_record(candidate):
+            record = candidate
+    if record is not None and not depth:
+        if dataclasses.is_dataclass(record):
+            if _is_block_or_message(record):
+                return _reply_text(record)
+            try:
+                record = dataclasses.asdict(record)
+            except Exception:  # noqa: BLE001 - non-deepcopyable field inside dataclass
+                return ""
+        return _json_body(record, depth + 1)["content"]
     if hasattr(value, "content"):
         return ""  # a message with no content is an empty turn, not an unrun class
     rendered = repr(value)
@@ -767,7 +1044,7 @@ def _json_body(value: Any, depth: int = 0) -> dict[str, Any]:
             return {"content": ""}
         return {"content": _json_body(final, depth + 1)["content"]}
     else:
-        body = {"content": _object_text(value)}
+        body = {"content": _object_text(value, depth)}
     if "content" in body and not isinstance(body["content"], str):
         body["content"] = _reply_text(body["content"])
     if "content" not in body and "message" in body:
