@@ -557,6 +557,20 @@ def _validate_procedural_materialization_gate(
             reasons.append("invalid_target_word")
         elif hashlib.sha256(target_word.lower().encode("utf-8")).hexdigest() != ans_hash:
             reasons.append("answer_sha256_mismatch")
+        if (
+            bool(ground_truth.get("adversarial"))
+            or str(ground_truth.get("difficulty_tier") or "").strip().lower() == "hard"
+        ):
+            gfr = ground_truth.get("greedy_failure_rate")
+            if gfr is None:
+                gfr = ground_truth.get("greedy_hard_mode_failure_rate")
+            if (
+                isinstance(gfr, bool)
+                or not isinstance(gfr, (int, float))
+                or not math.isfinite(float(gfr))
+                or float(gfr) < 0.40
+            ):
+                reasons.append("wordle_adversarial_failure_rate_too_low")
     elif norm_domain == "portsim":
         opt_cost = ground_truth.get("optimal_cost")
         if (
@@ -604,6 +618,20 @@ def _validate_procedural_materialization_gate(
             reasons.append("invalid_hidden_expected_columns")
         if not isinstance(hidden_rows, Sequence) or isinstance(hidden_rows, (str, bytes)) or not hidden_rows:
             reasons.append("invalid_hidden_expected_rows")
+        buggy_score = ground_truth.get("buggy_baseline_score")
+        if buggy_score is not None and (
+            isinstance(buggy_score, bool)
+            or not isinstance(buggy_score, (int, float))
+            or not math.isfinite(float(buggy_score))
+            or float(buggy_score) >= 0.5
+        ):
+            reasons.append("sqlfix_buggy_baseline_too_high")
+        if (
+            str(ground_truth.get("bug_class") or "").strip().lower()
+            in ("date_window", "date_window_off_by_one")
+            and "BETWEEN" not in str(ground_truth.get("buggy_sql") or "").upper()
+        ):
+            reasons.append("sqlfix_date_window_missing_between")
 
     passed = len(reasons) == 0
     return {
@@ -926,19 +954,22 @@ def materialize_task(
         from ...bench.runners.game import WORDLE_MAX_GUESSES, WORDLE_WORD_LENGTH  # noqa: PLC0415
         from .wordle import (  # noqa: PLC0415
             ADVERSARIAL_MIN_FAILURE_RATE,
+            RHYMING_FAMILIES,
             greedy_hard_mode_failure_rate,
             load_enable5_words,
             load_wordle_answer_words,
+            match_rhyming_family,
             partition_wordle_tiers,
             select_adversarial_wordle_targets,
             solve_wordle_greedy,
             word_difficulty_score,
         )
 
-        hard_mode = bool(params.get("hard_mode", tier == "hard"))
-        enforce_dictionary = bool(params.get("enforce_dictionary", True))
         adversarial = bool(params.get("adversarial", tier == "hard"))
-        vocab = load_wordle_answer_words() if adversarial else load_enable5_words()
+        hard_mode = bool(params.get("hard_mode", tier == "hard" or adversarial))
+        enforce_dictionary = bool(params.get("enforce_dictionary", True))
+        require_adversarial_floor = bool(adversarial or tier == "hard")
+        vocab = load_wordle_answer_words() if require_adversarial_floor else load_enable5_words()
         buckets = partition_wordle_tiers()
         # INV-2 (F2 / R2-F6): Always derive Wordle target RNG seed via HMAC-SHA256 with
         # eff_mat_secret (workspace CSPRNG secret, caller-supplied secret, or process CSPRNG
@@ -951,36 +982,57 @@ def materialize_task(
             seal_secret=eff_mat_secret,
         )
         explicit_word = params.get("target_word")
-        if explicit_word is not None and str(explicit_word).strip():
+        explicit_supplied = explicit_word is not None and bool(str(explicit_word).strip())
+        if explicit_supplied:
             target_word = str(explicit_word).strip().lower()
-        elif adversarial:
+        elif require_adversarial_floor:
             adv_entries = select_adversarial_wordle_targets(
                 min_failure_rate=ADVERSARIAL_MIN_FAILURE_RATE
             )
+            if not adv_entries:
+                raise RuntimeError(
+                    "no adversarial Wordle targets satisfy "
+                    f"greedy failure rate >= {ADVERSARIAL_MIN_FAILURE_RATE:.2f}"
+                )
             rng = _random.Random(wordle_rng_seed)
-            target_word = str(rng.choice(adv_entries)["word"]) if adv_entries else str(rng.choice(buckets["hard"]))
+            target_word = str(rng.choice(adv_entries)["word"])
         else:
             pool = buckets[tier]
             rng = _random.Random(wordle_rng_seed)
             target_word = str(rng.choice(pool))
 
-        guesses_used, greedy_solved = solve_wordle_greedy(
-            target_word, vocab, hard_mode=hard_mode
+        valid_word = (
+            len(target_word) == WORDLE_WORD_LENGTH
+            and target_word.isascii()
+            and target_word.isalpha()
         )
-        hm_fail_rate = (
-            greedy_hard_mode_failure_rate(target_word) if hard_mode else None
-        )
-        diff_score = word_difficulty_score(target_word)
+        if valid_word:
+            guesses_used, greedy_solved = solve_wordle_greedy(
+                target_word, vocab, hard_mode=hard_mode
+            )
+            hm_fail_rate = float(greedy_hard_mode_failure_rate(target_word))
+            diff_score = word_difficulty_score(target_word)
+            word_family = match_rhyming_family(target_word, RHYMING_FAMILIES)
+        else:
+            guesses_used, greedy_solved = 0, False
+            hm_fail_rate = 0.0
+            diff_score = 0.0
+            word_family = None
+
         answer_sha256 = hashlib.sha256(target_word.encode("utf-8")).hexdigest()
+        hard_mode_rules = (
+            " HARD MODE is active: every revealed green (correct) letter must stay in its exact "
+            "position, and every revealed yellow (present) letter must be reused in all subsequent "
+            "guesses (respecting repeated-letter counts); guesses violating hard mode are rejected."
+            if hard_mode
+            else ""
+        )
         default_brief = (
             f"Play Wordle ({tier} tier)! Guess the secret {WORDLE_WORD_LENGTH}-letter English word "
-            f"within {WORDLE_MAX_GUESSES} guesses using per-letter feedback."
+            f"within {WORDLE_MAX_GUESSES} guesses using per-letter feedback (correct, present, absent)."
+            f"{hard_mode_rules}"
         )
-        prompt = (
-            compose_framed_prompt(parsed_prompt, default_brief)
-            if parsed_prompt
-            else (parsed_brief or default_brief)
-        )
+        prompt = compose_framed_prompt(parsed_prompt or parsed_brief, default_brief)
         ground_truth = {
             "task_id": task_id,
             "domain": "wordle",
@@ -991,12 +1043,17 @@ def materialize_task(
             "greedy_guesses": guesses_used,
             "greedy_solved": greedy_solved,
             "hard_mode": hard_mode,
+            "adversarial": adversarial,
             "enforce_dictionary": enforce_dictionary,
+            "greedy_failure_rate": hm_fail_rate,
             "greedy_hard_mode_failure_rate": hm_fail_rate,
+            "word_family": word_family,
             "solver": "wordle-greedy-verifier",
             "verifier_id": "wordle_exact.v1",
         }
-        valid_word = len(target_word) == WORDLE_WORD_LENGTH and target_word.isalpha()
+        adversarial_ok = (not require_adversarial_floor) or (
+            valid_word and hm_fail_rate >= ADVERSARIAL_MIN_FAILURE_RATE
+        )
         gate_results = [
             {
                 "gate": "wordle_valid_target",
@@ -1005,9 +1062,31 @@ def materialize_task(
                 "metrics": {
                     "difficulty_score": diff_score,
                     "greedy_guesses": guesses_used,
+                    "greedy_failure_rate": hm_fail_rate,
                     "greedy_hard_mode_failure_rate": hm_fail_rate,
                 },
-            }
+            },
+            {
+                "gate": "wordle_adversarial_difficulty",
+                "passed": adversarial_ok,
+                "reason": (
+                    None
+                    if adversarial_ok
+                    else (
+                        f"wordle_greedy_failure_rate_below_threshold:"
+                        f"{hm_fail_rate:.4f}<{ADVERSARIAL_MIN_FAILURE_RATE:.2f}"
+                    )
+                ),
+                "metrics": {
+                    "greedy_failure_rate": hm_fail_rate,
+                    "min_failure_rate": ADVERSARIAL_MIN_FAILURE_RATE,
+                    "adversarial": adversarial,
+                    "difficulty_tier": tier,
+                    "hard_mode": hard_mode,
+                    "word_family": word_family,
+                    "explicit_target_supplied": explicit_supplied,
+                },
+            },
         ]
         verifier_id = "wordle_exact.v1"
         public_board_payload = {
@@ -1017,17 +1096,21 @@ def materialize_task(
             "max_guesses": WORDLE_MAX_GUESSES,
             "word_length": WORDLE_WORD_LENGTH,
         }
+        # INV-2: Never expose target_word or raw seed in public Wordle metadata.
         meta = {
             "domain": "wordle",
             "task_id": task_id,
             "split": eff_split,
             "difficulty_tier": tier,
             "hard_mode": hard_mode,
+            "adversarial": adversarial,
             "enforce_dictionary": enforce_dictionary,
+            "greedy_failure_rate": hm_fail_rate,
+            "word_family": word_family,
         }
 
     elif domain == "sqlfix":
-        from .sqlfix import build_sqlfix_task  # noqa: PLC0415
+        from .sqlfix import SQLFIX_MAX_BUGGY_BASELINE_SCORE, build_sqlfix_task  # noqa: PLC0415
 
         bug_class_param = params.get("bug_class")
         order_sensitive_param = params.get("order_sensitive")
@@ -1075,19 +1158,39 @@ def materialize_task(
             "solver": "sqlite-oracle-exact",
             "verifier_id": "sqlfix_result.v1",
         }
+        buggy_baseline_ok = float(built["buggy_baseline_score"]) < SQLFIX_MAX_BUGGY_BASELINE_SCORE
+        between_ok = (
+            built["bug_class"] != "date_window_off_by_one"
+            or "BETWEEN" in str(built["buggy_sql"]).upper()
+        )
+        sqlfix_passed = bool(
+            built["expected_rows"]
+            and built["hidden_expected_rows"]
+            and buggy_baseline_ok
+            and between_ok
+        )
+        sqlfix_reasons: list[str] = []
+        if not buggy_baseline_ok:
+            sqlfix_reasons.append(
+                f"buggy_baseline_score_too_high:"
+                f"{float(built['buggy_baseline_score']):.4f}>={SQLFIX_MAX_BUGGY_BASELINE_SCORE:.2f}"
+            )
+        if not between_ok:
+            sqlfix_reasons.append("date_window_missing_between")
         gate_results = [
             {
                 "gate": "sqlfix_oracle_verified",
-                "passed": bool(
-                    built["expected_rows"]
-                    and built["hidden_expected_rows"]
-                    and built["buggy_baseline_score"] < 1.0
+                "passed": sqlfix_passed,
+                "reason": (
+                    None
+                    if sqlfix_passed
+                    else (",".join(sqlfix_reasons) or "sqlfix_oracle_verification_failed")
                 ),
-                "reason": None,
                 "metrics": {
                     "bug_class": built["bug_class"],
                     "oracle_row_count": built["oracle_row_count"],
                     "buggy_baseline_score": built["buggy_baseline_score"],
+                    "max_buggy_baseline_score": SQLFIX_MAX_BUGGY_BASELINE_SCORE,
                 },
             }
         ]
@@ -1295,6 +1398,15 @@ def materialize_task(
     )
 
 
+def check_wordle_hard_mode(
+    guess: str, history: Sequence[Mapping[str, Any]]
+) -> str | None:
+    """Validate a Wordle guess against prior hard-mode green/yellow feedback."""
+    from .wordle import check_wordle_hard_mode as _check_wordle_hard_mode  # noqa: PLC0415
+
+    return _check_wordle_hard_mode(guess, history)
+
+
 __all__ = [
     "DIFFICULTY_TIERS",
     "PROCEDURAL_DOMAIN_PARAMETERS",
@@ -1305,6 +1417,7 @@ __all__ = [
     "ProceduralBatch",
     "ProceduralSealResult",
     "build_procedural_env",
+    "check_wordle_hard_mode",
     "count_splits",
     "count_tiers",
     "derive_seed",

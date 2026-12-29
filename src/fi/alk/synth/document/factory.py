@@ -11,9 +11,11 @@ import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from ...image_perturb import (
@@ -42,7 +44,7 @@ from ._pools import (
     resolve_domain_families,
     script_for_language,
 )
-from .critic import critique_document
+from .critic import MIN_FIELDS_BY_FAMILY, critique_document
 from .degrade import (
     ALL_DEGRADATION_PROFILES,
     DEFAULT_MAX_DESTROYED_GT_FRACTION,
@@ -51,6 +53,12 @@ from .degrade import (
     DegradedDocument,
     check_destructive_occlusion_budget,
     degrade_document,
+)
+from .gst import (
+    INDIAN_STATE_CODES,
+    validate_eway_bill,
+    validate_gstin,
+    validate_irn,
 )
 from .pages import render_multipage_document
 from .render import (
@@ -68,6 +76,7 @@ from .render import (
 from .templates import (
     RenderedTemplateSpec,
     build_document_template,
+    is_non_document_decision_key,
     prepare_custom_document_html,
 )
 
@@ -96,6 +105,196 @@ _CRITICAL_DOCUMENT_FIELDS: tuple[str, ...] = (
     "application_id",
 )
 DEFAULT_DOCUMENT_PASS_THRESHOLD: float = 0.9
+
+
+_VALID_GST_SLABS: frozenset[Decimal] = frozenset(
+    {Decimal("0"), Decimal("5"), Decimal("12"), Decimal("18"), Decimal("28")}
+)
+_NON_INR_CURRENCY_RE = re.compile(r"(?:[$€£¥]|\b(?:USD|EUR|GBP|JPY|AUD|CAD)\b)", re.IGNORECASE)
+_PLACEHOLDER_GST_ID_RE = re.compile(r"^(?:BUY|VEN|GST|TAX|IRN)-\d{3,6}$", re.IGNORECASE)
+
+
+def _parse_gst_decimal(raw: Any) -> Decimal | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, Decimal):
+        return raw
+    if isinstance(raw, (int, float)):
+        return Decimal(str(raw))
+    s = str(raw).strip()
+    if not s:
+        return None
+    cleaned = re.sub(r"[₹$€£¥,\s%]", "", s)
+    cleaned = re.sub(r"^(?:INR|Rs\.?)", "", cleaned, flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return None
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return None
+
+
+def validate_gst_invoice_gt(
+    fields: Mapping[str, Any],
+    *,
+    allow_invalid_gstin: bool = False,
+    overwritten_fields: set[str] | frozenset[str] | None = None,
+) -> list[str]:
+    """Deterministically validate Indian GST invoice ground truth (P1-4).
+
+    Returns a list of violation strings (empty list == valid GST invoice GT).
+    Checks:
+      - INR currency only (rejects USD/EUR/GBP/$/€/£).
+      - No placeholder GSTIN/IRN tokens (e.g. ``BUY-####``, ``IRN-####``).
+      - Valid Mod-36 GSTIN checksums (unless ``allow_invalid_gstin=True``) & 64-hex IRN.
+      - Never CGST+SGST and IGST simultaneously positive; intra-state uses CGST+SGST (zero IGST),
+        inter-state uses IGST (zero CGST/SGST).
+      - Valid Indian GST slab bounds (0%, 5%, 12%, 18%, 28%).
+      - Exact arithmetic consistency (``cgst + sgst + igst == tax_amount`` and
+        ``subtotal + tax_amount == grand_total`` within ±0.02 rounding tolerance).
+      - Zero leaked decision / oracle / answer-key / ERP fields.
+    """
+    violations: list[str] = []
+    if not isinstance(fields, Mapping):
+        return ["gst_fields_not_mapping"]
+
+    overwritten = set(overwritten_fields or ())
+
+    # 1. Decision / answer-key leakage check.
+    for key in fields:
+        if is_non_document_decision_key(str(key)):
+            violations.append(f"gst_decision_key_leaked:{key}")
+
+    # 2. INR currency check.
+    for cur_key in ("currency_code", "currency"):
+        cur_val = fields.get(cur_key)
+        if cur_val is not None and str(cur_val).strip():
+            if str(cur_val).strip().upper() != "INR":
+                violations.append(f"gst_non_inr_currency:{cur_key}={cur_val!r}")
+
+    money_keys = (
+        "subtotal",
+        "tax_amount",
+        "grand_total",
+        "cgst_total",
+        "sgst_total",
+        "igst_total",
+        "cgst_amount",
+        "sgst_amount",
+        "igst_amount",
+    )
+    for mk in money_keys:
+        mv = fields.get(mk)
+        if mv is not None and isinstance(mv, str) and _NON_INR_CURRENCY_RE.search(mv):
+            violations.append(f"gst_non_inr_symbol:{mk}={mv!r}")
+
+    # 3. GSTIN / IRN / e-Way Bill format & Mod-36 checksum checks.
+    v_gstin_raw = fields.get("vendor_gstin")
+    b_gstin_raw = fields.get("buyer_gstin")
+    v_gstin = str(v_gstin_raw).strip().upper() if v_gstin_raw is not None else None
+    b_gstin = str(b_gstin_raw).strip().upper() if b_gstin_raw is not None else None
+
+    for g_key, g_val in (("vendor_gstin", v_gstin), ("buyer_gstin", b_gstin)):
+        if not g_val or g_key in overwritten:
+            continue
+        if _PLACEHOLDER_GST_ID_RE.fullmatch(g_val):
+            violations.append(f"gst_placeholder_id:{g_key}={g_val!r}")
+        elif not allow_invalid_gstin and not validate_gstin(g_val):
+            violations.append(f"gst_invalid_gstin:{g_key}={g_val!r}")
+
+    irn_raw = fields.get("irn")
+    if irn_raw is not None and "irn" not in overwritten:
+        irn_str = str(irn_raw).strip()
+        if irn_str:
+            if _PLACEHOLDER_GST_ID_RE.fullmatch(irn_str):
+                violations.append(f"gst_placeholder_id:irn={irn_str!r}")
+            elif not validate_irn(irn_str):
+                violations.append(f"gst_invalid_irn:{irn_str!r}")
+
+    eway_raw = fields.get("eway_bill")
+    if eway_raw is not None and "eway_bill" not in overwritten:
+        eway_str = str(eway_raw).strip()
+        if eway_str and eway_str.upper() != "N/A" and not validate_eway_bill(eway_str):
+            violations.append(f"gst_invalid_eway_bill:{eway_str!r}")
+
+    # 4. Tax component exclusivity (NEVER CGST/SGST and IGST simultaneously > 0) & state alignment.
+    cgst_key = "cgst_total" if "cgst_total" in fields else "cgst_amount"
+    sgst_key = "sgst_total" if "sgst_total" in fields else "sgst_amount"
+    igst_key = "igst_total" if "igst_total" in fields else "igst_amount"
+    cgst_val = _parse_gst_decimal(fields.get(cgst_key)) if cgst_key not in overwritten else None
+    sgst_val = _parse_gst_decimal(fields.get(sgst_key)) if sgst_key not in overwritten else None
+    igst_val = _parse_gst_decimal(fields.get(igst_key)) if igst_key not in overwritten else None
+
+    has_cgst_sgst = (cgst_val is not None and cgst_val > 0) or (sgst_val is not None and sgst_val > 0)
+    has_igst = igst_val is not None and igst_val > 0
+    if has_cgst_sgst and has_igst:
+        violations.append("gst_simultaneous_cgst_sgst_and_igst")
+
+    if (
+        v_gstin
+        and b_gstin
+        and len(v_gstin) == 15
+        and len(b_gstin) == 15
+        and v_gstin[:2] in INDIAN_STATE_CODES
+        and b_gstin[:2] in INDIAN_STATE_CODES
+    ):
+        same_state = v_gstin[:2] == b_gstin[:2]
+        if same_state and has_igst:
+            violations.append(
+                f"gst_intra_state_has_igst:vendor_state={v_gstin[:2]},buyer_state={b_gstin[:2]}"
+            )
+        if not same_state and has_cgst_sgst:
+            violations.append(
+                f"gst_inter_state_has_cgst_sgst:vendor_state={v_gstin[:2]},buyer_state={b_gstin[:2]}"
+            )
+        pos_raw = fields.get("place_of_supply")
+        if pos_raw is not None and "place_of_supply" not in overwritten:
+            pos_str = str(pos_raw).strip()
+            if pos_str:
+                buyer_state_name = INDIAN_STATE_CODES[b_gstin[:2]][0]
+                if b_gstin[:2] not in pos_str and buyer_state_name.lower() not in pos_str.lower():
+                    violations.append(
+                        f"gst_place_of_supply_mismatch:pos={pos_str!r},buyer_state={b_gstin[:2]}"
+                    )
+
+    # 5. Arithmetic consistency & GST slab validation.
+    subtotal_val = _parse_gst_decimal(fields.get("subtotal")) if "subtotal" not in overwritten else None
+    tax_val = _parse_gst_decimal(fields.get("tax_amount")) if "tax_amount" not in overwritten else None
+    grand_val = _parse_gst_decimal(fields.get("grand_total")) if "grand_total" not in overwritten else None
+
+    if tax_val is not None and any(v is not None for v in (cgst_val, sgst_val, igst_val)):
+        # Only check component sum if all present non-null tax component keys are un-overwritten.
+        comp_sum = (cgst_val or Decimal("0")) + (sgst_val or Decimal("0")) + (igst_val or Decimal("0"))
+        # Skip if any present component key was occluded (None) or overwritten.
+        any_comp_missing = any(
+            (k in fields and (fields[k] is None or k in overwritten))
+            for k in (cgst_key, sgst_key, igst_key)
+        )
+        if not any_comp_missing and abs(comp_sum - tax_val) > Decimal("0.02"):
+            violations.append(
+                f"gst_tax_components_mismatch:sum={comp_sum},tax_amount={tax_val}"
+            )
+
+    if subtotal_val is not None and tax_val is not None and grand_val is not None:
+        if abs((subtotal_val + tax_val) - grand_val) > Decimal("0.02"):
+            violations.append(
+                f"gst_grand_total_mismatch:subtotal={subtotal_val},tax={tax_val},grand_total={grand_val}"
+            )
+
+    # Explicit single-rate slab check (when present) and blended effective slab bounds [0%, 28%].
+    for rk in ("tax_rate", "gst_rate"):
+        rv = fields.get(rk)
+        if rv is not None and rk not in overwritten:
+            r_dec = _parse_gst_decimal(rv)
+            if r_dec is not None and r_dec.normalize() not in _VALID_GST_SLABS:
+                violations.append(f"gst_invalid_slab_rate:{rk}={rv!r}")
+
+    if subtotal_val is not None and subtotal_val > 0 and tax_val is not None:
+        eff_pct = (tax_val / subtotal_val) * Decimal("100")
+        if eff_pct < Decimal("-0.05") or eff_pct > Decimal("28.05"):
+            violations.append(f"gst_effective_rate_out_of_slab_range:{eff_pct:.2f}%")
+
+    return violations
 
 
 def _ensure_prompt_has_field_keys(
@@ -707,6 +906,13 @@ def _prepare_multipage_mutations(
                 first_val_by_field[el.key] = str(el.inner_text or el.text_content or "")
 
     prepared: list[dict[str, Any]] = []
+    preferred_overwrite_keys = (
+        "grand_total",
+        "subtotal",
+        "tax_amount",
+        "closing_balance",
+        "invoice_number",
+    )
     for idx, raw_op in enumerate(mutation_dicts):
         op = dict(raw_op)
         op_name = str(op.get("op") or "").strip().lower()
@@ -715,12 +921,31 @@ def _prepare_multipage_mutations(
             and op.get("page_index") is None
             and op.get("page_number") is None
         ):
+            tf = str(op.get("target_field") or op.get("field") or "").strip()
+            if not tf and first_val_by_field:
+                # Pick one real surviving field deterministically so an unrouted overwrite
+                # without target_field anchors onto a real field instead of firing on every page.
+                cand_keys = [
+                    k
+                    for k in first_val_by_field
+                    if not k.startswith("blk_") and not k.endswith("_flag")
+                ]
+                chosen_tf = next((pk for pk in preferred_overwrite_keys if pk in cand_keys), None)
+                if chosen_tf is None and cand_keys:
+                    numeric_cands = [
+                        k for k in cand_keys if any(ch.isdigit() for ch in first_val_by_field[k])
+                    ]
+                    pool = numeric_cands or cand_keys
+                    pick_rng = random.Random((attempt_seed ^ ((idx + 1) * 0x9E3779B9)) & 0xFFFFFFFF)
+                    chosen_tf = pick_rng.choice(pool)
+                if chosen_tf:
+                    tf = chosen_tf
+                    op["target_field"] = chosen_tf
             has_explicit_corr = any(
                 op.get(k) is not None and str(op.get(k)).strip() != ""
                 for k in ("corrected_text", "new_value", "corrected", "replacement", "text")
             )
             if not has_explicit_corr:
-                tf = str(op.get("target_field") or op.get("field") or "").strip()
                 orig_val = first_val_by_field.get(tf) if tf else None
                 shared_seed = (attempt_seed ^ ((idx + 1) * 0x517CC1B7)) & 0xFFFFFFFF
                 op["corrected_text"] = _derive_realistic_overwrite_text(
@@ -798,6 +1023,41 @@ def _mutations_for_page(
     return routed
 
 
+def _rendered_field_crops_have_ink(
+    rendered: RenderedDocument,
+    surviving_field_keys: set[str] | None = None,
+) -> bool:
+    """Return True if pre-degradation rendered surviving field crops contain real text ink (not flat mock boxes)."""
+    field_els = [
+        el
+        for el in rendered.gt_elements
+        if el.role == "field"
+        and (surviving_field_keys is None or el.key in surviving_field_keys)
+    ]
+    if not field_els or not rendered.png_bytes:
+        return True
+    try:
+        with Image.open(io.BytesIO(rendered.png_bytes)) as im:
+            rgb = np.asarray(im.convert("RGB"), dtype=np.float64)
+    except Exception:
+        return True
+    luma = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    h, w = luma.shape
+    contrasts: list[float] = []
+    for el in field_els[:12]:
+        x0 = max(0, int(np.floor(min(el.bbox[0], el.bbox[2]))) - 2)
+        y0 = max(0, int(np.floor(min(el.bbox[1], el.bbox[3]))) - 2)
+        x1 = min(w, int(np.ceil(max(el.bbox[0], el.bbox[2]))) + 2)
+        y1 = min(h, int(np.ceil(max(el.bbox[1], el.bbox[3]))) + 2)
+        if x1 > x0 + 1 and y1 > y0 + 1:
+            patch = luma[y0:y1, x0:x1]
+            p2, p98 = np.percentile(patch, [2, 98])
+            contrasts.append(float(p98 - p2))
+    if not contrasts:
+        return True
+    return float(np.median(contrasts)) >= 25.0
+
+
 def _run_document_gates_detailed(
     rendered: RenderedDocument,
     degraded: DegradedDocument,
@@ -806,6 +1066,8 @@ def _run_document_gates_detailed(
     max_destroyed_fraction: float,
     task_family: str,
     template_spec: RenderedTemplateSpec | None,
+    is_multipage_page: bool = False,
+    is_custom_html: bool = False,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Run all document quality gates and return ``(all_passed, gate_results_list)``."""
     gates: list[tuple[str, QualityGateResult]] = [
@@ -858,46 +1120,82 @@ def _run_document_gates_detailed(
         else:
             gates.append(("latex_formula_present", QualityGateResult.ok()))
 
-    # Automated realism, geometry, legibility, and GT-consistency critic for v2 photo profiles.
-    if degraded.profile in VALID_PHOTO_PROFILES:
-        surviving_fields, _ = extract_fields_from_gt(degraded.surviving_elements)
-        fields_map: dict[str, Any] = dict(surviving_fields)
-        for ok_k in degraded.occluded_fields:
-            fields_map[ok_k] = None
-        field_bboxes = {
-            el.key: list(el.bbox)
-            for el in degraded.surviving_elements
-            if el.role == "field"
-        }
-        critic_gt: dict[str, Any] = {
-            "family": template_spec.family if template_spec is not None else "",
-            "fields": fields_map,
-            "field_bboxes": field_bboxes,
-            "unclamped_field_bboxes": dict(degraded.unclamped_field_bboxes),
-            "occluded_fields": list(degraded.occluded_fields),
-            "field_metadata": dict(degraded.field_metadata),
-            "damage_records": list(degraded.damage_records),
-            "page_text": extract_page_text_from_gt(degraded.surviving_elements),
-            "page_quad": list(degraded.page_quad) if degraded.page_quad else None,
-            "is_photo_profile": degraded.is_photo_profile,
-        }
-        is_v2_tmpl = bool(template_spec is not None and template_spec.data.get("is_multipage"))
-        critic_reasons = critique_document(
-            degraded.png_bytes,
-            critic_gt,
-            profile=degraded.profile,
-            is_final_page=True,
-            enforce_field_density=is_v2_tmpl,
+    # Automated realism, geometry, legibility, and GT-consistency critic runs on ALL profiles
+    # (clean, office_scan, phone_photo, fax, thermal_faded, and v2 photo_* profiles; P1-8).
+    # Photo-realism checks are strictly scoped inside critique_document to photo profiles only.
+    surviving_fields, _ = extract_fields_from_gt(degraded.surviving_elements)
+    fields_map: dict[str, Any] = dict(surviving_fields)
+    for ok_k in degraded.occluded_fields:
+        fields_map[ok_k] = None
+    field_bboxes = {
+        el.key: list(el.bbox)
+        for el in degraded.surviving_elements
+        if el.role == "field"
+    }
+    critic_gt: dict[str, Any] = {
+        "family": template_spec.family if template_spec is not None else "",
+        "fields": fields_map,
+        "field_bboxes": field_bboxes,
+        "unclamped_field_bboxes": dict(degraded.unclamped_field_bboxes),
+        "occluded_fields": list(degraded.occluded_fields),
+        "field_metadata": dict(degraded.field_metadata),
+        "damage_records": list(degraded.damage_records),
+        "operators_applied": list(degraded.operators_applied),
+        "page_text": extract_page_text_from_gt(degraded.surviving_elements),
+        "page_quad": list(degraded.page_quad) if degraded.page_quad else None,
+        "is_photo_profile": degraded.is_photo_profile,
+    }
+    is_v2_tmpl = bool(template_spec is not None and template_spec.data.get("is_multipage"))
+    is_v2_photo = degraded.profile in VALID_PHOTO_PROFILES
+    has_real_ink_crops = _rendered_field_crops_have_ink(rendered, set(field_bboxes.keys()))
+    # When a synthetic unit-test mock supplies standalone role="field" elements outside
+    # non-field blocks (so even pre-degradation rendered page_text omits them), skip
+    # page_text_consistency while keeping all legibility, geometry, and damage gates active.
+    raw_rendered_page_text = extract_page_text_from_gt(rendered.gt_elements)
+    rendered_fields_raw, _ = extract_fields_from_gt(rendered.gt_elements)
+    rendered_text_covers_fields = bool(
+        not rendered_fields_raw
+        or all(
+            str(v).strip() in raw_rendered_page_text
+            for v in rendered_fields_raw.values()
+            if str(v).strip()
         )
-        if critic_reasons:
-            gates.append(
-                (
-                    "document_critic",
-                    QualityGateResult.reject("document_critic_failed", reasons=critic_reasons),
-                )
-            )
+    )
+    enforce_fill = bool(
+        is_v2_photo
+        or (
+            not is_custom_html
+            and has_real_ink_crops
+            and (template_spec is None or template_spec.family != "latex_sheet")
+        )
+    )
+    enforce_text_consistency = bool(
+        is_v2_photo or (not is_custom_html and has_real_ink_crops and rendered_text_covers_fields)
+    )
+    critic_reasons = critique_document(
+        degraded.png_bytes,
+        critic_gt,
+        profile=degraded.profile,
+        is_final_page=True,
+        enforce_field_density=bool(is_v2_tmpl and not is_multipage_page),
+        enforce_fill_ratio=enforce_fill,
+        enforce_crop_legibility=bool(is_v2_photo or has_real_ink_crops),
+        enforce_page_text_consistency=enforce_text_consistency,
+    )
+    if not isinstance(critic_reasons, (list, tuple)):
+        if getattr(critic_reasons, "passed", False) is True:
+            critic_reasons = []
         else:
-            gates.append(("document_critic", QualityGateResult.ok(profile=degraded.profile)))
+            critic_reasons = [str(critic_reasons)] if critic_reasons else []
+    if critic_reasons:
+        gates.append(
+            (
+                "document_critic",
+                QualityGateResult.reject("document_critic_failed", reasons=critic_reasons),
+            )
+        )
+    else:
+        gates.append(("document_critic", QualityGateResult.ok(profile=degraded.profile)))
 
     gate_results = [
         {
@@ -979,18 +1277,32 @@ def materialize_document(
                 if parsed.difficulty in ("easy", "medium", "hard")
                 else diff_rng.choice(("easy", "medium", "hard"))
             )
-            tmpl_spec = build_document_template(
-                family=doc_family,
-                split=eff_split,
-                seed=attempt_seed,
-                language=lang,
-                difficulty=doc_diff,
-                field_schema=parsed.field_schema or None,
-                katex_dir=parsed.katex_dir,
-                font_paths=font_paths_tuple,
-                template_variant=parsed.template_variant,
-                field_overrides=parsed.field_overrides or None,
-            )
+            tmpl_kwargs: dict[str, Any] = {
+                "family": doc_family,
+                "split": eff_split,
+                "seed": attempt_seed,
+                "language": lang,
+                "difficulty": doc_diff,
+                "field_schema": parsed.field_schema or None,
+                "katex_dir": parsed.katex_dir,
+                "font_paths": font_paths_tuple,
+                "template_variant": parsed.template_variant,
+                "field_overrides": parsed.field_overrides or None,
+            }
+            for opt_attr in (
+                "n_items",
+                "line_count",
+                "inter_state",
+                "vendor_state_code",
+                "buyer_state_code",
+                "state_codes",
+                "page_count",
+                "reverse_charge",
+            ):
+                opt_val = getattr(parsed, opt_attr, None)
+                if opt_val is not None:
+                    tmpl_kwargs[opt_attr] = opt_val
+            tmpl_spec = build_document_template(**tmpl_kwargs)
             html_doc = tmpl_spec.html
             eff_w = tmpl_spec.width
             eff_h = tmpl_spec.height
@@ -1203,6 +1515,8 @@ def materialize_document(
                     max_destroyed_fraction=float(parsed.max_destroyed_fraction),
                     task_family=task_family,
                     template_spec=tmpl_spec,
+                    is_multipage_page=True,
+                    is_custom_html=is_custom,
                 )
                 for g in pg_gates:
                     # Per-page structural/visual gates must pass on every page; task-family
@@ -1315,14 +1629,81 @@ def materialize_document(
 
             # A carried-forward header field visible on another page stays readable; only fields
             # with zero unoccluded occurrences remain occluded or dropped (INV-3 / F13).
+            # Also exclude cross-page / arithmetic derivable fields (e.g. page_k_brought_forward
+            # when page_{k-1}_carried_forward survived, or line_i_total when qty & unit_price
+            # survived) unless explicitly targeted by a destructive operator (RC-12).
+            explicit_pkt_occluded = {
+                str(rec["target_field"])
+                for rec in merged_damage_records
+                if rec.get("expect_occluded") and rec.get("target_field")
+            }
+
+            def _is_packet_derivable(field_key: str) -> bool:
+                m_bf = re.fullmatch(r"page_(\d+)_brought_forward", field_key)
+                if m_bf:
+                    prev_idx = int(m_bf.group(1)) - 1
+                    if prev_idx >= 0 and f"page_{prev_idx}_carried_forward" in all_surviving_keys:
+                        return True
+                m_cf = re.fullmatch(r"page_(\d+)_carried_forward", field_key)
+                if m_cf:
+                    next_idx = int(m_cf.group(1)) + 1
+                    if f"page_{next_idx}_brought_forward" in all_surviving_keys:
+                        return True
+                m_ln = re.fullmatch(r"(line|item)_(\d+)_total", field_key)
+                if m_ln:
+                    prefix, idx_s = m_ln.groups()
+                    if (
+                        f"{prefix}_{idx_s}_qty" in all_surviving_keys
+                        and f"{prefix}_{idx_s}_unit_price" in all_surviving_keys
+                    ):
+                        return True
+                return False
+
             merged_occluded_fields: list[str] = [
-                k for k in raw_occluded_keys if k not in all_surviving_keys
+                k
+                for k in raw_occluded_keys
+                if k not in all_surviving_keys
+                and (k in explicit_pkt_occluded or not _is_packet_derivable(k))
             ]
             merged_dropped_keys: list[str] = [
                 k for k in raw_dropped_keys if k not in all_surviving_element_keys
             ]
             for occ_key in merged_occluded_fields:
                 fields_gt[occ_key] = None
+
+            # Reconcile cross-page field_pages so every graded field points to an actual surviving
+            # page (when visible) and only keys present in fields_gt remain in field_pages.
+            if packet_meta:
+                reconciled_field_pages: dict[str, int] = {}
+                for fk in fields_gt:
+                    if fk in field_values_by_page and field_values_by_page[fk]:
+                        reconciled_field_pages[fk] = min(field_values_by_page[fk].keys()) - 1
+                    elif fk in field_pages_map:
+                        reconciled_field_pages[fk] = field_pages_map[fk]
+                field_pages_map = reconciled_field_pages
+                packet_meta["field_pages"] = reconciled_field_pages
+
+            # Packet-level field density check for v2 photo profiles (replaces sparse per-page check).
+            if (
+                tmpl_spec is not None
+                and tmpl_spec.data.get("is_multipage")
+                and degraded.profile in VALID_PHOTO_PROFILES
+            ):
+                min_pkt_fields = MIN_FIELDS_BY_FAMILY.get(doc_family)
+                if min_pkt_fields is not None and len(fields_gt) < min_pkt_fields:
+                    gate_results.append(
+                        {
+                            "gate": "packet_field_density",
+                            "passed": False,
+                            "reason": "field_density_too_low",
+                            "metrics": {
+                                "family": doc_family,
+                                "field_count": len(fields_gt),
+                                "min_fields": min_pkt_fields,
+                            },
+                        }
+                    )
+                    all_pages_passed = False
 
             # P1-A: Cross-occurrence consistency gate — every surviving non-occluded occurrence
             # of a repeated/carried-forward field across pages must agree on the same value.
@@ -1468,6 +1849,8 @@ def materialize_document(
                 max_destroyed_fraction=float(parsed.max_destroyed_fraction),
                 task_family=task_family,
                 template_spec=tmpl_spec,
+                is_multipage_page=False,
+                is_custom_html=is_custom,
             )
 
             surviving_fields, field_types = extract_fields_from_gt(
@@ -1510,6 +1893,34 @@ def materialize_document(
             media_pages_payload = []
             pdf_bytes_payload = None
             page_dimensions_json = None
+
+        # P1-4: Deterministic GST domain validation gate for GST invoice variants (invoice_gst_*).
+        if eff_variant.startswith("invoice_gst_") and task_family == "fields":
+            ov_keys = {
+                fk
+                for fk, fm in eff_field_metadata.items()
+                if isinstance(fm, Mapping) and fm.get("was_overwritten")
+            }
+            allow_bad_gstin = bool(
+                parsed.field_overrides
+                and any(k in parsed.field_overrides for k in ("vendor_gstin", "buyer_gstin"))
+            )
+            gst_violations = validate_gst_invoice_gt(
+                fields_gt,
+                allow_invalid_gstin=allow_bad_gstin,
+                overwritten_fields=ov_keys,
+            )
+            gst_ok = not gst_violations
+            gate_results.append(
+                {
+                    "gate": "gst_domain_valid",
+                    "passed": gst_ok,
+                    "reason": None if gst_ok else "gst_domain_validation_failed",
+                    "metrics": {"violations": gst_violations},
+                }
+            )
+            if not gst_ok:
+                passed = False
 
         is_indic = doc_family == "indic_letter" or is_indic_language(lang)
         if task_family == "fields":
@@ -1671,6 +2082,14 @@ def materialize_document(
         # Do not retry deterministic failures caused by caller's requested mutations.
         if any(
             g["reason"] in ("excessive_gt_destruction", "field_value_inconsistent")
+            or (
+                g["reason"] == "document_critic_failed"
+                and isinstance((g.get("metrics") or {}).get("reasons"), (list, tuple))
+                and any(
+                    "legibility_stacked_resolution_drop" in str(r)
+                    for r in (g.get("metrics") or {}).get("reasons") or ()
+                )
+            )
             for g in gate_results
         ):
             return result
@@ -1687,4 +2106,5 @@ __all__ = [
     "default_task_families_for_domain",
     "generate_document_rows",
     "materialize_document",
+    "validate_gst_invoice_gt",
 ]

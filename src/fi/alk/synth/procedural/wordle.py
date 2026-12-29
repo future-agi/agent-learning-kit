@@ -11,7 +11,7 @@ import hashlib
 import math
 import random
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -22,7 +22,6 @@ from ...bench.runners.game import (
     WORDLE_WORD_LENGTH,
     RewardShape,
     StatefulGameRunner,
-    check_wordle_hard_mode,
     wordle_feedback,
 )
 from ..quality import QualityStats
@@ -205,6 +204,80 @@ def _default_greedy_opener() -> str:
 @lru_cache(maxsize=1)
 def _extended_greedy_opener() -> str:
     return _select_greedy_guess(load_wordle_answer_words())
+
+
+def check_wordle_hard_mode(
+    guess: str, history: Sequence[Mapping[str, Any]]
+) -> str | None:
+    """Validate ``guess`` against all revealed green and yellow constraints in ``history``.
+
+    Accepts history entries using either ``"word"`` (``StatefulGameRunner``) or
+    ``"guess"`` (``materialized_runner``), ignores rows marked with
+    ``hard_mode_violation=True``, locks every revealed green (``correct``) position,
+    and enforces minimum per-letter multiplicities from all revealed green + yellow
+    (``present``) clues in each prior guess.
+
+    Returns a clear violation reason string if ``guess`` violates hard mode, or
+    ``None`` if compliant.
+    """
+    word = str(guess or "").strip().lower()
+    if len(word) != WORDLE_WORD_LENGTH or not (word.isascii() and word.isalpha()):
+        return (
+            f"Hard-mode violation: guess must be a {WORDLE_WORD_LENGTH}-letter "
+            "alphabetic word"
+        )
+
+    greens: dict[int, str] = {}
+    min_counts: Counter[str] = Counter()
+
+    for row in history:
+        if not isinstance(row, Mapping) or row.get("hard_mode_violation"):
+            continue
+        raw_prev = row.get("word") if row.get("word") is not None else row.get("guess")
+        prev_word = str(raw_prev or "").strip().lower()
+        prev_fb = row.get("feedback") or ()
+        if (
+            len(prev_word) != WORDLE_WORD_LENGTH
+            or isinstance(prev_fb, (str, bytes))
+            or len(prev_fb) != WORDLE_WORD_LENGTH
+        ):
+            continue
+        row_needed: Counter[str] = Counter()
+        for idx, (ch, raw_tag) in enumerate(zip(prev_word, prev_fb, strict=True)):
+            tag = str(raw_tag or "").strip().lower()
+            if tag in ("correct", "green", "g"):
+                greens[idx] = ch
+                row_needed[ch] += 1
+            elif tag in ("present", "yellow", "y"):
+                row_needed[ch] += 1
+        for ch, cnt in row_needed.items():
+            if cnt > min_counts[ch]:
+                min_counts[ch] = cnt
+
+    green_counts: Counter[str] = Counter(greens.values())
+    for ch, cnt in green_counts.items():
+        if cnt > min_counts[ch]:
+            min_counts[ch] = cnt
+
+    for pos in sorted(greens):
+        expected = greens[pos]
+        if word[pos] != expected:
+            return (
+                f"Hard-mode violation: position {pos + 1} must be '{expected}' "
+                f"(got '{word[pos]}')"
+            )
+
+    guess_counts = Counter(word)
+    for ch in sorted(min_counts):
+        needed = min_counts[ch]
+        if guess_counts[ch] < needed:
+            if needed == 1:
+                return f"Hard-mode violation: guess must reuse revealed letter '{ch}'"
+            return (
+                f"Hard-mode violation: guess must include at least {needed} "
+                f"occurrences of revealed letter '{ch}' (got {guess_counts[ch]})"
+            )
+    return None
 
 
 def match_rhyming_family(
@@ -394,15 +467,13 @@ def generate_wordle_tasks(
         adv_pool = [str(e["word"]) for e in adv_entries]
         for e in adv_entries:
             adversarial_meta_by_word[str(e["word"])] = e
-        if len(adv_pool) < count:
-            # Deterministic fallback if caller asks for more tasks than strict >=40% pool.
-            seen_adv = set(adv_pool)
-            extra_family = [
-                w
-                for w in answer_vocab
-                if w not in seen_adv and match_rhyming_family(w, RHYMING_FAMILIES) is not None
-            ]
-            adv_pool.extend(extra_family)
+        needed_hard = tiers_seq.count("hard")
+        if needed_hard > len(adv_pool):
+            raise ValueError(
+                f"requested {needed_hard} adversarial Wordle tasks, but only "
+                f"{len(adv_pool)} rhyming-family targets meet greedy failure rate "
+                f">= {ADVERSARIAL_MIN_FAILURE_RATE:.2f}"
+            )
         tier_buckets = {**tier_buckets, "hard": tuple(adv_pool)}
 
     needed_per_tier = Counter(tiers_seq)
@@ -529,7 +600,10 @@ def generate_wordle_tasks(
             "greedy_guesses": guesses,
             "greedy_solved_within_6": solved_in_6,
             "hard_mode": task_hard_mode,
+            "adversarial": use_adversarial,
             "rhyming_family": fam,
+            "word_family": fam,
+            "greedy_failure_rate": hm_fail_rate,
             "greedy_hard_mode_failure_rate": hm_fail_rate,
         }
         tasks_records.append(rec)
@@ -627,6 +701,7 @@ __all__ = [
     "TRIPLE_LETTER_PENALTY",
     "WORDLE_ALLOWED_GUESS_COUNT",
     "WORDLE_ANSWER_COUNT",
+    "check_wordle_hard_mode",
     "generate_wordle_tasks",
     "greedy_hard_mode_failure_rate",
     "load_enable5_words",

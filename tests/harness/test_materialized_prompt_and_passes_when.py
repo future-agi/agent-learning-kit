@@ -85,9 +85,11 @@ def _stub_result(
     verifier_id: str = "document_fields.v1",
     occluded_fields: list[str] | None = None,
     media_kind: str = "image",
+    idx: int = 0,
 ) -> MaterializationResult:
     gt: dict[str, Any] = {
-        "fields": {"invoice_number": "INV-101", "grand_total": 500.0},
+        "fields": {"invoice_number": f"INV-{101 + idx}", "grand_total": 500.0 + idx},
+        "page_text": f"Invoice INV-{101 + idx} Total {500.0 + idx:.2f}",
         "occluded_fields": list(occluded_fields or ()),
         "verifier_id": verifier_id,
     }
@@ -730,7 +732,7 @@ def test_f4_diversity_gate_exempts_speech_asr_and_procedural_sim(
                     "gate_results": [{"gate": "ok", "passed": True}],
                 },
                 digest=f"sha256:{idx:064x}",
-                metadata={"domain": "clinic_intake"},
+                metadata={"domain": "clinic_intake", "acoustic_profile": "telephony_8k"},
             )
             for idx, _d in enumerate(directives)
         ],
@@ -953,8 +955,9 @@ def test_r2_f2_f9_prompt_source_legacy_seal_page_ocr_and_builder_boilerplate(
                     or "Extract the following fields from this invoice."
                 ),
                 verifier_id="document_fields.v1",
+                idx=idx,
             )
-            for d in directives
+            for idx, d in enumerate(directives)
         ],
     )
     distinct_items = [
@@ -997,8 +1000,9 @@ def test_r2_f2_f9_prompt_source_legacy_seal_page_ocr_and_builder_boilerplate(
             _stub_result(
                 prompt="Transcribe all visible text on this invoice document page in reading order.",
                 verifier_id="ocr_cer.v1",
+                idx=idx,
             )
-            for _d in directives
+            for idx, _d in enumerate(directives)
         ],
     )
     page_ocr_ws = tmp_path / "page_ocr_ws"
@@ -1167,11 +1171,7 @@ def test_r2_f3_document_layout_custom_prompt_preserves_contract(
     monkeypatch.setattr(
         doc_factory,
         "critique_document",
-        lambda *_a, **_kw: SimpleNamespace(
-            passed=True,
-            reason=None,
-            to_dict=lambda: {"gate": "critic", "passed": True},
-        ),
+        lambda *_a, **_kw: [],
     )
 
     res = doc_factory.materialize_document(

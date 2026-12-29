@@ -467,7 +467,7 @@ def test_cli_scenarios_rejects_unmaterialized_plain_text_scenarios_and_allows_pr
             "media_mime": "",
             "media_bytes": b"",
             "ground_truth": {"optimal_cost": 12.0, "optimal_plan": ["berth_1"]},
-            "verifier_id": "portsim.v1",
+            "verifier_id": "portsim_berth.v1",
             "prompt": "Schedule vessels across Quay 36A.",
             "quality": {"passed": True, "gate_results": []},
             "metadata": {"domain": "portsim"},

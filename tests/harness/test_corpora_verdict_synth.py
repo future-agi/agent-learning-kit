@@ -734,3 +734,137 @@ def test_synthetic_dispatch_verifier_routes_and_refuses_bad_targets() -> None:
         assert dec.score is None
         assert sentinel not in str(dec.failure_detail or "")
         assert sentinel not in repr(dec)
+
+
+def test_p1_6_asr_extracts_json_transcript_and_normalizes_lakh_crore() -> None:
+    """P1-6: asr_error_rate.v1 extracts JSON transcript field and normalizes Indian lakh/crore."""
+    from fi.alk.harness.corpora.verdict import asr_verifier, normalize_asr_text
+
+    # Indian lakh/crore/hazaar normalization
+    assert normalize_asr_text("two crore fifty lakh") == "25000000"
+    assert normalize_asr_text("2 crore 50 lakh") == "25000000"
+    assert normalize_asr_text("five lakh twenty thousand") == "520000"
+    assert normalize_asr_text("5 lakh") == "500000"
+    assert normalize_asr_text("2.5 crore") == "25000000"
+    assert normalize_asr_text("three hazaar five hundred") == "3500"
+    # Bare noun form ("in lakhs and crores") is NOT mangled into bare digits
+    assert normalize_asr_text("amounts in lakhs and crores") == "amounts in lakhs and crores"
+
+    # Joint transcript + entities JSON response does NOT inflate WER or trigger overlong guard
+    ref = "Transfer five lakh twenty thousand rupees to account 5621"
+    joint_json = json.dumps(
+        {
+            "transcript": "Transfer 5,20,000 rupees to account 5621",
+            "entities": {
+                "amount": 520000,
+                "account_last4": "5621",
+                "gstin": "27AABCU9603R1ZM",
+                "notes": "extra extracted metadata " * 20,
+            },
+        }
+    )
+    rec = PredictionRecord(
+        task="s4_joint_asr",
+        family="transcription",
+        language="en",
+        script="Latn",
+        answer=joint_json,
+        kind="text",
+        reference=ref,
+    )
+    dec = asr_verifier(rec)
+    assert dec.status is Status.PASSED
+    assert dec.provenance["details"]["error_rate"] == pytest.approx(0.0)
+    assert dec.provenance["details"]["extracted_from_json"] is True
+
+
+def test_p1_3_damage_verifier_exempts_derivable_occluded_fields() -> None:
+    """P1-3: document_fields_with_damage.v1 allows exact derived values for derivable occluded fields."""
+    from fi.alk.harness.corpora.verdict import document_fields_with_damage_verifier
+
+    ref = {
+        "vendor_name": None,  # non-derivable occluded
+        "line_1_qty": 4,
+        "line_1_unit_price": "250.00",
+        "line_1_total": None,  # derivable: 4 * 250 = 1000.00
+        "page_0_carried_forward": "1000.00",
+        "page_1_brought_forward": None,  # derivable: == page_0_carried_forward
+        "subtotal": "1000.00",
+        "cgst_total": "90.00",
+        "sgst_total": "90.00",
+        "grand_total": None,  # derivable: 1000 + 90 + 90 = 1180.00
+    }
+    meta = {
+        "occluded_fields": [
+            "vendor_name",
+            "line_1_total",
+            "page_1_brought_forward",
+            "grand_total",
+        ]
+    }
+
+    # 1. Agent reports null for non-derivable vendor_name, AND computes exact derived values -> PASS!
+    pred_derived = json.dumps(
+        {
+            "vendor_name": None,
+            "line_1_qty": 4,
+            "line_1_unit_price": "250.00",
+            "line_1_total": "1000.00",
+            "page_0_carried_forward": "1000.00",
+            "page_1_brought_forward": "1000.00",
+            "subtotal": "1000.00",
+            "cgst_total": "90.00",
+            "sgst_total": "90.00",
+            "grand_total": "1180.00",
+        }
+    )
+    dec_ok = document_fields_with_damage_verifier(_fields_record(pred_derived, ref, metadata=meta))
+    assert dec_ok.status is Status.PASSED
+    assert dec_ok.score == pytest.approx(1.0)
+    assert dec_ok.provenance["details"]["hallucinated_occluded_fields"] == []
+    assert set(dec_ok.provenance["details"]["derived_occluded_fields"]) == {
+        "line_1_total",
+        "page_1_brought_forward",
+        "grand_total",
+    }
+
+    # 2. Agent reports null for ALL occluded fields -> STILL PASSES!
+    pred_nulls = json.dumps(
+        {
+            "vendor_name": None,
+            "line_1_qty": 4,
+            "line_1_unit_price": "250.00",
+            "line_1_total": None,
+            "page_0_carried_forward": "1000.00",
+            "page_1_brought_forward": None,
+            "subtotal": "1000.00",
+            "cgst_total": "90.00",
+            "sgst_total": "90.00",
+            "grand_total": None,
+        }
+    )
+    dec_nulls = document_fields_with_damage_verifier(_fields_record(pred_nulls, ref, metadata=meta))
+    assert dec_nulls.status is Status.PASSED
+
+    # 3. Wrong derived value OR hallucinated non-derivable vendor_name -> STILL FAILS!
+    pred_wrong = json.dumps(
+        {
+            "vendor_name": "Hallucinated Corp",
+            "line_1_qty": 4,
+            "line_1_unit_price": "250.00",
+            "line_1_total": "9999.00",
+            "page_0_carried_forward": "1000.00",
+            "page_1_brought_forward": "1000.00",
+            "subtotal": "1000.00",
+            "cgst_total": "90.00",
+            "sgst_total": "90.00",
+            "grand_total": "1180.00",
+        }
+    )
+    dec_wrong = document_fields_with_damage_verifier(_fields_record(pred_wrong, ref, metadata=meta))
+    assert dec_wrong.status is Status.FAILED
+    assert set(dec_wrong.provenance["details"]["hallucinated_occluded_fields"]) == {
+        "vendor_name",
+        "line_1_total",
+    }
+

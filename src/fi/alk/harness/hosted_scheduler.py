@@ -1597,13 +1597,32 @@ def _classify_ready(value: object) -> _Verdict:
     return _Verdict(False, None, True)
 
 
-def _classify_check(value: object) -> _Verdict:
+def _classify_check(
+    value: object,
+    *,
+    require_explicit_or_evidence: bool = False,
+    has_activity: bool = True,
+) -> _Verdict:
     if value is True:
         return _Verdict(True, None, False, silent=False)
     if value is None:
+        if require_explicit_or_evidence and not has_activity:
+            return _Verdict(
+                False,
+                "unmeasured: silent world check returned no evidence with zero tool calls and zero state delta",
+                False,
+                silent=True,
+            )
         return _Verdict(True, None, False, silent=True)
     if isinstance(value, str):
         if value.strip() == "":
+            if require_explicit_or_evidence and not has_activity:
+                return _Verdict(
+                    False,
+                    "unmeasured: silent world check returned no evidence with zero tool calls and zero state delta",
+                    False,
+                    silent=True,
+                )
             return _Verdict(True, None, False, silent=True)
         return _Verdict(False, value, False)
     if value is False:
@@ -1611,6 +1630,29 @@ def _classify_check(value: object) -> _Verdict:
         # checks.py's `Outcome(name, False, "False")`.
         return _Verdict(False, "False", False)
     return _Verdict(False, None, True)
+
+
+def _has_hybrid_world_activity(
+    lane: Sequence[Any],
+    call_outcome: CallOutcome,
+) -> bool:
+    """Return True if at least one tool call, world action, or DB state delta occurred."""
+    if lane:
+        return True
+    if getattr(call_outcome, "world_actions", ()):
+        return True
+    world_diff = getattr(call_outcome, "world_diff", None)
+    if isinstance(world_diff, Mapping):
+        changes = world_diff.get("changes")
+        if isinstance(changes, (list, tuple)) and len(changes) > 0:
+            return True
+        for key in ("inserted", "updated", "deleted", "tables"):
+            val = world_diff.get(key)
+            if isinstance(val, Mapping) and any(bool(v) for v in val.values()):
+                return True
+            if isinstance(val, (list, tuple)) and len(val) > 0:
+                return True
+    return False
 
 
 def _sub_goal_reason(goal: SubGoal, verdict: _Verdict) -> str | None:
@@ -5238,7 +5280,11 @@ class HostedScheduler:
                     )
                 )
                 continue
-            verdict = _classify_check(outcome.value)
+            verdict = _classify_check(
+                outcome.value,
+                require_explicit_or_evidence=has_private_oracle and not effective_judged,
+                has_activity=_has_hybrid_world_activity(lane, call_outcome),
+            )
             both = effective_judged and getattr(goal, "both", False)
             if verdict.broken and (both or not effective_judged):
                 if worker:

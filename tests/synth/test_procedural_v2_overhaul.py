@@ -1042,3 +1042,237 @@ def test_p1_4_sqlfix_materialize_task_factory_path_enforces_hidden_seed_and_reje
     assert g_oracle.graded is True
     assert g_oracle.passed is True
     assert g_oracle.score == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# 7. Lane E Hardening: P1-7 / RC-13 Wordle Hard Mode & Adversarial Floor, RC-14 SQLFix
+# ---------------------------------------------------------------------------
+
+
+def test_p1_7_check_wordle_hard_mode_validator_locks_greens_and_yellow_multiplicities() -> None:
+    """check_wordle_hard_mode is exported from wordle & factory and enforces greens + yellow multiplicities."""
+    from fi.alk.bench.runners.game import wordle_feedback
+    from fi.alk.synth.procedural.factory import check_wordle_hard_mode as factory_check
+    from fi.alk.synth.procedural.wordle import check_wordle_hard_mode as wordle_check
+
+    # Supports BOTH {"word": ...} (StatefulGameRunner) and {"guess": ...} (materialized_runner)
+    fb_peppy = wordle_feedback("peppy", "apple")
+    # target="apple", guess="peppy" -> p(present), e(present), p(correct), p(absent), y(absent)
+    assert fb_peppy == ["present", "present", "correct", "absent", "absent"]
+
+    for key_name in ("word", "guess"):
+        history = [{key_name: "peppy", "feedback": fb_peppy}]
+        # Green position lock violated (pos 3 must be 'p')
+        err_green = wordle_check("plume", history)
+        assert err_green is not None and "position 3 must be 'p'" in err_green
+        assert factory_check("plume", history) == err_green
+
+        # Multiplicity violated: pos 3 is 'p' and 'e' is reused, but only ONE 'p' instead of 2!
+        err_mult = wordle_check("ripen", history)
+        assert err_mult is not None and "at least 2" in err_mult and "'p'" in err_mult
+        assert factory_check("ripen", history) == err_mult
+
+        # Yellow 'e' missing even though two 'p's with pos 3 green are present
+        err_yellow = wordle_check("papal", history)
+        assert err_yellow is not None and "'e'" in err_yellow
+
+        # Compliant guess: pos 3 is 'p', has 2 'p's and 1 'e'
+        assert wordle_check("paper", history) is None
+        assert factory_check("paper", history) is None
+        assert wordle_check("apple", history) is None
+
+    # Rejected hard-mode violation turns in history are ignored
+    history_with_violation = [
+        {"guess": "apply", "feedback": wordle_feedback("apply", "apple")},
+        {
+            "guess": "zzzzz",
+            "feedback": ["correct", "correct", "correct", "correct", "correct"],
+            "hard_mode_violation": True,
+        },
+    ]
+    assert wordle_check("apple", history_with_violation) is None
+    assert wordle_check("crane", history_with_violation) is not None
+
+    # Short/malformed guesses fail cleanly without IndexError
+    assert wordle_check("abc", [{"guess": "apply", "feedback": wordle_feedback("apply", "apple")}]) is not None
+
+
+def test_p1_7_wordle_materialize_hard_mode_prompt_adversarial_gate_and_inv2_metadata() -> None:
+    """Wordle materialization includes HARD MODE rules, enforces >=0.4 failure rate, and keeps metadata INV-2 safe."""
+    # 1. Sampled hard-tier Wordle: HARD MODE rules in prompt (even with custom operational_brief),
+    #    greedy_failure_rate >= 0.4, clean metadata without target_word or seed.
+    hard_res = materialize_task(
+        {
+            "domain": "wordle",
+            "difficulty_tier": "hard",
+            "operational_brief": "Deduce the secret 5-letter word.",
+        },
+        seed=42,
+        split="test",
+        seal_secret=_TEST_SEAL_SECRET,
+    )
+    assert hard_res.quality["passed"] is True
+    assert "HARD MODE" in hard_res.prompt
+    assert "green" in hard_res.prompt.lower()
+    assert "yellow" in hard_res.prompt.lower()
+    assert hard_res.metadata["hard_mode"] is True
+    assert hard_res.metadata["adversarial"] is True
+    assert isinstance(hard_res.metadata["greedy_failure_rate"], float)
+    assert hard_res.metadata["greedy_failure_rate"] >= ADVERSARIAL_MIN_FAILURE_RATE
+    assert hard_res.metadata["word_family"] in RHYMING_FAMILIES
+    assert "target_word" not in hard_res.metadata
+    assert "seed" not in hard_res.metadata
+    assert hard_res.ground_truth["target_word"] not in json.dumps(hard_res.metadata).lower()
+
+    # 2. Easy/non-hard-mode Wordle does NOT inject HARD MODE rules
+    easy_res = materialize_task(
+        {
+            "domain": "wordle",
+            "difficulty_tier": "easy",
+            "parameters": {"hard_mode": False, "adversarial": False},
+        },
+        seed=42,
+        split="train",
+        seal_secret=_TEST_SEAL_SECRET,
+    )
+    assert easy_res.quality["passed"] is True
+    assert "HARD MODE" not in easy_res.prompt
+    assert easy_res.metadata["hard_mode"] is False
+    assert easy_res.metadata["adversarial"] is False
+    assert isinstance(easy_res.metadata["greedy_failure_rate"], float)
+    assert "target_word" not in easy_res.metadata
+    assert "seed" not in easy_res.metadata
+
+    # 3. Explicit low-failure target words (< 0.4) MUST be rejected when adversarial=True OR difficulty_tier="hard"
+    for low_word in ("match", "night", "hound"):
+        rejected_hard = materialize_task(
+            {
+                "domain": "wordle",
+                "difficulty_tier": "hard",
+                "parameters": {"target_word": low_word},
+            },
+            seed=7,
+            split="test",
+            seal_secret=_TEST_SEAL_SECRET,
+        )
+        assert rejected_hard.quality["passed"] is False
+        adv_gate = next(
+            g for g in rejected_hard.quality["gate_results"] if g["gate"] == "wordle_adversarial_difficulty"
+        )
+        assert adv_gate["passed"] is False
+        assert "below_threshold" in str(adv_gate["reason"])
+
+        rejected_adv_med = materialize_task(
+            {
+                "domain": "wordle",
+                "difficulty_tier": "medium",
+                "parameters": {"target_word": low_word, "adversarial": True},
+            },
+            seed=7,
+            split="train",
+            seal_secret=_TEST_SEAL_SECRET,
+        )
+        assert rejected_adv_med.quality["passed"] is False
+
+    # 4. Explicit high-failure target word (>= 0.4, e.g. "wound" or "catch") PASSES
+    accepted_hard = materialize_task(
+        {
+            "domain": "wordle",
+            "difficulty_tier": "hard",
+            "parameters": {"target_word": "wound"},
+        },
+        seed=7,
+        split="test",
+        seal_secret=_TEST_SEAL_SECRET,
+    )
+    assert accepted_hard.quality["passed"] is True
+    assert accepted_hard.metadata["greedy_failure_rate"] >= 0.40
+    assert accepted_hard.metadata["word_family"] == "_OUND"
+
+
+def test_rc14_sqlfix_non_spoiling_specs_strict_baseline_gate_and_date_window_between(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC-14: SQLFix specs are pure business requirements, buggy baseline < 0.5, date_window always has BETWEEN."""
+    from fi.alk.synth.procedural import sqlfix as sqlfix_mod
+    from fi.alk.synth.procedural.sqlfix import SQLFIX_MAX_BUGGY_BASELINE_SCORE
+
+    assert SQLFIX_MAX_BUGGY_BASELINE_SCORE == pytest.approx(0.5)
+
+    forbidden_spoilers = (
+        "counting each completed order once",
+        "without multiplying order-level amounts",
+        "null `promo_code`",
+        "null audit rows",
+        "not in",
+        "inclusive up to",
+        "exclusive",
+        "including intraday timestamps",
+        "excluding midnight",
+        "rather than utc date",
+        "+05:30",
+        "+09:00",
+        "-08:00",
+        "-05:00",
+    )
+
+    # Check all 4 bug classes (plus "date_window" alias) across easy/medium/hard and multiple seeds
+    for bug_cls in (*SQLFIX_BUG_CLASSES, "date_window"):
+        for tier in ("easy", "medium", "hard"):
+            for seed in (1, 2, 3, 7, 13):
+                task = build_sqlfix_task(
+                    f"rc14-{bug_cls}-{tier}-{seed}",
+                    split="test",
+                    tier=tier,
+                    task_seed=seed,
+                    bug_class=bug_cls,
+                )
+                assert task["buggy_baseline_score"] < 0.5, (
+                    f"{bug_cls}/{tier}/seed={seed} had buggy baseline {task['buggy_baseline_score']}"
+                )
+                spec_lower = task["business_spec"].lower()
+                for spoiler in forbidden_spoilers:
+                    assert spoiler not in spec_lower, (
+                        f"{bug_cls}/{tier} business_spec leaked spoiler {spoiler!r}: {task['business_spec']!r}"
+                    )
+                if bug_cls in ("date_window", "date_window_off_by_one"):
+                    assert task["bug_class"] == "date_window_off_by_one"
+                    assert "BETWEEN" in task["buggy_sql"].upper()
+
+    # materialize_task accepts "date_window" alias and enforces BETWEEN + baseline < 0.5
+    mat_dw = materialize_task(
+        {
+            "domain": "sqlfix",
+            "difficulty_tier": "hard",
+            "parameters": {"bug_class": "date_window"},
+        },
+        seed=5,
+        split="test",
+        seal_secret=_TEST_SEAL_SECRET,
+    )
+    assert mat_dw.quality["passed"] is True
+    assert mat_dw.ground_truth["bug_class"] == "date_window_off_by_one"
+    assert "BETWEEN" in mat_dw.ground_truth["buggy_sql"].upper()
+    assert mat_dw.ground_truth["buggy_baseline_score"] < 0.5
+
+    # Verify build_sqlfix_task rejects a trivially high buggy baseline (e.g. 0.75)
+    real_verifier = sqlfix_mod.sqlfix_result_verifier
+
+    def _high_buggy_verifier(rec: PredictionRecord) -> Any:
+        dec = real_verifier(rec)
+        if dec.status is Status.FAILED:
+            from fi.alk.harness.terminal_verdict import scored_decision
+
+            return scored_decision(passed=False, score=0.75, verifier="sqlfix_result.v1")
+        return dec
+
+    monkeypatch.setattr(sqlfix_mod, "sqlfix_result_verifier", _high_buggy_verifier)
+    with pytest.raises(RuntimeError, match="failed to synthesize verifiable SQLFix task"):
+        build_sqlfix_task(
+            "rc14-reject-high-baseline",
+            split="test",
+            tier="hard",
+            task_seed=42,
+            bug_class="date_window_off_by_one",
+        )
+

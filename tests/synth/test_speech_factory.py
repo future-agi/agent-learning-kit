@@ -363,6 +363,8 @@ def test_auto_resolution_priority_and_disjoint_voices(monkeypatch: pytest.Monkey
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "CARTESIA_API_KEY",
+        "SIMULATOR_CARTESIA_API_KEY",
+        "ALK_SYNTH_TTS_PREFER",
         "OPENAI_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -377,14 +379,18 @@ def test_auto_resolution_priority_and_disjoint_voices(monkeypatch: pytest.Monkey
         resolve_tts_backend("auto")
     assert resolve_tts_backend("openai").name == "openai"
 
-    monkeypatch.setenv("CARTESIA_API_KEY", "cartesia-test")
-    assert resolve_tts_backend("auto").name == "cartesia"
-
+    # Without Cartesia, Vertex > Gemini priority holds
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-test")
     assert resolve_tts_backend("auto").name == "gemini"
 
     monkeypatch.setenv("VERTEX_TTS_ACCESS_TOKEN", "ya29.test")
     assert resolve_tts_backend("auto").name == "vertex"
+
+    # Cartesia-first whenever CARTESIA_API_KEY (or SIMULATOR_CARTESIA_API_KEY) is configured!
+    monkeypatch.setenv("CARTESIA_API_KEY", "cartesia-test")
+    assert resolve_tts_backend("auto").name == "cartesia"
+    assert resolve_tts_backend("auto", lang="hinglish").name == "cartesia"
+    assert resolve_tts_backend("auto", prefer="vertex").name == "vertex"
 
     # Disjoint train/test voice pools across every backend and across en / en-us / en-gb!
     for backend in (

@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from ..harness.corpora.manifest import canonical_json_bytes
 from .spec import SynthDifficulty, TtsBackendName
 
-MaterializationType = Literal["document", "utterance", "visual", "procedural_task"]
+MaterializationType = Literal["document", "utterance", "dialogue", "visual", "procedural_task"]
 MediaKind = Literal["image", "audio", "none"]
 
 
@@ -110,6 +110,14 @@ class DocumentMaterializationSpec(BaseModel):
     deadline_seconds: float = 60.0
     max_retries: int = Field(default=3, ge=0, le=10)
     max_destroyed_fraction: float = Field(default=0.80, gt=0.0, le=1.0)
+    page_count: int | None = Field(default=None, ge=1, le=20)
+    n_items: int | None = Field(default=None, ge=1, le=200)
+    line_count: int | None = Field(default=None, ge=1, le=200)
+    inter_state: bool | None = None
+    vendor_state_code: str | None = None
+    buyer_state_code: str | None = None
+    state_codes: list[str] | None = None
+    reverse_charge: bool | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -121,6 +129,19 @@ class DocumentMaterializationSpec(BaseModel):
             raw_scan = out.pop("scan_profile")
             if not out.get("perturb_profile") and isinstance(raw_scan, str) and raw_scan.strip():
                 out["perturb_profile"] = raw_scan.strip()
+        raw_pp = out.get("perturb_profile")
+        if isinstance(raw_pp, str) and raw_pp.strip():
+            _photo_profile_aliases = {
+                "desk_photo": "phone_desk_photo",
+                "curl": "phone_desk_photo",
+                "paper_curl": "phone_desk_photo",
+                "glare": "phone_flash_photo",
+                "flash_glare": "phone_flash_photo",
+                "flash_photo": "phone_flash_photo",
+            }
+            mapped_pp = _photo_profile_aliases.get(raw_pp.strip().lower().replace("-", "_"))
+            if mapped_pp:
+                out["perturb_profile"] = mapped_pp
         from .document._pools import DOCUMENT_FAMILIES, resolve_domain_families
         from .document.templates import TEMPLATE_VARIANTS_BY_FAMILY, V2_MULTIPAGE_VARIANTS
 
@@ -166,18 +187,63 @@ class DocumentMaterializationSpec(BaseModel):
     def _parse_mutations(cls, value: Any) -> list[MutationOp]:
         return _coerce_mutations_list(value)
 
+    @field_validator("state_codes", mode="before")
+    @classmethod
+    def _parse_state_codes(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, (str, int)):
+            raw_list: list[Any] = [value]
+        elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+            raw_list = list(value)
+        else:
+            raise ValueError(f"state_codes must be a sequence of state code strings, got {type(value).__name__}")
+        out: list[str] = []
+        for item in raw_list:
+            s = str(item).strip()
+            if s.isdigit() and len(s) == 1:
+                s = s.zfill(2)
+            if s:
+                out.append(s)
+        return out or None
+
 
 class UtteranceMaterializationSpec(BaseModel):
-    """Single-scenario Speech / ASR utterance materialization specification."""
+    """Single-scenario Speech / ASR utterance or multi-speaker dialogue materialization specification."""
 
     model_config = ConfigDict(extra="forbid")
 
     domain: str = "clinic_intake"
     language: str = "en"
     difficulty: SynthDifficulty = "medium"
+    mode: Literal["utterance", "dialogue"] | None = None
     text: str | None = None
     written_form: str | None = None
+    speakers: int | list[str] | None = None
+    turns: list[Any] | None = None
+    n_turns: int | None = Field(default=None, ge=1, le=50)
+    dialogue_turns: list[Any] | None = None
+    dialogue: dict[str, Any] | bool | None = None
+    target_speaker: str | None = None
+    hard_content_category: str | None = None
+    include_barge_in: bool | None = None
+    include_repair: bool | None = None
+    include_crosstalk: bool | None = None
+    entities: dict[str, Any] | None = None
+    entity_extraction: bool | None = None
+    verifier_id: str | None = None
+    expected_snr_db: float | None = None
+    expected_overlap_band: tuple[float, float] | list[float] | None = None
+    soundscape: str | None = None
+    speaker_channels: dict[str, Any] | None = None
+    speaker_rir_presets: dict[str, Any] | None = None
+    crosstalk_text: str | None = None
+    crosstalk_snr_db: float | None = None
+    telephony: bool | None = None
     tts_backend: TtsBackendName = "auto"
+    tts_prefer: str | None = None
+    prefer_tts_backend: str | None = None
+    strict_tts: bool = False
     voice: str | None = None
     acoustic_profile: str = "clean"
     mutations: list[MutationOp] = Field(default_factory=list)
@@ -194,8 +260,27 @@ class UtteranceMaterializationSpec(BaseModel):
             out = dict(data)
             if "perturb_profile" in out and "acoustic_profile" not in out:
                 out["acoustic_profile"] = out.pop("perturb_profile")
+            if out.get("tts_prefer") and not out.get("prefer_tts_backend"):
+                out["prefer_tts_backend"] = out["tts_prefer"]
+            elif out.get("prefer_tts_backend") and not out.get("tts_prefer"):
+                out["tts_prefer"] = out["prefer_tts_backend"]
             return out
         return data
+
+    @model_validator(mode="after")
+    def _resolve_default_language(self) -> UtteranceMaterializationSpec:
+        from .speech.factory import resolve_speech_language  # noqa: PLC0415
+
+        self.language = resolve_speech_language(
+            self.domain,
+            self.language,
+            language_explicit="language" in self.model_fields_set,
+        )
+        if self.tts_prefer and not self.prefer_tts_backend:
+            self.prefer_tts_backend = self.tts_prefer
+        elif self.prefer_tts_backend and not self.tts_prefer:
+            self.tts_prefer = self.prefer_tts_backend
+        return self
 
     @field_validator("mutations", mode="before")
     @classmethod
@@ -204,12 +289,13 @@ class UtteranceMaterializationSpec(BaseModel):
 
 
 class VisualMaterializationSpec(BaseModel):
-    """Single-scenario Multimodal VQA (charts, UI, design/watercolour briefs, custom HTML) spec."""
+    """Single-scenario Multimodal VQA (charts, 6-panel BI dashboards, SaaS UI, briefs, custom HTML) spec."""
 
     model_config = ConfigDict(extra="forbid")
 
     domain: Literal[
         "charts",
+        "dashboard",
         "ui",
         "design_brief",
         "design_briefs",
@@ -225,6 +311,19 @@ class VisualMaterializationSpec(BaseModel):
     qa_tasks: list[dict[str, Any]] | None = None
     qa_types: list[str] | None = None
     ui_task_types: list[str] | None = None
+    task_type: str | None = None
+    panels: int | None = Field(default=None, ge=1, le=24)
+    has_footnote: bool | None = None
+    target_label: str | None = None
+    target_controls: list[str] | list[dict[str, Any]] | None = None
+    overlays: list[str] | list[dict[str, Any]] | None = None
+    disabled_lookalike: bool | int | None = None
+    viewport: str | dict[str, Any] | None = None
+    viewport_preset: str | None = None
+    skin: str | None = None
+    series_names: list[str] | None = None
+    verifier_id: str | None = None
+    max_questions: int | None = Field(default=None, ge=1, le=20)
     difficulty: SynthDifficulty = "medium"
     language: str = "en"
     field_schema: dict[str, Any] = Field(default_factory=dict)
@@ -243,6 +342,17 @@ class VisualMaterializationSpec(BaseModel):
     def _normalize_aliases(cls, data: Any) -> Any:
         if isinstance(data, Mapping):
             out = dict(data)
+            raw_dom = str(out.get("domain") or "").strip().lower()
+            if raw_dom in ("bi_dashboard", "six_panel_dashboard"):
+                out["domain"] = "dashboard"
+            if "panel_count" in out and "panels" not in out:
+                out["panels"] = out.pop("panel_count")
+            if "saas_skin" in out and "skin" not in out:
+                out["skin"] = out.pop("saas_skin")
+            if "disabled_lookalikes" in out and "disabled_lookalike" not in out:
+                out["disabled_lookalike"] = out.pop("disabled_lookalikes")
+            if "ui_task_type" in out and "task_type" not in out:
+                out["task_type"] = out.pop("ui_task_type")
             raw_muts = out.pop("mutations", None)
             if raw_muts is not None:
                 existing = out.get("visual_mutations") or []
@@ -299,6 +409,7 @@ TypedMaterializationSpec = (
 _SPEC_CLASS_BY_TYPE: dict[str, type[BaseModel]] = {
     "document": DocumentMaterializationSpec,
     "utterance": UtteranceMaterializationSpec,
+    "dialogue": UtteranceMaterializationSpec,
     "visual": VisualMaterializationSpec,
     "procedural_task": ProceduralTaskMaterializationSpec,
 }
@@ -473,6 +584,18 @@ def materialize_scenario(
             renderer=renderer,
         )
 
+    if parsed.type == "dialogue":
+        from .speech.factory import materialize_dialogue  # noqa: PLC0415
+
+        assert isinstance(typed, UtteranceMaterializationSpec)
+        return materialize_dialogue(
+            typed,
+            seed=int(seed),
+            split=split,
+            tts_backend=tts_backend,
+            cache_dir=Path(cache_dir) if cache_dir is not None else None,
+        )
+
     if parsed.type == "utterance":
         from .speech.factory import materialize_utterance  # noqa: PLC0415
 
@@ -515,6 +638,7 @@ def materialize_batch(
     directives: Sequence[MaterializationDirective | Mapping[str, Any]],
     *,
     base_seed: int = 42,
+    seeds: Sequence[int] | None = None,
     splits: Sequence[str] | None = None,
     cache_dir: Path | str | None = None,
     renderer: Any = None,
@@ -537,6 +661,15 @@ def materialize_batch(
     else:
         eff_splits = ["train"] * len(parsed_list)
 
+    if seeds is not None:
+        if len(seeds) != len(parsed_list):
+            raise ValueError(
+                f"seeds length ({len(seeds)}) must match directives length ({len(parsed_list)})"
+            )
+        eff_seeds = [int(s) for s in seeds]
+    else:
+        eff_seeds = [_derive_batch_item_seed(base_seed, idx) for idx in range(len(parsed_list))]
+
     needs_browser = renderer is None and any(
         d.type in ("document", "visual") for d in parsed_list
     )
@@ -548,7 +681,7 @@ def materialize_batch(
             return [
                 materialize_scenario(
                     item,
-                    seed=_derive_batch_item_seed(base_seed, idx),
+                    seed=eff_seeds[idx],
                     split=eff_splits[idx],
                     cache_dir=cache_dir,
                     renderer=pool,
@@ -560,7 +693,7 @@ def materialize_batch(
     return [
         materialize_scenario(
             item,
-            seed=_derive_batch_item_seed(base_seed, idx),
+            seed=eff_seeds[idx],
             split=eff_splits[idx],
             cache_dir=cache_dir,
             renderer=renderer,

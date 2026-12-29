@@ -22,18 +22,20 @@ All 12 chart types render via the in-house pure-SVG renderer with exact pixel ma
 - **Controlled ties**: ~10% of categorical extremum questions intentionally tie, with `"Tie"` as an MCQ option.
 - **Strict QA validation**: Unknown `qa_types` raise `ValueError` loudly instead of being silently dropped.
 
-### 2. Dense 1440×900 Multi-Panel BI Dashboards (`domain="dashboard"` or `chart_type="dashboard"`)
-Generates a 2×3 (6-panel) executive BI dashboard at `1440×900`:
+### 2. Dense 1440×900 Multi-Panel BI Dashboards (`domain="dashboard"`)
+Pass first-class `{"type": "visual", "spec": {"domain": "dashboard", "panels": 6, "has_footnote": true, "max_questions": 2}}` to generate a 2×3 (6-panel) executive BI dashboard at `1440×900`:
 - **KPI summary panel** with red/green delta badges (unambiguous red-badge identification).
 - **Embedded real SVG charts**: dual-axis combo, waterfall bridge, heatmap with color-scale legend, and annotated time-series.
 - **Paginated financial/ops table** with row/cell ground truth and pagination bar.
 - **Answer-changing footnotes** (e.g., `"*Mar Revenue excludes APAC ($14.2M); restated FY comparison adds $14.2M"`) that mathematically alter the final answer.
-- **Multi-hop cross-panel QA** with explicit `evidence_panels[]`: `red_kpi_minus_table`, `dual_axis_peak_bar`, `footnote_restatement`, `cross_panel_waterfall_table`, and `table_extraction` (`table_qa.v1`).
+- **Multi-hop cross-panel QA** with explicit `evidence_panels[]`: `red_kpi_minus_table`, `dual_axis_peak_bar`, `footnote_restatement`, `cross_panel_waterfall_table`, and `table_extraction` (`table_qa.v1`). Every required task prompt is automatically included in the scenario instruction with its exact JSON `{"answers": {"<task_id>": ...}}` contract when >1 task is generated.
 
-### 3. Realistic SaaS UI Component Kits & Real Occlusion (`domain="ui"`)
-- **5 SaaS skins**: `cloud_console`, `payments_dashboard`, `issue_tracker`, `crm`, `metrics` (selectable via `extra.skin` or `screen_type`), plus classic `dashboard`, `settings`, `checkout`, `orders`.
-- **Viewport kits**: `1440×900` desktop (`viewport_preset="desktop_1440"`) and `375×812` mobile (`viewport_preset="mobile_375"` / `mobile_viewport` mutation).
-- **Interactive components**: top nav, collapsible sidebar, sortable/filterable data table, real `<dialog open>` modals, open dropdown menus, floating toast banners, `disabled` vs `aria-disabled="true"` lookalike buttons, and tooltips.
+### 3. Realistic SaaS UI Component Kits & Grounding (`domain="ui"`)
+Pass first-class UI grounding fields directly on `materialization.spec`, e.g. `{"type": "visual", "spec": {"domain": "ui", "skin": "admin_console", "viewport": "desktop", "task_type": "grounding", "target_label": "Confirm Export", "overlays": ["dialog"], "disabled_lookalike": true}}`:
+- **10 SaaS skins**: `admin_console`, `billing`, `settings`, `checkout`, `analytics`, `cloud_console`, `payments_dashboard`, `issue_tracker`, `crm`, `metrics` (selectable via first-class `skin` or `screen_type`).
+- **Viewport kits**: `1440×900` desktop (`viewport="desktop"` / `"desktop_1440"`) and `375×812` mobile (`viewport="mobile"` / `"mobile_375"` / `mobile_viewport` mutation).
+- **Interactive components**: top nav, collapsible sidebar, sortable/filterable data table, real `<dialog open>` modals (`overlays: ["dialog"]`), open dropdown menus (`overlays: ["dropdown"]`), floating toast banners (`overlays: ["toast"]`), `disabled` vs `aria-disabled="true"` lookalike buttons (`disabled_lookalike: true`), and tooltips.
+- **Grounding contract (`bbox_grounding.v1`)**: Set `task_type="grounding"` (or `ui_task_types=["grounding"]`) and `target_label="<Exact Button Label>"`. Never mix fields-JSON key instructions onto a `bbox_grounding.v1` grounding prompt — the pre-seal alignment gate blocks hidden unprompted tasks and mismatched contracts.
 - **Exact `data-gt-id` & stacking occlusion**: Every interactive element carries a unique `data-gt-id`. `DOM_GT_READBACK_JS` probes `document.elementFromPoint(x, y)` at the bbox center + 4 inner inset points, recording `clickable`, `occluded`, and `occluding_element_id`. Occluded and disabled elements are automatically excluded from clickable grounding ground truth so occlusion-trap tasks target only enabled, unoccluded controls.
 
 ### 4. Verifiers & Automated VQA Critic

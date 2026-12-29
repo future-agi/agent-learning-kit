@@ -924,34 +924,36 @@ SYNTH_ACOUSTIC_PROFILES: dict[str, dict[str, Any]] = {
         "peak_limit": 0.95,
         "speed_factor": 1.0,
         "pitch_semitones": 0.0,
-        "reverb_decay": 0.15,
+        "reverb_decay": 0.0,
         "reverb_delay_ms": 30.0,
-        "reverb_taps": 2,
+        "reverb_taps": 0,
+        "rir_preset": "car_cabin",
         "noise_color": "white",
         "noise_snr_db": 25.0,
         "babble_snr_db": None,
         "bandpass": (300.0, 3400.0),
         "codec": "g711_ulaw",
         "codec_sr": 8000,
-        "packet_loss_avg": 0.02,
-        "packet_loss_burst_ms": 100.0,
+        "packet_loss_avg": 0.012,
+        "packet_loss_burst_ms": 80.0,
     },
     "call_center": {
         "target_dbfs": -20.0,
         "peak_limit": 0.95,
         "speed_factor": 1.0,
         "pitch_semitones": 0.0,
-        "reverb_decay": 0.32,
+        "reverb_decay": 0.0,
         "reverb_delay_ms": 50.0,
-        "reverb_taps": 4,
+        "reverb_taps": 0,
+        "rir_preset": "call_center_hall",
         "noise_color": "pink",
         "noise_snr_db": 16.0,
         "babble_snr_db": 12.0,
         "bandpass": (300.0, 3400.0),
         "codec": "g711_ulaw",
         "codec_sr": 8000,
-        "packet_loss_avg": 0.03,
-        "packet_loss_burst_ms": 120.0,
+        "packet_loss_avg": 0.018,
+        "packet_loss_burst_ms": 100.0,
     },
     "whisper_low_snr": {
         "target_dbfs": -28.0,
@@ -1069,10 +1071,13 @@ def clipping_distortion(
     drive_db: float | None = None,
     mode: str = "hard",
     seed: int = 0,
-) -> np.ndarray:
+    return_telemetry: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
     """Simulate microphone saturation clipping (``hard`` or ``soft``) deterministically.
 
     Accepts ``threshold`` in ``(0.0, 1.0]`` and optional ``drive_db`` overdrive gain in dB.
+    When ``return_telemetry=True``, returns ``(clipped_pcm, telemetry_dict)`` recording
+    ``pre_rescale_clip_fraction``, ``pre_rescale_clipped_samples``, and pre/post peaks.
     """
     _ = seed
     if not np.isfinite(threshold) or float(threshold) <= 0.0 or float(threshold) > 1.0:
@@ -1084,12 +1089,32 @@ def clipping_distortion(
 
     samples = _require_finite_pcm(pcm, where="clipping_distortion")
     if samples.size == 0:
-        return np.zeros(0, dtype=np.float32)
+        empty = np.zeros(0, dtype=np.float32)
+        if return_telemetry:
+            return empty, {
+                "mode": mode,
+                "threshold": float(threshold),
+                "pre_rescale_clip_fraction": 0.0,
+                "pre_rescale_clipped_samples": 0,
+                "pre_rescale_peak": 0.0,
+                "post_rescale_peak": 0.0,
+            }
+        return empty
 
     thr = float(threshold)
     peak = float(np.max(np.abs(samples)))
     if peak <= 1e-12:
-        return samples.astype(np.float32, copy=False)
+        out_zero = samples.astype(np.float32, copy=False)
+        if return_telemetry:
+            return out_zero, {
+                "mode": mode,
+                "threshold": thr,
+                "pre_rescale_clip_fraction": 0.0,
+                "pre_rescale_clipped_samples": 0,
+                "pre_rescale_peak": 0.0,
+                "post_rescale_peak": 0.0,
+            }
+        return out_zero
 
     # Drive waveform into saturation above ``thr`` even for quiet normalized clips so
     # clipping distortion is always audibly and measurably applied.
@@ -1098,6 +1123,9 @@ def clipping_distortion(
         drive_gain = 10.0 ** (float(np.clip(float(drive_db), 0.0, 40.0)) / 20.0)
         drive = max(drive, (thr * drive_gain) / peak)
     driven = samples * drive
+    pre_rescale_peak = float(np.max(np.abs(driven)))
+    pre_rescale_clipped_samples = int(np.sum(np.abs(driven) >= thr))
+    pre_rescale_clip_fraction = float(pre_rescale_clipped_samples) / float(samples.size)
     if mode == "soft":
         saturated = thr * np.tanh(driven / thr)
     else:
@@ -1107,7 +1135,18 @@ def clipping_distortion(
     target_peak = min(0.92, max(peak, thr * 0.9))
     if out_peak > 1e-12:
         saturated = saturated * (target_peak / out_peak)
-    return np.clip(saturated, -1.0, 1.0).astype(np.float32, copy=False)
+    out = np.clip(saturated, -1.0, 1.0).astype(np.float32, copy=False)
+    if return_telemetry:
+        return out, {
+            "mode": mode,
+            "threshold": thr,
+            "drive": round(float(drive), 4),
+            "pre_rescale_clip_fraction": round(pre_rescale_clip_fraction, 6),
+            "pre_rescale_clipped_samples": pre_rescale_clipped_samples,
+            "pre_rescale_peak": round(pre_rescale_peak, 6),
+            "post_rescale_peak": round(float(np.max(np.abs(out))), 6),
+        }
+    return out
 
 
 def packet_loss_jitter(
@@ -1118,15 +1157,30 @@ def packet_loss_jitter(
     rate: float | None = None,
     burst_ms: float = 120.0,
     seed: int = 0,
-) -> np.ndarray:
-    """Inject deterministic VoIP burst packet-loss dropout frames (Gilbert-Elliott model)."""
+    return_telemetry: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
+    """Inject deterministic VoIP burst packet-loss dropout frames (Gilbert-Elliott model).
+
+    When ``return_telemetry=True``, returns ``(out_pcm, telemetry_dict)`` including
+    ``requested_loss_rate``, ``realised_loss_rate``, ``dropped_frames``, and ``total_frames``.
+    """
     sample_rate = _require_positive_sr(sr, where="packet_loss_jitter")
     eff_rate = float(loss_rate if loss_rate is not None else (rate if rate is not None else 0.05))
     if not np.isfinite(eff_rate) or eff_rate < 0.0 or eff_rate > 0.5:
         raise ValueError(f"packet_loss_jitter requires loss_rate in [0.0, 0.5]; got {eff_rate!r}")
     samples = _require_finite_pcm(pcm, where="packet_loss_jitter")
     if samples.size == 0 or eff_rate == 0.0:
-        return np.clip(samples, -1.0, 1.0).astype(np.float32, copy=False)
+        out_empty = np.clip(samples, -1.0, 1.0).astype(np.float32, copy=False)
+        if return_telemetry:
+            return out_empty, {
+                "requested_loss_rate": eff_rate,
+                "realised_loss_rate": 0.0,
+                "dropped_frames": 0,
+                "total_frames": 0,
+                "burst_ms": float(burst_ms),
+                "plc": True,
+            }
+        return out_empty
 
     out, rec = _codec.gilbert_elliott_loss(
         samples.astype(np.float32, copy=True),
@@ -1136,8 +1190,11 @@ def packet_loss_jitter(
         seed=int(seed),
         plc=True,
     )
-    # Guarantee at least one realistic 20-60ms VoIP dropout frame on short clips when rate > 0.
+    frame_samples = max(1, int(round(sample_rate * 0.020)))
+    total_frames = int((rec or {}).get("total_frames", max(1, int(math.ceil(samples.size / float(frame_samples))))))
     dropped = int((rec or {}).get("dropped_frames", 0))
+    forced_dropout = False
+    # Guarantee at least one realistic 20-60ms VoIP dropout frame on short clips when rate > 0.
     if dropped == 0 and samples.size >= int(sample_rate * 0.08):
         rng = np.random.default_rng(int(seed) ^ 0x51A7)
         drop_len = max(
@@ -1155,7 +1212,22 @@ def packet_loss_jitter(
             consecutive_loss=2,
         )
         out[start : start + drop_len] = concealed.astype(np.float32, copy=False)
-    return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
+        dropped = max(1, int(round(drop_len / float(frame_samples))))
+        forced_dropout = True
+
+    clipped_out = np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
+    realised_rate = min(1.0, float(dropped) / float(max(1, total_frames)))
+    if return_telemetry:
+        return clipped_out, {
+            "requested_loss_rate": round(eff_rate, 6),
+            "realised_loss_rate": round(realised_rate, 6),
+            "dropped_frames": dropped,
+            "total_frames": total_frames,
+            "burst_ms": float(burst_ms),
+            "plc": True,
+            "forced_short_clip_dropout": forced_dropout,
+        }
+    return clipped_out
 
 
 def fast_speech_rate(
@@ -1627,7 +1699,15 @@ def apply_synth_acoustic_chain(
         )
 
     # 3. Room RIR (shoebox ISM) or multi-tap reverb blend
-    rir_preset = cfg.get("rir_preset")
+    # If caller explicitly overrode reverb_decay > 0 without overriding rir_preset, honor reverb_blend;
+    # otherwise prefer physical shoebox Room RIR over comb-filtered tap delay.
+    explicit_reverb_override = bool(
+        overrides is not None
+        and overrides.get("reverb_decay") is not None
+        and float(overrides["reverb_decay"]) > 0.0
+        and overrides.get("rir_preset") is None
+    )
+    rir_preset = None if explicit_reverb_override else cfg.get("rir_preset")
     if rir_preset is not None and str(rir_preset).strip():
         preset_name = str(rir_preset).strip().lower()
         out = apply_room_rir(out, preset=preset_name, sample_rate=cur_sr, seed=seed + 37)
@@ -1785,20 +1865,54 @@ def apply_synth_acoustic_chain(
         use_plc = bool(cfg.get("plc", True))
         loss_rec: dict[str, Any] | None = None
         if loss_avg > 0.0:
-            out, loss_rec = _codec.gilbert_elliott_loss(
-                out,
-                loss_avg=loss_avg,
-                burst_ms=burst_ms,
-                sample_rate=cur_sr,
-                seed=seed + 89,
-                plc=use_plc,
-            )
+            # Cap realised PLC loss at <= 3% for quiet-line scenarios (loss_avg <= 0.03)
+            # so Gilbert-Elliott burst variance on short clips never causes 6-7% warble.
+            quiet_line_cap = 0.03 if loss_avg <= 0.03 else 1.0
+            best_out = out
+            best_rec: dict[str, Any] | None = None
+            for retry_idx in range(8):
+                cand_out, cand_rec = _codec.gilbert_elliott_loss(
+                    out,
+                    loss_avg=loss_avg,
+                    burst_ms=burst_ms,
+                    sample_rate=cur_sr,
+                    seed=seed + 89 + retry_idx * 131,
+                    plc=use_plc,
+                )
+                cand_rate = float((cand_rec or {}).get("loss_rate", 0.0))
+                if best_rec is None or cand_rate < float(best_rec.get("loss_rate", 1.0)):
+                    best_out = cand_out
+                    best_rec = cand_rec
+                if cand_rate <= quiet_line_cap:
+                    break
+            if (
+                best_rec is not None
+                and quiet_line_cap < 1.0
+                and float(best_rec.get("loss_rate", 0.0)) > quiet_line_cap
+            ):
+                # Deterministic fallback: low-burst retry keeping realised loss <= 3%
+                cand_out, cand_rec = _codec.gilbert_elliott_loss(
+                    out,
+                    loss_avg=min(loss_avg, 0.008),
+                    burst_ms=min(burst_ms, 40.0),
+                    sample_rate=cur_sr,
+                    seed=seed + 1999,
+                    plc=use_plc,
+                )
+                if float((cand_rec or {}).get("loss_rate", 1.0)) <= float(best_rec.get("loss_rate", 1.0)):
+                    best_out, best_rec = cand_out, cand_rec
+            out, loss_rec = best_out, best_rec
         stages.append(
             {
                 "stage": "telephony_codec",
                 "codec": codec_name,
                 "codec_sr": cur_sr,
                 "packet_loss": loss_rec,
+                "realised_loss_rate": (
+                    round(float(loss_rec.get("loss_rate", 0.0)), 6)
+                    if isinstance(loss_rec, Mapping)
+                    else 0.0
+                ),
                 "plc": use_plc,
                 "seed": int(seed + 89),
             }

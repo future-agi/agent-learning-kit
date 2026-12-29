@@ -219,12 +219,24 @@ def select_script_gated_voice(
     seed: int = 0,
 ) -> tuple[str, str]:
     """Select ``(voice_id, effective_lang)`` gated by ``text`` script."""
-    eff_lang = resolve_script_gated_lang(text, lang)
+    raw_low = str(lang or "en").strip().lower().replace("_", "-")
+    if getattr(backend, "name", "") == "cartesia":
+        if raw_low in ("hinglish", "hi", "hi-in", "hindi"):
+            eff_lang = "hi"
+        elif raw_low in ("en-in", "indian-english", "indian english"):
+            eff_lang = "en-IN"
+        else:
+            eff_lang = resolve_script_gated_lang(text, lang)
+    else:
+        eff_lang = resolve_script_gated_lang(text, lang)
     voice_id = backend.select_voice(lang=eff_lang, split=split, seed=seed)
     return voice_id, eff_lang
 
 
 def _normalize_iso2(lang: str) -> str:
+    low = str(lang or "en").strip().lower().replace("_", "-")
+    if low in ("hinglish", "hindi", "hi", "hi-in"):
+        return "hi"
     bcp = _normalize_bcp47(lang)
     return bcp.split("-", 1)[0].lower()
 
@@ -609,6 +621,17 @@ class VertexTtsBackend(_BaseCloudTtsBackend):
         eff_lang = resolve_script_gated_lang(text, lang)
         return self.select_voice(lang=eff_lang, split=split, seed=seed)
 
+    def synthesis_metadata(self, voice: str, lang: str = "en") -> dict[str, Any]:
+        voice_parts = str(voice or "").split("-")
+        eff_lang = f"{voice_parts[0]}-{voice_parts[1]}" if len(voice_parts) >= 2 else _normalize_bcp47(lang)
+        model_id = "chirp3-hd" if "Chirp3-HD" in str(voice) else ("neural2" if "Neural2" in str(voice) else "standard")
+        return {
+            "tts_backend": self.name,
+            "voice_id": str(voice or "").strip(),
+            "model_id": model_id,
+            "language": eff_lang,
+        }
+
     def _synthesize_uncached(
         self,
         text: str,
@@ -808,28 +831,89 @@ class GeminiTtsBackend(_BaseCloudTtsBackend):
 # 3. Cartesia Sonic TTS API
 # ---------------------------------------------------------------------------
 
+# Curated natural Cartesia Sonic-3 simulator voice UUIDs verified from
+# ``fi/alk/harness/simulator_voice.py`` and ``voices_by_language_and_gender.json``.
+# Interleaved (female, male) so both ``train`` and ``test`` splits have distinct
+# female & male speakers for multi-speaker dialogues with zero cross-bucket overlap.
 _CARTESIA_VOICES_BY_LANG: dict[str, tuple[str, ...]] = {
     "en": (
-        "a0e99841-438c-4a64-b679-ae501e7d6091",
-        "79a125e8-cd45-4c13-8a67-188112f4dd22",
-        "694f9389-aac1-45b6-b726-9d9369183238",
-        "b7d50908-b17c-442d-ad8d-810c63997ed9",
-        "c2ac25f9-ecc4-4f56-9095-651354df60c0",
-        "41534e16-2966-4c6b-9670-111411def906",
-        "87748186-23bb-4158-a1eb-332911b0b708",
-        "95856005-0332-41b0-935f-352e296aa0df",
+        # Train (6: 3F, 3M)
+        "f786b574-daa5-4673-aa0c-cbe3e8534c02",  # F - CARTESIA_DEFAULT_VOICE (young)
+        "630ed21c-2c5c-41cf-9d82-10a7fd668370",  # M - simulator default male (young)
+        "6ccbfb76-1fc6-48f7-b71d-91ac6298247b",  # F - expressive English
+        "c961b81c-a935-4c17-bfb3-ba2239de8c2f",  # M - expressive English
+        "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc",  # F - young English
+        "87286a8d-7ea7-4235-a41a-dd9fa6630feb",  # M - young English
+        # Test (2: 1F, 1M)
+        "e8e5fffb-252c-436d-b842-8879b84445b6",  # F - young English
+        "5ee9feff-1265-424a-9d7f-8e4d431a12c7",  # M - young English
+    ),
+    "en-in": (
+        # Train (6: 3F, 3M) - Indian English & bilingual Indian voices (zero overlap with "hi")
+        "3b554273-4299-48b9-9aaf-eefd438e3941",  # F - Indian English young (simulator_voice:962)
+        "39d518b7-fd0b-4676-9b8b-29d64ff31e12",  # M - Indian English (simulator_voice:960)
+        "f8f5f1b2-f02d-4d8e-a40d-fd850a487b3d",  # F - Indian English mature (simulator_voice:961)
+        "bdab08ad-4137-4548-b9db-6142854c7525",  # M - Indian catalog
+        "bec003e2-3cb3-429c-8468-206a393c67ad",  # F - Indian catalog
+        "393dd459-f8d8-4c3e-a86b-ec43a1113d0b",  # M - Indian catalog
+        # Test (2: 1F, 1M)
+        "f91ab3e6-5071-4e15-b016-cde6f2bcd222",  # F - Indian catalog
+        "209d9a43-03eb-40d8-a7b7-51a6d54c052f",  # F - Indian catalog
     ),
     "hi": (
-        "3b554273-4299-48b9-9aaf-eefd438e3941",
-        "28ca2041-5dda-42df-8123-f58ea9c3da00",
-        "bec003e2-3cb3-429c-8468-206a393c67ad",
-        "faf0731e-dfb9-4cfc-8119-259a79b27e12",
+        # Train (6: 3F, 3M) - Hindi / Hinglish simulator voices (simulator_voice:885-888 + catalog)
+        "faf0731e-dfb9-4cfc-8119-259a79b27e12",  # F - Hindi young (simulator_voice:887)
+        "791d5162-d5eb-40f0-8189-f19db44611d8",  # M - Hindi young (simulator_voice:888)
+        "56e35e2d-6eb6-4226-ab8b-9776515a7094",  # F - Hindi mature (simulator_voice:885)
+        "fd2ada67-c2d9-4afe-b474-6386b87d8fc3",  # M - Hindi catalog
+        "95d51f79-c397-46f9-b49a-23763d3eaa2d",  # F - Hindi catalog
+        "be79f378-47fe-4f9c-b92b-f02cefa62ccf",  # M - Hindi catalog
+        # Test (2: 1F, 1M)
+        "28ca2041-5dda-42df-8123-f58ea9c3da00",  # F - Hindi catalog
+        "9b953e7b-86a8-42f0-b625-1434fb15392b",  # M - Hindi catalog
     ),
 }
 
+CARTESIA_NATURAL_SPEED_RANGE: tuple[float, float] = (0.92, 1.10)
+_CARTESIA_SAFE_EMOTIONS: frozenset[str] = frozenset(
+    {
+        "neutral",
+        "calm",
+        "content",
+        "confident",
+        "enthusiastic",
+        "curious",
+        "sympathetic",
+        "frustrated",
+        "anxious",
+        "serious",
+    }
+)
+
+
+def _cartesia_language_code(lang: str) -> str:
+    """Map locale/alias to Cartesia API language code (matching ``simulator_voice.py:676``)."""
+    low = str(lang or "en").strip().lower().replace("_", "-")
+    if low in ("hinglish", "hindi", "hi", "hi-in"):
+        return "hi"
+    if low in ("en-in", "indian-english", "indian english"):
+        return "en"
+    return _normalize_iso2(low)
+
+
+def _cartesia_voice_bucket(lang: str) -> str:
+    """Select curated Cartesia voice bucket preserving Indian-English vs Hindi/Hinglish."""
+    low = str(lang or "en").strip().lower().replace("_", "-")
+    if low in ("hinglish", "hindi", "hi", "hi-in"):
+        return "hi"
+    if low in ("en-in", "indian-english", "indian english"):
+        return "en-in"
+    iso2 = _normalize_iso2(low)
+    return iso2 if iso2 in _CARTESIA_VOICES_BY_LANG else "en"
+
 
 class CartesiaTtsBackend(_BaseCloudTtsBackend):
-    """Cartesia Sonic API backend requesting raw 24 kHz ``pcm_f32le`` audio bytes."""
+    """Cartesia Sonic-3 API backend requesting raw 24 kHz ``pcm_f32le`` audio bytes."""
 
     name = "cartesia"
     license_spdx = "LicenseRef-Cartesia-API"
@@ -839,32 +923,79 @@ class CartesiaTtsBackend(_BaseCloudTtsBackend):
         self,
         *,
         api_key: str | None = None,
-        model_id: str = "sonic-2",
+        model_id: str | None = None,
         api_version: str = "2025-04-16",
         endpoint: str = "https://api.cartesia.ai/tts/bytes",
         sample_rate: int = CLOUD_TTS_SAMPLE_RATE,
+        speed: float | None = 1.0,
+        volume: float | None = None,
+        emotion: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self._explicit_api_key = api_key
-        self.model_id = model_id
+        self.model_id = (
+            str(model_id).strip()
+            if model_id and str(model_id).strip()
+            else (os.environ.get("CARTESIA_TTS_MODEL", "").strip() or "sonic-3")
+        )
         self.api_version = api_version
         self.endpoint = endpoint
         self.sample_rate = int(sample_rate)
+        if speed is not None:
+            lo_spd, hi_spd = CARTESIA_NATURAL_SPEED_RANGE
+            self.speed: float | None = round(float(np.clip(float(speed), lo_spd, hi_spd)), 3)
+        else:
+            self.speed = None
+        if volume is not None:
+            self.volume: float | None = round(float(np.clip(float(volume), 0.5, 2.0)), 3)
+        else:
+            self.volume = None
+        cleaned_emotion = str(emotion or "").strip().lower()
+        self.emotion: str | None = cleaned_emotion if cleaned_emotion in _CARTESIA_SAFE_EMOTIONS else None
+        self.last_synthesis_metadata: dict[str, Any] = {}
 
     def _resolve_api_key(self) -> str | None:
         if self._explicit_api_key:
             return self._explicit_api_key.strip()
-        val = os.environ.get("CARTESIA_API_KEY", "").strip()
-        return val or None
+        for var in ("CARTESIA_API_KEY", "SIMULATOR_CARTESIA_API_KEY"):
+            val = os.environ.get(var, "").strip()
+            if val:
+                return val
+        return None
 
     def is_available(self) -> bool:
         return self._resolve_api_key() is not None
 
     def voices(self, lang: str = "en", split: str = "train") -> list[str]:
-        iso2 = _normalize_iso2(lang)
-        roster = _CARTESIA_VOICES_BY_LANG.get(iso2) or _CARTESIA_VOICES_BY_LANG["en"]
+        bucket = _cartesia_voice_bucket(lang)
+        roster = _CARTESIA_VOICES_BY_LANG.get(bucket) or _CARTESIA_VOICES_BY_LANG["en"]
         return partition_voices(roster, split)
+
+    def synthesis_metadata(self, voice: str, lang: str = "en") -> dict[str, Any]:
+        eff_lang = _cartesia_language_code(lang)
+        meta: dict[str, Any] = {
+            "tts_backend": self.name,
+            "voice_id": str(voice or "").strip(),
+            "model_id": self.model_id,
+            "language": eff_lang,
+        }
+        if self.speed is not None:
+            meta["speed"] = self.speed
+        if self.emotion is not None:
+            meta["emotion"] = self.emotion
+        return meta
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str,
+        *,
+        lang: str = "en",
+        seed: int = 0,
+    ) -> tuple[np.ndarray, int]:
+        self.last_synthesis_metadata = self.synthesis_metadata(voice, lang)
+        return super().synthesize(text, voice, lang=lang, seed=seed)
 
     def _synthesize_uncached(
         self,
@@ -878,24 +1009,34 @@ class CartesiaTtsBackend(_BaseCloudTtsBackend):
         api_key = self._resolve_api_key()
         if not api_key:
             raise TtsUnavailableError(
-                "Cartesia TTS credentials not configured. Set CARTESIA_API_KEY."
+                "Cartesia TTS credentials not configured. Set CARTESIA_API_KEY or SIMULATOR_CARTESIA_API_KEY."
             )
-        iso2 = _normalize_iso2(lang)
+        eff_lang = _cartesia_language_code(lang)
         headers = {
             "X-API-Key": api_key,
             "Cartesia-Version": self.api_version,
         }
-        payload = {
+        payload: dict[str, Any] = {
             "model_id": self.model_id,
             "transcript": text,
             "voice": {"mode": "id", "id": voice},
-            "language": iso2,
+            "language": eff_lang,
             "output_format": {
                 "container": "raw",
                 "encoding": "pcm_f32le",
                 "sample_rate": self.sample_rate,
             },
         }
+        gen_cfg: dict[str, Any] = {}
+        if self.speed is not None:
+            gen_cfg["speed"] = self.speed
+        if self.volume is not None:
+            gen_cfg["volume"] = self.volume
+        if self.emotion is not None:
+            gen_cfg["emotion"] = self.emotion
+        if gen_cfg:
+            payload["generation_config"] = gen_cfg
+        self.last_synthesis_metadata = self.synthesis_metadata(voice, lang)
         resp = self._send_json(self.endpoint, headers=headers, payload=payload)
         return _decode_pcm_f32_or_wav(resp.body, default_sr=self.sample_rate)
 

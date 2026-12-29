@@ -15,7 +15,7 @@ import html as html_lib
 import io
 import random
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -34,9 +34,20 @@ from ..materialize import compose_framed_prompt
 from ..spec import SynthSpec
 
 ScreenType = Literal["dashboard", "settings", "checkout", "orders"]
-SaasSkin = Literal["cloud_console", "payments_dashboard", "issue_tracker", "crm", "metrics"]
+SaasSkin = Literal[
+    "cloud_console",
+    "payments_dashboard",
+    "issue_tracker",
+    "crm",
+    "metrics",
+    "admin_console",
+    "billing",
+    "settings",
+    "checkout",
+    "analytics",
+]
 UITaskKind = Literal["fields", "layout", "mcq", "grounding", "table_qa"]
-UIViewportPreset = Literal["default", "desktop_1440", "mobile_375"]
+UIViewportPreset = Literal["default", "desktop", "desktop_1440", "mobile", "mobile_375"]
 
 SCREEN_TYPES: tuple[ScreenType, ...] = ("dashboard", "settings", "checkout", "orders")
 SAAS_SKINS: tuple[SaasSkin, ...] = (
@@ -45,14 +56,33 @@ SAAS_SKINS: tuple[SaasSkin, ...] = (
     "issue_tracker",
     "crm",
     "metrics",
+    "admin_console",
+    "billing",
+    "settings",
+    "checkout",
+    "analytics",
 )
 UI_TASK_TYPES: tuple[UITaskKind, ...] = ("fields", "layout", "mcq")
 ALL_UI_TASK_TYPES: tuple[UITaskKind, ...] = ("fields", "layout", "mcq", "grounding", "table_qa")
 UI_VIEWPORT_PRESETS: dict[str, tuple[int, int]] = {
     "default": (1280, 840),
+    "desktop": (1440, 900),
     "desktop_1440": (1440, 900),
+    "mobile": (375, 812),
     "mobile_375": (375, 812),
 }
+
+
+def normalize_viewport_preset(raw: str | None, *, default: UIViewportPreset = "desktop_1440") -> UIViewportPreset:
+    """Normalize viewport preset aliases (e.g. ``desktop`` -> ``desktop_1440``, ``mobile`` -> ``mobile_375``)."""
+    val = str(raw or "").strip().lower()
+    if val in ("desktop", "desktop_1440", "1440x900"):
+        return "desktop_1440"
+    if val in ("mobile", "mobile_375", "375x812"):
+        return "mobile_375"
+    if val == "default":
+        return "default"
+    return default
 
 TRAIN_UI_THEMES: tuple[str, ...] = ("saas_light", "warm_studio")
 TEST_UI_THEMES: tuple[str, ...] = ("midnight_console", "editorial_split")
@@ -264,6 +294,9 @@ class UIScreenSpec:
     viewport_preset: UIViewportPreset = "default"
     overlays: tuple[str, ...] = ()
     table_cells: tuple[dict[str, Any], ...] = ()
+    target_label: str | None = None
+    target_controls: tuple[dict[str, Any], ...] = ()
+    disabled_lookalike: bool = False
 
 
 @dataclass(frozen=True)
@@ -993,7 +1026,148 @@ _SAAS_SKIN_PROFILES: dict[SaasSkin, _SaasSkinProfile] = {
         toast_text="Canary latency returned below 85ms p99 threshold.",
         accent_override="#c2410c",
     ),
+    "admin_console": _SaasSkinProfile(
+        skin="admin_console",
+        product_name="Aegis Admin Console",
+        page_title="Audit Logs & Access Governance",
+        subtitle="Org: acme-enterprise • RBAC Strict Mode",
+        nav_items=("Audit Logs", "Users & Roles", "API Keys", "Security", "SSO"),
+        active_nav="Audit Logs",
+        filter_chips=("All Events", "Export Jobs", "Key Rotations", "Role Changes"),
+        table_columns=("Event ID", "Actor", "Items", "Age (m)", "Status"),
+        row_names=("evt_9041", "evt_9042", "evt_9043", "evt_9044"),
+        actions=(
+            UIActionSpec("btn_export_logs", "Export Audit Log", "export signed audit archive", "primary"),
+            UIActionSpec("btn_rotate_keys", "Rotate API Keys", "cycle workspace signing keys", "secondary"),
+            UIActionSpec("btn_revoke_sessions", "Revoke Sessions", "invalidate active sessions", "secondary", disabled=True),
+            UIActionSpec("btn_delete_org", "Delete Workspace", "permanently remove tenant", "danger", aria_disabled=True),
+            UIActionSpec("btn_manage_roles", "Manage Roles", "configure RBAC permission matrix", "secondary"),
+        ),
+        tooltip_text="Signed audit exports require step-up authorization before download",
+        modal_title="Export Audit Logs",
+        modal_body="Confirm generation of a SHA-256 signed CSV audit bundle for the last 90 days.",
+        toast_text="API key sk_live_84a1 revoked across all production clusters.",
+        accent_override="#1d4ed8",
+    ),
+    "billing": _SaasSkinProfile(
+        skin="billing",
+        product_name="Ledger Billing Center",
+        page_title="Billing & Subscription Settings",
+        subtitle="Plan: Enterprise Annual • Auto-pay Enabled",
+        nav_items=("Overview", "Invoices", "Payment Methods", "Tax IDs", "Limits"),
+        active_nav="Overview",
+        filter_chips=("Current Cycle", "Paid", "Pending", "Credits"),
+        table_columns=("Invoice", "Cycle", "Seats", "Amount ($)", "Status"),
+        row_names=("INV-2026-081", "INV-2026-082", "INV-2026-083", "INV-2026-084"),
+        actions=(
+            UIActionSpec("btn_save_billing", "Save Billing Settings", "persist updated billing profile", "primary"),
+            UIActionSpec("btn_update_card", "Update Card", "edit default payment instrument", "secondary"),
+            UIActionSpec("btn_downgrade_plan", "Downgrade Plan", "switch to lower tier", "secondary", disabled=True),
+            UIActionSpec("btn_cancel_sub", "Cancel Subscription", "terminate recurring billing", "danger", aria_disabled=True),
+            UIActionSpec("btn_download_pdf", "Download Invoice", "export latest VAT invoice PDF", "secondary"),
+        ),
+        tooltip_text="Billing contact changes propagate to upcoming renewal statements immediately",
+        modal_title="Confirm Plan Adjustment",
+        modal_body="Apply updated seat quota and prorated enterprise invoice terms.",
+        toast_text="Invoice INV-2026-084 settled via corporate ACH.",
+        accent_override="#047857",
+    ),
+    "settings": _SaasSkinProfile(
+        skin="settings",
+        product_name="Vantage Workspace",
+        page_title="Organization Security Settings",
+        subtitle="Policy: SOC2 Type II • Hardware MFA Enforced",
+        nav_items=("General", "Security", "Team Roles", "Webhooks", "Audit Trail"),
+        active_nav="Security",
+        filter_chips=("MFA Required", "SSO Active", "IP Allowlist", "Webhooks"),
+        table_columns=("Policy Key", "Scope", "TTL (d)", "Quorum", "State"),
+        row_names=("mfa_hardware_only", "session_idle_cap", "api_key_rotation", "webhook_signing"),
+        actions=(
+            UIActionSpec("btn_save_settings", "Save Changes", "commit organization policy updates", "primary"),
+            UIActionSpec("btn_invite_member", "Invite Member", "send workspace onboarding invite", "secondary"),
+            UIActionSpec("btn_reset_policy", "Reset Defaults", "revert organization policy defaults", "secondary", disabled=True),
+            UIActionSpec("btn_purge_audit", "Purge Audit Trail", "clear historical security logs", "danger", aria_disabled=True),
+            UIActionSpec("btn_test_webhook", "Test Webhook", "deliver signed verification ping", "secondary"),
+        ),
+        tooltip_text="Hardware security key enforcement applies to all workspace administrators",
+        modal_title="Confirm Security Policy Update",
+        modal_body="Enforcing strict MFA will require re-authentication on next session.",
+        toast_text="Workspace security policy saved successfully.",
+        accent_override="#2563eb",
+    ),
+    "checkout": _SaasSkinProfile(
+        skin="checkout",
+        product_name="Helios Enterprise Store",
+        page_title="Order Checkout & Authorization",
+        subtitle="Encrypted TLS 1.3 • PO #PO-2026-441",
+        nav_items=("Cart", "Billing", "Shipping", "Review", "Receipt"),
+        active_nav="Review",
+        filter_chips=("Annual Billing", "Tax Exempt", "Priority SLA", "PO Invoice"),
+        table_columns=("Line Item", "Tier", "Qty", "Subtotal ($)", "Status"),
+        row_names=("Enterprise Core", "Dedicated VPC", "Audit Retention", "24x7 Support"),
+        actions=(
+            UIActionSpec("btn_complete_order", "Complete Purchase", "authorize payment and issue license", "primary"),
+            UIActionSpec("btn_apply_promo", "Apply Promo", "validate enterprise discount code", "secondary"),
+            UIActionSpec("btn_switch_currency", "Switch Currency", "change settlement currency", "secondary", disabled=True),
+            UIActionSpec("btn_void_order", "Void Order", "discard pending checkout cart", "danger", aria_disabled=True),
+            UIActionSpec("btn_save_quote", "Save Quote", "download formal PDF order quote", "secondary"),
+        ),
+        tooltip_text="Annual commitments lock per-seat pricing for 12 billing cycles",
+        modal_title="Confirm Payment Authorization",
+        modal_body="Authorize corporate card ending in 4242 for immediate provisioning.",
+        toast_text="Enterprise promo code APPLIED — 15% annual discount active.",
+        accent_override="#7c3aed",
+    ),
+    "analytics": _SaasSkinProfile(
+        skin="analytics",
+        product_name="Sightline Analytics",
+        page_title="SLA Uptime & Funnel Analytics",
+        subtitle="Window: Last 30d • 99.96% Availability",
+        nav_items=("Overview", "Funnels", "Retention", "SLA Uptime", "Reports"),
+        active_nav="SLA Uptime",
+        filter_chips=("Prod-Global", "P95 < 120ms", "Enterprise Tier", "Live"),
+        table_columns=("Service", "Region", "Uptime (%)", "P95 (ms)", "State"),
+        row_names=("gateway-edge", "eval-runner", "ingest-api", "query-engine"),
+        actions=(
+            UIActionSpec("btn_export_report", "Export Report", "download analytics CSV report", "primary"),
+            UIActionSpec("btn_create_funnel", "Create Funnel", "define new conversion funnel", "secondary"),
+            UIActionSpec("btn_reset_baseline", "Reset Baseline", "clear historical SLA baseline", "secondary", disabled=True),
+            UIActionSpec("btn_delete_cohort", "Delete Cohort", "remove saved segment", "danger", aria_disabled=True),
+            UIActionSpec("btn_schedule_digest", "Schedule Digest", "configure weekly SLA summary", "secondary"),
+        ),
+        tooltip_text="SLA uptime aggregates synthetic health probes across 12 edge PoPs",
+        modal_title="Export Analytics Snapshot",
+        modal_body="Package current 30-day SLA and funnel metrics for executive review.",
+        toast_text="Warning: eu-west-1 latency spiked 18ms above rolling baseline.",
+        accent_override="#0891b2",
+    ),
 }
+
+_SAAS_SKIN_ALIASES: dict[str, SaasSkin] = {
+    "admin": "admin_console",
+    "audit_log": "admin_console",
+    "audit_logs": "admin_console",
+    "user_management": "admin_console",
+    "api_keys": "admin_console",
+    "rbac": "admin_console",
+    "billing_settings": "billing",
+    "org_settings": "settings",
+    "security_settings": "settings",
+    "sla_dashboard": "analytics",
+    "dashboard": "analytics",
+    "orders": "payments_dashboard",
+    "incident_triage": "issue_tracker",
+}
+
+
+def resolve_saas_skin(raw: str | None) -> SaasSkin | None:
+    """Resolve a canonical SaaS skin name or alias, returning None when unrecognized."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    norm = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    if norm in _SAAS_SKIN_PROFILES:
+        return norm  # type: ignore[return-value]
+    return _SAAS_SKIN_ALIASES.get(norm)
 
 
 def _saas_kit_css(
@@ -1109,8 +1283,8 @@ def _saas_kit_css(
     /* Real stacking overlays so document.elementFromPoint detects genuine occlusion! */
     dialog.ui-modal {{
       position: fixed;
-      left: {"18px" if is_mobile else "320px"};
-      top: {"220px" if is_mobile else "360px"};
+      left: {"18px" if is_mobile else "480px"};
+      top: {"220px" if is_mobile else "210px"};
       width: {"336px" if is_mobile else "460px"};
       margin: 0; padding: 18px 20px;
       border: 1px solid {theme.border}; border-radius: 10px;
@@ -1152,6 +1326,49 @@ def _saas_kit_css(
     """
 
 
+def _normalize_overlays(overlays: Sequence[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in overlays:
+        val = str(raw or "").strip().lower()
+        if not val:
+            continue
+        if val in ("dialog", "modal_dialog", "auth_modal", "confirm_modal"):
+            val = "modal"
+        elif val in ("toast_banner", "notification", "snackbar"):
+            val = "toast"
+        elif val in ("menu", "dropdown_menu", "nav_dropdown"):
+            val = "dropdown"
+        if val not in out:
+            out.append(val)
+    return tuple(out)
+
+
+def _normalize_target_controls(
+    raw_controls: Sequence[str | Mapping[str, Any]] | None,
+) -> tuple[dict[str, Any], ...]:
+    if not raw_controls or isinstance(raw_controls, (str, bytes)):
+        return ()
+    out: list[dict[str, Any]] = []
+    for item in raw_controls:
+        if isinstance(item, str):
+            lbl = item.strip()
+            if lbl:
+                out.append({"label": lbl, "disabled": False, "aria_disabled": False})
+        elif isinstance(item, Mapping):
+            lbl = str(item.get("label") or item.get("text") or item.get("name") or "").strip()
+            if lbl:
+                out.append(
+                    {
+                        "label": lbl,
+                        "role": str(item.get("role") or "").strip().lower() or None,
+                        "disabled": bool(item.get("disabled", False)),
+                        "aria_disabled": bool(item.get("aria_disabled", False)),
+                        "style": str(item.get("style") or "primary").strip().lower(),
+                    }
+                )
+    return tuple(out)
+
+
 def build_saas_screen_spec(
     *,
     skin: SaasSkin,
@@ -1159,17 +1376,40 @@ def build_saas_screen_spec(
     split: str = "train",
     viewport_preset: UIViewportPreset = "desktop_1440",
     overlays: Sequence[str] = (),
+    disabled_lookalike: bool = False,
+    target_label: str | None = None,
+    target_controls: Sequence[str | Mapping[str, Any]] = (),
+    modal_title: str | None = None,
+    modal_body: str | None = None,
+    toast_text: str | None = None,
+    dropdown_options: Sequence[str] | None = None,
 ) -> UIScreenSpec:
-    """Build a realistic 1440x900 desktop or 375x812 mobile SaaS UI screen with real overlays."""
-    if skin not in _SAAS_SKIN_PROFILES:
+    """Build a realistic 1440x900 desktop or 375x812 mobile SaaS UI screen with real overlays.
+
+    Supports custom ``target_label`` / ``target_controls``, ``overlays`` (``modal``/``dialog``,
+    ``toast``, ``dropdown``), and ``disabled_lookalike=True`` so named interactive targets render
+    in the real DOM with unique ``data-gt-id`` and verified ``elementFromPoint`` clickability.
+    """
+    resolved_skin = resolve_saas_skin(skin)
+    if resolved_skin is None or resolved_skin not in _SAAS_SKIN_PROFILES:
         raise ValueError(f"Unknown SaaS skin: {skin!r}; supported: {SAAS_SKINS}")
+    skin = resolved_skin
     rng = random.Random(int(seed))
     norm_split = str(split or "train").strip().lower() or "train"
     theme = select_ui_theme_for_split(norm_split, rng)
     profile = _SAAS_SKIN_PROFILES[skin]
-    vp_w, vp_h = UI_VIEWPORT_PRESETS.get(viewport_preset, (1440, 900))
-    is_mobile = viewport_preset == "mobile_375" or vp_w <= 520
-    norm_overlays = tuple(str(o).strip().lower() for o in overlays if str(o).strip())
+    norm_vp = normalize_viewport_preset(viewport_preset, default="desktop_1440")
+    vp_w, vp_h = UI_VIEWPORT_PRESETS.get(norm_vp, (1440, 900))
+    is_mobile = norm_vp == "mobile_375" or vp_w <= 520
+    norm_overlays = _normalize_overlays(overlays)
+    norm_controls = _normalize_target_controls(target_controls)
+
+    eff_target_label = str(target_label or "").strip() or None
+    if eff_target_label is None:
+        for ctrl in norm_controls:
+            if not ctrl["disabled"] and not ctrl["aria_disabled"]:
+                eff_target_label = str(ctrl["label"])
+                break
 
     m1 = round(rng.uniform(14_200.0, 198_400.0), 2)
     m2 = rng.randint(140, 4800)
@@ -1246,48 +1486,156 @@ def build_saas_screen_spec(
         for idx, item in enumerate(profile.nav_items)
     )
 
+    # Decide where eff_target_label renders so it is guaranteed enabled & unoccluded!
+    target_in_modal = False
+    target_in_dropdown = False
+    target_in_toast = False
+    eff_target_low = (eff_target_label or "").casefold()
+    explicit_target_role: str | None = None
+    for ctrl in norm_controls:
+        if eff_target_label and ctrl["label"].casefold() == eff_target_low and ctrl.get("role"):
+            explicit_target_role = str(ctrl["role"])
+            break
+
+    if eff_target_label:
+        if "modal" in norm_overlays and explicit_target_role in (None, "dialog_button", "modal_button", "button"):
+            target_in_modal = True
+        elif "dropdown" in norm_overlays and explicit_target_role in (None, "menu_item", "dropdown_item"):
+            target_in_dropdown = True
+        elif "toast" in norm_overlays and (
+            explicit_target_role == "toast_button"
+            or any(tok in eff_target_low for tok in ("dismiss", "undo", "toast"))
+        ):
+            target_in_toast = True
+
     # Place actions bar (with enabled, disabled, and aria-disabled controls)
-    actions = profile.actions
+    actions_list = list(profile.actions)
+    if eff_target_label and not (target_in_modal or target_in_dropdown or target_in_toast):
+        # Place custom target button in an unoccluded slot (last slot if dropdown covers left edge).
+        target_action = UIActionSpec(
+            "btn_custom_target",
+            eff_target_label,
+            f"trigger {eff_target_label}",
+            "primary",
+            disabled=False,
+            aria_disabled=False,
+        )
+        if "dropdown" in norm_overlays:
+            actions_list[-1] = target_action
+        else:
+            actions_list[0] = target_action
+
+    # Render any additional custom target_controls not yet placed
+    placed_labels = {a.label.casefold() for a in actions_list}
+    if eff_target_label:
+        placed_labels.add(eff_target_low)
+    extra_enabled_slots = [
+        i
+        for i, a in enumerate(actions_list)
+        if not a.disabled and not a.aria_disabled and a.key != "btn_custom_target"
+    ]
+    extra_disabled_slots = [i for i, a in enumerate(actions_list) if a.disabled or a.aria_disabled]
+    for c_idx, ctrl in enumerate(norm_controls):
+        lbl = str(ctrl["label"])
+        if lbl.casefold() in placed_labels:
+            continue
+        style_val = ctrl.get("style") if ctrl.get("style") in ("primary", "secondary", "danger") else "secondary"
+        if (ctrl["disabled"] or ctrl["aria_disabled"]) and extra_disabled_slots:
+            slot = extra_disabled_slots.pop(0)
+            actions_list[slot] = UIActionSpec(
+                f"btn_ctrl_disabled_{c_idx}",
+                lbl,
+                f"disabled control {lbl}",
+                style_val,  # type: ignore[arg-type]
+                disabled=bool(ctrl["disabled"]),
+                aria_disabled=bool(ctrl["aria_disabled"]),
+            )
+            placed_labels.add(lbl.casefold())
+        elif not ctrl["disabled"] and not ctrl["aria_disabled"] and extra_enabled_slots:
+            slot = extra_enabled_slots.pop(0)
+            actions_list[slot] = UIActionSpec(
+                f"btn_ctrl_enabled_{c_idx}",
+                lbl,
+                f"control {lbl}",
+                style_val,  # type: ignore[arg-type]
+                disabled=False,
+                aria_disabled=False,
+            )
+            placed_labels.add(lbl.casefold())
+
+    if disabled_lookalike:
+        # Ensure a visually identical primary-styled disabled look-alike button exists on the toolbar.
+        lookalike_lbl = eff_target_label or actions_list[0].label
+        for idx, act in enumerate(actions_list):
+            if act.disabled and not act.aria_disabled:
+                actions_list[idx] = UIActionSpec(
+                    "btn_disabled_lookalike",
+                    lookalike_lbl,
+                    f"disabled look-alike of {lookalike_lbl}",
+                    "primary",
+                    disabled=True,
+                    aria_disabled=False,
+                )
+                break
+
+    actions = tuple(actions_list)
     actions_bar_html = _render_actions_bar(actions)
 
     # Real stacking overlays (modal, dropdown, toast) positioned over controls!
     dropdown_html = ""
     if "dropdown" in norm_overlays:
+        dd_opts = (
+            [str(o).strip() for o in dropdown_options if str(o).strip()]
+            if dropdown_options
+            else ["Export as JSON", "Schedule Weekly Digest", "Copy Filter Query"]
+        )
+        if target_in_dropdown and eff_target_label:
+            dd_opts = [eff_target_label, *[o for o in dd_opts if o.casefold() != eff_target_low]][:4]
+        dd_items_html = "".join(
+            f'<button type="button" class="dropdown-item" role="menuitem" '
+            f'data-gt="dropdown_opt_{idx}" data-gt-id="dropdown_opt_{idx}" '
+            f'data-gt-role="menu_item">{_esc(opt)}</button>'
+            for idx, opt in enumerate(dd_opts)
+        )
         dropdown_html = (
             '<div class="dropdown-menu" role="menu" data-gt="dropdown_menu" '
-            'data-gt-id="dropdown_menu" data-gt-role="menu">'
-            '<button type="button" class="dropdown-item" role="menuitem" '
-            'data-gt="dropdown_opt_0" data-gt-id="dropdown_opt_0" data-gt-role="menu_item">Export as JSON</button>'
-            '<button type="button" class="dropdown-item" role="menuitem" '
-            'data-gt="dropdown_opt_1" data-gt-id="dropdown_opt_1" data-gt-role="menu_item">Schedule Weekly Digest</button>'
-            '<button type="button" class="dropdown-item" role="menuitem" '
-            'data-gt="dropdown_opt_2" data-gt-id="dropdown_opt_2" data-gt-role="menu_item">Copy Filter Query</button>'
-            "</div>"
+            f'data-gt-id="dropdown_menu" data-gt-role="menu">{dd_items_html}</div>'
         )
 
     toast_html = ""
     if "toast" in norm_overlays:
+        eff_toast_text = str(toast_text or profile.toast_text)
+        eff_toast_btn = eff_target_label if (target_in_toast and eff_target_label) else "Dismiss"
         toast_html = (
             '<div class="toast-banner" role="status" data-gt="toast_banner" '
             'data-gt-id="toast_banner" data-gt-role="toast">'
-            f'<span>{_esc(profile.toast_text)}</span>'
+            f'<span>{_esc(eff_toast_text)}</span>'
             '<button type="button" class="toast-dismiss" data-gt="toast_dismiss" '
-            'data-gt-id="toast_dismiss" data-gt-role="toast_button">Dismiss</button>'
+            f'data-gt-id="toast_dismiss" data-gt-role="toast_button">{_esc(eff_toast_btn)}</button>'
             "</div>"
         )
 
     modal_html = ""
     if "modal" in norm_overlays:
+        eff_modal_title = str(modal_title or profile.modal_title)
+        eff_modal_body = str(modal_body or profile.modal_body)
+        cancel_lbl = "Cancel"
+        confirm_lbl = "Confirm Action"
+        if target_in_modal and eff_target_label:
+            if any(tok in eff_target_low for tok in ("cancel", "dismiss", "close")):
+                cancel_lbl = eff_target_label
+            else:
+                confirm_lbl = eff_target_label
         modal_html = (
             '<dialog open class="ui-modal" data-gt="modal_dialog" '
             'data-gt-id="modal_dialog" data-gt-role="dialog">'
-            f'<h2 style="margin:0 0 8px 0;font-size:16px;">{_esc(profile.modal_title)}</h2>'
-            f'<p style="margin:0 0 14px 0;font-size:12px;color:{theme.muted};">{_esc(profile.modal_body)}</p>'
+            f'<h2 style="margin:0 0 8px 0;font-size:16px;">{_esc(eff_modal_title)}</h2>'
+            f'<p style="margin:0 0 14px 0;font-size:12px;color:{theme.muted};">{_esc(eff_modal_body)}</p>'
             '<div style="display:flex;gap:8px;justify-content:flex-end;">'
             '<button type="button" class="btn btn-secondary" data-gt="modal_cancel" '
-            'data-gt-id="modal_cancel" data-gt-role="dialog_button">Cancel</button>'
+            f'data-gt-id="modal_cancel" data-gt-role="dialog_button">{_esc(cancel_lbl)}</button>'
             '<button type="button" class="btn btn-primary" data-gt="modal_confirm" '
-            'data-gt-id="modal_confirm" data-gt-role="dialog_button">Confirm Action</button>'
+            f'data-gt-id="modal_confirm" data-gt-role="dialog_button">{_esc(confirm_lbl)}</button>'
             "</div>"
             "</dialog>"
         )
@@ -1373,9 +1721,12 @@ def build_saas_screen_spec(
         html=full_html,
         split=norm_split,
         skin=skin,
-        viewport_preset=viewport_preset,
+        viewport_preset=norm_vp,
         overlays=norm_overlays,
         table_cells=tuple(table_cells_list),
+        target_label=eff_target_label,
+        target_controls=norm_controls,
+        disabled_lookalike=bool(disabled_lookalike),
     )
 
 
@@ -1409,21 +1760,33 @@ def generate_ui_screen_spec(
 
     eff_skin = skin or extra.get("skin") or extra.get("saas_skin")
     if isinstance(eff_skin, str) and eff_skin.strip():
-        s_norm = eff_skin.strip().lower()
-        if s_norm not in SAAS_SKINS:
+        resolved = resolve_saas_skin(eff_skin)
+        if resolved is None:
             raise ValueError(f"Unknown SaaS skin: {eff_skin!r}; supported: {SAAS_SKINS}")
-        eff_vp: UIViewportPreset = (
-            viewport_preset
-            or extra.get("viewport_preset")  # type: ignore[assignment]
-            or "desktop_1440"
-        )
+        raw_vp = viewport_preset or extra.get("viewport_preset") or extra.get("viewport")
+        eff_vp = normalize_viewport_preset(str(raw_vp) if raw_vp else None, default="desktop_1440")
         eff_overlays = overlays if overlays is not None else (extra.get("overlays") or ())
+        if isinstance(eff_overlays, str):
+            eff_overlays = (eff_overlays,)
         return build_saas_screen_spec(
-            skin=s_norm,  # type: ignore[arg-type]
+            skin=resolved,
             seed=int(seed),
             split=split,
             viewport_preset=eff_vp,
             overlays=eff_overlays,
+            disabled_lookalike=bool(
+                extra.get("disabled_lookalike") or extra.get("disabled_lookalikes")
+            ),
+            target_label=(
+                str(extra["target_label"]).strip()
+                if extra.get("target_label") is not None
+                else None
+            ),
+            target_controls=extra.get("target_controls") or (),
+            modal_title=extra.get("modal_title"),
+            modal_body=extra.get("modal_body"),
+            toast_text=extra.get("toast_text"),
+            dropdown_options=extra.get("dropdown_options"),
         )
 
     if screen_type is not None:
@@ -1522,13 +1885,14 @@ def validate_ui_readback_and_extract_boxes(
         rw = float(rect["width"])
         rh = float(rect["height"])
 
+        is_mobile_vp = screen.viewport_preset in ("mobile_375", "mobile") or vp_w <= 520
         if not el.get("visible", False):
             # Sidebar nav items are intentionally display:none on 375px mobile layouts.
-            if screen.viewport_preset == "mobile_375" and role in ("navigation", "nav_item"):
+            if is_mobile_vp and role in ("navigation", "nav_item"):
                 continue
             return False, f"hidden_gt:{key}", png_w, png_h, readback, []
         if el.get("overflow", False):
-            if not (screen.viewport_preset == "mobile_375" and role in ("input", "table")):
+            if not (is_mobile_vp and role in ("input", "table")):
                 return False, f"element_overflow:{key}", png_w, png_h, readback, []
         if rw <= 0.0 or rh <= 0.0:
             return False, f"empty_rect:{key}", png_w, png_h, readback, []
@@ -1926,9 +2290,9 @@ def extract_ui_grounding_targets(
         interactive.append(entry)
         if is_occluded:
             occluded_list.append(entry)
-        elif is_disabled or is_aria_disabled:
+        if is_disabled or is_aria_disabled:
             disabled_list.append(entry)
-        elif is_clickable:
+        elif not is_occluded and is_clickable:
             clickable.append(entry)
 
     return {
@@ -1952,6 +2316,7 @@ def build_ui_tasks(
     readback: dict[str, Any] | None = None,
     split: str | None = None,
     custom_prompt: str | None = None,
+    target_label: str | None = None,
 ) -> tuple[UITask, ...]:
     """Build exact ground-truth UI field extraction, layout, MCQ, grounding, and table QA tasks.
 
@@ -2081,11 +2446,39 @@ def build_ui_tasks(
         ]
         pool = preferred or clickable
         if pool:
-            target = rng.choice(pool)
+            eff_target_label = str(target_label or screen.target_label or "").strip() or None
+            target = None
+            if eff_target_label:
+                low_target = eff_target_label.casefold()
+                exact_hits = [
+                    c
+                    for c in preferred
+                    if str(c.get("label") or "").strip().casefold() == low_target
+                ] or [
+                    c
+                    for c in clickable
+                    if str(c.get("label") or "").strip().casefold() == low_target
+                ]
+                if exact_hits:
+                    # Prefer modal/menu/toast foreground controls over background toolbar controls.
+                    role_rank = {"dialog_button": 0, "menu_item": 1, "toast_button": 2, "button": 3}
+                    exact_hits.sort(key=lambda c: role_rank.get(str(c.get("role") or ""), 9))
+                    target = exact_hits[0]
+                else:
+                    sub_hits = [
+                        c
+                        for c in pool
+                        if low_target in str(c.get("label") or "").strip().casefold()
+                    ]
+                    if sub_hits:
+                        target = sub_hits[0]
+            if target is None:
+                target = rng.choice(pool)
             default_grounding_prompt = (
                 f"Locate the enabled, unoccluded '{target['label']}' control in this "
                 f"{image_width}x{image_height} interface screenshot. Return its click point "
-                f'[x, y] or bounding box [x1, y1, x2, y2] in pixel coordinates as JSON.'
+                f'{{"x": x, "y": y}} or bounding box {{"x1": x1, "y1": y1, "x2": x2, "y2": y2}} '
+                f"in pixel coordinates as a JSON object."
             )
             prompt = (
                 compose_framed_prompt(cleaned_custom_prompt, default_grounding_prompt)
@@ -2103,6 +2496,7 @@ def build_ui_tasks(
                     metadata={
                         **base_meta,
                         "target_gt_id": target["gt_id"],
+                        "target_label": target["label"],
                         "target_role": target["role"],
                         "excluded_occluded_ids": g_info["excluded_occluded_ids"],
                         "excluded_disabled_ids": g_info["excluded_disabled_ids"],
@@ -2175,7 +2569,7 @@ def render_ui_screen(
             deadline_seconds=deadline_seconds,
             readback=DOM_GT_READBACK_JS,
         )
-    elif vp_w < 500 or screen.viewport_preset in ("desktop_1440", "mobile_375"):
+    elif vp_w < 500 or vp_w >= 1400 or screen.viewport_preset in ("desktop_1440", "desktop", "mobile_375", "mobile"):
         from ..document.render import ChromiumPagePool  # noqa: PLC0415
 
         with ChromiumPagePool() as pool:
@@ -2262,7 +2656,9 @@ __all__ = [
     "extract_ui_grounding_targets",
     "generate_ui_screen_spec",
     "get_ui_theme",
+    "normalize_viewport_preset",
     "render_ui_screen",
+    "resolve_saas_skin",
     "select_ui_theme_for_split",
     "validate_ui_readback_and_extract_boxes",
 ]

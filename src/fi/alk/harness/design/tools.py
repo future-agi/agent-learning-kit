@@ -2350,7 +2350,7 @@ class DesignTools:
             "properties": {
                 "type": {
                     "type": "string",
-                    "enum": ["document", "utterance", "visual", "procedural_task"],
+                    "enum": ["document", "utterance", "dialogue", "visual", "procedural_task"],
                 },
                 "spec": {
                     "type": "object",
@@ -2358,14 +2358,24 @@ class DesignTools:
                         "Typed materialization spec. "
                         "For 'document': use 'family' ('invoice'|'receipt'|'table'|'kyc_form'|"
                         "'bank_statement'|'article'|'latex_sheet'|'indic_letter'|'lab_report'), "
-                        "optional 'template_variant' (e.g. 'invoice_gst_tally', NOT in 'domain'), "
-                        "'perturb_profile' (NOT 'scan_profile': 'clean'|'office_scan'|'phone_photo'|"
-                        "'fax'|'thermal_faded'), and 'mutations' items using key 'op' (NOT 'name'). "
-                        "For 'utterance': use 'domain' ('clinic_intake'|'pharmacy_refill'|"
-                        "'banking_ivr'|'logistics'|'hinglish_support'), 'acoustic_profile', and "
-                        "'mutations' with 'op'. "
-                        "For 'visual': use 'domain' ('charts'|'ui'|'design_briefs'|"
-                        "'watercolour_briefs'|'custom_html') and 'visual_mutations' with 'op'. "
+                        "optional 'template_variant' (e.g. 'invoice_gst_tally', 'invoice_gst_zoho', 'invoice_gst_sap_b1'), "
+                        "'page_count', 'n_items', 'inter_state', 'state_codes', "
+                        "'perturb_profile' ('clean'|'office_scan'|'phone_photo'|'fax'|'thermal_faded'|"
+                        "'phone_desk_photo'|'phone_flash_photo'|'whatsapp_forward'|'office_flatbed_scan'|"
+                        "'fax_halftone'|'screen_capture_moire'|'thermal_worn'), and 'mutations' with 'op' "
+                        "(require explicit 'text' on diagonal_stamp or use verified_stamp/approved_stamp; "
+                        "require 'target_field' on handwritten_overwrite). "
+                        "For 'utterance' or 'dialogue': use 'domain' ('clinic_intake'|'pharmacy_refill'|"
+                        "'banking_ivr'|'logistics'|'hinglish_support'), 'mode' ('utterance'|'dialogue'), "
+                        "'speakers', 'turns'/'n_turns', 'hard_content_category', 'include_barge_in', "
+                        "'tts_backend' ('auto'|'cartesia'|'vertex'|'gemini'), 'acoustic_profile', and "
+                        "'mutations' with 'op' (incl. 'agc', 'room_rir', 'doppler_passby'). "
+                        "For 'visual': use 'domain' ('charts'|'dashboard'|'ui'|'design_briefs'|"
+                        "'watercolour_briefs'|'custom_html'), 'panels' (6 for 1440x900 2x3 dashboard), "
+                        "'skin' ('admin_console'|'billing'|'settings'|'checkout'|'analytics'|'cloud_console'|"
+                        "'payments_dashboard'|'issue_tracker'|'crm'|'metrics'), 'viewport' ('desktop'|'mobile'), "
+                        "'target_label', 'overlays' (['dialog','toast','dropdown']), 'disabled_lookalike', "
+                        "'task_type'/'ui_task_types' (incl. 'grounding' for bbox_grounding.v1), and 'visual_mutations' with 'op'. "
                         "For 'procedural_task': use 'domain' ('portsim'|'airops'|'wordle'|'cards'|"
                         "'card_arithmetic'|'sqlfix'), 'difficulty_tier', and 'parameters'."
                     ),
@@ -2398,7 +2408,9 @@ class DesignTools:
                             "description": (
                                 "Document capture/scan profile (use 'perturb_profile', NOT "
                                 "'scan_profile'): 'clean', 'office_scan', 'phone_photo', 'fax', "
-                                "or 'thermal_faded'."
+                                "'thermal_faded', 'phone_desk_photo', 'phone_flash_photo', "
+                                "'whatsapp_forward', 'office_flatbed_scan', 'fax_halftone', "
+                                "'screen_capture_moire', or 'thermal_worn'."
                             ),
                         },
                         "acoustic_profile": {

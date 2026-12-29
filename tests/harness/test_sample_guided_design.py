@@ -750,7 +750,13 @@ def test_mutation_catalog_matches_actual_supported_parameters() -> None:
         "count",
         "legend_mapping",
     )
-    assert tuple(vqa_catalog["ui_task_types"]) == ("fields", "layout", "mcq")
+    assert tuple(vqa_catalog["ui_task_types"]) == (
+        "fields",
+        "layout",
+        "mcq",
+        "grounding",
+        "table_qa",
+    )
     assert "Chart visuals only" in vqa_catalog["visual_mutations"]["dual_axis_trap"]
 
     ocr_catalog = mat_mod.MUTATION_CATALOGS["ocr_document"]

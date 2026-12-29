@@ -671,3 +671,377 @@ def test_p2_25_segno_svg_preserves_viewbox_and_sets_size(monkeypatch: pytest.Mon
     assert 'viewBox="0 0 33 33"' in svg
     assert 'width="112"' in svg
     assert 'height="112"' in svg
+
+
+# ---------------------------------------------------------------------------
+# 10. Lane D Content-Alignment & Audit Fixes (P0-5, P1-1, P1-2, P1-4, P1-8)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_5_decision_keys_never_printed_and_bool_override_typed_cleanly() -> None:
+    """P0-5: Answer-key / ERP / oracle / decision keys are NEVER rendered on documents, and bools stay typed."""
+    forbidden_overrides = {
+        "expected_decision": "REJECT_DUPLICATE",
+        "flag_reason": "status_stamp_cancelled",
+        "approved_amount": 145000,
+        "gstin_valid": False,
+        "decision": "HOLD",
+        "verdict": "FAIL",
+        "oracle_total": 99999,
+        "answer_key": "SECRET_42",
+        "should_post": False,
+        "is_fraud": True,
+        "is_duplicate": True,
+        "routing_queue": "AP_ESCALATION",
+        "erp_action": "BLOCK_POST",
+        "ground_truth_status": "INVALID",
+        "has_handwritten_override": True,
+        # Legitimate non-decision custom overrides:
+        "po_verified": True,
+        "rush_delivery": False,
+        "department_code": "FIN-902",
+    }
+
+    # Single-page invoice
+    tmpl_sp = templates.build_document_template(
+        family="invoice",
+        split="train",
+        seed=17,
+        field_overrides=forbidden_overrides,
+    )
+    for bad_key in (
+        "expected_decision",
+        "flag_reason",
+        "approved_amount",
+        "gstin_valid",
+        "decision",
+        "verdict",
+        "oracle_total",
+        "answer_key",
+        "should_post",
+        "is_fraud",
+        "is_duplicate",
+        "routing_queue",
+        "erp_action",
+        "ground_truth_status",
+        "has_handwritten_override",
+    ):
+        assert f'data-gt="{bad_key}"' not in tmpl_sp.html
+        assert bad_key not in tmpl_sp.custom_field_keys
+    for bad_val in ("REJECT_DUPLICATE", "status_stamp_cancelled", "SECRET_42", "AP_ESCALATION", "BLOCK_POST"):
+        assert bad_val not in tmpl_sp.html
+
+    # Legitimate bool overrides keep data-gt-type="bool" and format as Yes/No (never raw "True"/"False").
+    cf_map = {cf.key: cf for cf in tmpl_sp.data["custom_fields"]}
+    assert cf_map["po_verified"].field_type == "bool"
+    assert cf_map["po_verified"].value == "Yes"
+    assert cf_map["rush_delivery"].field_type == "bool"
+    assert cf_map["rush_delivery"].value == "No"
+    assert 'data-gt="po_verified" data-gt-role="field" data-gt-type="bool">Yes<' in tmpl_sp.html
+    assert cf_map["department_code"].value == "FIN-902"
+
+    # Defense-in-depth: _render_custom_fields_table itself filters decision keys even if called directly.
+    raw_html = templates._render_custom_fields_table(
+        [
+            pools.CustomFieldEntry(key="expected_decision", label="Expected", field_type="string", value="HOLD"),
+            pools.CustomFieldEntry(key="flag_reason", label="Flag", field_type="string", value="fraud"),
+        ]
+    )
+    assert raw_html == ""
+
+    # Multi-page GST invoice also strips all decision keys cleanly.
+    tmpl_mp = templates.build_document_template(
+        family="invoice",
+        template_variant="invoice_gst_tally",
+        split="train",
+        seed=17,
+        field_overrides=forbidden_overrides,
+    )
+    assert "REJECT_DUPLICATE" not in tmpl_mp.html
+    assert "status_stamp_cancelled" not in tmpl_mp.html
+
+
+def test_p1_1_and_p1_4_gst_intra_inter_state_line_count_page_count_and_validator() -> None:
+    """P1-1 + P1-4: Intra vs inter-state, state codes, n_items, page_count, INR/slab/GSTIN validator."""
+    # 1. Intra-state brief (Maharashtra 27 -> 27, 22 lines, 2 pages): same-state GSTINs, CGST+SGST, zero IGST.
+    intra_tmpl = templates.build_document_template(
+        family="invoice",
+        template_variant="invoice_gst_tally",
+        split="train",
+        seed=42,
+        n_items=22,
+        inter_state=False,
+        vendor_state_code="27",
+        buyer_state_code="27",
+        page_count=2,
+    )
+    d_intra = intra_tmpl.data
+    assert d_intra["is_inter_state"] is False
+    assert d_intra["vendor"]["gstin"][:2] == "27"
+    assert d_intra["buyer"]["gstin"][:2] == "27"
+    assert gst.validate_gstin(d_intra["vendor"]["gstin"])
+    assert gst.validate_gstin(d_intra["buyer"]["gstin"])
+    assert gst.validate_irn(d_intra["irn"])
+    assert len(d_intra["lines"]) == 22
+    assert d_intra["page_count"] == 2
+    assert d_intra["cgst_total"] > Decimal("0.00")
+    assert d_intra["sgst_total"] > Decimal("0.00")
+    assert d_intra["igst_total"] == Decimal("0.00")
+    assert d_intra["cgst_total"] + d_intra["sgst_total"] == d_intra["tax_amount"]
+    assert d_intra["subtotal"] + d_intra["tax_amount"] == d_intra["grand_total"]
+    assert "igst_total" not in intra_tmpl.html
+    assert "cgst_total" in intra_tmpl.html and "sgst_total" in intra_tmpl.html
+
+    # 2. Inter-state brief (KA 29 -> TN 33, 20 lines, 3 pages): different-state GSTINs, IGST only, zero CGST/SGST.
+    inter_tmpl = templates.build_document_template(
+        family="invoice",
+        template_variant="invoice_gst_zoho",
+        split="test",
+        seed=43,
+        line_count=20,
+        inter_state=True,
+        state_codes=("29", "33"),
+        page_count=3,
+    )
+    d_inter = inter_tmpl.data
+    assert d_inter["is_inter_state"] is True
+    assert d_inter["vendor"]["gstin"][:2] == "29"
+    assert d_inter["buyer"]["gstin"][:2] == "33"
+    assert d_inter["place_of_supply"] == "Tamil Nadu (33)"
+    assert len(d_inter["lines"]) == 20
+    assert d_inter["page_count"] == 3
+    assert d_inter["igst_total"] > Decimal("0.00")
+    assert d_inter["cgst_total"] == Decimal("0.00")
+    assert d_inter["sgst_total"] == Decimal("0.00")
+    assert "igst_total" in inter_tmpl.html
+    assert "cgst_total" not in inter_tmpl.html
+
+    # 3. Single-company state (Goa "30") intra-state STILL produces same-state GSTINs (never falls back to other state).
+    goa_intra = pools.sample_gst_invoice_data(
+        random.Random(99), inter_state=False, vendor_state_code="30"
+    )
+    assert goa_intra["is_inter_state"] is False
+    assert goa_intra["vendor"]["gstin"][:2] == "30"
+    assert goa_intra["buyer"]["gstin"][:2] == "30"
+    assert gst.validate_gstin(goa_intra["buyer"]["gstin"])
+    assert goa_intra["igst_total"] == Decimal("0.00")
+
+    # 4. Single-page invoice with GST field_schema enforces INR, GST slabs, valid GSTIN/IRN, no simultaneous taxes.
+    sp_gst = pools.sample_invoice_data(
+        random.Random(77),
+        field_schema={
+            "vendor_gstin": "string",
+            "buyer_gstin": "string",
+            "cgst_amount": "currency",
+            "sgst_amount": "currency",
+            "igst_amount": "currency",
+            "irn": "string",
+        },
+        inter_state=True,
+    )
+    assert sp_gst["currency_code"] == "INR"
+    assert sp_gst["currency_symbol"] == "₹"
+    assert int(sp_gst["tax_rate_pct"]) in (0, 5, 12, 18, 28)
+    cf = {c.key: c.value for c in sp_gst["custom_fields"]}
+    assert gst.validate_gstin(cf["vendor_gstin"])
+    assert gst.validate_gstin(cf["buyer_gstin"])
+    assert gst.validate_irn(cf["irn"])
+    assert cf["cgst_amount"] == "₹0.00"
+    assert cf["sgst_amount"] == "₹0.00"
+    assert cf["igst_amount"] == sp_gst["tax_amount_str"]
+
+    # 5. Deterministic validate_gst_invoice_gt catches every GST violation cleanly.
+    valid_gt = {
+        "currency_code": "INR",
+        "vendor_gstin": d_intra["vendor"]["gstin"],
+        "buyer_gstin": d_intra["buyer"]["gstin"],
+        "place_of_supply": d_intra["place_of_supply"],
+        "irn": d_intra["irn"],
+        "subtotal": d_intra["subtotal_str"],
+        "cgst_total": d_intra["cgst_total_str"],
+        "sgst_total": d_intra["sgst_total_str"],
+        "tax_amount": d_intra["tax_amount_str"],
+        "grand_total": d_intra["grand_total_str"],
+    }
+    assert factory.validate_gst_invoice_gt(valid_gt) == []
+
+    bad_gt = {
+        "currency_code": "GBP",
+        "vendor_gstin": "29AABCU9603R1Z9",  # invalid checksum
+        "buyer_gstin": "BUY-1234",  # placeholder
+        "irn": "IRN-9999",  # placeholder
+        "subtotal": "£1000.00",
+        "cgst_total": "£50.00",
+        "sgst_total": "£50.00",
+        "igst_total": "£80.00",  # simultaneous CGST+SGST+IGST!
+        "tax_amount": "£90.00",  # doesn't match 180
+        "grand_total": "£1500.00",  # doesn't match 1090
+        "tax_rate": "7.50%",  # non-GST slab
+        "expected_decision": "FLAG",  # leaked decision key
+    }
+    violations = factory.validate_gst_invoice_gt(bad_gt)
+    assert any("gst_non_inr_currency" in v for v in violations)
+    assert any("gst_non_inr_symbol" in v for v in violations)
+    assert any("gst_invalid_gstin" in v for v in violations)
+    assert any("gst_placeholder_id:buyer_gstin" in v for v in violations)
+    assert any("gst_placeholder_id:irn" in v for v in violations)
+    assert any("gst_simultaneous_cgst_sgst_and_igst" in v for v in violations)
+    assert any("gst_tax_components_mismatch" in v for v in violations)
+    assert any("gst_grand_total_mismatch" in v for v in violations)
+    assert any("gst_invalid_slab_rate" in v for v in violations)
+    assert any("gst_decision_key_leaked" in v for v in violations)
+
+
+def test_p1_4_lab_report_emits_analyte_hl_flag_gt_fields() -> None:
+    """P1-4: Clinical Pathology Lab Reports include analyte_*_flag (H/L) GT fields for abnormal analytes."""
+    # Single-page lab report
+    res_sp = factory.materialize_document(
+        {
+            "family": "lab_report",
+            "perturb_profile": "clean",
+            "mutations": [{"op": "diagonal_stamp", "text": "VERIFIED"}],
+        },
+        seed=88,
+        split="train",
+    )
+    assert res_sp.quality["passed"] is True, res_sp.quality
+    fields = res_sp.ground_truth["fields"]
+    flag_fields = {k: v for k, v in fields.items() if k.startswith("analyte_") and k.endswith("_flag")}
+    assert len(flag_fields) >= 2, f"expected >=2 H/L flag fields, got {flag_fields}"
+    assert set(flag_fields.values()).issubset({"H", "L", "N"})
+    assert "H" in flag_fields.values()
+    assert "L" in flag_fields.values()
+    assert res_sp.ground_truth["annotations"][0]["text"] == "VERIFIED"
+
+
+def test_p1_2_degrade_reconciles_derivable_fields_and_overwrite_gt() -> None:
+    """P1-2: Derivable line totals are not falsely occluded; untargeted overwrite anchors & updates GT."""
+    img = Image.new("RGB", (600, 760), (252, 252, 252))
+    draw = ImageDraw.Draw(img)
+    els = [
+        render.DomGtElement("invoice_number", "field", "string", "INV-2026-01", "INV-2026-01", (40.0, 40.0, 220.0, 68.0), False, True, "Inter"),
+        render.DomGtElement("line_0_qty", "field", "int", "4", "4", (40.0, 640.0, 90.0, 668.0), False, True, "Inter"),
+        render.DomGtElement("line_0_unit_price", "field", "currency", "₹1,000.00", "₹1,000.00", (120.0, 640.0, 240.0, 668.0), False, True, "Inter"),
+        render.DomGtElement("line_0_total", "field", "currency", "₹4,000.00", "₹4,000.00", (420.0, 660.0, 560.0, 690.0), False, True, "Inter"),
+        render.DomGtElement("grand_total", "field", "currency", "₹4,720.00", "₹4,720.00", (420.0, 700.0, 560.0, 730.0), False, True, "Inter"),
+    ]
+    for el in els:
+        draw.text((el.bbox[0] + 2, el.bbox[1] + 4), el.inner_text, fill=(15, 23, 42))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    doc = render.RenderedDocument(
+        png_bytes=buf.getvalue(),
+        image_width=600,
+        image_height=760,
+        viewport={"width": 600, "height": 760},
+        gt_elements=tuple(els),
+        template_family="invoice",
+        template_variant="test_reconcile",
+    )
+
+    # 1. Torn corner targets grand_total and incidentally catches line_0_total while qty & unit_price survive:
+    #    grand_total MUST be occluded, while derivable line_0_total MUST NOT be falsely marked occluded!
+    deg_tear = degrade.degrade_document(
+        doc,
+        profile="clean",
+        extra_operators=[{"op": "torn_corner", "target_field": "grand_total"}],
+        seed=5,
+    )
+    assert "grand_total" in deg_tear.occluded_fields
+    assert "line_0_total" not in deg_tear.occluded_fields
+
+    # 2. Handwritten overwrite without target_field anchors onto a real surviving field and updates GT + field_metadata!
+    deg_ov = degrade.degrade_document(
+        doc,
+        profile="clean",
+        extra_operators=[{"op": "handwritten_overwrite"}],
+        seed=12,
+    )
+    assert deg_ov.field_metadata, "expected field_metadata populated for untargeted overwrite"
+    ov_key = next(iter(deg_ov.field_metadata))
+    assert deg_ov.field_metadata[ov_key]["was_overwritten"] is True
+    surv_map = {el.key: el.inner_text for el in deg_ov.surviving_elements}
+    assert surv_map[ov_key] == deg_ov.field_metadata[ov_key]["corrected_value"]
+
+
+def test_p1_8_critic_runs_on_all_profiles_and_rejects_stacked_fax_low_dpi() -> None:
+    """P1-8: critique_document runs on ALL profiles (photo-realism only on photo) & rejects fax+low_dpi."""
+    # 1. Classic profiles all execute document_critic and pass cleanly without false photo_realism failures.
+    for prof in ("clean", "office_scan", "phone_photo", "fax"):
+        res = factory.materialize_document(
+            {
+                "family": "invoice",
+                "perturb_profile": prof,
+            },
+            seed=201,
+            split="train",
+        )
+        assert res.quality["passed"] is True, f"profile={prof} failed: {res.quality['gate_results']}"
+        gate_names = [g["gate"] for g in res.quality["gate_results"]]
+        assert "document_critic" in gate_names
+
+    # 2. Stacked fax + low_dpi drops effective scale to ~0.36 (< 0.48) and MUST be rejected by document_critic!
+    res_stacked = factory.materialize_document(
+        {
+            "family": "invoice",
+            "perturb_profile": "fax",
+            "mutations": [{"op": "low_dpi", "dpi": 100}],
+            "max_retries": 0,
+        },
+        seed=201,
+        split="train",
+    )
+    assert res_stacked.quality["passed"] is False
+    critic_gate = next(
+        g for g in res_stacked.quality["gate_results"] if g["gate"] == "document_critic"
+    )
+    assert critic_gate["passed"] is False
+    assert any(
+        "legibility_stacked_resolution_drop" in r
+        for r in critic_gate["metrics"].get("reasons", ())
+    )
+
+    # 3. GST multipage runs BOTH document_critic AND gst_domain_valid, and Option 2 PDF stays byte-deterministic!
+    res_a = factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "perturb_profile": "office_scan",
+            "field_overrides": {
+                "inter_state": False,
+                "vendor_state_code": "27",
+                "buyer_state_code": "27",
+                "page_count": 2,
+                "n_items": 18,
+            },
+        },
+        seed=305,
+        split="train",
+    )
+    res_b = factory.materialize_document(
+        {
+            "family": "invoice",
+            "template_variant": "invoice_gst_tally",
+            "perturb_profile": "office_scan",
+            "field_overrides": {
+                "inter_state": False,
+                "vendor_state_code": "27",
+                "buyer_state_code": "27",
+                "page_count": 2,
+                "n_items": 18,
+            },
+        },
+        seed=305,
+        split="train",
+    )
+    assert res_a.quality["passed"] is True, res_a.quality["gate_results"]
+    gate_names_mp = [g["gate"] for g in res_a.quality["gate_results"]]
+    assert "document_critic" in gate_names_mp
+    assert "gst_domain_valid" in gate_names_mp
+    assert res_a.ground_truth["page_count"] == 2
+    assert res_a.ground_truth["fields"]["vendor_gstin"][:2] == "27"
+    assert res_a.ground_truth["fields"]["buyer_gstin"][:2] == "27"
+    assert "cgst_total" in res_a.ground_truth["fields"]
+    assert "sgst_total" in res_a.ground_truth["fields"]
+    assert "igst_total" not in res_a.ground_truth["fields"]
+    assert res_a.pdf_bytes is not None and res_a.pdf_bytes == res_b.pdf_bytes

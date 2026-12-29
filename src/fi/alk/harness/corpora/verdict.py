@@ -177,9 +177,21 @@ _ASR_TENS_WORDS: dict[str, int] = {
 _ASR_SCALE_WORDS: dict[str, int] = {
     "hundred": 100,
     "thousand": 1000,
+    "hazaar": 1000,
+    "hazar": 1000,
+    "lakh": 100_000,
+    "lakhs": 100_000,
+    "lac": 100_000,
+    "lacs": 100_000,
     "million": 1_000_000,
+    "crore": 10_000_000,
+    "crores": 10_000_000,
     "billion": 1_000_000_000,
 }
+_ASR_INDIAN_SCALE_WORDS: frozenset[str] = frozenset(
+    {"hazaar", "hazar", "lakh", "lakhs", "lac", "lacs", "crore", "crores"}
+)
+_ASR_NUMERIC_TOKEN_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _ASR_NUMBER_WORDS: frozenset[str] = frozenset(
     (*_ASR_UNIT_WORDS.keys(), *_ASR_TENS_WORDS.keys(), *_ASR_SCALE_WORDS.keys())
 )
@@ -423,6 +435,55 @@ def _replace_spoken_number_words(tokens: Sequence[str]) -> list[str]:
     i = 0
     while i < n:
         tok = tokens[i]
+        # Handle digit + Indian/Western scale sequences like "5 lakh", "2.5 crore",
+        # or "2 crore 50 lakh" -> "25000000".
+        if (
+            _ASR_NUMERIC_TOKEN_RE.fullmatch(tok)
+            and i + 1 < n
+            and tokens[i + 1] in _ASR_SCALE_WORDS
+            and _ASR_SCALE_WORDS[tokens[i + 1]] >= 1000
+        ):
+            total_dec = Decimal("0")
+            last_scale_num: int | None = None
+            j = i
+            while j < n:
+                if (
+                    _ASR_NUMERIC_TOKEN_RE.fullmatch(tokens[j])
+                    and j + 1 < n
+                    and tokens[j + 1] in _ASR_SCALE_WORDS
+                ):
+                    scale_v = _ASR_SCALE_WORDS[tokens[j + 1]]
+                    if scale_v < 1000 or (last_scale_num is not None and scale_v >= last_scale_num):
+                        break
+                    total_dec += Decimal(tokens[j]) * Decimal(scale_v)
+                    last_scale_num = scale_v
+                    j += 2
+                    continue
+                if tokens[j] == "and" and j + 1 < n and _ASR_NUMERIC_TOKEN_RE.fullmatch(tokens[j + 1]):
+                    j += 1
+                    continue
+                if _ASR_NUMERIC_TOKEN_RE.fullmatch(tokens[j]) and last_scale_num is not None:
+                    # Only fold trailing integer smaller than the last scale (e.g. "2 lakh 500").
+                    cand_dec = Decimal(tokens[j])
+                    if cand_dec < Decimal(last_scale_num):
+                        total_dec += cand_dec
+                        j += 1
+                    break
+                break
+            if j > i:
+                if total_dec == total_dec.to_integral_value():
+                    out.append(str(int(total_dec)))
+                else:
+                    out.append(format(total_dec.normalize(), "f"))
+                i = j
+                continue
+
+        # Do not convert bare Indian scale nouns ("in lakhs and crores") without a leading number.
+        if tok in _ASR_INDIAN_SCALE_WORDS:
+            out.append(tok)
+            i += 1
+            continue
+
         if tok not in _ASR_NUMBER_WORDS:
             out.append(tok)
             i += 1
@@ -951,6 +1012,12 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
             failure_detail="the corpus verifier failed",
         )
     raw_pred = str(record.answer or "")
+    extracted_from_json = False
+    if record.family != "language_id":
+        parsed_pred, _ = _parse_json_object(raw_pred)
+        if isinstance(parsed_pred, Mapping) and isinstance(parsed_pred.get("transcript"), str):
+            raw_pred = parsed_pred["transcript"]
+            extracted_from_json = True
     longest_ref = max(raw_refs, key=len)
     overlong = is_overlong(raw_pred, longest_ref)
 
@@ -1205,18 +1272,19 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
             best_reward = reward
 
     passed = best_exact if max_err <= 0.0 else (best_err <= max_err + 1e-12)
+    asr_details: dict[str, Any] = {
+        "error_rate": float(best_err),
+        "error_unit": unit,
+        "max_error_rate": float(max_err),
+        "references_evaluated": len(candidate_refs),
+    }
+    if extracted_from_json:
+        asr_details["extracted_from_json"] = True
     return scored_decision(
         passed=passed,
         score=best_reward,
         verifier=verifier_id_of(asr_verifier),
-        provenance={
-            "details": {
-                "error_rate": float(best_err),
-                "error_unit": unit,
-                "max_error_rate": float(max_err),
-                "references_evaluated": len(candidate_refs),
-            }
-        },
+        provenance={"details": asr_details},
     )
 
 
@@ -2079,6 +2147,104 @@ def _is_unreadable_prediction(value: Any) -> bool:
     return False
 
 
+_LINE_TOTAL_KEY_RE = re.compile(r"^line_(\d+)_total$")
+_PAGE_BROUGHT_FORWARD_RE = re.compile(r"^page_(\d+)_brought_forward$")
+_PAGE_CARRIED_FORWARD_RE = re.compile(r"^page_(\d+)_carried_forward$")
+
+
+def _derive_occluded_field_value(
+    key: str,
+    *,
+    visible_ref: Mapping[str, Any],
+    all_ref_keys: frozenset[str],
+    occluded_keys: frozenset[str],
+) -> Decimal | None:
+    """Derive an occluded numeric field deterministically from visible fields if possible.
+
+    Supports:
+    - ``line_<i>_total`` = ``line_<i>_qty * line_<i>_unit_price``
+    - ``page_<p>_brought_forward`` == ``page_<p-1>_carried_forward``
+    - ``page_<p>_carried_forward`` == ``page_<p+1>_brought_forward``
+    - ``grand_total`` == ``subtotal + tax`` (total tax or CGST+SGST+IGST components)
+    - ``subtotal`` / ``taxable_subtotal`` == sum of all visible ``line_<i>_total`` or ``grand_total - tax``
+    """
+    m_line = _LINE_TOTAL_KEY_RE.fullmatch(key)
+    if m_line:
+        idx = m_line.group(1)
+        qty_raw = visible_ref.get(f"line_{idx}_qty")
+        price_raw = visible_ref.get(f"line_{idx}_unit_price")
+        if qty_raw is not None and price_raw is not None:
+            qty_dec = _parse_decimal(qty_raw, allow_currency=True)
+            price_dec = _parse_decimal(price_raw, allow_currency=True)
+            if qty_dec is not None and price_dec is not None:
+                return qty_dec * price_dec
+        return None
+
+    m_bf = _PAGE_BROUGHT_FORWARD_RE.fullmatch(key)
+    if m_bf:
+        page_idx = int(m_bf.group(1))
+        if page_idx >= 1:
+            prev_cf = visible_ref.get(f"page_{page_idx - 1}_carried_forward")
+            if prev_cf is not None:
+                return _parse_decimal(prev_cf, allow_currency=True)
+        return None
+
+    m_cf = _PAGE_CARRIED_FORWARD_RE.fullmatch(key)
+    if m_cf:
+        page_idx = int(m_cf.group(1))
+        next_bf = visible_ref.get(f"page_{page_idx + 1}_brought_forward")
+        if next_bf is not None:
+            return _parse_decimal(next_bf, allow_currency=True)
+        return None
+
+    def _visible_tax_sum() -> Decimal | None:
+        for single_tax_key in ("tax_amount", "total_tax", "gst_total"):
+            if single_tax_key in visible_ref:
+                dec = _parse_decimal(visible_ref[single_tax_key], allow_currency=True)
+                if dec is not None:
+                    return dec
+        for comp_group in (
+            ("cgst_total", "sgst_total", "igst_total"),
+            ("cgst_amount", "sgst_amount", "igst_amount"),
+        ):
+            present = [k for k in comp_group if k in all_ref_keys]
+            if not present:
+                continue
+            if any(k in occluded_keys for k in present):
+                continue
+            vals = [_parse_decimal(visible_ref.get(k), allow_currency=True) for k in present]
+            if all(v is not None for v in vals):
+                return sum((v for v in vals if v is not None), Decimal("0"))
+        return None
+
+    if key == "grand_total":
+        sub_dec: Decimal | None = None
+        for sub_key in ("subtotal", "taxable_subtotal", "sub_total"):
+            if sub_key in visible_ref:
+                sub_dec = _parse_decimal(visible_ref[sub_key], allow_currency=True)
+                if sub_dec is not None:
+                    break
+        tax_dec = _visible_tax_sum()
+        if sub_dec is not None and tax_dec is not None:
+            return sub_dec + tax_dec
+        return None
+
+    if key in ("subtotal", "taxable_subtotal", "sub_total"):
+        line_keys = [k for k in all_ref_keys if _LINE_TOTAL_KEY_RE.fullmatch(k)]
+        if line_keys and all(k not in occluded_keys for k in line_keys):
+            line_vals = [_parse_decimal(visible_ref.get(k), allow_currency=True) for k in line_keys]
+            if all(v is not None for v in line_vals):
+                return sum((v for v in line_vals if v is not None), Decimal("0"))
+        if "grand_total" in visible_ref:
+            gt_dec = _parse_decimal(visible_ref["grand_total"], allow_currency=True)
+            tax_dec = _visible_tax_sum()
+            if gt_dec is not None and tax_dec is not None:
+                return gt_dec - tax_dec
+        return None
+
+    return None
+
+
 def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
     """Damage-aware structured document field extraction verifier (``document_fields_with_damage.v1``).
 
@@ -2200,8 +2366,18 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
             },
         )
 
+    visible_ref_map: dict[str, Any] = {
+        key: ref_val
+        for key, ref_val in ref_items
+        if key not in occluded_keys and ref_val is not None
+    }
+    all_ref_keys_frozen = frozenset(ref_key_set)
+    occluded_keys_frozen = frozenset(occluded_keys)
+    derivation_abs_tol = abs_tol_dec if abs_tol_dec is not None else Decimal("0.02")
+
     field_matches: dict[str, bool] = {}
     hallucinated_occluded: list[str] = []
+    derived_occluded: list[str] = []
     matched_fields = 0
     for key, ref_val in ref_items:
         if key in occluded_keys:
@@ -2209,8 +2385,44 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
                 field_matches[key] = True
                 matched_fields += 1
             else:
-                field_matches[key] = False
-                hallucinated_occluded.append(key)
+                derived_val = _derive_occluded_field_value(
+                    key,
+                    visible_ref=visible_ref_map,
+                    all_ref_keys=all_ref_keys_frozen,
+                    occluded_keys=occluded_keys_frozen,
+                )
+                derived_ok = False
+                if derived_val is not None:
+                    # If the reference still carries a non-null true value, ensure our
+                    # derivation agrees with it (prevents false credit when a discount/override exists).
+                    ref_consistent = True
+                    if ref_val is not None:
+                        ref_consistent, _ = _compare_document_field(
+                            derived_val,
+                            ref_val,
+                            field_type=field_types.get(key) or "currency",
+                            case_sensitive=case_sensitive,
+                            date_order=date_order,
+                            abs_tol=derivation_abs_tol,
+                            rel_tol=rel_tol_dec,
+                        )
+                    if ref_consistent:
+                        derived_ok, _ = _compare_document_field(
+                            pred_obj[key],
+                            derived_val,
+                            field_type=field_types.get(key) or "currency",
+                            case_sensitive=case_sensitive,
+                            date_order=date_order,
+                            abs_tol=derivation_abs_tol,
+                            rel_tol=rel_tol_dec,
+                        )
+                if derived_ok:
+                    field_matches[key] = True
+                    matched_fields += 1
+                    derived_occluded.append(key)
+                else:
+                    field_matches[key] = False
+                    hallucinated_occluded.append(key)
             continue
         if key not in pred_obj:
             field_matches[key] = False
@@ -2240,6 +2452,8 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
         "occluded_fields": sorted(occluded_keys),
         "hallucinated_occluded_fields": sorted(hallucinated_occluded),
     }
+    if derived_occluded:
+        details_dmg["derived_occluded_fields"] = sorted(derived_occluded)
     if critical_fields:
         details_dmg["critical_fields"] = list(critical_fields)
         details_dmg["failed_critical_fields"] = failed_critical

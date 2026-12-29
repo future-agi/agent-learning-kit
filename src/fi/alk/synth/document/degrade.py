@@ -142,7 +142,7 @@ def degrade_document(
     operators_applied = [dict(op) for op in result.operators_applied]
     unreadable = set(result.unreadable_rect_indices)
     page_quad: tuple[tuple[float, float], ...] | None = None
-    is_photo_flag = resolved_profile == "phone_photo"
+    is_photo_flag = False
 
     # Step B: If a v2 photographic physics profile was requested, run the 6-stage photo pipeline
     # and forward-map every box, damage record, annotation, and overwrite written_bbox through
@@ -215,6 +215,7 @@ def degrade_document(
 
     surviving: list[DomGtElement] = []
     dropped: list[str] = []
+    dropped_field_entries: list[tuple[DomGtElement, str, list[float], list[float], float]] = []
     occluded_fields: list[str] = []
     field_metadata: dict[str, dict[str, Any]] = {}
     occlusion_fractions: dict[str, float] = {}
@@ -226,8 +227,17 @@ def degrade_document(
             occlusion_fractions[el.key] = float(result.occlusion_fractions[idx])
         if idx in unreadable:
             dropped.append(el.key)
-            if el.role == "field" and el.key not in occluded_fields:
-                occluded_fields.append(el.key)
+            if el.role == "field":
+                ubox_u = [round(float(v), 2) for v in unclamped_boxes[idx]]
+                cbox_u = [
+                    round(max(0.0, min(w_f, float(cur_boxes_clamped[idx][0]))), 2),
+                    round(max(0.0, min(h_f, float(cur_boxes_clamped[idx][1]))), 2),
+                    round(max(0.0, min(w_f, float(cur_boxes_clamped[idx][2]))), 2),
+                    round(max(0.0, min(h_f, float(cur_boxes_clamped[idx][3]))), 2),
+                ]
+                dropped_field_entries.append(
+                    (el, "destructive", ubox_u, cbox_u, occlusion_fractions.get(el.key, 1.0))
+                )
             continue
 
         raw_box = cur_boxes_clamped[idx]
@@ -250,8 +260,16 @@ def degrade_document(
             or clipped_frac > float(destructive_occlusion_threshold)
         ):
             dropped.append(el.key)
-            if el.role == "field" and el.key not in occluded_fields:
-                occluded_fields.append(el.key)
+            if el.role == "field":
+                dropped_field_entries.append(
+                    (
+                        el,
+                        "clipped",
+                        [round(float(v), 2) for v in ubox],
+                        [x0, y0, x1, y1],
+                        clipped_frac,
+                    )
+                )
             continue
 
         updated_bbox = (x0, y0, x1, y1)
@@ -292,6 +310,47 @@ def degrade_document(
         if el.role == "field":
             unclamped_field_bboxes[el.key] = updated_ubox
         surviving.append(updated_el)
+
+    # Reconcile occlusion union across destructive ops vs off-canvas clipping (RC-12):
+    # - Never mark same-page derivable fields (e.g. line_<i>_total when qty & unit_price survive)
+    #   as occluded unless explicitly targeted by a destructive operator.
+    # - Record a reconciled 'canvas_clip' damage record when off-canvas clipping adds an occluded field
+    #   so damage_records and occluded_fields never contradict each other.
+    surviving_field_keys = {el.key for el in surviving if el.role == "field"}
+    explicit_targeted_occluded = {
+        str(rec["target_field"])
+        for rec in damage_records
+        if rec.get("expect_occluded") and rec.get("target_field")
+    }
+
+    def _is_same_page_derivable(field_key: str) -> bool:
+        m_line = re.fullmatch(r"(line|item)_(\d+)_total", field_key)
+        if m_line:
+            prefix, idx_s = m_line.groups()
+            return (
+                f"{prefix}_{idx_s}_qty" in surviving_field_keys
+                and f"{prefix}_{idx_s}_unit_price" in surviving_field_keys
+            )
+        return False
+
+    for d_el, drop_reason, d_ubox, d_cbox, d_frac in dropped_field_entries:
+        if d_el.key in surviving_field_keys:
+            continue
+        if d_el.key not in explicit_targeted_occluded and _is_same_page_derivable(d_el.key):
+            continue
+        if d_el.key not in occluded_fields:
+            occluded_fields.append(d_el.key)
+            if drop_reason == "clipped" and d_el.key not in explicit_targeted_occluded:
+                damage_records.append(
+                    {
+                        "op": "canvas_clip",
+                        "target_field": d_el.key,
+                        "target_bbox": d_ubox,
+                        "damage_bbox": d_cbox,
+                        "iou_with_target": round(max(0.0, 1.0 - float(d_frac)), 4),
+                        "expect_occluded": True,
+                    }
+                )
 
     # Propagate handwritten overwrites into enclosing non-field layout blocks so
     # extract_page_text_from_gt(degraded.surviving_elements) replaces struck-through text cleanly.

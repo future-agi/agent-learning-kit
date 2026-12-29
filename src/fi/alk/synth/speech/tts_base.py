@@ -305,6 +305,16 @@ class TtsBackend(ABC):
     ) -> tuple[np.ndarray, int]:
         """Synthesize ``text`` with ``voice`` returning ``(mono_float32_pcm, sample_rate)``."""
 
+    def synthesis_metadata(self, voice: str, lang: str = "en") -> dict[str, Any]:
+        """Return effective synthesis metadata (``voice_id``, ``model_id``, ``language``)."""
+        model = getattr(self, "model_id", None) or getattr(self, "model", None) or ""
+        return {
+            "tts_backend": self.name,
+            "voice_id": str(voice or "").strip(),
+            "model_id": str(model).strip(),
+            "language": str(lang or "en").strip(),
+        }
+
     def select_voice(self, *, lang: str = "en", split: str = "train", seed: int = 0) -> str:
         """Deterministically pick a voice ID from the split's disjoint voice roster."""
         roster = self.voices(lang=lang, split=split)
@@ -317,21 +327,60 @@ class TtsBackend(ABC):
         return roster[idx]
 
 
+_INDIC_LANG_PREFIXES: tuple[str, ...] = (
+    "hi",
+    "hinglish",
+    "en-in",
+    "en_in",
+    "ta",
+    "bn",
+    "te",
+    "kn",
+    "mr",
+    "gu",
+    "pa",
+    "ml",
+)
+
+
+def _is_indic_or_hinglish(lang: str | None) -> bool:
+    if not lang:
+        return False
+    low = str(lang).strip().lower().replace("_", "-")
+    return any(low == pref or low.startswith(f"{pref}-") for pref in _INDIC_LANG_PREFIXES)
+
+
+def _canonical_backend_name(name: str) -> str:
+    cleaned = check_tts_provider_allowed(name)
+    if cleaned == "kokoro":
+        return "kokoro_onnx"
+    return cleaned
+
+
 def resolve_tts_backend(
     name: str = "auto",
     *,
     cache_dir: str | Path | None = None,
+    lang: str | None = None,
+    prefer: str | None = None,
+    strict: bool = False,
     **kwargs: Any,
 ) -> TtsBackend:
     """Resolve a TTS backend by name or auto-discover configured credentials.
 
-    Priority for ``"auto"`` (per Founder Decisions #1 & #5):
-    Vertex -> Gemini -> Cartesia -> Kokoro ONNX (if local assets cached).
-    ``"openai"`` is only selected when requested explicitly (``name="openai"``).
+    Priority for ``"auto"``:
+    Cartesia -> Vertex -> Gemini -> Kokoro ONNX (Cartesia-first whenever
+    ``CARTESIA_API_KEY`` or ``SIMULATOR_CARTESIA_API_KEY`` is configured,
+    especially for Indic/Hinglish locales or when ``ALK_SYNTH_TTS_PREFER=cartesia``).
+    ``"openai"`` is only selected when requested explicitly (``name="openai"`` or ``prefer="openai"``).
+
+    When ``strict=True`` and an explicit backend (or ``prefer=``) is requested, raises
+    :class:`TtsUnavailableError` if that backend is not available instead of silently
+    falling back.
 
     Hard refusal wall: ``"elevenlabs"`` always raises :class:`ValueError`.
     """
-    cleaned = check_tts_provider_allowed(name)
+    cleaned = _canonical_backend_name(name)
 
     from .tts_cloud import (
         CartesiaTtsBackend,
@@ -343,39 +392,66 @@ def resolve_tts_backend(
 
     cache = TtsDiskCache(cache_dir) if cache_dir is not None else None
 
+    def _build(provider: str) -> TtsBackend:
+        if provider == "cartesia":
+            return CartesiaTtsBackend(cache=cache, **kwargs)
+        if provider == "vertex":
+            return VertexTtsBackend(cache=cache, **kwargs)
+        if provider == "gemini":
+            return GeminiTtsBackend(cache=cache, **kwargs)
+        if provider == "openai":
+            return OpenAiTtsBackend(cache=cache, **kwargs)
+        if provider == "kokoro_onnx":
+            return KokoroOnnxBackend(cache_dir=cache_dir, **kwargs)
+        raise ValueError(
+            f"Unknown TTS backend {provider!r}; expected one of "
+            "('auto', 'cartesia', 'vertex', 'gemini', 'openai', 'kokoro_onnx')"
+        )
+
     if cleaned == "auto":
-        candidates: list[TtsBackend] = [
-            VertexTtsBackend(cache=cache, **kwargs),
-            GeminiTtsBackend(cache=cache, **kwargs),
-            CartesiaTtsBackend(cache=cache, **kwargs),
-            KokoroOnnxBackend(cache_dir=cache_dir),
-        ]
-        for backend in candidates:
+        raw_prefer = prefer if prefer is not None else os.environ.get("ALK_SYNTH_TTS_PREFER", "")
+        eff_prefer = _canonical_backend_name(raw_prefer) if str(raw_prefer or "").strip() else ""
+
+        # Cartesia-first whenever CARTESIA_API_KEY / SIMULATOR_CARTESIA_API_KEY is configured,
+        # including Indic/Hinglish locales and explicit ALK_SYNTH_TTS_PREFER=cartesia.
+        order: list[str] = ["cartesia", "vertex", "gemini", "kokoro_onnx"]
+        if _is_indic_or_hinglish(lang) and not eff_prefer:
+            order = ["cartesia", "vertex", "gemini", "kokoro_onnx"]
+
+        if eff_prefer and eff_prefer != "auto":
+            if eff_prefer not in ("cartesia", "vertex", "gemini", "openai", "kokoro_onnx"):
+                raise ValueError(
+                    f"Unknown preferred TTS backend {raw_prefer!r}; expected one of "
+                    "('cartesia', 'vertex', 'gemini', 'openai', 'kokoro_onnx')"
+                )
+            if strict:
+                preferred_backend = _build(eff_prefer)
+                if not preferred_backend.is_available():
+                    raise TtsUnavailableError(
+                        f"Preferred TTS backend {eff_prefer!r} is unavailable (strict=True)."
+                    )
+                return preferred_backend
+            order = [eff_prefer, *[p for p in order if p != eff_prefer]]
+
+        for provider in order:
+            backend = _build(provider)
             if backend.is_available():
                 return backend
         raise TtsUnavailableError(
-            "No TTS backend is configured for auto-resolution. Set credentials for Vertex "
-            "(GOOGLE_APPLICATION_CREDENTIALS / VERTEX_TTS_ACCESS_TOKEN), "
-            "Gemini (GEMINI_API_KEY / GOOGLE_API_KEY), or Cartesia (CARTESIA_API_KEY), "
+            "No TTS backend is configured for auto-resolution. Set credentials for Cartesia "
+            "(CARTESIA_API_KEY / SIMULATOR_CARTESIA_API_KEY), Vertex "
+            "(GOOGLE_APPLICATION_CREDENTIALS / VERTEX_TTS_ACCESS_TOKEN), or "
+            "Gemini (GEMINI_API_KEY / GOOGLE_API_KEY), "
             "pass tts_backend='openai' explicitly with OPENAI_API_KEY, or fetch offline "
             "Kokoro ONNX assets via `fi.alk.synth.speech.fetch_kokoro_models()`."
         )
 
-    if cleaned == "vertex":
-        return VertexTtsBackend(cache=cache, **kwargs)
-    if cleaned == "gemini":
-        return GeminiTtsBackend(cache=cache, **kwargs)
-    if cleaned == "cartesia":
-        return CartesiaTtsBackend(cache=cache, **kwargs)
-    if cleaned == "openai":
-        return OpenAiTtsBackend(cache=cache, **kwargs)
-    if cleaned in ("kokoro_onnx", "kokoro"):
-        return KokoroOnnxBackend(cache_dir=cache_dir, **kwargs)
-
-    raise ValueError(
-        f"Unknown TTS backend {name!r}; expected one of "
-        "('auto', 'vertex', 'gemini', 'cartesia', 'openai', 'kokoro_onnx')"
-    )
+    backend = _build(cleaned)
+    if strict and not backend.is_available():
+        raise TtsUnavailableError(
+            f"Requested TTS backend {cleaned!r} is unavailable / missing credentials (strict=True)."
+        )
+    return backend
 
 
 __all__ = [

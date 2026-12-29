@@ -81,7 +81,9 @@ from .ui import (
     build_ui_tasks,
     extract_ui_grounding_targets,
     generate_ui_screen_spec,
+    normalize_viewport_preset,
     render_ui_screen,
+    resolve_saas_skin,
     validate_ui_readback_and_extract_boxes,
 )
 
@@ -112,6 +114,133 @@ def _ensure_prompt_has_field_keys(custom_prompt: str, expected_keys: Sequence[st
         key_list = ", ".join(keys)
         return f"{prompt}\n\nReturn a single JSON object with exact keys: {key_list}."
     return prompt
+
+
+def _compose_multitask_prompt(
+    custom_prompt: str | None,
+    tasks_payload: Sequence[Mapping[str, Any]],
+    *,
+    fallback_prompt: str,
+    single_task_already_framed: bool = False,
+) -> str:
+    """Compose a prompt guaranteed to include EVERY required task and its exact output contract.
+
+    * 1 required task: asks that exact task with its exact output format.
+    * >1 required tasks: numbers every required task by ``task_id`` and specifies the
+      ``{"answers": {"<task_id>": ...}}`` JSON contract accepted by
+      ``materialized_runner._extract_multitask_answer``.
+    """
+    required_tasks = [t for t in tasks_payload if bool(t.get("required", True))]
+    if not required_tasks:
+        return compose_framed_prompt(custom_prompt, fallback_prompt)
+    if len(required_tasks) == 1:
+        single_prompt = str(required_tasks[0].get("prompt") or fallback_prompt).strip()
+        if single_task_already_framed:
+            return single_prompt
+        return compose_framed_prompt(custom_prompt, single_prompt)
+
+    example_answers = {
+        str(t.get("task_id") or f"task_{idx}"): "<answer>"
+        for idx, t in enumerate(required_tasks)
+    }
+    contract_json = json.dumps({"answers": example_answers})
+    sections: list[str] = [
+        f"Complete ALL {len(required_tasks)} required tasks below and return a single valid JSON "
+        f"object matching this exact structure (keyed by task_id):\n{contract_json}"
+    ]
+    for idx, task in enumerate(required_tasks, start=1):
+        tid = str(task.get("task_id") or f"task_{idx - 1}")
+        t_prompt = str(task.get("prompt") or "").strip()
+        sections.append(f"Task {idx} ({tid}):\n{t_prompt}")
+    multi_body = "\n\n".join(sections)
+    return compose_framed_prompt(custom_prompt, multi_body)
+
+
+_DASHBOARD_DOMAIN_ALIASES: frozenset[str] = frozenset(
+    {"dashboard", "bi_dashboard", "six_panel_dashboard"}
+)
+_DASHBOARD_CHART_TYPE_ALIASES: frozenset[str] = frozenset(
+    {"dashboard", "bi_dashboard", "six_panel", "six_panel_dashboard"}
+)
+_DASHBOARD_LAYOUT_ALIASES: frozenset[str] = frozenset(
+    {"six_panel", "6_panel", "2x3", "dashboard", "bi_dashboard", "six_panel_dashboard"}
+)
+_UI_TASK_TYPE_ALIASES: dict[str, UITaskKind] = {
+    "fields": "fields",
+    "document_fields": "fields",
+    "document_fields.v1": "fields",
+    "layout": "layout",
+    "layout_detection": "layout",
+    "layout_detection.v1": "layout",
+    "mcq": "mcq",
+    "mcq_vqa": "mcq",
+    "mcq_vqa.v1": "mcq",
+    "mcq_exact.v1": "mcq",
+    "grounding": "grounding",
+    "bbox_grounding": "grounding",
+    "bbox_grounding.v1": "grounding",
+    "table_qa": "table_qa",
+    "table_qa.v1": "table_qa",
+}
+_FORWARDED_VISUAL_EXTRA_KEYS: frozenset[str] = frozenset(
+    {
+        "panels",
+        "panel_count",
+        "has_footnote",
+        "skin",
+        "saas_skin",
+        "viewport",
+        "viewport_preset",
+        "overlays",
+        "disabled_lookalike",
+        "disabled_lookalikes",
+        "target_label",
+        "target_controls",
+        "task_type",
+        "ui_task_type",
+        "verifier_id",
+        "modal_title",
+        "modal_body",
+        "toast_text",
+        "dropdown_options",
+        "max_questions",
+        "multi_task",
+    }
+)
+
+
+def _normalize_ui_task_types(
+    explicit_list: Sequence[str] | None,
+    extra_ui: Mapping[str, Any],
+) -> tuple[UITaskKind, ...]:
+    """Resolve UI task types without ever sneaking hidden layout/mcq/fields tasks onto grounding."""
+    raw_candidates: list[str] = []
+    if explicit_list:
+        raw_candidates.extend(str(t) for t in explicit_list)
+    elif isinstance(extra_ui.get("ui_task_types"), Sequence) and not isinstance(
+        extra_ui.get("ui_task_types"), (str, bytes)
+    ):
+        raw_candidates.extend(str(t) for t in extra_ui["ui_task_types"])
+    else:
+        for single_key in ("task_type", "ui_task_type", "verifier_id"):
+            raw_val = extra_ui.get(single_key)
+            if isinstance(raw_val, str) and raw_val.strip():
+                raw_candidates.append(raw_val)
+                break
+
+    if raw_candidates:
+        resolved: list[UITaskKind] = []
+        for item in raw_candidates:
+            norm = item.strip().lower()
+            mapped = _UI_TASK_TYPE_ALIASES.get(norm)
+            if mapped is not None and mapped not in resolved:
+                resolved.append(mapped)
+        if resolved:
+            return tuple(resolved)
+
+    if extra_ui.get("target_label") or extra_ui.get("target_controls"):
+        return ("grounding",)
+    return UI_TASK_TYPES
 
 
 def _check_png_non_blank(png: bytes) -> tuple[bool, str | None, int, int]:
@@ -531,6 +660,8 @@ def generate_multimodal_rows(spec: SynthSpec) -> tuple[list[SynthRow], QualitySt
     * ``"watercolour_briefs"``: Seeded Watercolour painting briefs reusing ``watercolour.pack``.
     """
     domain = spec.domain.strip().lower()
+    if domain in _DASHBOARD_DOMAIN_ALIASES:
+        domain = "dashboard"
     if domain not in SUPPORTED_MULTIMODAL_DOMAINS:
         raise ValueError(
             f"Unsupported multimodal domain {spec.domain!r}; "
@@ -817,20 +948,63 @@ def materialize_visual(
 ) -> MaterializationResult:
     """Materialize a single Multimodal VQA scenario (charts, dashboard, UI, briefs, or custom HTML)."""
     is_dashboard_request = False
-    if isinstance(spec, Mapping) and str(spec.get("domain") or "").strip().lower() == "dashboard":
+    if isinstance(spec, Mapping):
         coerced = dict(spec)
-        coerced["domain"] = "charts"
-        coerced.setdefault("chart_type", "dashboard")
-        parsed = VisualMaterializationSpec.model_validate(coerced)
-        is_dashboard_request = True
-    else:
-        parsed = (
-            spec
-            if isinstance(spec, VisualMaterializationSpec)
-            else VisualMaterializationSpec.model_validate(spec)
-        )
-        if parsed.chart_type == "dashboard" or bool((parsed.extra or {}).get("dashboard")):
+        raw_extra = coerced.get("extra")
+        extra_bucket = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
+        for fkey in list(coerced.keys()):
+            if fkey in _FORWARDED_VISUAL_EXTRA_KEYS:
+                extra_bucket.setdefault(fkey, coerced.pop(fkey))
+        if extra_bucket:
+            coerced["extra"] = extra_bucket
+        raw_dom = str(coerced.get("domain") or "").strip().lower()
+        if raw_dom in _DASHBOARD_DOMAIN_ALIASES:
+            coerced["domain"] = "charts"
+            coerced.setdefault("chart_type", "dashboard")
             is_dashboard_request = True
+        parsed = VisualMaterializationSpec.model_validate(coerced)
+    else:
+        parsed = spec
+
+    parsed_extra = dict(parsed.extra or {})
+    for _first_class_key in (
+        "panels",
+        "has_footnote",
+        "target_label",
+        "target_controls",
+        "overlays",
+        "disabled_lookalike",
+        "viewport",
+        "viewport_preset",
+        "task_type",
+        "skin",
+        "series_names",
+        "verifier_id",
+        "max_questions",
+    ):
+        _fc_val = getattr(parsed, _first_class_key, None)
+        if _fc_val is not None and _first_class_key not in parsed_extra:
+            parsed_extra[_first_class_key] = _fc_val
+    raw_panels = parsed_extra.get("panels")
+    if raw_panels is None:
+        raw_panels = parsed_extra.get("panel_count")
+    try:
+        panels_int = int(raw_panels) if raw_panels is not None and not isinstance(raw_panels, bool) else 0
+    except (TypeError, ValueError):
+        panels_int = 0
+    norm_chart_type = str(parsed.chart_type or "").strip().lower()
+    norm_layout_variant = str(
+        parsed.layout_variant or parsed_extra.get("layout_variant") or ""
+    ).strip().lower()
+    if (
+        str(parsed.domain or "").strip().lower() in _DASHBOARD_DOMAIN_ALIASES
+        or norm_chart_type in _DASHBOARD_CHART_TYPE_ALIASES
+        or norm_layout_variant in _DASHBOARD_LAYOUT_ALIASES
+        or bool(parsed_extra.get("dashboard"))
+        or bool(parsed_extra.get("is_dashboard"))
+        or panels_int >= 4
+    ):
+        is_dashboard_request = True
 
     eff_split = str(split or "train").strip().lower() or "train"
     if eff_split in ("val", "dev"):
@@ -849,6 +1023,9 @@ def materialize_visual(
     if is_dashboard_request:
         vp_w = int(parsed.viewport_width or parsed.width or DASHBOARD_WIDTH)
         vp_h = int(parsed.viewport_height or parsed.height or DASHBOARD_HEIGHT)
+        dash_extra = dict(parsed_extra)
+        if parsed.title and "title" not in dash_extra:
+            dash_extra["title"] = parsed.title
         synth_spec = SynthSpec(
             modality="multimodal_vqa",
             domain="dashboard",
@@ -857,7 +1034,7 @@ def materialize_visual(
             languages=[parsed.language],
             difficulty=parsed.difficulty,
             field_schema=dict(parsed.field_schema),
-            extra=dict(parsed.extra),
+            extra=dash_extra,
         )
         dash = generate_dashboard_spec(
             synth_spec,
@@ -866,11 +1043,22 @@ def materialize_visual(
             viewport_width=vp_w,
             viewport_height=vp_h,
         )
+        raw_dash_max_q = dash_extra.get("max_questions")
+        if raw_dash_max_q is None:
+            raw_dash_max_q = dash_extra.get("questions_per_dashboard")
+        if raw_dash_max_q is not None:
+            dash_max_q = max(1, int(raw_dash_max_q))
+        elif parsed.qa_types:
+            dash_max_q = max(1, len(parsed.qa_types))
+        elif dash_extra.get("multi_task"):
+            dash_max_q = 3
+        else:
+            dash_max_q = 1
         qas = generate_dashboard_qa(
             dash,
             seed=int(seed) ^ 0x3A4B5C6D,
             qa_types=parsed.qa_types,
-            max_questions=int((parsed.extra or {}).get("max_questions", 3)),
+            max_questions=dash_max_q,
         )
         rendered_dash, dash_err = render_dashboard(
             dash,
@@ -882,10 +1070,6 @@ def materialize_visual(
         ok_png, png_err, png_w, png_h = _check_png_non_blank(rendered_dash.png)
         primary_qa = qas[0] if qas else None
         verifier_id = primary_qa.verifier_id if primary_qa is not None else "numeric_answer.v1"
-        generated_dash_prompt = (
-            primary_qa.prompt if primary_qa is not None else f"Analyze dashboard: {dash.title}"
-        )
-        prompt = compose_framed_prompt(parsed.prompt, generated_dash_prompt)
         dash_tasks_payload = [
             {
                 "task_id": f"dq{idx}_{q.qa_type}",
@@ -904,6 +1088,17 @@ def materialize_visual(
             }
             for idx, q in enumerate(qas)
         ]
+        prompt = _compose_multitask_prompt(
+            parsed.prompt,
+            dash_tasks_payload,
+            fallback_prompt=f"Analyze dashboard: {dash.title}",
+        )
+        dash_series_names: list[str] = []
+        for p in dash.panels:
+            if p.chart is not None:
+                for s in p.chart.series:
+                    if s.name and s.name not in dash_series_names:
+                        dash_series_names.append(s.name)
         gt: dict[str, Any] = {
             **rendered_dash.ground_truth,
             "reference": primary_qa.reference if primary_qa is not None else None,
@@ -930,7 +1125,7 @@ def materialize_visual(
                 gt["verifier_config"] = p_vc
                 for k, v in p_vc.items():
                     gt[k] = v
-        critic_issues = critique_vqa(gt)
+        critic_issues = critique_vqa(gt, prompt=prompt)
         gt["critic_issues"] = critic_issues
         passed = bool(ok_png and primary_qa is not None and not critic_issues)
         return MaterializationResult(
@@ -972,11 +1167,19 @@ def materialize_visual(
             ),
             metadata={
                 "domain": "dashboard",
+                "is_dashboard": True,
                 "split": eff_split,
                 "palette_id": dash.palette_id,
                 "panel_count": len(dash.panels),
+                "panel_types": [p.panel_type for p in dash.panels],
+                "canvas_width": png_w,
+                "canvas_height": png_h,
                 "image_width": png_w,
                 "image_height": png_h,
+                "has_footnote": bool(dash.footnotes),
+                "footnote_count": len(dash.footnotes),
+                "series_names": dash_series_names,
+                "verifier_ids": sorted({str(t["verifier_id"]) for t in dash_tasks_payload}),
                 "seed": int(seed),
             },
         )
@@ -1199,35 +1402,109 @@ def materialize_visual(
         )
 
     if domain == "ui":
-        extra_ui = dict(parsed.extra)
-        raw_skin = extra_ui.get("skin") or extra_ui.get("saas_skin")
-        if parsed.screen_type in SAAS_SKINS and not raw_skin:
-            raw_skin = parsed.screen_type
+        extra_ui = dict(parsed_extra)
+        ui_task_types = _normalize_ui_task_types(parsed.ui_task_types, extra_ui)
+
+        raw_skin_candidate = extra_ui.get("skin") or extra_ui.get("saas_skin")
+        raw_vp_preset = extra_ui.get("viewport_preset") or extra_ui.get("viewport")
+        wants_saas_features = bool(
+            raw_skin_candidate
+            or extra_ui.get("overlays")
+            or extra_ui.get("disabled_lookalike")
+            or extra_ui.get("disabled_lookalikes")
+            or extra_ui.get("target_label")
+            or extra_ui.get("target_controls")
+            or "grounding" in ui_task_types
+            or (
+                isinstance(raw_vp_preset, str)
+                and raw_vp_preset.strip().lower()
+                in ("desktop", "desktop_1440", "mobile", "mobile_375", "1440x900", "375x812")
+            )
+            or (
+                parsed.screen_type is not None
+                and parsed.screen_type not in SCREEN_TYPES
+                and resolve_saas_skin(parsed.screen_type) is not None
+            )
+        )
+
+        resolved_skin: str | None = None
+        if raw_skin_candidate:
+            resolved_skin = resolve_saas_skin(str(raw_skin_candidate)) or str(raw_skin_candidate)
+        elif wants_saas_features:
+            resolved_skin = (
+                resolve_saas_skin(parsed.screen_type)
+                or SAAS_SKINS[int(seed) % len(SAAS_SKINS)]
+            )
+
         screen_type: ScreenType = (
             parsed.screen_type  # type: ignore[assignment]
             if parsed.screen_type in SCREEN_TYPES
             else SCREEN_TYPES[int(seed) % len(SCREEN_TYPES)]
         )
-        ui_task_types = (
-            tuple(t for t in parsed.ui_task_types if t in ALL_UI_TASK_TYPES)
-            if parsed.ui_task_types
-            else UI_TASK_TYPES
-        )
-        vp_preset = extra_ui.get("viewport_preset")
-        if vp_preset in UI_VIEWPORT_PRESETS:
-            def_w, def_h = UI_VIEWPORT_PRESETS[vp_preset]
-        elif raw_skin and not is_mobile:
+
+        norm_vp_preset: str | None = None
+        explicit_vp_dims: tuple[int, int] | None = None
+        if isinstance(raw_vp_preset, Mapping):
+            _rw = raw_vp_preset.get("width")
+            _rh = raw_vp_preset.get("height")
+            if isinstance(_rw, (int, float)) and isinstance(_rh, (int, float)) and not isinstance(_rw, bool) and not isinstance(_rh, bool):
+                explicit_vp_dims = (int(_rw), int(_rh))
+        elif raw_vp_preset:
+            norm_vp_preset = normalize_viewport_preset(str(raw_vp_preset))
+        if explicit_vp_dims is not None:
+            def_w, def_h = explicit_vp_dims
+        elif norm_vp_preset is not None and norm_vp_preset in UI_VIEWPORT_PRESETS:
+            def_w, def_h = UI_VIEWPORT_PRESETS[norm_vp_preset]
+        elif resolved_skin and is_mobile:
+            norm_vp_preset = "mobile_375"
+            def_w, def_h = UI_VIEWPORT_PRESETS["mobile_375"]
+        elif resolved_skin:
+            norm_vp_preset = "desktop_1440"
             def_w, def_h = UI_VIEWPORT_PRESETS["desktop_1440"]
         elif is_mobile:
             def_w, def_h = (390, 844)
         else:
             def_w, def_h = (1280, 840)
+
         vp_w = int(parsed.viewport_width or parsed.width or def_w)
         vp_h = int(parsed.viewport_height or parsed.height or def_h)
-        if raw_skin:
-            extra_ui["skin"] = raw_skin
-            if is_mobile and "viewport_preset" not in extra_ui:
+        if resolved_skin:
+            extra_ui["skin"] = resolved_skin
+            if norm_vp_preset:
+                extra_ui["viewport_preset"] = norm_vp_preset
+            elif vp_w <= 520:
                 extra_ui["viewport_preset"] = "mobile_375"
+            else:
+                extra_ui["viewport_preset"] = "desktop_1440"
+
+        # If a SaaS screen already uses real <dialog open> modal overlays, route modal_occlusion
+        # mutation parameters into the real dialog rather than injecting a duplicate fixed card.
+        mut_dicts_for_html: list[dict[str, Any]] = []
+        extra_applied_muts: list[dict[str, Any]] = []
+        raw_overlays = extra_ui.get("overlays")
+        overlays_list = (
+            [str(o).strip().lower() for o in raw_overlays if str(o).strip()]
+            if isinstance(raw_overlays, Sequence) and not isinstance(raw_overlays, (str, bytes))
+            else ([str(raw_overlays).strip().lower()] if isinstance(raw_overlays, str) and raw_overlays.strip() else [])
+        )
+        has_real_modal = any(o in ("modal", "dialog", "modal_dialog") for o in overlays_list)
+        for mut in mut_dicts:
+            op = str(mut.get("op") or "").strip().lower()
+            if op == "modal_occlusion" and resolved_skin and has_real_modal:
+                if mut.get("title") and "modal_title" not in extra_ui:
+                    extra_ui["modal_title"] = str(mut["title"])
+                if mut.get("message") and "modal_body" not in extra_ui:
+                    extra_ui["modal_body"] = str(mut["message"])
+                extra_applied_muts.append(
+                    {
+                        "operator": "modal_occlusion",
+                        "title": str(mut.get("title") or extra_ui.get("modal_title") or "Modal"),
+                        "real_dialog": True,
+                    }
+                )
+            else:
+                mut_dicts_for_html.append(mut)
+
         synth_spec = SynthSpec(
             modality="multimodal_vqa",
             domain="ui",
@@ -1239,7 +1516,10 @@ def materialize_visual(
             extra=extra_ui,
         )
         screen = generate_ui_screen_spec(synth_spec, seed=int(seed), split=eff_split, screen_type=screen_type)
-        mutated_html, applied_muts = _apply_html_visual_mutations(screen.html, mut_dicts, is_chart=False)
+        mutated_html, applied_muts = _apply_html_visual_mutations(
+            screen.html, mut_dicts_for_html, is_chart=False
+        )
+        applied_muts = [*extra_applied_muts, *applied_muts]
         screen = replace(screen, html=mutated_html)
         rendered_page = _render_html_with_optional_renderer(
             screen.html,
@@ -1254,10 +1534,12 @@ def materialize_visual(
             rendered_page, screen
         )
         # Mobile viewport intentionally narrows layouts and may wrap/scroll; allow if PNG + DOM GT valid.
-        effective_ok = bool(ok_png and (ok_ui or (is_mobile and readback is not None)))
+        is_mobile_eff = is_mobile or vp_w <= 520 or screen.viewport_preset in ("mobile_375", "mobile")
+        effective_ok = bool(ok_png and (ok_ui or (is_mobile_eff and readback is not None)))
         grounding_info = extract_ui_grounding_targets(
             readback, image_width=png_w or vp_w, image_height=png_h or vp_h
         )
+        single_ui_task_requested = len(ui_task_types) == 1
         tasks = build_ui_tasks(
             screen,
             image_width=png_w or vp_w,
@@ -1267,22 +1549,11 @@ def materialize_visual(
             task_types=ui_task_types or UI_TASK_TYPES,
             readback=readback,
             split=eff_split,
-            custom_prompt=parsed.prompt,
+            custom_prompt=parsed.prompt if single_ui_task_requested else None,
+            target_label=screen.target_label,
         )
         primary_task = tasks[0] if tasks else None
         verifier_id = primary_task.verifier_id if primary_task is not None else "document_fields.v1"
-        default_ui_prompt = (
-            primary_task.prompt if primary_task is not None else "Extract fields from UI."
-        )
-        if primary_task is not None:
-            prompt = primary_task.prompt
-        elif parsed.prompt and parsed.prompt.strip():
-            if verifier_id == "document_fields.v1" and screen.fields:
-                prompt = _ensure_prompt_has_field_keys(parsed.prompt, sorted(screen.fields.keys()))
-            else:
-                prompt = parsed.prompt
-        else:
-            prompt = default_ui_prompt
         ui_tasks_payload = [
             {
                 "task_id": f"task_{idx}_{t.task_kind}",
@@ -1300,6 +1571,30 @@ def materialize_visual(
             }
             for idx, t in enumerate(tasks)
         ]
+        if ui_tasks_payload:
+            prompt = _compose_multitask_prompt(
+                parsed.prompt,
+                ui_tasks_payload,
+                fallback_prompt="Analyze the UI screenshot.",
+                single_task_already_framed=single_ui_task_requested and len(ui_tasks_payload) == 1,
+            )
+        elif parsed.prompt and parsed.prompt.strip():
+            # Never append fields-JSON contract unless this is strictly a document_fields.v1 task.
+            if (
+                verifier_id == "document_fields.v1"
+                and ui_task_types == ("fields",)
+                and screen.fields
+            ):
+                prompt = _ensure_prompt_has_field_keys(parsed.prompt, sorted(screen.fields.keys()))
+            else:
+                prompt = parsed.prompt
+        else:
+            prompt = "Analyze the UI screenshot."
+
+        overlays_rendered: list[str] = list(screen.overlays)
+        if any(m.get("operator") == "modal_occlusion" for m in applied_muts) and "modal" not in overlays_rendered:
+            overlays_rendered.append("modal")
+
         gt = {
             "fields": dict(screen.fields),
             "field_types": dict(screen.field_types),
@@ -1307,14 +1602,16 @@ def materialize_visual(
             "interactive_elements": grounding_info["interactive_elements"],
             "grounding_targets": grounding_info["clickable_targets"],
             "occluded_targets": grounding_info["occluded_targets"],
+            "disabled_targets": grounding_info["disabled_targets"],
             "excluded_occluded_ids": grounding_info["excluded_occluded_ids"],
             "excluded_disabled_ids": grounding_info["excluded_disabled_ids"],
+            "overlays_rendered": overlays_rendered,
             "primary_reference": primary_task.reference if primary_task is not None else dict(screen.fields),
             "tasks": ui_tasks_payload,
             "mutations_applied": applied_muts,
             "verifier_id": verifier_id,
         }
-        critic_issues = critique_vqa(gt)
+        critic_issues = critique_vqa(gt, prompt=prompt)
         gt["critic_issues"] = critic_issues
         return MaterializationResult(
             media_kind="image",
@@ -1349,15 +1646,26 @@ def materialize_visual(
                 "split": eff_split,
                 "image_width": png_w,
                 "image_height": png_h,
+                "viewport_width": png_w or vp_w,
+                "viewport_height": png_h or vp_h,
+                "grounding_targets": grounding_info["clickable_targets"],
+                "overlays_rendered": overlays_rendered,
+                "disabled_lookalikes": grounding_info["disabled_targets"],
+                "target_label": screen.target_label,
+                "verifier_ids": sorted({str(t["verifier_id"]) for t in ui_tasks_payload}),
                 "seed": int(seed),
             },
         )
 
     # Default: charts
-    extra_cfg = dict(parsed.extra)
+    extra_cfg = dict(parsed_extra)
     if "overlapping_labels" in mut_ops:
         extra_cfg["data_labels_shown"] = True
     field_schema_cfg = dict(parsed.field_schema)
+    if parsed.title and "title" not in field_schema_cfg:
+        field_schema_cfg["title"] = parsed.title
+    if parsed_extra.get("series_names") and "series_names" not in field_schema_cfg:
+        field_schema_cfg["series_names"] = list(parsed_extra["series_names"])
     if "dense_legend" in mut_ops and "series_names" not in field_schema_cfg:
         field_schema_cfg["series_names"] = [
             "North America Core",
@@ -1392,11 +1700,22 @@ def materialize_visual(
     if svg_w != 960 or svg_h != 560:
         colliding = tuple(sorted(detect_colliding_value_labels(chart, width=svg_w, height=svg_h)))
         chart = replace(chart, colliding_label_points=colliding)
+    raw_chart_max_q = extra_cfg.get("max_questions")
+    if raw_chart_max_q is None:
+        raw_chart_max_q = extra_cfg.get("questions_per_chart")
+    if raw_chart_max_q is not None:
+        chart_max_q = max(1, int(raw_chart_max_q))
+    elif parsed.qa_types:
+        chart_max_q = max(1, len(parsed.qa_types))
+    elif extra_cfg.get("multi_task"):
+        chart_max_q = 2
+    else:
+        chart_max_q = 1
     qas = generate_chart_qa(
         chart,
         seed=int(seed) ^ 0x1F2E3D4C,
         qa_types=parsed.qa_types,
-        max_questions=2,
+        max_questions=chart_max_q,
     )
     doc_html = chart_to_html(chart, width=svg_w, height=svg_h)
     doc_html, applied_muts = _apply_html_visual_mutations(doc_html, mut_dicts, is_chart=True)
@@ -1411,10 +1730,6 @@ def materialize_visual(
     mark_geom = compute_chart_mark_geometry(chart, width=svg_w, height=svg_h)
     primary_qa = qas[0] if qas else None
     verifier_id = primary_qa.verifier_id if primary_qa is not None else "numeric_answer.v1"
-    generated_chart_prompt = (
-        primary_qa.prompt if primary_qa is not None else f"Analyze the chart: {chart.title}"
-    )
-    prompt = compose_framed_prompt(parsed.prompt, generated_chart_prompt)
     primary_verifier_config: dict[str, Any] = {}
     if primary_qa is not None:
         for tol_key in ("abs_tol", "rel_tol", "unit"):
@@ -1457,6 +1772,12 @@ def materialize_visual(
             }
         )
 
+    prompt = _compose_multitask_prompt(
+        parsed.prompt,
+        chart_tasks_payload,
+        fallback_prompt=f"Analyze the chart: {chart.title}",
+    )
+
     gt = {
         "title": chart.title,
         "categories": list(chart.categories),
@@ -1491,12 +1812,18 @@ def materialize_visual(
     critic_gt = dict(gt)
     if "overlapping_labels" in mut_ops:
         critic_gt.pop("label_boxes", None)
-    critic_issues = critique_vqa(critic_gt)
+    critic_issues = critique_vqa(critic_gt, prompt=prompt)
     gt["critic_issues"] = critic_issues
     passed = bool(ok_png and not rendered_page.errors and primary_qa is not None and not critic_issues)
     chart_meta: dict[str, Any] = {
         "domain": "charts",
+        "is_dashboard": False,
+        "panel_count": 1,
+        "has_footnote": False,
+        "series_names": [s.name for s in chart.series],
         "split": eff_split,
+        "canvas_width": png_w,
+        "canvas_height": png_h,
         "image_width": png_w,
         "image_height": png_h,
         "seed": int(seed),

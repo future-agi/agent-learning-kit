@@ -17,14 +17,17 @@ import argparse
 import ast
 import contextlib
 import errno
+import functools
 import hashlib
 import html
+import importlib.metadata
 import json
 import os
 import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 from collections import Counter
@@ -897,10 +900,54 @@ class HandlerEntry(_Strict):
     mode: HandlerMode
 
 
+@functools.lru_cache(maxsize=1)
+def _current_alk_build_provenance() -> dict[str, str | None]:
+    """Resolve current ALK git revision and build identifier for suite/env provenance (RC-15)."""
+    git_rev: str | None = None
+    for env_key in ("ALK_GIT_REV", "GIT_COMMIT", "SOURCE_COMMIT"):
+        raw = str(os.environ.get(env_key) or "").strip()
+        if raw:
+            git_rev = raw[:40]
+            break
+    if git_rev is None:
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--short=12", "HEAD"],
+                cwd=str(Path(__file__).resolve().parent),
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            out = (proc.stdout or "").strip()
+            if proc.returncode == 0 and out:
+                git_rev = out[:40]
+        except Exception:  # noqa: BLE001
+            git_rev = None
+
+    build_id = str(os.environ.get("ALK_BUILD_ID") or "").strip() or None
+    if build_id is None:
+        pkg_ver: str | None = None
+        for dist_name in ("agent-learning-kit", "fi-alk", "alk"):
+            try:
+                pkg_ver = importlib.metadata.version(dist_name)
+                if pkg_ver:
+                    break
+            except importlib.metadata.PackageNotFoundError:
+                continue
+        if pkg_ver and git_rev:
+            build_id = f"{pkg_ver}+{git_rev}"
+        else:
+            build_id = git_rev or pkg_ver
+    return {"alk_git_rev": git_rev, "alk_build_id": build_id}
+
+
 class ReleaseProvenance(_Strict):
     generator: str = "fi.alk.harness"
     generator_version: str = "1"
     derived_from: str | None = None
+    alk_git_rev: str | None = None
+    alk_build_id: str | None = None
 
 
 class EnvironmentReleaseV1(_Strict):
@@ -1618,7 +1665,10 @@ def seal_environment_release(
             "files": [
                 record.model_dump() for record in list_files(root, ENVIRONMENT_MANIFEST)
             ],
-            "provenance": {"derived_from": derived_from},
+            "provenance": {
+                "derived_from": derived_from,
+                **_current_alk_build_provenance(),
+            },
             "metadata": effective_metadata,
         },
         "environment_release_invalid",
@@ -2605,7 +2655,10 @@ def seal_suite_release(
             "files": [
                 record.model_dump() for record in list_files(root, SUITE_MANIFEST)
             ],
-            "provenance": {"derived_from": derived_from},
+            "provenance": {
+                "derived_from": derived_from,
+                **_current_alk_build_provenance(),
+            },
             "metadata": dict(metadata or {}),
         },
         "suite_release_invalid",

@@ -82,6 +82,7 @@ def _box_inside(
 def critique_vqa(
     artifact_gt: Mapping[str, Any],
     *,
+    prompt: str | None = None,
     min_panels: int = 4,
     min_text_px: float = 10.0,
 ) -> list[str]:
@@ -95,6 +96,10 @@ def critique_vqa(
     5. Minimum visible text height >= ``min_text_px`` (default 10px).
     6. Grounding targets have unique ``data-gt-id`` values and center hits via ``elementFromPoint``.
     7. Footnote restatement math matches ``raw_value +/- adjustment_amount``.
+    8. Every required task in ``tasks`` has its prompt explicitly present in ``prompt``
+       (zero hidden unprompted graded tasks), multi-task prompts specify the ``answers`` JSON
+       contract with all ``task_id`` keys, and non-fields scenarios never get a fields-JSON
+       key contract appended.
     """
     issues: list[str] = []
 
@@ -296,17 +301,59 @@ def critique_vqa(
                 if abs(expected - float(restated)) > 1e-3:
                     issues.append(f"footnote_math_mismatch:{f_idx}")
 
+    # 8. Prompt task-coverage check: reject any hidden unprompted required tasks
+    eff_prompt = prompt if prompt is not None else artifact_gt.get("prompt")
+    if isinstance(eff_prompt, str):
+        tasks_seq = artifact_gt.get("tasks")
+        if isinstance(tasks_seq, Sequence) and not isinstance(tasks_seq, (str, bytes)):
+            required_tasks = [
+                (idx, t)
+                for idx, t in enumerate(tasks_seq)
+                if isinstance(t, Mapping) and bool(t.get("required", True))
+            ]
+            for idx, t in required_tasks:
+                t_prompt = str(t.get("prompt") or "").strip()
+                tid = str(t.get("task_id") or f"task_{idx}")
+                if not t_prompt:
+                    issues.append(f"required_task_missing_prompt:{tid}")
+                elif t_prompt not in eff_prompt:
+                    issues.append(f"unprompted_required_task:{tid}")
+            if len(required_tasks) > 1:
+                if '"answers"' not in eff_prompt and "'answers'" not in eff_prompt:
+                    issues.append("multitask_prompt_missing_answers_contract")
+                for idx, t in required_tasks:
+                    tid = str(t.get("task_id") or f"task_{idx}")
+                    if tid not in eff_prompt:
+                        issues.append(f"multitask_prompt_missing_task_id:{tid}")
+            if required_tasks:
+                has_fields_task = any(
+                    str(t.get("verifier_id") or "") == "document_fields.v1"
+                    or str(t.get("task_kind") or "") == "fields"
+                    for _idx, t in required_tasks
+                )
+                if (
+                    not has_fields_task
+                    and "Return a single JSON object with exact keys:" in eff_prompt
+                ):
+                    issues.append("non_fields_task_has_fields_contract")
+
     return issues
 
 
 def check_vqa_quality(
     artifact_gt: Mapping[str, Any],
     *,
+    prompt: str | None = None,
     min_panels: int = 4,
     min_text_px: float = 10.0,
 ) -> QualityGateResult:
     """Wrap :func:`critique_vqa` into a :class:`QualityGateResult` for rejection loops."""
-    issues = critique_vqa(artifact_gt, min_panels=min_panels, min_text_px=min_text_px)
+    issues = critique_vqa(
+        artifact_gt,
+        prompt=prompt,
+        min_panels=min_panels,
+        min_text_px=min_text_px,
+    )
     if issues:
         return QualityGateResult.reject(issues[0], issue_count=len(issues), issues=issues)
     return QualityGateResult.ok(issue_count=0)

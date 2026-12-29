@@ -1074,6 +1074,20 @@ def build_materialized_verdict_parts(
                         evidence=evidence,
                     )
                 )
+            elif str(goal.name or "").strip().lower().startswith(("field:", "entity:", "check:")):
+                # P0-7: Never copy overall grade.passed onto structured sub-goals that
+                # did not match any emitted verifier check (blocks phantom sub-goals).
+                assembled.append(
+                    SubGoalResult(
+                        name=goal.name,
+                        held=False,
+                        reason=(
+                            f"unmatched_sub_goal: {goal.name} did not match any emitted verifier check"
+                        ),
+                        judged=False,
+                        evidence=evidence,
+                    )
+                )
             else:
                 assembled.append(
                     SubGoalResult(
@@ -1924,15 +1938,21 @@ def _extract_multitask_answer(
     idx: int,
     task: Mapping[str, Any],
     task_verifier_id: str,
+    task_count: int = 2,
 ) -> str:
-    if isinstance(parsed_json, list) and idx < len(parsed_json):
+    if isinstance(parsed_json, list) and task_count > 1 and idx < len(parsed_json):
         return _stringify_task_answer(parsed_json[idx])
     if isinstance(parsed_json, dict):
         lookup_keys = _task_answer_lookup_keys(idx, task, task_verifier_id)
         for container_key in ("tasks", "answers"):
             container = parsed_json.get(container_key)
-            if isinstance(container, list) and idx < len(container):
-                return _stringify_task_answer(container[idx])
+            if isinstance(container, list):
+                if task_count > 1 and idx < len(container):
+                    return _stringify_task_answer(container[idx])
+                if task_count == 1 and len(container) == 1:
+                    return _stringify_task_answer(container[0])
+                if task_count == 1:
+                    return _stringify_task_answer(container)
             if isinstance(container, dict):
                 for key in lookup_keys:
                     if key in container:
@@ -2089,6 +2109,7 @@ def _grade_multitask_vqa(
             idx=idx,
             task=task,
             task_verifier_id=sub_verifier_id,
+            task_count=len(tasks),
         )
         sub_grade = _grade_single_materialized_response(
             sub_scenario_doc,
@@ -3075,6 +3096,42 @@ def _match_check_for_goal(
     for chk in checks:
         if chk.name.strip().lower() == raw:
             return chk
+    if raw.startswith("entity:"):
+        target_key = raw[len("entity:") :].strip()
+        if target_key:
+            target_norm = _normalize_check_name(target_key)
+            for chk in checks:
+                cname = chk.name.strip().lower()
+                if cname in (f"entity:{target_key}", f"field:{target_key}"):
+                    return chk
+                if cname.startswith(("entity:", "field:")):
+                    ck = cname.split(":", 1)[1].strip()
+                    if target_norm and _normalize_check_name(ck) == target_norm:
+                        return chk
+        return None
+    if raw.startswith("field:"):
+        target_key = raw[len("field:") :].strip()
+        if target_key:
+            target_norm = _normalize_check_name(target_key)
+            for chk in checks:
+                cname = chk.name.strip().lower()
+                if cname.startswith("field:"):
+                    ck = cname[len("field:") :].strip()
+                    if ck == target_key or (target_norm and _normalize_check_name(ck) == target_norm):
+                        return chk
+        return None
+    if raw.startswith("check:"):
+        target_key = raw[len("check:") :].strip()
+        if target_key:
+            target_norm = _normalize_check_name(target_key)
+            for chk in checks:
+                cname = chk.name.strip().lower()
+                stripped = cname[len("check:") :].strip() if cname.startswith("check:") else cname
+                if stripped == target_key or (
+                    target_norm and _normalize_check_name(stripped) == target_norm
+                ):
+                    return chk
+        return None
     for chk in checks:
         cname = chk.name.strip().lower()
         if cname.startswith("field:") and cname[len("field:") :].strip() == raw:
@@ -3105,16 +3162,26 @@ async def _run_wordle_interactive(
         WORDLE_MAX_GUESSES,
         WORDLE_WORD_LENGTH,
         _wordle_tools_schema,
+        check_wordle_hard_mode,
         wordle_feedback,
     )
 
     target_word = str(ground_truth.get("target_word") or "").strip().lower()
     max_guesses = int(ground_truth.get("max_guesses") or WORDLE_MAX_GUESSES)
+    hard_mode = bool(ground_truth.get("hard_mode"))
     tools = _wordle_tools_schema()
+    hard_mode_note = (
+        "\nHARD MODE IS ENABLED: every revealed 'correct' (green) letter must remain in that exact "
+        "position in all subsequent guesses, and every revealed 'present' (yellow) letter must be "
+        "reused in all subsequent guesses."
+        if hard_mode
+        else ""
+    )
     user_prompt = (
         f"{prompt}\n\n"
         f"Use the guess(word=...) tool with a {WORDLE_WORD_LENGTH}-letter lowercase English word "
         f"(up to {max_guesses} guesses) and get_state() if you need to review previous guesses."
+        f"{hard_mode_note}"
     )
 
     messages: list[dict[str, Any]] = [
@@ -3128,6 +3195,7 @@ async def _run_wordle_interactive(
     history: list[dict[str, Any]] = []
     solved = False
     max_greens = 0
+    hard_mode_violations = 0
     total_tokens = 0
     final_answer = ""
 
@@ -3185,6 +3253,7 @@ async def _run_wordle_interactive(
                 result_obj = {
                     "word_length": WORDLE_WORD_LENGTH,
                     "max_guesses": max_guesses,
+                    "hard_mode": hard_mode,
                     "guesses_used": len(history),
                     "guesses_remaining": max(0, max_guesses - len(history)),
                     "solved": solved,
@@ -3234,30 +3303,62 @@ async def _run_wordle_interactive(
                         )
                     )
                 else:
-                    fb = wordle_feedback(word, target_word)
-                    greens = sum(1 for item in fb if item == "correct")
-                    max_greens = max(max_greens, greens)
-                    solved = word == target_word
-                    entry = {"guess": word, "feedback": fb}
-                    history.append(entry)
-                    result_obj = {
-                        **entry,
-                        "solved": solved,
-                        "done": solved or len(history) >= max_guesses,
-                        "guesses_used": len(history),
-                        "guesses_remaining": max(0, max_guesses - len(history)),
-                    }
-                    result_str = json.dumps(result_obj)
-                    calls.append(
-                        Call(
-                            name=fn_name,
-                            arguments=args,
-                            result=result_str,
-                            ok=True,
-                            at=call_at,
+                    violation = (
+                        check_wordle_hard_mode(
+                            word,
+                            [
+                                {"word": row["guess"], "feedback": row["feedback"]}
+                                for row in history
+                            ],
                         )
+                        if hard_mode and history
+                        else None
                     )
-                    final_answer = word
+                    if violation is not None:
+                        hard_mode_violations += 1
+                        result_str = json.dumps(
+                            {
+                                "error": violation,
+                                "hard_mode_violation": True,
+                                "guesses_used": len(history),
+                                "guesses_remaining": max(0, max_guesses - len(history)),
+                            }
+                        )
+                        calls.append(
+                            Call(
+                                name=fn_name,
+                                arguments=args,
+                                result=result_str,
+                                ok=False,
+                                error=violation,
+                                at=call_at,
+                            )
+                        )
+                    else:
+                        fb = wordle_feedback(word, target_word)
+                        greens = sum(1 for item in fb if item == "correct")
+                        max_greens = max(max_greens, greens)
+                        solved = word == target_word
+                        entry = {"guess": word, "feedback": fb}
+                        history.append(entry)
+                        result_obj = {
+                            **entry,
+                            "solved": solved,
+                            "done": solved or len(history) >= max_guesses,
+                            "guesses_used": len(history),
+                            "guesses_remaining": max(0, max_guesses - len(history)),
+                        }
+                        result_str = json.dumps(result_obj)
+                        calls.append(
+                            Call(
+                                name=fn_name,
+                                arguments=args,
+                                result=result_str,
+                                ok=True,
+                                at=call_at,
+                            )
+                        )
+                        final_answer = word
             else:
                 result_str = json.dumps({"error": f"unknown tool {fn_name!r}"})
                 calls.append(
@@ -3307,6 +3408,8 @@ async def _run_wordle_interactive(
         "guesses_used": len(history),
         "max_guesses": max_guesses,
         "max_greens": max_greens,
+        "hard_mode": hard_mode,
+        "hard_mode_violations": hard_mode_violations,
         "history": list(history),
     }
     return final_answer, transcript, calls, state, total_tokens

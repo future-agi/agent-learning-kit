@@ -184,6 +184,8 @@ def _detect_procedural_domain(scenario: Mapping[str, Any]) -> str:
             norm = candidate.strip().lower()
             if norm in ("card_arithmetic", "cards"):
                 return "cards"
+            if norm in ("sqlfix", "sql_fix", "sql"):
+                return "sqlfix"
             if norm in ("wordle", "portsim", "airops"):
                 return norm
     if (
@@ -195,6 +197,16 @@ def _detect_procedural_domain(scenario: Mapping[str, Any]) -> str:
         or "card_values" in meta
     ):
         return "cards"
+    if (
+        "sqlfix" in verifier
+        or "buggy_sql" in gt
+        or "bug_class" in gt
+        or "bug_class" in meta
+        or "bug_class" in spec
+        or "buggy_baseline_score" in gt
+        or "buggy_baseline_score" in meta
+    ):
+        return "sqlfix"
     if "wordle" in verifier or "target_word" in gt or "target_word" in scenario:
         return "wordle"
     if "portsim" in verifier:
@@ -239,6 +251,8 @@ def _compute_procedural_metrics(
     wordle_solve_rates: list[float] = []
     ops_gaps: list[float] = []
     ops_rel_gaps: list[float] = []
+    sqlfix_buggy_baselines: list[float] = []
+    sqlfix_count = 0
     domains_seen: set[str] = set()
 
     for sc in scenarios_data:
@@ -432,11 +446,29 @@ def _compute_procedural_metrics(
                     explicit_gap if 0.0 <= explicit_gap <= 1.0 else min(1.0, explicit_gap / 100.0)
                 )
 
+        elif domain == "sqlfix":
+            sqlfix_count += 1
+            buggy_score = _as_float(
+                sc.get("buggy_baseline_score")
+                if sc.get("buggy_baseline_score") is not None
+                else (
+                    meta.get("buggy_baseline_score")
+                    if meta.get("buggy_baseline_score") is not None
+                    else (
+                        gt.get("buggy_baseline_score")
+                        if gt.get("buggy_baseline_score") is not None
+                        else spec.get("buggy_baseline_score")
+                    )
+                )
+            )
+            if buggy_score is not None:
+                sqlfix_buggy_baselines.append(max(0.0, min(1.0, buggy_score)))
+
     metrics: dict[str, Any] = {
         "domains": sorted(domains_seen),
     }
     tier_votes: list[int] = []  # 0=easy, 1=medium, 2=hard
-    saturated_votes: list[bool] = []
+    domain_saturated: dict[str, bool] = {}
 
     if card_solution_counts or card_requires_fraction:
         mean_sols = _mean(card_solution_counts)
@@ -447,41 +479,66 @@ def _compute_procedural_metrics(
         metrics["avg_cards"] = mean_cards
         if mean_sols >= 5.0 and frac_rate == 0.0 and mean_cards <= 4.5:
             tier_votes.append(0)
-            saturated_votes.append(True)
+            domain_saturated["cards"] = True
         elif mean_sols <= 2.0 or frac_rate >= 0.3 or mean_cards >= 6.0:
             tier_votes.append(2)
-            saturated_votes.append(False)
+            domain_saturated["cards"] = False
         else:
             tier_votes.append(1)
-            saturated_votes.append(False)
+            domain_saturated["cards"] = False
 
     if wordle_solve_rates:
         mean_solve = _mean(wordle_solve_rates)
         metrics["greedy_hard_mode_solve_rate"] = mean_solve
         if mean_solve >= 0.90:
             tier_votes.append(0)
-            saturated_votes.append(True)
+            domain_saturated["wordle"] = True
         elif mean_solve < 0.60:
             tier_votes.append(2)
-            saturated_votes.append(False)
+            domain_saturated["wordle"] = False
         else:
             tier_votes.append(1)
-            saturated_votes.append(False)
+            domain_saturated["wordle"] = False
 
     if ops_rel_gaps:
         mean_gap = _mean(ops_gaps)
         mean_rel = _mean(ops_rel_gaps)
         metrics["greedy_vs_optimal_gap"] = mean_rel
         metrics["greedy_gap_abs"] = mean_gap
+        ops_domain_key = "airops" if "airops" in domains_seen and "portsim" not in domains_seen else "portsim"
         if mean_rel < 0.05:
             tier_votes.append(0)
-            saturated_votes.append(True)
+            domain_saturated[ops_domain_key] = True
         elif mean_rel >= 0.20:
             tier_votes.append(2)
-            saturated_votes.append(False)
+            domain_saturated[ops_domain_key] = False
         else:
             tier_votes.append(1)
-            saturated_votes.append(False)
+            domain_saturated[ops_domain_key] = False
+
+    if sqlfix_count > 0:
+        metrics["sqlfix_count"] = sqlfix_count
+        if sqlfix_buggy_baselines:
+            mean_buggy = _mean(sqlfix_buggy_baselines)
+            metrics["sqlfix_buggy_baseline_score"] = mean_buggy
+            if mean_buggy >= 0.70:
+                tier_votes.append(0)
+                domain_saturated["sqlfix"] = True
+            elif mean_buggy <= 0.25:
+                tier_votes.append(2)
+                domain_saturated["sqlfix"] = False
+            else:
+                tier_votes.append(1)
+                domain_saturated["sqlfix"] = False
+        else:
+            tier_votes.append(1)
+            domain_saturated["sqlfix"] = False
+
+    if domain_saturated:
+        metrics["domain_saturated"] = dict(sorted(domain_saturated.items()))
+        metrics["saturated_domains"] = sorted(
+            dom for dom, is_sat in domain_saturated.items() if is_sat
+        )
 
     if not tier_votes:
         return metrics, "medium", False
@@ -489,7 +546,8 @@ def _compute_procedural_metrics(
     tier: DifficultyTier = (
         "easy" if avg_vote < 0.6 else ("hard" if avg_vote >= 1.5 else "medium")
     )
-    saturated = all(saturated_votes) and bool(saturated_votes)
+    # Require saturation checks per domain (any saturated domain flags suite saturation).
+    saturated = any(domain_saturated.values())
     return metrics, tier, saturated
 
 
@@ -887,7 +945,7 @@ def calibrate_suite(
             probe_pass_rate=None,
             rounds=0,
             escalated=False,
-            status="saturated" if structural_saturated else "calibrated",
+            status="unprobed",
             target_band=(low, high),
         )
 

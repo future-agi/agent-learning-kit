@@ -74,6 +74,10 @@ SQLFIX_BUG_CLASSES: tuple[str, ...] = (
     "date_window_off_by_one",
     "timezone_shift",
 )
+_BUG_CLASS_ALIASES: dict[str, str] = {
+    "date_window": "date_window_off_by_one",
+}
+SQLFIX_MAX_BUGGY_BASELINE_SCORE: float = 0.50
 
 _SEGMENTS: tuple[str, ...] = ("enterprise", "midmarket", "smb", "consumer")
 _REGIONS: tuple[str, ...] = ("americas", "emea", "apac", "latam")
@@ -203,12 +207,15 @@ def _build_join_fanout_task(
         f"ORDER BY c.{group_col} ASC;"
     )
 
+    metric_desc = (
+        "total order revenue (`orders.total_amount`)"
+        if metric_col == "total_amount"
+        else "total shipping revenue (`orders.shipping_fee`)"
+    )
     spec = (
-        f"Fix the dbt-style revenue rollup query for completed orders grouped by `customers.{group_col}`. "
-        f"Return exact columns `({group_col}, {metric_label}, total_units)` ordered by `{group_col}` ascending, "
-        f"where `{metric_label}` is the rounded (2 decimal places) sum of `orders.{metric_col}` counting each "
-        f"completed order ONCE (without multiplying order-level amounts across line items), and `total_units` is "
-        f"the sum of `order_items.qty` across those completed orders."
+        f"Report {metric_desc}, rounded to 2 decimal places as `{metric_label}`, and total item quantity "
+        f"(`order_items.qty`) as `total_units` per customer `{group_col}` for completed orders. "
+        f"Return exact columns `({group_col}, {metric_label}, total_units)` ordered by `{group_col}` ascending."
     )
     return {
         "bug_class": "join_fanout",
@@ -324,11 +331,11 @@ def _build_null_semantics_task(
             "ORDER BY c.segment ASC;"
         )
         spec = (
-            "Fix the external-revenue summary query by `customers.segment` for `completed` orders. "
-            "Exclude orders whose `promo_code` is `'INTERNAL'` (orders with `NULL` `promo_code` are "
-            "regular non-promo customer orders and MUST be included) and exclude customers listed in "
-            "`excluded_accounts` (noting `excluded_accounts.customer_id` may contain `NULL` audit rows "
-            "that should not exclude everyone). Return `(segment, order_count, net_revenue)` ordered by `segment` ASC."
+            "Report external completed-order volume (`order_count`) and rounded (2 decimal places) revenue "
+            "(`net_revenue`) per customer `segment`. Exclude internal promo orders (`promo_code = 'INTERNAL'`) "
+            "and exclude any customer whose `customer_id` appears in `excluded_accounts`; regular non-promotional "
+            "customer orders are external revenue and belong in the totals. "
+            "Return exact columns `(segment, order_count, net_revenue)` ordered by `segment` ascending."
         )
     else:
         buggy_sql = (
@@ -358,10 +365,12 @@ def _build_null_semantics_task(
             "ORDER BY c.segment ASC;"
         )
         spec = (
-            "Fix the external-revenue & effective-discount summary by `customers.segment` for `completed` orders. "
-            "Include orders with `NULL` `promo_code` (excluding only `promo_code = 'INTERNAL'`), and treat `NULL` "
-            "`discount_pct` as `0.0` when computing `avg_discount_pct` (rounded to 2 decimal places). "
-            "Return `(segment, order_count, net_revenue, avg_discount_pct)` ordered by `segment` ASC."
+            "Report external completed-order volume (`order_count`), rounded (2 decimal places) revenue "
+            "(`net_revenue`), and effective average discount percentage (`avg_discount_pct`, rounded to "
+            "2 decimal places across all included orders, where non-discounted orders carry a 0% discount) "
+            "per customer `segment`. Exclude internal promo orders (`promo_code = 'INTERNAL'`); regular "
+            "non-promotional customer orders belong in the report. "
+            "Return exact columns `(segment, order_count, net_revenue, avg_discount_pct)` ordered by `segment` ascending."
         )
 
     return {
@@ -404,6 +413,7 @@ def _build_date_window_task(
     n_accounts = max(8, n_rows // 3)
     boundary_timestamps = [
         f"{start_str} 00:00:00",
+        f"{end_day_str} 04:30:00",
         f"{end_day_str} 09:15:00",
         f"{end_day_str} 18:42:10",
         f"{end_day_str} 23:59:59",
@@ -454,11 +464,7 @@ def _build_date_window_task(
     hidden_rng = random.Random(rng.getrandbits(64) ^ 0x5A17C0DE)
     hidden_seed_sql = _populate_seed(hidden_rng, extra_rows=4)
 
-    use_upper_inclusive_bug = tier == "hard" and rng.random() < 0.4
-    if use_upper_inclusive_bug:
-        buggy_where = f"p.paid_at >= '{start_str} 00:00:00' AND p.paid_at <= '{next_month_str} 00:00:00'"
-    else:
-        buggy_where = f"p.paid_at BETWEEN '{start_str}' AND '{end_day_str}'"
+    buggy_where = f"p.paid_at BETWEEN '{start_str}' AND '{end_day_str}'"
 
     buggy_sql = (
         "SELECT\n"
@@ -485,11 +491,11 @@ def _build_date_window_task(
         "GROUP BY a.region\n"
         "ORDER BY a.region ASC;"
     )
+    month_name = datetime(2026, month, 1).strftime("%B %Y")
     spec = (
-        f"Fix the monthly settled-payments report by `accounts.region` for the full calendar month "
-        f"`2026-{month:02d}` (all timestamps from `{start_str} 00:00:00` inclusive up to `{next_month_str} 00:00:00` "
-        f"exclusive — including intraday timestamps on `{end_day_str}`, and excluding midnight of `{next_month_str}`). "
-        f"Return `(region, payment_count, settled_usd)` ordered by `region` ASC."
+        f"Report settled payment count (`payment_count`) and rounded (2 decimal places) settled amount "
+        f"(`settled_usd`) per account `region` for the calendar month of {month_name} (`2026-{month:02d}`). "
+        f"Return exact columns `(region, payment_count, settled_usd)` ordered by `region` ascending."
     )
     return {
         "bug_class": "date_window_off_by_one",
@@ -587,11 +593,17 @@ def _build_timezone_shift_task(
         f"GROUP BY DATE(datetime(t.created_at_utc, {sqlite_modifiers}))\n"
         "ORDER BY business_date ASC;"
     )
+    tz_business_names = {
+        "Asia/Kolkata (IST, UTC+05:30)": "India Standard Time (IST, Asia/Kolkata)",
+        "Asia/Tokyo (JST, UTC+09:00)": "Japan Standard Time (JST, Asia/Tokyo)",
+        "America/Los_Angeles (PST, UTC-08:00)": "Pacific Standard Time (PST, fixed standard time)",
+        "America/New_York (EST, UTC-05:00)": "Eastern Standard Time (EST, fixed standard time)",
+    }
+    tz_display = tz_business_names.get(tz_label, tz_label)
     spec = (
-        f"Fix the daily captured-transactions report so that `business_date` buckets transactions by "
-        f"local calendar date in `{tz_label}` (offset `{tz_offset_str}` from UTC) rather than UTC date. "
-        f"Timestamps in `transactions.created_at_utc` are stored in UTC (`YYYY-MM-DD HH:MM:SS`). "
-        f"Return `(business_date, tx_count, gross_volume)` ordered by `business_date` ASC."
+        f"Report daily captured transaction count (`tx_count`) and rounded (2 decimal places) gross volume "
+        f"(`gross_volume`) by local business date (`business_date`, formatted `YYYY-MM-DD`) in {tz_display}. "
+        f"Return exact columns `(business_date, tx_count, gross_volume)` ordered by `business_date` ascending."
     )
     return {
         "bug_class": "timezone_shift",
@@ -625,7 +637,8 @@ def build_sqlfix_task(
 ) -> dict[str, Any]:
     """Generate and oracle-verify one deterministic procedural SQLFix task."""
     if bug_class is not None:
-        eff_bug = str(bug_class).strip().lower()
+        raw_bug = str(bug_class).strip().lower()
+        eff_bug = _BUG_CLASS_ALIASES.get(raw_bug, raw_bug)
         if eff_bug not in _BUG_BUILDERS:
             raise ValueError(
                 f"unknown sqlfix bug_class {bug_class!r}; expected one of {list(SQLFIX_BUG_CLASSES)}"
@@ -663,7 +676,7 @@ def build_sqlfix_task(
             "float_tol": DEFAULT_SQL_FLOAT_TOL,
             "accept_json_rows": False,
         }
-        # Self-verify: oracle passes (score==1.0) and buggy query fails (score<1.0)!
+        # Self-verify: oracle passes (score==1.0) and buggy query fails decisively (score<0.5)!
         oracle_dec = sqlfix_result_verifier(
             PredictionRecord(
                 task=task_id,
@@ -686,11 +699,16 @@ def build_sqlfix_task(
                 reference=ref_payload,
             )
         )
+        between_ok = (
+            eff_bug != "date_window_off_by_one"
+            or "BETWEEN" in str(raw["buggy_sql"]).upper()
+        )
         if (
             oracle_dec.status is Status.PASSED
             and oracle_dec.score == 1.0
             and buggy_dec.status is Status.FAILED
-            and (buggy_dec.score or 0.0) < 1.0
+            and (buggy_dec.score or 0.0) < SQLFIX_MAX_BUGGY_BASELINE_SCORE
+            and between_ok
         ):
             prompt = (
                 f"SQL Debugging Task ({tier} tier)\n\n"
@@ -1280,11 +1298,11 @@ def generate_sqlfix_tasks(
 
     for idx, (tid, tier) in enumerate(zip(task_ids, tiers_seq, strict=True)):
         split = split_map[tid]
-        chosen_bug = (
-            str(bug_class).strip().lower()
-            if bug_class is not None
-            else SQLFIX_BUG_CLASSES[idx % len(SQLFIX_BUG_CLASSES)]
-        )
+        if bug_class is not None:
+            raw_bug = str(bug_class).strip().lower()
+            chosen_bug = _BUG_CLASS_ALIASES.get(raw_bug, raw_bug)
+        else:
+            chosen_bug = SQLFIX_BUG_CLASSES[idx % len(SQLFIX_BUG_CLASSES)]
         task_seed = derive_seed(
             seed, "sqlfix", eff_difficulty, chosen_bug, idx, tid, seal_secret=eff_secret
         )
@@ -1409,6 +1427,7 @@ __all__ = [
     "GRADER_KIND_SQLFIX",
     "RUNNER_KIND_SQLFIX",
     "SQLFIX_BUG_CLASSES",
+    "SQLFIX_MAX_BUGGY_BASELINE_SCORE",
     "WORLD_RUNTIME_SQLFIX",
     "SqlFixEpisode",
     "SqlFixRunner",

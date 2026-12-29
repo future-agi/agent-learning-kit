@@ -413,6 +413,7 @@ def test_materialize_batch_and_seal_design_end_to_end_inv2_isolation(
                 tag=f"batch-{idx}-{split}-{base_seed}",
                 ground_truth={
                     "fields": {"invoice_no": f"INV-{idx}", "status": "CANCELLED" if idx == 0 else "ACTIVE"},
+                    "annotations": [{"op": "diagonal_stamp", "text": "VOID"}] if idx == 0 else [],
                     "secret_gt_marker": f"PRIVATE_GT_MARKER_{split.upper()}_{idx}",
                 },
             )
@@ -975,7 +976,11 @@ def test_p1_1_and_p2_1_held_out_test_specs_and_cost_metrics_never_leak_into_publ
         lambda directives, *, base_seed, splits, cache_dir: [
             _fake_result(
                 tag=f"doc-{idx}",
-                ground_truth={"fields": {"grand_total": "₹88,776.00", "secret_code": "DOC_SECRET_777"}},
+                ground_truth={
+                    "fields": {"grand_total": "₹88,776.00", "secret_code": "DOC_SECRET_777"},
+                    "field_metadata": {"grand_total": {"was_overwritten": True}},
+                    "damage_records": [{"op": "handwritten_overwrite", "target_field": "grand_total"}],
+                },
             )
             for idx, _ in enumerate(directives)
         ],

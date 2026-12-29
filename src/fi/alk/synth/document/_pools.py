@@ -691,6 +691,181 @@ RECEIPT_ITEMS: tuple[tuple[str, int, int], ...] = (
 )
 
 TAX_RATES_BPS: tuple[int, ...] = (500, 750, 825, 1000, 1200, 1500)
+GST_SLAB_RATES_PCT: tuple[int, ...] = (0, 5, 12, 18, 28)
+_POSITIVE_GST_SLAB_RATES_PCT: tuple[int, ...] = (5, 12, 18, 28)
+
+_GST_SCHEMA_SIGNAL_KEYS: frozenset[str] = frozenset(
+    {
+        "vendor_gstin",
+        "buyer_gstin",
+        "customer_gstin",
+        "gstin",
+        "cgst",
+        "cgst_amount",
+        "cgst_total",
+        "sgst",
+        "sgst_amount",
+        "sgst_total",
+        "igst",
+        "igst_amount",
+        "igst_total",
+        "irn",
+        "eway_bill",
+        "eway_bill_number",
+        "place_of_supply",
+        "hsn",
+        "hsn_code",
+        "reverse_charge",
+    }
+)
+
+
+def _normalize_indian_state_code(raw: str | int | None) -> str | None:
+    """Normalize an Indian GST state code (e.g. '29', 29, 'KA', 'Karnataka') to 2-digit code."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        padded = cleaned.zfill(2)
+        if padded in INDIAN_STATE_CODES:
+            return padded
+        raise ValueError(f"unknown Indian GST state code {raw!r}")
+    upper = cleaned.upper()
+    for code, (name, abbr) in INDIAN_STATE_CODES.items():
+        if upper == abbr.upper() or upper == name.upper():
+            return code
+    # Handle strings like "Karnataka (29)" or "KA(29)".
+    digits = "".join(ch for ch in cleaned if ch.isdigit())
+    if len(digits) in (1, 2):
+        padded = digits.zfill(2)
+        if padded in INDIAN_STATE_CODES:
+            return padded
+    raise ValueError(f"unknown Indian GST state code {raw!r}")
+
+
+def _resolve_gst_state_pair(
+    rng: random.Random,
+    *,
+    inter_state: bool | None = None,
+    vendor_state_code: str | int | None = None,
+    buyer_state_code: str | int | None = None,
+    state_codes: Sequence[str | int] | Mapping[str, Any] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Select valid Indian supplier & buyer companies honoring state_codes and intra/inter-state."""
+    v_sc = _normalize_indian_state_code(vendor_state_code)
+    b_sc = _normalize_indian_state_code(buyer_state_code)
+
+    if state_codes is not None:
+        if isinstance(state_codes, Mapping):
+            if v_sc is None:
+                v_sc = _normalize_indian_state_code(
+                    state_codes.get("vendor")
+                    or state_codes.get("supplier")
+                    or state_codes.get("vendor_state_code")
+                    or state_codes.get("supplier_state_code")
+                )
+            if b_sc is None:
+                b_sc = _normalize_indian_state_code(
+                    state_codes.get("buyer")
+                    or state_codes.get("recipient")
+                    or state_codes.get("buyer_state_code")
+                )
+        elif isinstance(state_codes, Sequence) and not isinstance(state_codes, (str, bytes)):
+            parsed_codes = [_normalize_indian_state_code(c) for c in state_codes if c is not None]
+            parsed_codes = [c for c in parsed_codes if c is not None]
+            if len(parsed_codes) == 1:
+                if v_sc is None:
+                    v_sc = parsed_codes[0]
+                if b_sc is None and inter_state is False:
+                    b_sc = parsed_codes[0]
+            elif len(parsed_codes) >= 2:
+                if v_sc is None:
+                    v_sc = parsed_codes[0]
+                if b_sc is None:
+                    b_sc = parsed_codes[1]
+
+    if inter_state is False:
+        if v_sc is not None and b_sc is None:
+            b_sc = v_sc
+        elif b_sc is not None and v_sc is None:
+            v_sc = b_sc
+        elif v_sc is not None and b_sc is not None and v_sc != b_sc:
+            # Explicit intra-state regime takes precedence: align buyer to supplier state.
+            b_sc = v_sc
+
+    def _pick_or_synthesize_company(
+        target_sc: str | None,
+        *,
+        exclude_name: str | None = None,
+        exclude_state_code: str | None = None,
+    ) -> dict[str, str]:
+        if target_sc is not None:
+            pool = [
+                c
+                for c in INDIAN_COMPANIES
+                if c["state_code"] == target_sc and c["name"] != exclude_name
+            ]
+            if pool:
+                return dict(rng.choice(pool))
+            # Synthesize a deterministic Indian company in target_sc with valid Mod-36 GSTIN.
+            base_candidates = [c for c in INDIAN_COMPANIES if c["name"] != exclude_name]
+            base = dict(rng.choice(base_candidates or INDIAN_COMPANIES))
+            state_name, state_abbr = INDIAN_STATE_CODES[target_sc]
+            pan = generate_pan(rng, entity_type="C", name_initial=base["name"][:1])
+            gstin = generate_gstin(rng, state_code=target_sc, pan=pan)
+            pin_prefix = f"{max(11, min(85, int(target_sc) + 10)):02d}"
+            pin = f"{pin_prefix}{rng.randint(1000, 9999)}"
+            base["state"] = state_name
+            base["state_code"] = target_sc
+            base["city"] = state_name
+            base["pin"] = pin
+            base["city_zip"] = f"{state_name}, {state_abbr} {pin}"
+            base["pan"] = pan
+            base["gstin"] = gstin
+            base["tax_id"] = gstin
+            return base
+
+        pool = [
+            c
+            for c in INDIAN_COMPANIES
+            if c["name"] != exclude_name
+            and (exclude_state_code is None or c["state_code"] != exclude_state_code)
+        ]
+        return dict(rng.choice(pool or INDIAN_COMPANIES))
+
+    if v_sc is not None:
+        supplier = _pick_or_synthesize_company(v_sc)
+    elif inter_state is False:
+        # Prefer states with >= 2 companies in INDIAN_COMPANIES for authentic intra-state pairs.
+        counts: dict[str, int] = {}
+        for comp in INDIAN_COMPANIES:
+            counts[comp["state_code"]] = counts.get(comp["state_code"], 0) + 1
+        multi_state_cos = [c for c in INDIAN_COMPANIES if counts.get(c["state_code"], 0) >= 2]
+        supplier = dict(rng.choice(multi_state_cos or INDIAN_COMPANIES))
+    else:
+        supplier = dict(rng.choice(INDIAN_COMPANIES))
+
+    if b_sc is not None:
+        if inter_state is True and b_sc == supplier["state_code"]:
+            buyer = _pick_or_synthesize_company(
+                None, exclude_name=supplier["name"], exclude_state_code=supplier["state_code"]
+            )
+        else:
+            buyer = _pick_or_synthesize_company(b_sc, exclude_name=supplier["name"])
+    elif inter_state is False:
+        buyer = _pick_or_synthesize_company(
+            supplier["state_code"], exclude_name=supplier["name"]
+        )
+    elif inter_state is True:
+        buyer = _pick_or_synthesize_company(
+            None, exclude_name=supplier["name"], exclude_state_code=supplier["state_code"]
+        )
+    else:
+        buyer = _pick_or_synthesize_company(None, exclude_name=supplier["name"])
+
+    return supplier, buyer
 
 BANK_NAMES: tuple[dict[str, str], ...] = (
     {
@@ -2174,12 +2349,47 @@ def sample_invoice_data(
     *,
     difficulty: str = "medium",
     field_schema: Mapping[str, Any] | None = None,
+    is_gst: bool | None = None,
+    inter_state: bool | None = None,
+    vendor_state_code: str | int | None = None,
+    buyer_state_code: str | int | None = None,
+    state_codes: Sequence[str | int] | Mapping[str, Any] | None = None,
+    n_items: int | None = None,
 ) -> dict[str, Any]:
-    """Generate a mathematically reconciled commercial invoice payload."""
-    vendor = rng.choice(COMPANIES)
-    other_companies = [c for c in COMPANIES if c["name"] != vendor["name"]]
-    buyer = rng.choice(other_companies)
-    currency_code, symbol = rng.choice(CURRENCIES)
+    """Generate a mathematically reconciled commercial (or Indian GST) invoice payload."""
+    schema_keys = {k.lower() for k, _ft, _m in _parse_field_schema_entries(field_schema)}
+    gst_mode = bool(
+        is_gst is True
+        or (
+            is_gst is None
+            and (
+                bool(schema_keys & _GST_SCHEMA_SIGNAL_KEYS)
+                or inter_state is not None
+                or vendor_state_code is not None
+                or buyer_state_code is not None
+                or state_codes is not None
+            )
+        )
+    )
+
+    if gst_mode:
+        supplier, buyer_co = _resolve_gst_state_pair(
+            rng,
+            inter_state=inter_state,
+            vendor_state_code=vendor_state_code,
+            buyer_state_code=buyer_state_code,
+            state_codes=state_codes,
+        )
+        vendor = {**supplier, "tax_id": supplier["gstin"]}
+        buyer = {**buyer_co, "tax_id": buyer_co["gstin"]}
+        currency_code, symbol = ("INR", "₹")
+        is_inter = supplier["state_code"] != buyer_co["state_code"]
+    else:
+        vendor = rng.choice(COMPANIES)
+        other_companies = [c for c in COMPANIES if c["name"] != vendor["name"]]
+        buyer = rng.choice(other_companies)
+        currency_code, symbol = rng.choice(CURRENCIES)
+        is_inter = False
 
     issue_date = sample_iso_date(rng)
     issue_dt = date.fromisoformat(issue_date)
@@ -2188,10 +2398,15 @@ def sample_invoice_data(
     invoice_number = f"INV-{issue_dt.year}-{rng.randint(10000, 99999)}"
     po_number = f"PO-{rng.randint(20000, 99999)}"
 
-    n_items = _line_count_for_difficulty(difficulty, rng, lo=3, hi=6)
-    chosen_items = rng.sample(INVOICE_ITEMS, k=n_items)
+    eff_n_items = (
+        max(1, min(len(INVOICE_ITEMS), int(n_items)))
+        if n_items is not None
+        else _line_count_for_difficulty(difficulty, rng, lo=3, hi=6)
+    )
+    chosen_items = rng.sample(INVOICE_ITEMS, k=eff_n_items)
     lines: list[dict[str, Any]] = []
     subtotal = Decimal("0.00")
+    fmt_amt = format_indian_currency if gst_mode else (lambda val: format_money(val, symbol))
     for idx, (sku, desc, lo_c, hi_c) in enumerate(chosen_items):
         qty = rng.randint(1, 8)
         unit_price = _money_from_cents(rng.randint(lo_c, hi_c))
@@ -2204,22 +2419,47 @@ def sample_invoice_data(
                 "description": desc,
                 "qty": qty,
                 "unit_price": unit_price,
-                "unit_price_str": format_money(unit_price, symbol),
+                "unit_price_str": fmt_amt(unit_price),
                 "line_total": line_total,
-                "line_total_str": format_money(line_total, symbol),
+                "line_total_str": fmt_amt(line_total),
             }
         )
 
-    tax_bps = rng.choice(TAX_RATES_BPS)
-    tax_rate_pct = (Decimal(tax_bps) / Decimal(100)).quantize(_CENT, rounding=ROUND_HALF_UP)
-    tax_amount = (subtotal * Decimal(tax_bps) / Decimal(10_000)).quantize(
-        _CENT, rounding=ROUND_HALF_UP
-    )
-    grand_total = (subtotal + tax_amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+    if gst_mode:
+        gst_rate_pct = rng.choice(_POSITIVE_GST_SLAB_RATES_PCT)
+        tax_rate_pct = Decimal(gst_rate_pct).quantize(_CENT, rounding=ROUND_HALF_UP)
+        gst_split = compute_gst_split(
+            subtotal, gst_rate_pct, vendor["state_code"], buyer["state_code"]
+        )
+        cgst_amt = gst_split["cgst"]
+        sgst_amt = gst_split["sgst"]
+        igst_amt = gst_split["igst"]
+        tax_amount = gst_split["total_tax"]
+        grand_total = (subtotal + tax_amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+        fy_start = issue_dt.year if issue_dt.month >= 4 else issue_dt.year - 1
+        fy_str = f"{fy_start}-{str(fy_start + 1)[-2:]}"
+        irn = generate_irn(
+            rng, supplier_gstin=vendor["gstin"], invoice_number=invoice_number, fy=fy_str
+        )
+        eway_bill = generate_eway_bill(rng)
+        place_of_supply = f"{buyer['state']} ({buyer['state_code']})"
+    else:
+        tax_bps = rng.choice(TAX_RATES_BPS)
+        tax_rate_pct = (Decimal(tax_bps) / Decimal(100)).quantize(_CENT, rounding=ROUND_HALF_UP)
+        tax_amount = (subtotal * Decimal(tax_bps) / Decimal(10_000)).quantize(
+            _CENT, rounding=ROUND_HALF_UP
+        )
+        grand_total = (subtotal + tax_amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+        cgst_amt = Decimal("0.00")
+        sgst_amt = Decimal("0.00")
+        igst_amt = Decimal("0.00")
+        irn = ""
+        eway_bill = ""
+        place_of_supply = ""
 
-    subtotal_str = format_money(subtotal, symbol)
-    tax_amount_str = format_money(tax_amount, symbol)
-    grand_total_str = format_money(grand_total, symbol)
+    subtotal_str = fmt_amt(subtotal)
+    tax_amount_str = fmt_amt(tax_amount)
+    grand_total_str = fmt_amt(grand_total)
     line_items_summary = "; ".join(
         f"{ln['description']} x{ln['qty']} ({ln['line_total_str']})" for ln in lines
     )
@@ -2258,6 +2498,27 @@ def sample_invoice_data(
         "line_items": ("string", line_items_summary),
         "items": ("string", line_items_summary),
     }
+    if gst_mode:
+        invoice_aliases.update(
+            {
+                "buyer_gstin": ("string", str(buyer["gstin"])),
+                "customer_gstin": ("string", str(buyer["gstin"])),
+                "irn": ("string", irn),
+                "eway_bill": ("string", eway_bill),
+                "eway_bill_number": ("string", eway_bill),
+                "place_of_supply": ("string", place_of_supply),
+                "cgst": ("currency", format_indian_currency(cgst_amt)),
+                "cgst_amount": ("currency", format_indian_currency(cgst_amt)),
+                "cgst_total": ("currency", format_indian_currency(cgst_amt)),
+                "sgst": ("currency", format_indian_currency(sgst_amt)),
+                "sgst_amount": ("currency", format_indian_currency(sgst_amt)),
+                "sgst_total": ("currency", format_indian_currency(sgst_amt)),
+                "igst": ("currency", format_indian_currency(igst_amt)),
+                "igst_amount": ("currency", format_indian_currency(igst_amt)),
+                "igst_total": ("currency", format_indian_currency(igst_amt)),
+                "reverse_charge": ("bool", "No"),
+            }
+        )
 
     custom_fields = generate_custom_field_values(
         field_schema or {},
@@ -2266,7 +2527,7 @@ def sample_invoice_data(
         builtin_gt_keys=invoice_builtin_keys,
         builtin_aliases=invoice_aliases,
     )
-    return {
+    out_payload: dict[str, Any] = {
         "vendor": vendor,
         "buyer": buyer,
         "currency_code": currency_code,
@@ -2286,7 +2547,24 @@ def sample_invoice_data(
         "grand_total": grand_total,
         "grand_total_str": grand_total_str,
         "custom_fields": custom_fields,
+        "is_gst": gst_mode,
     }
+    if gst_mode:
+        out_payload.update(
+            {
+                "is_inter_state": is_inter,
+                "cgst_total": cgst_amt,
+                "cgst_total_str": format_indian_currency(cgst_amt),
+                "sgst_total": sgst_amt,
+                "sgst_total_str": format_indian_currency(sgst_amt),
+                "igst_total": igst_amt,
+                "igst_total_str": format_indian_currency(igst_amt),
+                "irn": irn,
+                "eway_bill": eway_bill,
+                "place_of_supply": place_of_supply,
+            }
+        )
+    return out_payload
 
 
 def sample_receipt_data(
@@ -2814,23 +3092,21 @@ def sample_gst_invoice_data(
     skin: str = "tally",
     n_lines: int | None = None,
     inter_state: bool | None = None,
+    vendor_state_code: str | int | None = None,
+    buyer_state_code: str | int | None = None,
+    state_codes: Sequence[str | int] | Mapping[str, Any] | None = None,
     reverse_charge: bool | None = None,
     difficulty: str = "medium",
     field_schema: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate a production-grade Indian B2B GST tax invoice (12–25 lines, HSN/SAC summary, CGST/SGST vs IGST)."""
-    supplier = rng.choice(INDIAN_COMPANIES)
-    if inter_state is True:
-        buyer_pool = [c for c in INDIAN_COMPANIES if c["state_code"] != supplier["state_code"]]
-    elif inter_state is False:
-        buyer_pool = [
-            c
-            for c in INDIAN_COMPANIES
-            if c["state_code"] == supplier["state_code"] and c["name"] != supplier["name"]
-        ]
-    else:
-        buyer_pool = [c for c in INDIAN_COMPANIES if c["name"] != supplier["name"]]
-    buyer = rng.choice(buyer_pool if buyer_pool else INDIAN_COMPANIES)
+    supplier, buyer = _resolve_gst_state_pair(
+        rng,
+        inter_state=inter_state,
+        vendor_state_code=vendor_state_code,
+        buyer_state_code=buyer_state_code,
+        state_codes=state_codes,
+    )
     bank = rng.choice(INDIAN_BANKS)
 
     is_inter = supplier["state_code"] != buyer["state_code"]
@@ -2853,7 +3129,12 @@ def sample_gst_invoice_data(
         line_count = max(1, int(n_lines))
     else:
         line_count = _line_count_for_difficulty(difficulty, rng, lo=12, hi=25)
-    chosen = rng.sample(HSN_SAC_CATALOG, k=min(line_count, len(HSN_SAC_CATALOG)))
+    if line_count <= len(HSN_SAC_CATALOG):
+        chosen = rng.sample(HSN_SAC_CATALOG, k=line_count)
+    else:
+        chosen = list(rng.sample(HSN_SAC_CATALOG, k=len(HSN_SAC_CATALOG)))
+        while len(chosen) < line_count:
+            chosen.append(rng.choice(HSN_SAC_CATALOG))
 
     lines: list[dict[str, Any]] = []
     hsn_agg: dict[tuple[str, int], dict[str, Decimal]] = {}
@@ -2956,6 +3237,22 @@ def sample_gst_invoice_data(
     bank_account_no = f"{rng.randint(1000, 9999)}{rng.randint(10000000, 99999999)}"
     vehicle_no = f"{INDIAN_STATE_CODES[supplier['state_code']][1]}{rng.randint(1, 49):02d}{rng.choice(('AB', 'CD', 'EK', 'MH', 'TR'))}{rng.randint(1000, 9999)}"
 
+    gst_aliases: dict[str, tuple[str, str]] = {
+        "invoice_no": ("string", invoice_number),
+        "invoice_id": ("string", invoice_number),
+        "invoice_date": ("date", issue_date),
+        "customer_name": ("string", str(buyer["name"])),
+        "customer_gstin": ("string", str(buyer["gstin"])),
+        "gstin": ("string", str(supplier["gstin"])),
+        "eway_bill_number": ("string", eway_bill),
+        "cgst_amount": ("currency", format_indian_currency(total_cgst)),
+        "sgst_amount": ("currency", format_indian_currency(total_sgst)),
+        "igst_amount": ("currency", format_indian_currency(total_igst)),
+        "total": ("currency", format_indian_currency(grand_total)),
+        "total_amount": ("currency", format_indian_currency(grand_total)),
+        "currency": ("string", "INR"),
+        "currency_code": ("string", "INR"),
+    }
     custom_fields = generate_custom_field_values(
         field_schema or {},
         rng,
@@ -2988,6 +3285,7 @@ def sample_gst_invoice_data(
                 "amount_in_words",
             }
         ),
+        builtin_aliases=gst_aliases,
     )
 
     return {
@@ -3203,11 +3501,13 @@ def sample_clinical_lab_report_data(
 
         val_str = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
         ref_str = f"{lo:.{dec}f} - {hi:.{dec}f}" if dec > 0 else f"{int(round(lo))} - {int(round(hi))}"
+        gt_key = f"analyte_{str(item['code']).lower()}"
         analytes.append(
             {
                 "index": idx,
                 "code": str(item["code"]),
-                "gt_key": f"analyte_{str(item['code']).lower()}",
+                "gt_key": gt_key,
+                "flag_gt_key": f"{gt_key}_flag",
                 "name": str(item["name"]),
                 "panel": str(item["panel"]),
                 "value": val_str,
@@ -3218,7 +3518,71 @@ def sample_clinical_lab_report_data(
             }
         )
 
-    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol="₹")
+    # Guarantee at least one High ('H') and one Low ('L') abnormal analyte within the
+    # visible single-page window (first 26 analytes) so H/L clinical flag traps are always testable.
+    window_len = min(len(analytes), 26)
+    has_hi = any(a["flag"] == "H" for a in analytes[:window_len])
+    has_lo = any(a["flag"] == "L" for a in analytes[:window_len])
+    if not has_hi and window_len > 0:
+        cand_idx = next(
+            (i for i in range(window_len) if analytes[i]["flag"] == "N"),
+            0,
+        )
+        item = selected[cand_idx]
+        lo, hi, dec = float(item["lo"]), float(item["hi"]), int(item["dec"])
+        span = max(0.1, hi - lo)
+        val = hi + rng.uniform(0.12 * span, 0.38 * span)
+        analytes[cand_idx]["value"] = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
+        analytes[cand_idx]["flag"] = "H"
+        analytes[cand_idx]["is_abnormal"] = True
+        abnormal_count = sum(1 for a in analytes if a["is_abnormal"])
+    if not has_lo and window_len > 1:
+        cand_idx = next(
+            (
+                i
+                for i in range(window_len)
+                if analytes[i]["flag"] == "N" and float(selected[i]["lo"]) > 0.0
+            ),
+            None,
+        )
+        if cand_idx is not None:
+            item = selected[cand_idx]
+            lo, hi, dec = float(item["lo"]), float(item["hi"]), int(item["dec"])
+            span = max(0.1, hi - lo)
+            val = max(0.01, lo - rng.uniform(0.10 * span, 0.30 * span))
+            analytes[cand_idx]["value"] = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
+            analytes[cand_idx]["flag"] = "L"
+            analytes[cand_idx]["is_abnormal"] = True
+            abnormal_count = sum(1 for a in analytes if a["is_abnormal"])
+
+    lab_builtin_keys = frozenset(
+        {
+            "lab_name",
+            "nabl_accreditation",
+            "report_id",
+            "patient_name",
+            "uhid",
+            "patient_age",
+            "patient_sex",
+            "sample_date",
+            "report_date",
+            "referring_doctor",
+            "pathologist_name",
+            "pathologist_reg_no",
+            *(a["gt_key"] for a in analytes),
+            *(a["flag_gt_key"] for a in analytes if a["is_abnormal"]),
+        }
+    )
+    lab_aliases: dict[str, tuple[str, str]] = {
+        a["flag_gt_key"]: ("string", str(a["flag"])) for a in analytes
+    }
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol="₹",
+        builtin_gt_keys=lab_builtin_keys,
+        builtin_aliases=lab_aliases,
+    )
     return {
         "lab": lab,
         "report_id": report_id,

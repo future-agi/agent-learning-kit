@@ -464,4 +464,199 @@ def spoken_entities_verifier(
 spoken_entities_verifier.verifier_id = "spoken_entities.v1"  # type: ignore[attr-defined]
 
 
-__all__ = ["spoken_entities_verifier"]
+# ---------------------------------------------------------------------------
+# ASR transcript extraction & Indian lakh/crore normalization helpers
+# (Consumed by verdict.py for RC-11 / P1-6 clean WER scoring)
+# ---------------------------------------------------------------------------
+
+_INDIAN_SCALE_TRIGGER_WORDS: frozenset[str] = frozenset(
+    {
+        "lakh",
+        "lakhs",
+        "lac",
+        "lacs",
+        "crore",
+        "crores",
+        "karod",
+        "karor",
+        "cr",
+        "hazaar",
+        "hazar",
+        "hajaar",
+        "sau",
+        "arab",
+        "kharab",
+    }
+)
+_INDIAN_GROUPED_NUM_RE = re.compile(r"(?:₹|rs\.?\s*|inr\s*)?\b\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?\b", re.IGNORECASE)
+_TRANSCRIPT_JSON_KEYS: tuple[str, ...] = (
+    "transcript",
+    "verbatim_transcript",
+    "spoken_text",
+    "transcription",
+)
+
+
+def extract_transcript_for_wer(prediction: Any) -> str:
+    """Extract the verbatim transcript string from an agent prediction for WER scoring.
+
+    When a prompt requests structured output such as
+    ``{"transcript": "...", "entities": {...}}`` (raw JSON or fenced code block),
+    extracts ONLY ``payload["transcript"]`` so requested entity JSON never inflates WER
+    as insertion errors (RC-11 / P1-6). Plain-text predictions are returned unchanged.
+    """
+    if prediction is None:
+        return ""
+    if isinstance(prediction, Mapping):
+        for key in _TRANSCRIPT_JSON_KEYS:
+            val = prediction.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        turns = prediction.get("turns")
+        if isinstance(turns, (list, tuple)) and turns:
+            parts: list[str] = []
+            for turn in turns:
+                if isinstance(turn, Mapping):
+                    txt = turn.get("text") or turn.get("transcript") or turn.get("utterance")
+                    if isinstance(txt, str) and txt.strip():
+                        parts.append(txt.strip())
+                elif isinstance(turn, str) and turn.strip():
+                    parts.append(turn.strip())
+            if parts:
+                return " ".join(parts)
+        return ""
+
+    raw = str(prediction)
+    stripped = raw.strip()
+    if not stripped:
+        return ""
+
+    # Only attempt JSON unwrapping when the payload looks like it contains a JSON object
+    if "{" in stripped and "}" in stripped:
+        parsed, _err = _parse_json_object(stripped)
+        if isinstance(parsed, Mapping):
+            for key in _TRANSCRIPT_JSON_KEYS:
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            turns = parsed.get("turns")
+            if isinstance(turns, (list, tuple)) and turns:
+                parts = []
+                for turn in turns:
+                    if isinstance(turn, Mapping):
+                        txt = turn.get("text") or turn.get("transcript") or turn.get("utterance")
+                        if isinstance(txt, str) and txt.strip():
+                            parts.append(txt.strip())
+                    elif isinstance(turn, str) and turn.strip():
+                        parts.append(turn.strip())
+                if parts:
+                    return " ".join(parts)
+    return raw
+
+
+def normalize_indian_numbers_for_asr(text: str) -> str:
+    """Normalize Indian lakh/crore/hazaar/sau phrases and Indian comma-grouped numerals in ASR text.
+
+    Converts spans such as ``"1.5 crore"`` -> ``"15000000"``,
+    ``"two lakh forty thousand"`` -> ``"240000"``,
+    ``"ek lakh baavan hazaar paanch sau"`` -> ``"152500"``,
+    ``"dedh lakh"`` -> ``"150000"``, and ``"₹1,52,500"`` -> ``"152500"`` while leaving
+    ordinary Hindi/English words (such as the Hindi verb ``"do"`` in ``"cancel kar do"``)
+    completely untouched unless paired with an Indian scale word.
+    """
+    if not text or not isinstance(text, str):
+        return ""
+
+    from ...synth.speech.indic_numbers import (  # noqa: PLC0415
+        _ALL_NUM_CONT_TOKENS,
+        _ALL_NUM_START_TOKENS,
+        _NUMBER_TOKEN_RE,
+        _format_decimal_canonical,
+        _parse_numeric_tokens,
+        romanize_devanagari,
+    )
+
+    # Step 1: Collapse Indian comma-grouped numerals (e.g. ₹1,52,500 -> 152500)
+    def _strip_indian_group(match: re.Match[str]) -> str:
+        raw_num = re.sub(r"^(?:₹|rs\.?\s*|inr\s*)", "", match.group(0), flags=re.IGNORECASE)
+        return raw_num.replace(",", "")
+
+    cleaned = _INDIAN_GROUPED_NUM_RE.sub(_strip_indian_group, text)
+
+    # Step 2: Token-level scan preserving original script/punctuation for non-number words
+    raw_tokens = cleaned.split()
+    if not raw_tokens:
+        return ""
+
+    def _clean_word(tok: str) -> str:
+        rom = romanize_devanagari(tok)
+        rom = rom.replace("₹", "").replace(",", "")
+        return re.sub(r"^[^a-zA-Z0-9.]+|[^a-zA-Z0-9.]+$", "", rom).lower()
+
+    norm_tokens = [_clean_word(t) for t in raw_tokens]
+    n = len(raw_tokens)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        w = norm_tokens[i]
+        is_start = bool(w) and (w in _ALL_NUM_START_TOKENS or bool(_NUMBER_TOKEN_RE.match(w)))
+        if not is_start:
+            out.append(raw_tokens[i])
+            i += 1
+            continue
+
+        j = i
+        while j < n and norm_tokens[j] and (
+            norm_tokens[j] in _ALL_NUM_CONT_TOKENS or bool(_NUMBER_TOKEN_RE.match(norm_tokens[j]))
+        ):
+            # Never merge two separate amounts across "and"/"aur" when the next token is a
+            # standalone numeral >= 1000 (e.g. "dedh lakh aur 152500" -> "150000 aur 152500").
+            if norm_tokens[j] in ("and", "aur") and j + 1 < n:
+                nxt = norm_tokens[j + 1]
+                if _NUMBER_TOKEN_RE.match(nxt):
+                    try:
+                        if Decimal(nxt) >= Decimal(1000):
+                            break
+                    except Exception:
+                        pass
+            j += 1
+
+        # Require an Indian scale word (lakh/crore/hazaar/sau/arab) inside the candidate span
+        # so standalone ambiguous words like Hindi "do" ("give") are never mutated.
+        best_j = i
+        best_val: Decimal | None = None
+        for k in range(j, i, -1):
+            span = norm_tokens[i:k]
+            if not any(tok in _INDIAN_SCALE_TRIGGER_WORDS for tok in span):
+                continue
+            if span[-1] in ("and", "aur", "point", "dashamlav"):
+                continue
+            parsed = _parse_numeric_tokens(span)
+            if parsed is not None:
+                best_j = k
+                best_val = parsed
+                break
+
+        if best_val is not None and best_j > i:
+            # Preserve trailing punctuation from the last consumed token (e.g. "crore.")
+            last_raw = raw_tokens[best_j - 1]
+            trailing_match = re.search(r"([.,!?;:]+)$", last_raw)
+            trailing = trailing_match.group(1) if trailing_match else ""
+            out.append(_format_decimal_canonical(best_val) + trailing)
+            i = best_j
+        else:
+            out.append(raw_tokens[i])
+            i += 1
+
+    return " ".join(out)
+
+
+normalize_lakh_crore_text = normalize_indian_numbers_for_asr
+
+
+__all__ = [
+    "extract_transcript_for_wer",
+    "normalize_indian_numbers_for_asr",
+    "normalize_lakh_crore_text",
+    "spoken_entities_verifier",
+]

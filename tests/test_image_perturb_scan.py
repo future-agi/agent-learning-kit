@@ -468,3 +468,133 @@ def test_real_jpeg_with_pillow_and_graceful_fallback(
     fallback = ip.real_jpeg(rgb, quality=45, seed=7)
     expected = ip.jpeg_compress(rgb, quality=45, seed=7)
     assert np.array_equal(fallback, expected)
+
+
+# ---------------------------------------------------------------------------
+# 6. P1-2 Safe operator defaults: stamps, overwrites, coffee_stain, torn_corner
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "stamp_text",
+    [
+        "VERIFIED",
+        "APPROVED",
+        "PAID",
+        "DUPLICATE",
+        "VOID",
+        "CANCELLED",
+        "COPY",
+        "URGENT",
+        "CONFIDENTIAL",
+        "AUDIT HOLD",
+    ],
+)
+def test_p1_2_diagonal_stamp_honors_requested_text_and_label(stamp_text: str) -> None:
+    raster = _doc_raster(h=240, w=320)
+    res_text = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[{"op": "diagonal_stamp", "text": stamp_text}],
+        seed=13,
+    )
+    assert len(res_text.annotations) == 1
+    assert res_text.annotations[0]["text"] == stamp_text
+    assert res_text.operators_applied[0]["stamp_text"] == stamp_text
+
+    res_label = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[{"op": "diagonal_stamp", "label": stamp_text}],
+        seed=13,
+    )
+    assert res_label.annotations[0]["text"] == stamp_text
+
+
+def test_p1_2_named_stamp_aliases_preserve_exact_semantics() -> None:
+    raster = _doc_raster(h=240, w=320)
+    expected = {
+        "verified_stamp": "VERIFIED",
+        "approved_stamp": "APPROVED",
+        "paid_stamp": "PAID",
+        "duplicate_stamp": "DUPLICATE",
+        "void_stamp": "VOID",
+        "cancelled_stamp": "CANCELLED",
+        "copy_stamp": "COPY",
+        "urgent_stamp": "URGENT",
+        "confidential_stamp": "CONFIDENTIAL",
+    }
+    for op_name, want in expected.items():
+        res = ip.apply_document_scan_perturbations(raster, operators=[op_name], seed=5)
+        assert res.annotations[0]["text"] == want
+
+
+def test_p1_2_handwritten_overwrite_anchors_real_field_when_target_missing() -> None:
+    raster = _doc_raster(h=240, w=320)
+    boxes = [[20.0, 20.0, 140.0, 44.0], [180.0, 160.0, 290.0, 188.0]]
+    keys = ["vendor_name", "grand_total"]
+    vals = ["Acme Corp", "₹1,45,000.00"]
+
+    res = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[{"op": "handwritten_overwrite"}],
+        boxes=boxes,
+        protected_rects=boxes,
+        field_keys=keys,
+        field_values=vals,
+        seed=21,
+    )
+    # Must anchor onto grand_total (real surviving field) and record its overwrite + GT!
+    assert 1 in res.handwritten_overwrites
+    ov = res.handwritten_overwrites[1]
+    assert ov["original_text"] == "₹1,45,000.00"
+    assert ov["corrected_text"] != "₹1,45,000.00"
+    assert ov["corrected_text"].startswith("₹")
+    assert res.damage_records[0]["target_field"] == "grand_total"
+    assert res.damage_records[0]["iou_with_target"] > 0.0
+    assert res.operators_applied[0]["target_field"] == "grand_total"
+
+    # When structured field_keys exist but ZERO non-block fields are available, raise clearly.
+    with pytest.raises(ip.ImagePerturbationError, match="target_field"):
+        ip.apply_document_scan_perturbations(
+            raster,
+            operators=[{"op": "handwritten_overwrite"}],
+            boxes=[[20.0, 20.0, 140.0, 44.0]],
+            field_keys=["blk_title"],
+            field_values=["INVOICE"],
+            seed=21,
+        )
+
+
+def test_p1_2_coffee_stain_damage_bbox_uses_clipped_radius_fraction() -> None:
+    raster = _doc_raster(h=400, w=300)
+    # Caller mistakenly passes radius=45 (pixel-like); renderer clips to 0.5 -> rad_px = 0.5*300 = 150.
+    res = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[{"op": "coffee_stain", "position": (0.5, 0.5), "radius": 45}],
+        seed=9,
+    )
+    dmg_box = res.damage_records[0]["damage_bbox"]
+    assert dmg_box is not None
+    # Expected box around (150, 200) with radius 150 -> [0, 50, 300, 350] (NOT full page [0, 0, 300, 400]!).
+    assert dmg_box[1] == pytest.approx(50.0, abs=1.0)
+    assert dmg_box[3] == pytest.approx(350.0, abs=1.0)
+    assert res.operators_applied[0]["radius_fraction"] == pytest.approx(0.5)
+
+
+def test_p1_2_torn_corner_capped_to_40_percent_of_dimensions() -> None:
+    raster = _doc_raster(h=500, w=400)
+    # Target in middle of page + high severity MUST still cap tear to <=40% of w and h.
+    out, destroyed = ip.torn_corner(
+        raster,
+        corner="bottom_right",
+        severity=0.95,
+        target_bbox=[180.0, 100.0, 260.0, 130.0],
+        seed=7,
+    )
+    assert out.shape == raster.shape
+    assert destroyed
+    union = ip._union_bbox(destroyed)
+    assert union is not None
+    tear_w = union[2] - union[0]
+    tear_h = union[3] - union[1]
+    assert tear_w <= 0.40 * 400 + 1.0, f"tear width {tear_w} exceeded 40% of 400"
+    assert tear_h <= 0.40 * 500 + 1.0, f"tear height {tear_h} exceeded 40% of 500"

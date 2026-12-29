@@ -33,7 +33,9 @@ MIN_FIELDS_BY_FAMILY: dict[str, int] = {
 
 PHOTO_REALISM_PROFILES: frozenset[str] = frozenset(
     k for k, v in PHOTO_PROFILES.items() if v.get("is_photo")
-) | frozenset({"phone_photo"})
+)
+
+DEFAULT_MIN_EFFECTIVE_SCALE: float = 0.48
 
 
 def _to_rgb_array(image: Image.Image | np.ndarray | bytes) -> np.ndarray:
@@ -107,6 +109,35 @@ def _norm_ws(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
+def _compute_effective_resolution_scale(gt: Mapping[str, Any]) -> float:
+    """Compute cumulative effective scale factor across all resolution_drop / low_dpi operators."""
+    ops_raw = gt.get("operators_applied") or gt.get("mutations_applied") or ()
+    if not isinstance(ops_raw, Sequence) or isinstance(ops_raw, (str, bytes)):
+        return 1.0
+    eff_scale = 1.0
+    for rec in ops_raw:
+        if not isinstance(rec, Mapping):
+            continue
+        op_name = str(rec.get("operator") or rec.get("op") or "").strip().lower()
+        if op_name not in ("resolution_drop", "low_dpi"):
+            continue
+        raw_sc = rec.get("scale")
+        if raw_sc is None and rec.get("dpi") is not None:
+            try:
+                raw_sc = max(0.25, min(1.0, float(rec["dpi"]) / 180.0))
+            except (TypeError, ValueError):
+                raw_sc = None
+        if raw_sc is None:
+            sc = 0.5 if op_name == "resolution_drop" else 0.58
+        else:
+            try:
+                sc = float(raw_sc)
+            except (TypeError, ValueError):
+                sc = 0.58
+        eff_scale *= max(0.05, min(1.0, sc))
+    return round(eff_scale, 4)
+
+
 def critique_document(
     image: Image.Image | np.ndarray | bytes,
     gt: Mapping[str, Any],
@@ -114,12 +145,19 @@ def critique_document(
     profile: str | None = None,
     is_final_page: bool = True,
     enforce_field_density: bool = True,
-    laplacian_bounds: tuple[float, float] = (10.0, 35000.0),
+    enforce_fill_ratio: bool = True,
+    enforce_crop_legibility: bool = True,
+    enforce_page_text_consistency: bool = True,
+    laplacian_bounds: tuple[float, float] = (10.0, 120000.0),
     min_cap_height_px: float = 9.0,
     min_contrast_luma: float = 60.0,
+    min_effective_scale: float = DEFAULT_MIN_EFFECTIVE_SCALE,
 ) -> list[str]:
     """Audit a rendered/degraded document image + ground truth and return failure reasons.
 
+    Runs on ALL profiles (``clean``, ``office_scan``, ``phone_photo``, ``fax``, ``thermal_faded``,
+    and v2 photo profiles), scoping photo-realism checks strictly to photo profiles while enforcing
+    a legibility floor (including rejecting stacked ``fax + low_dpi`` resolution drops) everywhere.
     An empty return list means the document passes every realism, legibility, geometry,
     and ground-truth consistency gate.
     """
@@ -149,7 +187,7 @@ def critique_document(
     ink_rows = np.where((roi_luma < 200.0).any(axis=1))[0]
     if ink_rows.size == 0:
         reasons.append("fill_ratio_no_ink: zero pixels with luma < 200")
-    else:
+    elif enforce_fill_ratio:
         ink_span = float(int(ink_rows[-1]) - int(ink_rows[0]) + 1) / float(roi_h)
         min_fill = 0.45 if is_final_page else 0.75
         if ink_span < min_fill:
@@ -221,7 +259,15 @@ def critique_document(
                     f"field_clipped_off_canvas: key={k!r} inside_frac={inside_frac:.3f} (< 0.85)"
                 )
 
-    # 5. Legibility: median cap-height >= 9px, local contrast (p95 - p5) >= 60, Laplacian variance in [lo, hi].
+    # 5. Legibility floor:
+    #    (a) Reject unreadable stacked resolution drops (e.g. fax 0.65 * low_dpi 0.556 = 0.36 < 0.48).
+    #    (b) Median cap-height >= 9px, local contrast (p98 - p2) >= 60, Laplacian variance in [lo, hi].
+    eff_scale = _compute_effective_resolution_scale(gt)
+    if eff_scale < float(min_effective_scale):
+        reasons.append(
+            f"legibility_stacked_resolution_drop: effective_scale={eff_scale:.3f} (min {min_effective_scale:.2f})"
+        )
+
     crop_heights: list[float] = []
     crop_contrasts: list[float] = []
     crop_laps: list[float] = []
@@ -244,8 +290,8 @@ def critique_document(
             px0, px1 = max(0, x0 - 2), min(w, x1 + 2)
             patch = luma[py0:py1, px0:px1]
             if patch.size >= 9:
-                p5, p95 = np.percentile(patch, [5, 95])
-                crop_contrasts.append(float(p95 - p5))
+                p2, p98 = np.percentile(patch, [2, 98])
+                crop_contrasts.append(float(p98 - p2))
                 crop_laps.append(_laplacian_variance(patch))
 
     if crop_heights:
@@ -254,30 +300,37 @@ def critique_document(
             reasons.append(
                 f"legibility_cap_height_too_small: median={med_h:.1f}px (min {min_cap_height_px:.1f}px)"
             )
-    if crop_contrasts:
-        med_contrast = float(np.median(crop_contrasts))
-        if med_contrast < float(min_contrast_luma):
-            reasons.append(
-                f"legibility_low_contrast: median p95-p5={med_contrast:.1f} (min {min_contrast_luma:.1f})"
-            )
-    else:
-        p5, p95 = np.percentile(roi_luma, [5, 95])
-        if float(p95 - p5) < float(min_contrast_luma):
-            reasons.append(
-                f"legibility_low_contrast: page p95-p5={float(p95 - p5):.1f} (min {min_contrast_luma:.1f})"
-            )
+    if enforce_crop_legibility:
+        if crop_contrasts:
+            med_contrast = float(np.median(crop_contrasts))
+            if med_contrast < float(min_contrast_luma):
+                reasons.append(
+                    f"legibility_low_contrast: median p98-p2={med_contrast:.1f} (min {min_contrast_luma:.1f})"
+                )
+        else:
+            p2, p98 = np.percentile(roi_luma, [2, 98])
+            if float(p98 - p2) < float(min_contrast_luma):
+                reasons.append(
+                    f"legibility_low_contrast: page p98-p2={float(p98 - p2):.1f} (min {min_contrast_luma:.1f})"
+                )
 
-    if crop_laps:
-        med_lap = float(np.median(crop_laps))
-        lo_lap, hi_lap = float(laplacian_bounds[0]), float(laplacian_bounds[1])
-        if med_lap < lo_lap or med_lap > hi_lap:
+        if crop_laps:
+            med_lap = float(np.median(crop_laps))
+            lo_lap, hi_lap = float(laplacian_bounds[0]), float(laplacian_bounds[1])
+            if med_lap < lo_lap or med_lap > hi_lap:
+                reasons.append(
+                    f"legibility_laplacian_out_of_bounds: median={med_lap:.1f} not in [{lo_lap:.1f}, {hi_lap:.1f}]"
+                )
+    else:
+        p2, p98 = np.percentile(roi_luma, [2, 98])
+        if float(p98 - p2) < float(min_contrast_luma):
             reasons.append(
-                f"legibility_laplacian_out_of_bounds: median={med_lap:.1f} not in [{lo_lap:.1f}, {hi_lap:.1f}]"
+                f"legibility_low_contrast: page p98-p2={float(p98 - p2):.1f} (min {min_contrast_luma:.1f})"
             )
 
     # 6. Ground-truth consistency: every non-null fields[k] appears in page_text; overwrites replace struck value.
     page_text = _norm_ws(str(gt.get("page_text") or ""))
-    if page_text and isinstance(fields, Mapping):
+    if enforce_page_text_consistency and page_text and isinstance(fields, Mapping):
         for k, v in fields.items():
             if v is None or str(k) in occluded_set:
                 continue

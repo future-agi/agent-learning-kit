@@ -194,7 +194,12 @@ def generate_dashboard_spec(
     norm_split = str(split or "train").strip().lower() or "train"
     palette: ChartPalette = select_palette_for_split(norm_split, rng)
 
-    title = rng.choice(_DASHBOARD_TITLES)
+    extra_cfg = dict(spec.extra or {}) if spec is not None else {}
+    field_schema_cfg = dict(spec.field_schema or {}) if spec is not None else {}
+    custom_title = str(
+        extra_cfg.get("title") or field_schema_cfg.get("title") or ""
+    ).strip()
+    title = custom_title or rng.choice(_DASHBOARD_TITLES)
     period = rng.choice(_PERIODS)
 
     base_synth = spec or SynthSpec(
@@ -221,22 +226,32 @@ def generate_dashboard_spec(
     margin_raw = [round(rng.uniform(14.0, 36.0), 1) for _ in months]
     peak_m_idx = rng.randrange(len(months))
     margin_raw[peak_m_idx] = round(max(margin_raw) + 5.4, 1)
+    raw_series_names = field_schema_cfg.get("series_names") or extra_cfg.get("series_names")
+    dual_left_name = "Revenue"
+    dual_right_name = "Margin"
+    if isinstance(raw_series_names, (list, tuple)) and len(raw_series_names) >= 2:
+        s0 = str(raw_series_names[0]).strip()
+        s1 = str(raw_series_names[1]).strip()
+        if s0:
+            dual_left_name = s0
+        if s1:
+            dual_right_name = s1
     dual_chart = ChartSpec(
         chart_type="dual_axis",
         title="Monthly Revenue vs Operating Margin",
         x_label="Month",
-        y_label="Revenue",
+        y_label=dual_left_name,
         unit="$M",
         categories=months,
         series=(
-            ChartSeries(name="Revenue", values=rev_vals),
-            ChartSeries(name="Margin", values=tuple(margin_raw)),
+            ChartSeries(name=dual_left_name, values=rev_vals),
+            ChartSeries(name=dual_right_name, values=tuple(margin_raw)),
         ),
         data_labels_shown=True,
         palette_id=palette.palette_id,
         layout_variant="standard_top_legend",
         topic="revenue",
-        secondary_y_label="Margin",
+        secondary_y_label=dual_right_name,
         secondary_unit="%",
         secondary_series_indices=(1,),
     )
@@ -880,11 +895,24 @@ def dashboard_to_ground_truth(
         "occluded": fn_occluded,
     }
 
+    series_names: list[str] = []
+    for p in spec.panels:
+        if p.chart is not None:
+            for s in p.chart.series:
+                if s.name and s.name not in series_names:
+                    series_names.append(s.name)
+
     return {
         "domain": "dashboard",
+        "is_dashboard": True,
         "title": spec.title,
         "period": spec.period,
         "palette_id": spec.palette_id,
+        "panel_count": len(panels_gt),
+        "canvas_width": spec.viewport_width,
+        "canvas_height": spec.viewport_height,
+        "has_footnote": bool(spec.footnotes),
+        "series_names": series_names,
         "viewport": {"width": spec.viewport_width, "height": spec.viewport_height},
         "panels": panels_gt,
         "auxiliary_panels": [footnotes_panel_entry],

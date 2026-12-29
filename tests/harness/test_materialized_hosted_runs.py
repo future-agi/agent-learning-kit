@@ -2914,4 +2914,125 @@ def test_r2_p2_3_multitask_strips_parent_critical_and_occluded_fields() -> None:
     assert g_fail.passed is False
 
 
+def test_p0_7_phantom_structured_sub_goals_never_inherit_overall_pass() -> None:
+    """P0-7: Unmatched field:/entity:/check: sub-goals MUST fail with unmatched_sub_goal instead of copying grade.passed."""
+    from fi.alk.harness.materialized_runner import (
+        build_materialized_verdict_parts,
+        grade_materialized_response,
+    )
+
+    # S1 #2 reproduction: overall IGST invoice passes, but phantom field:cgst_amount MUST fail!
+    doc_grade = grade_materialized_response(
+        {"scenario_key": "s1_2_phantom", "verifier_id": "document_fields.v1", "modality": "ocr_document"},
+        {"verifier_id": "document_fields.v1", "fields": {"igst_total": "180.00"}},
+        answer=json.dumps({"igst_total": "180.00"}),
+    )
+    assert doc_grade.passed is True
+    sub_goals, _ = build_materialized_verdict_parts(
+        doc_grade,
+        declared_goals=[
+            SimpleNamespace(name="field:igst_total"),
+            SimpleNamespace(name="field:cgst_amount"),
+            SimpleNamespace(name="entity:gstin"),
+            SimpleNamespace(name="check:nonexistent"),
+            SimpleNamespace(name="overall_invoice_accuracy"),
+        ],
+    )
+    by_name = {sg.name: sg for sg in sub_goals}
+    assert by_name["field:igst_total"].held is True
+    assert by_name["field:cgst_amount"].held is False
+    assert "unmatched_sub_goal" in (by_name["field:cgst_amount"].reason or "")
+    assert by_name["entity:gstin"].held is False
+    assert "unmatched_sub_goal" in (by_name["entity:gstin"].reason or "")
+    assert by_name["check:nonexistent"].held is False
+    assert "unmatched_sub_goal" in (by_name["check:nonexistent"].reason or "")
+    # Non-prefixed overall summary goal still inherits overall verdict
+    assert by_name["overall_invoice_accuracy"].held is True
+    assert by_name["overall_invoice_accuracy"].evidence == ("overall",)
+
+    # Real spoken_entities.v1 match: entity:gstin resolves to emitted field:gstin check!
+    ent_grade = grade_materialized_response(
+        {"scenario_key": "s4_real_ent", "verifier_id": "spoken_entities.v1", "modality": "speech_asr"},
+        {"verifier_id": "spoken_entities.v1", "entities": {"gstin": "27AABCU9603R1ZM"}},
+        answer=json.dumps({"gstin": "27AABCU9603R1ZM"}),
+    )
+    ent_goals, _ = build_materialized_verdict_parts(
+        ent_grade,
+        declared_goals=[SimpleNamespace(name="entity:gstin"), SimpleNamespace(name="entity:pan")],
+    )
+    ent_by_name = {sg.name: sg for sg in ent_goals}
+    assert ent_by_name["entity:gstin"].held is True
+    assert ent_by_name["entity:pan"].held is False
+    assert "unmatched_sub_goal" in (ent_by_name["entity:pan"].reason or "")
+
+
+def test_p1_7_wordle_interactive_enforces_hard_mode() -> None:
+    """P1-7: _run_wordle_interactive enforces green locks and yellow reuse when ground_truth.hard_mode=True."""
+    from fi.alk.harness.materialized_runner import _run_wordle_interactive
+
+    # Target: "wound".
+    # Turn 1: guess "sound" -> s=absent, o=correct, u=correct, n=correct, d=correct
+    # Turn 2: guess "crane" -> violates green locks (pos 2='o', etc.) -> REJECTED without consuming a guess!
+    # Turn 3: guess "found" -> valid hard mode (keeps _ound) -> f=absent, o/u/n/d=correct
+    # Turn 4: guess "wound" -> solved in 3 valid guesses (not 4)!
+    planned_guesses = ["sound", "crane", "found", "wound"]
+    turn_idx = 0
+
+    class _FakeCompletions:
+        async def create(self, *, model: str, messages: list[dict[str, Any]], tools: Any) -> Any:
+            nonlocal turn_idx
+            del model, tools
+            if turn_idx == 0:
+                # Hard mode rules included in user prompt
+                assert "HARD MODE" in messages[1]["content"]
+            if turn_idx == 2:
+                # Previous tool response MUST report hard_mode_violation!
+                last_tool = json.loads(messages[-1]["content"])
+                assert last_tool.get("hard_mode_violation") is True
+                assert "Hard-mode violation" in last_tool.get("error", "")
+            word = planned_guesses[turn_idx]
+            turn_idx += 1
+            tc = SimpleNamespace(
+                id=f"tc_{turn_idx}",
+                function=SimpleNamespace(name="guess", arguments=json.dumps({"word": word})),
+            )
+            msg = SimpleNamespace(
+                content=None,
+                tool_calls=[tc],
+                model_dump=lambda exclude_none=True: {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": "guess", "arguments": tc.function.arguments},
+                        }
+                    ],
+                },
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg)],
+                usage=SimpleNamespace(total_tokens=10),
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    final_ans, _transcript, calls, state, _tokens = asyncio.run(
+        _run_wordle_interactive(
+            client=fake_client,
+            model="test-model",
+            instructions="Play Wordle.",
+            prompt="Solve the 5-letter word.",
+            ground_truth={"target_word": "wound", "max_guesses": 6, "hard_mode": True},
+        )
+    )
+    assert final_ans == "wound"
+    assert state["solved"] is True
+    assert state["hard_mode"] is True
+    assert state["hard_mode_violations"] == 1
+    assert state["guesses_used"] == 3  # invalid hard-mode guess did NOT consume a turn
+    assert calls[1].ok is False
+    assert "Hard-mode violation" in (calls[1].error or "")
+
+
+
 

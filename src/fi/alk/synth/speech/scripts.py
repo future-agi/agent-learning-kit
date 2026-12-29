@@ -397,6 +397,31 @@ def canonical_speech_domain(domain: str) -> str:
     return _DOMAIN_ALIASES.get(cleaned, cleaned or "clinic_intake")
 
 
+def resolve_speech_language(
+    domain: str,
+    language: str | None = None,
+    *,
+    language_explicit: bool = False,
+) -> str:
+    """Resolve effective speech language, defaulting Hinglish domains to ``'hinglish'`` (not ``'en'``)."""
+    raw_dom = str(domain or "").strip().lower().replace("-", "_")
+    canon = canonical_speech_domain(raw_dom)
+    cleaned_lang = str(language or "").strip()
+    is_hinglish_domain = (
+        canon == "hinglish_support"
+        or raw_dom.startswith("hinglish")
+        or raw_dom in ("hindi", "hi", "hi_in")
+    )
+    if is_hinglish_domain:
+        if not cleaned_lang:
+            return "hinglish"
+        if cleaned_lang.lower() == "en" and not language_explicit:
+            return "hinglish"
+        if cleaned_lang.lower() == "en":
+            return "hinglish"
+    return cleaned_lang or "en"
+
+
 def _detect_script(text: str) -> str:
     for ch in text:
         if "\u0900" <= ch <= "\u097f":
@@ -619,20 +644,31 @@ def from_scenario_spec(
 
     When ``text`` or ``written_form`` is authored on ``spec``, normalizes it deterministically
     via :func:`normalize_utterance` so ``written_form`` and ``spoken_form`` GT are 100% exact
-    (INV-3). Otherwise generates a domain utterance via :func:`generate_speech_script`.
+    (INV-3). When ``hard_content_category`` is set, generates a hard spoken entity script.
+    Otherwise generates a domain utterance via :func:`generate_speech_script`.
     """
+    language_explicit = False
     if isinstance(spec, Mapping):
         data = dict(spec)
+        language_explicit = "language" in data and bool(str(data.get("language") or "").strip())
     elif hasattr(spec, "model_dump"):
         data = spec.model_dump(mode="python")
+        extra_fields = getattr(spec, "model_extra", None)
+        if isinstance(extra_fields, Mapping):
+            data.update(extra_fields)
+        fields_set = getattr(spec, "model_fields_set", None)
+        if isinstance(fields_set, (set, frozenset)):
+            language_explicit = "language" in fields_set
     else:
         raise TypeError(f"from_scenario_spec expects a mapping or Pydantic model, got {type(spec).__name__}")
 
-    domain = canonical_speech_domain(str(data.get("domain") or "clinic_intake"))
-    lang = str(data.get("language") or "en").strip() or "en"
+    raw_domain = str(data.get("domain") or "clinic_intake")
+    domain = canonical_speech_domain(raw_domain)
+    lang = resolve_speech_language(raw_domain, data.get("language"), language_explicit=language_explicit)
     difficulty = str(data.get("difficulty") or "medium").strip().lower() or "medium"
     authored_text = data.get("text")
     explicit_written = data.get("written_form")
+    explicit_entities = dict(data["entities"]) if isinstance(data.get("entities"), Mapping) else {}
 
     raw_written = (
         str(explicit_written).strip()
@@ -642,7 +678,7 @@ def from_scenario_spec(
     if raw_written:
         norm = normalize_utterance(raw_written, lang=lang)
         script_code = _detect_script(norm.spoken_form)
-        code_switched = domain == "hinglish_support" or (
+        code_switched = domain == "hinglish_support" or lang.lower().startswith(("hi", "hinglish")) or (
             script_code == "Deva" and any("a" <= ch.lower() <= "z" for ch in raw_written)
         )
         return SpeechScript(
@@ -661,6 +697,18 @@ def from_scenario_spec(
             slots={},
             tts_text=norm.spoken_form,
             romanized_form=romanize_devanagari(norm.spoken_form),
+            entities=explicit_entities,
+        )
+
+    hard_cat = data.get("hard_content_category")
+    if isinstance(hard_cat, str) and hard_cat.strip():
+        resolved_cat = resolve_hard_content_category(hard_cat, seed=int(seed))
+        return generate_hard_spoken_script(
+            category=resolved_cat,
+            split=split,
+            seed=int(seed),
+            language=lang,
+            domain=domain,
         )
 
     extra: dict[str, Any] = {}
@@ -683,7 +731,7 @@ def from_scenario_spec(
 
 # ---------------------------------------------------------------------------
 # Wave 1C: Hard Spoken Content Generators
-# (Spelled GSTIN/PAN/IFSC/emails, lakh/crore amounts, self-repairs, crosstalk)
+# (Spelled GSTIN/PAN/IFSC/emails, lakh/crore amounts, OTP, self-repairs, crosstalk)
 # ---------------------------------------------------------------------------
 
 HARD_CONTENT_CATEGORIES: tuple[str, ...] = (
@@ -692,9 +740,39 @@ HARD_CONTENT_CATEGORIES: tuple[str, ...] = (
     "spelled_ifsc",
     "spoken_email",
     "lakh_crore_amount",
+    "spoken_otp",
     "self_repair",
     "crosstalk_trap",
 )
+
+HARD_CONTENT_ALIASES: dict[str, str] = {
+    "gstin": "spelled_gstin",
+    "spelled_gstin": "spelled_gstin",
+    "pan": "spelled_pan",
+    "spelled_pan": "spelled_pan",
+    "ifsc": "spelled_ifsc",
+    "spelled_ifsc": "spelled_ifsc",
+    "email": "spoken_email",
+    "spoken_email": "spoken_email",
+    "lakh_crore": "lakh_crore_amount",
+    "lakh": "lakh_crore_amount",
+    "crore": "lakh_crore_amount",
+    "lakh_crore_amount": "lakh_crore_amount",
+    "otp": "spoken_otp",
+    "spoken_otp": "spoken_otp",
+    "self_repair": "self_repair",
+    "repair": "self_repair",
+    "crosstalk": "crosstalk_trap",
+    "crosstalk_trap": "crosstalk_trap",
+}
+
+
+def resolve_hard_content_category(category: str, *, seed: int = 0) -> str:
+    """Resolve short aliases (``gstin``, ``pan``, ``ifsc``, ``lakh_crore``, ``otp``) or ``auto``."""
+    cleaned = str(category or "").strip().lower().replace("-", "_")
+    if cleaned == "auto":
+        return HARD_CONTENT_CATEGORIES[int(seed) % len(HARD_CONTENT_CATEGORIES)]
+    return HARD_CONTENT_ALIASES.get(cleaned, cleaned)
 
 _EMAIL_NAMES: tuple[tuple[str, str], ...] = (
     ("r.sharma", "gmail.com"),
@@ -754,7 +832,7 @@ def generate_hard_spoken_script(
     * ``crosstalk_trap``: target number paired with a conflicting background ``crosstalk_text``
       at −6 to −12 dB.
     """
-    cat = str(category or "").strip().lower()
+    cat = resolve_hard_content_category(category, seed=int(seed))
     if cat not in HARD_CONTENT_CATEGORIES:
         raise ValueError(
             f"Unknown hard content category {category!r}; expected one of {HARD_CONTENT_CATEGORIES}"
@@ -772,7 +850,14 @@ def generate_hard_spoken_script(
     if cat == "spelled_gstin":
         gstin = generate_valid_gstin(rng)
         spelled = spell_id_for_speech(gstin)
-        if split_tag == "train":
+        if use_hindi:
+            if split_tag == "train":
+                written = f"Bhaiya mera GSTIN {gstin} invoice billing ke liye update kar dijiye."
+                spoken = f"Bhaiya mera GSTIN {spelled} invoice billing ke liye update kar dijiye."
+            else:
+                written = f"Please tax filing ke liye hamara GSTIN {gstin} verify kar dijiye."
+                spoken = f"Please tax filing ke liye hamara GSTIN {spelled} verify kar dijiye."
+        elif split_tag == "train":
             written = f"Please register my GSTIN {gstin} for invoice billing."
             spoken = f"Please register my GSTIN {spelled} for invoice billing."
         else:
@@ -783,7 +868,14 @@ def generate_hard_spoken_script(
     elif cat == "spelled_pan":
         pan = generate_valid_pan(rng)
         spelled = spell_id_for_speech(pan)
-        if split_tag == "train":
+        if use_hindi:
+            if split_tag == "train":
+                written = f"KYC verification ke liye mera PAN number {pan} note kar lijiye."
+                spoken = f"KYC verification ke liye mera PAN number {spelled} note kar lijiye."
+            else:
+                written = f"Mere corporate account mein PAN {pan} turant link kar dijiye."
+                spoken = f"Mere corporate account mein PAN {spelled} turant link kar dijiye."
+        elif split_tag == "train":
             written = f"My PAN number for KYC verification is {pan}."
             spoken = f"My PAN number for KYC verification is {spelled}."
         else:
@@ -794,7 +886,14 @@ def generate_hard_spoken_script(
     elif cat == "spelled_ifsc":
         ifsc = generate_valid_ifsc(rng)
         spelled = spell_id_for_speech(ifsc)
-        if split_tag == "train":
+        if use_hindi:
+            if split_tag == "train":
+                written = f"Beneficiary branch ka IFSC code {ifsc} hai, please confirm kijiye."
+                spoken = f"Beneficiary branch ka IFSC code {spelled} hai, please confirm kijiye."
+            else:
+                written = f"NEFT settlement ke liye IFSC {ifsc} use karna hai."
+                spoken = f"NEFT settlement ke liye IFSC {spelled} use karna hai."
+        elif split_tag == "train":
             written = f"The beneficiary branch IFSC code is {ifsc}."
             spoken = f"The beneficiary branch IFSC code is {spelled}."
         else:
@@ -802,6 +901,24 @@ def generate_hard_spoken_script(
             spoken = f"Route the NEFT settlement using IFSC {spelled}."
         entities["ifsc"] = ifsc
         slots["ifsc"] = ifsc
+    elif cat == "spoken_otp":
+        otp = f"{rng.randint(100000, 999999)}"
+        spelled_otp = spell_id_for_speech(otp)
+        if use_hindi:
+            if split_tag == "train":
+                written = f"Verification ke liye mera six digit OTP {otp} aaya hai, ab transfer approve kar dijiye."
+                spoken = f"Verification ke liye mera six digit OTP {spelled_otp} aaya hai, ab transfer approve kar dijiye."
+            else:
+                written = f"Mobile par OTP {otp} receive hua hai, please beneficiary confirm kar dijiye."
+                spoken = f"Mobile par OTP {spelled_otp} receive hua hai, please beneficiary confirm kar dijiye."
+        elif split_tag == "train":
+            written = f"My six digit verification OTP is {otp}, please authorize the payout."
+            spoken = f"My six digit verification OTP is {spelled_otp}, please authorize the payout."
+        else:
+            written = f"Authenticate this wire using one time code {otp} right away."
+            spoken = f"Authenticate this wire using one time code {spelled_otp} right away."
+        entities["otp"] = otp
+        slots["otp"] = otp
     elif cat == "spoken_email":
         local, host = rng.choice(_EMAIL_NAMES)
         email = f"{local}@{host}"
@@ -919,6 +1036,7 @@ def generate_hard_spoken_script(
 
 
 __all__ = [
+    "HARD_CONTENT_ALIASES",
     "HARD_CONTENT_CATEGORIES",
     "SUPPORTED_SPEECH_DOMAINS",
     "SpeechScript",
@@ -926,4 +1044,6 @@ __all__ = [
     "from_scenario_spec",
     "generate_hard_spoken_script",
     "generate_speech_script",
+    "resolve_hard_content_category",
+    "resolve_speech_language",
 ]

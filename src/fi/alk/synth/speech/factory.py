@@ -36,19 +36,27 @@ from ..rows import SynthRow, plan_doc_splits, write_synth_parquet
 from ..seal import SealedSyntheticCorpus, seal_synthetic_corpus
 from ..spec import SynthSpec
 from .acoustic import (
+    _PRE_CODEC_MUTATION_OPS,
     ProcessedAudio,
     apply_acoustic_mutations,
+    compute_silence_ratio,
     process_speech_audio,
     render_policy_for_profile,
     run_audio_critic,
 )
-from .dialogue import DialogueTurn, generate_dialogue_script, synthesize_dialogue
+from .dialogue import (
+    generate_dialogue_script,
+    parse_dialogue_turns,
+    synthesize_dialogue,
+)
 from .scripts import (
     HARD_CONTENT_CATEGORIES,
     SpeechScript,
     from_scenario_spec,
     generate_hard_spoken_script,
     generate_speech_script,
+    resolve_hard_content_category,
+    resolve_speech_language,
 )
 from .tts_base import (
     OutOfLexiconError,
@@ -135,6 +143,7 @@ def _build_synth_row(
         "noise_tier": resolved_profile,
         "difficulty": script.difficulty,
     }
+    synth_meta = backend.synthesis_metadata(voice_id, script.language)
     metadata = {
         "acoustic_profile": resolved_profile,
         "acoustic_stanza": processed.stanza,
@@ -143,9 +152,14 @@ def _build_synth_row(
         "duration_s": round(processed.duration_s, 4),
         "normalization": "nfc-whitespace.v1",
         "phoneme_estimate": script.phoneme_estimate,
+        "silence_ratio": round(float(processed.metrics.get("silence_ratio", 0.0)), 4),
+        "speaker_count": 1,
         "template_id": script.template_id,
         "tts_backend": backend.name,
+        "tts_language": synth_meta.get("language", script.language),
         "tts_license_spdx": backend.license_spdx,
+        "tts_model_id": synth_meta.get("model_id", ""),
+        "tts_voice_id": voice_id,
         "voice": voice_id,
     }
 
@@ -195,8 +209,8 @@ def _generate_clean_clip(
     extra = spec.extra if isinstance(spec.extra, Mapping) else {}
     hard_cat = extra.get("hard_content_category")
     if isinstance(hard_cat, str) and hard_cat.strip():
-        cat = hard_cat.strip().lower()
-        if cat == "auto":
+        cat = resolve_hard_content_category(hard_cat, seed=seed)
+        if cat not in HARD_CONTENT_CATEGORIES:
             cat = HARD_CONTENT_CATEGORIES[int(seed) % len(HARD_CONTENT_CATEGORIES)]
         script = generate_hard_spoken_script(
             category=cat,
@@ -256,10 +270,11 @@ def _resolve_and_validate_backend(
     cache_dir: str | Path | None,
 ) -> TtsBackend:
     """Resolve the TTS backend and enforce ElevenLabs refusal and spec/backend agreement."""
+    first_lang = spec.languages[0] if spec.languages else "en"
     backend = (
         tts_backend
         if tts_backend is not None
-        else resolve_tts_backend(spec.tts_backend, cache_dir=cache_dir)
+        else resolve_tts_backend(spec.tts_backend, cache_dir=cache_dir, lang=first_lang)
     )
     backend_name = check_tts_provider_allowed(backend.name)
     if spec.tts_backend != "auto" and backend_name != spec.tts_backend:
@@ -674,8 +689,121 @@ def build_speech_corpus(
         )
 
 
+def _spec_to_mapping(spec: Mapping[str, Any] | Any) -> dict[str, Any]:
+    """Convert a Mapping or typed Pydantic spec (preserving model_extra) into a plain dict."""
+    if isinstance(spec, Mapping):
+        return dict(spec)
+    out: dict[str, Any] = {}
+    if hasattr(spec, "model_dump"):
+        out.update(spec.model_dump(mode="python"))
+    extra = getattr(spec, "model_extra", None)
+    if isinstance(extra, Mapping):
+        out.update(extra)
+    # Also inspect explicit attributes via getattr for dynamically-extended typed specs
+    for attr in (
+        "domain",
+        "language",
+        "difficulty",
+        "text",
+        "written_form",
+        "tts_backend",
+        "voice",
+        "acoustic_profile",
+        "mutations",
+        "slot_overrides",
+        "field_schema",
+        "prompt",
+        "target_sample_rate",
+        "max_retries",
+        "turns",
+        "dialogue_turns",
+        "dialogue",
+        "mode",
+        "speakers",
+        "n_turns",
+        "target_speaker",
+        "include_barge_in",
+        "include_repair",
+        "include_crosstalk",
+        "hard_content_category",
+        "entities",
+        "entity_extraction",
+        "verifier_id",
+        "expected_snr_db",
+        "expected_overlap_band",
+        "soundscape",
+        "speaker_channels",
+        "speaker_rir_presets",
+        "crosstalk_text",
+        "crosstalk_snr_db",
+        "telephony",
+        "strict_tts",
+        "prefer_tts_backend",
+    ):
+        val = getattr(spec, attr, None)
+        if val is not None and attr not in out:
+            out[attr] = val
+    return out
+
+
+def _spec_get(spec: Mapping[str, Any] | Any, key: str, default: Any = None) -> Any:
+    if isinstance(spec, Mapping):
+        return spec.get(key, default)
+    val = getattr(spec, key, None)
+    if val is not None:
+        return val
+    extra = getattr(spec, "model_extra", None)
+    if isinstance(extra, Mapping) and key in extra:
+        return extra[key]
+    return default
+
+
+def _looks_like_multiline_dialogue(text: Any) -> bool:
+    if not isinstance(text, str) or "\n" not in text:
+        return False
+    labeled = 0
+    speakers: set[str] = set()
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or ":" not in s:
+            continue
+        head, body = s.split(":", 1)
+        head_clean = head.strip().lower()
+        if head_clean and len(head_clean) <= 20 and " " not in head_clean and body.strip():
+            labeled += 1
+            speakers.add(head_clean)
+    return labeled >= 2 and len(speakers) >= 2
+
+
+def _is_dialogue_spec(spec: Mapping[str, Any] | Any) -> bool:
+    """Return True when a Mapping OR typed utterance spec requests multi-speaker dialogue."""
+    turns = _spec_get(spec, "turns")
+    if isinstance(turns, Sequence) and not isinstance(turns, (str, bytes)) and len(turns) > 0:
+        return True
+    dlg_turns = _spec_get(spec, "dialogue_turns")
+    if isinstance(dlg_turns, Sequence) and not isinstance(dlg_turns, (str, bytes)) and len(dlg_turns) > 0:
+        return True
+    if _spec_get(spec, "dialogue"):
+        return True
+    if str(_spec_get(spec, "mode") or "").strip().lower() == "dialogue":
+        return True
+    speakers = _spec_get(spec, "speakers")
+    if isinstance(speakers, int) and not isinstance(speakers, bool) and speakers >= 2:
+        return True
+    if isinstance(speakers, Sequence) and not isinstance(speakers, (str, bytes)) and len(speakers) >= 2:
+        return True
+    n_turns = _spec_get(spec, "n_turns")
+    if isinstance(n_turns, int) and not isinstance(n_turns, bool) and n_turns >= 2:
+        return True
+    if _spec_get(spec, "include_barge_in") is True:
+        return True
+    if _looks_like_multiline_dialogue(_spec_get(spec, "text")):
+        return True
+    return False
+
+
 def materialize_dialogue(
-    spec: Mapping[str, Any],
+    spec: Mapping[str, Any] | Any,
     *,
     seed: int,
     split: str = "train",
@@ -684,15 +812,40 @@ def materialize_dialogue(
     background_clips: Sequence[np.ndarray] = (),
 ) -> MaterializationResult:
     """Materialize a multi-speaker dialogue scenario into WAV bytes, exact GT, critic gates, and digest."""
+    data = _spec_to_mapping(spec)
+    if isinstance(data.get("dialogue"), Mapping):
+        for k, v in data["dialogue"].items():
+            data.setdefault(k, v)
+
     eff_split = str(split or "train").strip().lower() or "train"
     if eff_split in ("val", "dev"):
         eff_split = "validation"
 
-    tts_name = str(spec.get("tts_backend") or "auto")
+    domain = str(data.get("domain") or "banking_ivr")
+    language_explicit = (
+        ("language" in spec and bool(str(spec.get("language") or "").strip()))
+        if isinstance(spec, Mapping)
+        else (
+            "language" in getattr(spec, "model_fields_set", frozenset())
+            if hasattr(spec, "model_fields_set")
+            else bool(data.get("language"))
+        )
+    )
+    language = resolve_speech_language(domain, data.get("language"), language_explicit=language_explicit)
+
+    tts_name = str(data.get("tts_backend") or "auto")
+    prefer_backend = data.get("prefer_tts_backend")
+    strict_tts = bool(data.get("strict_tts", False))
     backend = (
         tts_backend
         if tts_backend is not None
-        else resolve_tts_backend(tts_name, cache_dir=cache_dir)
+        else resolve_tts_backend(
+            tts_name,
+            cache_dir=cache_dir,
+            lang=language,
+            prefer=str(prefer_backend) if prefer_backend else None,
+            strict=strict_tts,
+        )
     )
     backend_name = check_tts_provider_allowed(backend.name)
     if tts_name != "auto" and backend_name != tts_name:
@@ -701,64 +854,103 @@ def materialize_dialogue(
             f"does not match resolved backend name={backend.name!r}"
         )
     cache = TtsDiskCache(cache_dir) if cache_dir is not None else None
-    domain = str(spec.get("domain") or "banking_ivr")
-    language = str(spec.get("language") or "en-IN")
-    target_speaker = str(spec.get("target_speaker") or "caller")
-    target_sr = int(spec.get("target_sample_rate") or 16_000)
+    target_speaker = str(data.get("target_speaker") or "caller")
+    profile = resolve_synth_acoustic_profile(str(data.get("acoustic_profile") or "telephony_8k"))
+    default_sr = 8_000 if profile == "telephony_8k" and data.get("target_sample_rate") is None else 16_000
+    target_sr = int(data.get("target_sample_rate") or default_sr)
     expected_snr_db = (
-        float(spec["expected_snr_db"]) if spec.get("expected_snr_db") is not None else 12.0
+        max(10.0, float(data["expected_snr_db"])) if data.get("expected_snr_db") is not None else 12.0
     )
-    soundscape = str(spec.get("soundscape") or "cafe_babble")
-    raw_turns = spec.get("turns")
+    default_soundscape = (
+        "street_traffic"
+        if profile == "noisy_street"
+        else ("office_hum" if profile == "office" else "cafe_babble")
+    )
+    soundscape = str(data.get("soundscape") or default_soundscape)
+    include_barge_in = bool(data.get("include_barge_in", True))
+    raw_turns = data.get("dialogue_turns") if data.get("dialogue_turns") is not None else data.get("turns")
 
-    if isinstance(raw_turns, Sequence) and not isinstance(raw_turns, (str, bytes)) and raw_turns:
-        turns = tuple(
-            t
-            if isinstance(t, DialogueTurn)
-            else DialogueTurn(
-                speaker=str(t.get("speaker") or "caller"),
-                voice=str(t.get("voice") or ""),
-                text=str(t.get("text") or ""),
-                gap_ms=float(t.get("gap_ms", 250.0)),
-                written_text=str(t.get("written_text") or t.get("text") or ""),
-                lang=str(t.get("lang") or language),
-            )
-            for t in raw_turns
+    if (
+        isinstance(raw_turns, Sequence)
+        and not isinstance(raw_turns, (str, bytes))
+        and len(raw_turns) > 0
+    ):
+        turns = parse_dialogue_turns(
+            raw_turns,
+            default_lang=language,
+            seed=int(seed),
+            include_barge_in=include_barge_in,
         )
-        entities = dict(spec.get("entities") or {})
-        crosstalk_text = str(spec.get("crosstalk_text") or "")
+        entities = dict(data.get("entities") or {})
+        crosstalk_text = str(data.get("crosstalk_text") or "")
         crosstalk_snr_db = (
-            float(spec["crosstalk_snr_db"]) if spec.get("crosstalk_snr_db") is not None else None
+            float(data["crosstalk_snr_db"]) if data.get("crosstalk_snr_db") is not None else None
+        )
+    elif _looks_like_multiline_dialogue(data.get("text")):
+        turns = parse_dialogue_turns(
+            str(data["text"]),
+            default_lang=language,
+            seed=int(seed),
+            include_barge_in=include_barge_in,
+        )
+        entities = dict(data.get("entities") or {})
+        crosstalk_text = str(data.get("crosstalk_text") or "")
+        crosstalk_snr_db = (
+            float(data["crosstalk_snr_db"]) if data.get("crosstalk_snr_db") is not None else None
         )
     else:
+        default_n_turns = 8 if data.get("n_turns") is None and domain.lower().startswith("hinglish") else 6
         dlg_script = generate_dialogue_script(
             domain=domain,
             split=eff_split,
             seed=int(seed),
             language=language,
-            n_turns=int(spec.get("n_turns", 6)),
+            n_turns=int(data.get("n_turns") or default_n_turns),
             target_speaker=target_speaker,
-            include_barge_in=bool(spec.get("include_barge_in", True)),
-            include_repair=bool(spec.get("include_repair", True)),
-            include_crosstalk=bool(spec.get("include_crosstalk", False)),
+            include_barge_in=include_barge_in,
+            include_repair=bool(data.get("include_repair", True)),
+            include_crosstalk=bool(data.get("include_crosstalk", False)),
+            hard_content_category=data.get("hard_content_category"),
         )
         turns = dlg_script.turns
         entities = dict(dlg_script.entities)
-        crosstalk_text = dlg_script.crosstalk_text
-        crosstalk_snr_db = dlg_script.crosstalk_snr_db
+        if isinstance(data.get("entities"), Mapping):
+            entities.update(data["entities"])
+        crosstalk_text = str(data.get("crosstalk_text") or dlg_script.crosstalk_text)
+        crosstalk_snr_db = (
+            float(data["crosstalk_snr_db"])
+            if data.get("crosstalk_snr_db") is not None
+            else dlg_script.crosstalk_snr_db
+        )
+
+    mutation_dicts = _extract_spec_mutations(data)
+    pre_codec_muts: list[dict[str, Any]] = []
+    post_codec_muts: list[dict[str, Any]] = []
+    for m in mutation_dicts:
+        op_name = str(m.get("op") or m.get("operator") or "").strip().lower()
+        if op_name in _PRE_CODEC_MUTATION_OPS:
+            pre_codec_muts.append(m)
+        else:
+            post_codec_muts.append(m)
+
+    speaker_rir_presets = data.get("speaker_rir_presets")
+    if speaker_rir_presets is None:
+        caller_rir = "car_cabin" if profile in ("telephony_8k", "noisy_street") else "call_center_hall"
+        speaker_rir_presets = {target_speaker: caller_rir, "agent": None}
 
     dlg_res = synthesize_dialogue(
         turns,
         backend,
         target_speaker=target_speaker,
-        speaker_channels=spec.get("speaker_channels"),
-        speaker_rir_presets=spec.get("speaker_rir_presets"),
+        speaker_channels=data.get("speaker_channels"),
+        speaker_rir_presets=speaker_rir_presets,
         target_sr=target_sr,
         expected_snr_db=expected_snr_db,
         soundscape=soundscape,
         crosstalk_text=crosstalk_text,
         crosstalk_snr_db=crosstalk_snr_db,
         background_clips=background_clips,
+        pre_codec_mutations=pre_codec_muts,
         seed=int(seed),
         split=eff_split,
         lang=language,
@@ -766,36 +958,58 @@ def materialize_dialogue(
         entities=entities,
     )
 
-    mutation_dicts = _extract_spec_mutations(spec)
     out_pcm = dlg_res.mixed_pcm
     out_sr = dlg_res.sample_rate
-    mut_records: list[dict[str, Any]] = []
-    if mutation_dicts:
-        out_pcm, out_sr, mut_records = apply_acoustic_mutations(
+    mut_records: list[dict[str, Any]] = list(dlg_res.metadata.get("pre_codec_mutations") or ())
+    if post_codec_muts:
+        out_pcm, out_sr, post_records = apply_acoustic_mutations(
             out_pcm,
             sample_rate=out_sr,
-            mutations=mutation_dicts,
-            seed=int(seed),
+            mutations=post_codec_muts,
+            seed=int(seed) + len(pre_codec_muts) * 17,
             background_clips=background_clips,
         )
+        for rec in post_records:
+            rec["stage_position"] = "post_codec"
+        mut_records.extend(post_records)
     from ...harness.corpora.render import encode_pcm16_wav  # noqa: PLC0415
 
-    wav_bytes = encode_pcm16_wav(out_pcm, out_sr) if mut_records else dlg_res.wav_bytes
+    wav_bytes = encode_pcm16_wav(out_pcm, out_sr) if post_codec_muts else dlg_res.wav_bytes
     clipping_active = any(r.get("operator") == "clipping_distortion" for r in mut_records)
+    raw_overlap_band = data.get("expected_overlap_band")
+    expected_overlap_band: tuple[float, float] | None = None
+    if isinstance(raw_overlap_band, Sequence) and not isinstance(raw_overlap_band, (str, bytes)) and len(raw_overlap_band) == 2:
+        expected_overlap_band = (float(raw_overlap_band[0]), float(raw_overlap_band[1]))
+
     critic_gate = run_audio_critic(
         out_pcm,
         out_sr,
-        clean_stem=dlg_res.clean_target_stem if not mut_records else None,
-        noise_stem=dlg_res.noise_stem if not mut_records else None,
-        expected_snr_db=expected_snr_db if not mut_records else None,
+        clean_stem=dlg_res.clean_target_stem if not post_codec_muts else None,
+        noise_stem=dlg_res.noise_stem if not post_codec_muts else None,
+        expected_snr_db=expected_snr_db if not post_codec_muts else None,
         is_dialogue=True,
         clipping_mutation_active=clipping_active,
+        expected_overlap_band=expected_overlap_band,
         speaker_stems=list(dlg_res.speaker_stems.values()),
     )
 
     corpus_lang = _normalize_corpus_language(language)
-    verifier_id = str(spec.get("verifier_id") or ("spoken_entities.v1" if entities and spec.get("entity_extraction") else "asr_error_rate.v1"))
-    raw_custom_prompt = str(spec.get("prompt") or "").strip()
+    explicit_verifier = str(data.get("verifier_id") or "").strip()
+    entity_extraction_flag = data.get("entity_extraction")
+    if explicit_verifier:
+        verifier_id = explicit_verifier
+    elif entities and (entity_extraction_flag is not False):
+        verifier_id = "spoken_entities.v1"
+    else:
+        verifier_id = "asr_error_rate.v1"
+
+    verifiers_list = (
+        ["spoken_entities.v1", "asr_error_rate.v1"]
+        if entities
+        else [verifier_id]
+    )
+
+    raw_custom_prompt = str(data.get("prompt") or "").strip()
     if raw_custom_prompt:
         if verifier_id == "spoken_entities.v1" and entities:
             from ..document.factory import _ensure_prompt_has_field_keys  # noqa: PLC0415
@@ -805,10 +1019,15 @@ def materialize_dialogue(
             prompt = raw_custom_prompt
     else:
         prompt = DEFAULT_ASR_PROMPT
+
+    silence_ratio = compute_silence_ratio(out_pcm, out_sr)
     ground_truth: dict[str, Any] = {
         **dlg_res.ground_truth,
+        "entities": dict(entities),
+        "spoken_entities": dict(entities),
         "error_unit": error_unit_for(corpus_lang),
         "verifier_id": verifier_id,
+        "verifiers": verifiers_list,
         "mutations_applied": mut_records,
     }
     digest = compute_materialization_digest(
@@ -844,8 +1063,10 @@ def materialize_dialogue(
             **dlg_res.metadata,
             "domain": domain,
             "language": corpus_lang,
+            "acoustic_profile": profile,
             "tts_backend": backend.name,
             "tts_license_spdx": backend.license_spdx,
+            "silence_ratio": round(silence_ratio, 4),
             "seed": int(seed),
             "mode": "dialogue",
         },
@@ -861,12 +1082,8 @@ def materialize_utterance(
     cache_dir: str | Path | None = None,
     background_clips: Sequence[np.ndarray] = (),
 ) -> MaterializationResult:
-    """Materialize a single Speech/ASR utterance (or dialogue mapping) into WAV bytes, exact GT, quality, and digest."""
-    if isinstance(spec, Mapping) and (
-        spec.get("turns") is not None
-        or spec.get("dialogue")
-        or str(spec.get("mode") or "").strip().lower() == "dialogue"
-    ):
+    """Materialize a single Speech/ASR utterance (or multi-speaker dialogue spec) into WAV bytes, exact GT, quality, and digest."""
+    if _is_dialogue_spec(spec):
         return materialize_dialogue(
             spec,
             seed=seed,
@@ -876,14 +1093,34 @@ def materialize_utterance(
             background_clips=background_clips,
         )
 
-    parsed = (
-        spec
-        if isinstance(spec, UtteranceMaterializationSpec)
-        else UtteranceMaterializationSpec.model_validate(spec)
-    )
+    raw_data = _spec_to_mapping(spec)
+    hard_content_cat = _spec_get(spec, "hard_content_category")
+    explicit_entities = _spec_get(spec, "entities")
+    entity_extraction_flag = _spec_get(spec, "entity_extraction")
+    explicit_verifier = str(_spec_get(spec, "verifier_id") or "").strip()
+    telephony_flag = bool(_spec_get(spec, "telephony", False))
+    strict_tts = bool(_spec_get(spec, "strict_tts", False))
+    prefer_backend = _spec_get(spec, "prefer_tts_backend")
+
+    # Strip dialogue/extended keys before validating against UtteranceMaterializationSpec (extra="forbid")
+    if isinstance(spec, UtteranceMaterializationSpec):
+        parsed = spec
+        language_explicit = "language" in spec.model_fields_set
+    else:
+        allowed_fields = set(UtteranceMaterializationSpec.model_fields.keys()) | {"perturb_profile"}
+        core_mapping = {k: v for k, v in raw_data.items() if k in allowed_fields}
+        parsed = UtteranceMaterializationSpec.model_validate(core_mapping)
+        language_explicit = "language" in raw_data and bool(str(raw_data.get("language") or "").strip())
+
     eff_split = str(split or "train").strip().lower() or "train"
     if eff_split in ("val", "dev"):
         eff_split = "validation"
+
+    eff_lang_input = resolve_speech_language(
+        parsed.domain,
+        parsed.language,
+        language_explicit=language_explicit,
+    )
 
     profile = resolve_synth_acoustic_profile(parsed.acoustic_profile or "clean") or "clean"
     if profile not in SYNTH_ACOUSTIC_PROFILES:
@@ -892,10 +1129,27 @@ def materialize_utterance(
             f"expected one of {tuple(SYNTH_ACOUSTIC_PROFILES)}"
         )
 
+    acoustic_overrides: dict[str, Any] | None = None
+    if telephony_flag and SYNTH_ACOUSTIC_PROFILES[profile].get("codec") is None:
+        acoustic_overrides = {
+            "bandpass": (300.0, 3400.0),
+            "codec": "g711_ulaw",
+            "codec_sr": 8000,
+            "packet_loss_avg": 0.012,
+            "packet_loss_burst_ms": 80.0,
+            "rir_preset": "car_cabin" if profile == "noisy_street" else "call_center_hall",
+        }
+
     backend = (
         tts_backend
         if tts_backend is not None
-        else resolve_tts_backend(parsed.tts_backend, cache_dir=cache_dir)
+        else resolve_tts_backend(
+            parsed.tts_backend,
+            cache_dir=cache_dir,
+            lang=eff_lang_input,
+            prefer=str(prefer_backend) if prefer_backend else None,
+            strict=strict_tts,
+        )
     )
     backend_name = check_tts_provider_allowed(backend.name)
     if parsed.tts_backend != "auto" and backend_name != parsed.tts_backend:
@@ -907,18 +1161,38 @@ def materialize_utterance(
     eff_policy = render_policy_for_profile(profile)
     target_sr = int(parsed.target_sample_rate) if parsed.target_sample_rate is not None else eff_policy.audio_sample_rate
     mutation_dicts = [m.to_op_dict() for m in parsed.mutations]
-    prompt = parsed.prompt if parsed.prompt else DEFAULT_ASR_PROMPT
     is_authored = bool((parsed.text and parsed.text.strip()) or (parsed.written_form and parsed.written_form.strip()))
     attempts = 1 if is_authored else max(1, int(parsed.max_retries) + 1)
 
     last_result: MaterializationResult | None = None
     for attempt in range(attempts):
         attempt_seed = int(seed) + attempt
-        script = from_scenario_spec(parsed, split=eff_split, seed=attempt_seed)
+        if not is_authored and isinstance(hard_content_cat, str) and hard_content_cat.strip():
+            resolved_cat = resolve_hard_content_category(hard_content_cat, seed=attempt_seed)
+            script = generate_hard_spoken_script(
+                category=resolved_cat,
+                split=eff_split,
+                seed=attempt_seed,
+                language=eff_lang_input,
+                domain=parsed.domain,
+            )
+        else:
+            spec_for_script = {
+                **parsed.model_dump(mode="python"),
+                "language": eff_lang_input,
+            }
+            if isinstance(explicit_entities, Mapping) and explicit_entities:
+                spec_for_script["entities"] = dict(explicit_entities)
+            script = from_scenario_spec(spec_for_script, split=eff_split, seed=attempt_seed)
+
         synth_text = script.tts_text.strip() or script.spoken_form
         if parsed.voice and parsed.voice.strip():
             voice_id = parsed.voice.strip()
-            eff_lang = resolve_script_gated_lang(synth_text, script.language)
+            eff_lang = (
+                "hi"
+                if backend.name == "cartesia" and script.language.lower().startswith(("hi", "hinglish"))
+                else resolve_script_gated_lang(synth_text, script.language)
+            )
         else:
             voice_id, eff_lang = select_script_gated_voice(
                 backend,
@@ -927,6 +1201,7 @@ def materialize_utterance(
                 split=eff_split,
                 seed=attempt_seed,
             )
+        synth_meta = backend.synthesis_metadata(voice_id, eff_lang)
         try:
             pcm, sr = _synthesize_with_optional_cache(
                 backend,
@@ -951,13 +1226,14 @@ def materialize_utterance(
                 "verifier_id": "asr_error_rate.v1",
                 "mutations_applied": [],
             }
+            prompt_err = parsed.prompt if parsed.prompt else DEFAULT_ASR_PROMPT
             last_result = MaterializationResult(
                 media_kind="audio",
                 media_mime="audio/wav",
                 media_bytes=b"",
                 sample_rate=target_sr,
                 ground_truth=gt_err,
-                prompt=prompt,
+                prompt=prompt_err,
                 verifier_id="asr_error_rate.v1",
                 quality={"passed": False, "gate_results": gate_results},
                 digest=compute_materialization_digest(
@@ -966,7 +1242,7 @@ def materialize_utterance(
                     media_bytes=b"",
                     sample_rate=target_sr,
                     ground_truth=gt_err,
-                    prompt=prompt,
+                    prompt=prompt_err,
                     verifier_id="asr_error_rate.v1",
                 ),
                 metadata={
@@ -975,6 +1251,10 @@ def materialize_utterance(
                     "script": script.script,
                     "voice": voice_id,
                     "tts_backend": backend.name,
+                    "tts_voice_id": voice_id,
+                    "tts_model_id": synth_meta.get("model_id", ""),
+                    "tts_language": synth_meta.get("language", eff_lang),
+                    "speaker_count": 1,
                     "seed": attempt_seed,
                 },
             )
@@ -982,6 +1262,29 @@ def materialize_utterance(
 
         raw_pcm = np.asarray(pcm, dtype=np.float32).reshape(-1)
         eff_bg_clips: list[np.ndarray] = list(background_clips)
+        eff_mutations = list(mutation_dicts)
+        if script.crosstalk_text:
+            ct_voice, ct_lang = select_script_gated_voice(
+                backend,
+                script.crosstalk_text,
+                lang=script.language,
+                split=eff_split,
+                seed=attempt_seed + 777,
+            )
+            ct_pcm, _ct_sr = _synthesize_with_optional_cache(
+                backend,
+                cache,
+                text=script.crosstalk_text,
+                voice=ct_voice,
+                lang=ct_lang,
+                seed=attempt_seed + 777,
+            )
+            eff_bg_clips = [np.asarray(ct_pcm, dtype=np.float32).reshape(-1), *eff_bg_clips]
+            if not any(str(m.get("op") or "").lower() == "call_center_crosstalk" for m in eff_mutations):
+                eff_mutations.append(
+                    {"op": "call_center_crosstalk", "snr_db": max(10.0, float(script.crosstalk_snr_db or 10.0))}
+                )
+
         # Ensure babble profiles work on single-utterance materialization even when no peer pool is supplied.
         if not eff_bg_clips and SYNTH_ACOUSTIC_PROFILES[profile].get("babble_snr_db") is not None and raw_pcm.size > 0:
             eff_bg_clips.append(
@@ -995,31 +1298,73 @@ def materialize_utterance(
             target_sr=target_sr,
             seed=attempt_seed,
             background_clips=eff_bg_clips,
-            mutations=mutation_dicts,
+            overrides=acoustic_overrides,
+            mutations=eff_mutations,
             phoneme_estimate=script.phoneme_estimate,
             policy=eff_policy,
         )
+        applied_muts = list(processed.stanza.get("mutations") or ())
+        clipping_active = any(r.get("operator") == "clipping_distortion" for r in applied_muts)
+        whisper_active = profile == "whisper_low_snr" or any(
+            r.get("operator") == "whisper_low_snr" for r in applied_muts
+        )
+        critic_gate = run_audio_critic(
+            processed.pcm,
+            processed.sample_rate,
+            is_dialogue=False,
+            clipping_mutation_active=clipping_active,
+            allow_short_single=True,
+            allow_dense_single=True,
+            whisper_active=whisper_active,
+        )
+        overall_passed = bool(gate.passed and critic_gate.passed)
         gate_results = [
             {
                 "gate": "audio_quality",
                 "passed": gate.passed,
                 "reason": gate.reason,
                 "metrics": dict(gate.metrics),
-            }
+            },
+            {
+                "gate": "audio_critic",
+                "passed": critic_gate.passed,
+                "reason": critic_gate.reason,
+                "metrics": dict(critic_gate.metrics),
+            },
         ]
         corpus_lang = _normalize_corpus_language(script.language)
+        merged_entities: dict[str, Any] = dict(script.entities)
+        if isinstance(explicit_entities, Mapping) and explicit_entities:
+            merged_entities.update(explicit_entities)
+
+        if explicit_verifier:
+            verifier_id = explicit_verifier
+        elif merged_entities and (entity_extraction_flag is not False):
+            verifier_id = "spoken_entities.v1"
+        else:
+            verifier_id = "asr_error_rate.v1"
+
+        verifiers_list = (
+            ["spoken_entities.v1", "asr_error_rate.v1"]
+            if merged_entities
+            else [verifier_id]
+        )
+
+        prompt = parsed.prompt if parsed.prompt else DEFAULT_ASR_PROMPT
         ground_truth: dict[str, Any] = {
             "written_form": script.written_form,
             "spoken_form": script.spoken_form,
             "reference": script.spoken_form,
             "error_unit": error_unit_for(corpus_lang),
-            "verifier_id": "asr_error_rate.v1",
-            "mutations_applied": list(processed.stanza.get("mutations") or ()),
+            "verifier_id": verifier_id,
+            "verifiers": verifiers_list,
+            "mutations_applied": applied_muts,
         }
         if script.romanized_form:
             ground_truth["romanized_form"] = script.romanized_form
-        if script.entities:
-            ground_truth["entities"] = dict(script.entities)
+        if merged_entities:
+            ground_truth["entities"] = dict(merged_entities)
+            ground_truth["spoken_entities"] = dict(merged_entities)
         digest = compute_materialization_digest(
             media_kind="audio",
             media_mime="audio/wav",
@@ -1027,7 +1372,7 @@ def materialize_utterance(
             sample_rate=processed.sample_rate,
             ground_truth=ground_truth,
             prompt=prompt,
-            verifier_id="asr_error_rate.v1",
+            verifier_id=verifier_id,
         )
         res = MaterializationResult(
             media_kind="audio",
@@ -1036,8 +1381,8 @@ def materialize_utterance(
             sample_rate=processed.sample_rate,
             ground_truth=ground_truth,
             prompt=prompt,
-            verifier_id="asr_error_rate.v1",
-            quality={"passed": gate.passed, "gate_results": gate_results},
+            verifier_id=verifier_id,
+            quality={"passed": overall_passed, "gate_results": gate_results},
             digest=digest,
             metadata={
                 "domain": script.domain,
@@ -1047,19 +1392,28 @@ def materialize_utterance(
                 "acoustic_profile": profile,
                 "acoustic_stanza": processed.stanza,
                 "duration_s": round(processed.duration_s, 4),
+                "overlap_ratio": 0.0,
+                "silence_ratio": round(float(processed.metrics.get("silence_ratio", 0.0)), 4),
+                "speaker_count": 1,
                 "code_switched": script.code_switched,
                 "tts_backend": backend.name,
+                "tts_voice_id": voice_id,
+                "tts_model_id": synth_meta.get("model_id", ""),
+                "tts_language": synth_meta.get("language", eff_lang),
                 "tts_license_spdx": backend.license_spdx,
                 "seed": attempt_seed,
                 "attempt": attempt,
             },
         )
         last_result = res
-        if gate.passed:
+        if overall_passed:
             return res
 
     assert last_result is not None
     return last_result
+
+
+materialize_speech = materialize_utterance
 
 
 __all__ = [
@@ -1068,5 +1422,6 @@ __all__ = [
     "build_speech_corpus",
     "generate_speech_rows",
     "materialize_dialogue",
+    "materialize_speech",
     "materialize_utterance",
 ]

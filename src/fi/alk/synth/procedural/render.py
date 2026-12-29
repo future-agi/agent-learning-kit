@@ -2262,8 +2262,12 @@ def render_sqlfix_board(
 
     t_bg, t_fg, t_border = _tier_colors(difficulty_tier)
     bug_label = str(bug_class or "sql_bug").upper().replace("_", " ")
+    showing_submitted = bool(submitted_sql and str(submitted_sql).strip())
+    is_post_run = showing_submitted or passed is not None
+    # Keep the agent-visible initial board spoiler-free (hide bug class until post-run review).
+    header_badge = f"BUG: {bug_label}" if is_post_run else "SQLITE DEBUG"
     pills: list[tuple[str, str, str, str | None]] = [
-        (f"BUG: {bug_label}", "#3b0764", "#d8b4fe", "#a855f7"),
+        (header_badge, "#3b0764", "#d8b4fe", "#a855f7"),
         (f"TIER: {str(difficulty_tier or 'medium').upper()}", t_bg, t_fg, t_border),
     ]
     if order_sensitive:
@@ -2357,7 +2361,6 @@ def render_sqlfix_board(
     draw.rounded_rectangle(
         code_panel, radius=14, fill="#161b22", outline="#30363d", width=2
     )
-    showing_submitted = bool(submitted_sql and str(submitted_sql).strip())
     code_hdr = (
         "SUBMITTED SQL QUERY"
         if showing_submitted

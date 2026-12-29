@@ -36,6 +36,7 @@ from ...live._perturb import (
 )
 from ..quality import QualityGateResult
 from .critic import (
+    compute_speech_ratio,
     critique_audio,
     measure_integrated_lufs,
     measure_voiced_snr_db,
@@ -51,6 +52,95 @@ DEFAULT_MAX_SPECTRAL_FLATNESS = 0.72
 DEFAULT_MIN_SPECTRAL_FLATNESS = 0.001
 DEFAULT_MAX_SINGLE_BIN_RATIO = 0.55
 DEFAULT_MIN_ACTIVE_FORMANT_BANDS = 3
+DEFAULT_MAX_SILENCE_RATIO = 0.35
+
+# Environmental/physical acoustic mutations that occur BEFORE the telephony G.711 codec
+# and bandpass channel so noise/horns/Doppler/crosstalk pass through the phone line realistically.
+_PRE_CODEC_MUTATION_OPS: frozenset[str] = frozenset(
+    {
+        "call_center_crosstalk",
+        "street_horn_burst",
+        "doppler_passby",
+        "modulated_traffic",
+        "soundscape",
+        "mains_hum",
+        "colored_noise",
+        "room_rir",
+        "reverb_blend",
+        "fast_speech_rate",
+        "speed_perturb",
+        "whisper_low_snr",
+    }
+)
+
+
+def compute_silence_ratio(
+    pcm: np.ndarray,
+    sample_rate: int,
+    *,
+    threshold_dbfs: float = -40.0,
+    frame_ms: float = 20.0,
+) -> float:
+    """Return fraction of ``frame_ms`` frames whose RMS falls below ``threshold_dbfs``."""
+    arr = np.asarray(pcm, dtype=np.float64).reshape(-1)
+    if arr.size == 0 or sample_rate <= 0:
+        return 1.0
+    frame_len = max(1, int(round(float(sample_rate) * float(frame_ms) / 1000.0)))
+    n_frames = int(math.ceil(arr.size / float(frame_len)))
+    pad = n_frames * frame_len - arr.size
+    frames = (np.pad(arr, (0, pad)) if pad > 0 else arr).reshape(n_frames, frame_len)
+    frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
+    thresh = 10.0 ** (float(threshold_dbfs) / 20.0)
+    return float(np.mean(frame_rms < thresh))
+
+
+def trim_leading_trailing_silence(
+    pcm: np.ndarray,
+    sample_rate: int,
+    *,
+    threshold_dbfs: float = -40.0,
+    margin_ms: float = 80.0,
+    max_silence_ratio: float = DEFAULT_MAX_SILENCE_RATIO,
+    frame_ms: float = 20.0,
+) -> np.ndarray:
+    """Trim excessive leading/trailing dead air while preserving a natural ``margin_ms`` pad.
+
+    No-op when leading/trailing silence does not exceed ``margin_ms`` and overall
+    ``silence_ratio <= max_silence_ratio``.
+    """
+    arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    if arr.size == 0 or sample_rate <= 0:
+        return arr
+    frame_len = max(1, int(round(float(sample_rate) * float(frame_ms) / 1000.0)))
+    n_frames = int(math.ceil(arr.size / float(frame_len)))
+    pad = n_frames * frame_len - arr.size
+    frames = (np.pad(arr.astype(np.float64), (0, pad)) if pad > 0 else arr.astype(np.float64)).reshape(
+        n_frames, frame_len
+    )
+    frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
+    thresh = 10.0 ** (float(threshold_dbfs) / 20.0)
+    active = np.flatnonzero(frame_rms >= thresh)
+    if active.size == 0:
+        return arr
+
+    margin_samples = max(0, int(round(float(sample_rate) * float(margin_ms) / 1000.0)))
+    first_active = int(active[0]) * frame_len
+    last_active = min(arr.size, (int(active[-1]) + 1) * frame_len)
+    start = max(0, first_active - margin_samples)
+    end = min(arr.size, last_active + margin_samples)
+
+    cur_sil = float(np.mean(frame_rms < thresh))
+    if start == 0 and end == arr.size and cur_sil <= max_silence_ratio:
+        return arr
+
+    trimmed = arr[start:end]
+    # If silence ratio still exceeds budget, tighten leading/trailing pad down to 25 ms
+    if trimmed.size > 0 and compute_silence_ratio(trimmed, sample_rate, threshold_dbfs=threshold_dbfs) > max_silence_ratio:
+        tight_margin = max(0, int(round(float(sample_rate) * 0.025)))
+        t_start = max(0, first_active - tight_margin)
+        t_end = min(arr.size, last_active + tight_margin)
+        trimmed = arr[t_start:t_end]
+    return trimmed.astype(np.float32, copy=False)
 
 # Four speech-formant bands inside 8 kHz Nyquist (4000 Hz) so gating works identically
 # for 16 kHz wideband and 8 kHz telephony_8k corpora.
@@ -189,9 +279,18 @@ def _probe_pre_limiter_clipping(
     if overrides is not None:
         cfg.update(overrides)
 
+    explicit_reverb_override = bool(
+        overrides is not None
+        and overrides.get("reverb_decay") is not None
+        and float(overrides["reverb_decay"]) > 0.0
+        and overrides.get("rir_preset") is None
+    )
+    rir_preset = None if explicit_reverb_override else cfg.get("rir_preset")
+
     has_post_norm_stage = bool(
         (cfg["speed_factor"] is not None and abs(float(cfg["speed_factor"]) - 1.0) > 1e-9)
         or (cfg["pitch_semitones"] is not None and abs(float(cfg["pitch_semitones"])) > 1e-9)
+        or (rir_preset is not None and str(rir_preset).strip())
         or (
             cfg["reverb_decay"] is not None
             and float(cfg["reverb_decay"]) > 0.0
@@ -250,7 +349,15 @@ def _probe_pre_limiter_clipping(
         )
         _observe(out)
 
-    if (
+    if rir_preset is not None and str(rir_preset).strip():
+        out = apply_room_rir(
+            out,
+            preset=str(rir_preset).strip().lower(),
+            sample_rate=cur_sr,
+            seed=seed + 37,
+        )
+        _observe(out)
+    elif (
         cfg["reverb_decay"] is not None
         and float(cfg["reverb_decay"]) > 0.0
         and int(cfg["reverb_taps"]) >= 1
@@ -424,11 +531,15 @@ def apply_acoustic_mutations(
             cur = street_horn_burst(cur, sr=cur_sr, seed=op_seed, **kwargs)
             applied.append({"operator": op, "seed": op_seed, **kwargs})
         elif op == "clipping_distortion":
-            cur = clipping_distortion(cur, seed=op_seed, **kwargs)
-            applied.append({"operator": op, "seed": op_seed, **kwargs})
+            cur, clip_tel = clipping_distortion(
+                cur, seed=op_seed, return_telemetry=True, **kwargs
+            )
+            applied.append({"operator": op, "seed": op_seed, **kwargs, **clip_tel})
         elif op == "packet_loss_jitter":
-            cur = packet_loss_jitter(cur, sr=cur_sr, seed=op_seed, **kwargs)
-            applied.append({"operator": op, "seed": op_seed, **kwargs})
+            cur, loss_tel = packet_loss_jitter(
+                cur, sr=cur_sr, seed=op_seed, return_telemetry=True, **kwargs
+            )
+            applied.append({"operator": op, "seed": op_seed, **kwargs, **loss_tel})
         elif op in ("fast_speech_rate", "speed_perturb"):
             factor = float(kwargs.get("factor", kwargs.get("rate", 1.22)))
             cur = fast_speech_rate(cur, sr=cur_sr, factor=factor, seed=op_seed)
@@ -470,8 +581,15 @@ def apply_acoustic_mutations(
             )
             applied.append({"operator": resolved_prof, "seed": op_seed, "profile_stanza": prof_stanza})
         elif op == "reverb_blend":
-            cur = apply_reverb_blend(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
-            applied.append({"operator": op, "seed": op_seed, **kwargs})
+            preset_override = kwargs.get("preset")
+            if preset_override is not None and str(preset_override).strip():
+                preset_name = str(preset_override).strip().lower()
+                rir_kwargs = {k: v for k, v in kwargs.items() if k in ("wet_mix",)}
+                cur = apply_room_rir(cur, preset=preset_name, sample_rate=cur_sr, seed=op_seed, **rir_kwargs)
+                applied.append({"operator": "room_rir", "preset": preset_name, "seed": op_seed, **rir_kwargs})
+            else:
+                cur = apply_reverb_blend(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
+                applied.append({"operator": op, "seed": op_seed, **kwargs})
         elif op == "colored_noise":
             cur = mix_colored_noise(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
             applied.append({"operator": op, "seed": op_seed, **kwargs})
@@ -583,15 +701,96 @@ def process_speech_audio(
             QualityGateResult.reject("audio_silent", raw_rms_dbfs=round(raw_rms_dbfs, 3)),
         )
 
-    out_pcm, out_sr, stanza = apply_synth_acoustic_chain(
-        raw_arr,
-        src_sr=int(src_sr),
-        target_sr=dst_sr,
-        profile=profile,
-        seed=int(seed),
-        background_clips=background_clips,
-        overrides=overrides,
-    )
+    # Trim excessive leading/trailing dead air before acoustic chain so silence_ratio <= 0.35.
+    raw_arr = trim_leading_trailing_silence(raw_arr, int(src_sr))
+
+    eff_cfg = dict(SYNTH_ACOUSTIC_PROFILES[profile])
+    if overrides is not None:
+        eff_cfg.update(overrides)
+    has_telephony_codec = eff_cfg.get("codec") is not None
+
+    pre_codec_muts: list[str | Mapping[str, Any]] = []
+    post_codec_muts: list[str | Mapping[str, Any]] = []
+    for raw_mut in mutations:
+        op_name, _op_kw = _normalize_acoustic_mutation(raw_mut)
+        if has_telephony_codec and op_name in _PRE_CODEC_MUTATION_OPS:
+            pre_codec_muts.append(raw_mut)
+        else:
+            post_codec_muts.append(raw_mut)
+
+    mut_records: list[dict[str, Any]] = []
+    if pre_codec_muts and has_telephony_codec:
+        # 1. Environmental/room stages at source sample rate BEFORE telephony codec
+        env_overrides: dict[str, Any] = dict(overrides or {})
+        env_overrides.update({"bandpass": None, "codec": None, "agc": None})
+        env_pcm, env_sr, env_stanza = apply_synth_acoustic_chain(
+            raw_arr,
+            src_sr=int(src_sr),
+            target_sr=int(src_sr),
+            profile=profile,
+            seed=int(seed),
+            background_clips=background_clips,
+            overrides=env_overrides,
+        )
+        # 2. Apply crosstalk, horn, Doppler, room/ambient mutations BEFORE telephony G.711 codec!
+        env_pcm, env_sr, pre_records = apply_acoustic_mutations(
+            env_pcm,
+            sample_rate=env_sr,
+            mutations=pre_codec_muts,
+            seed=int(seed),
+            background_clips=background_clips,
+        )
+        for rec in pre_records:
+            rec["stage_position"] = "pre_codec"
+        mut_records.extend(pre_records)
+        # 3. Telephony bandpass + optional AGC + G.711 codec + PLC + resample to dst_sr
+        channel_overrides: dict[str, Any] = {
+            "target_dbfs": None,
+            "peak_limit": eff_cfg.get("peak_limit", 0.95),
+            "bandpass": eff_cfg.get("bandpass"),
+            "butterworth_bandpass": eff_cfg.get("butterworth_bandpass"),
+            "agc": eff_cfg.get("agc"),
+            "codec": eff_cfg.get("codec"),
+            "codec_sr": eff_cfg.get("codec_sr", 8000),
+            "packet_loss_avg": eff_cfg.get("packet_loss_avg", 0.0),
+            "packet_loss_burst_ms": eff_cfg.get("packet_loss_burst_ms", 100.0),
+            "plc": eff_cfg.get("plc", True),
+        }
+        channel_overrides = {k: v for k, v in channel_overrides.items() if v is not None}
+        out_pcm, out_sr, chan_stanza = apply_synth_acoustic_chain(
+            env_pcm,
+            src_sr=env_sr,
+            target_sr=dst_sr,
+            profile="clean",
+            seed=int(seed),
+            overrides=channel_overrides,
+        )
+        pre_stage_entries = [
+            {"stage": f"pre_codec_mutation:{r.get('operator')}", **r} for r in pre_records
+        ]
+        stanza = {
+            **env_stanza,
+            "target_sr": int(dst_sr),
+            "out_sr": int(out_sr),
+            "output_samples": int(out_pcm.size),
+            "peak_abs": chan_stanza["peak_abs"],
+            "stages": [
+                *list(env_stanza.get("stages") or ()),
+                *pre_stage_entries,
+                *list(chan_stanza.get("stages") or ()),
+            ],
+        }
+    else:
+        out_pcm, out_sr, stanza = apply_synth_acoustic_chain(
+            raw_arr,
+            src_sr=int(src_sr),
+            target_sr=dst_sr,
+            profile=profile,
+            seed=int(seed),
+            background_clips=background_clips,
+            overrides=overrides,
+        )
+
     pre_limiter_peak, clipped_fraction = _probe_pre_limiter_clipping(
         raw_arr,
         src_sr=int(src_sr),
@@ -600,29 +799,53 @@ def process_speech_audio(
         background_clips=background_clips,
         overrides=overrides,
     )
-    mut_records: list[dict[str, Any]] = []
-    has_intentional_clipping = False
-    has_fast_speech = False
-    if mutations:
-        out_pcm, out_sr, mut_records = apply_acoustic_mutations(
+    if post_codec_muts:
+        out_pcm, out_sr, post_records = apply_acoustic_mutations(
             out_pcm,
             sample_rate=out_sr,
-            mutations=mutations,
-            seed=int(seed),
+            mutations=post_codec_muts,
+            seed=int(seed) + len(pre_codec_muts) * 17,
             background_clips=background_clips,
         )
+        for rec in post_records:
+            rec["stage_position"] = "post_codec" if has_telephony_codec else "post_chain"
+        mut_records.extend(post_records)
         # Keep output safely below peak ceiling after mutations.
         if out_pcm.size > 0:
             peak_after = float(np.max(np.abs(out_pcm)))
             if peak_after > 0.95:
                 out_pcm = (out_pcm * (0.95 / peak_after)).astype(np.float32, copy=False)
-        mut_ops = {str(r.get("operator") or "") for r in mut_records}
-        has_intentional_clipping = "clipping_distortion" in mut_ops
-        has_fast_speech = "fast_speech_rate" in mut_ops
-        stanza = dict(stanza)
+
+    mut_ops = {str(r.get("operator") or "") for r in mut_records}
+    has_intentional_clipping = "clipping_distortion" in mut_ops
+    has_fast_speech = "fast_speech_rate" in mut_ops
+    silence_ratio = compute_silence_ratio(out_pcm, out_sr)
+
+    # Aggregate realised packet loss & pre-rescale clip telemetry across stages & mutations.
+    realised_loss_rates: list[float] = []
+    for st in stanza.get("stages") or ():
+        if st.get("stage") == "telephony_codec":
+            lr = st.get("realised_loss_rate")
+            if lr is None and isinstance(st.get("packet_loss"), Mapping):
+                lr = st["packet_loss"].get("loss_rate")
+            if lr is not None:
+                realised_loss_rates.append(float(lr))
+    pre_rescale_clip_frac = clipped_fraction
+    for rec in mut_records:
+        if rec.get("realised_loss_rate") is not None:
+            realised_loss_rates.append(float(rec["realised_loss_rate"]))
+        if rec.get("pre_rescale_clip_fraction") is not None:
+            pre_rescale_clip_frac = max(pre_rescale_clip_frac, float(rec["pre_rescale_clip_fraction"]))
+
+    stanza = dict(stanza)
+    if mut_records:
         stanza["mutations"] = mut_records
-        stanza["out_sr"] = int(out_sr)
-        stanza["output_samples"] = int(out_pcm.size)
+    stanza["out_sr"] = int(out_sr)
+    stanza["output_samples"] = int(out_pcm.size)
+    stanza["silence_ratio"] = round(silence_ratio, 4)
+    stanza["pre_rescale_clip_fraction"] = round(pre_rescale_clip_frac, 6)
+    if realised_loss_rates:
+        stanza["realised_loss_rate"] = round(max(realised_loss_rates), 6)
 
     gate = check_audio_quality(
         out_pcm,
@@ -636,13 +859,20 @@ def process_speech_audio(
     )
     wav_bytes = encode_pcm16_wav(out_pcm, out_sr)
     duration_s = float(out_pcm.size) / float(out_sr) if out_sr > 0 else 0.0
+    out_metrics = {
+        **dict(gate.metrics),
+        "silence_ratio": round(silence_ratio, 4),
+        "pre_rescale_clip_fraction": round(pre_rescale_clip_frac, 6),
+    }
+    if realised_loss_rates:
+        out_metrics["realised_loss_rate"] = round(max(realised_loss_rates), 6)
     processed = ProcessedAudio(
         pcm=out_pcm,
         sample_rate=out_sr,
         wav_bytes=wav_bytes,
         duration_s=duration_s,
         stanza=stanza,
-        metrics=dict(gate.metrics),
+        metrics=out_metrics,
     )
     return processed, gate
 
@@ -658,9 +888,13 @@ def run_audio_critic(
     clipping_mutation_active: bool = False,
     expected_overlap_band: tuple[float, float] | None = None,
     speaker_stems: Sequence[np.ndarray] | None = None,
+    max_silence_ratio: float = DEFAULT_MAX_SILENCE_RATIO,
+    allow_short_single: bool = False,
+    allow_dense_single: bool = False,
+    whisper_active: bool = False,
 ) -> QualityGateResult:
     """Wrap :func:`critique_audio` as a :class:`QualityGateResult` with acoustic metrics."""
-    reasons = critique_audio(
+    raw_reasons = critique_audio(
         pcm,
         sample_rate,
         clean_stem=clean_stem,
@@ -672,9 +906,30 @@ def run_audio_critic(
         speaker_stems=speaker_stems,
     )
     arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    duration_s = float(arr.size) / float(max(1, sample_rate))
+    silence_ratio = compute_silence_ratio(arr, sample_rate)
+    vad_source = clean_stem if clean_stem is not None else arr
+    speech_ratio = compute_speech_ratio(vad_source, sample_rate)
+
+    reasons: list[str] = []
+    for r in raw_reasons:
+        if not is_dialogue:
+            if allow_short_single and r.startswith("duration_too_short:") and duration_s >= 0.8:
+                continue
+            if allow_dense_single and r.startswith("speech_ratio_too_high:"):
+                continue
+            if whisper_active and r.startswith("lufs_too_quiet:"):
+                continue
+        reasons.append(r)
+
+    if silence_ratio > float(max_silence_ratio):
+        reasons.append(f"silence_ratio_too_high:{silence_ratio:.3f}>{float(max_silence_ratio):.2f}")
+
     metrics: dict[str, Any] = {
-        "duration_s": round(float(arr.size) / float(max(1, sample_rate)), 4),
+        "duration_s": round(duration_s, 4),
         "integrated_lufs": round(measure_integrated_lufs(arr, sample_rate), 3) if arr.size > 0 else -120.0,
+        "speech_ratio": round(speech_ratio, 4),
+        "silence_ratio": round(silence_ratio, 4),
         "critic_reasons": list(reasons),
     }
     if clean_stem is not None and noise_stem is not None:
@@ -691,6 +946,7 @@ __all__ = [
     "DEFAULT_MAX_PEAK",
     "DEFAULT_MAX_PRE_LIMITER_PEAK",
     "DEFAULT_MAX_SEC_PER_PHONEME",
+    "DEFAULT_MAX_SILENCE_RATIO",
     "DEFAULT_MAX_SPECTRAL_FLATNESS",
     "DEFAULT_MIN_ACTIVE_FORMANT_BANDS",
     "DEFAULT_MIN_RMS_DBFS",
@@ -699,9 +955,11 @@ __all__ = [
     "ProcessedAudio",
     "apply_acoustic_mutations",
     "check_audio_quality",
+    "compute_silence_ratio",
     "critique_audio",
     "process_speech_audio",
     "render_policy_for_profile",
     "run_audio_critic",
     "target_sample_rate_for_profile",
+    "trim_leading_trailing_silence",
 ]

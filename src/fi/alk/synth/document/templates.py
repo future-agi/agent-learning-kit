@@ -546,8 +546,85 @@ html, body {
 """
 
 
+_NON_DOCUMENT_DECISION_KEYS: frozenset[str] = frozenset(
+    {
+        "flag_reason",
+        "approved_amount",
+        "gstin_valid",
+        "decision",
+        "verdict",
+        "is_fraud",
+        "is_duplicate",
+        "has_handwritten_override",
+        "ground_truth",
+    }
+)
+
+_NON_DOCUMENT_DECISION_PREFIXES: tuple[str, ...] = (
+    "expected_",
+    "oracle_",
+    "answer_",
+    "should_",
+    "routing_",
+    "erp_",
+    "ground_truth",
+)
+
+_TEMPLATE_CONTROL_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "n_items",
+        "line_count",
+        "inter_state",
+        "vendor_state_code",
+        "supplier_state_code",
+        "buyer_state_code",
+        "state_codes",
+        "page_count",
+        "reverse_charge_bool",
+    }
+)
+
+_GST_OVERRIDE_SIGNAL_KEYS: frozenset[str] = frozenset(
+    {
+        "vendor_gstin",
+        "buyer_gstin",
+        "customer_gstin",
+        "gstin",
+        "cgst",
+        "cgst_amount",
+        "cgst_total",
+        "sgst",
+        "sgst_amount",
+        "sgst_total",
+        "igst",
+        "igst_amount",
+        "igst_total",
+        "irn",
+        "eway_bill",
+        "eway_bill_number",
+        "place_of_supply",
+        "inter_state",
+        "vendor_state_code",
+        "supplier_state_code",
+        "buyer_state_code",
+        "state_codes",
+    }
+)
+
+
+def is_non_document_decision_key(key: str) -> bool:
+    """Return True if ``key`` is an answer-key / ERP / oracle / decision key that must NEVER be printed."""
+    norm = str(key or "").strip().lower()
+    if not norm:
+        return True
+    if norm in _NON_DOCUMENT_DECISION_KEYS:
+        return True
+    return any(norm.startswith(prefix) for prefix in _NON_DOCUMENT_DECISION_PREFIXES)
+
+
 def _render_custom_fields_table(custom_fields: Sequence[CustomFieldEntry]) -> str:
-    if not custom_fields:
+    safe_fields = [cf for cf in custom_fields if not is_non_document_decision_key(cf.key)]
+    if not safe_fields:
         return ""
     rows_html = "".join(
         "<tr>"
@@ -555,7 +632,7 @@ def _render_custom_fields_table(custom_fields: Sequence[CustomFieldEntry]) -> st
         f'<td class="cf-val" data-gt="{_esc(cf.key)}" data-gt-role="field" '
         f'data-gt-type="{_esc(cf.field_type)}">{_esc(cf.value)}</td>'
         "</tr>"
-        for cf in custom_fields
+        for cf in safe_fields
     )
     return (
         '<section class="cf-section">'
@@ -1428,6 +1505,17 @@ def _format_override_currency(value: Any, symbol: str) -> str:
     return str(value)
 
 
+def _format_override_bool(val: Any) -> str:
+    if isinstance(val, bool):
+        return "Yes" if val else "No"
+    norm = str(val).strip().lower()
+    if norm in ("true", "yes", "1", "y", "t"):
+        return "Yes"
+    if norm in ("false", "no", "0", "n", "f"):
+        return "No"
+    return str(val)
+
+
 def _apply_field_overrides(
     family: str,
     data: dict[str, Any],
@@ -1436,26 +1524,38 @@ def _apply_field_overrides(
     """Apply scenario-level ``field_overrides`` into sampled template data cleanly.
 
     Known built-in fields update their exact native template slots (preserving DOM ``data-gt``
-    keys); any additional domain override keys (e.g. ``vendor_gstin``, ``document_status``) are
-    rendered as ``CustomFieldEntry`` rows with ``data-gt="<key>"`` so Chromium DOM readback
-    captures 100% deterministic ground truth.
+    keys); any additional safe domain override keys (e.g. ``vendor_gstin``, ``document_status``)
+    are rendered as ``CustomFieldEntry`` rows with ``data-gt="<key>"`` so Chromium DOM readback
+    captures 100% deterministic ground truth. Decision / oracle / answer-key / ERP keys matching
+    ``is_non_document_decision_key`` are strictly filtered out and NEVER printed on the document.
     """
     if not field_overrides:
         return data
 
     out = dict(data)
     symbol = str(out.get("currency_symbol") or "$")
-    existing_custom = list(out.get("custom_fields") or ())
+    existing_custom = [
+        cf
+        for cf in (out.get("custom_fields") or ())
+        if not is_non_document_decision_key(cf.key)
+    ]
     custom_by_key: dict[str, CustomFieldEntry] = {cf.key: cf for cf in existing_custom}
     custom_order: list[str] = [cf.key for cf in existing_custom]
 
     def _upsert_custom(key: str, val: Any, ftype: str | None = None) -> None:
+        if is_non_document_decision_key(key) or key.lower() in _TEMPLATE_CONTROL_OVERRIDE_KEYS:
+            return
+        inferred_type = ftype or _infer_override_field_type(val)
+        if inferred_type == "bool":
+            val_str = _format_override_bool(val)
+        else:
+            val_str = str(val)
         label = key.replace("_", " ").strip().title() or key
         entry = CustomFieldEntry(
             key=key,
             label=label,
-            field_type=ftype or _infer_override_field_type(val),
-            value=str(val),
+            field_type=inferred_type,
+            value=val_str,
         )
         if key not in custom_by_key:
             custom_order.append(key)
@@ -1465,12 +1565,45 @@ def _apply_field_overrides(
         key = str(raw_key).strip()
         if not key or raw_val is None:
             continue
+        if is_non_document_decision_key(key) or key.lower() in _TEMPLATE_CONTROL_OVERRIDE_KEYS:
+            continue
 
-        if family == "invoice":
+        if family == "gst_invoice":
+            if key == "vendor_name":
+                out["vendor"] = {**out["vendor"], "name": str(raw_val)}
+            elif key in ("vendor_gstin", "vendor_tax_id"):
+                out["vendor"] = {**out["vendor"], "gstin": str(raw_val), "tax_id": str(raw_val)}
+            elif key == "buyer_name":
+                out["buyer"] = {**out["buyer"], "name": str(raw_val)}
+            elif key in ("buyer_gstin", "customer_gstin"):
+                out["buyer"] = {**out["buyer"], "gstin": str(raw_val), "tax_id": str(raw_val)}
+            elif key in (
+                "invoice_number",
+                "po_number",
+                "issue_date",
+                "due_date",
+                "place_of_supply",
+                "irn",
+                "ack_number",
+                "eway_bill",
+                "payment_terms",
+                "amount_in_words",
+            ):
+                out[key] = str(raw_val)
+            elif key == "reverse_charge":
+                out["reverse_charge"] = _format_override_bool(raw_val)
+            elif key in ("subtotal", "tax_amount", "grand_total", "cgst_total", "sgst_total", "igst_total"):
+                out[f"{key}_str"] = _format_override_currency(raw_val, symbol)
+            else:
+                _upsert_custom(key, raw_val)
+        elif family == "invoice":
             if key == "vendor_name":
                 out["vendor"] = {**out["vendor"], "name": str(raw_val)}
             elif key == "vendor_tax_id":
                 out["vendor"] = {**out["vendor"], "tax_id": str(raw_val)}
+            elif key == "vendor_gstin":
+                out["vendor"] = {**out["vendor"], "tax_id": str(raw_val), "gstin": str(raw_val)}
+                _upsert_custom(key, str(raw_val), "string")
             elif key == "buyer_name":
                 out["buyer"] = {**out["buyer"], "name": str(raw_val)}
             elif key in ("invoice_number", "po_number", "issue_date", "due_date", "currency_code", "payment_terms"):
@@ -1482,9 +1615,10 @@ def _apply_field_overrides(
             elif key == "grand_total":
                 out["grand_total_str"] = _format_override_currency(raw_val, symbol)
             else:
-                ftype = "currency" if key in ("total", "total_amount", "amount_due") else None
-                val_str = _format_override_currency(raw_val, symbol) if ftype == "currency" else str(raw_val)
-                _upsert_custom(key, val_str, ftype)
+                if key in ("total", "total_amount", "amount_due"):
+                    _upsert_custom(key, _format_override_currency(raw_val, symbol), "currency")
+                else:
+                    _upsert_custom(key, raw_val)
         elif family == "receipt":
             if key == "merchant_name":
                 out["merchant"] = {**out["merchant"], "name": str(raw_val)}
@@ -1667,11 +1801,17 @@ def _build_lab_report_html(
         for a in rows:
             flag_cls = "flag-hi" if a["flag"] == "H" else ("flag-lo" if a["flag"] == "L" else "flag-ok")
             flag_txt = a["flag"] if a["is_abnormal"] else ""
+            flag_key = str(a.get("flag_gt_key") or f"{a['gt_key']}_flag")
+            flag_gt_attr = (
+                f' data-gt="{_esc(flag_key)}" data-gt-role="field" data-gt-type="string"'
+                if a["is_abnormal"]
+                else ""
+            )
             trs.append(
                 "<tr>"
                 f'<td class="aname">{_esc(a["name"])}</td>'
                 f'<td class="aval {flag_cls}" data-gt="{_esc(a["gt_key"])}" data-gt-role="field" data-gt-type="decimal">{_esc(a["value"])}</td>'
-                f'<td class="aflag {flag_cls}">{_esc(flag_txt)}</td>'
+                f'<td class="aflag {flag_cls}"{flag_gt_attr}>{_esc(flag_txt)}</td>'
                 f'<td class="aunit">{_esc(a["unit"])}</td>'
                 f'<td class="aref">{_esc(a["reference_range"])}</td>'
                 "</tr>"
@@ -1754,6 +1894,7 @@ def _build_gst_invoice_multipage_html(
     *,
     bucket: str,
     role_paths: Mapping[str, Path],
+    target_page_count: int | None = None,
 ) -> tuple[str, int, int, tuple[str, ...], int]:
     """Build a 1–4 page A4 Indian GST Tax Invoice with Tally / Zoho / SAP B1 skin + Carried/Brought Forward rows."""
     css_names = _FONT_ROLE_CSS_NAMES[bucket]
@@ -1783,13 +1924,41 @@ def _build_gst_invoice_multipage_html(
     qr_svg = render_qr_svg(data["qr_payload"], size_px=84)
 
     # Paginate line items across A4 pages; reserve final page space for HSN summary + bank + signature.
-    chunks = paginate_rows_with_subtotals(
-        data["lines"],
-        value_fn=lambda ln: ln["taxable"],
-        first_page_rows=10,
-        cont_page_rows=18,
-        final_page_max_rows=7,
-    )
+    lines_seq = data["lines"]
+    n_rows = len(lines_seq)
+    if target_page_count is not None and int(target_page_count) >= 1 and n_rows > 0:
+        tp = max(1, min(4, int(target_page_count)))
+        if tp == 1 or n_rows == 1:
+            fp_rows, cp_rows, fm_rows = max(1, n_rows), max(1, n_rows), None
+        elif tp == 2:
+            final_rows = max(1, min(max(7, n_rows // 2), n_rows - 1))
+            fp_rows = n_rows - final_rows
+            cp_rows = final_rows
+            fm_rows = final_rows
+        elif n_rows < tp:
+            fp_rows, cp_rows, fm_rows = 1, 1, 1
+        else:
+            final_rows = max(1, min(7, n_rows // tp))
+            rem_rows = n_rows - final_rows
+            mid_pages = tp - 2
+            cp_rows = max(1, rem_rows // (mid_pages + 1))
+            fp_rows = max(1, rem_rows - cp_rows * mid_pages)
+            fm_rows = final_rows
+        chunks = paginate_rows_with_subtotals(
+            lines_seq,
+            value_fn=lambda ln: ln["taxable"],
+            first_page_rows=fp_rows,
+            cont_page_rows=cp_rows,
+            final_page_max_rows=fm_rows,
+        )
+    else:
+        chunks = paginate_rows_with_subtotals(
+            lines_seq,
+            value_fn=lambda ln: ln["taxable"],
+            first_page_rows=10,
+            cont_page_rows=18,
+            final_page_max_rows=7,
+        )
 
     is_inter = bool(data["is_inter_state"])
     tax_col_hdr = "IGST %" if is_inter else "CGST+SGST"
@@ -2180,7 +2349,12 @@ def _build_multipage_lab_report_html(
                 last_panel = a["panel"]
                 rows_html.append(f'<tr class="panel-hdr"><td colspan="5">{_esc(last_panel)}</td></tr>')
             fcls = "flag-hi" if a["flag"] == "H" else ("flag-lo" if a["flag"] == "L" else "")
-            flag_badge = f'<span class="fbadge {fcls}">{a["flag"]}</span>' if a["is_abnormal"] else "Normal"
+            flag_key = str(a.get("flag_gt_key") or f"{a['gt_key']}_flag")
+            flag_badge = (
+                f'<span class="fbadge {fcls}" data-gt="{_esc(flag_key)}" data-gt-role="field" data-gt-type="string">{_esc(a["flag"])}</span>'
+                if a["is_abnormal"]
+                else "Normal"
+            )
             rows_html.append(
                 "<tr>"
                 f'<td>{_esc(a["name"])}</td>'
@@ -2352,6 +2526,28 @@ def _build_multipage_dense_form_html(
     return html_doc, A4_CSS_WIDTH, A4_CSS_HEIGHT, pinned_paths, len(chunks)
 
 
+def _coerce_optional_bool(raw: Any) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    norm = str(raw).strip().lower()
+    if norm in ("true", "yes", "1", "y", "inter", "inter_state", "igst"):
+        return True
+    if norm in ("false", "no", "0", "n", "intra", "intra_state", "cgst", "cgst_sgst"):
+        return False
+    return None
+
+
+def _coerce_optional_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def build_multipage_document_template(
     *,
     family: str,
@@ -2362,8 +2558,14 @@ def build_multipage_document_template(
     field_schema: Mapping[str, Any] | None = None,
     font_paths: Sequence[str] = (),
     n_items: int | None = None,
+    line_count: int | None = None,
     inter_state: bool | None = None,
+    vendor_state_code: str | int | None = None,
+    buyer_state_code: str | int | None = None,
+    state_codes: Sequence[str | int] | Mapping[str, Any] | None = None,
+    page_count: int | None = None,
     reverse_charge: bool | None = None,
+    field_overrides: Mapping[str, Any] | None = None,
 ) -> RenderedTemplateSpec:
     """Build a production-grade multi-page A4 (``<section class="page">``) document template.
 
@@ -2378,26 +2580,66 @@ def build_multipage_document_template(
     rng = random.Random(int(seed))
     role_paths = _resolve_pinned_font_roles("Latn", bucket, font_paths=font_paths)
 
+    ovr = dict(field_overrides or {})
+    eff_n_items = _coerce_optional_int(
+        n_items if n_items is not None else (line_count if line_count is not None else (ovr.get("n_items") if ovr.get("n_items") is not None else ovr.get("line_count")))
+    )
+    eff_inter_state = (
+        inter_state
+        if inter_state is not None
+        else _coerce_optional_bool(ovr.get("inter_state"))
+    )
+    eff_vendor_sc = (
+        vendor_state_code
+        if vendor_state_code is not None
+        else (ovr.get("vendor_state_code") or ovr.get("supplier_state_code"))
+    )
+    eff_buyer_sc = (
+        buyer_state_code
+        if buyer_state_code is not None
+        else ovr.get("buyer_state_code")
+    )
+    eff_state_codes = state_codes if state_codes is not None else ovr.get("state_codes")
+    eff_page_count = _coerce_optional_int(
+        page_count if page_count is not None else ovr.get("page_count")
+    )
+    eff_reverse_charge = (
+        reverse_charge
+        if reverse_charge is not None
+        else _coerce_optional_bool(ovr.get("reverse_charge_bool"))
+    )
+
     if fam in ("gst_invoice", "invoice"):
         eff_skin = str(skin or rng.choice(("tally", "zoho", "sap_b1"))).strip().lower()
+        if eff_n_items is None and eff_page_count == 1:
+            eff_n_items = 6
         data = sample_gst_invoice_data(
             rng,
             skin=eff_skin,
-            n_lines=n_items,
-            inter_state=inter_state,
-            reverse_charge=reverse_charge,
+            n_lines=eff_n_items,
+            inter_state=eff_inter_state,
+            vendor_state_code=eff_vendor_sc,
+            buyer_state_code=eff_buyer_sc,
+            state_codes=eff_state_codes,
+            reverse_charge=eff_reverse_charge,
             difficulty=difficulty,
             field_schema=field_schema,
         )
+        data = _apply_field_overrides("gst_invoice", data, ovr or None)
         html_doc, w, h, pinned, n_pages = _build_gst_invoice_multipage_html(
-            data, eff_skin, bucket=bucket, role_paths=role_paths
+            data,
+            eff_skin,
+            bucket=bucket,
+            role_paths=role_paths,
+            target_page_count=eff_page_count,
         )
         variant = f"invoice_gst_{eff_skin}" if not eff_skin.startswith("invoice_gst_") else eff_skin
         out_family = "invoice"
     elif fam == "bank_statement":
         data = sample_dense_bank_statement_data(
-            rng, n_transactions=n_items, difficulty=difficulty, field_schema=field_schema
+            rng, n_transactions=eff_n_items, difficulty=difficulty, field_schema=field_schema
         )
+        data = _apply_field_overrides("bank_statement", data, ovr or None)
         html_doc, w, h, pinned, n_pages = _build_dense_bank_statement_multipage_html(
             data, bucket=bucket, role_paths=role_paths
         )
@@ -2405,8 +2647,9 @@ def build_multipage_document_template(
         out_family = "bank_statement"
     elif fam in ("lab_report", "clinical_lab_report"):
         data = sample_clinical_lab_report_data(
-            rng, n_analytes=n_items, difficulty=difficulty, field_schema=field_schema
+            rng, n_analytes=eff_n_items, difficulty=difficulty, field_schema=field_schema
         )
+        data = _apply_field_overrides("lab_report", data, ovr or None)
         html_doc, w, h, pinned, n_pages = _build_multipage_lab_report_html(
             data, bucket=bucket, role_paths=role_paths
         )
@@ -2417,6 +2660,7 @@ def build_multipage_document_template(
         data = sample_dense_form_data(
             rng, form_kind=form_kind, difficulty=difficulty, field_schema=field_schema
         )
+        data = _apply_field_overrides("kyc_form", data, ovr or None)
         html_doc, w, h, pinned, n_pages = _build_multipage_dense_form_html(
             data, bucket=bucket, role_paths=role_paths
         )
@@ -2454,6 +2698,14 @@ def build_document_template(
     font_paths: Sequence[str] = (),
     template_variant: str | None = None,
     field_overrides: Mapping[str, Any] | None = None,
+    n_items: int | None = None,
+    line_count: int | None = None,
+    inter_state: bool | None = None,
+    vendor_state_code: str | int | None = None,
+    buyer_state_code: str | int | None = None,
+    state_codes: Sequence[str | int] | Mapping[str, Any] | None = None,
+    page_count: int | None = None,
+    reverse_charge: bool | None = None,
 ) -> RenderedTemplateSpec:
     """Build a complete, 100% offline HTML document for ``family`` and ``split``."""
     if family not in DOCUMENT_FAMILIES:
@@ -2489,6 +2741,15 @@ def build_document_template(
                 difficulty=difficulty,
                 field_schema=field_schema,
                 font_paths=font_paths,
+                n_items=n_items,
+                line_count=line_count,
+                inter_state=inter_state,
+                vendor_state_code=vendor_state_code,
+                buyer_state_code=buyer_state_code,
+                state_codes=state_codes,
+                page_count=page_count,
+                reverse_charge=reverse_charge,
+                field_overrides=field_overrides,
             )
     else:
         variant = select_template_variant(family, split, rng)
@@ -2512,7 +2773,33 @@ def build_document_template(
         script = script_for_language(lang)
         role_paths = _resolve_pinned_font_roles("Latn", bucket, font_paths=font_paths)
         if family == "invoice":
-            data = sample_invoice_data(rng, difficulty=eff_diff, field_schema=field_schema)
+            ovr_keys = {str(k).strip().lower() for k in (field_overrides or ())}
+            ovr_dict = dict(field_overrides or {})
+            gst_hint = bool(ovr_keys & _GST_OVERRIDE_SIGNAL_KEYS) or (
+                inter_state is not None
+                or vendor_state_code is not None
+                or buyer_state_code is not None
+                or state_codes is not None
+            )
+            eff_n = _coerce_optional_int(
+                n_items if n_items is not None else (line_count if line_count is not None else (ovr_dict.get("n_items") if ovr_dict.get("n_items") is not None else ovr_dict.get("line_count")))
+            )
+            eff_inter = (
+                inter_state
+                if inter_state is not None
+                else _coerce_optional_bool(ovr_dict.get("inter_state"))
+            )
+            data = sample_invoice_data(
+                rng,
+                difficulty=eff_diff,
+                field_schema=field_schema,
+                is_gst=True if gst_hint else None,
+                inter_state=eff_inter,
+                vendor_state_code=vendor_state_code or ovr_dict.get("vendor_state_code") or ovr_dict.get("supplier_state_code"),
+                buyer_state_code=buyer_state_code or ovr_dict.get("buyer_state_code"),
+                state_codes=state_codes if state_codes is not None else ovr_dict.get("state_codes"),
+                n_items=eff_n,
+            )
             data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, pinned_paths = _build_invoice_html(
                 data, variant, bucket=bucket, role_paths=role_paths
@@ -2593,6 +2880,7 @@ __all__ = [
     "RenderedTemplateSpec",
     "build_document_template",
     "build_multipage_document_template",
+    "is_non_document_decision_key",
     "prepare_custom_document_html",
     "resolve_pinned_font_paths",
     "select_template_variant",

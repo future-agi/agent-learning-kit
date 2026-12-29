@@ -35,6 +35,8 @@ Every materialized hybrid scenario runs `verify_hybrid_fact_consistency(facts, s
 ## INV-2 security rules for hybrid code-agent bundles
 
 - `private/ground_truth/<key>.json`, `private/specs/<key>.json`, and `private/checks/` are locked `0700`/`0600` (controller-only).
+- **Zero answer-key leaks on documents (P0-5):** Decision/ERP keys (`expected_decision`, `flag_reason`, `approved_amount`, `gstin_valid`, `has_handwritten_override`, `should_post`, `should_flag`) belong ONLY in `world_bindings`/private expected state — NEVER in document `field_overrides` or rendered onto the invoice image.
+- **Real ERP tools & non-vacuous checks (P0-6):** Always preserve/declare real tool definitions in `tools.json` (or `world_bindings.tool_specs`) so the agent can actually invoke ERP tools, and write world checks that FAIL when zero tool calls are made (a check satisfied by pre-existing seed rows alone is vacuous and blocked).
 - Never leave deterministic check Python sources (which may assert exact invoice totals or account IDs) inside agent-readable paths — `releases.compose_bundle` and `bundle_author_v2` automatically relocate check modules to `private/checks/` and strip check code from `sub_goals.json`.
 - Code/container agents running on a hybrid materialized suite MUST declare `isolation: "per_user"`.
 - Both `hosted_agent` and code agents execute through the exact same `HostedScheduler` grading pipeline and emit identical sub-goal names (`field:<key>`, `state:<name>`, `calls:<name>`).

@@ -23,6 +23,11 @@ import numpy as np
 
 from ...harness.corpora.render import encode_pcm16_wav
 from ...live import _codec, _perturb
+from .acoustic import (
+    apply_acoustic_mutations,
+    compute_silence_ratio,
+    trim_leading_trailing_silence,
+)
 from .critic import (
     calibrate_noise_to_voiced_snr,
     compute_overlap_ratio,
@@ -39,6 +44,7 @@ from .indic_numbers import (
     spell_id_for_speech,
 )
 from .normalize import normalize_utterance
+from .scripts import resolve_hard_content_category, resolve_speech_language
 from .tts_base import TtsBackend, TtsDiskCache
 from .tts_cloud import resolve_script_gated_lang, select_script_gated_voice
 
@@ -114,35 +120,163 @@ def _format_inr(n: int) -> str:
     return f"₹{','.join(groups)},{last3}"
 
 
+def _sample_turn_gap_ms(rng: random.Random, *, barge_in: bool = False) -> float:
+    """Sample a realistic inter-turn pause (150–550 ms) or negative barge-in overlap (-280..-580 ms)."""
+    if barge_in:
+        return -round(float(rng.uniform(280.0, 580.0)), 1)
+    return round(float(rng.uniform(150.0, 550.0)), 1)
+
+
+def parse_dialogue_turns(
+    raw_turns: Sequence[DialogueTurn | Mapping[str, Any] | str] | str,
+    *,
+    default_lang: str = "en-IN",
+    seed: int = 0,
+    include_barge_in: bool = False,
+) -> tuple[DialogueTurn, ...]:
+    """Parse builder-supplied ``dialogue_turns`` (objects, dicts, or ``'Speaker: text'`` lines)."""
+    rng = random.Random(int(seed) ^ 0xD1A109)
+    items: list[DialogueTurn | Mapping[str, Any] | str] = []
+    if isinstance(raw_turns, str):
+        for line in raw_turns.splitlines():
+            cleaned = line.strip()
+            if cleaned:
+                items.append(cleaned)
+    else:
+        items = list(raw_turns)
+
+    parsed: list[DialogueTurn] = []
+    barge_indices: set[int] = set()
+    if include_barge_in and len(items) >= 3:
+        # 10–25% of transitions as negative-gap barge-ins
+        candidates = list(range(1, len(items)))
+        n_barge = max(1, min(len(candidates), int(round(len(items) * 0.2))))
+        barge_indices = set(rng.sample(candidates, k=n_barge))
+
+    for idx, item in enumerate(items):
+        if isinstance(item, DialogueTurn):
+            parsed.append(item)
+            continue
+        if isinstance(item, Mapping):
+            spk = str(item.get("speaker") or ("agent" if idx % 2 == 0 else "caller")).strip().lower()
+            txt = str(item.get("text") or item.get("spoken_text") or item.get("utterance") or "").strip()
+            if not txt:
+                continue
+            written = str(item.get("written_text") or txt).strip()
+            raw_gap = item.get("gap_ms")
+            if idx == 0:
+                gap_ms = 0.0
+            elif raw_gap is not None:
+                gap_ms = float(raw_gap)
+            else:
+                gap_ms = _sample_turn_gap_ms(rng, barge_in=(idx in barge_indices))
+            turn_lang = str(item.get("lang") or item.get("language") or default_lang).strip() or default_lang
+            parsed.append(
+                DialogueTurn(
+                    speaker=spk,
+                    voice=str(item.get("voice") or "").strip(),
+                    text=txt,
+                    gap_ms=gap_ms,
+                    written_text=written,
+                    lang=turn_lang,
+                )
+            )
+            continue
+        if isinstance(item, str):
+            line = item.strip()
+            if not line:
+                continue
+            if ":" in line:
+                head, body = line.split(":", 1)
+                head_clean = head.strip().lower().replace(" ", "_")
+                if head_clean and len(head_clean) <= 24 and body.strip():
+                    spk = head_clean
+                    txt = body.strip()
+                else:
+                    spk = "agent" if idx % 2 == 0 else "caller"
+                    txt = line
+            else:
+                spk = "agent" if idx % 2 == 0 else "caller"
+                txt = line
+            gap_ms = 0.0 if idx == 0 else _sample_turn_gap_ms(rng, barge_in=(idx in barge_indices))
+            parsed.append(
+                DialogueTurn(
+                    speaker=spk,
+                    voice="",
+                    text=txt,
+                    gap_ms=gap_ms,
+                    written_text=txt,
+                    lang=default_lang,
+                )
+            )
+    return tuple(parsed)
+
+
+def _normalize_hard_categories(raw: str | Sequence[str] | None, *, seed: int) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+    else:
+        parts = [str(p).strip() for p in raw if str(p).strip()]
+    resolved: list[str] = []
+    for p in parts:
+        cat = resolve_hard_content_category(p, seed=seed)
+        if cat and cat not in resolved:
+            resolved.append(cat)
+    return tuple(resolved)
+
+
 def generate_dialogue_script(
     *,
     domain: str = "banking_ivr",
     split: str = "train",
     seed: int = 0,
-    language: str = "en-IN",
+    language: str | None = None,
     n_turns: int = 6,
     target_speaker: str = "caller",
     include_barge_in: bool = True,
     include_repair: bool = True,
     include_crosstalk: bool = False,
+    hard_content_category: str | Sequence[str] | None = None,
 ) -> DialogueScript:
-    """Generate a realistic 4–10 turn Indian banking/KYC/support dialogue script.
+    """Generate a realistic 4–10 turn Indian banking/KYC/Hinglish support dialogue script.
 
-    Includes spelled GSTIN/PAN/IFSC/email, lakh-crore amounts, mid-sentence self-repairs
-    (with ONLY final post-repair values in ``entities``), and negative ``gap_ms`` barge-ins.
+    Targets 20–45 s duration for multi-turn dialogues with realistic 150–550 ms turn gaps,
+    10–20% negative-gap barge-in overlaps when enabled, distinct caller/agent languages
+    (caller = Hinglish/Hindi voice; agent = Indian English voice), spelled GSTIN/PAN/IFSC/email,
+    lakh/crore amounts, mid-sentence self-repairs (with ONLY final post-repair values in
+    ``entities``), and optional conflicting-number crosstalk.
     """
     eff_turns = max(4, min(10, int(n_turns)))
     rng = random.Random(int(seed))
     split_tag = "test" if split == "test" else "train"
-    use_hindi = language.lower().startswith(("hi", "hinglish"))
+    eff_language = resolve_speech_language(domain, language, language_explicit=bool(language))
+    use_hinglish = eff_language.lower().startswith(("hi", "hinglish"))
+    caller_lang = "hinglish" if use_hinglish else eff_language
+    agent_lang = "en-IN" if use_hinglish else eff_language
+    cats = _normalize_hard_categories(hard_content_category, seed=int(seed))
+
+    if "crosstalk_trap" in cats:
+        include_crosstalk = True
+    if "self_repair" in cats:
+        include_repair = True
 
     gstin = generate_valid_gstin(rng)
     pan = gstin[2:12]
     ifsc = generate_valid_ifsc(rng)
-    wrong_otp = f"{rng.randint(1000, 9999)}"
-    final_otp = f"{(int(wrong_otp) + rng.randint(13, 87)) % 9000 + 1000}"
-    wrong_amt = rng.choice((150_000, 220_000, 340_000))
-    final_amt = rng.choice((152_500, 240_000, 375_200, 485_000))
+    wrong_otp = f"{rng.randint(100000, 999999)}" if "spoken_otp" in cats else f"{rng.randint(1000, 9999)}"
+    if len(wrong_otp) == 6:
+        final_otp = f"{(int(wrong_otp) + rng.randint(113, 887)) % 900000 + 100000}"
+    else:
+        final_otp = f"{(int(wrong_otp) + rng.randint(13, 87)) % 9000 + 1000}"
+
+    if "lakh_crore_amount" in cats:
+        wrong_amt = rng.choice((1_250_000, 12_500_000, 18_000_000))
+        final_amt = rng.choice((15_250_000, 24_500_000, 32_750_000, 1_850_000))
+    else:
+        wrong_amt = rng.choice((150_000, 220_000, 340_000))
+        final_amt = rng.choice((152_500, 240_000, 375_200, 485_000))
     if final_amt == wrong_amt:
         final_amt += 25_000
     email = rng.choice(
@@ -151,79 +285,123 @@ def generate_dialogue_script(
 
     amt_spoken = (
         number_to_hindi_words(final_amt)
-        if use_hindi
+        if use_hinglish
         else number_to_indian_english_words(final_amt)
     )
     wrong_amt_spoken = (
         number_to_hindi_words(wrong_amt)
-        if use_hindi
+        if use_hinglish
         else number_to_indian_english_words(wrong_amt)
     )
 
     # Disjoint greeting/closing phrasings between train and test splits
-    if split_tag == "train":
-        open_agent = "Welcome to Future FinServe priority desk, how may I assist you with your business transfer today?"
-        ask_id = "Sure, could you please spell out your fifteen character GSTIN and your branch IFSC code for verification?"
-        ask_amt = "Thank you, I have verified the tax profile. What is the settlement amount and the four digit verification OTP?"
-        ask_email = "Got it, and which email address should I send the settlement advice to, plus confirm your PAN number?"
-        close_agent = "Everything is confirmed and queued for immediate RTGS settlement. Thank you for calling."
+    if use_hinglish:
+        if split_tag == "train":
+            open_agent = "Namaste, Future FinServe priority corporate desk mein aapka swagat hai, aaj main aapki kya madad kar sakta hoon?"
+            ask_id = "Ji bilkul, verification ke liye apna fifteen character GSTIN aur beneficiary branch ka IFSC code spell karke bata dijiye."
+            ask_amt = "Dhanyavaad, tax profile verify ho gaya hai. Ab exact rupee settlement amount aur verification OTP confirm kar dijiye."
+            ask_email = "Theek hai, settlement receipt kis email address par bhejni hai, aur apna ten character PAN number bhi confirm kijiye."
+            close_agent = "Sab details confirm ho gayi hain aur aapka RTGS payout immediate processing ke liye queue kar diya gaya hai."
+        else:
+            open_agent = "Good afternoon, corporate treasury support bol raha hoon. Kripya batayein kaunsa business transaction authorize karna hai."
+            ask_id = "Aage badhne se pehle apna registered GSTIN aur beneficiary bank ka IFSC code ek ek akshar bolkar verify karwaiye."
+            ask_amt = "Profile match ho gaya hai. Ab exact settlement amount rupaye mein aur apna one time verification code bata dijiye."
+            ask_email = "Receipt ke liye apna registered email address aur ten character PAN number dobara confirm kar dijiye."
+            close_agent = "Aapka updated settlement request authorize ho gaya hai aur confirmation advice email par bhej di gayi hai."
+
+        caller_t1_written = (
+            "Hello bhaiya, mujhe aaj hamare current account se ek urgent supplier RTGS settlement clear karwana hai."
+            if split_tag == "train"
+            else "Namaste, main corporate treasury account se ek high value vendor payout approve karwane ke liye call kar raha hoon."
+        )
+        caller_t2_written = f"Ji mera GSTIN {gstin} hai aur beneficiary branch ka IFSC code {ifsc} hai."
+        caller_t2_spoken = (
+            f"Ji mera GSTIN {spell_id_for_speech(gstin)} hai aur beneficiary branch ka IFSC code {spell_id_for_speech(ifsc)} hai."
+        )
+        if include_repair:
+            caller_t3_written = (
+                f"Transfer amount {_format_inr(wrong_amt)} hai, nahi rukiye sorry, {_format_inr(final_amt)} kar dijiye, "
+                f"aur OTP {wrong_otp} nahi, wait {final_otp} hai."
+            )
+            caller_t3_spoken = (
+                f"Transfer amount {wrong_amt_spoken} rupaye hai, nahi rukiye sorry, {amt_spoken} rupaye kar dijiye, "
+                f"aur OTP {spell_id_for_speech(wrong_otp)} nahi, wait {spell_id_for_speech(final_otp)} hai."
+            )
+        else:
+            caller_t3_written = f"Settlement amount {_format_inr(final_amt)} hai aur mera verification OTP {final_otp} hai."
+            caller_t3_spoken = (
+                f"Settlement amount {amt_spoken} rupaye hai aur mera verification OTP {spell_id_for_speech(final_otp)} hai."
+            )
+        caller_t4_written = f"Receipt {email} par bhej dijiye aur mera PAN number {pan} note kar lijiye."
+        caller_t4_spoken = (
+            f"Receipt {spell_email_for_speech(email, style='at_the_rate')} par bhej dijiye "
+            f"aur mera PAN number {spell_id_for_speech(pan)} note kar lijiye."
+        )
+        caller_t5_written = "Haan ji, please abhi process kar dijiye aur UTR reference number SMS kar dena."
     else:
-        open_agent = "Good afternoon, corporate treasury support speaking. Please state the transaction you want to authorize."
-        ask_id = "Before we proceed, please dictate your registered GSTIN along with the beneficiary IFSC code."
-        ask_amt = "Profile matched. Now read out the exact rupee settlement amount and the one time verification code."
-        ask_email = "Please confirm the registered email address for the receipt and verify your ten character PAN."
-        close_agent = "Your updated settlement request has been authorized and the receipt is on its way."
+        if split_tag == "train":
+            open_agent = "Welcome to Future FinServe priority desk, how may I assist you with your business transfer today?"
+            ask_id = "Sure, could you please spell out your fifteen character GSTIN and your branch IFSC code for verification?"
+            ask_amt = "Thank you, I have verified the tax profile. What is the settlement amount and the verification OTP?"
+            ask_email = "Got it, and which email address should I send the settlement advice to, plus confirm your PAN number?"
+            close_agent = "Everything is confirmed and queued for immediate RTGS settlement. Thank you for calling."
+        else:
+            open_agent = "Good afternoon, corporate treasury support speaking. Please state the transaction you want to authorize."
+            ask_id = "Before we proceed, please dictate your registered GSTIN along with the beneficiary IFSC code."
+            ask_amt = "Profile matched. Now read out the exact rupee settlement amount and the one time verification code."
+            ask_email = "Please confirm the registered email address for the receipt and verify your ten character PAN."
+            close_agent = "Your updated settlement request has been authorized and the receipt is on its way."
 
-    caller_t1_written = (
-        "Hello, I need to authorize an urgent vendor settlement from our current account today."
-        if split_tag == "train"
-        else "Hi, I am calling to clear a high value supplier payout from our corporate account."
-    )
-    caller_t2_written = f"My GSTIN is {gstin} and the branch IFSC code is {ifsc}."
-    caller_t2_spoken = (
-        f"My GSTIN is {spell_id_for_speech(gstin)} and the branch IFSC code is {spell_id_for_speech(ifsc)}."
-    )
-
-    if include_repair:
-        caller_t3_written = (
-            f"The transfer amount is {_format_inr(wrong_amt)}, no wait, sorry, make it {_format_inr(final_amt)}, "
-            f"and the OTP is {wrong_otp}, wait not {wrong_otp}, it is {final_otp}."
+        caller_t1_written = (
+            "Hello, I need to authorize an urgent vendor settlement from our current account today."
+            if split_tag == "train"
+            else "Hi, I am calling to clear a high value supplier payout from our corporate account."
         )
-        caller_t3_spoken = (
-            f"The transfer amount is {wrong_amt_spoken} rupees, no wait, sorry, make it {amt_spoken} rupees, "
-            f"and the OTP is {spell_id_for_speech(wrong_otp)}, wait not {spell_id_for_speech(wrong_otp)}, "
-            f"it is {spell_id_for_speech(final_otp)}."
-        )
-    else:
-        caller_t3_written = f"The transfer amount is {_format_inr(final_amt)} and the OTP is {final_otp}."
-        caller_t3_spoken = (
-            f"The transfer amount is {amt_spoken} rupees and the OTP is {spell_id_for_speech(final_otp)}."
+        caller_t2_written = f"My GSTIN is {gstin} and the branch IFSC code is {ifsc}."
+        caller_t2_spoken = (
+            f"My GSTIN is {spell_id_for_speech(gstin)} and the branch IFSC code is {spell_id_for_speech(ifsc)}."
         )
 
-    caller_t4_written = f"Send the receipt to {email} and my PAN is {pan}."
-    caller_t4_spoken = (
-        f"Send the receipt to {spell_email_for_speech(email, style='at_the_rate')} "
-        f"and my PAN is {spell_id_for_speech(pan)}."
-    )
-    caller_t5_written = "Yes, please process it right away and keep the reference handy."
+        if include_repair:
+            caller_t3_written = (
+                f"The transfer amount is {_format_inr(wrong_amt)}, no wait, sorry, make it {_format_inr(final_amt)}, "
+                f"and the OTP is {wrong_otp}, wait not {wrong_otp}, it is {final_otp}."
+            )
+            caller_t3_spoken = (
+                f"The transfer amount is {wrong_amt_spoken} rupees, no wait, sorry, make it {amt_spoken} rupees, "
+                f"and the OTP is {spell_id_for_speech(wrong_otp)}, wait not {spell_id_for_speech(wrong_otp)}, "
+                f"it is {spell_id_for_speech(final_otp)}."
+            )
+        else:
+            caller_t3_written = f"The transfer amount is {_format_inr(final_amt)} and the OTP is {final_otp}."
+            caller_t3_spoken = (
+                f"The transfer amount is {amt_spoken} rupees and the OTP is {spell_id_for_speech(final_otp)}."
+            )
 
-    barge_gap = -float(rng.randint(250, 550)) if include_barge_in else 220.0
+        caller_t4_written = f"Send the receipt to {email} and my PAN is {pan}."
+        caller_t4_spoken = (
+            f"Send the receipt to {spell_email_for_speech(email, style='at_the_rate')} "
+            f"and my PAN is {spell_id_for_speech(pan)}."
+        )
+        caller_t5_written = "Yes, please process it right away and keep the reference handy."
 
-    # Assemble up to 10 structured turns alternating agent/caller
+    # Realistic 150–550 ms inter-turn gaps + negative barge-in overlaps when requested
     full_turns: list[DialogueTurn] = [
-        DialogueTurn(speaker="agent", voice="", text=open_agent, written_text=open_agent, gap_ms=0.0, lang=language),
-        DialogueTurn(speaker="caller", voice="", text=caller_t1_written, written_text=caller_t1_written, gap_ms=240.0, lang=language),
-        DialogueTurn(speaker="agent", voice="", text=ask_id, written_text=ask_id, gap_ms=260.0, lang=language),
-        DialogueTurn(speaker="caller", voice="", text=caller_t2_spoken, written_text=caller_t2_written, gap_ms=barge_gap, lang=language),
-        DialogueTurn(speaker="agent", voice="", text=ask_amt, written_text=ask_amt, gap_ms=280.0, lang=language),
-        DialogueTurn(speaker="caller", voice="", text=caller_t3_spoken, written_text=caller_t3_written, gap_ms=barge_gap if include_barge_in else 240.0, lang=language),
-        DialogueTurn(speaker="agent", voice="", text=ask_email, written_text=ask_email, gap_ms=250.0, lang=language),
-        DialogueTurn(speaker="caller", voice="", text=caller_t4_spoken, written_text=caller_t4_written, gap_ms=220.0, lang=language),
-        DialogueTurn(speaker="agent", voice="", text=close_agent, written_text=close_agent, gap_ms=240.0, lang=language),
-        DialogueTurn(speaker="caller", voice="", text=caller_t5_written, written_text=caller_t5_written, gap_ms=-200.0 if include_barge_in else 200.0, lang=language),
+        DialogueTurn(speaker="agent", voice="", text=open_agent, written_text=open_agent, gap_ms=0.0, lang=agent_lang),
+        DialogueTurn(speaker="caller", voice="", text=caller_t1_written, written_text=caller_t1_written, gap_ms=_sample_turn_gap_ms(rng), lang=caller_lang),
+        DialogueTurn(speaker="agent", voice="", text=ask_id, written_text=ask_id, gap_ms=_sample_turn_gap_ms(rng), lang=agent_lang),
+        DialogueTurn(speaker="caller", voice="", text=caller_t2_spoken, written_text=caller_t2_written, gap_ms=_sample_turn_gap_ms(rng, barge_in=include_barge_in), lang=caller_lang),
+        DialogueTurn(speaker="agent", voice="", text=ask_amt, written_text=ask_amt, gap_ms=_sample_turn_gap_ms(rng), lang=agent_lang),
+        DialogueTurn(speaker="caller", voice="", text=caller_t3_spoken, written_text=caller_t3_written, gap_ms=_sample_turn_gap_ms(rng, barge_in=include_barge_in), lang=caller_lang),
+        DialogueTurn(speaker="agent", voice="", text=ask_email, written_text=ask_email, gap_ms=_sample_turn_gap_ms(rng), lang=agent_lang),
+        DialogueTurn(speaker="caller", voice="", text=caller_t4_spoken, written_text=caller_t4_written, gap_ms=_sample_turn_gap_ms(rng), lang=caller_lang),
+        DialogueTurn(speaker="agent", voice="", text=close_agent, written_text=close_agent, gap_ms=_sample_turn_gap_ms(rng), lang=agent_lang),
+        DialogueTurn(speaker="caller", voice="", text=caller_t5_written, written_text=caller_t5_written, gap_ms=_sample_turn_gap_ms(rng, barge_in=include_barge_in), lang=caller_lang),
     ]
 
-    # When n_turns < 10, ensure core entity turns (GSTIN/IFSC + amount/OTP) stay included!
+    # When n_turns < 10, ensure core entity turns (GSTIN/IFSC + amount/OTP, and PAN/email if requested) stay included!
+    if "spelled_pan" in cats or "spoken_email" in cats:
+        eff_turns = max(eff_turns, 8)
     if eff_turns == 4:
         selected_turns = [full_turns[2], full_turns[3], full_turns[4], full_turns[5]]
     elif eff_turns == 5:
@@ -256,7 +434,7 @@ def generate_dialogue_script(
     target_turns = [t for t in selected_turns if t.speaker == target_speaker]
     written_joined = " ".join((t.written_text or t.text).strip() for t in target_turns if (t.written_text or t.text).strip())
     spoken_joined = " ".join(
-        normalize_utterance(t.text, lang=t.lang or language).spoken_form
+        normalize_utterance(t.text, lang=t.lang or eff_language).spoken_form
         for t in target_turns
         if t.text.strip()
     )
@@ -271,12 +449,12 @@ def generate_dialogue_script(
             f"Agent desk seven verifying OTP {spell_id_for_speech(fake_otp)} "
             f"for {number_to_indian_english_words(fake_amt)} rupees."
         )
-        crosstalk_snr_db = round(float(rng.uniform(6.0, 12.0)), 2)
+        crosstalk_snr_db = round(float(rng.uniform(10.0, 12.0)), 2)
 
     return DialogueScript(
         domain=domain,
         split=split,
-        language=language,
+        language=eff_language,
         target_speaker=target_speaker,
         turns=tuple(selected_turns),
         written_form=written_joined,
@@ -296,37 +474,82 @@ def _apply_speaker_channel_clean(
     rir_preset: str | None,
     use_agc: bool,
     seed: int,
-) -> np.ndarray:
-    """Apply speaker-specific physical channel (speech-only, NO additive noise yet)."""
+    pre_codec_mutations: Sequence[str | Mapping[str, Any]] = (),
+    background_clips: Sequence[np.ndarray] = (),
+    loss_avg: float = 0.015,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Apply speaker-specific physical channel (speech + pre-codec env mutations -> G.711 codec)."""
     out = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    telemetry: dict[str, Any] = {
+        "channel": channel,
+        "rir_preset": rir_preset,
+        "agc": bool(use_agc),
+        "pre_codec_mutations": [],
+        "realised_loss_rate": 0.0,
+    }
     if out.size == 0:
-        return out
+        return out, telemetry
     cur_sr = int(sample_rate)
 
     if channel in ("telephony", "telephony_8k", "call_center", "pstn"):
         if rir_preset:
             out = _perturb.apply_room_rir(out, preset=rir_preset, sample_rate=cur_sr, seed=seed + 11)
+        if pre_codec_mutations:
+            out, cur_sr, pre_recs = apply_acoustic_mutations(
+                out,
+                sample_rate=cur_sr,
+                mutations=pre_codec_mutations,
+                seed=seed + 17,
+                background_clips=background_clips,
+            )
+            for rec in pre_recs:
+                rec["stage_position"] = "pre_codec"
+            telemetry["pre_codec_mutations"] = pre_recs
         out = _codec.butterworth_bandpass(out, sample_rate=cur_sr, low_hz=300.0, high_hz=3400.0, order=4)
         if use_agc:
             out = _codec.apply_agc(out, sample_rate=cur_sr, attack_ms=5.0, release_ms=300.0)
-        # 8 kHz G.711 μ-law roundtrip + Gilbert-Elliott PLC, then resample back to timeline sr
+        # 8 kHz G.711 μ-law roundtrip + quiet-line-capped (<= 3%) Gilbert-Elliott PLC
         pcm_8k = _codec.resample_pcm(out, cur_sr, 8000) if cur_sr != 8000 else out
         pcm_8k = _codec.g711_ulaw_roundtrip(pcm_8k)
-        pcm_8k, _loss_rec = _codec.gilbert_elliott_loss(
-            pcm_8k, loss_avg=0.02, burst_ms=100.0, sample_rate=8000, seed=seed + 29, plc=True
-        )
+        eff_loss = max(0.0, float(loss_avg))
+        loss_rec: dict[str, Any] | None = None
+        if eff_loss > 0.0:
+            quiet_cap = 0.03 if eff_loss <= 0.03 else 1.0
+            best_pcm = pcm_8k
+            for retry_idx in range(8):
+                cand_pcm, cand_rec = _codec.gilbert_elliott_loss(
+                    pcm_8k,
+                    loss_avg=eff_loss,
+                    burst_ms=80.0,
+                    sample_rate=8000,
+                    seed=seed + 29 + retry_idx * 131,
+                    plc=True,
+                )
+                cand_rate = float((cand_rec or {}).get("loss_rate", 0.0))
+                if loss_rec is None or cand_rate < float(loss_rec.get("loss_rate", 1.0)):
+                    best_pcm = cand_pcm
+                    loss_rec = cand_rec
+                if cand_rate <= quiet_cap:
+                    break
+            pcm_8k = best_pcm
+            if loss_rec is not None:
+                telemetry["realised_loss_rate"] = round(float(loss_rec.get("loss_rate", 0.0)), 6)
         out = _codec.resample_pcm(pcm_8k, 8000, cur_sr) if cur_sr != 8000 else pcm_8k
         # Align exact length after resample roundtrip
         if out.size < pcm.size:
             out = np.pad(out, (0, pcm.size - out.size))
         elif out.size > pcm.size:
             out = out[: pcm.size]
-        return out.astype(np.float32, copy=False)
+        telemetry["codec"] = "g711_ulaw"
+        return out.astype(np.float32, copy=False), telemetry
 
     # Clean headset / studio channel: gentle close-mic normalization + optional subtle cabin/studio RIR
     if rir_preset:
         out = _perturb.apply_room_rir(out, preset=rir_preset, sample_rate=cur_sr, wet_mix=0.25, seed=seed + 13)
-    return _perturb.normalize_loudness(out, target_dbfs=-20.0, peak_limit=0.95, sample_rate=cur_sr, seed=seed)
+    return (
+        _perturb.normalize_loudness(out, target_dbfs=-20.0, peak_limit=0.95, sample_rate=cur_sr, seed=seed),
+        telemetry,
+    )
 
 
 def _synth_turn_audio(
@@ -359,24 +582,27 @@ def synthesize_dialogue(
     crosstalk_text: str = "",
     crosstalk_snr_db: float | None = None,
     background_clips: Sequence[np.ndarray] = (),
+    pre_codec_mutations: Sequence[str | Mapping[str, Any]] = (),
     seed: int = 0,
     split: str = "train",
     lang: str = "en-IN",
     cache: TtsDiskCache | None = None,
     entities: Mapping[str, Any] | None = None,
     target_lufs: float = -20.0,
+    allow_low_snr: bool = False,
 ) -> DialogueResult:
     """Synthesize a multi-speaker dialogue with exact barge-in overlap & per-speaker channels.
 
     Pipeline:
-    1. Synthesize each turn independently with its speaker-specific (script-gated) voice.
+    1. Synthesize each turn independently with strictly distinct per-speaker (script-gated) voices,
+       trimming excessive leading/trailing TTS padding so silence ratio stays <= 0.35.
     2. Place turns onto per-speaker dry timelines using exact sample-accurate ``gap_ms``
        (negative ``gap_ms`` produces exact barge-in overlap).
-    3. Apply independent per-speaker channel chains (caller -> telephony G.711 + RIR + AGC + PLC;
-       agent -> clean headset) BEFORE mixing.
+    3. Apply independent per-speaker channel chains (caller -> RIR + pre-codec env mutations ->
+       telephony G.711 + bandpass + AGC + quiet-line PLC; agent -> clean headset) BEFORE mixing.
     4. Synthesize additive noise/soundscape (+ optional conflicting-number crosstalk) and calibrate
        it against the voiced frames of ``clean_target_stem`` so exact pre-mix voiced-stem SNR
-       matches ``expected_snr_db`` within ±0.1 dB.
+       matches ``expected_snr_db`` within ±0.1 dB (with a >= 10 dB target-speaker floor).
     5. Mix after per-channel processing and apply a single uniform LUFS gain across mixed and
        stems so both integrated LUFS and exact stem SNR are preserved.
     """
@@ -386,31 +612,79 @@ def synthesize_dialogue(
     if sr <= 0:
         raise ValueError("target_sr must be positive")
 
+    eff_expected_snr_db = (
+        (float(expected_snr_db) if allow_low_snr else max(10.0, float(expected_snr_db)))
+        if expected_snr_db is not None
+        else None
+    )
+
     channels = dict(speaker_channels or {"caller": "telephony", "agent": "headset"})
     rir_map = dict(speaker_rir_presets or {"caller": "call_center_hall", "agent": None})
     agc_set = {str(s) for s in agc_speakers}
 
-    # Assign distinct deterministic voices per speaker when turn.voice is omitted
+    # Assign strictly distinct deterministic voices per speaker when turn.voice is omitted.
+    # For Hinglish/Hindi dialogues: caller gets Hindi/Hinglish voice; agent gets Indian English voice.
     speakers_ordered = list(dict.fromkeys(t.speaker for t in turns))
     speaker_voice_cache: dict[str, str] = {}
-    for idx, spk in enumerate(speakers_ordered):
-        sample_text = next((t.text for t in turns if t.speaker == spk and t.text.strip()), "hello")
-        sample_lang = next((t.lang for t in turns if t.speaker == spk and t.lang), lang)
-        v_id, _eff_lang = select_script_gated_voice(
-            tts_backend,
-            sample_text,
-            lang=sample_lang,
-            split=split,
-            seed=int(seed) + 101 * (idx + 1),
-        )
-        speaker_voice_cache[spk] = v_id
+    speaker_lang_cache: dict[str, str] = {}
+    used_voices: set[str] = set()
+    is_hinglish_dlg = str(lang or "").strip().lower().startswith(("hi", "hinglish"))
 
-    # Step 1: Synthesize every turn independently and resample to target_sr
+    for idx, spk in enumerate(speakers_ordered):
+        explicit_voice = next((t.voice.strip() for t in turns if t.speaker == spk and t.voice and t.voice.strip()), "")
+        sample_text = next((t.text for t in turns if t.speaker == spk and t.text.strip()), "hello")
+        turn_lang_raw = next((t.lang for t in turns if t.speaker == spk and t.lang), "")
+        if turn_lang_raw:
+            sample_lang = turn_lang_raw
+        elif is_hinglish_dlg:
+            sample_lang = "hinglish" if spk == target_speaker else "en-IN"
+        else:
+            sample_lang = lang
+
+        if explicit_voice:
+            v_id = explicit_voice
+            eff_l = (
+                "hi"
+                if getattr(tts_backend, "name", "") == "cartesia"
+                and sample_lang.lower().startswith(("hi", "hinglish"))
+                else resolve_script_gated_lang(sample_text, sample_lang)
+            )
+        else:
+            v_id, eff_l = select_script_gated_voice(
+                tts_backend,
+                sample_text,
+                lang=sample_lang,
+                split=split,
+                seed=int(seed) + 101 * (idx + 1),
+            )
+            if v_id in used_voices:
+                # Scan same-locale split roster, then complementary locale rosters for an unused voice
+                candidate_langs = [eff_l, "en-IN", "hi", "en"]
+                for cand_lang in candidate_langs:
+                    try:
+                        roster = tts_backend.voices(lang=cand_lang, split=split)
+                    except Exception:
+                        roster = []
+                    unused = [v for v in roster if v not in used_voices]
+                    if unused:
+                        v_id = unused[(int(seed) + idx) % len(unused)]
+                        if cand_lang != eff_l and not is_hinglish_dlg:
+                            eff_l = cand_lang
+                        break
+        used_voices.add(v_id)
+        speaker_voice_cache[spk] = v_id
+        speaker_lang_cache[spk] = eff_l
+
+    # Step 1: Synthesize every turn independently, trim excess TTS padding, and resample to target_sr
     turn_pcms: list[np.ndarray] = []
     turn_voices: list[str] = []
+    turn_eff_langs: list[str] = []
     for idx, turn in enumerate(turns):
-        turn_lang = turn.lang or lang
-        eff_lang = resolve_script_gated_lang(turn.text, turn_lang)
+        turn_lang = turn.lang or speaker_lang_cache.get(turn.speaker) or lang
+        if getattr(tts_backend, "name", "") == "cartesia" and turn_lang.lower().startswith(("hi", "hinglish")):
+            eff_lang = "hi"
+        else:
+            eff_lang = resolve_script_gated_lang(turn.text, turn_lang)
         voice = turn.voice.strip() if turn.voice and turn.voice.strip() else speaker_voice_cache[turn.speaker]
         raw_pcm, raw_sr = _synth_turn_audio(
             tts_backend,
@@ -422,9 +696,11 @@ def synthesize_dialogue(
         )
         if raw_sr != sr and raw_pcm.size > 0:
             raw_pcm = _codec.resample_pcm(raw_pcm, raw_sr, sr)
+        raw_pcm = trim_leading_trailing_silence(raw_pcm, sr, margin_ms=35.0, max_silence_ratio=0.30)
         raw_pcm = _perturb.normalize_loudness(raw_pcm, target_dbfs=-20.0, peak_limit=0.90, sample_rate=sr, seed=seed)
         turn_pcms.append(raw_pcm.astype(np.float32, copy=False))
         turn_voices.append(voice)
+        turn_eff_langs.append(eff_lang)
 
     # Step 2: Lay turns on exact sample timeline (negative gap_ms == exact barge-in overlap)
     timeline_entries: list[dict[str, Any]] = []
@@ -447,6 +723,9 @@ def synthesize_dialogue(
                 "turn_index": idx,
                 "speaker": turn.speaker,
                 "voice": turn_voices[idx],
+                "lang": turn_eff_langs[idx],
+                "text": turn.text,
+                "written_text": turn.written_text or turn.text,
                 "gap_ms": float(turn.gap_ms),
                 "start_sample": start_sample,
                 "end_sample": end_sample,
@@ -468,18 +747,25 @@ def synthesize_dialogue(
 
     # Step 3: Apply independent per-speaker channel chains BEFORE mixing
     processed_by_speaker: dict[str, np.ndarray] = {}
+    channel_telemetry: dict[str, dict[str, Any]] = {}
+    pre_codec_applied: list[dict[str, Any]] = []
     for idx, spk in enumerate(speakers_ordered):
         chan = channels.get(spk, "telephony" if spk == target_speaker else "headset")
         rir_preset = rir_map.get(spk, "call_center_hall" if chan.startswith("telephony") else None)
-        proc = _apply_speaker_channel_clean(
+        spk_pre_muts = pre_codec_mutations if spk == target_speaker else ()
+        proc, chan_tel = _apply_speaker_channel_clean(
             dry_by_speaker[spk].astype(np.float32),
             sample_rate=sr,
             channel=chan,
             rir_preset=rir_preset,
             use_agc=(spk in agc_set),
             seed=int(seed) + 503 * (idx + 1),
+            pre_codec_mutations=spk_pre_muts,
+            background_clips=background_clips,
         )
         processed_by_speaker[spk] = proc
+        channel_telemetry[spk] = chan_tel
+        pre_codec_applied.extend(chan_tel.get("pre_codec_mutations") or ())
 
     # Speech stems (clean target speaker stem + full multi-speaker speech stem)
     if target_speaker in processed_by_speaker:
@@ -495,12 +781,12 @@ def synthesize_dialogue(
     # Step 4: Build additive noise stem: calibrate soundscape FIRST, then add crosstalk at its own SNR
     # without rescaling the combined stem afterwards (so crosstalk SNR stays exact).
     soundscape_noise = np.zeros(total_samples, dtype=np.float64)
-    if expected_snr_db is not None:
+    if eff_expected_snr_db is not None:
         _, sc_noise = _perturb.apply_soundscape_layer(
             clean_target_stem,
             kind=soundscape,
             sample_rate=sr,
-            snr_db=float(expected_snr_db),
+            snr_db=float(eff_expected_snr_db),
             background_clips=background_clips,
             seed=int(seed) + 919,
         )
@@ -509,7 +795,7 @@ def synthesize_dialogue(
                 clean_target_stem,
                 sc_noise.astype(np.float32),
                 sr,
-                target_snr_db=float(expected_snr_db),
+                target_snr_db=float(eff_expected_snr_db),
             )
         soundscape_noise = sc_noise.astype(np.float64)
 
@@ -534,11 +820,18 @@ def synthesize_dialogue(
         if ct_sr != sr and ct_pcm.size > 0:
             ct_pcm = _codec.resample_pcm(ct_pcm, ct_sr, sr)
         if ct_pcm.size > 0:
+            # Pass crosstalk through telephony bandpass + G.711 when target speaker is on telephony
+            target_chan = channels.get(target_speaker, "telephony")
+            if target_chan in ("telephony", "telephony_8k", "call_center", "pstn"):
+                ct_pcm = _codec.butterworth_bandpass(ct_pcm, sample_rate=sr, low_hz=300.0, high_hz=3400.0, order=4)
+                ct_8k = _codec.resample_pcm(ct_pcm, sr, 8000) if sr != 8000 else ct_pcm
+                ct_8k = _codec.g711_ulaw_roundtrip(ct_8k)
+                ct_pcm = _codec.resample_pcm(ct_8k, 8000, sr) if sr != 8000 else ct_8k
             if ct_pcm.size < total_samples:
                 ct_full = np.tile(ct_pcm, int(math.ceil(total_samples / float(ct_pcm.size))))[:total_samples]
             else:
                 ct_full = ct_pcm[:total_samples]
-            ct_target_snr = float(crosstalk_snr_db) if crosstalk_snr_db is not None else 9.0
+            ct_target_snr = float(crosstalk_snr_db) if crosstalk_snr_db is not None else 10.0
             ct_scaled = calibrate_noise_to_voiced_snr(
                 clean_target_stem,
                 ct_full,
@@ -583,10 +876,13 @@ def synthesize_dialogue(
     )
     final_lufs = measure_integrated_lufs(mixed_pcm, sr)
     overlap_ratio = compute_overlap_ratio(list(scaled_speaker_stems.values()), sr)
+    silence_ratio = compute_silence_ratio(mixed_pcm, sr)
     wav_bytes = encode_pcm16_wav(mixed_pcm, sr)
     duration_s = float(mixed_pcm.size) / float(sr)
 
     target_turns = [t for t in turns if t.speaker == target_speaker]
+    if not target_turns:
+        target_turns = list(turns)
     written_form = " ".join((t.written_text or t.text).strip() for t in target_turns if (t.written_text or t.text).strip())
     spoken_form = " ".join(
         normalize_utterance(t.text, lang=t.lang or lang).spoken_form
@@ -595,21 +891,50 @@ def synthesize_dialogue(
     )
     romanized_form = romanize_devanagari(spoken_form)
 
-    gt = {
+    target_voice_id = speaker_voice_cache.get(target_speaker) or (turn_voices[0] if turn_voices else "")
+    target_eff_lang = speaker_lang_cache.get(target_speaker) or (turn_eff_langs[0] if turn_eff_langs else lang)
+    synth_meta = tts_backend.synthesis_metadata(target_voice_id, target_eff_lang)
+
+    turn_references = [
+        {
+            "turn_index": idx,
+            "speaker": t.speaker,
+            "written_text": t.written_text or t.text,
+            "spoken_text": normalize_utterance(t.text, lang=t.lang or lang).spoken_form,
+        }
+        for idx, t in enumerate(turns)
+    ]
+
+    gt: dict[str, Any] = {
         "target_speaker": target_speaker,
         "written_form": written_form,
         "spoken_form": spoken_form,
         "romanized_form": romanized_form,
         "reference": spoken_form,
         "entities": dict(entities or {}),
+        "spoken_entities": dict(entities or {}),
         "turns": [dict(e) for e in timeline_entries],
+        "turn_references": turn_references,
     }
-    meta = {
+    realised_loss_rate = max(
+        (float(t.get("realised_loss_rate", 0.0)) for t in channel_telemetry.values()),
+        default=0.0,
+    )
+    meta: dict[str, Any] = {
         "speaker_channels": channels,
         "speaker_rir_presets": rir_map,
+        "speaker_voices": dict(speaker_voice_cache),
+        "speaker_languages": dict(speaker_lang_cache),
+        "speaker_count": len(speakers_ordered),
+        "distinct_voice_count": len(set(speaker_voice_cache.values())),
+        "tts_backend": tts_backend.name,
+        "tts_voice_id": target_voice_id,
+        "tts_voice_ids": list(dict.fromkeys(turn_voices)),
+        "tts_model_id": synth_meta.get("model_id", ""),
+        "tts_language": synth_meta.get("language", target_eff_lang),
         "agc_speakers": sorted(agc_set),
         "soundscape": soundscape,
-        "expected_snr_db": expected_snr_db,
+        "expected_snr_db": eff_expected_snr_db,
         "measured_voiced_snr_db": round(measured_snr, 3),
         "soundscape_snr_db": (
             round(measured_soundscape_snr, 3) if measured_soundscape_snr is not None else None
@@ -620,9 +945,13 @@ def synthesize_dialogue(
         ),
         "integrated_lufs": round(final_lufs, 3),
         "overlap_ratio": round(overlap_ratio, 4),
+        "silence_ratio": round(silence_ratio, 4),
+        "realised_loss_rate": round(realised_loss_rate, 6),
         "num_turns": len(turns),
         "duration_s": round(duration_s, 4),
         "has_crosstalk": bool(crosstalk_text and crosstalk_text.strip()),
+        "channel_telemetry": channel_telemetry,
+        "pre_codec_mutations": pre_codec_applied,
     }
 
     return DialogueResult(
@@ -648,5 +977,6 @@ __all__ = [
     "DialogueScript",
     "DialogueTurn",
     "generate_dialogue_script",
+    "parse_dialogue_turns",
     "synthesize_dialogue",
 ]

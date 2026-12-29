@@ -277,6 +277,11 @@ DOCUMENT_SCAN_PHOTOMETRIC_OPERATORS: tuple[str, ...] = (
     "paid_stamp",
     "cancelled_stamp",
     "duplicate_stamp",
+    "verified_stamp",
+    "approved_stamp",
+    "copy_stamp",
+    "urgent_stamp",
+    "confidential_stamp",
     "coffee_stain",
     "creased_fold",
     "low_dpi",
@@ -1314,6 +1319,9 @@ def torn_corner(
     )
     rng = np.random.default_rng(seed)
 
+    max_leg_x = max(4.0, 0.40 * float(w))
+    max_leg_y = max(4.0, 0.40 * float(h))
+
     if target_bbox is not None and len(target_bbox) == 4:
         bx0 = min(float(target_bbox[0]), float(target_bbox[2]))
         by0 = min(float(target_bbox[1]), float(target_bbox[3]))
@@ -1335,26 +1343,26 @@ def torn_corner(
         else:  # top_left
             dx = max(1.0, cx)
             dy = max(1.0, cy)
-        # Size triangle legs so hypotenuse crosses cleanly past centroid (u(cx) + v(cy) < 0.88),
-        # guaranteeing target centroid + majority of bbox fall inside the torn region even with jagged noise.
+        # Size triangle legs so hypotenuse crosses cleanly past centroid while staying a real
+        # corner tear (capped strictly to <=40% of page width and <=40% of page height).
         min_leg_x = max(24.0, (dx + 0.35 * bw) * 2.35)
         min_leg_y = max(24.0, (dy + 0.35 * bh) * 2.35)
         jitter = float(rng.uniform(0.96, 1.06))
         if raw_sev is not None:
-            sev = float(np.clip(raw_sev, 0.0, 0.95))
+            sev = float(np.clip(raw_sev, 0.0, 0.40))
             if sev <= 0.0:
                 return arr, []
-            leg_x = max(min_leg_x, sev * float(w) * jitter)
-            leg_y = max(min_leg_y, sev * float(h) * jitter)
+            leg_x = min(max_leg_x, max(min_leg_x, sev * float(w) * jitter))
+            leg_y = min(max_leg_y, max(min_leg_y, sev * float(h) * jitter))
         else:
-            leg_x = min_leg_x * jitter
-            leg_y = min_leg_y * jitter
+            leg_x = min(max_leg_x, min_leg_x * jitter)
+            leg_y = min(max_leg_y, min_leg_y * jitter)
     else:
-        sev = float(np.clip(0.3 if raw_sev is None else raw_sev, 0.0, 0.95))
+        sev = float(np.clip(0.3 if raw_sev is None else raw_sev, 0.0, 0.40))
         if sev <= 0.0:
             return arr, []
-        leg_x = max(4.0, sev * float(w) * float(rng.uniform(0.92, 1.08)))
-        leg_y = max(4.0, sev * float(h) * float(rng.uniform(0.92, 1.08)))
+        leg_x = min(max_leg_x, max(4.0, sev * float(w) * float(rng.uniform(0.92, 1.08))))
+        leg_y = min(max_leg_y, max(4.0, sev * float(h) * float(rng.uniform(0.92, 1.08))))
 
     yy, xx = np.meshgrid(
         np.arange(h, dtype=np.float64),
@@ -1381,9 +1389,10 @@ def torn_corner(
     for freq, amp in ((5.0, 0.045), (13.0, 0.025), (29.0, 0.014), (61.0, 0.008)):
         phase = float(rng.uniform(0.0, 2.0 * np.pi))
         jagged += amp * np.sin(2.0 * np.pi * freq * t_param + phase)
-    # Signed normalized distance from the tear edge (< 0 is torn off).
+    # Signed normalized distance from the tear edge (< 0 is torn off), bounded strictly to
+    # the <=40% corner quadrant so jagged harmonics never tear off >40% of page width/height.
     signed_dist = (u + v) - (1.0 + jagged)
-    torn_mask = signed_dist < 0.0
+    torn_mask = (signed_dist < 0.0) & (u <= 1.0) & (v <= 1.0)
 
     bg_rgb = _parse_hex_rgb(background)
     bg_noise = rng.normal(0.0, 3.5, size=(h, w, 1))
@@ -1422,7 +1431,9 @@ def torn_corner(
 def diagonal_stamp(
     raster: np.ndarray,
     *,
-    text: str = "CANCELLED",
+    text: str | None = None,
+    label: str | None = None,
+    stamp_text: str | None = None,
     color: str | Sequence[int | float] = "#cc0000",
     opacity: float = 0.7,
     rotation_deg: float | None = None,
@@ -1435,17 +1446,23 @@ def diagonal_stamp(
 ) -> Any:
     """Render a crisp bordered ink stamp overlay rotated across a document.
 
-    When ``target_bbox`` is supplied, positions the stamp overlapping the target box
-    with a 30–70% target overlap ratio. When ``return_info=True``, returns
-    ``(mutated_raster, {"text": label, "bbox": [x0, y0, x1, y1], "role": "annotation"})``.
+    Honors any clean custom stamp string passed in ``text`` / ``label`` / ``stamp_text``
+    (e.g. ``VERIFIED``, ``APPROVED``, ``PAID``, ``DUPLICATE``, ``VOID``, ``CANCELLED``,
+    ``COPY``, ``URGENT``, ``CONFIDENTIAL``). When ``target_bbox`` is supplied, positions the
+    stamp overlapping the target box with a 30–70% target overlap ratio. When
+    ``return_info=True``, returns ``(mutated_raster, {"text": label, "bbox": [...], "role": "annotation"})``.
     """
     arr = _require_raster(raster, where="diagonal_stamp")
     op = float(np.clip(opacity, 0.0, 1.0))
-    label = str(text or "CANCELLED").strip().upper() or "CANCELLED"
+    raw_label = next(
+        (v for v in (text, label, stamp_text) if v is not None and str(v).strip()),
+        None,
+    )
+    resolved_label = str(raw_label).strip().upper() if raw_label is not None else "CANCELLED"
     if op <= 0.0:
         out_noop = arr.copy()
         if return_info:
-            return out_noop, {"text": label, "bbox": [0.0, 0.0, 0.0, 0.0], "role": "annotation"}
+            return out_noop, {"text": resolved_label, "bbox": [0.0, 0.0, 0.0, 0.0], "role": "annotation"}
         return out_noop
 
     eff_rot = float(
@@ -1466,7 +1483,7 @@ def diagonal_stamp(
         font = _load_pil_font(font_size)
         probe = pil_image.new("L", (1, 1), 0)
         pdraw = pil_draw.Draw(probe)
-        tb = pdraw.textbbox((0, 0), label, font=font)
+        tb = pdraw.textbbox((0, 0), resolved_label, font=font)
         tw = max(1, tb[2] - tb[0])
         th = max(1, tb[3] - tb[1])
         pad_x = max(12, int(round(font_size * 0.45)))
@@ -1480,7 +1497,7 @@ def diagonal_stamp(
         inset = bw + max(2, bw // 2)
         if sw > 2 * inset + 2 and sh > 2 * inset + 2:
             draw.rectangle([inset, inset, sw - 1 - inset, sh - 1 - inset], outline=220, width=max(1, bw // 2))
-        draw.text((pad_x + bw - tb[0], pad_y + bw - tb[1]), label, fill=255, font=font)
+        draw.text((pad_x + bw - tb[0], pad_y + bw - tb[1]), resolved_label, fill=255, font=font)
         rotated = canvas.rotate(
             -eff_rot,
             resample=pil_image.Resampling.BILINEAR,
@@ -1489,7 +1506,7 @@ def diagonal_stamp(
         stamp_alpha = np.asarray(rotated, dtype=np.float64) / 255.0
     except ImportError:
         scale = max(1, int(round(min(w, h) / 140.0)))
-        txt_mask = _render_bitmap_text_mask(label, scale=scale)
+        txt_mask = _render_bitmap_text_mask(resolved_label, scale=scale)
         th, tw = txt_mask.shape
         pad = max(3, scale * 3)
         bw = max(1, scale)
@@ -1545,7 +1562,7 @@ def diagonal_stamp(
         float(min(h, top + mh)),
     ]
     if return_info:
-        return out, {"text": label, "bbox": stamp_bbox, "role": "annotation"}
+        return out, {"text": resolved_label, "bbox": stamp_bbox, "role": "annotation"}
     return out
 
 
@@ -2120,7 +2137,9 @@ def _stamp_alias(default_text: str, default_color: str) -> Any:
     def _fn(
         raster: np.ndarray,
         *,
-        text: str = default_text,
+        text: str | None = None,
+        label: str | None = None,
+        stamp_text: str | None = None,
         color: str | Sequence[int | float] = default_color,
         opacity: float = 0.7,
         rotation_deg: float | None = None,
@@ -2131,9 +2150,13 @@ def _stamp_alias(default_text: str, default_color: str) -> Any:
         return_info: bool = False,
         seed: int = 0,
     ) -> Any:
+        eff_text = next(
+            (v for v in (text, label, stamp_text) if v is not None and str(v).strip()),
+            default_text,
+        )
         return diagonal_stamp(
             raster,
-            text=text,
+            text=eff_text,
             color=color,
             opacity=opacity,
             rotation_deg=rotation_deg,
@@ -2171,6 +2194,11 @@ _DOCUMENT_PHOTOMETRIC_FNS = {
     "paid_stamp": _stamp_alias("PAID", "#15803d"),
     "cancelled_stamp": _stamp_alias("CANCELLED", "#cc0000"),
     "duplicate_stamp": _stamp_alias("DUPLICATE", "#1d4ed8"),
+    "verified_stamp": _stamp_alias("VERIFIED", "#15803d"),
+    "approved_stamp": _stamp_alias("APPROVED", "#15803d"),
+    "copy_stamp": _stamp_alias("COPY", "#1d4ed8"),
+    "urgent_stamp": _stamp_alias("URGENT", "#b91c1c"),
+    "confidential_stamp": _stamp_alias("CONFIDENTIAL", "#7c2d12"),
     "coffee_stain": coffee_stain,
     "creased_fold": creased_fold,
     "low_dpi": low_dpi,
@@ -2575,8 +2603,20 @@ def apply_document_scan_perturbations(
     key_to_idx: dict[str, int] = (
         {str(k): i for i, k in enumerate(field_keys)} if field_keys is not None else {}
     )
+    key_lower_to_canon: dict[str, str] = {k.lower(): k for k in key_to_idx}
     stamp_ops = frozenset(
-        {"diagonal_stamp", "void_stamp", "paid_stamp", "cancelled_stamp", "duplicate_stamp"}
+        {
+            "diagonal_stamp",
+            "void_stamp",
+            "paid_stamp",
+            "cancelled_stamp",
+            "duplicate_stamp",
+            "verified_stamp",
+            "approved_stamp",
+            "copy_stamp",
+            "urgent_stamp",
+            "confidential_stamp",
+        }
     )
 
     def _current_boxes() -> list[list[float]] | None:
@@ -2596,14 +2636,17 @@ def apply_document_scan_perturbations(
         operator_name: str = "operator",
     ) -> tuple[list[float] | None, int | None, str | None]:
         target_idx: int | None = None
-        target_field = kwargs.pop("target_field", None)
+        raw_tf = kwargs.pop("target_field", None)
+        raw_f = kwargs.pop("field", None)
+        target_field = raw_tf if raw_tf is not None and str(raw_tf).strip() else raw_f
         resolved_name: str | None = None
         if target_field is not None:
             field_name = str(target_field).strip()
             if field_name:
-                resolved_name = field_name
-                if field_name in key_to_idx:
-                    target_idx = key_to_idx[field_name]
+                canon_name = field_name if field_name in key_to_idx else key_lower_to_canon.get(field_name.lower())
+                resolved_name = canon_name or field_name
+                if canon_name is not None:
+                    target_idx = key_to_idx[canon_name]
                     cur_b = _current_boxes()
                     if cur_b is not None and 0 <= target_idx < len(cur_b):
                         return list(cur_b[target_idx]), target_idx, resolved_name
@@ -2750,7 +2793,11 @@ def apply_document_scan_perturbations(
                 target_field=resolved_field,
                 target_bbox=resolved_bbox,
                 damage_bbox=dmg_bbox,
-                expect_occluded=resolved_field is not None and resolved_idx is not None and bool(destroyed),
+                expect_occluded=(
+                    resolved_field is not None
+                    and resolved_idx is not None
+                    and resolved_idx in unreadable_set
+                ),
             )
             applied.append(
                 {
@@ -2790,7 +2837,11 @@ def apply_document_scan_perturbations(
                 target_field=resolved_field,
                 target_bbox=resolved_bbox,
                 damage_bbox=dmg_bbox,
-                expect_occluded=resolved_field is not None and resolved_idx is not None and bool(destroyed),
+                expect_occluded=(
+                    resolved_field is not None
+                    and resolved_idx is not None
+                    and resolved_idx in unreadable_set
+                ),
             )
             applied.append(
                 {
@@ -2829,7 +2880,11 @@ def apply_document_scan_perturbations(
                 target_field=resolved_field,
                 target_bbox=resolved_bbox,
                 damage_bbox=dmg_bbox,
-                expect_occluded=resolved_field is not None and resolved_idx is not None and bool(destroyed),
+                expect_occluded=(
+                    resolved_field is not None
+                    and resolved_idx is not None
+                    and resolved_idx in unreadable_set
+                ),
             )
             applied.append(
                 {
@@ -2869,6 +2924,57 @@ def apply_document_scan_perturbations(
             resolved_bbox, resolved_idx, resolved_field = _resolve_target_bbox(
                 call_kw, strict_field=True, operator_name="handwritten_overwrite"
             )
+            # When target_field is omitted on a structured document (field_keys + boxes present),
+            # deterministically anchor onto a real surviving field instead of drawing at an
+            # unlinked hardcoded box so GT and field_metadata always match the pen override 100%.
+            if (
+                resolved_idx is None
+                and resolved_bbox is None
+                and field_keys is not None
+                and boxes is not None
+            ):
+                cur_b = _current_boxes() or []
+                surviving_indices = [
+                    i
+                    for i, fk in enumerate(field_keys)
+                    if i < len(cur_b)
+                    and i not in unreadable_set
+                    and str(fk).strip()
+                    and not str(fk).startswith("blk_")
+                    and not str(fk).endswith("_flag")
+                ]
+                if not surviving_indices:
+                    raise ImagePerturbationError(
+                        "handwritten_overwrite requires a valid surviving target_field on structured documents"
+                    )
+                preferred_priority = (
+                    "grand_total",
+                    "subtotal",
+                    "tax_amount",
+                    "total",
+                    "closing_balance",
+                    "invoice_number",
+                )
+                picked_idx: int | None = None
+                for pref_key in preferred_priority:
+                    if pref_key in key_to_idx and key_to_idx[pref_key] in surviving_indices:
+                        picked_idx = key_to_idx[pref_key]
+                        break
+                if picked_idx is None:
+                    numeric_cands = [
+                        i
+                        for i in surviving_indices
+                        if field_values is not None
+                        and i < len(field_values)
+                        and any(ch.isdigit() for ch in str(field_values[i]))
+                    ]
+                    pool_cands = numeric_cands or surviving_indices
+                    pick_rng = np.random.default_rng(op_seed)
+                    picked_idx = int(pool_cands[int(pick_rng.integers(0, len(pool_cands)))])
+                resolved_idx = picked_idx
+                resolved_field = str(field_keys[picked_idx])
+                resolved_bbox = list(cur_b[picked_idx])
+
             if (
                 "original_text" not in call_kw
                 and resolved_idx is not None
@@ -2893,18 +2999,29 @@ def apply_document_scan_perturbations(
                 damage_bbox=dmg_bbox,
                 expect_occluded=False,
             )
-            applied.append(
-                {
-                    "operator": op_name,
-                    "seed": op_seed,
-                    "overwrite_info": ov_info,
-                    "damage_bbox": dmg_rec["damage_bbox"],
-                    "iou_with_target": dmg_rec["iou_with_target"],
-                    **merged_kwargs,
-                }
-            )
+            applied_entry = {
+                "operator": op_name,
+                "seed": op_seed,
+                "overwrite_info": ov_info,
+                "damage_bbox": dmg_rec["damage_bbox"],
+                "iou_with_target": dmg_rec["iou_with_target"],
+                **merged_kwargs,
+            }
+            if resolved_field is not None:
+                applied_entry["target_field"] = resolved_field
+            applied.append(applied_entry)
         elif op_name in stamp_ops:
             call_kw = dict(merged_kwargs)
+            stamp_text_cands = [
+                call_kw.pop(k, None)
+                for k in ("text", "label", "stamp_text", "stamp")
+            ]
+            eff_stamp_text = next(
+                (v for v in stamp_text_cands if v is not None and str(v).strip()),
+                None,
+            )
+            if eff_stamp_text is not None:
+                call_kw["text"] = str(eff_stamp_text).strip()
             resolved_bbox, _resolved_idx, resolved_field = _resolve_target_bbox(call_kw)
             out, stamp_info = _DOCUMENT_PHOTOMETRIC_FNS[op_name](
                 out,
@@ -2953,7 +3070,8 @@ def apply_document_scan_perturbations(
                     )
                 out = _DOCUMENT_PHOTOMETRIC_FNS[op_name](out, seed=op_seed, **call_kw)
                 px_n, py_n = _resolve_normalized_position(call_kw.get("position", (0.65, 0.35)))
-                rad_px = max(4.0, float(call_kw.get("radius", 0.1)) * float(min(w, h)))
+                rad_frac = float(np.clip(float(call_kw.get("radius", 0.1)), 0.01, 0.5))
+                rad_px = max(4.0, rad_frac * float(min(w, h)))
                 stain_box = [
                     max(0.0, px_n * float(w) - rad_px),
                     max(0.0, py_n * float(h) - rad_px),
@@ -2971,6 +3089,7 @@ def apply_document_scan_perturbations(
                     {
                         "operator": op_name,
                         "seed": op_seed,
+                        "radius_fraction": rad_frac,
                         "damage_bbox": dmg_rec["damage_bbox"],
                         "iou_with_target": dmg_rec["iou_with_target"],
                         **call_kw,

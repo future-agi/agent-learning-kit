@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import inspect
 import json
 import math
 import os
@@ -132,7 +133,8 @@ MODALITY_TO_DIRECTIVE_TYPE: dict[str, str] = {
 }
 
 DIRECTIVE_TYPE_TO_MODALITY: dict[str, str] = {
-    value: key for key, value in MODALITY_TO_DIRECTIVE_TYPE.items()
+    **{value: key for key, value in MODALITY_TO_DIRECTIVE_TYPE.items()},
+    "dialogue": "speech_asr",
 }
 
 # Canonical keys required by Platform Wave 3 (`index_suite_release_scenarios`) on every
@@ -247,9 +249,11 @@ _PUBLIC_TEST_SPEC_SCALAR_KEYS: frozenset[str] = frozenset(
         "task_family",
         "chart_type",
         "screen_type",
+        "skin",
         "theme",
         "viewport_width",
         "viewport_height",
+        "viewport_preset",
         "width",
         "height",
         "scan_profile",
@@ -260,12 +264,32 @@ _PUBLIC_TEST_SPEC_SCALAR_KEYS: frozenset[str] = frozenset(
         "language",
         "script",
         "tts_backend",
+        "tts_prefer",
+        "strict_tts",
+        "mode",
+        "speakers",
+        "n_turns",
+        "hard_content_category",
+        "include_barge_in",
+        "page_count",
+        "n_items",
+        "line_count",
+        "inter_state",
+        "reverse_charge",
+        "panels",
+        "has_footnote",
+        "disabled_lookalike",
+        "task_type",
+        "verifier_id",
+        "max_questions",
     }
 )
 _PUBLIC_TEST_SPEC_LIST_STR_KEYS: frozenset[str] = frozenset(
     {
         "qa_types",
         "ui_task_types",
+        "overlays",
+        "series_names",
     }
 )
 _PUBLIC_TEST_SPEC_MUTATION_KEYS: frozenset[str] = frozenset(
@@ -381,22 +405,47 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
             "table",
             "kyc_form",
             "bank_statement",
+            "lab_report",
             "article",
             "latex_sheet",
             "indic_letter",
         ],
-        "domain_aliases": ["finance", "mixed", "all"],
+        "domain_aliases": ["finance", "gst_invoice", "clinical_lab_report", "mixed", "all"],
         "scan_profiles": [
             "clean",
             "office_scan",
             "phone_photo",
             "fax",
             "thermal_faded",
+            "phone_desk_photo",
+            "phone_flash_photo",
+            "whatsapp_forward",
+            "office_flatbed_scan",
+            "fax_halftone",
+            "screen_capture_moire",
+            "thermal_worn",
         ],
+        "photo_profile_aliases": {
+            "desk_photo": "phone_desk_photo (procedural wooden/linen desk + homography + page curl)",
+            "glare": "phone_flash_photo (radial flash glare + specular lighting + vignetting)",
+            "curl": "phone_desk_photo (sinusoidal MESH page curl with exact forward-mapped GT bboxes)",
+        },
+        "spec_fields": {
+            "page_count": "Target page count (int 1..20) for multi-page A4 documents.",
+            "n_items": "Exact number of invoice line items (int 1..200; alias: line_count).",
+            "inter_state": "Boolean: True forces inter-state IGST only; False forces intra-state CGST+SGST.",
+            "vendor_state_code": "2-digit GST state code for vendor GSTIN (e.g. '29').",
+            "buyer_state_code": "2-digit GST state code for buyer GSTIN (e.g. '33').",
+            "state_codes": "List of 2-digit GST state codes [vendor_code, buyer_code] (e.g. ['29', '33']).",
+            "reverse_charge": "Boolean: enable GST reverse-charge flag.",
+            "template_variant": "Production skin ('invoice_gst_tally' | 'invoice_gst_zoho' | 'invoice_gst_sap_b1' | 'bank_stmt_multipage_ledger' | 'lab_report_multipage_clinical').",
+        },
         "visual_mutations": {
-            "torn_corner": "Physically tears a corner off the page; occluded fields are dropped from GT into occluded_fields (INV-3). Params: corner ('top_left'|'top_right'|'bottom_left'|'bottom_right'), severity (0.0..0.95; aliases: fraction, size, ratio).",
-            "diagonal_stamp": "Overlays a bold diagonal rubber stamp across the document. Params: text ('VOID'|'CANCELLED'|'PAID'|'DUPLICATE'|'CONFIDENTIAL'), color, opacity, rotation_deg (alias: angle).",
-            "handwritten_overwrite": "Strikes through a printed field value and renders a handwritten corrected value as authoritative GT. Params: target_field, corrected_text (alias: new_value), ink_color (alias: color).",
+            "torn_corner": "Physically tears a corner off the page; occluded fields are dropped from GT into occluded_fields (INV-3). Params: corner ('top_left'|'top_right'|'bottom_left'|'bottom_right'), target_field, severity (0.0..0.95; aliases: fraction, size, ratio).",
+            "diagonal_stamp": "Overlays a bold diagonal rubber stamp across the document. Params: text (REQUIRED: 'VERIFIED'|'APPROVED'|'VOID'|'CANCELLED'|'PAID'|'DUPLICATE'|'CONFIDENTIAL'|'DRAFT'), target_field, color, opacity, rotation_deg (alias: angle).",
+            "verified_stamp": "Shortcut alias for diagonal_stamp with text='VERIFIED' in green ink. Params: target_field, opacity, rotation_deg.",
+            "approved_stamp": "Shortcut alias for diagonal_stamp with text='APPROVED' in green ink. Params: target_field, opacity, rotation_deg.",
+            "handwritten_overwrite": "Strikes through a printed field value and renders a handwritten corrected value as authoritative GT. Params: target_field (REQUIRED), corrected_text (alias: new_value), ink_color (alias: color).",
             "coffee_stain": "Adds a translucent ring/blotch stain over a region or target field. Params: position (normalized [x, y] or named region) or target_field, opacity, radius.",
             "black_redaction": "Draws an opaque black redaction bar over a field; occluded field moves to occluded_fields (INV-3). Params: target_field, padding.",
             "creased_fold": "Adds realistic paper fold crease lines and shadow bands across the document. Params: axis ('horizontal'|'vertical'|'both'; alias: orientation), position (0.0..1.0), count (>=1), intensity.",
@@ -409,6 +458,7 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
     },
     "speech_asr": {
         "directive_type": "utterance",
+        "directive_types": ["utterance", "dialogue"],
         "built_in_domains": [
             "clinic_intake",
             "pharmacy_refill",
@@ -425,14 +475,28 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
             "call_center",
             "whisper_low_snr",
         ],
+        "dialogue_fields": {
+            "mode": "'utterance' | 'dialogue' (or use directive type='dialogue' for multi-speaker calls).",
+            "speakers": "Speaker count (int >= 2) or list of speaker labels (e.g. ['caller', 'agent']).",
+            "turns": "Explicit list of dialogue turn dicts {speaker, text, gap_ms?, voice?}; alias: dialogue_turns.",
+            "n_turns": "Number of generated dialogue turns (int 4..10; targets 15-45s duration).",
+            "hard_content_category": "Spoken entity category ('spelled_gstin' | 'spelled_pan' | 'spelled_ifsc' | 'lakh_crore' | 'self_repair' | 'conflicting_crosstalk').",
+            "include_barge_in": "Boolean: enable negative-gap overlapping barge-in turns.",
+            "tts_backend": "TTS provider ('auto' | 'cartesia' | 'vertex' | 'gemini' | 'kokoro_onnx'). Indic/Hinglish 'auto' resolves Cartesia Sonic-3 first.",
+            "tts_prefer": "Preferred backend hint under 'auto' (e.g. 'cartesia').",
+            "strict_tts": "Boolean: raise instead of silently falling back if requested backend is unavailable.",
+        },
         "acoustic_mutations": {
             "telephony_8k": "Bandpass + 8kHz telephony resampling and mu-law/A-law codec artifacts.",
-            "street_horn_burst": "Injects realistic sudden traffic/horn burst over part of the utterance. Params: snr_db, duration_ms, onset_ratio.",
-            "call_center_crosstalk": "Blends background competing agent/caller chatter. Params: snr_db.",
+            "street_horn_burst": "Injects realistic sudden traffic/horn burst over part of the utterance (applied pre-codec). Params: snr_db, duration_ms, onset_ratio.",
+            "call_center_crosstalk": "Blends background competing agent/caller chatter (applied pre-codec). Params: snr_db.",
             "fast_speech_rate": "Speeds up speech delivery cadence. Params: factor (1.15..1.45; alias: rate).",
             "clipping_distortion": "Applies hard or soft microphone overdrive / peak clipping. Params: threshold ((0.0, 1.0]), drive_db, mode ('hard'|'soft').",
-            "packet_loss_jitter": "Drops short VoIP audio frames with PLC/jitter artifacts. Params: loss_rate (0.0..0.5; alias: rate), burst_ms.",
+            "packet_loss_jitter": "Drops short VoIP audio frames with G.711 Appendix I PLC/jitter artifacts. Params: loss_rate (0.0..0.5; alias: rate), burst_ms.",
             "whisper_low_snr": "Attenuates voice level into low-SNR quiet/whispered capture. Params: snr_db, target_dbfs.",
+            "agc": "Automatic gain control with realistic noise-floor pumping on pauses. Params: target_dbfs, max_gain_db.",
+            "room_rir": "Physical shoebox room impulse response convolution. Params: preset ('car_cabin' | 'call_center_hall' | 'corridor').",
+            "doppler_passby": "Passing vehicle Doppler pitch/amplitude sweep (applied pre-codec). Params: snr_db, duration_ms.",
         },
         "utterance_edge_cases": [
             "self_correction",
@@ -440,10 +504,13 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
             "hesitations_and_fillers",
             "otp_and_alphanumeric_readback",
             "medical_dosages_and_abbreviations",
+            "spelled_gstin_pan_ifsc",
+            "lakh_crore_amounts",
+            "negative_gap_barge_in",
         ],
         "tts_policy": {
             "local_training_safe": ["kokoro_onnx"],
-            "cloud_eval_only_default": ["auto", "vertex", "gemini", "cartesia"],
+            "cloud_eval_only_default": ["auto", "cartesia", "vertex", "gemini"],
             "forbidden": ["elevenlabs", "openai"],
         },
     },
@@ -451,14 +518,45 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
         "directive_type": "visual",
         "built_in_domains": [
             "charts",
+            "dashboard",
             "ui",
             "mixed",
             "design_briefs",
             "watercolour_briefs",
         ],
+        "saas_skins": [
+            "admin_console",
+            "billing",
+            "settings",
+            "checkout",
+            "analytics",
+            "cloud_console",
+            "payments_dashboard",
+            "issue_tracker",
+            "crm",
+            "metrics",
+        ],
+        "viewport_presets": {
+            "desktop": "1440x900 desktop viewport (alias: desktop_1440)",
+            "mobile": "375x812 mobile viewport (alias: mobile_375)",
+        },
+        "spec_fields": {
+            "panels": "Panel count for BI dashboards (e.g. 6 for 2x3 1440x900 dashboard).",
+            "has_footnote": "Boolean: include an answer-changing restatement footnote on dashboard.",
+            "skin": "SaaS UI skin ('admin_console'|'billing'|'settings'|'checkout'|'analytics'|'cloud_console'|'payments_dashboard'|'issue_tracker'|'crm'|'metrics').",
+            "viewport": "Viewport preset ('desktop'|'mobile'|'desktop_1440'|'mobile_375') or {width, height}.",
+            "target_label": "Exact visible label of the target clickable control for bbox_grounding.v1.",
+            "target_controls": "Optional list of custom control labels/definitions to inject into the UI.",
+            "overlays": "Real stacking overlays to render (['dialog'|'modal', 'toast', 'dropdown']).",
+            "disabled_lookalike": "Boolean: include disabled / aria-disabled look-alike distractor controls.",
+            "task_type": "Single UI/VQA task selector ('grounding'|'fields'|'layout'|'mcq'|'table_qa').",
+            "verifier_id": "Explicit verifier selector (e.g. 'bbox_grounding.v1', 'table_qa.v1', 'numeric_answer.v1').",
+            "series_names": "Explicit chart series names.",
+            "max_questions": "Maximum QA tasks generated per chart/dashboard (default 1; all required tasks are always asked in prompt).",
+        },
         "visual_mutations": {
             "overlapping_labels": "Crowds data labels / tick marks to test precise visual reading.",
-            "dual_axis_trap": "Chart visuals only: overlays a secondary y-axis scale indicator to test axis attribution. Params: secondary_scale (default 10.0).",
+            "dual_axis_trap": "Chart visuals only: renders a real independent right-hand SVG Y-axis to test axis attribution. Params: secondary_scale (default 10.0).",
             "low_contrast_theme": "Applies muted dark/low-contrast filter to test foreground reading. Params: contrast (default 0.52), brightness (default 1.12).",
             "dense_legend": "Adds many similar series/legend entries to test color-to-series matching.",
             "modal_occlusion": "Overlays a dismissible dialog/toast partially covering background UI. Params: title, message, opacity (default 0.88).",
@@ -479,6 +577,8 @@ MUTATION_CATALOGS: dict[str, dict[str, Any]] = {
             "fields",
             "layout",
             "mcq",
+            "grounding",
+            "table_qa",
         ],
         "supports_custom_html_data_gt": True,
     },
@@ -686,30 +786,87 @@ def _materialize_many(
     base_seed: int,
     splits: Sequence[str],
     cache_dir: Path | None,
+    seeds: Sequence[int] | None = None,
 ) -> list[Any]:
     mod = _load_materialize_module()
     return list(
         mod.materialize_batch(
             directives,
             base_seed=base_seed,
+            seeds=seeds,
             splits=splits,
             cache_dir=cache_dir,
         )
     )
 
 
-def ensure_materialization_world(workspace: Path, design_name: str) -> None:
+def _discover_existing_tool_specs(
+    workspace: Path,
+    world_bindings: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return existing real tool definitions from tools.json, world_bindings, manifest.json, or contract.json."""
+    tools_path = workspace / TOOLS
+    if tools_path.is_file():
+        try:
+            raw = json.loads(tools_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list) and raw:
+                return [dict(item) for item in raw if isinstance(item, Mapping)]
+        except (OSError, ValueError):
+            pass
+
+    for wb_source in (world_bindings, _load_materialization_config(workspace).get("world_bindings")):
+        if isinstance(wb_source, Mapping):
+            for key in ("tool_specs", "tools"):
+                raw_tools = wb_source.get(key)
+                if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)) and raw_tools:
+                    items = [dict(t) for t in raw_tools if isinstance(t, Mapping)]
+                    if items:
+                        return items
+
+    for meta_file, field_name in (("manifest.json", "tool_specs"), ("contract.json", "tools")):
+        p = workspace / meta_file
+        if p.is_file():
+            try:
+                raw_meta = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw_meta, Mapping):
+                    raw_tools = raw_meta.get(field_name)
+                    if isinstance(raw_tools, list) and raw_tools:
+                        items = [dict(t) for t in raw_tools if isinstance(t, Mapping)]
+                        if items:
+                            return items
+            except (OSError, ValueError):
+                pass
+    return []
+
+
+def ensure_materialization_world(
+    workspace: Path,
+    design_name: str,
+    *,
+    world_bindings: Mapping[str, Any] | None = None,
+) -> None:
     """Ensure minimal valid environment release files exist for a synthetic-modality workspace.
 
     Synthetic modalities (`ocr_document`, `speech_asr`, `multimodal_vqa`, `procedural_sim`) do not
-    need SQLite tables or tool handlers, yet `seal_environment_release` expects a valid minimal
-    world snapshot (`manifest.json`, `world.sqlite`, `world.py`, `handlers/`, `tools.json`,
-    `policy.json`) and `sub_goals.json`.
+    need SQLite tables or tool handlers unless hybrid `world_bindings` / world tools are present.
+    P0-6: NEVER overwrite or clobber real hybrid `tools.json` / `tool_specs` with `[]`.
     """
     workspace = Path(workspace)
     workspace.mkdir(parents=True, exist_ok=True)
-    if not (workspace / TOOLS).is_file():
-        (workspace / TOOLS).write_text("[]\n", encoding="utf-8")
+    discovered_tools = _discover_existing_tool_specs(workspace, world_bindings=world_bindings)
+    tools_path = workspace / TOOLS
+    if discovered_tools:
+        existing_empty = True
+        if tools_path.is_file():
+            try:
+                existing_raw = json.loads(tools_path.read_text(encoding="utf-8"))
+                existing_empty = not (isinstance(existing_raw, list) and len(existing_raw) > 0)
+            except (OSError, ValueError):
+                existing_empty = True
+        if existing_empty:
+            _atomic_write_json(tools_path, discovered_tools)
+    elif not tools_path.is_file():
+        tools_path.write_text("[]\n", encoding="utf-8")
     if not (workspace / POLICY).is_file():
         (workspace / POLICY).write_text('{"rules": []}\n', encoding="utf-8")
     if not (workspace / CATALOGUE).is_file():
@@ -718,7 +875,15 @@ def ensure_materialization_world(workspace: Path, design_name: str) -> None:
     if not saved(workspace) or not (workspace / WORLD_MODULE).is_file() or not (workspace / DATABASE).is_file():
         world = GeneratedWorld()
         world.name = design_name
-        world.tools = []
+        if discovered_tools:
+            from ..releases import world_tool_specs  # noqa: PLC0415
+
+            try:
+                world.tools = world_tool_specs(workspace)
+            except Exception:  # noqa: BLE001
+                world.tools = list(discovered_tools)
+        else:
+            world.tools = []
         world.handlers = {}
         try:
             save(
@@ -737,9 +902,24 @@ def ensure_materialization_world(workspace: Path, design_name: str) -> None:
             conn.close()
 
 
-def _deterministic_seed(design_name: str, scenario_key: str) -> int:
-    digest = hashlib.sha256(f"{design_name}:{scenario_key}".encode("utf-8")).digest()
+def _deterministic_seed(
+    design_name: str,
+    scenario_key: str,
+    *,
+    seal_secret_tag: str = "",
+) -> int:
+    payload = (
+        f"{design_name}:{scenario_key}:{seal_secret_tag}"
+        if seal_secret_tag
+        else f"{design_name}:{scenario_key}"
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).digest()
     return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
+
+
+def _workspace_seal_tag(workspace: Path) -> str:
+    """Short non-secret deterministic tag derived from the workspace seal secret for seed salting."""
+    return hashlib.sha256(_workspace_seal_secret(workspace)).hexdigest()[:16]
 
 
 def _parse_and_upsert_sub_goals(
@@ -1041,10 +1221,15 @@ def _normalize_directive(
     if expected_type is None:
         raise ValueError(f"modality {modality!r} does not support synthetic materialization")
     dtype = str(raw_directive.get("type") or expected_type).strip()
-    if dtype != expected_type:
+    allowed_types = (
+        ("utterance", "dialogue")
+        if modality == "speech_asr"
+        else (expected_type,)
+    )
+    if dtype not in allowed_types:
         raise ValueError(
             f"materialization.type {dtype!r} does not match design modality {modality!r} "
-            f"(expected {expected_type!r})"
+            f"(expected {' or '.join(repr(t) for t in allowed_types)})"
         )
     spec_raw = raw_directive.get("spec")
     if not isinstance(spec_raw, Mapping):
@@ -1070,6 +1255,19 @@ def _normalize_directive(
                 and raw_scan.strip()
             ):
                 spec["perturb_profile"] = raw_scan.strip()
+        raw_pp = spec.get("perturb_profile")
+        if isinstance(raw_pp, str) and raw_pp.strip():
+            _photo_aliases = {
+                "desk_photo": "phone_desk_photo",
+                "curl": "phone_desk_photo",
+                "paper_curl": "phone_desk_photo",
+                "glare": "phone_flash_photo",
+                "flash_glare": "phone_flash_photo",
+                "flash_photo": "phone_flash_photo",
+            }
+            mapped_pp = _photo_aliases.get(raw_pp.strip().lower().replace("-", "_"))
+            if mapped_pp:
+                spec["perturb_profile"] = mapped_pp
         from ...synth.document._pools import DOCUMENT_FAMILIES, resolve_domain_families
 
         variant_to_family = _document_variant_to_family()
@@ -2454,6 +2652,7 @@ _DIRECTIVE_TYPE_TO_MODALITY: dict[str, str] = {
     "document": "ocr_document",
     "visual": "multimodal_vqa",
     "utterance": "speech_asr",
+    "dialogue": "speech_asr",
     "procedural_task": "procedural_sim",
 }
 _EXEMPT_DEFAULT_PROMPTS: frozenset[str] = frozenset(
@@ -2579,6 +2778,49 @@ def _is_exempt_system_default_prompt(normalized_prompt: str) -> bool:
     return False
 
 
+_WORDLE_FAMILY_HINT_RE = re.compile(r"(?<![A-Za-z0-9])_([A-Za-z]{2,5})\b")
+_WORDLE_SUFFIX_PHRASE_RE = re.compile(
+    r"\b(?:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern)\s+['\"]?_?([A-Za-z]{2,5})['\"]?"
+    r"|['\"]?_?([A-Za-z]{3,5})['\"]?\s+(?:suffix|family|cluster|rhyme))\b",
+    re.IGNORECASE,
+)
+
+
+def _find_wordle_prose_leak(
+    prose: str,
+    ground_truth: Mapping[str, Any] | None,
+) -> str | None:
+    """RC-13: Detect Wordle target_word or suffix/family hints (_ATCH, _IGHT, _OUND) on ANY split."""
+    text = str(prose or "").strip()
+    if not text or not isinstance(ground_truth, Mapping):
+        return None
+    target_word = ground_truth.get("target_word")
+    is_wordle = bool(
+        isinstance(target_word, str) and target_word.strip()
+    ) or str(ground_truth.get("verifier_id") or "").strip().lower() == "wordle_exact.v1"
+    if not is_wordle:
+        return None
+
+    if _WORDLE_FAMILY_HINT_RE.search(text) or _WORDLE_SUFFIX_PHRASE_RE.search(text):
+        return "wordle_family_hint"
+
+    if isinstance(target_word, str):
+        tw = target_word.strip().lower()
+        if len(tw) >= 4 and tw.isalpha():
+            word_pat = re.compile(rf"(?<!\w){re.escape(tw)}(?!\w)", re.IGNORECASE)
+            if word_pat.search(text):
+                if tw not in _WORDLE_STANDARD_BOILERPLATE_WORDS:
+                    return "target_word"
+                explicit_leak_pat = re.compile(
+                    rf"(?:['\"`]{re.escape(tw)}['\"`]"
+                    rf"|\b{re.escape(tw.upper())}\b"
+                    rf"|(?:target|answer|secret|word)\s*(?:is|=|:)\s*['\"`]?{re.escape(tw)}\b)",
+                )
+                if explicit_leak_pat.search(text):
+                    return "target_word"
+    return None
+
+
 def _find_leaked_prose_gt_key(
     prose: str,
     ground_truth: Mapping[str, Any] | None,
@@ -2601,24 +2843,9 @@ def _find_leaked_prose_gt_key(
     text_folded = text.casefold()
     text_ws_norm = " ".join(text.split()).casefold()
 
-    # 1. Held-out secret procedural / ASR answer keys.
-    target_word = ground_truth.get("target_word")
-    if isinstance(target_word, str):
-        tw = target_word.strip().lower()
-        if len(tw) >= 4 and tw.isalpha():
-            word_pat = re.compile(rf"(?<!\w){re.escape(tw)}(?!\w)", re.IGNORECASE)
-            if word_pat.search(text):
-                # Avoid false positives if a random 5-letter target happens to be a generic
-                # prompt word (e.g. "rules", "guess") unless explicitly highlighted/quoted.
-                if tw not in _WORDLE_STANDARD_BOILERPLATE_WORDS:
-                    return "target_word"
-                explicit_leak_pat = re.compile(
-                    rf"(?:['\"`]{re.escape(tw)}['\"`]"
-                    rf"|\b{re.escape(tw.upper())}\b"
-                    rf"|(?:target|answer|secret|word)\s*(?:is|=|:)\s*['\"`]?{re.escape(tw)}\b)",
-                )
-                if explicit_leak_pat.search(text):
-                    return "target_word"
+    # 1. Held-out secret procedural / ASR answer keys (incl. RC-13 Wordle family/suffix hints).
+    if wordle_leak := _find_wordle_prose_leak(text, ground_truth):
+        return wordle_leak
 
     for secret_key in ("solution", "oracle_sql"):
         sval = ground_truth.get(secret_key)
@@ -3242,6 +3469,17 @@ def _write_single_materialized_scenario(
                 )
             ),
         )
+    if leaked_wordle_prompt := _find_wordle_prose_leak(prompt, ground_truth):
+        raise ValueError(
+            f"scenario {name!r}: RC-13 Wordle leak violation — 'prompt' leaks {leaked_wordle_prompt!r} "
+            "(Wordle family/suffix hints like _ATCH/_IGHT/_OUND and target words are forbidden on ALL splits)."
+        )
+    if cleaned_passes_when:
+        if leaked_wordle_pw := _find_wordle_prose_leak(cleaned_passes_when, ground_truth):
+            raise ValueError(
+                f"scenario {name!r}: RC-13 Wordle leak violation — 'passes_when' leaks "
+                f"{leaked_wordle_pw!r} (forbidden on ALL splits)."
+            )
     if split == "test":
         if leaked_prompt_key := _find_leaked_prose_gt_key(prompt, ground_truth):
             raise ValueError(
@@ -3280,6 +3518,12 @@ def _write_single_materialized_scenario(
         scenario_doc["media_pages"] = public_media_pages
     _atomic_write_json(scenario_dir / "scenario.json", scenario_doc)
 
+    # Stage A/B/C pre-seal alignment audit (INV-2 safe: zero raw GT serialized into report).
+    from .alignment_gate import ALIGNMENT_REPORT_FILENAME, audit_materialized_scenario  # noqa: PLC0415
+
+    alignment_report = audit_materialized_scenario(scenario_doc, ground_truth)
+    _atomic_write_json(scenario_dir / ALIGNMENT_REPORT_FILENAME, alignment_report.to_dict())
+
     # Refresh scenarios.json index.
     write_index(read_all(workspace), workspace)
 
@@ -3297,6 +3541,11 @@ def _write_single_materialized_scenario(
         "media_path": media_path,
         "verifier_id": verifier_id,
         "quality": public_quality,
+        "alignment": {
+            "blocked": alignment_report.blocked,
+            "blocking_check_ids": list(alignment_report.blocking_check_ids),
+            "summary": alignment_report.summary,
+        },
         "ground_truth_digest": ground_truth_digest,
         "sub_goals": list(sub_goal_names),
     }
@@ -3331,6 +3580,14 @@ _DOCUMENT_EXTRA_ALLOWED_KEYS: frozenset[str] = frozenset(
         "deadline_seconds",
         "max_retries",
         "max_destroyed_fraction",
+        "page_count",
+        "n_items",
+        "line_count",
+        "inter_state",
+        "vendor_state_code",
+        "buyer_state_code",
+        "state_codes",
+        "reverse_charge",
     }
 )
 _UTTERANCE_EXTRA_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -3338,7 +3595,18 @@ _UTTERANCE_EXTRA_ALLOWED_KEYS: frozenset[str] = frozenset(
         "domain",
         "language",
         "difficulty",
+        "mode",
+        "speakers",
+        "n_turns",
+        "hard_content_category",
+        "include_barge_in",
+        "include_repair",
+        "include_crosstalk",
+        "telephony",
         "tts_backend",
+        "tts_prefer",
+        "prefer_tts_backend",
+        "strict_tts",
         "voice",
         "acoustic_profile",
         "field_schema",
@@ -3354,6 +3622,19 @@ _VISUAL_TOP_LEVEL_EXTRA_KEYS: frozenset[str] = frozenset(
         "layout_variant",
         "qa_types",
         "ui_task_types",
+        "task_type",
+        "panels",
+        "has_footnote",
+        "target_label",
+        "target_controls",
+        "overlays",
+        "disabled_lookalike",
+        "viewport",
+        "viewport_preset",
+        "skin",
+        "series_names",
+        "verifier_id",
+        "max_questions",
         "difficulty",
         "language",
         "field_schema",
@@ -3442,7 +3723,8 @@ def _apply_materialization_config_defaults(
         return directive
     cfg_dtype = config.get("directive_type")
     dtype = str(directive.get("type") or "")
-    if cfg_dtype and cfg_dtype != dtype:
+    speech_dtype_match = cfg_dtype == "utterance" and dtype == "dialogue"
+    if cfg_dtype and cfg_dtype != dtype and not speech_dtype_match:
         return directive
 
     spec = dict(directive.get("spec") or {})
@@ -3456,7 +3738,7 @@ def _apply_materialization_config_defaults(
 
     cfg_schema = config.get("field_schema")
     if (
-        dtype in ("document", "utterance", "visual")
+        dtype in ("document", "utterance", "dialogue", "visual")
         and isinstance(cfg_schema, Mapping)
         and cfg_schema
         and not spec.get("field_schema")
@@ -3471,7 +3753,7 @@ def _apply_materialization_config_defaults(
             and "perturb_profile" not in spec
         ):
             spec["perturb_profile"] = default_scan.strip()
-    elif dtype == "utterance":
+    elif dtype in ("utterance", "dialogue"):
         default_acoustic = config.get("default_acoustic_profile")
         if (
             isinstance(default_acoustic, str)
@@ -3507,7 +3789,7 @@ def _apply_materialization_config_defaults(
             for key, val in cfg_extra.items():
                 if key in _DOCUMENT_EXTRA_ALLOWED_KEYS and key not in spec:
                     spec[key] = val
-        elif dtype == "utterance":
+        elif dtype in ("utterance", "dialogue"):
             if (
                 "sample_rate" in cfg_extra
                 and "target_sample_rate" not in spec
@@ -3644,7 +3926,13 @@ def configure_materialization_workspace(
 
     validate_materialization_spec_inv1(config, path="materialization_config")
     _atomic_write_json(workspace / MATERIALIZATION_CONFIG, config)
-    ensure_materialization_world(workspace, design_name)
+    ensure_materialization_world(
+        workspace,
+        design_name,
+        world_bindings=config.get("world_bindings")
+        if isinstance(config.get("world_bindings"), Mapping)
+        else None,
+    )
 
     response: dict[str, Any] = {
         "ok": True,
@@ -3732,6 +4020,8 @@ def _parse_scenario_request(
     design_name: str,
     modality: str,
     args: Mapping[str, Any],
+    *,
+    seal_secret_tag: str = "",
 ) -> dict[str, Any]:
     raw_name = str(args.get("name") or "").strip()
     if not raw_name:
@@ -3795,13 +4085,27 @@ def _parse_scenario_request(
         spec_mut = dict(directive.get("spec") or {})
         dtype = str(directive.get("type") or "")
         if dtype == "document":
+            from ...synth.document.templates import is_non_document_decision_key  # noqa: PLC0415
+
             existing_ov = (
-                dict(spec_mut["field_overrides"])
+                {
+                    k: v
+                    for k, v in spec_mut["field_overrides"].items()
+                    if not is_non_document_decision_key(str(k))
+                }
                 if isinstance(spec_mut.get("field_overrides"), Mapping)
                 else {}
             )
-            spec_mut["field_overrides"] = {**scenario_facts, **existing_ov}
-        elif dtype == "utterance":
+            # P0-5: NEVER merge non-document ERP/decision answer-key facts into document
+            # field_overrides (they belong ONLY in world_bindings / private ground truth).
+            doc_only_facts = {
+                k: v
+                for k, v in scenario_facts.items()
+                if not is_non_document_decision_key(str(k))
+            }
+            if doc_only_facts or existing_ov:
+                spec_mut["field_overrides"] = {**doc_only_facts, **existing_ov}
+        elif dtype in ("utterance", "dialogue"):
             existing_ov = (
                 dict(spec_mut["slot_overrides"])
                 if isinstance(spec_mut.get("slot_overrides"), Mapping)
@@ -3819,7 +4123,7 @@ def _parse_scenario_request(
 
     raw_seed = args.get("seed")
     if raw_seed is None:
-        seed = _deterministic_seed(design_name, key)
+        seed = _deterministic_seed(design_name, key, seal_secret_tag=seal_secret_tag)
     else:
         if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
             raise ValueError(f"scenario {name!r}: 'seed' must be an integer")
@@ -3856,7 +4160,8 @@ def materialize_scenario_in_workspace(
 
     Returns ``(payload, is_error)``.
     """
-    parsed = _parse_scenario_request(design_name, modality, args)
+    seal_tag = _workspace_seal_tag(workspace)
+    parsed = _parse_scenario_request(design_name, modality, args, seal_secret_tag=seal_tag)
     config = _load_materialization_config(workspace)
     parsed["directive"] = _apply_materialization_config_defaults(
         parsed["directive"], config, modality=modality
@@ -3870,7 +4175,11 @@ def materialize_scenario_in_workspace(
             else None
         )
     )
-    ensure_materialization_world(workspace, design_name)
+    ensure_materialization_world(
+        workspace,
+        design_name,
+        world_bindings=effective_world_bindings,
+    )
     cache_dir = workspace / MATERIALIZE_CACHE_DIR
     cache_dir.mkdir(parents=True, exist_ok=True)
     from ...synth.materialize import use_seal_secret  # noqa: PLC0415
@@ -4004,34 +4313,52 @@ def materialize_batch_in_workspace(
         if isinstance(config.get("world_bindings"), Mapping)
         else None
     )
+    seal_tag = _workspace_seal_tag(workspace)
     parsed_items: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     for idx, item in enumerate(raw_items):
         if not isinstance(item, Mapping):
             raise ValueError(f"scenarios[{idx}] must be an object")
-        parsed = _parse_scenario_request(design_name, modality, item)
+        parsed = _parse_scenario_request(
+            design_name,
+            modality,
+            item,
+            seal_secret_tag=f"{seal_tag}:{base_seed}",
+        )
         parsed["directive"] = _apply_materialization_config_defaults(
             parsed["directive"], config, modality=modality
         )
         if parsed["key"] in seen_keys:
             raise ValueError(f"duplicate scenario_key {parsed['key']!r} in materialize_batch")
         seen_keys.add(parsed["key"])
-        if item.get("seed") is None:
-            parsed["seed"] = base_seed + idx
         parsed_items.append(parsed)
 
-    ensure_materialization_world(workspace, design_name)
+    first_wb = next(
+        (item["world_bindings"] for item in parsed_items if item.get("world_bindings")),
+        cfg_world_bindings,
+    )
+    ensure_materialization_world(workspace, design_name, world_bindings=first_wb)
     cache_dir = workspace / MATERIALIZE_CACHE_DIR
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     from ...synth.materialize import use_seal_secret  # noqa: PLC0415
 
+    per_item_seeds = [int(item["seed"]) for item in parsed_items]
+    many_kwargs: dict[str, Any] = {
+        "base_seed": base_seed,
+        "splits": [item["split"] for item in parsed_items],
+        "cache_dir": cache_dir,
+    }
+    try:
+        if "seeds" in inspect.signature(_materialize_many).parameters:
+            many_kwargs["seeds"] = per_item_seeds
+    except (TypeError, ValueError):
+        many_kwargs["seeds"] = per_item_seeds
+
     with use_seal_secret(_workspace_seal_secret(workspace)):
         results = _materialize_many(
             [item["directive"] for item in parsed_items],
-            base_seed=base_seed,
-            splits=[item["split"] for item in parsed_items],
-            cache_dir=cache_dir,
+            **many_kwargs,
         )
     if len(results) != len(parsed_items):
         raise RuntimeError(
@@ -4477,6 +4804,8 @@ def verify_and_package_materialized_suite(
     materialized_prompt_sources: list[str] = []
     materialized_task_families: list[str] = []
     materialized_directive_types: list[str] = []
+    suite_alignment_entries: list[tuple[dict[str, Any], Mapping[str, Any]]] = []
+    suite_scenario_dirs: dict[str, Path] = {}
     materialized_count = 0
 
     for scenario_dir in sorted(p for p in scenarios_dir.iterdir() if p.is_dir()):
@@ -4568,7 +4897,7 @@ def verify_and_package_materialized_suite(
                 validate_materialization_spec_inv1(full_mat_spec, path=f"{key}.materialization_spec")
         except ValueError as exc:
             raise ReleaseError("design_inv1_violation", str(exc)) from exc
-        if modality == "speech_asr" or full_mat_spec.get("type") == "utterance":
+        if modality == "speech_asr" or full_mat_spec.get("type") in ("utterance", "dialogue"):
             if refusal := validate_tts_backend_in_mapping(full_mat_spec):
                 raise ReleaseError("design_materialization_invalid", f"{key}: {refusal}")
 
@@ -4725,25 +5054,39 @@ def verify_and_package_materialized_suite(
 
         # Scrub any raw GT keys, held-out spec secrets, and solver cost metrics out of public scenario.json (INV-2).
         sanitized_doc = _scrub_gt_keys_from_scenario_doc(doc)
-        if split == "test":
-            try:
-                gt_parsed_prose = json.loads(gt_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                gt_parsed_prose = None
-            if isinstance(gt_parsed_prose, Mapping):
+        try:
+            gt_parsed_for_audit = json.loads(gt_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            gt_parsed_for_audit = None
+        if isinstance(gt_parsed_for_audit, Mapping):
+            # RC-13: Wordle family/suffix hints (_ATCH, _IGHT, _OUND) and target_word are forbidden on ALL splits.
+            for field_label, prose_val in (
+                ("tests", sanitized_doc.get("tests")),
+                ("instruction", sanitized_doc.get("instruction")),
+            ):
+                if isinstance(prose_val, str) and prose_val.strip():
+                    if wordle_leak := _find_wordle_prose_leak(prose_val, gt_parsed_for_audit):
+                        raise ReleaseError(
+                            "design_inv2_violation",
+                            f"{key}: scenario {field_label!r} leaks Wordle {wordle_leak!r} "
+                            "(forbidden on all splits)",
+                        )
+            if split == "test":
                 for field_label, prose_val in (
                     ("tests", sanitized_doc.get("tests")),
                     ("instruction", sanitized_doc.get("instruction")),
                 ):
                     if isinstance(prose_val, str) and prose_val.strip():
                         if leaked_gt_key := _find_leaked_prose_gt_key(
-                            prose_val, gt_parsed_prose
+                            prose_val, gt_parsed_for_audit
                         ):
                             raise ReleaseError(
                                 "design_inv2_violation",
                                 f"{key}: held-out test scenario {field_label!r} leaks ground-truth "
                                 f"value for {leaked_gt_key!r}",
                             )
+            suite_alignment_entries.append((sanitized_doc, gt_parsed_for_audit))
+            suite_scenario_dirs[key] = scenario_dir
         _atomic_write_json(scenario_json_path, sanitized_doc)
 
         materialized_prompts.append(
@@ -4813,6 +5156,43 @@ def verify_and_package_materialized_suite(
                 "design_inv2_violation",
                 "; ".join(seed_inv2_leaks[:8]),
             )
+        # Stage A/B/C automated brief-vs-content alignment & cross-scenario uniqueness gate
+        # (P0-2 required-task coverage, P0-4 cross-scenario/cross-split GT uniqueness, P0-7
+        # sub-goal resolution, positive/negative oracle proving, answer-key leak scan).
+        suite_alignment_summary = ""
+        if suite_alignment_entries:
+            from .alignment_gate import (  # noqa: PLC0415
+                ALIGNMENT_REPORT_FILENAME,
+                audit_materialized_suite,
+            )
+
+            suite_alignment = audit_materialized_suite(suite_alignment_entries)
+            suite_alignment_summary = suite_alignment.summary
+            for sc_key, sc_report in suite_alignment.scenarios.items():
+                sc_dir = suite_scenario_dirs.get(sc_key)
+                if sc_dir is not None and sc_dir.is_dir():
+                    _atomic_write_json(
+                        sc_dir / ALIGNMENT_REPORT_FILENAME,
+                        sc_report.to_dict(),
+                    )
+            if suite_alignment.blocked:
+                failure_lines: list[str] = []
+                for sc_key in suite_alignment.blocking_scenarios:
+                    sc_rep = suite_alignment.scenarios[sc_key]
+                    failed_details = [
+                        f"{chk.id} ({chk.observed})"
+                        for chk in sc_rep.checks
+                        if chk.verdict == "FAIL" and chk.severity == "BLOCK"
+                    ]
+                    failure_lines.append(f"{sc_key}: {'; '.join(failed_details)}")
+                for s_chk in suite_alignment.suite_checks:
+                    if s_chk.verdict == "FAIL" and s_chk.severity == "BLOCK":
+                        failure_lines.append(f"{s_chk.id} ({s_chk.observed})")
+                raise ReleaseError(
+                    "design_alignment_failed",
+                    f"{suite_alignment.summary} — " + " | ".join(failure_lines[:12]),
+                )
+
         # Preserve declared train/test splits inside splits.json before seal_suite_release().
         (suite_root / SPLITS).write_bytes(dump_splits(materialized_splits))
         # Ensure deterministic structural calibration.json exists inside the sealed suite digest.
@@ -4828,6 +5208,7 @@ def verify_and_package_materialized_suite(
     return {
         "materialized_count": materialized_count,
         "splits": materialized_splits,
+        "alignment_summary": suite_alignment_summary if materialized_count > 0 else "",
     }
 
 
@@ -4965,14 +5346,57 @@ def verify_materialized_scenario_sealed(
                 if combined_leaks:
                     raise ReleaseError("suite_inv2_violation", "; ".join(combined_leaks[:8]))
 
+    try:
+        gt_doc = json.loads(gt_raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ReleaseError(
+            "suite_scenario_unproved",
+            f"{entry_key}: unreadable sealed ground truth JSON: {exc}",
+        ) from exc
+    if not isinstance(gt_doc, Mapping):
+        raise ReleaseError(
+            "suite_scenario_unproved",
+            f"{entry_key}: sealed ground truth must be a JSON object",
+        )
+
+    from .alignment_gate import audit_materialized_scenario  # noqa: PLC0415
+
+    alignment_report = audit_materialized_scenario(doc, gt_doc)
+    checks_by_id = {chk.id: chk for chk in alignment_report.checks}
+    pos_chk = checks_by_id.get("oracle.positive_control")
+    neg_chk = checks_by_id.get("oracle.negative_control")
+    solvable = bool(pos_chk is not None and pos_chk.verdict in ("PASS", "WARN"))
+    not_vacuous = bool(neg_chk is not None and neg_chk.verdict == "PASS")
+    alignment_passed = not alignment_report.blocked
+
+    if alignment_report.blocked:
+        failed_details = [
+            f"{chk.id} ({chk.observed})"
+            for chk in alignment_report.checks
+            if chk.verdict == "FAIL" and chk.severity == "BLOCK"
+        ]
+        raise ReleaseError(
+            "suite_scenario_unproved",
+            f"{entry_key}: alignment/oracle proof failed ({alignment_report.summary}): "
+            + "; ".join(failed_details),
+        )
+
+    holds = bool(solvable and not_vacuous and alignment_passed)
     return {
-        "holds": True,
+        "holds": holds,
+        "solvable": solvable,
+        "not_vacuous": not_vacuous,
+        "alignment_passed": alignment_passed,
+        "alignment_summary": alignment_report.summary,
         "gates": {
             "materialized": True,
             "media_digest": True,
             "ground_truth_digest": True,
-            "quality_passed": True,
+            "quality_passed": bool(quality.get("passed") is True),
             "inv2_isolated": True,
+            "oracle_positive_control": solvable,
+            "oracle_negative_control": not_vacuous,
+            "alignment_passed": alignment_passed,
         },
         "weak": [],
         "assumed": [],
@@ -4995,15 +5419,17 @@ def materialized_proof_entry(verified: Mapping[str, Any]) -> dict[str, Any]:
     from ..proofs import utc_stamp
 
     holds = bool(verified.get("holds"))
+    solvable = bool(verified.get("solvable", holds))
+    not_vacuous = bool(verified.get("not_vacuous", holds))
     return {
         "format": 2,
         "holds": holds,
         "proved": holds,
         "kept_as_written": False,
         "ready": True,
-        "solvable": holds,
-        "not_vacuous": holds,
-        "why": "",
+        "solvable": solvable,
+        "not_vacuous": not_vacuous,
+        "why": "" if holds else str(verified.get("alignment_summary") or "alignment/oracle proof failed"),
         "proved_at": utc_stamp(),
         "assumed": [],
         "solution_steps": 0,
