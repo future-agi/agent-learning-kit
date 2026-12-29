@@ -942,10 +942,17 @@ def _checked_against_source(
             and runtime.command
         ):
             from .bundle_author_v2 import _is_streamlit_command
-            from .runtime_repair import command_entrypoint_not_cli_problem
+            from .runtime_repair import (
+                command_entrypoint_not_cli_problem,
+                stdio_jsonrpc_or_acp_command_problem,
+            )
 
             if not _is_streamlit_command(runtime.command):
-                if cli_problem := command_entrypoint_not_cli_problem(
+                if rpc_problem := stdio_jsonrpc_or_acp_command_problem(
+                    runtime, source_root
+                ):
+                    problems.append(rpc_problem)
+                elif cli_problem := command_entrypoint_not_cli_problem(
                     runtime, source_root
                 ):
                     problems.append(cli_problem)

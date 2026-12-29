@@ -53,6 +53,9 @@ from .diagnostics import (
     UnsupportedTargetRefusal,
     normalize_portable_evidence,
 )
+from .framework_servers import acp_cli_chat_problem, explicit_acp_command_flag
+from .js_scan import is_js_test_path, scan_js_stdio_jsonrpc_or_acp
+from .scan_entry import _SCRIPT_SERVES, _SCRIPT_TEXT
 from .instrumentation_evidence import package_manifest
 from .runtime_selection import COMPOSE_FILE_NAMES
 from .session import DONE, RESULT, TOOL, Event, Stage
@@ -5497,13 +5500,424 @@ def _repo_has_alternative_chat_ingress(
     return False
 
 
+_PYTHON_ACP_PROTOCOL_SYMBOLS = frozenset(
+    {
+        "AgentSideConnection",
+        "run_agent",
+        "stdio_streams",
+        "InitializeResponse",
+        "NewSessionResponse",
+        "PromptResponse",
+    }
+)
+_PYTHON_JSONRPC_SERVER_LIBS = frozenset({"pygls", "jsonrpcserver", "pylsp_jsonrpc"})
+_JSONRPC_STANDARD_ERROR_CODES = frozenset({-32700, -32600, -32601, -32602, -32603})
+_JS_ENTRYPOINT_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"})
+_JS_DIRECT_LAUNCHERS = frozenset({"node", "nodejs", "tsx", "ts-node", "bun"})
+
+
+def _const_int(node: ast.AST) -> int | None:
+    if (
+        isinstance(node, ast.Constant)
+        and not isinstance(node.value, bool)
+        and isinstance(node.value, int)
+    ):
+        return node.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and not isinstance(node.operand.value, bool)
+        and isinstance(node.operand.value, int)
+    ):
+        return -node.operand.value
+    return None
+
+
+def _dict_literal_const_pairs(node: ast.Dict) -> dict[str, ast.AST]:
+    pairs: dict[str, ast.AST] = {}
+    for key, value in zip(node.keys, node.values):
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            pairs[key.value] = value
+    return pairs
+
+
+def _is_python_stdio_jsonrpc_or_acp_module(path: Path) -> str | None:
+    """Return a label when a Python command entrypoint implements an ACP or stdio JSON-RPC 2.0 server."""
+    try:
+        if path.stat().st_size > 1_000_000:
+            return None
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+    acp_module_aliases: set[str] = set()
+    has_jsonrpc_server_lib = False
+    reads_stdin = False
+    has_stdio_io_hint = False
+    has_mcp_server_import = False
+    has_mcp_method_literal = False
+    has_acp_method_literal = False
+    has_jsonrpc_error_dict = False
+    has_jsonrpc_result_dict = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                top = name.split(".", 1)[0]
+                if (
+                    name == "mcp.server"
+                    or name.startswith("mcp.server.")
+                    or top == "fastmcp"
+                ):
+                    has_mcp_server_import = True
+                elif top == "agent_client_protocol":
+                    return "ACP server"
+                elif name in {"acp.stdio", "acp.schema"} or name.startswith(
+                    ("acp.stdio.", "acp.schema.")
+                ):
+                    return "ACP server"
+                elif name == "acp":
+                    acp_module_aliases.add(alias.asname or "acp")
+                elif top in _PYTHON_JSONRPC_SERVER_LIBS:
+                    has_jsonrpc_server_lib = True
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            top = mod.split(".", 1)[0]
+            if mod == "mcp.server" or mod.startswith("mcp.server.") or top == "fastmcp":
+                has_mcp_server_import = True
+            elif top == "agent_client_protocol":
+                return "ACP server"
+            elif mod in {"acp.stdio", "acp.schema"} or mod.startswith(
+                ("acp.stdio.", "acp.schema.")
+            ):
+                return "ACP server"
+            elif mod == "acp" and any(
+                alias.name in _PYTHON_ACP_PROTOCOL_SYMBOLS for alias in node.names
+            ):
+                return "ACP server"
+            elif top in _PYTHON_JSONRPC_SERVER_LIBS:
+                has_jsonrpc_server_lib = True
+            elif mod == "sys" and any(alias.name == "stdin" for alias in node.names):
+                reads_stdin = True
+                has_stdio_io_hint = True
+        elif isinstance(node, ast.Attribute):
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id in acp_module_aliases
+                and node.attr in _PYTHON_ACP_PROTOCOL_SYMBOLS
+            ):
+                return "ACP server"
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+                and node.attr == "stdin"
+            ):
+                reads_stdin = True
+                has_stdio_io_hint = True
+            if node.attr in {"start_io", "stdio", "stdio_server"}:
+                has_stdio_io_hint = True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in {"tools/list", "tools/call"}:
+                has_mcp_method_literal = True
+            elif node.value in {"session/new", "session/prompt"}:
+                has_acp_method_literal = True
+        elif isinstance(node, ast.Dict):
+            pairs = _dict_literal_const_pairs(node)
+            version = pairs.get("jsonrpc")
+            if isinstance(version, ast.Constant) and version.value == "2.0":
+                err_node = pairs.get("error")
+                if isinstance(err_node, ast.Dict):
+                    err_pairs = _dict_literal_const_pairs(err_node)
+                    code_node = err_pairs.get("code")
+                    if (
+                        code_node is not None
+                        and _const_int(code_node) in _JSONRPC_STANDARD_ERROR_CODES
+                    ):
+                        has_jsonrpc_error_dict = True
+                if "result" in pairs:
+                    has_jsonrpc_result_dict = True
+
+    if has_mcp_server_import:
+        return None
+    if has_jsonrpc_server_lib and has_stdio_io_hint:
+        return "stdio JSON-RPC server"
+    if reads_stdin and not has_mcp_method_literal:
+        if has_jsonrpc_error_dict or (
+            has_jsonrpc_result_dict and has_acp_method_literal
+        ):
+            return "stdio JSON-RPC 2.0 server"
+    return None
+
+
+def _is_stdio_jsonrpc_or_acp_file(path: Path) -> str | None:
+    if path.suffix == ".py":
+        return _is_python_stdio_jsonrpc_or_acp_module(path)
+    if path.suffix in _JS_ENTRYPOINT_SUFFIXES:
+        try:
+            if path.stat().st_size > 1_000_000:
+                return None
+            return scan_js_stdio_jsonrpc_or_acp(path.read_bytes())
+        except OSError:
+            return None
+    return None
+
+
+def _resolve_js_file_operand(
+    tokens: Sequence[str], workdir: Path, agent_root: Path, root: Path
+) -> Path | None:
+    if not tokens:
+        return None
+    index = 0
+    head = Path(tokens[0]).name.casefold()
+    if head in {"npx", "bunx"}:
+        index = 1
+        while index < len(tokens) and tokens[index].startswith("-"):
+            index += 1
+        if (
+            index < len(tokens)
+            and Path(tokens[index]).name.casefold() in _JS_DIRECT_LAUNCHERS
+        ):
+            index += 1
+    elif head in {"pnpm", "yarn"} and len(tokens) >= 2 and tokens[1] in {"exec", "dlx"}:
+        index = 2
+        while index < len(tokens) and tokens[index].startswith("-"):
+            index += 1
+        if (
+            index < len(tokens)
+            and Path(tokens[index]).name.casefold() in _JS_DIRECT_LAUNCHERS
+        ):
+            index += 1
+    elif head in _JS_DIRECT_LAUNCHERS:
+        index = 1
+    else:
+        return None
+    after_double_dash = False
+    while index < len(tokens):
+        tok = tokens[index]
+        if not after_double_dash and tok == "--":
+            after_double_dash = True
+            index += 1
+            continue
+        if not after_double_dash and tok.startswith("-"):
+            index += (
+                2
+                if tok in {"-r", "--require", "--import", "--loader", "--tsconfig"}
+                else 1
+            )
+            continue
+        candidate = (workdir / tok).resolve()
+        if (
+            candidate.is_relative_to(agent_root)
+            and candidate.is_relative_to(root)
+            and candidate.is_file()
+            and candidate.suffix in _JS_ENTRYPOINT_SUFFIXES
+            and not secret_text(candidate.relative_to(root).as_posix())
+        ):
+            return candidate
+        return None
+    return None
+
+
+def _resolve_js_command_entrypoint(
+    root: Path, agent_root: Path, runtime: Runtime
+) -> tuple[Path | None, str | None]:
+    from .bundle_author_v2 import _node_script_launch_name
+
+    workdir = (root / runtime.workdir).resolve() if runtime.workdir else root
+    if not workdir.is_relative_to(root) or not workdir.is_dir():
+        return None, None
+    command = _strip_runner_prefix(list(runtime.command))
+    if not command:
+        return None, None
+    script_name = _node_script_launch_name(command)
+    if script_name:
+        pkg_path = (workdir / "package.json").resolve()
+        if (
+            pkg_path.is_relative_to(agent_root)
+            and pkg_path.is_file()
+            and pkg_path.stat().st_size <= 256_000
+        ):
+            try:
+                manifest = json.loads(pkg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                manifest = {}
+            scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
+            raw_script = scripts.get(script_name) if isinstance(scripts, dict) else None
+            if isinstance(raw_script, str) and raw_script.strip():
+                try:
+                    script_tokens = shlex.split(raw_script)
+                except ValueError:
+                    script_tokens = []
+                if flag := explicit_acp_command_flag(script_tokens):
+                    return pkg_path, flag
+                return (
+                    _resolve_js_file_operand(script_tokens, workdir, agent_root, root),
+                    None,
+                )
+        return None, None
+    return _resolve_js_file_operand(command, workdir, agent_root, root), None
+
+
+def _detect_stdio_jsonrpc_or_acp(
+    root: Path, agent_root: Path, runtime: Runtime
+) -> tuple[Path | None, str] | None:
+    if flag := explicit_acp_command_flag(runtime.command):
+        return None, f"ACP server ({flag})"
+    if (
+        runtime.interface is not None
+        and runtime.interface.command_input is not None
+        and runtime.interface.command_input.mode
+        in {CommandInputMode.ARGV, CommandInputMode.TEMP_FILE}
+    ):
+        return None
+    py_entry = _resolve_python_command_entrypoint(root, runtime)
+    if (
+        py_entry is not None
+        and py_entry.is_relative_to(agent_root)
+        and not secret_text(py_entry.relative_to(root).as_posix())
+    ):
+        if label := _is_python_stdio_jsonrpc_or_acp_module(py_entry):
+            return py_entry, label
+    js_entry, script_flag = _resolve_js_command_entrypoint(root, agent_root, runtime)
+    if script_flag is not None:
+        return js_entry, f"ACP server ({script_flag})"
+    if js_entry is not None:
+        if label := _is_stdio_jsonrpc_or_acp_file(js_entry):
+            return js_entry, label
+    return None
+
+
+def stdio_jsonrpc_or_acp_command_problem(
+    runtime: Runtime, source_root: Path | None = None
+) -> str | None:
+    """Return an ``unsupported-chat-interface`` diagnostic when a ``kind='command'`` runtime
+    launches a stdio JSON-RPC 2.0 or ACP server."""
+    if (
+        runtime.interface is None
+        or runtime.interface.kind != "command"
+        or not runtime.command
+    ):
+        return None
+    if problem := acp_cli_chat_problem(runtime.command):
+        return problem
+    if source_root is None:
+        return None
+    root = source_root.resolve()
+    agent_root, _ = _chat_ingress_scope(root, runtime)
+    if not agent_root.is_relative_to(root) or not agent_root.is_dir():
+        return None
+    found = _detect_stdio_jsonrpc_or_acp(root, agent_root, runtime)
+    if found is None:
+        return None
+    entry_path, label = found
+    where = (
+        entry_path.relative_to(root).as_posix()
+        if entry_path is not None and entry_path.is_relative_to(root)
+        else "runtime.command"
+    )
+    return (
+        f"unsupported-chat-interface: {where} is a {label}, which is not supported "
+        "generated chat ingress. Use a supported http, callable, mcp, or noninteractive "
+        "command ingress instead."
+    )
+
+
+def _js_repo_has_alternative_chat_ingress(
+    root: Path, agent_root: Path, callable_folder: Path, entrypoint_path: Path
+) -> bool:
+    from .bundle_author_v2 import (
+        BundleAuthorError,
+        _discover_callback_entrypoint,
+        _langgraph_entrypoint,
+    )
+
+    def has_contained_file(folder: Path, filename: str) -> bool:
+        resolved = (folder / filename).resolve()
+        return resolved.is_relative_to(agent_root) and resolved.is_file()
+
+    for scope_folder in dict.fromkeys((callable_folder, agent_root)):
+        if has_contained_file(scope_folder, "langgraph.json"):
+            return True
+        if any(has_contained_file(scope_folder, name) for name in COMPOSE_FILE_NAMES):
+            return True
+    try:
+        if _discover_callback_entrypoint(callable_folder) is not None:
+            return True
+    except BundleAuthorError:
+        return True
+    try:
+        if _langgraph_entrypoint(callable_folder) is not None:
+            return True
+    except BundleAuthorError:
+        return True
+
+    for directory, subdirectories, filenames in os.walk(agent_root):
+        subdirectories[:] = sorted(
+            name
+            for name in subdirectories
+            if name not in _REPL_SKIPPED_DIRS
+            and not name.startswith(".")
+            and not (Path(directory) / name).is_symlink()
+        )
+        for filename in sorted(filenames):
+            candidate = (Path(directory) / filename).resolve()
+            if (
+                candidate.suffix not in _JS_ENTRYPOINT_SUFFIXES
+                or not candidate.is_relative_to(agent_root)
+                or not candidate.is_relative_to(root)
+            ):
+                continue
+            rel = candidate.relative_to(root).as_posix()
+            if is_js_test_path(rel) or secret_text(rel):
+                continue
+            try:
+                if not candidate.is_file() or candidate.stat().st_size > 1_000_000:
+                    continue
+                text = candidate.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _SCRIPT_SERVES.search(_SCRIPT_TEXT.sub("", text)):
+                return True
+    pkg_path = (agent_root / "package.json").resolve()
+    if (
+        pkg_path.is_relative_to(agent_root)
+        and pkg_path.is_file()
+        and pkg_path.stat().st_size <= 256_000
+    ):
+        try:
+            manifest = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
+        if isinstance(scripts, dict):
+            for raw_script in scripts.values():
+                if not isinstance(raw_script, str) or not raw_script.strip():
+                    continue
+                try:
+                    tokens = shlex.split(raw_script)
+                except ValueError:
+                    continue
+                if explicit_acp_command_flag(tokens):
+                    continue
+                other = _resolve_js_file_operand(tokens, agent_root, agent_root, root)
+                if (
+                    other is not None
+                    and other != entrypoint_path
+                    and _is_stdio_jsonrpc_or_acp_file(other) is None
+                ):
+                    return True
+    return False
+
+
 def detect_unsupported_chat_ingress(
     source_root: Path,
     contract: AgentContract,
     *,
     skip_stdin_text: bool = True,
 ) -> UnsupportedChatIngressRefusal | None:
-    """Detect when a chat command entrypoint is strictly an interactive console REPL."""
+    """Detect when a chat command entrypoint is an interactive REPL or stdio JSON-RPC/ACP server."""
     runtime = contract.runtime
     if (
         contract.modality != "chat"
@@ -5513,6 +5927,37 @@ def detect_unsupported_chat_ingress(
         or not runtime.command
     ):
         return None
+    root = source_root.resolve()
+    agent_root, callable_folder = _chat_ingress_scope(root, runtime)
+    if not agent_root.is_relative_to(root) or not agent_root.is_dir():
+        return None
+
+    from .bundle_author_v2 import _is_streamlit_command
+
+    if not _is_streamlit_command(runtime.command):
+        rpc_found = _detect_stdio_jsonrpc_or_acp(root, agent_root, runtime)
+        if rpc_found is not None:
+            rpc_entry, label = rpc_found
+            if rpc_entry is not None and rpc_entry.is_relative_to(root):
+                has_alt = (
+                    _repo_has_alternative_chat_ingress(
+                        root, agent_root, callable_folder, rpc_entry
+                    )
+                    if rpc_entry.suffix == ".py"
+                    else _js_repo_has_alternative_chat_ingress(
+                        root, agent_root, callable_folder, rpc_entry
+                    )
+                )
+                if not has_alt:
+                    relative_path = rpc_entry.relative_to(root).as_posix()
+                    return UnsupportedChatIngressRefusal(
+                        evidence_paths=(relative_path,),
+                        reason=(
+                            f"{label} detected in {relative_path} with no supported HTTP, "
+                            "callable, MCP, LangGraph, or noninteractive CLI chat ingress."
+                        ),
+                    )
+
     skipped_modes = {CommandInputMode.ARGV, CommandInputMode.TEMP_FILE}
     if skip_stdin_text:
         skipped_modes.add(CommandInputMode.STDIN_TEXT)
@@ -5520,10 +5965,6 @@ def detect_unsupported_chat_ingress(
         runtime.interface.command_input is not None
         and runtime.interface.command_input.mode in skipped_modes
     ):
-        return None
-    root = source_root.resolve()
-    agent_root, callable_folder = _chat_ingress_scope(root, runtime)
-    if not agent_root.is_relative_to(root) or not agent_root.is_dir():
         return None
     entrypoint_path = _resolve_python_command_entrypoint(root, runtime)
     if (
@@ -5570,18 +6011,25 @@ def validate_unsupported_chat_ingress_refusal(
         raise ValueError("runtime_repair_subfolder_not_found")
     if any(not evidence_file.is_relative_to(agent_root) for evidence_file in evidence_files):
         raise ValueError("runtime_repair_evidence_escapes_subfolder")
-    repl_files = [
+    unsupported_files = [
         evidence_file
         for evidence_file in evidence_files
         if _is_interactive_repl_module(evidence_file)
+        or _is_stdio_jsonrpc_or_acp_file(evidence_file) is not None
     ]
-    if not repl_files:
+    if not unsupported_files:
         raise ValueError("runtime_repair_repl_evidence_required")
     if any(
-        _repo_has_alternative_chat_ingress(
-            root, agent_root, callable_folder, repl_file
+        (
+            _repo_has_alternative_chat_ingress(
+                root, agent_root, callable_folder, unsupported_file
+            )
+            if unsupported_file.suffix == ".py"
+            else _js_repo_has_alternative_chat_ingress(
+                root, agent_root, callable_folder, unsupported_file
+            )
         )
-        for repl_file in repl_files
+        for unsupported_file in unsupported_files
     ):
         raise ValueError("runtime_repair_supported_chat_ingress_exists")
     return refusal

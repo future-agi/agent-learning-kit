@@ -3457,6 +3457,161 @@ def scan_js_instrumentation_imports(
     return tuple(found)
 
 
+_JS_ACP_PACKAGES = frozenset(
+    {"@agentclientprotocol/sdk", "@zed-industries/agent-client-protocol"}
+)
+
+
+def _object_literal_prop_open_brace(
+    tokens: list[tuple[str, str, int]],
+    start: int,
+    end: int,
+    wanted: str,
+    matches: dict[int, int],
+) -> int | None:
+    """Index of ``{`` for a top-level ``wanted: { ... }`` property in object literal ``[start, end)``."""
+    if start >= end or tokens[start][:2] != ("OP", "{"):
+        return None
+    limit = _clamp_unmatched(start, end, matches)
+    j = start + 1
+    while j < limit:
+        kind, val, _ = tokens[j]
+        if kind == "OP":
+            if val in ("(", "[", "{", "${"):
+                close_idx = matches.get(j)
+                if close_idx is not None and close_idx < limit:
+                    j = close_idx + 1
+                    continue
+                break
+            if val == "}":
+                break
+        elif kind in ("ID", "STR") and val == wanted:
+            if (
+                j + 2 < limit
+                and tokens[j + 1][:2] == ("OP", ":")
+                and tokens[j + 2][:2] == ("OP", "{")
+            ):
+                return j + 2
+        j += 1
+    return None
+
+
+def _object_literal_is_jsonrpc_error(
+    tokens: list[tuple[str, str, int]],
+    start: int,
+    end: int,
+    matches: dict[int, int],
+) -> bool:
+    """Whether object literal ``[start, end)`` has JSON-RPC error fields (negative ``code`` and ``message``)."""
+    if start >= end or tokens[start][:2] != ("OP", "{"):
+        return False
+    limit = _clamp_unmatched(start, end, matches)
+    has_neg_code = False
+    has_message = False
+    j = start + 1
+    while j < limit:
+        kind, val, _ = tokens[j]
+        if kind == "OP":
+            if val in ("(", "[", "{", "${"):
+                close_idx = matches.get(j)
+                if close_idx is not None and close_idx < limit:
+                    j = close_idx + 1
+                    continue
+                break
+            if val == "}":
+                break
+        elif kind in ("ID", "STR") and val == "code":
+            if (
+                j + 3 < limit
+                and tokens[j + 1][:2] == ("OP", ":")
+                and tokens[j + 2][:2] == ("OP", "-")
+                and tokens[j + 3][0] == "NUM"
+            ):
+                has_neg_code = True
+        elif kind in ("ID", "STR") and val == "message":
+            if j + 1 < limit and tokens[j + 1][:2] in (("OP", ":"), ("OP", ","), ("OP", "}")):
+                has_message = True
+        j += 1
+    return has_neg_code and has_message
+
+
+def scan_js_stdio_jsonrpc_or_acp(
+    data: bytes, work: Any | None = None
+) -> str | None:
+    """Return a label when JS/TS bytes implement an ACP or stdio JSON-RPC 2.0 server."""
+    if (
+        b"agentclientprotocol" not in data
+        and b"agent-client-protocol" not in data
+        and b"jsonrpc" not in data
+    ):
+        return None
+    text = data.decode("utf-8", errors="replace")
+    tokens = _tokenize_js(text, work=work)
+    if not tokens:
+        return None
+    matches = _match_brackets(tokens, work=work)
+    named_aliases, namespace_aliases, default_aliases, package_imports, _ = (
+        _collect_imports(tokens, matches, work=work)
+    )
+    imported_roots = {_npm_package_root(spec) for spec, _ in package_imports}
+    # MCP stdio servers are supported via interface.kind="mcp".
+    if "@modelcontextprotocol/sdk" in imported_roots:
+        return None
+    if imported_roots & _JS_ACP_PACKAGES:
+        acp_named = {
+            prop
+            for spec, prop in named_aliases.values()
+            if _npm_package_root(spec) in _JS_ACP_PACKAGES
+        }
+        has_ns_or_default = any(
+            _npm_package_root(spec) in _JS_ACP_PACKAGES
+            for spec in (*namespace_aliases.values(), *default_aliases.values())
+        )
+        # Skip files that only import ClientSideConnection (ACP client, not server).
+        if has_ns_or_default or not acp_named or (acp_named - {"ClientSideConnection"}):
+            return "ACP server"
+    has_process_stdin = any(
+        tokens[i][:2] == ("ID", "process")
+        and tokens[i + 1][:2] == ("OP", ".")
+        and tokens[i + 2][:2] == ("ID", "stdin")
+        for i in range(len(tokens) - 2)
+    )
+    if not has_process_stdin:
+        return None
+    # Hand-written MCP servers dispatch tools/list or tools/call; do not confuse with ACP.
+    if any(
+        kind == "STR" and val in ("tools/list", "tools/call")
+        for kind, val, _ in tokens
+    ):
+        return None
+    for idx in range(len(tokens)):
+        if tokens[idx][:2] != ("OP", "{"):
+            continue
+        close_idx = matches.get(idx)
+        if close_idx is None:
+            continue
+        if (
+            _object_literal_str_prop(
+                tokens, idx, close_idx + 1, "jsonrpc", matches, work=work
+            )
+            != "2.0"
+        ):
+            continue
+        err_open = _object_literal_prop_open_brace(
+            tokens, idx, close_idx + 1, "error", matches
+        )
+        if err_open is not None:
+            err_close = matches.get(err_open)
+            if err_close is not None and _object_literal_is_jsonrpc_error(
+                tokens,
+                err_open,
+                err_close + 1,
+                matches,
+            ):
+                return "stdio JSON-RPC 2.0 server"
+    return None
+
+
 _START_SCRIPT_TARGET_RE = re.compile(
     r"(?:^|\s)(?:\./)?([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.(?:[cm]?[jt]sx?))(?:\s|$)"
 )

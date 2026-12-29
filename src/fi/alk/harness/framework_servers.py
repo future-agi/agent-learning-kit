@@ -13,7 +13,7 @@ import json
 import os
 import re
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from .contract import Runtime
@@ -31,6 +31,38 @@ _ADK_NON_CHAT_SUBCOMMANDS = frozenset({"run", "eval"})
 _ADK_CLI_SUBCOMMANDS = _ADK_SERVER_SUBCOMMANDS | _ADK_NON_CHAT_SUBCOMMANDS
 _PYTHON_VALUE_OPTIONS = frozenset({"-W", "-X", "-Q", "--check-hash-based-pycs"})
 _ADK_EVIDENCE_RE = re.compile(r"(?<![\w-])google[-.]adk(?![\w-])")
+_EXPLICIT_ACP_FLAGS = frozenset({"--acp", "--experimental-acp"})
+_PROMPT_VALUE_FLAGS = frozenset({"-p", "--prompt", "-m", "--message"})
+
+
+def explicit_acp_command_flag(command: Sequence[str]) -> str | None:
+    """Return an explicit ACP protocol CLI flag (``--acp`` / ``--experimental-acp``) in ``command``."""
+    tokens = [str(item).strip() for item in command if str(item).strip()]
+    if len(tokens) < 2:
+        return None
+    skip_next = False
+    for token in tokens[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in _PROMPT_VALUE_FLAGS:
+            skip_next = True
+            continue
+        if token in _EXPLICIT_ACP_FLAGS:
+            return token
+    return None
+
+
+def acp_cli_chat_problem(command: Sequence[str]) -> str | None:
+    """Return an ``unsupported-chat-interface`` diagnostic when ``command`` explicitly launches ACP."""
+    flag = explicit_acp_command_flag(command)
+    if flag is None:
+        return None
+    return (
+        f"unsupported-chat-interface: command passes {flag} (ACP stdio server), "
+        "which is not supported generated chat ingress. Use a supported http, callable, "
+        "mcp, or noninteractive command ingress instead."
+    )
 
 
 def _adk_subcommand(command: list[str]) -> tuple[str, list[str]] | None:
