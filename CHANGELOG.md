@@ -11,21 +11,24 @@ All notable release changes for Agent Learning Kit are tracked here.
   `fi.alk.harness.node_native_addons`, `fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.compose_discovery`, `fi.alk.harness.source_schema.live`,
   `fi.alk.harness.generated_runtime`):
-  - Callback adapter regressions and Hayhooks dispatch: bind `user_prompt` only when no primary payload,
-    message, or prompt parameter is present so callables such as `def f(request, user_prompt=None)` keep
-    receiving their primary argument; keep Pydantic AI `Agent` subclasses that override `run` or `run_sync`
-    with custom signatures or plain `str`/`dict` results on the plain callback path while keeping framework
-    `Agent` runs wrapped; prefer overridden `run_chat_completion`/`run_chat_completion_async` ahead of
-    `run_api`/`run_api_async` on Hayhooks wrappers and pick the highest-priority fillable run method
-    (falling back to plain `run` when overridden Hayhooks methods require unfillable parameters).
+  - Callback adapter regressions and Hayhooks dispatch: bind `user_prompt` when required or defaulted to
+    `None` (and no primary prompt or other unbound required parameter is present), so callables such as
+    `def f(request, user_prompt=None)` keep receiving their primary argument while `def f(user_prompt=None,
+    history=None)` and `def f(state=None, user_prompt=None)` still receive the utterance; unify
+    `_can_fill_with_introspection` and `_call_with_introspection` behind a shared planner; keep Pydantic AI
+    `Agent` subclasses that override `run` or `run_sync` with custom signatures or plain `str`/`dict` results
+    on the plain callback path while keeping framework `Agent` runs wrapped; prefer overridden
+    `run_chat_completion`/`run_chat_completion_async` ahead of `run_api`/`run_api_async` on Hayhooks wrappers
+    and pick the highest-priority fillable run method lazily (falling back to plain `run` when overridden
+    Hayhooks methods require unfillable parameters).
   - MCP, stdio, world, and Node hook follow-ups: match JSON-RPC ids in `_extract_mcp_jsonrpc_response` when
     `request_id` is known (preferring exact id matches, then string/int equivalents, then null/missing-id
-    responses and `"server-error"` error replies, without borrowing another call's non-null id); send empty
-    input (EOF) rather than a blank line for empty `stdin_text` utterances while keeping non-empty utterances
-    newline-terminated; emit a one-line build note when a `filesystem` store with a variable `configured_by`
-    drops non-empty `base_environment` records; move duplicated Node hook program checks into a frozen shared
-    `node_hook_programs.cjs` module with private program sets; raise structured `JsonRpcErrorEnvelopeError`
-    with `.code` for JSON-RPC 2.0 error envelopes.
+    responses and `"server-error"` error replies, then unmatched error-only replies, without borrowing
+    another call's non-null result); send empty input (EOF) rather than a blank line for empty `stdin_text`
+    utterances while keeping non-empty utterances newline-terminated; emit a one-line build note when a
+    `filesystem` store with a variable `configured_by` drops non-empty `base_environment` records; move
+    duplicated Node hook program checks into a frozen shared `node_hook_programs.cjs` module with private
+    program sets; raise structured `JsonRpcErrorEnvelopeError` with `.code` for JSON-RPC 2.0 error envelopes.
   - Node authoring, Dockerfile, Compose discovery, and Python admissibility follow-ups: restore
     `callable-entrypoint-missing` advice on mixed Python and Node repositories with setup enabled and raise
     `NODE_CALLABLE_REFUSAL` in `bundle_author_v2`; move lockfile package presence scanning into
