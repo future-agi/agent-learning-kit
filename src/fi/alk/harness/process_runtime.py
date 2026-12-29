@@ -4625,6 +4625,39 @@ def expand_surface_placeholders(
     return expanded_env, expanded_command
 
 
+def _format_os_error(exc: OSError, *, step: str) -> str:
+    """Format an ``OSError`` with step, error class, symbolic errno, and strerror without host paths."""
+    err_name = type(exc).__name__
+    err_code = errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno is not None else ""
+    reason = (exc.strerror or "").strip() if isinstance(exc.strerror, str) else ""
+    if not reason and isinstance(exc.errno, int):
+        try:
+            reason = os.strerror(exc.errno).strip()
+        except (ValueError, OverflowError):
+            reason = ""
+    if not reason and exc.filename is None and exc.filename2 is None:
+        reason = str(exc).strip()
+    reason = reason[:200] or err_name
+    code_part = f"[{err_code}]" if err_code else ""
+    return f"step={step}, {err_name}{code_part}: {reason}"
+
+
+def _spawn_infrastructure_diagnostic(
+    process_name: str,
+    message: str,
+    *,
+    secret_values: Mapping[str, str],
+) -> HarnessDiagnostic:
+    return HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="process_runtime",
+        code="runtime_spawn_infrastructure_failed",
+        message=message,
+        location=DiagnosticLocation(process=process_name),
+        secret_values=secret_values.values(),
+    )
+
+
 def spawn_source_process(
     process: SourceProcess,
     *,
@@ -4645,6 +4678,7 @@ def spawn_source_process(
     egress_environment: dict[str, str] | None = None,
     site_key: str | None = None,
     runtime_validation: bool = False,
+    validation_lane: bool = False,
     build_inputs: Mapping[str, str] | None = None,
     declared_tool_args: Mapping[str, Sequence[str]] | None = None,
 ) -> SpawnedWorldProcess:
@@ -4666,7 +4700,14 @@ def spawn_source_process(
 
     `declared_tool_args` is the contract's argument names per tool; the world's door and the tool trace read a
     handler that takes all its arguments as one dict by them.
+
+    `runtime_validation` enables validation-only stdio stubbing and empty world-MCP addresses
+    (set only for the control service). `validation_lane` records that this spawn belongs to the
+    authoring runtime-validation lane for any process (including non-control processes) so
+    validation-lane `ENOSPC` stays repairable while real runs keep `ENOSPC` as retryable
+    infrastructure.
     """
+    is_validation_lane = validation_lane or runtime_validation
     customer_code_environment = dict(customer_code_environment or {})
     resolved_user = _resolve_process_user(
         process.user,
@@ -4938,37 +4979,76 @@ def spawn_source_process(
     )
     if private_tree:
         runtime_dir = world_dir / "runtime"
+        step = "check_runtime_dir"
         try:
             # Stop/reap precedes every spawn/reset. Never reuse another world's
             # writable tree or hard-link files back to the shared build.
             if runtime_dir.is_symlink():
                 raise OSError("runtime directory must not be a symlink")
+            step = "rmtree_runtime_dir"
             if runtime_dir.exists():
                 shutil.rmtree(runtime_dir)
             # The declared user owns build_dir and may swap an entry for a link mid-copy, so the
             # copy goes by descriptor and never follows one. Copies come out writable.
+            step = "copy_tree"
             user_files.copy_tree(
                 build_dir, runtime_dir, ignore=_IGNORED_GENERATED_SOURCE_DIRECTORIES
             )
             from .runtime_files import relocate_runtime_files
 
+            step = "relocate_runtime_files"
             relocate_runtime_files(build_dir, runtime_dir)
             if resolved_user is not None:
+                step = "own_tree"
                 user_files.own_tree(
                     runtime_dir,
                     uid=resolved_user.pw_uid,
                     gid=resolved_user.pw_gid,
                     chown=chown,
                 )
+            step = "link_shared_build_outputs"
             _link_shared_build_outputs(build_dir, runtime_dir)
         except OSError as exc:
             if not runtime_dir.is_symlink():
                 shutil.rmtree(runtime_dir, ignore_errors=True)
+            detail = _format_os_error(exc, step=step)
+            logger.warning(
+                "spawn_source_process failed to isolate runtime files (%s): %s",
+                process.name,
+                detail,
+                exc_info=True,
+            )
+            if is_validation_lane and (
+                exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc))
+            ):
+                raise ProcessRuntimeError(
+                    "spawn",
+                    "spawn_failed",
+                    f"could not isolate runtime files: platform disk space limit (ENOSPC): {detail}",
+                    process=process.name,
+                    domain=FailureDomain.ENVIRONMENT,
+                ) from exc
+            message = f"could not isolate runtime files ({detail})"
+            if step == "copy_tree" and user_files.is_non_regular_file_error(exc):
+                raise ProcessRuntimeError(
+                    "spawn",
+                    "spawn_failed",
+                    message,
+                    process=process.name,
+                ) from exc
             raise ProcessRuntimeError(
                 "spawn",
                 "spawn_failed",
-                "could not isolate runtime files",
+                message,
                 process=process.name,
+                domain=FailureDomain.INFRASTRUCTURE,
+                diagnostics=(
+                    _spawn_infrastructure_diagnostic(
+                        process.name,
+                        message,
+                        secret_values=secret_values,
+                    ),
+                ),
             ) from exc
     stubbed_stdio_mcp = False
     if stdio_plan:
@@ -4989,9 +5069,11 @@ def spawn_source_process(
         stubbed_stdio_mcp = validation and not world_url and stubbed_without_world
     from .runtime_files import prepare_runtime_environment
 
+    cache_step = "prepare_runtime_environment"
     try:
         runtime_environment = prepare_runtime_environment(runtime_dir)
         if resolved_user is not None and private_tree:
+            cache_step = "own_runtime_caches"
             user_files.own_tree(
                 runtime_dir / ".alk-runtime",
                 uid=resolved_user.pw_uid,
@@ -4999,11 +5081,37 @@ def spawn_source_process(
                 chown=chown,
             )
     except OSError as exc:
+        detail = _format_os_error(exc, step=cache_step)
+        logger.warning(
+            "spawn_source_process failed to prepare runtime caches (%s): %s",
+            process.name,
+            detail,
+            exc_info=True,
+        )
+        if is_validation_lane and (
+            exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc))
+        ):
+            raise ProcessRuntimeError(
+                "spawn",
+                "spawn_failed",
+                f"could not prepare runtime caches: platform disk space limit (ENOSPC): {detail}",
+                process=process.name,
+                domain=FailureDomain.ENVIRONMENT,
+            ) from exc
+        message = f"could not prepare runtime caches ({detail})"
         raise ProcessRuntimeError(
             "spawn",
             "spawn_failed",
-            "could not prepare runtime caches",
+            message,
             process=process.name,
+            domain=FailureDomain.INFRASTRUCTURE,
+            diagnostics=(
+                _spawn_infrastructure_diagnostic(
+                    process.name,
+                    message,
+                    secret_values=secret_values,
+                ),
+            ),
         ) from exc
     from .runtime_files import materialize_config_resources
 
@@ -8085,6 +8193,7 @@ def spawn_world(
                         context.runtime_validation
                         and name == manifest.runtime.control_service
                     ),
+                    validation_lane=context.runtime_validation,
                     build_inputs=context.build_inputs or None,
                     declared_tool_args=_declared_tool_args(context.bundle_dir)
                     if _TOOL_BINDINGS & effective_process.environment.keys()

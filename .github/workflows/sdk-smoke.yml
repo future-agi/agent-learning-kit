@@ -624,6 +624,7 @@ jobs:
               tests/test_retell_evidence.py \
               tests/test_retell_webcall_bridge.py \
               tests/harness/test_process_runtime.py \
+              tests/harness/test_spawn_isolation_infra.py \
               tests/harness/test_compile_postgres.py \
               tests/harness/test_compile_sqlite.py \
               tests/harness/test_compile_self_referencing_fk.py \
@@ -691,6 +692,7 @@ jobs:
               tests/harness/test_contract_tools_subfolder.py \
               tests/harness/test_native_workspace.py \
               tests/harness/test_node_single_package_compile.py \
+              tests/harness/test_node_langgraph_callable.py \
               tests/harness/test_secret_paths.py \
               tests/harness/test_secret_cleaning_files.py \
               tests/harness/test_contract_tool_seams.py \
@@ -716,6 +718,7 @@ jobs:
               tests/harness/test_reading_guidance.py \
               tests/harness/test_reading_replay.py \
               tests/harness/test_chat_readiness.py \
+              tests/harness/test_subprocess_jsonrpc_rejection.py \
               tests/harness/test_python_tool_trace_bootstrap.py \
               tests/harness/test_workflow_intent.py \
               tests/harness/test_simulation_mark_bootstrap.py \
@@ -750,6 +753,7 @@ jobs:
               tests/harness/test_livekit_claude_reference.py \
               tests/harness/test_python_source_codecs.py \
               tests/harness/test_executor_completed_counts.py \
+              tests/harness/test_empty_world_deadlock.py \
               tests/harness/test_deep_agents_reference.py \
               tests/harness/test_langgraph_http_adapter.py \
               tests/harness/test_langgraph_reference.py \

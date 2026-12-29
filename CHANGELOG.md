@@ -17,6 +17,15 @@ All notable release changes for Agent Learning Kit are tracked here.
   cut-off warnings are said once per run for each kind, not once per batch; `alk_truncated` still marks every
   batch's rows. On a Postgres world, `records()` reads the one table asked for, so serving the clock line no
   longer reads every table at each episode open (`fi.alk.harness.world.stores.postgres`).
+- A Node agent's simulation traces reach the simulation project (`fi.alk.harness.simulation_mark_node`,
+  `fi.alk.harness.simulation_mark_bootstrap`, TH-16369). The Node trace hook also covers the undici `Agent`, which
+  `@traceai/fi-core` 1.4.2 sends through, and undici's own `fetch`. A Node process that the command adapter starts
+  now gets the ingest key when it loads that hook, also through a tool of the project's own, such as
+  `tsx agent.ts` or `cross-env X=1 tsx agent.ts`. The hook takes the key out of the environment before the agent's
+  own code runs, and hands it on only to Node processes and workers that load the hook too, so an agent started by
+  a tool that opens a shell, such as `concurrently`, does not get it; when loaded without a key pair, the hook
+  drops the customer's Future AGI headers on the collector's two trace routes so those exports are refused instead
+  of filed in the customer's project. Before, such an agent's traces went out with its own keys, or not at all.
 - Mark rollouts cut off by the episode budget (`fi.alk.trainer_adapters.trl`): a rollout batch from
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward
@@ -37,6 +46,13 @@ All notable release changes for Agent Learning Kit are tracked here.
   stage. Before, the error was dropped and the call failed with `response_path segment not found`. A reply or a
   refusal in the same stream is still used first. ADK's `errorCode` and `errorMessage` (a blocked reply) are read
   too, and so is an error that a declared `sse` stream ends on, which used to read as an incomplete stream.
+- Hosted callable adapters now serve Pydantic AI `Agent` instances (and their bound `.run` and `.run_sync`
+  methods) and OpenAI Agents SDK `Agent` instances (`fi.alk.harness.callback_http_adapter`): each turn runs
+  through the framework's async entrypoint, keeping native history, dependencies, handoffs and context per
+  `thread_id` (bounded by `ALK_CALLBACK_MAX_THREADS`, default 256), rebuilding history from the kit's messages
+  when `thread_id` is absent or after a restart, and avoiding duplicate replay on a retried turn. Reply reading
+  also handles `user_prompt` parameters, `final_output` fields and structured `BaseModel`/dataclass/dict outputs
+  on result objects while leaving existing callback signatures and reply precedence unchanged.
 - A held-out evaluation can name its training run (`fi.alk.trainer`, `fi.alk.rl_cli`, TH-16453):
   `start_evaluation(..., training_run=None)` and `alk rl eval-start --training-run <name>` send the labelled
   run's name, so the result shows on that run; left out, the request is unchanged.
@@ -56,20 +72,62 @@ All notable release changes for Agent Learning Kit are tracked here.
   `ALK_TOOL_DECLARED_ARGS`. Both bootstraps unwrap a single mapping parameter only when the contract
   declares the inner keys rather than that parameter name, leaving tools that declare a dict argument and
   other frameworks unchanged, while keeping `claude_agent_sdk` route-mode unwrapping intact.
+- Pre-spawn runtime isolation and cache `OSError`s (`fi.alk.harness.process_runtime`,
+  `fi.alk.harness.diagnostics`, `fi.alk.harness.authoring_runtime_validation`, `fi.alk.harness.user_files`):
+  `spawn_source_process` now logs and reports the failing step, error class, symbolic `errno`, and `strerror`
+  without host paths. Disk-full errors (`ENOSPC`) during isolation or cache setup are classified as
+  `FailureDomain.ENVIRONMENT` (`platform disk space limit (ENOSPC)`) with no infrastructure diagnostic on the
+  runtime-validation lane so large build trees remain repairable, while staying `FailureDomain.INFRASTRUCTURE`
+  (retried) on real runs where multi-world fan-out or mid-run state can fill the sandbox disk. Other
+  isolation and cache filesystem errors (such as `EIO`, `EACCES`, or `EDQUOT`) attach a retryable
+  `runtime_spawn_infrastructure_failed` diagnostic for bounded infrastructure retries with zero
+  `runtime_repair` loops. Build-created non-regular file errors (FIFOs and Unix sockets,
+  `not a folder, file or link`) and unrelated spawn errors (port conflicts, stdio MCP rewrites,
+  managed-engine spawn) keep their existing recovery paths.
 - Serve an environment's agent brief with the task listing (`fi.alk.harness.ors_routes`,
   `fi.alk.harness.bundle_releases`): a packaged environment's `sample_agent.md` is sealed into its release as
   `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,
   closed with the date and time of that episode's world. Absent when the environment has no brief; the `ors`
   shape is unchanged. Packaged environments get new digests and need a re-seal.
+- A Hayhooks pipeline wrapper runs as a callable agent (`fi.alk.harness.callback_http_adapter`): `setup()` is
+  called before the first turn of a `BasePipelineWrapper` subclass, `module:PipelineWrapper` finds the run method
+  the class overrides, `run_chat_completion` gets its `model`, `messages` and `body`, and a streamed reply is read
+  whole. Before, the class was refused as having no runnable method, or its turns failed on what `setup()` creates.
+  Every other class, function and generator is called and read as before.
 - Open the TRL default system prompt with the environment's agent brief (`fi.alk.trainer_adapters.trl`):
   `environment_factory` reads `agent_brief` from the probe episode's listing and puts it before the generic
   tool-use lines. With `tools=`, pass `agent_brief=` too ("" for none); a row with its own `system` message is
   left as it is.
+- Reject strict JSON-RPC 2.0 error envelopes returned on stdout by one-shot commands
+  (`fi.alk.harness.subprocess_http_adapter`, TH-16777): `_response_text` now raises `RuntimeError`
+  (HTTP `500`) when a subprocess exits `0` with stdout consisting strictly of JSON-RPC 2.0 Section 5
+  error object(s) (`{"jsonrpc": "2.0", "id": ..., "error": {"code": ..., "message": ...}}`),
+  preventing unsupported stdio JSON-RPC / ACP servers from false-passing chat readiness. Normal
+  prose, plain JSON replies, custom JSON payloads with extra reply keys, and JSON-RPC `result`
+  responses are unchanged. Environments built before this change keep the previous adapter copy
+  until rebuilt.
+- Prevent empty-world `save_world` deadlocks and world-check rewrite loops (`fi.alk.harness.contract`,
+  `fi.alk.harness.world.tools`, `fi.alk.harness.source_data_invariants`, `fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.prove`): `holds_no_business_state` now shares `NON_RELATIONAL_STORES` and ignores unreferenced
+  dependencies only when `data_store.kind` is explicitly non-relational while treating descriptive notes on
+  `in_process`, `in_memory`, and `filesystem` stores without a loader/schema seam as holding no harness-managed
+  baseline; `add_world_check`, `check_world`, and `save_world` share `_is_data_free` so non-data-free empty
+  worlds refuse on missing data/handlers rather than demanding checks against `{}`, and per-check-name rewrite
+  and blind-save stuck guards stop repeated unchanged-world loops.
 - Wire read `*_PORT` env aliases to per-world port placeholders (`fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.scenario_tools`, `fi.alk.harness.input_requests`): non-LiveKit control `*_PORT`
   variables equal to the contract port without a remote or malformed `*_HOST`/`*_URL` peer now resolve
   to `{{PORT_<control>}}` across Python and JS/TS/Deno env-read forms (reusing `env_read_patterns_for`
   and `strip_comments_preserving_lines`) and clear `fixed_port=None` for parallel `W >= 2` execution.
+- Reject uninstalled native Node LangGraph.js CLI commands and Node-only `callable` ingress earlier
+  (`fi.alk.harness.framework_servers`, `fi.alk.harness.tools`, `fi.alk.harness.runtime_repair`,
+  `fi.alk.harness.bundle_author_v2`): contract acceptance and runtime repair now reject native Node
+  `npx @langchain/langgraph-cli dev` / `dlx` commands and locked Node packages (or unlocked packages
+  declaring no dependencies or workspaces) invoking `langgraphjs dev` without `@langchain/langgraph-cli`,
+  refuse `interface.kind="callable"` on Node-only runtimes and JS-only `langgraph.json` repositories,
+  and raise `runtime_node_http_interface_required` before Python callback discovery at bundle compile
+  time. Bun, unlocked packages with dependencies or workspaces, nested npm binaries, mixed Python+Node
+  repositories, and existing runtime repair recovery paths are unchanged.
 
 - Refuse unbuildable native JavaScript lockfile and `packageManager` layouts early without repair loops
   (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.agent_type_check`, `fi.alk.harness.failure_reasons`,

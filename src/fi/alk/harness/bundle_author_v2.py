@@ -87,6 +87,7 @@ from .contract import (
     _CHANNEL_WORKER_ID,
     COMMAND_INPUT_FILE_PLACEHOLDER,
     COMMAND_MESSAGE_PLACEHOLDER,
+    EMBEDDED_STORE_MARKERS,
     AgentContract,
     CommandInput,
     CommandInputMode,
@@ -1622,17 +1623,7 @@ def _generic_postgres_seed_artifacts(
     store_kind = _store_kind(contract).strip().lower()
     normalized_store_kind = store_kind.replace("-", "_").replace(" ", "_")
     embedded_store = any(
-        marker in normalized_store_kind
-        for marker in (
-            "none",
-            "in_process",
-            "in_memory",
-            "memory",
-            "sqlite",
-            "filesystem",
-            "file_store",
-            "local_state",
-        )
+        marker in normalized_store_kind for marker in EMBEDDED_STORE_MARKERS
     )
     declared_tools = contract.get("tools")
     explicitly_tool_free = isinstance(declared_tools, list) and not declared_tools
@@ -5845,6 +5836,36 @@ _JS_GRAPH_SUFFIXES = frozenset(
 )
 
 
+def _graphs_are_langgraphjs(graphs: Any) -> bool:
+    return (
+        isinstance(graphs, dict)
+        and bool(graphs)
+        and all(
+            isinstance(value, str)
+            and Path(value.rsplit(":", 1)[0]).suffix in _JS_GRAPH_SUFFIXES
+            for value in graphs.values()
+        )
+    )
+
+
+def _is_langgraphjs_config(root: Path) -> bool:
+    """Return True when ``root/langgraph.json`` declares only JavaScript/TypeScript graphs."""
+    path = root / "langgraph.json"
+    try:
+        resolved = path.resolve()
+        if (
+            not resolved.is_relative_to(root.resolve())
+            or not resolved.is_file()
+            or resolved.stat().st_size > _LANGGRAPH_JSON_LARGEST
+        ):
+            return False
+        document = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError):
+        return False
+    graphs = document.get("graphs") if isinstance(document, dict) else None
+    return _graphs_are_langgraphjs(graphs)
+
+
 def _langgraph_entrypoint(root: Path) -> str | None:
     """Read a source-declared Python LangGraph graph without guessing an agent script."""
 
@@ -5856,15 +5877,7 @@ def _langgraph_entrypoint(root: Path) -> str | None:
     except (OSError, RuntimeError, ValueError) as exc:
         raise BundleAuthorError(f"langgraph_config_invalid: {exc}") from exc
     graphs = document.get("graphs") if isinstance(document, dict) else None
-    if (
-        isinstance(graphs, dict)
-        and graphs
-        and all(
-            isinstance(value, str)
-            and Path(value.rsplit(":", 1)[0]).suffix in _JS_GRAPH_SUFFIXES
-            for value in graphs.values()
-        )
-    ):
+    if _graphs_are_langgraphjs(graphs):
         # A LangGraph.js graph has no Python callable: its own JS dev server serves it (`server_runtime`).
         return None
     if not isinstance(graphs, dict) or not graphs:
@@ -9909,6 +9922,13 @@ def resolve_environment_plan(
             environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
         if langchain_gateway_model:
             environment["ALK_LANGCHAIN_GATEWAY_MODEL"] = "1"
+        if js_runtime and not (
+            is_http_runtime
+            or is_command_adapter
+            or is_mcp_adapter
+            or is_streamlit_adapter
+        ):
+            raise BundleAuthorError(f"runtime_{js_runtime}_http_interface_required")
         callback_entrypoint = (
             (
                 contract_interface_entrypoint
@@ -9944,13 +9964,6 @@ def resolve_environment_plan(
                     "ALK_CALLBACK_ENTRYPOINT": callback_entrypoint,
                 }
             )
-        if js_runtime and not (
-            is_http_runtime
-            or is_command_adapter
-            or is_mcp_adapter
-            or is_streamlit_adapter
-        ):
-            raise BundleAuthorError(f"runtime_{js_runtime}_http_interface_required")
         single_df = _parse_dockerfile_spec(
             run_folder if subfolder else component,
             project=component,
@@ -11753,6 +11766,15 @@ def _author_bundle_v2_impl(
                     ),
                 )
             contract_body = {**contract_body, "runtime": runtime}
+        if (
+            contract_modality == "chat"
+            and contract_interface_kind == "callable"
+            and isinstance(runtime, dict)
+        ):
+            raw_lang = str(runtime.get("language") or "").strip().lower()
+            raw_cmd = [str(item) for item in (runtime.get("command") or [])]
+            if _is_node(raw_lang, raw_cmd):
+                raise BundleAuthorError("runtime_node_http_interface_required")
         if (
             contract_modality == "chat"
             and contract_interface_kind == "callable"
