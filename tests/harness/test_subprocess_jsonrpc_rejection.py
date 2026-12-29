@@ -34,20 +34,56 @@ def _load_adapter(monkeypatch, command: list[str], input_spec: dict | None = Non
             "-32700",
         ),
         (
+            '{"jsonrpc": "2.0", "id": "req-42", "error": {"code": -32602, "message": "Invalid params", "data": {"field": "prompt"}}}',
+            "-32602",
+        ),
+        (
+            '{\n  "jsonrpc": "2.0",\n  "id": null,\n  "error": {\n    "code": -32600,\n    "message": "Invalid request"\n  }\n}\n',
+            "-32600",
+        ),
+        (
             '[{"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"Method not found"}}]',
             "-32601",
         ),
         (
-            '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}\n'
-            '{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"Invalid params"}}\n',
+            (
+                '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}\n'
+                '{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"Invalid params"}}\n'
+            ),
             "-32600",
+        ),
+        (
+            (
+                '[{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}]\n'
+                '{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"Invalid request"}}\n'
+            ),
+            "-32601",
         ),
         (
             "\x1b[31m{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}\x1b[0m\n",
             "-32603",
         ),
+        (
+            (
+                "OpenTelemetry Tracing Details\n"
+                "|  FI Project: demo\n"
+                "|  Span Processor: BatchSpanProcessor\n\n"
+                '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}\n'
+            ),
+            "-32600",
+        ),
     ],
-    ids=["acp-init-error", "parse-error", "batch-error", "ndjson-errors", "ansi-wrapped"],
+    ids=[
+        "acp-init-error",
+        "parse-error-int-id",
+        "string-id-structured-data",
+        "pretty-printed-error",
+        "batch-error",
+        "ndjson-errors",
+        "ndjson-batch-and-object",
+        "ansi-wrapped",
+        "otel-banner-plus-error",
+    ],
 )
 def test_response_text_rejects_strict_jsonrpc_error_envelopes(
     monkeypatch, stdout: str, expected_code: str
@@ -100,9 +136,22 @@ def test_invoke_rejects_acp_stdio_server_returning_jsonrpc_error_with_exit_zero(
         '{"status": "error", "code": 400, "message": "Invalid request"}',
         '{"jsonrpc": "2.0", "id": 1, "result": {"content": "Hello!"}}',
         '{"jsonrpc": "2.0", "id": 1, "result": "ok", "error": {"code": -1, "message": "both"}}',
+        '{"jsonrpc": "2.0", "error": {"code": -32600, "message": "missing id"}}',
+        '{"jsonrpc": "2.0", "id": true, "error": {"code": -32600, "message": "bool id"}}',
+        '{"jsonrpc": "2.0", "id": 1.5, "error": {"code": -32600, "message": "float id"}}',
+        '{"jsonrpc": "2.0", "id": {}, "error": {"code": -32600, "message": "dict id"}}',
+        '{"jsonrpc": "2.0", "id": 1, "content": "Here is your answer", "error": {"code": 0, "message": ""}}',
+        '{"jsonrpc": "2.0", "id": null, "answer": "Paris", "error": {"code": 0, "message": "none"}}',
+        '{"jsonrpc": "2.0", "id": 1, "error": {"code": 0, "message": "", "reply": "All good"}}',
         '{"jsonrpc": "2.0", "id": 1, "error": {"code": true, "message": "bool code"}}',
+        '{"jsonrpc": "2.0", "id": 1, "error": {"code": -32600.0, "message": "float code"}}',
         '{"jsonrpc": "2.0", "id": 1, "error": "plain string error"}',
         '{"jsonrpc": "1.0", "id": 1, "error": {"code": -32600, "message": "old version"}}',
+        '[{"jsonrpc": "2.0", "id": 1, "result": "ok"}, {"jsonrpc": "2.0", "id": 2, "error": {"code": -32600, "message": "bad"}}]',
+        (
+            '{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"bad"}}\n'
+            '{"jsonrpc":"2.0","id":2,"result":"ok"}'
+        ),
         (
             "Here is an example JSON-RPC error payload:\n"
             '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}'
@@ -119,9 +168,19 @@ def test_invoke_rejects_acp_stdio_server_returning_jsonrpc_error_with_exit_zero(
         "http-error-json",
         "jsonrpc-success-result",
         "jsonrpc-both-result-and-error",
+        "jsonrpc-missing-id",
+        "jsonrpc-bool-id",
+        "jsonrpc-float-id",
+        "jsonrpc-dict-id",
+        "jsonrpc-extra-content-key",
+        "jsonrpc-extra-answer-key",
+        "jsonrpc-extra-error-field",
         "jsonrpc-bool-code",
+        "jsonrpc-float-code",
         "jsonrpc-string-error",
         "jsonrpc-v1",
+        "jsonrpc-batch-mixed",
+        "ndjson-mixed-error-and-result",
         "mixed-prose-and-jsonrpc-example",
         "empty-json-array",
     ],

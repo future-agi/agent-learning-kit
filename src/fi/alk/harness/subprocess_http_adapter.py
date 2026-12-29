@@ -140,14 +140,23 @@ _TRACING_BANNER = re.compile(
 )
 
 
+_JSONRPC_ERROR_KEYS = frozenset({"jsonrpc", "id", "error"})
+_JSONRPC_ERROR_FIELD_KEYS = frozenset({"code", "message", "data"})
+
+
 def _jsonrpc_error_object_detail(obj: Any) -> str | None:
-    """Return a concise description when ``obj`` is a strict JSON-RPC 2.0 error envelope."""
-    if not isinstance(obj, dict):
+    """Return a concise description when ``obj`` is a strict JSON-RPC 2.0 Section 5 error object."""
+    if not isinstance(obj, dict) or obj.keys() != _JSONRPC_ERROR_KEYS:
         return None
-    if obj.get("jsonrpc") != "2.0" or "result" in obj:
+    if obj["jsonrpc"] != "2.0":
         return None
-    error = obj.get("error")
-    if not isinstance(error, dict):
+    req_id = obj["id"]
+    if req_id is not None and (
+        isinstance(req_id, bool) or not isinstance(req_id, (str, int))
+    ):
+        return None
+    error = obj["error"]
+    if not isinstance(error, dict) or not (error.keys() <= _JSONRPC_ERROR_FIELD_KEYS):
         return None
     code = error.get("code")
     message = error.get("message")
@@ -158,6 +167,22 @@ def _jsonrpc_error_object_detail(obj: Any) -> str | None:
     if isinstance(data, str) and data.strip():
         detail += f": {data.strip()[:200]}"
     return detail
+
+
+def _jsonrpc_error_value_detail(parsed: Any) -> str | None:
+    single = _jsonrpc_error_object_detail(parsed)
+    if single is not None:
+        return single
+    if isinstance(parsed, list) and parsed:
+        first_detail: str | None = None
+        for elem in parsed:
+            elem_detail = _jsonrpc_error_object_detail(elem)
+            if elem_detail is None:
+                return None
+            if first_detail is None:
+                first_detail = elem_detail
+        return first_detail
+    return None
 
 
 def _jsonrpc_error_envelope_detail(text: str) -> str | None:
@@ -180,27 +205,13 @@ def _jsonrpc_error_envelope_detail(text: str) -> str | None:
                 item = json.loads(line)
             except ValueError:
                 return None
-            line_detail = _jsonrpc_error_object_detail(item)
+            line_detail = _jsonrpc_error_value_detail(item)
             if line_detail is None:
-                if isinstance(item, list) and item:
-                    batch_details = [_jsonrpc_error_object_detail(elem) for elem in item]
-                    if all(batch_details):
-                        line_detail = batch_details[0]
-                    else:
-                        return None
-                else:
-                    return None
+                return None
             if first_detail is None:
                 first_detail = line_detail
         return first_detail
-    single = _jsonrpc_error_object_detail(parsed)
-    if single is not None:
-        return single
-    if isinstance(parsed, list) and parsed:
-        batch_details = [_jsonrpc_error_object_detail(elem) for elem in parsed]
-        if all(batch_details):
-            return batch_details[0]
-    return None
+    return _jsonrpc_error_value_detail(parsed)
 
 
 def _response_text(stdout: str, stderr: str) -> str:
