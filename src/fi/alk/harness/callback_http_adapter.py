@@ -52,10 +52,10 @@ _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
 
 
 _HAYHOOKS_RUN_METHODS = (
-    "run_api",
-    "run_api_async",
     "run_chat_completion",
     "run_chat_completion_async",
+    "run_api",
+    "run_api_async",
 )
 _HAYHOOKS_MODEL = "default"
 

@@ -1998,8 +1998,34 @@ class ApiWrapper(Wrapper):
     def run_api(self, query, image_path=None):
         return f"api:setup={self.setups}:{query}"
 
+
+class ApiAndChatWrapper(Wrapper):
+    def run_api(self, query):
+        return f"api:setup={self.setups}:{query}"
+
+    def run_chat_completion(self, model, messages, body):
+        assert body["model"] == model and body["messages"] == messages
+        joined = "|".join(m["content"] for m in messages)
+        return f"chat:setup={self.setups}:{joined}"
+
+
+class ApiAndAsyncChatWrapper(Wrapper):
+    def run_api(self, query):
+        return f"api:setup={self.setups}:{query}"
+
     async def run_chat_completion_async(self, model, messages, body):
-        yield "should-not-prefer-over-run-api"
+        assert body["model"] == model and body["messages"] == messages
+        joined = "|".join(m["content"] for m in messages)
+        return f"async-chat:setup={self.setups}:{joined}"
+
+
+class AsyncApiAndChatWrapper(Wrapper):
+    async def run_api_async(self, query):
+        return f"async-api:setup={self.setups}:{query}"
+
+    def run_chat_completion(self, model, messages, body):
+        joined = "|".join(m["content"] for m in messages)
+        return f"chat:setup={self.setups}:{joined}"
 
 
 class AsyncApiWrapper(Wrapper):
@@ -2084,7 +2110,9 @@ class PlainRunAgent(PlainAgent):
 """
 
 
-def _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="weather in Paris"):
+def _hayhooks_turn(
+    tmp_path, monkeypatch, entrypoint, text="weather in Paris", history=None
+):
     import asyncio
 
     (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
@@ -2099,7 +2127,8 @@ def _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="weather in Paris"):
     spec.loader.exec_module(module)
     module.CALLBACK = module._load_callback()
     message = {"role": "user", "content": text}
-    payload = {"thread_id": "t1", "messages": [message], "new_message": message}
+    messages = [*(history or []), message]
+    payload = {"thread_id": "t1", "messages": messages, "new_message": message}
 
     async def turn():
         module.LOOP = asyncio.get_running_loop()
@@ -2126,6 +2155,37 @@ def test_a_hayhooks_wrapper_is_set_up_once_and_runs_the_method_it_overrides(
     tmp_path, monkeypatch, entrypoint, expected
 ):
     assert _hayhooks_turn(tmp_path, monkeypatch, entrypoint) == expected
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "single_expected", "multi_expected"),
+    [
+        ("ApiAndChatWrapper", "chat:setup=1:second", "chat:setup=1:first|reply|second"),
+        (
+            "ApiAndAsyncChatWrapper",
+            "async-chat:setup=1:second",
+            "async-chat:setup=1:first|reply|second",
+        ),
+        (
+            "AsyncApiAndChatWrapper",
+            "chat:setup=1:second",
+            "chat:setup=1:first|reply|second",
+        ),
+        ("ApiAndChatWrapper.run_api", "api:setup=1:second", "api:setup=1:second"),
+    ],
+)
+def test_a_hayhooks_wrapper_overriding_chat_and_api_prefers_chat_and_keeps_history(
+    tmp_path, monkeypatch, entrypoint, single_expected, multi_expected
+):
+    history = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "reply"},
+    ]
+    assert _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="second") == single_expected
+    assert (
+        _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="second", history=history)
+        == multi_expected
+    )
 
 
 @pytest.mark.parametrize(
