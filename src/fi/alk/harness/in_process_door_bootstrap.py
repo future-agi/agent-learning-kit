@@ -53,10 +53,6 @@ _SINGLE_DICT_ARG_NAMES = frozenset(
         "tool_args",
         "tool_arguments",
         "tool_params",
-        "args",
-        "arguments",
-        "input",
-        "params",
     }
 )
 

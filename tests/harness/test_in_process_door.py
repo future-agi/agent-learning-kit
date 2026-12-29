@@ -3008,8 +3008,8 @@ def test_single_dict_tool_handlers_unwrap_arguments_for_door_and_sub_goals(monke
             return {"items": []}
 
         @bootstrap.door("get_product_details")
-        def _get_product_details(self, arguments):
-            return {"id": arguments["product_id"]}
+        def _get_product_details(self, tool_args):
+            return {"id": tool_args["product_id"]}
 
     executor = ToolExecutor()
     asyncio.run(executor._search_products({"query": "laptop stand", "limit": 5}))
@@ -3065,12 +3065,32 @@ def test_single_dict_unwrapping_preserves_domain_dicts_multi_args_kwargs_and_non
     def int_key_map(tool_input):
         return tool_input
 
+    @bootstrap.door("query_records")
+    def query_records(params):
+        return params
+
+    @bootstrap.door("run_input")
+    def run_input(input):
+        return input
+
+    @bootstrap.door("handle_args")
+    def handle_args(args):
+        return args
+
+    @bootstrap.door("dispatch_arguments")
+    def dispatch_arguments(arguments):
+        return arguments
+
     set_filters({"brand": "acme"})
     search_multi("stand", {"max_price": 50})
     emit_kwargs(args={"a": 1})
     emit_kwargs(tool_input={"b": 2})
     ask_text("plain string")
     int_key_map({1: "one"})
+    query_records({"page": 3})
+    run_input({"topic": "billing"})
+    handle_args({"id": "A1"})
+    dispatch_arguments({"limit": 10})
 
     assert [(r["name"], r["arguments"]) for r in log.rows()] == [
         ("set_filters", {"filters": {"brand": "acme"}}),
@@ -3079,7 +3099,16 @@ def test_single_dict_unwrapping_preserves_domain_dicts_multi_args_kwargs_and_non
         ("emit_kwargs", {"tool_input": {"b": 2}}),
         ("ask_text", {"input": "plain string"}),
         ("int_key_map", {"tool_input": {"1": "one"}}),
+        ("query_records", {"params": {"page": 3}}),
+        ("run_input", {"input": {"topic": "billing"}}),
+        ("handle_args", {"args": {"id": "A1"}}),
+        ("dispatch_arguments", {"arguments": {"limit": 10}}),
     ]
+
+    # Under claude_agent_sdk, single-dict handlers (e.g. def tool(args)) still unwrap.
+    monkeypatch.setattr(bootstrap, "FRAMEWORK", "claude_agent_sdk")
+    handle_args({"id": "A2"})
+    assert log.rows()[-1]["arguments"] == {"id": "A2"}
 
 
 def test_declared_tool_args_guides_custom_wrapper_and_preserves_explicit_dict_arg(

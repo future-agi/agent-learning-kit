@@ -2323,7 +2323,6 @@ def test_python_tracer_unwraps_single_dict_tool_inputs_and_respects_declared_arg
     env["ALK_TOOL_DECLARED_ARGS"] = json.dumps(
         {
             "custom_wrap": ["sku", "qty"],
-            "explicit_params": ["params"],
         }
     )
     subprocess.run(
