@@ -481,7 +481,9 @@ def _callable_entrypoint_problem(
 ) -> str | None:
     """Verify a declared callable chat interface has a valid entrypoint, callback, or LangGraph graph."""
     from .bundle_author_v2 import (
+        _NODE_LANGUAGES,
         BundleAuthorError,
+        _callable_graph_without_callback,
         _discover_callback_entrypoint,
         _is_langgraphjs_config,
         _is_node,
@@ -503,6 +505,15 @@ def _callable_entrypoint_problem(
         return None
 
     if _is_node(runtime.language, runtime.command):
+        if (
+            node_only
+            and (runtime.language or "").strip().lower() not in _NODE_LANGUAGES
+            and _callable_graph_without_callback(
+                root, run_folder, runtime.model_dump()
+            )
+            is not None
+        ):
+            return None
         return NODE_CALLABLE_REFUSAL
 
     explicit_ep = (

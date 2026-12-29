@@ -1137,7 +1137,50 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         is True
     )
 
-    # 2. pnpm-lock.yaml (v9, v6, v5, comment/suffix/peer false positives)
+    # 2. pnpm-lock.yaml (v9, v6, v5, v5 registry-host, comment/suffix/peer false positives)
+    from fi.alk.harness.framework_servers import _pnpm_package_name_from_key
+
+    assert (
+        _pnpm_package_name_from_key(
+            "registry.example.org/@langchain/langgraph-cli/0.1.2"
+        )
+        == _LANGGRAPHJS_PACKAGE
+    )
+    assert (
+        _pnpm_package_name_from_key(
+            "registry.npmjs.org/@langchain/langgraph-cli/0.1.2"
+        )
+        == _LANGGRAPHJS_PACKAGE
+    )
+    assert (
+        _pnpm_package_name_from_key(
+            "registry.example.org:4873/@langchain/langgraph-cli/0.1.2_react@18.0.0"
+        )
+        == _LANGGRAPHJS_PACKAGE
+    )
+    assert _pnpm_package_name_from_key("registry.example.org/foo/1.0.0") == "foo"
+    assert _pnpm_package_name_from_key("localhost:4873/foo/1.0.0") == "foo"
+    assert (
+        _pnpm_package_name_from_key(
+            "registry.example.org/@langchain/langgraph-cli-extra/0.1.2"
+        )
+        == "@langchain/langgraph-cli-extra"
+    )
+    assert (
+        _pnpm_package_name_from_key(
+            "registry.example.org/other/1.0.0_@langchain/langgraph-cli@0.1.2"
+        )
+        == "other"
+    )
+    assert (
+        _pnpm_package_name_from_key("/@langchain/langgraph-cli/0.1.2")
+        == _LANGGRAPHJS_PACKAGE
+    )
+    assert (
+        _pnpm_package_name_from_key("@langchain/langgraph-cli/0.1.2")
+        == _LANGGRAPHJS_PACKAGE
+    )
+
     assert (
         _lockfile_contains_package(
             "pnpm-lock.yaml",
@@ -1151,6 +1194,10 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
                 "    resolution: {integrity: sha512-abc}\n"
                 "  'other@1.0.0(@langchain/langgraph-cli@0.1.20)':\n"
                 "    resolution: {integrity: sha512-def}\n"
+                "  registry.example.org/@langchain/langgraph-cli-extra/0.1.2:\n"
+                "    resolution: {integrity: sha512-ghi}\n"
+                "  registry.example.org/other/1.0.0_@langchain/langgraph-cli@0.1.2:\n"
+                "    resolution: {integrity: sha512-jkl}\n"
             ),
             _LANGGRAPHJS_PACKAGE,
         )
@@ -1160,11 +1207,63 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         "lockfileVersion: '9.0'\npackages:\n  '@langchain/langgraph-cli@0.1.20':\n    resolution: {integrity: x}\n",
         "lockfileVersion: '6.0'\npackages:\n  /@langchain/langgraph-cli@0.1.20(react@18.0.0):\n    resolution: {integrity: x}\n",
         "lockfileVersion: 5.4\npackages:\n  /@langchain/langgraph-cli/0.1.20:\n    resolution: {integrity: x}\n",
+        "lockfileVersion: 5.4\npackages:\n  registry.example.org/@langchain/langgraph-cli/0.1.2:\n    resolution: {integrity: x}\n",
+        "lockfileVersion: 5.4\npackages:\n  registry.npmjs.org/@langchain/langgraph-cli/0.1.2:\n    resolution: {integrity: x}\n",
     ):
         assert (
             _lockfile_contains_package("pnpm-lock.yaml", pnpm_real, _LANGGRAPHJS_PACKAGE)
             is True
         )
+
+    # End-to-end: pnpm v5 registry-host lockfile containing @langchain/langgraph-cli stays accepted,
+    # while a suffix-only registry-host entry is refused.
+    for suffix_only in (False, True):
+        key_pkg = (
+            f"{_LANGGRAPHJS_PACKAGE}-extra" if suffix_only else _LANGGRAPHJS_PACKAGE
+        )
+        p5_repo = tmp_path / f"pnpm-v5-host-{suffix_only}"
+        (p5_repo / "src").mkdir(parents=True)
+        (p5_repo / "src" / "graph.ts").write_text(
+            "export const graph = {};\n", encoding="utf-8"
+        )
+        (p5_repo / "langgraph.json").write_text(
+            json.dumps({"node_version": "20", "graphs": {"a": "./src/graph.ts:graph"}}),
+            encoding="utf-8",
+        )
+        (p5_repo / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "a",
+                    "packageManager": "pnpm@9.1.0",
+                    "dependencies": {"@org/kit": "^1.0.0"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (p5_repo / "pnpm-lock.yaml").write_text(
+            f"lockfileVersion: 5.4\npackages:\n  registry.example.org/{key_pkg}/0.1.2:\n    resolution: {{integrity: x}}\n",
+            encoding="utf-8",
+        )
+        p5_out = tmp_path / f"out-pnpm-v5-host-{suffix_only}"
+        p5_out.mkdir()
+        p5_res = accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "node",
+                    "execution": "native",
+                    "command": ["./node_modules/.bin/langgraphjs", "dev"],
+                    "required_environment": {"agent": []},
+                }
+            ),
+            p5_out,
+            source_root=p5_repo,
+            require_setup_contract=True,
+        )
+        if suffix_only:
+            assert not _is_accepted(p5_res)
+            assert "runtime_node_command_required" in _result_text(p5_res)
+        else:
+            assert _is_accepted(p5_res), p5_res
 
     # 3. yarn.lock (v1, v2+ Berry, alias, comment/URL/suffix false positives)
     assert (
@@ -1190,39 +1289,6 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
             _lockfile_contains_package("yarn.lock", yarn_real, _LANGGRAPHJS_PACKAGE)
             is True
         )
-
-    # 4. bun.lock (JSONC with comments & trailing commas, real key/alias vs suffix/comment)
-    assert (
-        _lockfile_contains_package(
-            "bun.lock",
-            (
-                "{\n"
-                "  // @langchain/langgraph-cli comment\n"
-                '  "lockfileVersion": 1,\n'
-                '  "packages": {\n'
-                '    "@langchain/langgraph-cli-extra": ["@langchain/langgraph-cli-extra@1.0.0", "https://example.com/@langchain/langgraph-cli", {}, ""],\n'
-                "  },\n"
-                "}\n"
-            ),
-            _LANGGRAPHJS_PACKAGE,
-        )
-        is False
-    )
-    assert (
-        _lockfile_contains_package(
-            "bun.lock",
-            (
-                "{\n"
-                '  "lockfileVersion": 1,\n'
-                '  "packages": {\n'
-                '    "nested/@langchain/langgraph-cli": ["@langchain/langgraph-cli@0.1.20", "", {}, ""],\n'
-                "  },\n"
-                "}\n"
-            ),
-            _LANGGRAPHJS_PACKAGE,
-        )
-        is True
-    )
 
     # End-to-end: suffix package in package-lock.json / pnpm-lock.yaml / yarn.lock is refused.
     for lock_name, lock_body, manager in (
@@ -1552,7 +1618,99 @@ def test_shared_node_callable_refusal_message_and_require_setup_contract_false(
         assert "runtime_node_command_required" in _result_text(res)
         assert NODE_CALLABLE_UNSUPPORTED_GUIDANCE in _result_text(res)
 
-    # 4. require_setup_contract=False keeps Python callable (even without entrypoint) accepted.
+    # 4. require_setup_contract=False keeps mixed Python langgraph.json + Node repos
+    #    accepted for language="" with Node commands (serving agent.py:graph via
+    #    _callable_graph_without_callback), while still refusing declared Node language
+    #    and leaving require_setup_contract=True unchanged.
+    mixed = tmp_path / "mixed-py-lg-node-nosetup"
+    mixed.mkdir()
+    (mixed / "agent.py").write_text("graph = object()\n", encoding="utf-8")
+    (mixed / "requirements.txt").write_text("langgraph\n", encoding="utf-8")
+    (mixed / "langgraph.json").write_text(
+        json.dumps({"graphs": {"support": "./agent.py:graph"}}),
+        encoding="utf-8",
+    )
+    (mixed / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "mixed-app",
+                "packageManager": "npm@10.8.2",
+                "scripts": {"start": "node server.js"},
+                "dependencies": {"express": "^4.18.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mixed / "server.js").write_text(
+        "const http = require('http');\nhttp.createServer((q, r) => r.end('ok')).listen(3000);\n",
+        encoding="utf-8",
+    )
+    for idx, cmd in enumerate(
+        (
+            ["node", "server.js"],
+            ["npm", "start"],
+            ["npx", "tsx", "server.js"],
+        )
+    ):
+        out_ok = tmp_path / f"out-mixed-nosetup-ok-{idx}"
+        out_ok.mkdir()
+        mixed_ok = accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "",
+                    "execution": "auto",
+                    "command": cmd,
+                    "interface": {"kind": "callable", "protocol": "fi.alk"},
+                    "required_environment": {"agent": []},
+                }
+            ),
+            out_ok,
+            source_root=mixed,
+            require_setup_contract=False,
+        )
+        assert _is_accepted(mixed_ok), f"expected acceptance for {cmd}: {mixed_ok}"
+
+        # require_setup_contract=True stays refused with NODE_CALLABLE_REFUSAL.
+        out_strict = tmp_path / f"out-mixed-setup-on-{idx}"
+        out_strict.mkdir()
+        mixed_strict = accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "",
+                    "execution": "auto",
+                    "command": cmd,
+                    "interface": {"kind": "callable", "protocol": "fi.alk"},
+                    "required_environment": {"agent": []},
+                }
+            ),
+            out_strict,
+            source_root=mixed,
+            require_setup_contract=True,
+        )
+        assert not _is_accepted(mixed_strict)
+        assert NODE_CALLABLE_REFUSAL in _result_text(mixed_strict)
+
+    for declared_lang in ("node", "nodejs"):
+        out_decl = tmp_path / f"out-mixed-nosetup-declared-{declared_lang}"
+        out_decl.mkdir()
+        decl_refused = accept_contract(
+            _base_contract_payload(
+                {
+                    "language": declared_lang,
+                    "execution": "auto",
+                    "command": ["node", "server.js"],
+                    "interface": {"kind": "callable", "protocol": "fi.alk"},
+                    "required_environment": {"agent": []},
+                }
+            ),
+            out_decl,
+            source_root=mixed,
+            require_setup_contract=False,
+        )
+        assert not _is_accepted(decl_refused)
+        assert NODE_CALLABLE_REFUSAL in _result_text(decl_refused)
+
+    # 5. require_setup_contract=False keeps Python callable (even without entrypoint) accepted.
     py_repo = tmp_path / "py-no-ep"
     py_repo.mkdir()
     (py_repo / "requirements.txt").write_text("openai\n", encoding="utf-8")

@@ -714,8 +714,9 @@ def _adk_interface_for(command: list[str], app_name: str) -> dict[str, Any]:
 _LANGGRAPHJS_PACKAGE = "@langchain/langgraph-cli"
 _LANGGRAPHJS_CLI_NAMES = frozenset({"langgraphjs"})
 _LANGGRAPH_CLI_NAMES = frozenset({"langgraph", "langgraphjs"})
-_JSONC_COMMENT_RE = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/')
-_JSONC_TRAILING_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,(?=\s*[}\]])')
+_PNPM_REGISTRY_HOST_RE = re.compile(
+    r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)(?:[:+]\d+)?$"
+)
 
 NODE_CALLABLE_UNSUPPORTED_GUIDANCE = (
     "Node.js/JavaScript/TypeScript agents do not support interface.kind='callable' "
@@ -806,7 +807,20 @@ def _pnpm_package_name_from_key(key: str) -> str:
     """Extract the package name from a pnpm lockfile v5, v6, or v9 package/snapshot key."""
     from .node_native_addons import _package_name_and_version_from_pnpm_key
 
-    pkg, _ = _package_name_and_version_from_pnpm_key(key)
+    cleaned = key.strip()
+    if "(" in cleaned:
+        cleaned = cleaned.split("(", 1)[0]
+    if not cleaned.startswith(("/", "@")) and "/" in cleaned and "://" not in cleaned:
+        head, tail = cleaned.split("/", 1)
+        if _PNPM_REGISTRY_HOST_RE.match(head) and (
+            (tail.startswith("@") and "/" in tail)
+            or (
+                not tail.startswith("/")
+                and ("/" in tail or ("@" in tail and not tail[0].isdigit()))
+            )
+        ):
+            cleaned = tail
+    pkg, _ = _package_name_and_version_from_pnpm_key(cleaned)
     if pkg.startswith("@"):
         parts = pkg.split("/")
         if len(parts) > 2:
@@ -815,12 +829,6 @@ def _pnpm_package_name_from_key(key: str) -> str:
     if "/" in pkg:
         return pkg.split("/", 1)[0]
     return pkg
-
-
-def _parse_jsonc(text: str) -> Any:
-    no_comments = _JSONC_COMMENT_RE.sub(lambda match: match.group(1) or "", text)
-    clean = _JSONC_TRAILING_COMMA_RE.sub(lambda match: match.group(1) or "", no_comments)
-    return json.loads(clean)
 
 
 def _lockfile_contains_package(
@@ -971,25 +979,6 @@ def _lockfile_contains_package(
                         res_alias = _parse_npm_alias_spec(res_parsed[1])
                         if res_alias is not None and res_alias[0] == package:
                             return True
-        return False
-
-    if lock_name == "bun.lock":
-        try:
-            doc = _parse_jsonc(text)
-        except (ValueError, RecursionError):
-            return None
-        if not isinstance(doc, dict):
-            return None
-        packages = doc.get("packages")
-        if isinstance(packages, dict):
-            for pkg_key, entry in packages.items():
-                key = str(pkg_key).strip()
-                if key == package or key.endswith(f"/{package}"):
-                    return True
-                if isinstance(entry, list) and entry and isinstance(entry[0], str):
-                    parsed = _split_pkg_and_spec(entry[0])
-                    if parsed is not None and parsed[0] == package:
-                        return True
         return False
 
     return None
