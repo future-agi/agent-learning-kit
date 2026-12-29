@@ -55,6 +55,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with
   modality `chat` whatever modality the reading submits, so a build no longer authors voice scenarios for it.
+- Route source-owned schema refusals directly to terminal rejection and live schema adaptation
+  (`fi.alk.harness.authoring_runtime_validation`, `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`,
+  `fi.alk.harness.kit_adapt`, `fi.alk.harness.diagnostics`): `SOURCE_SCHEMA_UNSUPPORTED` failures now map through
+  `refusal_of` to `unsupported_source_construct` (`RepairOwner.UNSUPPORTED`) so `LiveSchemaAdapter` runs on attempt 1
+  instead of looping runtime repairs, while `generic_pipeline_source_schema_required` stays repairable when an
+  unselected Compose file mounts a schema. `early_readiness_refusal` defers only when an enabled `kit_adapt` adapter
+  actually applies to the error, gated on `refusal_of`.
 - Opt-in continuous weighted training reward (`fi.alk.harness.reward_weighting`, `fi.alk.harness.catalogue`,
   `fi.alk.harness.ors_routes`, `fi.alk.trainer`, `fi.alk.trainer_adapters.rewards`, TH-15423):
   - Added optional `weight` (1 to 5, default 1) and `role` (`progress`, `guard`, or empty) fields on `SubGoal`,

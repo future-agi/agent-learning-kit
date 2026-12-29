@@ -23,7 +23,7 @@ from contextlib import closing
 import sys
 import tempfile
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
@@ -149,13 +149,14 @@ from .source_folder import (
     SubfolderNotFound,
     agent_folder,
     bind_runtime,
+    in_agent_scope,
     recorded_folder,
     recorded_root,
     refuse_unusable_folder,
     saved_runtime,
 )
 from .job import HarnessJob
-from .job import ProviderExecutionMode, SourceKind
+from .job import HarnessStage, ProviderExecutionMode, SourceKind
 from .process_preflight import preflight_bundle
 from .provision import source_fingerprint
 from .provider_lifecycle import ProviderRepositoryManifest, load_provider_manifest
@@ -178,7 +179,7 @@ from .node_workspace_compile import (
     plan_node_package_compile,
     plan_node_workspace_compile,
 )
-from .diagnostics import DiagnosticLocation, RepairOwner
+from .diagnostics import DiagnosticLocation, HarnessDiagnostic, RepairOwner
 from .failure_reasons import (
     FailureReason,
     ReasonCode,
@@ -202,6 +203,7 @@ class BundleAuthorError(RuntimeError):
         missing_inputs: Sequence[EnvironmentObligation | str] = (),
         reason_code: str = "",
         reason: FailureReason | None = None,
+        diagnostics: Sequence[HarnessDiagnostic] = (),
     ) -> None:
         super().__init__(message)
         self.missing_inputs: tuple[EnvironmentObligation | str, ...] = tuple(
@@ -209,6 +211,7 @@ class BundleAuthorError(RuntimeError):
         )
         self.reason_code: str = reason_code
         self.reason: FailureReason | None = reason
+        self.diagnostics: tuple[HarnessDiagnostic, ...] = tuple(diagnostics)
 
 
 class SealedScenarioRefused(BundleAuthorError):
@@ -1132,6 +1135,64 @@ def _compose_source_schema_paths(
     return discovered
 
 
+def _unselected_compose_schema_paths(
+    source: Path, contract: dict[str, Any]
+) -> list[Path]:
+    """The schema a Compose file of the source mounts, for a contract whose own runtime mounts none."""
+    folder = recorded_folder(contract.get("runtime"))
+    for name in live._walk_contained_files(
+        source, source, extensions=frozenset({".yaml", ".yml"})
+    ):
+        if Path(name).name not in COMPOSE_FILE_NAMES:
+            continue
+        if folder and not in_agent_scope(PurePosixPath(name), PurePosixPath(folder)):
+            continue
+        try:
+            paths = _compose_source_schema_paths(
+                source, {"compose_file": name, "source_subfolder": folder}
+            )
+        except BundleAuthorError:
+            continue
+        if paths:
+            return paths
+    return []
+
+
+def _source_schema_required(
+    detail: str, *, source: Path, authoring: Path, contract: dict[str, Any]
+) -> BundleAuthorError:
+    """The missing-schema refusal, marked repairable when selecting Compose would supply a schema.
+
+    A contract that never declared the store behind ``world.sqlite`` is left unmarked: declaring
+    the store comes first.
+    """
+    message = f"generic_pipeline_source_schema_required: {detail}"
+    undeclared_store = (
+        contract.get("data_store") is None and (authoring / "world.sqlite").is_file()
+    )
+    paths = (
+        [] if undeclared_store else _unselected_compose_schema_paths(source, contract)
+    )
+    if not paths:
+        return BundleAuthorError(message)
+    root = source.resolve()
+    mounted = ", ".join(path.relative_to(root).as_posix() for path in paths)
+    return BundleAuthorError(
+        message,
+        diagnostics=(
+            HarnessDiagnostic.create(
+                stage=HarnessStage.BUILDING_ENVIRONMENT,
+                component="runtime_validation",
+                code="generated_runtime_plan_invalid",
+                message=(
+                    f"{message}; the selected runtime leaves out the Compose database that "
+                    f"mounts {mounted}"
+                ),
+            ),
+        ),
+    )
+
+
 def _source_schema_paths(
     source: Path, *, contract: dict[str, Any] | None = None
 ) -> list[Path]:
@@ -1495,8 +1556,11 @@ def _generic_postgres_seed_artifacts(
     ):
         source_schemas = live.captured(authoring, source, job=job)
         if not source_schemas:
-            raise BundleAuthorError(
-                "generic_pipeline_source_schema_required: no source-owned PostgreSQL schema found"
+            raise _source_schema_required(
+                "no source-owned PostgreSQL schema found",
+                source=source,
+                authoring=authoring,
+                contract=contract,
             )
     if not canonical_world.is_file() and not legacy_world.is_file():
         raise BundleAuthorError(
@@ -1520,9 +1584,11 @@ def _generic_postgres_seed_artifacts(
                 source_schemas = rows
                 schema_sql = _postgres_schema_sql(rows, contract=contract)
             else:
-                raise BundleAuthorError(
-                    "generic_pipeline_source_schema_required: canonical World IR requires "
-                    "source-owned schema metadata"
+                raise _source_schema_required(
+                    "canonical World IR requires source-owned schema metadata",
+                    source=source,
+                    authoring=authoring,
+                    contract=contract,
                 )
         else:
             schema_sql = _sqlite_sql(
