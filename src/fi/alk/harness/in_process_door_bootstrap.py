@@ -45,16 +45,6 @@ _TIMEOUT_SECONDS = 35.0
 _CANCEL_SECONDS = 5.0
 _CALL_EXECUTION_ID_HEADER = "X-ALK-Call-Execution-Id"
 _SCRIPT_FILES_ENV = "ALK_WORLD_DOOR_SCRIPT_FILES"
-_TOOL_DECLARED_ARGS_ENV = "ALK_TOOL_DECLARED_ARGS"
-_SINGLE_DICT_ARG_NAMES = frozenset(
-    {
-        "_",
-        "tool_input",
-        "tool_args",
-        "tool_arguments",
-        "tool_params",
-    }
-)
 
 
 def _load_script_files_env() -> dict[Path, dict[str, str]]:
@@ -189,71 +179,46 @@ def _begin(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
     return decision
 
 
-def _declared_tool_args() -> dict[str, set[str]]:
-    """Declared top-level argument names per bound tool from ``ALK_TOOL_DECLARED_ARGS``."""
-    raw = os.environ.get(_TOOL_DECLARED_ARGS_ENV, "").strip()
-    if not raw:
-        return {}
+def _declared_arguments() -> dict[str, list[str]]:
+    """The argument names the agent's contract declares for each tool."""
     try:
-        parsed = json.loads(raw)
+        declared = json.loads(os.environ.get("ALK_TOOL_DECLARED_ARGS") or "{}")
     except ValueError:
         return {}
-    if not isinstance(parsed, dict):
+    if not isinstance(declared, dict):
         return {}
-    result: dict[str, set[str]] = {}
-    for tool_name, arg_names in parsed.items():
-        if not isinstance(tool_name, str) or not tool_name or not isinstance(arg_names, list):
-            continue
-        result[tool_name] = {
-            name for name in arg_names if isinstance(name, str) and name
-        }
-    return result
+    return {
+        tool: [name for name in names if isinstance(name, str) and name]
+        for tool, names in declared.items()
+        if isinstance(tool, str) and tool and isinstance(names, list)
+    }
 
 
-def _unwrap_single_dict(
-    named: dict[str, Any],
-    *,
-    from_var_keyword: bool = False,
-    declared: set[str] | None = None,
-) -> dict[str, Any]:
-    """Unwrap single-mapping tool-input payloads while preserving domain dict parameters."""
-    if len(named) != 1:
+DECLARED_ARGUMENTS = _declared_arguments()
+
+
+def _model_arguments(tool: str, named: dict[str, Any], parameters: Any) -> dict[str, Any]:
+    """The arguments the model gave: ``named``, or the dict in it when the handler takes them all as one. The
+    contract says which: it declares that dict's keys, and not the handler's parameter that holds them.
+    (`livekit_tool_trace_bootstrap._model_arguments` is the same rule; keep the two alike.)"""
+    declared = DECLARED_ARGUMENTS.get(tool)
+    if declared is None or len(named) != 1:
         return named
-    param_name, raw_value = next(iter(named.items()))
-    if not isinstance(raw_value, Mapping) or not all(
-        isinstance(key, str) for key in raw_value
-    ):
+    [(name, value)] = named.items()
+    if name in declared or name not in parameters or not isinstance(value, Mapping):
         return named
-    inner = dict(raw_value)
-    if declared is not None:
-        if param_name in declared:
-            return named
-        if not inner or any(key in declared for key in inner):
-            return inner
-    if from_var_keyword:
+    if not all(isinstance(key, str) for key in value) or (value and set(declared).isdisjoint(value)):
         return named
-    if FRAMEWORK == "claude_agent_sdk" or param_name in _SINGLE_DICT_ARG_NAMES:
-        return inner
-    return named
+    return dict(value)
 
 
-def _arguments(
-    function: Any,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    *,
-    tool: str = "",
-) -> dict[str, Any]:
-    from_var_keyword = False
+def _arguments(function: Any, args: tuple[Any, ...], kwargs: dict[str, Any], tool: str = "") -> dict[str, Any]:
+    parameters: list[str] = []
     try:
         sig = inspect.signature(function)
         bound = sig.bind_partial(*args, **kwargs)
         named: dict[str, Any] = {}
-        has_regular_param = False
-        has_var_kw_entries = False
         for param_name, value in bound.arguments.items():
-            if param_name in ("self", "cls"):
-                continue
             param = sig.parameters.get(param_name)
             if (
                 param is not None
@@ -261,36 +226,14 @@ def _arguments(
                 and isinstance(value, dict)
             ):
                 named.update(value)
-                if value:
-                    has_var_kw_entries = True
             else:
-                named[param_name] = (
-                    dict(value)
-                    if isinstance(value, Mapping) and not isinstance(value, dict)
-                    else value
-                )
-                has_regular_param = True
-        from_var_keyword = has_var_kw_entries and not has_regular_param
+                named[param_name] = value
+                parameters.append(param_name)
     except (TypeError, ValueError):
-        named = {
-            **{
-                f"arg{index}": (
-                    dict(value)
-                    if isinstance(value, Mapping) and not isinstance(value, dict)
-                    else value
-                )
-                for index, value in enumerate(args)
-            },
-            **kwargs,
-        }
-        from_var_keyword = bool(kwargs) and not args
+        named = {**{f"arg{index}": value for index, value in enumerate(args)}, **kwargs}
     named.pop("self", None)
     named.pop("cls", None)
-    declared = _declared_tool_args().get(tool) if tool else None
-    named = _unwrap_single_dict(
-        named, from_var_keyword=from_var_keyword, declared=declared
-    )
-    return json.loads(json.dumps(named, default=str))
+    return json.loads(json.dumps(_model_arguments(tool, named, parameters), default=str))
 
 
 def _held(decision: dict[str, Any]) -> BaseException:
@@ -370,13 +313,17 @@ def _world_call(tool: str, arguments: dict[str, Any]) -> tuple[bool, str]:
 
 
 def _routed_arguments(
-    function: Any,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    *,
-    tool: str = "",
+    function: Any, args: tuple[Any, ...], kwargs: dict[str, Any], tool: str = ""
 ) -> dict[str, Any]:
-    return _arguments(function, args, kwargs, tool=tool)
+    if FRAMEWORK != "claude_agent_sdk":
+        return _arguments(function, args, kwargs, tool)
+    named = _arguments(function, args, kwargs)
+    if len(named) == 1:
+        # An SDK tool's handler takes the model's arguments as one dict.
+        [only] = named.values()
+        if isinstance(only, dict):
+            return only
+    return named
 
 
 def _routed_answer(ok: bool, text: str) -> Any:
@@ -396,7 +343,7 @@ def _routed(tool: str, function: Any) -> Any:
 
         @functools.wraps(function)
         async def routed_async(*args: Any, **kwargs: Any) -> Any:
-            arguments = _routed_arguments(function, args, kwargs, tool=tool)
+            arguments = _routed_arguments(function, args, kwargs, tool)
             return _routed_answer(*(await asyncio.to_thread(_world_call, tool, arguments)))
 
         routed_async.__annotations__ = _resolved_annotations(function)
@@ -405,9 +352,7 @@ def _routed(tool: str, function: Any) -> Any:
 
     @functools.wraps(function)
     def routed(*args: Any, **kwargs: Any) -> Any:
-        return _routed_answer(
-            *_world_call(tool, _routed_arguments(function, args, kwargs, tool=tool))
-        )
+        return _routed_answer(*_world_call(tool, _routed_arguments(function, args, kwargs, tool)))
 
     routed.__annotations__ = _resolved_annotations(function)
     routed.__alk_world_door__ = True  # type: ignore[attr-defined]
@@ -461,9 +406,7 @@ def door(tool: str) -> Any:
 
             @functools.wraps(function)
             async def held_async(*args: Any, **kwargs: Any) -> Any:
-                decision = await asyncio.to_thread(
-                    _begin, tool, _arguments(function, args, kwargs, tool=tool)
-                )
+                decision = await asyncio.to_thread(_begin, tool, _arguments(function, args, kwargs, tool))
                 if decision is not None and decision.get("run") is False:
                     if decision.get("mode") == "timeout_before_commit":
                         await asyncio.sleep(_delay(decision))
@@ -493,7 +436,7 @@ def door(tool: str) -> Any:
 
         @functools.wraps(function)
         def held(*args: Any, **kwargs: Any) -> Any:
-            decision = _begin(tool, _arguments(function, args, kwargs, tool=tool))
+            decision = _begin(tool, _arguments(function, args, kwargs, tool))
             if decision is not None and decision.get("run") is False:
                 if decision.get("mode") == "timeout_before_commit":
                     time.sleep(_delay(decision))

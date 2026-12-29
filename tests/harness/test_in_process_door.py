@@ -2982,171 +2982,84 @@ def test_js_in_process_door_preserves_frozen_class_prototypes_and_private_fields
         server.server_close()
 
 
-def test_single_dict_tool_handlers_unwrap_arguments_for_door_and_sub_goals(monkeypatch):
+def test_a_handler_that_takes_its_arguments_as_one_dict_is_logged_by_the_contract_s_names(monkeypatch):
+    """The agent's framework hands its handlers the model's arguments as one dict. The contract declares the
+    arguments in it, and a sub-goal's check reads them by those names."""
     import asyncio
-    from types import MappingProxyType
 
     from fi.alk.harness.checks import run_check
     from fi.alk.harness.world.runtime import Call
 
     in_process, log = _door()
     _wired(monkeypatch, in_process)
-    monkeypatch.setattr(bootstrap, "FRAMEWORK", "")
-    monkeypatch.delenv("ALK_TOOL_DECLARED_ARGS", raising=False)
+    monkeypatch.setattr(
+        bootstrap,
+        "DECLARED_ARGUMENTS",
+        {"add_to_cart": ["product_id", "quantity"], "get_cart": [], "get_product": ["product_id"]},
+        raising=False,
+    )
 
-    class ToolExecutor:
-        @bootstrap.door("search_products")
-        async def _search_products(self, tool_input):
-            return {"count": 1, "query": tool_input["query"]}
-
+    class Executor:
         @bootstrap.door("add_to_cart")
         async def _add_to_cart(self, tool_input):
-            return {"added": tool_input["product_id"], "qty": tool_input["quantity"]}
+            return {"added": tool_input["product_id"]}
 
         @bootstrap.door("get_cart")
         async def _get_cart(self, _):
             return {"items": []}
 
-        @bootstrap.door("get_product_details")
-        def _get_product_details(self, tool_args):
-            return {"id": tool_args["product_id"]}
+        @bootstrap.door("get_product")
+        def _get_product(self, payload):
+            return {"id": payload["product_id"]}
 
-    executor = ToolExecutor()
-    asyncio.run(executor._search_products({"query": "laptop stand", "limit": 5}))
-    asyncio.run(executor._add_to_cart({"product_id": "AR-1107", "quantity": 1}))
+    executor = Executor()
+    asyncio.run(executor._add_to_cart({"product_id": "P1", "quantity": 1}))
     asyncio.run(executor._get_cart({}))
-    executor._get_product_details(MappingProxyType({"product_id": "AR-1107"}))
+    executor._get_product(payload={"product_id": "P1"})
 
-    assert [(r["name"], r["arguments"]) for r in log.rows()] == [
-        ("search_products", {"query": "laptop stand", "limit": 5}),
-        ("add_to_cart", {"product_id": "AR-1107", "quantity": 1}),
+    rows = log.rows()
+    assert [(row["name"], row["arguments"]) for row in rows] == [
+        ("add_to_cart", {"product_id": "P1", "quantity": 1}),
         ("get_cart", {}),
-        ("get_product_details", {"product_id": "AR-1107"}),
+        ("get_product", {"product_id": "P1"}),
     ]
-
-    calls = [
-        Call(name=r["name"], arguments=r["arguments"], ok=True, result=r["result"])
-        for r in log.rows()
-    ]
-    check_source = (
+    check = (
         "def check(world, calls):\n"
-        "    added = [c for c in calls if c.name == 'add_to_cart']\n"
-        "    if not any(c.arguments.get('product_id') == 'AR-1107' and c.arguments.get('quantity') == 1 for c in added):\n"
-        "        return f'wrong args: {[c.arguments.get(\"product_id\") for c in added]}'\n"
+        "    if not any(c.name == 'add_to_cart' and c.arguments.get('product_id') == 'P1' for c in calls):\n"
+        "        return 'P1 was not added'\n"
     )
-    assert run_check(check_source, None, calls).held
+    calls = [Call(name=row["name"], arguments=row["arguments"], ok=True, result=row["result"]) for row in rows]
+    assert run_check(check, None, calls).held
 
 
-def test_single_dict_unwrapping_preserves_domain_dicts_multi_args_kwargs_and_non_dicts(
-    monkeypatch,
-):
+@pytest.mark.parametrize(
+    "declared",
+    [{}, {"run_tool": ["tool_input"], "emit": ["body"], "get_state": []}],
+    ids=["no_contract", "dict_is_not_the_arguments"],
+)
+def test_a_dict_the_contract_does_not_read_as_the_arguments_is_logged_as_passed(monkeypatch, declared):
     in_process, log = _door()
     _wired(monkeypatch, in_process)
-    monkeypatch.setattr(bootstrap, "FRAMEWORK", "")
-    monkeypatch.delenv("ALK_TOOL_DECLARED_ARGS", raising=False)
+    monkeypatch.setattr(bootstrap, "DECLARED_ARGUMENTS", declared, raising=False)
 
-    @bootstrap.door("set_filters")
-    def set_filters(filters):
-        return filters
+    @bootstrap.door("run_tool")
+    def run_tool(tool_input):
+        return "ok"
 
-    @bootstrap.door("search_multi")
-    def search_multi(query, filters):
-        return (query, filters)
+    @bootstrap.door("emit")
+    def emit(**kwargs):
+        return "ok"
 
-    @bootstrap.door("emit_kwargs")
-    def emit_kwargs(**kwargs):
-        return kwargs
+    @bootstrap.door("get_state")
+    def get_state(_):
+        return "ok"
 
-    @bootstrap.door("ask_text")
-    def ask_text(input):
-        return input
+    run_tool({"query": "x"})
+    emit(tool_input={"body": "b"})  # the caller's own argument name, not a parameter of the handler
+    get_state({"messages": []})
 
-    @bootstrap.door("int_key_map")
-    def int_key_map(tool_input):
-        return tool_input
-
-    @bootstrap.door("query_records")
-    def query_records(params):
-        return params
-
-    @bootstrap.door("run_input")
-    def run_input(input):
-        return input
-
-    @bootstrap.door("handle_args")
-    def handle_args(args):
-        return args
-
-    @bootstrap.door("dispatch_arguments")
-    def dispatch_arguments(arguments):
-        return arguments
-
-    set_filters({"brand": "acme"})
-    search_multi("stand", {"max_price": 50})
-    emit_kwargs(args={"a": 1})
-    emit_kwargs(tool_input={"b": 2})
-    ask_text("plain string")
-    int_key_map({1: "one"})
-    query_records({"page": 3})
-    run_input({"topic": "billing"})
-    handle_args({"id": "A1"})
-    dispatch_arguments({"limit": 10})
-
-    assert [(r["name"], r["arguments"]) for r in log.rows()] == [
-        ("set_filters", {"filters": {"brand": "acme"}}),
-        ("search_multi", {"query": "stand", "filters": {"max_price": 50}}),
-        ("emit_kwargs", {"args": {"a": 1}}),
-        ("emit_kwargs", {"tool_input": {"b": 2}}),
-        ("ask_text", {"input": "plain string"}),
-        ("int_key_map", {"tool_input": {"1": "one"}}),
-        ("query_records", {"params": {"page": 3}}),
-        ("run_input", {"input": {"topic": "billing"}}),
-        ("handle_args", {"args": {"id": "A1"}}),
-        ("dispatch_arguments", {"arguments": {"limit": 10}}),
+    assert [(row["name"], row["arguments"]) for row in log.rows()] == [
+        ("run_tool", {"tool_input": {"query": "x"}}),
+        ("emit", {"tool_input": {"body": "b"}}),
+        ("get_state", {"_": {"messages": []}}),
     ]
-
-    # Under claude_agent_sdk, single-dict handlers (e.g. def tool(args)) still unwrap.
-    monkeypatch.setattr(bootstrap, "FRAMEWORK", "claude_agent_sdk")
-    handle_args({"id": "A2"})
-    assert log.rows()[-1]["arguments"] == {"id": "A2"}
-
-
-def test_declared_tool_args_guides_custom_wrapper_and_preserves_explicit_dict_arg(
-    monkeypatch,
-):
-    in_process, log = _door()
-    _wired(monkeypatch, in_process)
-    monkeypatch.setattr(bootstrap, "FRAMEWORK", "")
-    monkeypatch.setenv(
-        "ALK_TOOL_DECLARED_ARGS",
-        json.dumps(
-            {
-                "add_to_cart": ["product_id", "quantity"],
-                "query_records": ["params"],
-                "empty_tool": ["unused_opt"],
-            }
-        ),
-    )
-
-    @bootstrap.door("add_to_cart")
-    def add_to_cart(payload):
-        return payload
-
-    @bootstrap.door("query_records")
-    def query_records(params):
-        return params
-
-    @bootstrap.door("empty_tool")
-    def empty_tool(body):
-        return body
-
-    add_to_cart({"product_id": "AR-1104", "quantity": 2})
-    query_records({"page": 3})
-    empty_tool({})
-
-    assert [(r["name"], r["arguments"]) for r in log.rows()] == [
-        ("add_to_cart", {"product_id": "AR-1104", "quantity": 2}),
-        ("query_records", {"params": {"page": 3}}),
-        ("empty_tool", {}),
-    ]
-

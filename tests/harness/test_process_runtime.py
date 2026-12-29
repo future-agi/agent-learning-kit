@@ -14279,6 +14279,70 @@ def test_the_sealed_harness_interpreter_falls_back_to_this_process_only_where_mi
     assert runtime.harness_interpreter(["node", "x.js"]) == ["node", "x.js"]
 
 
+def test_a_process_whose_tool_calls_are_recorded_is_told_the_contracts_argument_names(
+    tmp_path: Path,
+) -> None:
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "tools": [
+                    {"name": "add_to_cart", "args": ["product_id", "quantity"]},
+                    {"name": "get_cart", "args": []},
+                    {"name": "", "args": ["empty_name"]},
+                    {"args": ["no_name"]},
+                ]
+            }
+        )
+    )
+    bindings = json.dumps([{"name": "add_to_cart", "module": "shop", "callable": "add"}])
+
+    def spawned(work: Path, setting: str | None, folder: Path | None) -> dict[str, dict[str, str]]:
+        def bound(body: dict[str, Any]) -> dict[str, Any]:
+            body["readiness"] = []
+            if setting:
+                body["processes"][2]["environment"] = {setting: bindings}
+            return body
+
+        manifest = _manifest(bound)
+        for name in ("tools-api", "agent"):
+            pr.build_tree_dir(work, name).mkdir(parents=True)
+        envs: dict[str, dict[str, str]] = {}
+
+        def fake_runner(argv, *, cwd, env, log_path, user=None, group=None):
+            envs[argv[0]] = dict(env)
+            return FakeHandle()
+
+        context = pr.SpawnContext(
+            work_directory=work,
+            port_plan=pr.plan_ports(manifest, instances=1),
+            credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
+            secret_values={},
+            secret_purposes={},
+            runner=fake_runner,
+            sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+            bundle_dir=folder,
+        )
+        pr.spawn_world(manifest, world_index=0, context=context)
+        return envs
+
+    for setting in ("ALK_WORLD_DOOR_BINDINGS", "ALK_TOOL_TRACE_BINDINGS"):
+        envs = spawned(tmp_path / setting, setting, bundle_dir)
+        told = {argv0: env["ALK_TOOL_DECLARED_ARGS"] for argv0, env in envs.items() if "ALK_TOOL_DECLARED_ARGS" in env}
+        assert {argv0: json.loads(names) for argv0, names in told.items()} == {
+            "python3": {"add_to_cart": ["product_id", "quantity"], "get_cart": []}
+        }
+
+    for work, setting, folder in (
+        ("unbound", None, bundle_dir),
+        ("no-contract", "ALK_WORLD_DOOR_BINDINGS", tmp_path / "missing"),
+        ("no-bundle", "ALK_WORLD_DOOR_BINDINGS", None),
+    ):
+        envs = spawned(tmp_path / work, setting, folder)
+        assert not [argv0 for argv0, env in envs.items() if "ALK_TOOL_DECLARED_ARGS" in env]
+
+
 def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_the_trainers_key(
     tmp_path: Path,
 ) -> None:

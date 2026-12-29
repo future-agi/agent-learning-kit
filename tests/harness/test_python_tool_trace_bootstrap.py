@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from types import MappingProxyType
 
 import pytest
 
@@ -2288,68 +2289,67 @@ def test_a_coroutine_that_catches_the_cancel_and_later_ends_on_its_own_error(
         assert (is_error, "cancel" in output) == (False, True)
 
 
-def test_python_tracer_unwraps_single_dict_tool_inputs_and_respects_declared_args(
-    tmp_path: Path,
-) -> None:
+def test_the_trace_and_the_worlds_door_record_the_same_arguments(tmp_path: Path) -> None:
+    """The two hooks load without ALK beside them, so each has its own copy of the rule: one call goes through
+    both here, and both must record what the contract makes of it."""
+    door = Path(__file__).resolve().parents[2] / "src/fi/alk/harness/in_process_door_bootstrap.py"
+    shutil.copy2(door, tmp_path / "in_process_door_bootstrap.py")
     (tmp_path / "shop.py").write_text(
-        "class Executor:\n"
-        "    def _add_to_cart(self, tool_input):\n"
-        "        return tool_input['product_id']\n"
-        "    def _get_cart(self, _):\n"
-        "        return []\n"
-        "    def set_filters(self, filters):\n"
-        "        return filters\n"
-        "    def ask(self, input):\n"
-        "        return input\n"
-        "    def custom_wrap(self, payload):\n"
-        "        return payload['sku']\n"
-        "    def explicit_params(self, params):\n"
-        "        return params['page']\n",
-        encoding="utf-8",
+        "def add_to_cart(tool_input):\n    return 'ok'\n"
+        "def get_cart(_):\n    return 'ok'\n"
+        "def run_tool(tool_input):\n    return 'ok'\n"
+        "def set_filters(filters):\n    return 'ok'\n"
+        "def search(query, filters):\n    return 'ok'\n"
+        "def unlisted(tool_input):\n    return 'ok'\n"
     )
-    bindings = [
-        {"name": "add_to_cart", "module": "shop", "callable": "Executor._add_to_cart"},
-        {"name": "get_cart", "module": "shop", "callable": "Executor._get_cart"},
-        {"name": "set_filters", "module": "shop", "callable": "Executor.set_filters"},
-        {"name": "ask", "module": "shop", "callable": "Executor.ask"},
-        {"name": "custom_wrap", "module": "shop", "callable": "Executor.custom_wrap"},
-        {
-            "name": "explicit_params",
-            "module": "shop",
-            "callable": "Executor.explicit_params",
-        },
+    # Tool, positional arguments, keyword arguments, what both record.
+    cases = [
+        ("add_to_cart", [{"product_id": "P1"}], {}, {"product_id": "P1"}),
+        ("add_to_cart", [], {"tool_input": {"product_id": "P1"}}, {"product_id": "P1"}),
+        ("add_to_cart", [MappingProxyType({"product_id": "P1"})], {}, {"product_id": "P1"}),
+        ("add_to_cart", [{"other": "x"}], {}, {"tool_input": {"other": "x"}}),
+        ("add_to_cart", [{1: "one"}], {}, {"tool_input": {"1": "one"}}),
+        ("add_to_cart", ["P1"], {}, {"tool_input": "P1"}),
+        ("get_cart", [{}], {}, {}),
+        ("run_tool", [{"query": "x"}], {}, {"tool_input": {"query": "x"}}),
+        ("set_filters", [{"brand": "acme"}], {}, {"filters": {"brand": "acme"}}),
+        ("search", ["stand", {"brand": "acme"}], {}, {"query": "stand", "filters": {"brand": "acme"}}),
+        ("unlisted", [{"product_id": "P1"}], {}, {"tool_input": {"product_id": "P1"}}),
     ]
-    trace, env = _trace_environment(tmp_path, bindings)
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {"name": name, "module": "shop", "callable": name}
+            for name in ("add_to_cart", "get_cart", "run_tool", "set_filters", "search", "unlisted")
+        ],
+    )
     env["ALK_TOOL_DECLARED_ARGS"] = json.dumps(
         {
-            "custom_wrap": ["sku", "qty"],
+            "add_to_cart": ["product_id", "quantity"],
+            "get_cart": [],
+            "run_tool": ["tool_input"],
+            "set_filters": ["filters"],
+            "search": ["query", "filters"],
         }
     )
-    subprocess.run(
+    result = subprocess.run(
         [
             _TRACED_PYTHON,
             "-c",
-            "from shop import Executor\n"
-            "ex = Executor()\n"
-            "ex._add_to_cart({'product_id': 'AR-1107', 'quantity': 1})\n"
-            "ex._get_cart({})\n"
-            "ex.set_filters({'brand': 'acme'})\n"
-            "ex.ask('plain')\n"
-            "ex.custom_wrap({'sku': 'S1', 'qty': 2})\n"
-            "ex.explicit_params({'page': 4})\n",
+            "import json\n"
+            "from types import MappingProxyType as mappingproxy\n"
+            "import in_process_door_bootstrap as hook\n"
+            "import shop\n"
+            "hook._begin = lambda tool, arguments: print(json.dumps([tool, arguments]))\n"
+            f"for tool, args, kwargs, _ in {cases!r}:\n"
+            "    hook.door(tool)(getattr(shop, tool))(*args, **kwargs)\n",
         ],
         check=True,
         text=True,
         capture_output=True,
         env=env,
     )
-    records = [json.loads(line) for line in trace.read_text().splitlines()]
-    assert [(r["name"], r["arguments"]) for r in records] == [
-        ("add_to_cart", {"product_id": "AR-1107", "quantity": 1}),
-        ("get_cart", {}),
-        ("set_filters", {"filters": {"brand": "acme"}}),
-        ("ask", {"input": "plain"}),
-        ("custom_wrap", {"sku": "S1", "qty": 2}),
-        ("explicit_params", {"params": {"page": 4}}),
-    ]
-
+    expected = [[tool, recorded] for tool, _, _, recorded in cases]
+    assert [json.loads(line) for line in result.stdout.splitlines()] == expected
+    traced = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [[record["name"], record["arguments"]] for record in traced] == expected

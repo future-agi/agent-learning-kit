@@ -69,59 +69,39 @@ _MAX_VALUE_CHARS = 2000
 _MAX_DEPTH = 32
 _MAX_NODES = 256
 _MAX_LIST_ITEMS = 64
-_TOOL_DECLARED_ARGS_ENV = "ALK_TOOL_DECLARED_ARGS"
-_SINGLE_DICT_ARG_NAMES = frozenset(
-    {
-        "_",
-        "tool_input",
-        "tool_args",
-        "tool_arguments",
-        "tool_params",
-    }
-)
 
 
-def _declared_tool_args() -> dict[str, set[str]]:
-    raw = os.environ.get(_TOOL_DECLARED_ARGS_ENV, "").strip()
-    if not raw:
-        return {}
+def _declared_arguments() -> dict[str, list[str]]:
+    """The argument names the agent's contract declares for each tool."""
     try:
-        parsed = json.loads(raw)
+        declared = json.loads(os.environ.get("ALK_TOOL_DECLARED_ARGS") or "{}")
     except ValueError:
         return {}
-    if not isinstance(parsed, dict):
+    if not isinstance(declared, dict):
         return {}
-    result: dict[str, set[str]] = {}
-    for tool_name, arg_names in parsed.items():
-        if not isinstance(tool_name, str) or not tool_name or not isinstance(arg_names, list):
-            continue
-        result[tool_name] = {
-            name for name in arg_names if isinstance(name, str) and name
-        }
-    return result
+    return {
+        tool: [name for name in names if isinstance(name, str) and name]
+        for tool, names in declared.items()
+        if isinstance(tool, str) and tool and isinstance(names, list)
+    }
 
 
-def _unwrap_single_dict_arguments(
-    named: dict[str, Any], tool_name: str, declared_map: dict[str, set[str]]
-) -> dict[str, Any]:
-    if len(named) != 1:
+DECLARED_ARGUMENTS = _declared_arguments()
+
+
+def _model_arguments(tool: str, named: dict[str, Any], parameters: Any) -> dict[str, Any]:
+    """The arguments the model gave: ``named``, or the dict in it when the handler takes them all as one. The
+    contract says which: it declares that dict's keys, and not the handler's parameter that holds them.
+    (`in_process_door_bootstrap._model_arguments` is the same rule; keep the two alike.)"""
+    declared = DECLARED_ARGUMENTS.get(tool)
+    if declared is None or len(named) != 1:
         return named
-    param_name, raw_value = next(iter(named.items()))
-    if not isinstance(raw_value, Mapping) or not all(
-        isinstance(key, str) for key in raw_value
-    ):
+    [(name, value)] = named.items()
+    if name in declared or name not in parameters or not isinstance(value, Mapping):
         return named
-    inner = dict(raw_value)
-    declared = declared_map.get(tool_name) if tool_name else None
-    if declared is not None:
-        if param_name in declared:
-            return named
-        if not inner or any(key in declared for key in inner):
-            return inner
-    framework = os.environ.get("ALK_WORLD_DOOR_FRAMEWORK", "").strip()
-    if framework == "claude_agent_sdk" or param_name in _SINGLE_DICT_ARG_NAMES:
-        return inner
-    return named
+    if not all(isinstance(key, str) for key in value) or (value and set(declared).isdisjoint(value)):
+        return named
+    return dict(value)
 
 
 def _sign_hook_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -960,17 +940,15 @@ def _install_declared_python_tools() -> None:
             None,
         )
 
-    declared_tool_args = _declared_tool_args()
-
-    def collect_arguments(frame: Any, tool_name: str = "") -> dict[str, Any]:
+    def collect_arguments(frame: Any, key: str) -> dict[str, Any]:
         code = frame.f_code
-        parameter_count = code.co_argcount + code.co_kwonlyargcount
+        parameters = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
         named = {
             name: frame.f_locals[name]
-            for name in code.co_varnames[:parameter_count]
+            for name in parameters
             if name in frame.f_locals and name not in {"self", "cls"}
         }
-        return _unwrap_single_dict_arguments(named, tool_name, declared_tool_args)
+        return _model_arguments(key, named, parameters)
 
     def write_record(
         key: str, get_arguments: Any, value: Any, raised: bool, started: float
@@ -1127,9 +1105,7 @@ def _install_declared_python_tools() -> None:
                 return
             active.busy = True
             try:
-                write_record(
-                    key, lambda: collect_arguments(frame, key), value, raised, started
-                )
+                write_record(key, lambda: collect_arguments(frame, key), value, raised, started)
             finally:
                 active.busy = False
 

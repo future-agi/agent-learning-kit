@@ -4646,6 +4646,7 @@ def spawn_source_process(
     site_key: str | None = None,
     runtime_validation: bool = False,
     build_inputs: Mapping[str, str] | None = None,
+    declared_tool_args: Mapping[str, Sequence[str]] | None = None,
 ) -> SpawnedWorldProcess:
     """§2b: `run_command` is exec'd once per world. A tool process (`svc-tools`) starts in
     `/work/build/<name>/`, read-only by convention at run time, unless it needs a private copy
@@ -4662,6 +4663,9 @@ def spawn_source_process(
     its names replace or extend the process environment (`OTEL_RESOURCE_ATTRIBUTES` is appended
     to the customer's own value), and `FI_SIMULATION_EXPORT` in it places the mark hook beside
     the world directory's `sitecustomize.py`. This function repeats none of that decision.
+
+    `declared_tool_args` is the contract's argument names per tool; the world's door and the tool trace read a
+    handler that takes all its arguments as one dict by them.
     """
     customer_code_environment = dict(customer_code_environment or {})
     resolved_user = _resolve_process_user(
@@ -5093,6 +5097,8 @@ def spawn_source_process(
         or node_tool_trace_due
     ):
         env["ALK_CALL_EXECUTION_FILE"] = str(world_dir.parent / SIMULATION_CALL_FILE)
+    if declared_tool_args:
+        env["ALK_TOOL_DECLARED_ARGS"] = json.dumps(declared_tool_args, sort_keys=True)
     if process.local_auth:
         process.local_auth.reject_collisions(set(env) | set(secret_values))
         token = (local_auth_values or {}).get(process.local_auth.server_environment)
@@ -8080,6 +8086,9 @@ def spawn_world(
                         and name == manifest.runtime.control_service
                     ),
                     build_inputs=context.build_inputs or None,
+                    declared_tool_args=_declared_tool_args(context.bundle_dir)
+                    if _TOOL_BINDINGS & effective_process.environment.keys()
+                    else None,
                 )
             handles[name] = handle
             if isinstance(process, SourceProcess) and process.started_check is not None:
@@ -11728,18 +11737,43 @@ def _egress_unknown(reason: str) -> ProcessRuntimeError:
     )
 
 
-def _egress_tools_by_host(bundle_dir: Path | None) -> dict[str, str]:
-    """The contract's tools by the host of the dependency they reach, so a blocked call can name its tool."""
+def _sealed_contract(bundle_dir: Path | None) -> dict[str, Any]:
+    """The bundle's `contract.json`; empty when there is none to read."""
     try:
         contract = json.loads(
             (Path(bundle_dir) / "contract.json").read_text(encoding="utf-8")
         )
     except (OSError, TypeError, ValueError):
         return {}
+    return contract if isinstance(contract, dict) else {}
+
+
+# The processes whose tool calls are recorded by name: behind the world's door, or by the tool trace.
+_TOOL_BINDINGS = frozenset({"ALK_WORLD_DOOR_BINDINGS", "ALK_TOOL_TRACE_BINDINGS"})
+
+
+def _declared_tool_args(bundle_dir: Path | None) -> dict[str, list[str]]:
+    """The argument names the sealed contract declares for each tool."""
+    from .contract import ToolSpec
+
+    tools = _sealed_contract(bundle_dir).get("tools")
+    if not isinstance(tools, list):
+        return {}
+    declared: dict[str, list[str]] = {}
+    for raw in tools:
+        try:
+            tool = ToolSpec.model_validate(raw)
+        except ValidationError:
+            continue
+        if tool.name:
+            declared[tool.name] = tool.args
+    return declared
+
+
+def _egress_tools_by_host(bundle_dir: Path | None) -> dict[str, str]:
+    """The contract's tools by the host of the dependency they reach, so a blocked call can name its tool."""
     found: dict[str, str] = {}
-    for dependency in (
-        contract.get("dependencies") or [] if isinstance(contract, dict) else []
-    ):
+    for dependency in _sealed_contract(bundle_dir).get("dependencies") or []:
         if not isinstance(dependency, dict):
             continue
         host = str((dependency.get("reached") or {}).get("host") or "").strip().lower()
