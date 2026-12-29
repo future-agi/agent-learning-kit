@@ -7300,11 +7300,17 @@ def _python_start_refusal(
             server = module.split(".")[0] in _APP_SERVERS
             return _app_module_refusal(rest, bound, tree, server=server)
         if flag == "-c":
-            if index + 2 != len(arguments):
-                return "it runs python -c code, which compose can't read"
-            return _adapter_refusal(
-                arguments[index + 1], bound, environment, folder, tree
-            )
+            if index + 2 == len(arguments):
+                return _adapter_refusal(
+                    arguments[index + 1], bound, environment, folder, tree
+                )
+            if (
+                index + 3 == len(arguments)
+                and arguments[index + 1] == _callback_adapter_source()
+                and arguments[index + 2] == _langgraph_adapter_source()
+            ):
+                return ""
+            return "it runs python -c code, which compose can't read"
         if flag in _PYTHON_VALUE_FLAGS:
             index += 2
             continue
@@ -9308,14 +9314,13 @@ def resolve_environment_plan(
         )
         graph_entrypoint = (
             _langgraph_entrypoint(run_folder)
-            if not is_livekit and contract_modality == "chat" and not runtime_command
+            if not is_livekit
+            and contract_modality == "chat"
+            and not runtime_command
+            and not (contract_is_callback and contract_interface_entrypoint)
             else None
         )
-        is_graph = (
-            graph_entrypoint is not None
-            and not discovered_callback
-            and not (contract_is_callback and contract_interface_entrypoint)
-        )
+        is_graph = graph_entrypoint is not None and not discovered_callback
         is_callback = (
             not is_livekit
             and not is_graph
@@ -9473,11 +9478,24 @@ def resolve_environment_plan(
             module_file = run_folder / f"{module}.py"
             if module_file.is_file():
                 _install_root_for(root, run_folder, module_file)
-        if is_command_adapter or is_graph:
-            from .chat_call_runner import _chat_target_timeout_seconds, agent_chat_timeout_seconds
+        callback_carries_langgraph = bool(
+            is_callback
+            and contract_is_callback
+            and contract_interface_entrypoint
+            and contract_modality == "chat"
+        )
+        if is_command_adapter or is_graph or callback_carries_langgraph:
+            from .chat_call_runner import (
+                _chat_target_timeout_seconds,
+                agent_chat_timeout_seconds,
+            )
 
             deadline = agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds()
-            key = "ALK_LANGGRAPH_TIMEOUT_SECONDS" if is_graph else "ALK_SUBPROCESS_TIMEOUT_SECONDS"
+            key = (
+                "ALK_LANGGRAPH_TIMEOUT_SECONDS"
+                if (is_graph or callback_carries_langgraph)
+                else "ALK_SUBPROCESS_TIMEOUT_SECONDS"
+            )
             # Leave time for the bridge to send its response before the caller's deadline.
             environment[key] = str(deadline - min(1.0, deadline / 10))
         if is_graph:
@@ -9580,9 +9598,14 @@ def resolve_environment_plan(
             )
         if is_callback:
             python_command = process.run_command
+            adapter_args = (
+                ["-c", _callback_adapter_source(), _langgraph_adapter_source()]
+                if callback_carries_langgraph
+                else ["-c", _callback_adapter_source()]
+            )
             process = process.model_copy(
                 update={
-                    "run_command": python_command + ["-c", _callback_adapter_source()],
+                    "run_command": python_command + adapter_args,
                     "started_check": StartedCheck(port=True, timeout_seconds=180),
                 }
             )

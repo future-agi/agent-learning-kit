@@ -17,6 +17,20 @@ All notable release changes for Agent Learning Kit are tracked here.
   cut-off warnings are said once per run for each kind, not once per batch; `alk_truncated` still marks every
   batch's rows. On a Postgres world, `records()` reads the one table asked for, so serving the clock line no
   longer reads every table at each episode open (`fi.alk.harness.world.stores.postgres`).
+- Hand over explicit `module:graph` compiled LangGraph entrypoints from the callback adapter to the LangGraph
+  HTTP adapter at load time and attach a default `InMemoryStore` when a compiled graph has `store is None`
+  (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.callback_http_adapter`,
+  `fi.alk.harness.langgraph_http_adapter`): every explicit chat callable entrypoint receives
+  `ALK_LANGGRAPH_TIMEOUT_SECONDS` matching the agent's chat deadline (default or `chat_call_timeout_seconds`)
+  and passes the LangGraph adapter source to `callback_http_adapter.main()`, which inspects the loaded object
+  once on the same event loop and hands over to `langgraph_http_adapter` only when `langgraph.graph.state` is
+  already in `sys.modules` and the loaded object is a compiled `CompiledStateGraph` taking a `messages` state
+  (including bindings and bound `ainvoke`/`invoke` methods). Implicit `langgraph.json` graphs with no explicit
+  entrypoint keep their existing plan-time route, plain callables never import LangGraph or LangChain,
+  checkpointer graphs remain refused at load, explicit stores are preserved, the default `InMemoryStore` lives
+  for the whole process, and LangGraph functional-API (`@entrypoint`) workflows, non-messages state graphs,
+  plain callables, classes, lambdas, partials, decorated callables, imported functions, rebound attributes,
+  and non-LangGraph runnables stay on `callback_http_adapter`.
 - A Node agent's simulation traces reach the simulation project (`fi.alk.harness.simulation_mark_node`,
   `fi.alk.harness.simulation_mark_bootstrap`, TH-16369). The Node trace hook also covers the undici `Agent`, which
   `@traceai/fi-core` 1.4.2 sends through, and undici's own `fetch`. A Node process that the command adapter starts

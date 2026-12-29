@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import gc
 import importlib
 import json
+import os
+import socket
+import subprocess
 import sys
 import threading
 import time
@@ -1607,3 +1611,1684 @@ def test_invoke_ignores_empty_or_invalid_tool_calls_strings(
     assert sys.modules["history_bad_tool_calls_graph.graph"].SEEN == [
         [{"role": "assistant", "content": "Still answering."}, kept]
     ]
+
+
+REAL_STORE_GRAPH = """
+from dataclasses import dataclass
+from langchain_core.messages import AIMessage
+from langgraph.graph import StateGraph, MessagesState, START, END
+from langgraph.runtime import Runtime
+
+
+@dataclass
+class Context:
+    user_id: str = "u1"
+
+
+async def call_model(state: MessagesState, runtime: Runtime[Context]):
+    user_id = runtime.context.user_id
+    last = state["messages"][-1]
+    query = last.content if hasattr(last, "content") else last["content"]
+    memories = await runtime.store.asearch(("memories", user_id), query=query, limit=10)
+    await runtime.store.aput(
+        ("memories", user_id),
+        f"mem-{len(memories)}",
+        {"content": query},
+    )
+    return {
+        "messages": [
+            AIMessage(content=f"user={user_id} count={len(memories)} last={query}")
+        ]
+    }
+
+
+builder = StateGraph(MessagesState, context_schema=Context)
+builder.add_node("call_model", call_model)
+builder.add_edge(START, "call_model")
+builder.add_edge("call_model", END)
+graph = builder.compile()
+"""
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "",
+        "\ngraph = graph.with_retry()\n",
+        "\ngraph = graph.with_config(tags=['source'])\n",
+    ],
+    ids=["plain", "with-retry", "with-config"],
+)
+def test_real_langgraph_without_store_receives_default_in_memory_store(
+    load, request, suffix: str
+) -> None:
+    pytest.importorskip("langgraph.store.memory")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    pkg = f"store_default_graph_{request.node.callspec.id.replace('-', '_')}"
+    adapter = load(REAL_STORE_GRAPH + suffix, pkg)
+
+    assert _turn(adapter, "likes hiking") == "user=u1 count=0 last=likes hiking"
+    assert _turn(adapter, "moved to Seattle") == "user=u1 count=1 last=moved to Seattle"
+
+
+def test_real_langgraph_with_explicit_store_preserves_source_store(load) -> None:
+    pytest.importorskip("langgraph.store.memory")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    source = REAL_STORE_GRAPH.replace(
+        "graph = builder.compile()",
+        "from langgraph.store.memory import InMemoryStore\n"
+        "explicit_store = InMemoryStore()\n"
+        "explicit_store.put(('memories', 'u1'), 'seed-1', {'content': 'vegan'})\n"
+        "graph = builder.compile(store=explicit_store)",
+    )
+    adapter = load(source, "store_explicit_graph")
+
+    assert _turn(adapter, "dinner?") == "user=u1 count=1 last=dinner?"
+    assert _turn(adapter, "dessert?") == "user=u1 count=2 last=dessert?"
+
+
+def test_default_in_memory_store_persists_across_conversations_in_same_process(
+    load,
+) -> None:
+    pytest.importorskip("langgraph.store.memory")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    adapter = load(REAL_STORE_GRAPH, "store_shared_process_graph")
+
+    first = adapter._invoke(
+        {"thread_id": "conv-1", "new_message": {"content": "likes tea"}}
+    )
+    second = adapter._invoke(
+        {"thread_id": "conv-2", "new_message": {"content": "prefers green"}}
+    )
+    assert first == {"content": "user=u1 count=0 last=likes tea"}
+    assert second == {"content": "user=u1 count=1 last=prefers green"}
+
+
+def _callable_job(*, timeout_seconds: float | None = None):
+    from fi.alk.harness.job import HarnessJob
+
+    agent: dict = {"connector": "auto", "secret_refs": {}}
+    if timeout_seconds is not None:
+        agent["config"] = {"chat_call_timeout_seconds": timeout_seconds}
+    return HarnessJob.model_validate(
+        {
+            "job_id": "job-lg-route",
+            "run_id": "run-lg-route",
+            "execution": "hosted",
+            "source": {"kind": "archive", "archive_artifact_id": "source-1"},
+            "agent": agent,
+            "scenario_count": 1,
+            "metadata": {},
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+
+
+def _plan_explicit_callable(
+    repo: Path, entrypoint: str, *, timeout_seconds: float | None = None
+):
+    from fi.alk.harness.bundle_author_v2 import resolve_environment_plan
+
+    plan = resolve_environment_plan(
+        repo,
+        _callable_job(timeout_seconds=timeout_seconds),
+        contract_modality="chat",
+        contract_interface_kind="callable",
+        contract_runtime={
+            "language": "python",
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": entrypoint,
+            },
+        },
+    )
+    return next(p for p in plan.processes if p.name == plan.control_service)
+
+
+def _plan_implicit_langgraph(repo: Path, *, timeout_seconds: float | None = None):
+    from fi.alk.harness.bundle_author_v2 import resolve_environment_plan
+
+    plan = resolve_environment_plan(
+        repo,
+        _callable_job(timeout_seconds=timeout_seconds),
+        contract_modality="chat",
+        contract_interface_kind="callable",
+        contract_runtime={
+            "language": "python",
+            "execution": "auto",
+            "command": [],
+        },
+    )
+    return next(p for p in plan.processes if p.name == plan.control_service)
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _planned_command_and_env(
+    control, port: int, *, extra_env: dict[str, str] | None = None
+) -> tuple[list[str], dict[str, str]]:
+    idx = control.run_command.index("-c")
+    cmd = [sys.executable, *control.run_command[idx:]]
+    env = {
+        **os.environ,
+        **{k: v for k, v in control.environment.items() if "{{" not in v},
+        "PORT": str(port),
+        **(extra_env or {}),
+    }
+    return cmd, env
+
+
+@contextlib.contextmanager
+def _serve_planned_adapter(
+    repo: Path, control, *, extra_env: dict[str, str] | None = None
+):
+    port = _free_port()
+    cmd, env = _planned_command_and_env(control, port, extra_env=extra_env)
+    process = subprocess.Popen(
+        cmd,
+        cwd=repo,
+        env=env,
+        stderr=subprocess.PIPE,
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=1) as resp:
+                    if resp.status == 200:
+                        break
+            except OSError:
+                try:
+                    process.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    continue
+                err = (
+                    process.stderr.read().decode("utf-8", errors="replace")
+                    if process.stderr
+                    else ""
+                )
+                pytest.fail(f"adapter exited early ({process.returncode}): {err}")
+        else:
+            pytest.fail(f"adapter at {base} did not answer /health in time")
+        yield base
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+        if process.stderr is not None:
+            process.stderr.close()
+
+
+def _post_invoke(base: str, text: str, thread_id: str = "t1") -> str:
+    payload = {
+        "thread_id": thread_id,
+        "messages": [{"role": "user", "content": text}],
+        "new_message": {"role": "user", "content": text},
+    }
+    request = urllib.request.Request(
+        f"{base}/invoke",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        assert response.status == 200
+        return json.loads(response.read())["content"]
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "extra_graphs", "timeout_seconds", "expected_limit"),
+    [
+        ("memory_pkg.graph:graph", {}, None, "299.0"),
+        ("memory_pkg.graph:graph", {}, 200, "199.0"),
+        (
+            "memory_pkg.graph:graph",
+            {"other": "./src/memory_pkg/other.py:graph"},
+            200,
+            "199.0",
+        ),
+    ],
+    ids=["default-deadline", "custom-timeout-200", "multi-graph-timeout-200"],
+)
+def test_explicit_entrypoint_defers_to_load_time_with_same_turn_limit_as_implicit_graph(
+    tmp_path: Path,
+    monkeypatch,
+    entrypoint: str,
+    extra_graphs: dict[str, str],
+    timeout_seconds: float | None,
+    expected_limit: str,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _callback_adapter_source,
+        _langgraph_adapter_source,
+    )
+
+    monkeypatch.delenv("ALK_CHAT_TARGET_TIMEOUT_SECONDS", raising=False)
+    repo = tmp_path / "repo"
+    pkg = repo / "src" / "memory_pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "graph.py").write_text("graph = builder.compile()\n", encoding="utf-8")
+    (pkg / "other.py").write_text("graph = builder.compile()\n", encoding="utf-8")
+    (repo / "langgraph.json").write_text(
+        json.dumps(
+            {
+                "graphs": {
+                    "primary": "./src/memory_pkg/graph.py:graph",
+                    **extra_graphs,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(
+        repo, entrypoint, timeout_seconds=timeout_seconds
+    )
+
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == entrypoint
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+    assert control.environment["ALK_LANGGRAPH_TIMEOUT_SECONDS"] == expected_limit
+    assert control.run_command[-3:] == [
+        "-c",
+        _callback_adapter_source(),
+        _langgraph_adapter_source(),
+    ]
+
+    if not extra_graphs:
+        implicit = _plan_implicit_langgraph(repo, timeout_seconds=timeout_seconds)
+        assert (
+            implicit.environment["ALK_LANGGRAPH_ENTRYPOINT"]
+            == "src/memory_pkg/graph.py:graph"
+        )
+        assert "ALK_CALLBACK_ENTRYPOINT" not in implicit.environment
+        assert (
+            implicit.environment["ALK_LANGGRAPH_TIMEOUT_SECONDS"]
+            == control.environment["ALK_LANGGRAPH_TIMEOUT_SECONDS"]
+        )
+        assert implicit.run_command[-2:] == ["-c", _langgraph_adapter_source()]
+
+
+def test_handed_over_graph_enforces_configured_chat_call_timeout_seconds(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("langgraph.graph")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "slow_graph.py").write_text(
+        "import asyncio\n"
+        "from langchain_core.messages import AIMessage\n"
+        "from langgraph.graph import END, START, MessagesState, StateGraph\n"
+        "async def slow(state: MessagesState):\n"
+        "    delay = float(state['messages'][-1].content)\n"
+        "    await asyncio.sleep(delay)\n"
+        "    return {'messages': [AIMessage(content=f'slept={delay}')]}\n"
+        "builder = StateGraph(MessagesState)\n"
+        "builder.add_node('slow', slow)\n"
+        "builder.add_edge(START, 'slow')\n"
+        "builder.add_edge('slow', END)\n"
+        "graph = builder.compile()\n",
+        encoding="utf-8",
+    )
+
+    short_control = _plan_explicit_callable(
+        repo, "slow_graph:graph", timeout_seconds=0.5
+    )
+    assert short_control.environment["ALK_LANGGRAPH_TIMEOUT_SECONDS"] == "0.45"
+    with _serve_planned_adapter(repo, short_control) as base:
+        payload = {
+            "thread_id": "t1",
+            "messages": [{"role": "user", "content": "1.5"}],
+            "new_message": {"role": "user", "content": "1.5"},
+        }
+        request = urllib.request.Request(
+            f"{base}/invoke",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        started = time.monotonic()
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(request, timeout=10)
+        elapsed = time.monotonic() - started
+        assert exc_info.value.code == 500
+        body = json.loads(exc_info.value.read())
+        assert "RequestTimeout" in body["error"]
+        assert "0.45s" in body["error"]
+        assert elapsed < 4.0
+
+    long_control = _plan_explicit_callable(
+        repo, "slow_graph:graph", timeout_seconds=3.0
+    )
+    assert long_control.environment["ALK_LANGGRAPH_TIMEOUT_SECONDS"] == "2.7"
+    with _serve_planned_adapter(repo, long_control) as base:
+        assert _post_invoke(base, "0.6") == "slept=0.6"
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        "memory_pkg.graph:graph.ainvoke",
+        "memory_pkg.graph:graph.invoke",
+    ],
+    ids=["bound-ainvoke", "bound-invoke"],
+)
+def test_explicit_bound_method_matching_langgraph_json_defers_to_load_time_check(
+    tmp_path: Path, entrypoint: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _callback_adapter_source,
+        _langgraph_adapter_source,
+    )
+
+    repo = tmp_path / "repo"
+    pkg = repo / "src" / "memory_pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "graph.py").write_text("graph = builder.compile()\n", encoding="utf-8")
+    (repo / "langgraph.json").write_text(
+        json.dumps({"graphs": {"primary": "./src/memory_pkg/graph.py:graph"}}),
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, entrypoint)
+
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == entrypoint
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+    assert "ALK_LANGGRAPH_TIMEOUT_SECONDS" in control.environment
+    assert control.run_command[-3:] == [
+        "-c",
+        _callback_adapter_source(),
+        _langgraph_adapter_source(),
+    ]
+
+
+REAL_EXPLICIT_STORE_MODULE = (
+    REAL_STORE_GRAPH
+    + "\n"
+    + "wrapped_graph = builder.compile().with_retry()\n"
+    + "from langgraph.store.memory import InMemoryStore\n"
+    + "seeded_store = InMemoryStore()\n"
+    + "seeded_store.put(('memories', 'u1'), 'seed-1', {'content': 'vegan'})\n"
+    + "seeded_graph = builder.compile(store=seeded_store)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("layout", "entrypoint", "first_count", "second_count"),
+    [
+        ("config-root", "demo_graph.graph:graph", 0, 1),
+        ("config-src-installed", "demo_graph.graph:graph", 0, 1),
+        ("implicit-src", None, 0, 1),
+        ("no-config", "demo_graph:graph", 0, 1),
+        ("no-config", "demo_graph:wrapped_graph", 0, 1),
+        ("no-config", "demo_graph:graph.ainvoke", 0, 1),
+        ("no-config", "demo_graph:graph.invoke", 0, 1),
+        ("no-config", "demo_graph:seeded_graph", 1, 2),
+    ],
+    ids=[
+        "with-langgraph-json-root",
+        "with-langgraph-json-src-installed",
+        "implicit-langgraph-json-src",
+        "no-config-plain",
+        "no-config-with-retry",
+        "no-config-bound-ainvoke",
+        "no-config-bound-invoke",
+        "no-config-explicit-store",
+    ],
+)
+def test_explicit_module_graph_reaches_langgraph_adapter_with_default_store(
+    tmp_path: Path,
+    layout: str,
+    entrypoint: str | None,
+    first_count: int,
+    second_count: int,
+) -> None:
+    pytest.importorskip("langgraph.store.memory")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    repo = tmp_path / "repo"
+    extra_env: dict[str, str] | None = None
+    if layout == "config-root":
+        pkg = repo / "demo_graph"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "graph.py").write_text(REAL_EXPLICIT_STORE_MODULE, encoding="utf-8")
+        (repo / "langgraph.json").write_text(
+            json.dumps({"graphs": {"agent": "./demo_graph/graph.py:graph"}}),
+            encoding="utf-8",
+        )
+    elif layout in ("config-src-installed", "implicit-src"):
+        pkg = repo / "src" / "demo_graph"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "graph.py").write_text(REAL_EXPLICIT_STORE_MODULE, encoding="utf-8")
+        (repo / "langgraph.json").write_text(
+            json.dumps({"graphs": {"agent": "./src/demo_graph/graph.py:graph"}}),
+            encoding="utf-8",
+        )
+        if layout == "config-src-installed":
+            extra_env = {"PYTHONPATH": str(repo / "src")}
+    else:
+        repo.mkdir(parents=True)
+        (repo / "demo_graph.py").write_text(
+            REAL_EXPLICIT_STORE_MODULE, encoding="utf-8"
+        )
+
+    control = (
+        _plan_implicit_langgraph(repo)
+        if entrypoint is None
+        else _plan_explicit_callable(repo, entrypoint)
+    )
+    with _serve_planned_adapter(repo, control, extra_env=extra_env) as base:
+        assert (
+            _post_invoke(base, "likes hiking")
+            == f"user=u1 count={first_count} last=likes hiking"
+        )
+        assert (
+            _post_invoke(base, "moved north")
+            == f"user=u1 count={second_count} last=moved north"
+        )
+
+
+REAL_CHECKPOINTER_MODULE = """
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, MessagesState, StateGraph
+
+
+async def call_model(state: MessagesState):
+    return {"messages": [{"role": "assistant", "content": f"seen {len(state['messages'])}"}]}
+
+
+builder = StateGraph(MessagesState)
+builder.add_node("call_model", call_model)
+builder.add_edge(START, "call_model")
+builder.add_edge("call_model", END)
+graph = builder.compile(checkpointer=MemorySaver())
+wrapped_graph = builder.compile(checkpointer=MemorySaver()).with_retry()
+"""
+
+
+@pytest.mark.parametrize(
+    ("with_config", "entrypoint"),
+    [
+        (True, "cp_graph:graph"),
+        (False, "cp_graph:graph"),
+        (False, "cp_graph:graph.ainvoke"),
+        (False, "cp_graph:wrapped_graph"),
+    ],
+    ids=[
+        "with-langgraph-json",
+        "no-config-plain",
+        "no-config-bound-ainvoke",
+        "no-config-with-retry",
+    ],
+)
+def test_explicit_module_graph_with_checkpointer_is_refused_at_load(
+    tmp_path: Path, with_config: bool, entrypoint: str
+) -> None:
+    pytest.importorskip("langgraph.checkpoint.memory")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "cp_graph.py").write_text(REAL_CHECKPOINTER_MODULE, encoding="utf-8")
+    if with_config:
+        (repo / "langgraph.json").write_text(
+            json.dumps({"graphs": {"agent": "./cp_graph.py:graph"}}),
+            encoding="utf-8",
+        )
+
+    control = _plan_explicit_callable(repo, entrypoint)
+    cmd, env = _planned_command_and_env(control, _free_port())
+    result = subprocess.run(
+        cmd,
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert result.returncode != 0
+    assert "compiled with a checkpointer (InMemorySaver)" in result.stderr
+    assert "sends the whole conversation every turn" in result.stderr
+
+
+PLAIN_CALLABLES_MODULE = """
+def reply_fn(message: str, thread_id: str = "") -> str:
+    return f"fn:{message}:{thread_id}"
+
+
+class CallableBot:
+    def __call__(self, message: str) -> str:
+        return f"bot:{message}"
+
+
+class RunnerClass:
+    def run(self, message: str) -> str:
+        return f"runner:{message}"
+
+    def respond(self, message: str) -> str:
+        return f"respond:{message}"
+
+
+class CustomRunnable:
+    async def ainvoke(self, prompt: str) -> str:
+        return f"custom:{prompt}"
+
+
+custom_runnable = CustomRunnable()
+"""
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "expected"),
+    [
+        ("plain_agents:reply_fn", "fn:hello:t1"),
+        ("plain_agents:CallableBot", "bot:hello"),
+        ("plain_agents:RunnerClass", "runner:hello"),
+        ("plain_agents:RunnerClass.respond", "respond:hello"),
+        ("plain_agents:custom_runnable.ainvoke", "custom:hello"),
+    ],
+    ids=[
+        "plain-function",
+        "callable-class",
+        "class-run-method",
+        "class-explicit-method",
+        "non-langgraph-runnable-ainvoke",
+    ],
+)
+def test_explicit_plain_callables_classes_and_other_runnables_use_callback_adapter(
+    tmp_path: Path, entrypoint: str, expected: str
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "plain_agents.py").write_text(PLAIN_CALLABLES_MODULE, encoding="utf-8")
+    (repo / "other_graph.py").write_text("graph = object()\n", encoding="utf-8")
+    (repo / "langgraph.json").write_text(
+        json.dumps({"graphs": {"other": "./other_graph.py:graph"}}),
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, entrypoint)
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == entrypoint
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "hello") == expected
+
+
+def test_explicit_non_langgraph_runnable_instance_stays_on_callback_adapter(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "plain_agents.py").write_text(PLAIN_CALLABLES_MODULE, encoding="utf-8")
+
+    control = _plan_explicit_callable(repo, "plain_agents:custom_runnable")
+    assert (
+        control.environment["ALK_CALLBACK_ENTRYPOINT"] == "plain_agents:custom_runnable"
+    )
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    cmd, env = _planned_command_and_env(control, _free_port())
+    result = subprocess.run(
+        cmd,
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert result.returncode != 0
+    assert (
+        "callback entrypoint is not callable: 'plain_agents:custom_runnable'"
+        in result.stderr
+    )
+
+
+def test_explicit_langchain_non_pregel_runnable_stays_on_callback_adapter(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("langchain_core.runnables")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "lcel_mod.py").write_text(
+        "from langchain_core.runnables import RunnableLambda\n"
+        "chain = RunnableLambda(lambda x: x)\n",
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, "lcel_mod:chain")
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == "lcel_mod:chain"
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    cmd, env = _planned_command_and_env(control, _free_port())
+    result = subprocess.run(
+        cmd,
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert result.returncode != 0
+    assert "callback entrypoint is not callable: 'lcel_mod:chain'" in result.stderr
+
+
+def test_explicit_callable_sees_same_event_loop_at_import_and_turn(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("aiohttp")
+
+    class Echo(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args) -> None:
+            return
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    try:
+        repo = tmp_path / "repo"
+        repo.mkdir(parents=True)
+        (repo / "loop_agent.py").write_text(
+            "import asyncio\n"
+            "import aiohttp\n"
+            "try:\n"
+            "    IMPORT_LOOP = asyncio.get_event_loop()\n"
+            "except RuntimeError:\n"
+            "    IMPORT_LOOP = asyncio.new_event_loop()\n"
+            "    asyncio.set_event_loop(IMPORT_LOOP)\n"
+            "SESSION = aiohttp.ClientSession(loop=IMPORT_LOOP)\n"
+            "async def reply(message: str) -> str:\n"
+            "    same = asyncio.get_running_loop() is IMPORT_LOOP\n"
+            f"    async with SESSION.get('http://127.0.0.1:{upstream.server_address[1]}/') as resp:\n"
+            "        body = await resp.text()\n"
+            "    return f'{body} same={same}'\n",
+            encoding="utf-8",
+        )
+
+        control = _plan_explicit_callable(repo, "loop_agent:reply")
+        with _serve_planned_adapter(repo, control) as base:
+            assert _post_invoke(base, "hi") == "ok same=True"
+            with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+                assert resp.status == 200
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_explicit_module_graph_handover_runs_on_same_import_event_loop(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("langgraph.graph")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "loop_graph.py").write_text(
+        "import asyncio\n"
+        "from langgraph.graph import END, START, MessagesState, StateGraph\n"
+        "try:\n"
+        "    IMPORT_LOOP = asyncio.get_event_loop()\n"
+        "except RuntimeError:\n"
+        "    IMPORT_LOOP = asyncio.new_event_loop()\n"
+        "    asyncio.set_event_loop(IMPORT_LOOP)\n"
+        "async def call_model(state: MessagesState):\n"
+        "    same = asyncio.get_running_loop() is IMPORT_LOOP\n"
+        "    return {'messages': [{'role': 'assistant', 'content': f'same={same}'}]}\n"
+        "builder = StateGraph(MessagesState)\n"
+        "builder.add_node('call_model', call_model)\n"
+        "builder.add_edge(START, 'call_model')\n"
+        "builder.add_edge('call_model', END)\n"
+        "graph = builder.compile()\n",
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, "loop_graph:graph")
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "hi") == "same=True"
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+            assert resp.status == 200
+
+
+def test_explicit_callable_failing_import_runs_only_once(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    marker = repo / "imports.log"
+    (repo / "boom_mod.py").write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(marker)!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('imported\\n')\n"
+        "raise RuntimeError('import boom')\n",
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, "boom_mod:reply")
+    cmd, env = _planned_command_and_env(control, _free_port())
+    result = subprocess.run(
+        cmd,
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert result.returncode != 0
+    assert "import boom" in result.stderr
+    assert marker.read_text(encoding="utf-8").splitlines() == ["imported"]
+
+
+def test_explicit_callable_does_not_add_src_to_sys_path(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "shadow_mod.py").write_text(
+        "def reply(message: str) -> str:\n    return 'root'\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "shadow_mod.py").write_text(
+        "def reply(message: str) -> str:\n    return 'src'\n",
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, "shadow_mod:reply")
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "hi") == "root"
+
+
+def test_explicit_callable_compose_route_mode_accepts_two_adapter_command(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _callback_adapter_source,
+        _langgraph_adapter_source,
+        route_start_refusal,
+    )
+    from fi.alk.harness.releases import _code_agent_process
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "agent.py").write_text(
+        "def lookup_order(order_id: str) -> str:\n"
+        "    return order_id\n\n"
+        "def run_agent(message: str) -> str:\n"
+        "    return lookup_order(message)\n",
+        encoding="utf-8",
+    )
+    code_agent = {
+        "runtime": {
+            "language": "python",
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": "agent:run_agent",
+            },
+        },
+        "tool_entrypoints": [
+            {
+                "tool": "lookup_order",
+                "mode": "import",
+                "module": "agent",
+                "callable": "lookup_order",
+            }
+        ],
+    }
+
+    control, _capabilities, _readiness = _code_agent_process(
+        repo, _callable_job(), code_agent, agent_tools=["lookup_order"]
+    )
+    bound = [{"name": "lookup_order", "module": "agent", "callable": "lookup_order"}]
+
+    assert control.name == "agent"
+    assert "ALK_WORLD_DOOR_URL" in control.environment
+    assert control.run_command[-3:] == [
+        "-c",
+        _callback_adapter_source(),
+        _langgraph_adapter_source(),
+    ]
+    assert (
+        route_start_refusal(
+            control.run_command, bound, control.environment, source=repo
+        )
+        == ""
+    )
+
+    # Extra or swapped -c arguments must still be refused by Compose route mode.
+    for rejected in (
+        [".venv/bin/python", "-c", _callback_adapter_source(), "print(1)"],
+        [
+            ".venv/bin/python",
+            "-c",
+            _callback_adapter_source(),
+            _langgraph_adapter_source(),
+            "extra",
+        ],
+        [
+            ".venv/bin/python",
+            "-c",
+            _langgraph_adapter_source(),
+            _callback_adapter_source(),
+        ],
+    ):
+        assert "-c" in route_start_refusal(rejected, bound, source=repo)
+
+
+def test_discovered_callback_keeps_two_arg_adapter_command_even_with_non_callable_entrypoint(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _callback_adapter_source,
+        resolve_environment_plan,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "agent.py").write_text(
+        "def agent_callback(agent_input):\n    return {'content': 'ok'}\n",
+        encoding="utf-8",
+    )
+    plan = resolve_environment_plan(
+        repo,
+        _callable_job(),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "language": "python",
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "http",
+                "protocol": "fi.alk",
+                "entrypoint": "agent:agent_callback",
+            },
+        },
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    assert control.run_command[-2:] == ["-c", _callback_adapter_source()]
+
+
+REAL_FUNCTIONAL_API_MODULE = """
+from langgraph.func import entrypoint
+from langgraph.graph import END, START, StateGraph
+
+
+@entrypoint()
+def wf(prompt: str) -> str:
+    return f"echo:{prompt}"
+
+
+@entrypoint()
+async def async_wf(prompt: str) -> str:
+    return f"echo:{prompt}"
+
+
+def _raw_wf(prompt: str) -> str:
+    return f"echo:{prompt}"
+
+
+wrapped_wf = entrypoint()(_raw_wf)
+
+str_builder = StateGraph(str)
+str_builder.add_node("echo", lambda text: f"echo:{text}")
+str_builder.add_edge(START, "echo")
+str_builder.add_edge("echo", END)
+str_graph = str_builder.compile()
+"""
+
+
+@pytest.mark.parametrize(
+    ("with_config", "entrypoint"),
+    [
+        (False, "wf_mod:wf.invoke"),
+        (False, "wf_mod:wf.ainvoke"),
+        (False, "wf_mod:async_wf.ainvoke"),
+        (True, "wf_mod:wf.invoke"),
+        (True, "wf_mod:wf.ainvoke"),
+        (True, "wf_mod:wrapped_wf.invoke"),
+        (False, "wf_mod:str_graph.invoke"),
+        (True, "wf_mod:str_graph.ainvoke"),
+    ],
+    ids=[
+        "no-config-wf-invoke",
+        "no-config-wf-ainvoke",
+        "no-config-async-wf-ainvoke",
+        "with-config-wf-invoke",
+        "with-config-wf-ainvoke",
+        "with-config-wrapped-wf-invoke",
+        "no-config-str-state-graph-invoke",
+        "with-config-str-state-graph-ainvoke",
+    ],
+)
+def test_functional_api_entrypoint_and_non_messages_graphs_stay_on_callback_adapter(
+    tmp_path: Path, with_config: bool, entrypoint: str
+) -> None:
+    pytest.importorskip("langgraph.func")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "wf_mod.py").write_text(REAL_FUNCTIONAL_API_MODULE, encoding="utf-8")
+    if with_config:
+        (repo / "langgraph.json").write_text(
+            json.dumps(
+                {
+                    "graphs": {
+                        "wf": "./wf_mod.py:wf",
+                        "wrapped": "./wf_mod.py:wrapped_wf",
+                        "str_graph": "./wf_mod.py:str_graph",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    control = _plan_explicit_callable(repo, entrypoint)
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == entrypoint
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "hi") == "echo:hi"
+
+
+@pytest.mark.parametrize(
+    ("with_config", "entrypoint"),
+    [
+        (False, "wf_mod:wf"),
+        (True, "wf_mod:wf"),
+        (True, "wf_mod:wrapped_wf"),
+    ],
+    ids=[
+        "no-config-bare-wf",
+        "with-config-bare-wf",
+        "with-config-bare-wrapped-wf",
+    ],
+)
+def test_functional_api_bare_entrypoint_stays_not_callable_as_on_callback_adapter(
+    tmp_path: Path, with_config: bool, entrypoint: str
+) -> None:
+    pytest.importorskip("langgraph.func")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "wf_mod.py").write_text(REAL_FUNCTIONAL_API_MODULE, encoding="utf-8")
+    if with_config:
+        (repo / "langgraph.json").write_text(
+            json.dumps(
+                {
+                    "graphs": {
+                        "wf": "./wf_mod.py:wf",
+                        "wrapped": "./wf_mod.py:wrapped_wf",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    control = _plan_explicit_callable(repo, entrypoint)
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == entrypoint
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    cmd, env = _planned_command_and_env(control, _free_port())
+    result = subprocess.run(
+        cmd,
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert result.returncode != 0
+    assert f"callback entrypoint is not callable: {entrypoint!r}" in result.stderr
+
+
+def test_root_messages_graph_bound_ainvoke_with_langgraph_json_hands_over_at_load(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("langgraph.store.memory")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "demo_graph.py").write_text(REAL_EXPLICIT_STORE_MODULE, encoding="utf-8")
+    (repo / "langgraph.json").write_text(
+        json.dumps({"graphs": {"agent": "./demo_graph.py:graph"}}),
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, "demo_graph:graph.ainvoke")
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == "demo_graph:graph.ainvoke"
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "likes hiking") == "user=u1 count=0 last=likes hiking"
+        assert _post_invoke(base, "moved north") == "user=u1 count=1 last=moved north"
+
+
+def test_compiled_langgraph_target_accepts_only_messages_state_graphs() -> None:
+    pytest.importorskip("langgraph.func")
+    from typing import TypedDict
+
+    from langgraph.func import entrypoint
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    from fi.alk.harness.callback_http_adapter import _compiled_langgraph_target
+
+    class QueryInput(TypedDict):
+        query: str
+
+    class FullState(TypedDict):
+        query: str
+        messages: list
+
+    class CustomMsgState(TypedDict):
+        messages: list
+        extra: str
+
+    msg_graph = (
+        StateGraph(MessagesState)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+    custom_msg_graph = (
+        StateGraph(CustomMsgState)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+    query_input_graph = (
+        StateGraph(FullState, input_schema=QueryInput)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+    query_only_graph = (
+        StateGraph(QueryInput)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+    str_graph = (
+        StateGraph(str)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+    dict_graph = (
+        StateGraph(dict)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+
+    @entrypoint()
+    def wf(prompt: str) -> str:
+        return f"echo:{prompt}"
+
+    assert _compiled_langgraph_target(msg_graph) is msg_graph
+    assert _compiled_langgraph_target(msg_graph.ainvoke) is msg_graph
+    assert _compiled_langgraph_target(msg_graph.invoke) is msg_graph
+    assert _compiled_langgraph_target(msg_graph.with_retry()) is not None
+    assert _compiled_langgraph_target(msg_graph.with_config(tags=["t"])) is not None
+    assert _compiled_langgraph_target(custom_msg_graph) is custom_msg_graph
+
+    assert _compiled_langgraph_target(query_input_graph) is None
+    assert _compiled_langgraph_target(query_only_graph) is None
+    assert _compiled_langgraph_target(str_graph) is None
+    assert _compiled_langgraph_target(str_graph.invoke) is None
+    assert _compiled_langgraph_target(dict_graph) is None
+    assert _compiled_langgraph_target(wf) is None
+    assert _compiled_langgraph_target(wf.invoke) is None
+    assert _compiled_langgraph_target(wf.ainvoke) is None
+    assert _compiled_langgraph_target(wf.with_retry().invoke) is None
+    assert _compiled_langgraph_target(wf.with_config(tags=["t"]).ainvoke) is None
+
+
+def test_compiled_langgraph_target_skips_import_when_langgraph_unloaded(
+    monkeypatch,
+) -> None:
+    from fi.alk.harness.callback_http_adapter import _compiled_langgraph_target
+
+    monkeypatch.delitem(sys.modules, "langgraph.graph.state", raising=False)
+    assert _compiled_langgraph_target(lambda message: message) is None
+    assert "langgraph.graph.state" not in sys.modules
+
+
+def test_plain_callable_does_not_import_langgraph_or_emit_langchain_tracing(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("langgraph.graph")
+    import shutil
+
+    from fi.alk.harness import simulation_mark_bootstrap
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "plain_mod.py").write_text(
+        "import sys\n"
+        "def chat(message: str) -> str:\n"
+        "    loaded = [\n"
+        "        name\n"
+        "        for name in (\n"
+        "            'langchain_core',\n"
+        "            'langchain_core.runnables.base',\n"
+        "            'langgraph',\n"
+        "            'langgraph.graph.state',\n"
+        "        )\n"
+        "        if name in sys.modules\n"
+        "    ]\n"
+        "    return 'loaded:' + ','.join(loaded)\n",
+        encoding="utf-8",
+    )
+    control = _plan_explicit_callable(repo, "plain_mod:chat")
+
+    # Even in an environment where langgraph is installed, a plain callable must not load it.
+    with _serve_planned_adapter(repo, control) as base:
+        reply = _post_invoke(base, "hi")
+    loaded = [part for part in reply.removeprefix("loaded:").split(",") if part]
+    assert "langgraph" not in loaded
+    assert "langgraph.graph.state" not in loaded
+    assert "langchain_core.runnables.base" not in loaded
+
+    # Without fi.simulate installed, neither langgraph nor langchain_core should be loaded
+    # and the framework observer must not record a spurious langchain_core note.
+    hook_dir = tmp_path / "hook"
+    hook_dir.mkdir()
+    harness_dir = Path(simulation_mark_bootstrap.__file__).resolve().parent
+    for fname in (
+        "simulation_mark_bootstrap.py",
+        "simulation_measure.py",
+        "simulation_worker_events.py",
+    ):
+        shutil.copy2(harness_dir / fname, hook_dir / fname)
+    (hook_dir / "sitecustomize.py").write_text(
+        "import sys\n"
+        "class _BlockFi:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'fi' or name.startswith('fi.'):\n"
+        "            raise ModuleNotFoundError(name)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockFi())\n"
+        "import simulation_mark_bootstrap\n"
+        "simulation_mark_bootstrap.install()\n",
+        encoding="utf-8",
+    )
+    trace_path = tmp_path / "trace.jsonl"
+    port = _free_port()
+    cmd, env = _planned_command_and_env(control, port)
+    env.update(
+        {
+            "PYTHONPATH": str(hook_dir),
+            "ALK_OBSERVE_FRAMEWORKS": "1",
+            "HARNESS_TOOL_TRACE": str(trace_path),
+            "ALK_HOOK_AUTH_TOKEN": "test-token",
+        }
+    )
+    proc = subprocess.Popen(cmd, cwd=repo, env=env, stderr=subprocess.PIPE)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=1) as resp:
+                    if resp.status == 200:
+                        break
+            except OSError:
+                try:
+                    proc.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    continue
+                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                pytest.fail(f"adapter exited early ({proc.returncode}): {err}")
+        else:
+            pytest.fail(f"adapter at {base} did not answer /health in time")
+        assert _post_invoke(base, "hi") == "loaded:"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    observing_path = Path(f"{trace_path}.observing")
+    assert not observing_path.exists()
+
+
+@pytest.mark.parametrize(
+    "extra_files",
+    [
+        {"langgraph.py": "import sys\nprint('script ran')\nsys.exit(3)\n"},
+        {
+            "langgraph/__init__.py": "",
+            "langgraph/graph/__init__.py": "raise TypeError('version clash')\n",
+        },
+    ],
+    ids=["shadowing-langgraph-script", "broken-langgraph-import"],
+)
+def test_plain_callable_survives_shadowing_or_broken_langgraph_module(
+    tmp_path: Path, extra_files: dict[str, str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "app.py").write_text(
+        "def chat(message: str) -> str:\n    return f'ok:{message}'\n",
+        encoding="utf-8",
+    )
+    for rel, content in extra_files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    control = _plan_explicit_callable(repo, "app:chat")
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "hello") == "ok:hello"
+
+
+NON_GRAPH_DECLARATIONS_MODULE = """
+import contextlib
+import functools
+
+
+def chat(message: str) -> str:
+    return f"chat:{message}"
+
+
+lam = lambda message: f"lam:{message}"  # noqa: E731
+part = functools.partial(chat)
+
+
+def deco(fn):
+    @functools.wraps(fn)
+    def wrapped(message: str) -> str:
+        return f"w:{fn(message)}"
+
+    return wrapped
+
+
+decorated = deco(chat)
+
+
+class CallableAgent:
+    def __call__(self, message: str) -> str:
+        return f"call:{message}"
+
+
+class RunnerAgent:
+    def run(self, message: str) -> str:
+        return f"run:{message}"
+
+
+inst = CallableAgent()
+bound = RunnerAgent().run
+
+
+class _DummyBuilder:
+    def compile(self):
+        return object()
+
+
+class _OtherLibraryCompiler:
+    def compile(self, *args):
+        return CallableAgent()
+
+
+builder = _DummyBuilder()
+reassigned = builder.compile()
+reassigned = chat
+
+cond_graph = chat
+if False:
+    cond_graph = builder.compile()
+
+for_rebound = builder.compile()
+for for_rebound in [chat]:
+    pass
+
+with_rebound = builder.compile()
+with contextlib.nullcontext(chat) as with_rebound:
+    pass
+
+walrus_rebound = builder.compile()
+if (walrus_rebound := chat):
+    pass
+
+global_rebound = builder.compile()
+
+
+def _rebind_global():
+    global global_rebound
+    global_rebound = chat
+
+
+_rebind_global()
+
+globals_rebound = builder.compile()
+globals()["globals_rebound"] = chat
+
+other_lib_compiled = _OtherLibraryCompiler().compile(1)
+"""
+
+
+@pytest.mark.parametrize(
+    ("module_name", "file_rel", "attr", "expected"),
+    [
+        ("pkg.g", "pkg/g.py", "CallableAgent", "call:hi"),
+        ("pkg.g", "pkg/g.py", "RunnerAgent", "run:hi"),
+        ("pkg.g", "pkg/g.py", "inst", "call:hi"),
+        ("pkg.g", "pkg/g.py", "bound", "run:hi"),
+        ("pkg.g", "pkg/g.py", "lam", "lam:hi"),
+        ("pkg.g", "pkg/g.py", "part", "chat:hi"),
+        ("pkg.g", "pkg/g.py", "decorated", "w:chat:hi"),
+        ("pkg.g", "pkg/g.py", "reassigned", "chat:hi"),
+        ("pkg.g", "pkg/g.py", "cond_graph", "chat:hi"),
+        ("pkg.g", "pkg/g.py", "for_rebound", "chat:hi"),
+        ("pkg.g", "pkg/g.py", "with_rebound", "chat:hi"),
+        ("pkg.g", "pkg/g.py", "walrus_rebound", "chat:hi"),
+        ("pkg.g", "pkg/g.py", "global_rebound", "chat:hi"),
+        ("pkg.g", "pkg/g.py", "globals_rebound", "chat:hi"),
+        ("pkg.g", "pkg/g.py", "other_lib_compiled", "call:hi"),
+        ("pkg.re", "pkg/re.py", "chat", "chat:hi"),
+        ("pkg.re", "pkg/re.py", "inst", "call:hi"),
+        ("pkg.re", "pkg/re.py", "decorated", "w:chat:hi"),
+        ("pkg.re", "pkg/re.py", "CallableAgent", "call:hi"),
+        ("pkg.re", "pkg/re.py", "bound", "run:hi"),
+    ],
+    ids=[
+        "class-call",
+        "class-run",
+        "callable-instance",
+        "bound-method",
+        "lambda",
+        "functools-partial",
+        "decorated-callable",
+        "reassigned-after-compile",
+        "conditional-compile",
+        "for-loop-rebound",
+        "with-as-rebound",
+        "walrus-rebound",
+        "global-rebound",
+        "globals-dict-rebound",
+        "other-library-compile",
+        "imported-function",
+        "imported-instance",
+        "imported-decorated",
+        "imported-class",
+        "imported-bound-method",
+    ],
+)
+def test_langgraph_json_non_graph_callables_stay_on_callback_adapter(
+    tmp_path: Path, module_name: str, file_rel: str, attr: str, expected: str
+) -> None:
+    repo = tmp_path / "repo"
+    pkg = repo / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "g.py").write_text(NON_GRAPH_DECLARATIONS_MODULE, encoding="utf-8")
+    (pkg / "re.py").write_text(
+        "from pkg.g import CallableAgent, bound, chat, decorated, inst\n",
+        encoding="utf-8",
+    )
+    (repo / "langgraph.json").write_text(
+        json.dumps({"graphs": {"agent": f"./{file_rel}:{attr}"}}),
+        encoding="utf-8",
+    )
+
+    entrypoint = f"{module_name}:{attr}"
+    control = _plan_explicit_callable(repo, entrypoint)
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == entrypoint
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "hi") == expected
+
+
+REAL_LANGGRAPH_JSON_SUB_MODULE = """
+import warnings
+
+warnings.simplefilter("ignore")
+
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import create_react_agent
+
+
+async def stnode(state: MessagesState, *, store):
+    memories = await store.asearch(("memories", "u1"))
+    last = state["messages"][-1]
+    query = last.content if hasattr(last, "content") else last["content"]
+    await store.aput(("memories", "u1"), f"m-{len(memories)}", {"content": query})
+    return {"messages": [AIMessage(content=f"count={len(memories)} last={query}")]}
+
+
+def make_builder():
+    builder = StateGraph(MessagesState)
+    builder.add_node("agent", stnode)
+    builder.add_edge(START, "agent")
+    builder.add_edge("agent", END)
+    return builder
+
+
+def make_graph():
+    return make_builder().compile()
+
+
+def make_cp_graph():
+    return make_builder().compile(checkpointer=MemorySaver())
+
+
+imported_graph = make_builder().compile()
+imported_cp_graph = make_builder().compile(checkpointer=MemorySaver())
+
+
+class _FakeModel(GenericFakeChatModel):
+    def bind_tools(self, *args, **kwargs):
+        return self
+
+
+def _fake_replies():
+    index = 0
+    while True:
+        index += 1
+        yield AIMessage(content=f"react{index}")
+
+
+def make_react():
+    return create_react_agent(_FakeModel(messages=_fake_replies()), [])
+"""
+
+REAL_LANGGRAPH_JSON_ENTRY_MODULE = """
+from langgraph.checkpoint.memory import MemorySaver
+from app.sub import (
+    imported_cp_graph,
+    imported_graph,
+    make_builder,
+    make_cp_graph,
+    make_graph,
+    make_react,
+)
+
+builder = make_builder()
+local_compile = builder.compile()
+chained_compile = make_builder().compile()
+factory_graph = make_graph()
+wrapped_config = builder.compile().with_config(tags=["prod"])
+wrapped_retry = builder.compile().with_retry()
+react_graph = make_react()
+local_cp = builder.compile(checkpointer=MemorySaver())
+factory_cp = make_cp_graph()
+"""
+
+
+@pytest.mark.parametrize(
+    ("attr", "expected_replies"),
+    [
+        ("local_compile", ["count=0 last=hi", "count=1 last=two"]),
+        ("chained_compile", ["count=0 last=hi", "count=1 last=two"]),
+        ("imported_graph", ["count=0 last=hi", "count=1 last=two"]),
+        ("factory_graph", ["count=0 last=hi", "count=1 last=two"]),
+        ("wrapped_config", ["count=0 last=hi", "count=1 last=two"]),
+        ("wrapped_retry", ["count=0 last=hi", "count=1 last=two"]),
+        ("react_graph", ["react1", "react2"]),
+    ],
+    ids=[
+        "local-compile",
+        "chained-compile",
+        "imported-graph",
+        "factory-graph",
+        "wrapped-with-config",
+        "wrapped-with-retry",
+        "create-react-agent",
+    ],
+)
+def test_langgraph_json_real_graphs_hand_over_at_load(
+    tmp_path: Path, attr: str, expected_replies: list[str]
+) -> None:
+    pytest.importorskip("langgraph.store.memory")
+    pytest.importorskip("langgraph.prebuilt")
+
+    repo = tmp_path / "repo"
+    pkg = repo / "app"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "sub.py").write_text(REAL_LANGGRAPH_JSON_SUB_MODULE, encoding="utf-8")
+    (pkg / "entry.py").write_text(REAL_LANGGRAPH_JSON_ENTRY_MODULE, encoding="utf-8")
+    (repo / "langgraph.json").write_text(
+        json.dumps({"graphs": {"agent": f"./app/entry.py:{attr}"}}),
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, f"app.entry:{attr}")
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == f"app.entry:{attr}"
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+    assert "ALK_LANGGRAPH_TIMEOUT_SECONDS" in control.environment
+
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "hi") == expected_replies[0]
+        assert _post_invoke(base, "two") == expected_replies[1]
+
+
+@pytest.mark.parametrize(
+    "attr",
+    ["local_cp", "imported_cp_graph", "factory_cp"],
+    ids=["local-compile-cp", "imported-cp", "factory-cp"],
+)
+def test_langgraph_json_checkpointer_graphs_refused_at_load(
+    tmp_path: Path, attr: str
+) -> None:
+    pytest.importorskip("langgraph.checkpoint.memory")
+    pytest.importorskip("langgraph.prebuilt")
+
+    repo = tmp_path / "repo"
+    pkg = repo / "app"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "sub.py").write_text(REAL_LANGGRAPH_JSON_SUB_MODULE, encoding="utf-8")
+    (pkg / "entry.py").write_text(REAL_LANGGRAPH_JSON_ENTRY_MODULE, encoding="utf-8")
+    (repo / "langgraph.json").write_text(
+        json.dumps({"graphs": {"agent": f"./app/entry.py:{attr}"}}),
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, f"app.entry:{attr}")
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == f"app.entry:{attr}"
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    cmd, env = _planned_command_and_env(control, _free_port())
+    result = subprocess.run(
+        cmd,
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode != 0
+    assert "compiled with a checkpointer (InMemorySaver)" in result.stderr
+    assert "sends the whole conversation every turn" in result.stderr
+
+
+def test_callback_adapter_shared_target_parser_and_not_callable_error(
+    monkeypatch,
+) -> None:
+    from fi.alk.harness import callback_http_adapter as cb
+
+    assert cb._parse_callback_entrypoint("pkg.mod:attr") == ("pkg.mod", ["attr"])
+    assert cb._parse_callback_entrypoint("pkg.mod:Class.method") == (
+        "pkg.mod",
+        ["Class", "method"],
+    )
+    for malformed in ("", "no_colon", ":attr", "pkg:", "pkg:..."):
+        assert cb._parse_callback_entrypoint(malformed) is None
+
+    sentinel = object()
+    holder = types.SimpleNamespace(nested=sentinel)
+    mod = types.ModuleType("_alk_target_parse_test")
+    mod.holder = holder  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "_alk_target_parse_test", mod)
+
+    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", "_alk_target_parse_test:holder.nested")
+    assert cb._cached_entrypoint_object() is sentinel
+
+    with pytest.raises(cb._CallbackNotCallableError) as caught:
+        cb._load_callback()
+    assert isinstance(caught.value, RuntimeError)
+    assert "callback entrypoint is not callable" in str(caught.value)
+
+    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", "_alk_target_parse_test:missing")
+    assert cb._cached_entrypoint_object() is None
+
+    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", "malformed_no_colon")
+    assert cb._cached_entrypoint_object() is None
+    with pytest.raises(RuntimeError, match="invalid ALK_CALLBACK_ENTRYPOINT") as bad:
+        cb._load_callback()
+    assert not isinstance(bad.value, cb._CallbackNotCallableError)
