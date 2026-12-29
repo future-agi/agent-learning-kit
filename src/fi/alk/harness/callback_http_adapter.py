@@ -44,8 +44,8 @@ _PROMPT_PARAMS = (
     "goal",
     "input",
     "text",
-    "user_prompt",
 )
+_FALLBACK_PROMPT_PARAMS = ("user_prompt",)
 _MESSAGES_PARAMS = ("messages", "history", "conversation")
 _THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
 _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
@@ -1287,6 +1287,66 @@ def _wants_agent_input(callback: Any, params: list[inspect.Parameter]) -> bool:
     return name == "agent_callback" and len(positional) == 1
 
 
+def _is_required_param(param: inspect.Parameter) -> bool:
+    return (
+        param.kind
+        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        and param.default is inspect.Parameter.empty
+    )
+
+
+def _match_introspection_params(
+    params: list[inspect.Parameter],
+) -> tuple[dict[str, str], bool]:
+    """Map parameter names to input slots ('utterance', 'messages', 'thread_id', 'payload')."""
+    param_map = {p.name: p for p in params}
+    bound: dict[str, str] = {}
+    has_prompt = False
+    matched = False
+    for name in _PROMPT_PARAMS:
+        if name in param_map:
+            bound[name] = "utterance"
+            has_prompt = True
+            matched = True
+            break
+    for name in _MESSAGES_PARAMS:
+        if name in param_map:
+            bound[name] = "messages"
+            matched = True
+            break
+    for name in _THREAD_PARAMS:
+        if name in param_map:
+            bound[name] = "thread_id"
+            break
+    if not has_prompt:
+        for name in _FALLBACK_PROMPT_PARAMS:
+            if name not in param_map:
+                continue
+            has_other_required = any(
+                _is_required_param(p) and p.name not in bound
+                for p in params
+                if p.name != name
+            )
+            if has_other_required:
+                continue
+            if _is_required_param(param_map[name]) or (
+                not matched
+                and not any(
+                    payload_name in param_map for payload_name in _PAYLOAD_PARAMS
+                )
+            ):
+                bound[name] = "utterance"
+                matched = True
+            break
+    if not matched:
+        for name in _PAYLOAD_PARAMS:
+            if name in param_map:
+                bound[name] = "payload"
+                matched = True
+                break
+    return bound, matched
+
+
 def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
     utterance, messages, thread_id = _utterance_and_messages(payload)
     try:
@@ -1303,32 +1363,17 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
     if _wants_agent_input(callback, params):
         return callback(_build_agent_input(payload))
 
-    param_map = {p.name: p for p in params}
     has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
     has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
 
-    bound_kwargs: dict[str, Any] = {}
-    matched = False
-    for name in _PROMPT_PARAMS:
-        if name in param_map:
-            bound_kwargs[name] = utterance
-            matched = True
-            break
-    for name in _MESSAGES_PARAMS:
-        if name in param_map:
-            bound_kwargs[name] = messages
-            matched = True
-            break
-    for name in _THREAD_PARAMS:
-        if name in param_map:
-            bound_kwargs[name] = thread_id
-            break
-    if not matched:
-        for name in _PAYLOAD_PARAMS:
-            if name in param_map:
-                bound_kwargs[name] = payload
-                matched = True
-                break
+    slots = {
+        "utterance": utterance,
+        "messages": messages,
+        "thread_id": thread_id,
+        "payload": payload,
+    }
+    bound_slots, matched = _match_introspection_params(params)
+    bound_kwargs = {name: slots[slot] for name, slot in bound_slots.items()}
 
     if matched:
         pos_args: list[Any] = []

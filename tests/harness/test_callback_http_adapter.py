@@ -820,6 +820,84 @@ def test_introspection_preserves_conversation_and_conversation_id_and_binds_user
     )
 
 
+def test_introspection_matches_user_prompt_without_breaking_payload_or_required_params(
+    adapter_module,
+):
+    def request_with_optional_user_prompt(request, user_prompt=None):
+        return (request, user_prompt)
+
+    def state_with_default_user_prompt(state, user_prompt="You are X"):
+        return (state, user_prompt)
+
+    def payload_with_optional_user_prompt(payload, user_prompt=None):
+        return (payload, user_prompt)
+
+    def unknown_required_with_optional_user_prompt(body, user_prompt=None):
+        return (body, user_prompt)
+
+    def messages_with_default_user_prompt(messages, user_prompt="You are X"):
+        return (messages, user_prompt)
+
+    def positional_user_prompt(user_prompt):
+        return user_prompt
+
+    def user_prompt_with_optional_deps(user_prompt, *, deps=None):
+        return (user_prompt, deps)
+
+    def optional_user_prompt_with_deps(user_prompt=None, *, deps=None):
+        return (user_prompt, deps)
+
+    def required_user_prompt_with_optional_request(user_prompt, request=None):
+        return (user_prompt, request)
+
+    def required_user_prompt_with_thread_id(user_prompt, thread_id=None):
+        return (user_prompt, thread_id)
+
+    def required_user_prompt_with_messages(user_prompt, messages=None):
+        return (user_prompt, messages)
+
+    payload = {
+        "thread_id": "t-99",
+        "messages": [{"role": "user", "content": "Check order"}],
+        "new_message": {"role": "user", "content": "Check order"},
+    }
+
+    assert adapter_module._call_with_introspection(
+        request_with_optional_user_prompt, payload
+    ) == (payload, None)
+    assert adapter_module._call_with_introspection(
+        state_with_default_user_prompt, payload
+    ) == (payload, "You are X")
+    assert adapter_module._call_with_introspection(
+        payload_with_optional_user_prompt, payload
+    ) == (payload, None)
+    assert adapter_module._call_with_introspection(
+        unknown_required_with_optional_user_prompt, payload
+    ) == ("Check order", None)
+    assert adapter_module._call_with_introspection(
+        messages_with_default_user_prompt, payload
+    ) == (payload["messages"], "You are X")
+    assert (
+        adapter_module._call_with_introspection(positional_user_prompt, payload)
+        == "Check order"
+    )
+    assert adapter_module._call_with_introspection(
+        user_prompt_with_optional_deps, payload
+    ) == ("Check order", None)
+    assert adapter_module._call_with_introspection(
+        optional_user_prompt_with_deps, payload
+    ) == ("Check order", None)
+    assert adapter_module._call_with_introspection(
+        required_user_prompt_with_optional_request, payload
+    ) == ("Check order", None)
+    assert adapter_module._call_with_introspection(
+        required_user_prompt_with_thread_id, payload
+    ) == ("Check order", "t-99")
+    assert adapter_module._call_with_introspection(
+        required_user_prompt_with_messages, payload
+    ) == ("Check order", payload["messages"])
+
+
 def test_json_body_reads_final_output_and_structured_result_outputs(adapter_module):
     from dataclasses import dataclass
 
