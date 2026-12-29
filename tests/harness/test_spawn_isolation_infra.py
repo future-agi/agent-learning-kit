@@ -1,4 +1,4 @@
-"""Regression tests for TH-16776: pre-spawn runtime isolation/cache OSError diagnostics and infra fail-fast."""
+"""Regression tests for pre-spawn runtime isolation/cache OSError diagnostics and infra retries."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import errno
 import json
 import logging
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,14 +15,19 @@ import pytest
 from fi.alk.harness import (
     authoring_runtime_validation,
     bundle_author_v2,
+    failure_record,
     process_preflight,
     process_runtime as pr,
     user_files,
 )
 from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
-from fi.alk.harness.diagnostics import RepairOwner
+from fi.alk.harness.diagnostics import (
+    DiagnosticLocation,
+    HarnessDiagnostic,
+    RepairOwner,
+)
 from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
-from fi.alk.harness.job import FailureDomain
+from fi.alk.harness.job import FailureDomain, HarnessStage
 from fi.alk.harness.process_runtime import PortPlan, ProcessRuntimeError
 from fi.alk.harness.repair_controller import (
     CandidateObservation,
@@ -54,6 +60,79 @@ def _port_plan() -> PortPlan:
 
 def _fake_runner(*_args, **_kwargs):
     raise AssertionError("runner must not be called when pre-spawn isolation/cache fails")
+
+
+def _setup_validation_stubs(tmp_path: Path, monkeypatch, exc: Exception):
+    source = tmp_path / "src"
+    authoring = tmp_path / "authoring"
+    source.mkdir(exist_ok=True)
+    authoring.mkdir(exist_ok=True)
+    (source / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "demo",
+                "modality": "chat",
+                "data_store": {"kind": "none"},
+                "runtime": {
+                    "language": "python",
+                    "execution": "native",
+                    "command": ["python3", "app.py"],
+                    "interface": {"kind": "command", "protocol": "fi.alk"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeProvider:
+        async def provision(self, *_args, **_kwargs):
+            raise exc
+
+        async def close(self, **_kwargs):
+            return None
+
+    fake_manifest = SimpleNamespace(
+        runtime=SimpleNamespace(
+            kind=SimpleNamespace(value="process"), control_service="agent"
+        )
+    )
+    monkeypatch.setattr(
+        bundle_author_v2,
+        "author_bundle_v2",
+        lambda **_kwargs: fake_manifest,
+    )
+    monkeypatch.setattr(
+        process_preflight,
+        "preflight_bundle",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        authoring_runtime_validation,
+        "_runtime_provider",
+        lambda *_args, **_kwargs: _FakeProvider(),
+    )
+    monkeypatch.setattr(
+        authoring_runtime_validation,
+        "check_unsupported_voice_transport",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        authoring_runtime_validation,
+        "_source_masks",
+        lambda *_args, **_kwargs: asyncio.sleep(0, result=frozenset()),
+    )
+
+    job = SimpleNamespace(
+        metadata={"generic_harness_v1": True},
+        scenario_count=1,
+        source=SimpleNamespace(kind=SimpleNamespace(value="local"), subfolder=None),
+        agent=SimpleNamespace(mode=None, secret_refs={}),
+        seed=0,
+    )
+    secrets_file = tmp_path / "secrets.json"
+    secrets_file.write_text("{}", encoding="utf-8")
+    return job, source, authoring, secrets_file
 
 
 def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_domain_on_isolation_failure(
@@ -91,13 +170,22 @@ def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_dom
     assert err.stage == "spawn"
     assert err.code == "spawn_failed"
     assert err.domain is FailureDomain.INFRASTRUCTURE
+    assert len(err.diagnostics) == 1
+    diag = err.diagnostics[0]
+    assert diag.code == "runtime_spawn_infrastructure_failed"
+    assert diag.domain is FailureDomain.INFRASTRUCTURE
+    assert diag.owner is RepairOwner.INFRASTRUCTURE
+    assert diag.retryable is True
+    assert diag.location is not None
+    assert diag.location.process == "agent"
+    assert secret_host_path not in diag.redacted_message
     msg = str(err)
     assert "could not isolate runtime files" in msg
     assert "step=copy_tree" in msg
     assert "ENOSPC" in msg
     assert "No space left on device" in msg
     assert secret_host_path not in msg
-    assert any("could not isolate runtime files" in rec.message or "isolate runtime files" in rec.message for rec in caplog.records)
+    assert any("isolate runtime files" in rec.message for rec in caplog.records)
 
 
 def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_domain_on_cache_failure(
@@ -136,6 +224,13 @@ def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_dom
     assert err.stage == "spawn"
     assert err.code == "spawn_failed"
     assert err.domain is FailureDomain.INFRASTRUCTURE
+    assert len(err.diagnostics) == 1
+    diag = err.diagnostics[0]
+    assert diag.code == "runtime_spawn_infrastructure_failed"
+    assert diag.domain is FailureDomain.INFRASTRUCTURE
+    assert diag.owner is RepairOwner.INFRASTRUCTURE
+    assert diag.retryable is True
+    assert secret_cache_path not in diag.redacted_message
     msg = str(err)
     assert "could not prepare runtime caches" in msg
     assert "step=prepare_runtime_environment" in msg
@@ -145,83 +240,103 @@ def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_dom
     assert any("prepare runtime caches" in rec.message for rec in caplog.records)
 
 
-def test_validation_fails_fast_as_non_retryable_infrastructure_on_spawn_infra_error(
+def test_spawn_source_process_keeps_build_non_regular_file_error_repairable(
     tmp_path: Path, monkeypatch
 ) -> None:
-    source = tmp_path / "src"
-    authoring = tmp_path / "authoring"
-    source.mkdir()
-    authoring.mkdir()
-    (source / "app.py").write_text("print('hi')\n", encoding="utf-8")
-    (authoring / "contract.json").write_text(
-        json.dumps(
-            {
-                "agent": "demo",
-                "modality": "chat",
-                "data_store": {"kind": "none"},
-                "runtime": {
-                    "language": "python",
-                    "execution": "native",
-                    "command": ["python3", "app.py"],
-                    "interface": {"kind": "command", "protocol": "fi.alk"},
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    build_dir = tmp_path / "build"
+    world_dir = tmp_path / "world"
+    build_dir.mkdir()
+    world_dir.mkdir()
+    (build_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    os.mkfifo(build_dir / "build.fifo")
 
-    class _FakeProvider:
-        async def provision(self, *_args, **_kwargs):
-            raise ProcessRuntimeError(
-                "spawn",
-                "spawn_failed",
-                "could not isolate runtime files (step=copy_tree, OSError[ENOSPC]: No space left on device)",
-                process="agent",
-                domain=FailureDomain.INFRASTRUCTURE,
+    with pytest.raises(ProcessRuntimeError) as exc_info:
+        pr.spawn_source_process(
+            _agent_process(),
+            build_dir=build_dir,
+            world_dir=world_dir,
+            world_index=0,
+            port_plan=_port_plan(),
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            runner=_fake_runner,
+            user_resolver=lambda _name: None,
+        )
+
+    err = exc_info.value
+    assert err.stage == "spawn"
+    assert err.code == "spawn_failed"
+    assert err.domain is None
+    assert err.diagnostics == ()
+    assert "step=copy_tree" in str(err)
+    assert "not a folder, file or link" in str(err)
+
+    job, source, authoring, secrets_file = _setup_validation_stubs(
+        tmp_path, monkeypatch, err
+    )
+    with pytest.raises(authoring_runtime_validation.RuntimeValidationError) as val_info:
+        asyncio.run(
+            authoring_runtime_validation.validate_once(
+                job,
+                source,
+                authoring,
+                secrets_path=secrets_file,
+                readiness_only=True,
+                local_runtime=False,
             )
+        )
 
-        async def close(self, **_kwargs):
-            return None
-
-    fake_manifest = SimpleNamespace(
-        runtime=SimpleNamespace(kind=SimpleNamespace(value="process"), control_service="agent")
+    val_err = val_info.value
+    assert val_err.phase == "runtime"
+    assert val_err.diagnostics == ()
+    assert val_err.failure is None
+    controller = RepairController()
+    fallback = authoring_runtime_validation._fallback_diagnostic(
+        val_err, authoring=authoring
     )
-    monkeypatch.setattr(
-        bundle_author_v2,
-        "author_bundle_v2",
-        lambda **_kwargs: fake_manifest,
+    decision = controller.decide(
+        CandidateObservation(
+            candidate_hash="sha256:test",
+            phase=RepairPhase.RUNTIME,
+            diagnostics=(fallback,),
+        ),
+        error=val_err,
     )
-    monkeypatch.setattr(
-        process_preflight,
-        "preflight_bundle",
-        lambda *_args, **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        authoring_runtime_validation,
-        "_runtime_provider",
-        lambda *_args, **_kwargs: _FakeProvider(),
-    )
-    monkeypatch.setattr(
-        authoring_runtime_validation,
-        "check_unsupported_voice_transport",
-        lambda *_args, **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        authoring_runtime_validation,
-        "_source_masks",
-        lambda *_args, **_kwargs: asyncio.sleep(0, result=frozenset()),
+    assert decision.action is RepairAction.PATCH_ENVIRONMENT
+    assert (
+        authoring_runtime_validation.early_readiness_refusal(
+            val_err, job=job, source=source, authoring=authoring
+        )
+        is None
     )
 
-    job = SimpleNamespace(
-        metadata={"generic_harness_v1": True},
-        scenario_count=1,
-        source=SimpleNamespace(kind=SimpleNamespace(value="local"), subfolder=None),
-        agent=SimpleNamespace(mode=None, secret_refs={}),
-        seed=0,
-    )
 
-    secrets_file = tmp_path / "secrets.json"
-    secrets_file.write_text("{}", encoding="utf-8")
+def test_validation_retries_transient_spawn_infra_error_without_runtime_repair(
+    tmp_path: Path, monkeypatch
+) -> None:
+    msg = (
+        "could not isolate runtime files "
+        "(step=copy_tree, OSError[ENOSPC]: No space left on device)"
+    )
+    diag = HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="process_runtime",
+        code="runtime_spawn_infrastructure_failed",
+        message=msg,
+        location=DiagnosticLocation(process="agent"),
+    )
+    spawn_exc = ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        msg,
+        process="agent",
+        domain=FailureDomain.INFRASTRUCTURE,
+        diagnostics=(diag,),
+    )
+    job, source, authoring, secrets_file = _setup_validation_stubs(
+        tmp_path, monkeypatch, spawn_exc
+    )
 
     with pytest.raises(authoring_runtime_validation.RuntimeValidationError) as exc_info:
         asyncio.run(
@@ -238,40 +353,103 @@ def test_validation_fails_fast_as_non_retryable_infrastructure_on_spawn_infra_er
     val_err = exc_info.value
     assert val_err.phase == "infrastructure"
     assert len(val_err.diagnostics) == 1
-    diag = val_err.diagnostics[0]
-    assert diag.code == "runtime_spawn_infrastructure_failed"
-    assert diag.domain is FailureDomain.INFRASTRUCTURE
-    assert diag.owner is RepairOwner.INFRASTRUCTURE
-    assert diag.retryable is False
+    assert val_err.diagnostics[0].code == "runtime_spawn_infrastructure_failed"
+    assert val_err.diagnostics[0].domain is FailureDomain.INFRASTRUCTURE
+    assert val_err.diagnostics[0].owner is RepairOwner.INFRASTRUCTURE
+    assert val_err.diagnostics[0].retryable is True
     assert val_err.failure is not None
     assert val_err.failure.domain is FailureDomain.INFRASTRUCTURE
     assert val_err.failure.code == "spawn_failed"
-    assert val_err.failure.retryable is False
+    assert val_err.failure.retryable is True
     assert val_err.reason is None
 
-    controller = RepairController()
-    decision = controller.decide(
-        CandidateObservation(
-            candidate_hash="sha256:test",
-            phase=RepairPhase.RUNTIME,
-            diagnostics=val_err.diagnostics,
-        ),
-        error=val_err,
+    rec = failure_record.record(
+        val_err.phase, val_err, path=tmp_path / "failure.json"
     )
-    assert decision.action is RepairAction.REJECT
+    assert rec is not None
+    assert rec["domain"] == "harness"
+
+    controller = RepairController()
+    obs = CandidateObservation(
+        candidate_hash="sha256:test",
+        phase=RepairPhase.RUNTIME,
+        diagnostics=val_err.diagnostics,
+    )
+    assert controller.decide(obs, error=val_err).action is RepairAction.RETRY_INFRASTRUCTURE
+    assert controller.decide(obs, error=val_err).action is RepairAction.RETRY_INFRASTRUCTURE
+    assert controller.decide(obs, error=val_err).action is RepairAction.REJECT
     assert controller.history.runtime_patches_used == 0
     assert controller.history.environment_patches_used == 0
 
-    refusal = authoring_runtime_validation.early_readiness_refusal(
-        val_err,
-        job=job,
-        source=source,
-        authoring=authoring,
+    assert (
+        authoring_runtime_validation.early_readiness_refusal(
+            val_err, job=job, source=source, authoring=authoring
+        )
+        is None
     )
-    assert refusal is not None
-    assert refusal.domain is FailureDomain.INFRASTRUCTURE
-    assert refusal.code == "spawn_failed"
-    assert refusal.retryable is False
+
+    # End-to-end validate_and_repair: passing disk error recovers on retry with 0 repairs.
+    attempts = 0
+    repairs: list[tuple[str, str]] = []
+
+    async def transient_validate(_job, _source, _authoring):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise val_err
+        return authoring_runtime_validation.ValidationOutcome(1)
+
+    async def record_repair(phase, guidance):
+        repairs.append((phase, guidance))
+        return 0
+
+    async def no_sleep(_seconds):
+        return None
+
+    outcome = asyncio.run(
+        authoring_runtime_validation.validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=transient_validate,
+            repair=record_repair,
+            sleeper=no_sleep,
+        )
+    )
+    assert isinstance(outcome, authoring_runtime_validation.ValidationRepairOutcome)
+    assert attempts == 3
+    assert repairs == []
+
+    # Persistent disk error rejects after 2 retries with 0 repairs and no authoring REPAIR_EXHAUSTED.
+    persistent_attempts = 0
+
+    async def persistent_validate(_job, _source, _authoring):
+        nonlocal persistent_attempts
+        persistent_attempts += 1
+        raise authoring_runtime_validation.RuntimeValidationError(
+            val_err.phase,
+            str(val_err),
+            diagnostics=val_err.diagnostics,
+            failure=val_err.failure,
+        )
+
+    with pytest.raises(authoring_runtime_validation.RuntimeValidationError) as persist_info:
+        asyncio.run(
+            authoring_runtime_validation.validate_and_repair(
+                job,
+                source,
+                authoring,
+                validate=persistent_validate,
+                repair=record_repair,
+                sleeper=no_sleep,
+            )
+        )
+    assert persistent_attempts == 3
+    assert repairs == []
+    assert persist_info.value.phase == "infrastructure"
+    assert persist_info.value.failure is not None
+    assert persist_info.value.failure.domain is FailureDomain.INFRASTRUCTURE
+    assert persist_info.value.reason is None
 
 
 @pytest.mark.parametrize(
@@ -302,80 +480,43 @@ def test_validation_fails_fast_as_non_retryable_infrastructure_on_spawn_infra_er
             process="agent",
             domain=FailureDomain.AGENT,
         ),
+        ProcessRuntimeError(
+            "spawn",
+            "spawn_failed",
+            "fixed port 8000 is already in use",
+            process="agent",
+            domain=FailureDomain.INFRASTRUCTURE,
+        ),
+        ProcessRuntimeError(
+            "spawn",
+            "spawn_failed",
+            "cannot read .mcp.json: No such file or directory",
+            process="agent",
+            domain=FailureDomain.INFRASTRUCTURE,
+        ),
+        ProcessRuntimeError(
+            "spawn",
+            "spawn_failed",
+            "world-db: preparing data dir: Device or resource busy",
+            process="world-db",
+            domain=FailureDomain.INFRASTRUCTURE,
+        ),
     ],
-    ids=["post-spawn-agent-crash", "customer-build-failed", "agent-domain-spawn-failed"],
+    ids=[
+        "post-spawn-agent-crash",
+        "customer-build-failed",
+        "agent-domain-spawn-failed",
+        "port-conflict-spawn-infra",
+        "stdio-mcp-rewrite-spawn-infra",
+        "managed-engine-spawn-infra",
+    ],
 )
-def test_validation_preserves_agent_crash_and_build_failed_classification(
+def test_validation_preserves_unrelated_spawn_and_agent_errors(
     tmp_path: Path, monkeypatch, exc: ProcessRuntimeError
 ) -> None:
-    source = tmp_path / "src"
-    authoring = tmp_path / "authoring"
-    source.mkdir()
-    authoring.mkdir()
-    (source / "app.py").write_text("print('hi')\n", encoding="utf-8")
-    (authoring / "contract.json").write_text(
-        json.dumps(
-            {
-                "agent": "demo",
-                "modality": "chat",
-                "data_store": {"kind": "none"},
-                "runtime": {
-                    "language": "python",
-                    "execution": "native",
-                    "command": ["python3", "app.py"],
-                    "interface": {"kind": "command", "protocol": "fi.alk"},
-                },
-            }
-        ),
-        encoding="utf-8",
+    job, source, authoring, secrets_file = _setup_validation_stubs(
+        tmp_path, monkeypatch, exc
     )
-
-    class _FakeProvider:
-        async def provision(self, *_args, **_kwargs):
-            raise exc
-
-        async def close(self, **_kwargs):
-            return None
-
-    fake_manifest = SimpleNamespace(
-        runtime=SimpleNamespace(kind=SimpleNamespace(value="process"), control_service="agent")
-    )
-    monkeypatch.setattr(
-        bundle_author_v2,
-        "author_bundle_v2",
-        lambda **_kwargs: fake_manifest,
-    )
-    monkeypatch.setattr(
-        process_preflight,
-        "preflight_bundle",
-        lambda *_args, **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        authoring_runtime_validation,
-        "_runtime_provider",
-        lambda *_args, **_kwargs: _FakeProvider(),
-    )
-    monkeypatch.setattr(
-        authoring_runtime_validation,
-        "check_unsupported_voice_transport",
-        lambda *_args, **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        authoring_runtime_validation,
-        "_source_masks",
-        lambda *_args, **_kwargs: asyncio.sleep(0, result=frozenset()),
-    )
-
-    job = SimpleNamespace(
-        metadata={"generic_harness_v1": True},
-        scenario_count=1,
-        source=SimpleNamespace(kind=SimpleNamespace(value="local"), subfolder=None),
-        agent=SimpleNamespace(mode=None, secret_refs={}),
-        seed=0,
-    )
-
-    secrets_file = tmp_path / "secrets.json"
-    secrets_file.write_text("{}", encoding="utf-8")
 
     with pytest.raises(authoring_runtime_validation.RuntimeValidationError) as exc_info:
         asyncio.run(
@@ -397,3 +538,22 @@ def test_validation_preserves_agent_crash_and_build_failed_classification(
     assert val_err.failure is None
     if exc.reason is not None:
         assert val_err.reason == exc.reason
+
+    fallback = authoring_runtime_validation._fallback_diagnostic(
+        val_err, authoring=authoring
+    )
+    decision = RepairController().decide(
+        CandidateObservation(
+            candidate_hash="sha256:test",
+            phase=RepairPhase.RUNTIME,
+            diagnostics=(fallback,),
+        ),
+        error=val_err,
+    )
+    assert decision.action is RepairAction.PATCH_ENVIRONMENT
+    assert (
+        authoring_runtime_validation.early_readiness_refusal(
+            val_err, job=job, source=source, authoring=authoring
+        )
+        is None
+    )

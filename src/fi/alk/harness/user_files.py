@@ -24,6 +24,12 @@ from typing import BinaryIO, Protocol
 _NO_LINK = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _MARK_TAIL_BYTES = 1024
+_NON_REGULAR_FILE_ERROR = "not a folder, file or link"
+
+
+def is_non_regular_file_error(exc: OSError) -> bool:
+    """Return True when ``copy_tree`` refused a non-regular entry (such as a FIFO or socket)."""
+    return exc.errno == errno.EPERM and exc.strerror == _NON_REGULAR_FILE_ERROR
 
 
 def _own_file(fd: int) -> bool:
@@ -199,7 +205,7 @@ def _copy_folder(source_fd: int, destination_fd: int, ignore: frozenset[str]) ->
                 finally:
                     os.close(out)
             else:
-                raise OSError(errno.EPERM, "not a folder, file or link", name)
+                raise OSError(errno.EPERM, _NON_REGULAR_FILE_ERROR, name)
         finally:
             os.close(fd)
 

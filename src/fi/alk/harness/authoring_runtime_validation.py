@@ -2522,6 +2522,40 @@ def _readiness_probe_opening_message(contract) -> str:
     return "Hello"
 
 
+def _spawn_infrastructure_diagnostic(diagnostics: tuple[Any, ...]) -> Any | None:
+    return next(
+        (
+            item
+            for item in diagnostics
+            if getattr(item, "code", None) == "runtime_spawn_infrastructure_failed"
+        ),
+        None,
+    )
+
+
+def _spawn_infrastructure_failure(
+    exc: BaseException,
+    *,
+    detail: str,
+    diagnostic: Any,
+) -> Any:
+    from .job import FailureDomain, HarnessFailure, HarnessStage
+    from .process_runtime import ProcessRuntimeError
+
+    return HarnessFailure(
+        domain=FailureDomain.INFRASTRUCTURE,
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        code=(
+            exc.code
+            if isinstance(exc, ProcessRuntimeError) and exc.code
+            else "spawn_failed"
+        ),
+        message=detail,
+        retryable=diagnostic.retryable,
+        cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+    )
+
+
 def early_readiness_refusal(
     exc: RuntimeValidationError,
     *,
@@ -2694,11 +2728,28 @@ async def _probe_runtime_readiness(
         except RuntimeValidationError:
             raise
         except Exception as exc:
+            exc_diagnostics = tuple(getattr(exc, "diagnostics", ()))
+            reset_phase = "environment"
+            reset_failure = getattr(exc, "failure", None)
+            reset_detail = f"Readiness reset failed: {exc}"
+            if (
+                spawn_infra_diag := _spawn_infrastructure_diagnostic(exc_diagnostics)
+            ) is not None:
+                reset_phase = "infrastructure"
+                if reset_failure is None:
+                    reset_failure = _spawn_infrastructure_failure(
+                        exc,
+                        detail=outbound.redact_outbound_text(
+                            reset_detail, extra_secret_values=redactions
+                        ),
+                        diagnostic=spawn_infra_diag,
+                    )
             raise RuntimeValidationError(
-                "environment",
-                f"Readiness reset failed: {exc}",
-                diagnostics=tuple(getattr(exc, "diagnostics", ())),
+                reset_phase,
+                reset_detail,
+                diagnostics=exc_diagnostics,
                 cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+                failure=reset_failure,
             ) from exc
         receipt["reset"] = "equivalent" if compare_baseline else "restarted"
         receipt["status"] = "passed"
@@ -4337,34 +4388,16 @@ async def validate_once(
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
                 # Generated data cannot repair the infrastructure trust store.
                 phase = "infrastructure"
-            elif (
-                isinstance(exc, ProcessRuntimeError)
-                and exc.stage == "spawn"
-                and exc.domain is not None
-                and exc.domain.value == "infrastructure"
-                and not exc_diagnostics
-                and exc_failure is None
-            ):
-                from .diagnostics import HarnessDiagnostic
-                from .job import FailureDomain, HarnessFailure, HarnessStage
-
+            if (
+                spawn_infra_diag := _spawn_infrastructure_diagnostic(exc_diagnostics)
+            ) is not None:
                 phase = "infrastructure"
-                exc_diagnostics = (
-                    HarnessDiagnostic.create(
-                        stage=HarnessStage.BUILDING_ENVIRONMENT,
-                        component="process_runtime",
-                        code="runtime_spawn_infrastructure_failed",
-                        message=redacted_detail,
-                    ),
-                )
-                exc_failure = HarnessFailure(
-                    domain=FailureDomain.INFRASTRUCTURE,
-                    stage=HarnessStage.BUILDING_ENVIRONMENT,
-                    code=exc.code or "spawn_failed",
-                    message=redacted_detail,
-                    retryable=False,
-                    cause=exc.cause,
-                )
+                if exc_failure is None:
+                    exc_failure = _spawn_infrastructure_failure(
+                        exc,
+                        detail=redacted_detail,
+                        diagnostic=spawn_infra_diag,
+                    )
             detected_input = missing_inputs_from_exception(
                 exc,
                 failed_stage="validating_environment",
@@ -5895,9 +5928,15 @@ async def _validate_and_repair(
                 if decision.action is RepairAction.REJECT:
                     if (sealed := seal_soft_outcome(exc)) is not None:
                         return sealed
+                    from .job import FailureDomain
+
                     if (
                         exc.reason is None
                         and exc.cause is None
+                        and not (
+                            exc.failure is not None
+                            and exc.failure.domain is FailureDomain.INFRASTRUCTURE
+                        )
                         and any(
                             marker in decision.reason
                             for marker in (

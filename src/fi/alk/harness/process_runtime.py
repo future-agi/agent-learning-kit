@@ -4631,14 +4631,30 @@ def _format_os_error(exc: OSError, *, step: str) -> str:
     err_code = errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno is not None else ""
     reason = (exc.strerror or "").strip()
     if not reason:
-        raw = str(exc).strip()
-        if exc.filename:
-            raw = raw.replace(str(exc.filename), "<path>")
-        if exc.filename2:
-            raw = raw.replace(str(exc.filename2), "<path>")
-        reason = raw[:200] or err_name
+        reason = str(exc).strip()
+    if exc.filename:
+        reason = reason.replace(str(exc.filename), "<path>")
+    if exc.filename2:
+        reason = reason.replace(str(exc.filename2), "<path>")
+    reason = reason[:200] or err_name
     code_part = f"[{err_code}]" if err_code else ""
-    return f"step={step}, {err_name}{code_part}: {reason[:200]}"
+    return f"step={step}, {err_name}{code_part}: {reason}"
+
+
+def _spawn_infrastructure_diagnostic(
+    process_name: str,
+    message: str,
+    *,
+    secret_values: Mapping[str, str],
+) -> HarnessDiagnostic:
+    return HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="process_runtime",
+        code="runtime_spawn_infrastructure_failed",
+        message=message,
+        location=DiagnosticLocation(process=process_name),
+        secret_values=secret_values.values(),
+    )
 
 
 def spawn_source_process(
@@ -4989,12 +5005,27 @@ def spawn_source_process(
                 detail,
                 exc_info=True,
             )
+            message = f"could not isolate runtime files ({detail})"
+            if step == "copy_tree" and user_files.is_non_regular_file_error(exc):
+                raise ProcessRuntimeError(
+                    "spawn",
+                    "spawn_failed",
+                    message,
+                    process=process.name,
+                ) from exc
             raise ProcessRuntimeError(
                 "spawn",
                 "spawn_failed",
-                f"could not isolate runtime files ({detail})",
+                message,
                 process=process.name,
                 domain=FailureDomain.INFRASTRUCTURE,
+                diagnostics=(
+                    _spawn_infrastructure_diagnostic(
+                        process.name,
+                        message,
+                        secret_values=secret_values,
+                    ),
+                ),
             ) from exc
     stubbed_stdio_mcp = False
     if stdio_plan:
@@ -5034,12 +5065,20 @@ def spawn_source_process(
             detail,
             exc_info=True,
         )
+        message = f"could not prepare runtime caches ({detail})"
         raise ProcessRuntimeError(
             "spawn",
             "spawn_failed",
-            f"could not prepare runtime caches ({detail})",
+            message,
             process=process.name,
             domain=FailureDomain.INFRASTRUCTURE,
+            diagnostics=(
+                _spawn_infrastructure_diagnostic(
+                    process.name,
+                    message,
+                    secret_values=secret_values,
+                ),
+            ),
         ) from exc
     from .runtime_files import materialize_config_resources
 
