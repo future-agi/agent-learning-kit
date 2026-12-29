@@ -1038,14 +1038,15 @@ def test_shared_langgraph_command_matcher_and_package_spec_predicate() -> None:
 def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positives(
     tmp_path: Path,
 ) -> None:
-    from fi.alk.harness.framework_servers import (
-        _LANGGRAPHJS_PACKAGE,
-        _lockfile_contains_package,
+    from fi.alk.harness.framework_servers import _LANGGRAPHJS_PACKAGE
+    from fi.alk.harness.node_native_addons import (
+        _pnpm_package_name_from_key,
+        lockfile_contains_package,
     )
 
     # 1. package-lock.json (v3, v1, alias, suffix false positive, unrelated URL)
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "package-lock.json",
             json.dumps(
                 {
@@ -1068,7 +1069,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         is False
     )
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "package-lock.json",
             json.dumps(
                 {
@@ -1084,7 +1085,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         is True
     )
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "package-lock.json",
             json.dumps(
                 {
@@ -1103,7 +1104,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         is True
     )
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "package-lock.json",
             json.dumps(
                 {
@@ -1118,7 +1119,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         is False
     )
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "package-lock.json",
             json.dumps(
                 {
@@ -1139,7 +1140,6 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
     )
 
     # 2. pnpm-lock.yaml (v9, v6, v5, v5 registry-host, comment/suffix/peer false positives)
-    from fi.alk.harness.framework_servers import _pnpm_package_name_from_key
 
     assert (
         _pnpm_package_name_from_key(
@@ -1183,7 +1183,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
     )
 
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "pnpm-lock.yaml",
             (
                 "# @langchain/langgraph-cli comment\n"
@@ -1212,7 +1212,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         "lockfileVersion: 5.4\npackages:\n  registry.npmjs.org/@langchain/langgraph-cli/0.1.2:\n    resolution: {integrity: x}\n",
     ):
         assert (
-            _lockfile_contains_package("pnpm-lock.yaml", pnpm_real, _LANGGRAPHJS_PACKAGE)
+            lockfile_contains_package("pnpm-lock.yaml", pnpm_real, _LANGGRAPHJS_PACKAGE)
             is True
         )
 
@@ -1268,7 +1268,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
 
     # 3. yarn.lock (v1, v2+ Berry, alias, comment/URL/suffix false positives)
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "yarn.lock",
             (
                 "# yarn lockfile v1\n"
@@ -1287,7 +1287,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         '# yarn lockfile v1\n\n"lgcli@npm:@langchain/langgraph-cli@^0.1.20":\n  version "0.1.20"\n',
     ):
         assert (
-            _lockfile_contains_package("yarn.lock", yarn_real, _LANGGRAPHJS_PACKAGE)
+            lockfile_contains_package("yarn.lock", yarn_real, _LANGGRAPHJS_PACKAGE)
             is True
         )
 

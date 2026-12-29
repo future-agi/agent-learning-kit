@@ -17,6 +17,10 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from .contract import Runtime
+from .node_native_addons import (
+    lockfile_path_contains_package,
+    parse_npm_alias_spec,
+)
 
 
 
@@ -746,9 +750,6 @@ def _adk_interface_for(command: list[str], app_name: str) -> dict[str, Any]:
 _LANGGRAPHJS_PACKAGE = "@langchain/langgraph-cli"
 _LANGGRAPHJS_CLI_NAMES = frozenset({"langgraphjs"})
 _LANGGRAPH_CLI_NAMES = frozenset({"langgraph", "langgraphjs"})
-_PNPM_REGISTRY_HOST_RE = re.compile(
-    r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)(?:[:+]\d+)?$"
-)
 
 NODE_CALLABLE_UNSUPPORTED_GUIDANCE = (
     "Node.js/JavaScript/TypeScript agents do not support interface.kind='callable' "
@@ -835,191 +836,8 @@ def _explicit_langgraphjs_bin_folders(
     return False, extra_folders
 
 
-def _pnpm_package_name_from_key(key: str) -> str:
-    """Extract the package name from a pnpm lockfile v5, v6, or v9 package/snapshot key."""
-    from .node_native_addons import _package_name_and_version_from_pnpm_key
-
-    cleaned = key.strip()
-    if "(" in cleaned:
-        cleaned = cleaned.split("(", 1)[0]
-    if not cleaned.startswith(("/", "@")) and "/" in cleaned and "://" not in cleaned:
-        head, tail = cleaned.split("/", 1)
-        if _PNPM_REGISTRY_HOST_RE.match(head) and (
-            (tail.startswith("@") and "/" in tail)
-            or (
-                not tail.startswith("/")
-                and ("/" in tail or ("@" in tail and not tail[0].isdigit()))
-            )
-        ):
-            cleaned = tail
-    pkg, _ = _package_name_and_version_from_pnpm_key(cleaned)
-    if pkg.startswith("@"):
-        parts = pkg.split("/")
-        if len(parts) > 2:
-            return f"{parts[0]}/{parts[1]}"
-        return pkg
-    if "/" in pkg:
-        return pkg.split("/", 1)[0]
-    return pkg
-
-
-def _lockfile_contains_package(
-    lock_name: str, text: str, package: str
-) -> bool | None:
-    """Return whether ``package`` appears as an actual package key/entry in ``lock_name``.
-
-    Returns ``None`` when the lockfile cannot be parsed cleanly.
-    """
-    from .node_native_addons import (
-        _YAML_LOADER,
-        _YARN_RESOLUTION_RE,
-        _package_name_from_npm_path,
-        _parse_npm_alias_spec,
-        _split_pkg_and_spec,
-    )
-
-    if lock_name in {"package-lock.json", "npm-shrinkwrap.json"}:
-        try:
-            doc = json.loads(text)
-        except (ValueError, RecursionError):
-            return None
-        if not isinstance(doc, dict):
-            return None
-        packages = doc.get("packages")
-        if isinstance(packages, dict):
-            for pkg_key, entry in packages.items():
-                if not pkg_key:
-                    continue
-                name = _package_name_from_npm_path(
-                    str(pkg_key), entry if isinstance(entry, dict) else {}
-                )
-                if name == package:
-                    return True
-        deps_root = doc.get("dependencies")
-        if isinstance(deps_root, dict):
-            stack: list[dict[str, Any]] = [deps_root]
-            seen_ids: set[int] = set()
-            while stack:
-                deps = stack.pop()
-                if id(deps) in seen_ids:
-                    continue
-                seen_ids.add(id(deps))
-                for dep_name, entry in deps.items():
-                    if str(dep_name).strip() == package:
-                        return True
-                    if isinstance(entry, dict):
-                        raw_ver = entry.get("version")
-                        if isinstance(raw_ver, str):
-                            alias = _parse_npm_alias_spec(raw_ver.strip())
-                            if alias is not None and alias[0] == package:
-                                return True
-                        nested = entry.get("dependencies")
-                        if isinstance(nested, dict):
-                            stack.append(nested)
-        return False
-
-    if lock_name == "pnpm-lock.yaml":
-        import yaml
-
-        try:
-            docs = list(yaml.load_all(text, Loader=_YAML_LOADER))
-        except (yaml.YAMLError, RecursionError, ValueError):
-            return None
-        parsed_any = False
-        for doc in docs:
-            if not isinstance(doc, dict):
-                continue
-            parsed_any = True
-            for section in ("packages", "snapshots"):
-                mapping = doc.get(section)
-                if not isinstance(mapping, dict):
-                    continue
-                for raw_key, entry in mapping.items():
-                    key_str = str(raw_key).strip()
-                    if _pnpm_package_name_from_key(key_str) == package:
-                        return True
-                    if isinstance(entry, dict):
-                        entry_name = entry.get("name")
-                        if isinstance(entry_name, str) and entry_name.strip() == package:
-                            return True
-            dep_owners: list[dict[str, Any]] = [doc]
-            importers = doc.get("importers")
-            if isinstance(importers, dict):
-                dep_owners.extend(
-                    value for value in importers.values() if isinstance(value, dict)
-                )
-            for owner in dep_owners:
-                for dep_section in (
-                    "dependencies",
-                    "devDependencies",
-                    "optionalDependencies",
-                ):
-                    deps = owner.get(dep_section)
-                    if not isinstance(deps, dict):
-                        continue
-                    for dep_name, raw_val in deps.items():
-                        if str(dep_name).strip() == package:
-                            return True
-                        ver = (
-                            raw_val.get("version")
-                            if isinstance(raw_val, dict)
-                            else raw_val
-                        )
-                        if isinstance(ver, str):
-                            ver_str = ver.strip()
-                            alias = _parse_npm_alias_spec(ver_str)
-                            if alias is not None and alias[0] == package:
-                                return True
-                            if _pnpm_package_name_from_key(ver_str) == package:
-                                return True
-        return False if parsed_any else None
-
-    if lock_name == "yarn.lock":
-        for raw_line in text.splitlines():
-            if not raw_line or raw_line.lstrip().startswith("#"):
-                continue
-            if raw_line[0] not in (" ", "\t"):
-                stripped_header = raw_line.rstrip()
-                if not stripped_header.endswith(":"):
-                    continue
-                header_body = stripped_header[:-1].strip()
-                if header_body == "__metadata":
-                    continue
-                if (
-                    len(header_body) >= 2
-                    and header_body[0] == header_body[-1]
-                    and header_body[0] in {'"', "'"}
-                ):
-                    header_body = header_body[1:-1]
-                for segment in header_body.split(","):
-                    parsed = _split_pkg_and_spec(segment)
-                    if parsed is None:
-                        continue
-                    pkg, raw_spec = parsed
-                    if pkg == package:
-                        return True
-                    alias = _parse_npm_alias_spec(raw_spec)
-                    if alias is not None and alias[0] == package:
-                        return True
-            else:
-                res_match = _YARN_RESOLUTION_RE.match(raw_line.strip())
-                if res_match:
-                    res_parsed = _split_pkg_and_spec(res_match.group(1))
-                    if res_parsed is not None:
-                        if res_parsed[0] == package:
-                            return True
-                        res_alias = _parse_npm_alias_spec(res_parsed[1])
-                        if res_alias is not None and res_alias[0] == package:
-                            return True
-        return False
-
-    return None
-
-
 def _manifest_declares_langgraphjs(manifest: dict[str, Any]) -> tuple[bool, bool]:
     """Return ``(has_cli, has_any_deps_or_workspaces)`` for one parsed ``package.json``."""
-    from .node_native_addons import _parse_npm_alias_spec
-
     has_any_deps = False
     for section in (
         "dependencies",
@@ -1034,7 +852,7 @@ def _manifest_declares_langgraphjs(manifest: dict[str, Any]) -> tuple[bool, bool
                 return True, True
             for raw_spec in deps.values():
                 if isinstance(raw_spec, str):
-                    alias = _parse_npm_alias_spec(raw_spec.strip())
+                    alias = parse_npm_alias_spec(raw_spec.strip())
                     if alias is not None and alias[0] == _LANGGRAPHJS_PACKAGE:
                         return True, True
     if manifest.get("workspaces"):
@@ -1087,7 +905,6 @@ def _has_langgraphjs_cli_installed(
         _node_manifest,
         _node_workspace_root,
     )
-    from .node_native_addons import _read_bounded_text
 
     saw_manifest = False
     indeterminate = False
@@ -1166,11 +983,9 @@ def _has_langgraphjs_cli_installed(
                 except OSError:
                     unreadable_lock = True
                 continue
-            text = _read_bounded_text(lock_path, resolved_root)
-            if text is None:
-                unreadable_lock = True
-                continue
-            matched = _lockfile_contains_package(lock_name, text, _LANGGRAPHJS_PACKAGE)
+            matched = lockfile_path_contains_package(
+                lock_path, _LANGGRAPHJS_PACKAGE, source=resolved_root
+            )
             if matched is True:
                 return True
             if matched is None:
