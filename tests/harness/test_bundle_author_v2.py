@@ -18134,12 +18134,19 @@ def test_native_node_plan_sets_ts_node_transpile_only_for_ts_node_repos(
     )
     assert explicit.environment.get("TS_NODE_TRANSPILE_ONLY") == "0"
 
-    # Plain Node repos without ts-node do not get TS_NODE_TRANSPILE_ONLY.
+    # Plain Node repos without ts-node (or with ts-node only in devDependencies when
+    # running plain node / tsx) do not get TS_NODE_TRANSPILE_ONLY.
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
     (plain / "package.json").write_text(
-        json.dumps({"name": "plain", "dependencies": {"express": "^4.21.0"}}),
+        json.dumps(
+            {
+                "name": "plain",
+                "dependencies": {"express": "^4.21.0"},
+                "devDependencies": {"ts-node": "^10.9.2"},
+            }
+        ),
         encoding="utf-8",
     )
     plain_proc = _plan_source_process(

@@ -3193,12 +3193,9 @@ def _node_uses_ts_node(
     command: Sequence[str],
     run_command: Sequence[str],
     member_manifest: Mapping[str, Any],
-    ws_manifest: Mapping[str, Any],
 ) -> bool:
-    """Whether the Node process runs through ts-node (directly, via preload, or via package.json)."""
+    """Whether the Node process runs through ts-node (directly, via preload, or via its launched script)."""
     if "ts-node" in _node_ts_runner_packages(command, run_command):
-        return True
-    if "ts-node" in _node_declared_packages(member_manifest, ws_manifest):
         return True
     script_name = _node_script_launch_name(command)
     scripts = member_manifest.get("scripts")
@@ -4126,7 +4123,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     node_env = dict(kwargs.get("environment") or {})
     if command and Path(command[0]).name == "npx":
         node_env.setdefault("npm_config_offline", "true")
-    if _node_uses_ts_node(command, run_command, member_manifest, ws_manifest):
+    if _node_uses_ts_node(command, run_command, member_manifest):
         node_env.setdefault("TS_NODE_TRANSPILE_ONLY", "1")
     if lock_manager == "pnpm":
         node_env.setdefault("npm_config_manage_package_manager_versions", "false")
