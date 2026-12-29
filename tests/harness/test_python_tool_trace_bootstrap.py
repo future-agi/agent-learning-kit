@@ -2291,65 +2291,104 @@ def test_a_coroutine_that_catches_the_cancel_and_later_ends_on_its_own_error(
 
 def test_the_trace_and_the_worlds_door_record_the_same_arguments(tmp_path: Path) -> None:
     """The two hooks load without ALK beside them, so each has its own copy of the rule: one call goes through
-    both here, and both must record what the contract makes of it."""
+    both here, and both must record what the contract makes of it (with and without declared names)."""
     door = Path(__file__).resolve().parents[2] / "src/fi/alk/harness/in_process_door_bootstrap.py"
-    shutil.copy2(door, tmp_path / "in_process_door_bootstrap.py")
     (tmp_path / "shop.py").write_text(
+        "class Executor:\n"
+        "    def _add_sync(self, tool_input):\n"
+        "        return 'ok'\n"
+        "    async def _add_async(self, tool_input):\n"
+        "        return 'ok'\n"
         "def add_to_cart(tool_input):\n    return 'ok'\n"
         "def get_cart(_):\n    return 'ok'\n"
         "def run_tool(tool_input):\n    return 'ok'\n"
+        "def order_tool(order):\n    return 'ok'\n"
         "def set_filters(filters):\n    return 'ok'\n"
         "def search(query, filters):\n    return 'ok'\n"
         "def unlisted(tool_input):\n    return 'ok'\n"
     )
-    # Tool, positional arguments, keyword arguments, what both record.
+    # Tool, callable target, positional arguments, keyword arguments, expected with declared args, expected without.
     cases = [
-        ("add_to_cart", [{"product_id": "P1"}], {}, {"product_id": "P1"}),
-        ("add_to_cart", [], {"tool_input": {"product_id": "P1"}}, {"product_id": "P1"}),
-        ("add_to_cart", [MappingProxyType({"product_id": "P1"})], {}, {"product_id": "P1"}),
-        ("add_to_cart", [{"other": "x"}], {}, {"tool_input": {"other": "x"}}),
-        ("add_to_cart", [{1: "one"}], {}, {"tool_input": {"1": "one"}}),
-        ("add_to_cart", ["P1"], {}, {"tool_input": "P1"}),
-        ("get_cart", [{}], {}, {}),
-        ("run_tool", [{"query": "x"}], {}, {"tool_input": {"query": "x"}}),
-        ("set_filters", [{"brand": "acme"}], {}, {"filters": {"brand": "acme"}}),
-        ("search", ["stand", {"brand": "acme"}], {}, {"query": "stand", "filters": {"brand": "acme"}}),
-        ("unlisted", [{"product_id": "P1"}], {}, {"tool_input": {"product_id": "P1"}}),
+        ("add_to_cart", "add_to_cart", [{"product_id": "P1"}], {}, {"product_id": "P1"}, {"tool_input": {"product_id": "P1"}}),
+        ("add_to_cart", "add_to_cart", [], {"tool_input": {"product_id": "P1"}}, {"product_id": "P1"}, {"tool_input": {"product_id": "P1"}}),
+        ("add_to_cart", "add_to_cart", [MappingProxyType({"product_id": "P1"})], {}, {"product_id": "P1"}, {"tool_input": "{'product_id': 'P1'}"}),
+        ("add_to_cart", "add_to_cart", [{"other": "x"}], {}, {"tool_input": {"other": "x"}}, {"tool_input": {"other": "x"}}),
+        ("add_to_cart", "add_to_cart", [{1: "one"}], {}, {"tool_input": {"1": "one"}}, {"tool_input": {"1": "one"}}),
+        ("add_to_cart", "add_to_cart", ["P1"], {}, {"tool_input": "P1"}, {"tool_input": "P1"}),
+        ("add_sync", "Executor._add_sync", [{"product_id": "P2"}], {}, {"product_id": "P2"}, {"tool_input": {"product_id": "P2"}}),
+        ("add_async", "Executor._add_async", [{"product_id": "P3", "quantity": 2}], {}, {"product_id": "P3", "quantity": 2}, {"tool_input": {"product_id": "P3", "quantity": 2}}),
+        ("get_cart", "get_cart", [{}], {}, {}, {"_": {}}),
+        ("get_cart", "get_cart", [{"messages": []}], {}, {"_": {"messages": []}}, {"_": {"messages": []}}),
+        ("run_tool", "run_tool", [{"query": "x"}], {}, {"tool_input": {"query": "x"}}, {"tool_input": {"query": "x"}}),
+        ("order_tool", "order_tool", [{"id": "O1"}], {}, {"order": {"id": "O1"}}, {"order": {"id": "O1"}}),
+        ("set_filters", "set_filters", [{"brand": "acme"}], {}, {"filters": {"brand": "acme"}}, {"filters": {"brand": "acme"}}),
+        ("set_filters", "set_filters", [{}], {}, {"filters": {}}, {"filters": {}}),
+        ("search", "search", ["stand", {"brand": "acme"}], {}, {"query": "stand", "filters": {"brand": "acme"}}, {"query": "stand", "filters": {"brand": "acme"}}),
+        ("unlisted", "unlisted", [{"product_id": "P1"}], {}, {"tool_input": {"product_id": "P1"}}, {"tool_input": {"product_id": "P1"}}),
     ]
-    trace, env = _trace_environment(
-        tmp_path,
-        [
-            {"name": name, "module": "shop", "callable": name}
-            for name in ("add_to_cart", "get_cart", "run_tool", "set_filters", "search", "unlisted")
-        ],
+    bindings = [
+        {"name": name, "module": "shop", "callable": name}
+        for name in ("add_to_cart", "get_cart", "run_tool", "order_tool", "set_filters", "search", "unlisted")
+    ] + [
+        {"name": "add_sync", "module": "shop", "callable": "Executor._add_sync", "qualname": "Executor._add_sync"},
+        {"name": "add_async", "module": "shop", "callable": "Executor._add_async", "qualname": "Executor._add_async"},
+    ]
+    declared_payload = {
+        "add_to_cart": ["product_id", "quantity", 99, ""],
+        "add_sync": ["product_id"],
+        "add_async": ["product_id", "quantity"],
+        "get_cart": [],
+        "run_tool": ["tool_input"],
+        "order_tool": ["order"],
+        "set_filters": ["filters"],
+        "search": ["query", "filters"],
+        "bad_val": 123,
+        "": ["ignored"],
+    }
+    driver = (
+        "import asyncio, inspect, json\n"
+        "from types import MappingProxyType as mappingproxy\n"
+        "import in_process_door_bootstrap as hook\n"
+        "import shop\n"
+        "hook._begin = lambda tool, arguments: print(json.dumps([tool, arguments]))\n"
+        "executor = shop.Executor()\n"
+        f"for tool, target, args, kwargs, _, _ in {cases!r}:\n"
+        "    if target.startswith('Executor.'):\n"
+        "        fn = getattr(shop.Executor, target.split('.', 1)[1])\n"
+        "        call_args = [executor, *args]\n"
+        "    else:\n"
+        "        fn = getattr(shop, target)\n"
+        "        call_args = args\n"
+        "    wrapped = hook.door(tool)(fn)\n"
+        "    if inspect.iscoroutinefunction(wrapped):\n"
+        "        asyncio.run(wrapped(*call_args, **kwargs))\n"
+        "    else:\n"
+        "        wrapped(*call_args, **kwargs)\n"
     )
-    env["ALK_TOOL_DECLARED_ARGS"] = json.dumps(
-        {
-            "add_to_cart": ["product_id", "quantity"],
-            "get_cart": [],
-            "run_tool": ["tool_input"],
-            "set_filters": ["filters"],
-            "search": ["query", "filters"],
-        }
-    )
-    result = subprocess.run(
-        [
-            _TRACED_PYTHON,
-            "-c",
-            "import json\n"
-            "from types import MappingProxyType as mappingproxy\n"
-            "import in_process_door_bootstrap as hook\n"
-            "import shop\n"
-            "hook._begin = lambda tool, arguments: print(json.dumps([tool, arguments]))\n"
-            f"for tool, args, kwargs, _ in {cases!r}:\n"
-            "    hook.door(tool)(getattr(shop, tool))(*args, **kwargs)\n",
-        ],
-        check=True,
-        text=True,
-        capture_output=True,
-        env=env,
-    )
-    expected = [[tool, recorded] for tool, _, _, recorded in cases]
-    assert [json.loads(line) for line in result.stdout.splitlines()] == expected
-    traced = [json.loads(line) for line in trace.read_text().splitlines()]
-    assert [[record["name"], record["arguments"]] for record in traced] == expected
+    for with_declared in (True, False):
+        run_dir = tmp_path / ("declared" if with_declared else "undeclared")
+        run_dir.mkdir()
+        shutil.copy2(door, run_dir / "in_process_door_bootstrap.py")
+        shutil.copy2(tmp_path / "shop.py", run_dir / "shop.py")
+        trace, env = _trace_environment(run_dir, bindings)
+        if with_declared:
+            env["ALK_TOOL_DECLARED_ARGS"] = json.dumps(declared_payload)
+        else:
+            env.pop("ALK_TOOL_DECLARED_ARGS", None)
+        result = subprocess.run(
+            [_TRACED_PYTHON, "-c", driver],
+            check=True,
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        expected = [
+            [tool, exp_declared if with_declared else exp_undeclared]
+            for tool, _, _, _, exp_declared, exp_undeclared in cases
+        ]
+        door_records = [json.loads(line) for line in result.stdout.splitlines()]
+        traced_records = [
+            [record["name"], record["arguments"]]
+            for record in (json.loads(line) for line in trace.read_text().splitlines())
+        ]
+        assert door_records == traced_records == expected

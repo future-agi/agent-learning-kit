@@ -3063,3 +3063,82 @@ def test_a_dict_the_contract_does_not_read_as_the_arguments_is_logged_as_passed(
         ("emit", {"tool_input": {"body": "b"}}),
         ("get_state", {"_": {"messages": []}}),
     ]
+
+
+def test_door_and_python_tracer_agree_on_declared_and_model_arguments(monkeypatch):
+    """Both standalone bootstraps carry a copy of `_declared_arguments` and `_model_arguments`;
+    this test drives both copies on the same env payloads, handlers and declared names so any
+    drift fails immediately."""
+    from types import MappingProxyType
+
+    monkeypatch.setenv("ALK_TOOL_TRACE_NOTE_START", "test")
+    from fi.alk.harness import livekit_tool_trace_bootstrap as tracer
+
+    env_cases = [
+        (None, {}),
+        ("", {}),
+        ("{not json", {}),
+        ("[]", {}),
+        (
+            json.dumps(
+                {
+                    "add_to_cart": ["product_id", "quantity", 99, ""],
+                    "get_cart": [],
+                    "bad_type": "product_id",
+                    "bad_num": 123,
+                    "": ["ignored"],
+                }
+            ),
+            {"add_to_cart": ["product_id", "quantity"], "get_cart": []},
+        ),
+    ]
+    for raw, expected in env_cases:
+        if raw is None:
+            monkeypatch.delenv("ALK_TOOL_DECLARED_ARGS", raising=False)
+        else:
+            monkeypatch.setenv("ALK_TOOL_DECLARED_ARGS", raw)
+        assert bootstrap._declared_arguments() == expected
+        assert tracer._declared_arguments() == expected
+
+    declared = {
+        "add_to_cart": ["product_id", "quantity"],
+        "get_cart": [],
+        "run_tool": ["tool_input"],
+        "order_tool": ["order"],
+        "emit": ["body"],
+        "search": ["query", "filters"],
+    }
+    monkeypatch.setattr(bootstrap, "DECLARED_ARGUMENTS", declared, raising=False)
+    monkeypatch.setattr(tracer, "DECLARED_ARGUMENTS", declared, raising=False)
+
+    # Identical (tool, named, parameters) inputs covering regular params, **kwargs, declared dicts,
+    # MappingProxyType, non-string keys, disjoint keys, zero-arg empty/non-empty dicts, and unlisted tools.
+    model_cases = [
+        ("add_to_cart", {"tool_input": {"product_id": "P1", "quantity": 1}}, ("self", "tool_input"), {"product_id": "P1", "quantity": 1}),
+        ("add_to_cart", {"tool_input": MappingProxyType({"product_id": "P1"})}, ("tool_input",), {"product_id": "P1"}),
+        ("add_to_cart", {"tool_input": {"other": "x"}}, ("tool_input",), {"tool_input": {"other": "x"}}),
+        ("add_to_cart", {"tool_input": {1: "one"}}, ("tool_input",), {"tool_input": {1: "one"}}),
+        ("add_to_cart", {"tool_input": {"product_id": "P1", 1: "one"}}, ("tool_input",), {"tool_input": {"product_id": "P1", 1: "one"}}),
+        ("add_to_cart", {"tool_input": "P1"}, ("tool_input",), {"tool_input": "P1"}),
+        ("get_cart", {"_": {}}, ("self", "_"), {}),
+        ("get_cart", {"_": {"messages": []}}, ("self", "_"), {"_": {"messages": []}}),
+        ("run_tool", {"tool_input": {"query": "x"}}, ("tool_input",), {"tool_input": {"query": "x"}}),
+        ("order_tool", {"order": {"id": "O1"}}, ("order",), {"order": {"id": "O1"}}),
+        ("order_tool", {"order": {}}, ("order",), {"order": {}}),
+        ("emit", {"tool_input": {"body": "b"}}, (), {"tool_input": {"body": "b"}}),
+        ("search", {"query": "stand", "filters": {"brand": "acme"}}, ("query", "filters"), {"query": "stand", "filters": {"brand": "acme"}}),
+        ("unlisted", {"tool_input": {"product_id": "P1"}}, ("tool_input",), {"tool_input": {"product_id": "P1"}}),
+    ]
+    for tool, named, parameters, expected in model_cases:
+        door_out = bootstrap._model_arguments(tool, named, parameters)
+        tracer_out = tracer._model_arguments(tool, named, parameters)
+        assert door_out == tracer_out == expected
+
+    # With no declared arguments, both leave every single-dict handler untouched.
+    monkeypatch.setattr(bootstrap, "DECLARED_ARGUMENTS", {}, raising=False)
+    monkeypatch.setattr(tracer, "DECLARED_ARGUMENTS", {}, raising=False)
+    assert (
+        bootstrap._model_arguments("add_to_cart", {"tool_input": {"product_id": "P1"}}, ("tool_input",))
+        == tracer._model_arguments("add_to_cart", {"tool_input": {"product_id": "P1"}}, ("tool_input",))
+        == {"tool_input": {"product_id": "P1"}}
+    )
