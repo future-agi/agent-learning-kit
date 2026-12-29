@@ -2726,6 +2726,26 @@ def native_js_lockfile_refusal(
     return None
 
 
+def refuse_saved_native_js_lockfile(
+    folder: Path, source: Path, *, subfolder: str = ""
+) -> str | None:
+    """``native_js_lockfile_refusal`` for the contract saved in ``folder``, written for the build."""
+    from .failure_file import write_failure_file
+    from .understand import load
+
+    try:
+        contract = load(folder)
+    except (OSError, ValueError):
+        return None
+    if contract is None:
+        return None
+    failure = native_js_lockfile_refusal(source, contract, subfolder=subfolder)
+    if failure is None:
+        return None
+    write_failure_file(failure, folder)
+    return failure.code
+
+
 def source_manifest_failure_code(
     detail: str,
     *,

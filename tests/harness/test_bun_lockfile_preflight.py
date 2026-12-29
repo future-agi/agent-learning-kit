@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from fi.alk.harness.authoring_entrypoint import _starting_environment_failure
+from fi.alk.harness.authoring_entrypoint import _starting_source_manifest_failure
 from fi.alk.harness.authoring_runtime_validation import (
     RuntimeValidationError,
     _fallback_diagnostic,
@@ -251,7 +251,7 @@ def test_starting_environment_failure_rejects_unpinned_bun_before_authoring(
         encoding="utf-8",
     )
 
-    failure = _starting_environment_failure(_job(source), output, None, source=source)
+    failure = _starting_source_manifest_failure(_job(source), output, None, source)
     assert failure is not None
     assert failure.code == "runtime_bun_package_manager_missing"
     assert failure.domain is FailureDomain.AGENT

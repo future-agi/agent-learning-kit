@@ -3711,27 +3711,19 @@ class HostedChatRuntime:
             or not source.is_dir()
         ):
             return False
-        from .bundle_author_v2 import native_js_lockfile_refusal
-        from .understand import load
+        from .bundle_author_v2 import refuse_saved_native_js_lockfile
 
-        try:
-            contract = load(self.workspace)
-        except (OSError, ValueError):
-            return False
-        if contract is None:
-            return False
         subfolder = (
             str(source_info.get("subfolder") or "")
             if isinstance(source_info, dict)
             else ""
         )
-        failure = native_js_lockfile_refusal(
-            source, contract, subfolder=subfolder
+        return (
+            refuse_saved_native_js_lockfile(
+                self.workspace, source, subfolder=subfolder
+            )
+            is not None
         )
-        if failure is None:
-            return False
-        write_failure_file(failure, self.workspace)
-        return True
 
     def _take_seed(self) -> None:
         """Use the reading the platform handed this build, at the first opening only, and leave
