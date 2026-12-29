@@ -1016,8 +1016,19 @@ def test_json_body_reads_final_output_and_structured_result_outputs(adapter_modu
         FakeRunResult(final_output={"thinking": "SECRET", "signature": "sig"})
     ) == {"content": ""}
 
+    # A boolean status flag on an earlier field must not preempt a real reply string,
+    # and existing attributes keep precedence ahead of final_output.
+    class BoolAndReply:
+        output = False
+        response = "Hi there"
+        final_output = "Secondary"
 
-def test_truly_non_callable_object_is_still_rejected(tmp_path, monkeypatch):
+    assert adapter_module._json_body(BoolAndReply()) == {"content": "Hi there"}
+
+
+def test_truly_non_callable_object_is_still_rejected_for_agent_adapter(
+    tmp_path, monkeypatch
+):
     (tmp_path / "plain_noncallable.py").write_text(
         "VALUE = 123\nOBJ = object()\n", encoding="utf-8"
     )

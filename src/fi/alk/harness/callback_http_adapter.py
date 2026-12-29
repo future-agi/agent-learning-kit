@@ -1008,7 +1008,7 @@ def _object_text(value: Any, depth: int = 0) -> str:
         or getattr(value, "content", None) is not None
     ):
         return _reply_text(value)
-    for attr in ("final_output", "text", "output", "result", "response"):
+    for attr in ("text", "output", "result", "response", "final_output"):
         candidate = getattr(value, attr, None)
         if isinstance(candidate, (str, list)):
             return _reply_text(candidate)
@@ -1016,6 +1016,7 @@ def _object_text(value: Any, depth: int = 0) -> str:
             not depth
             and candidate is not None
             and candidate is not value
+            and not isinstance(candidate, bool)
             and (
                 isinstance(candidate, (dict, int, float, bytes, bytearray))
                 or callable(getattr(candidate, "model_dump", None))
