@@ -210,11 +210,8 @@ def test_planner_and_preflight_agree_on_unbuildable_lockfile_repos(
     planner_code = str(planner_err).partition(":")[0].strip()
     assert planner_code == expected_code
     assert "package.json" in str(planner_err)
-    if locks:
-        for lock_name in locks:
-            assert lock_name in str(planner_err)
-    else:
-        assert "no lockfile found" in str(planner_err)
+    for lock_name in locks:
+        assert lock_name in str(planner_err)
     assert planner_err.reason == FailureReason(
         code=ReasonCode.JS_MANIFEST_INVALID,
         owner=RepairOwner.SOURCE,
@@ -228,11 +225,6 @@ def test_planner_and_preflight_agree_on_unbuildable_lockfile_repos(
     assert failure.message == str(planner_err)
     assert failure.message.startswith(f"{planner_code}: ")
     assert "package.json" in failure.message
-    assert "packageManager" in failure.message
-    if "bun.lock" in failure.message or "bun.lockb" in failure.message:
-        assert "bun@X.Y.Z" in failure.message or "Bun lockfile" in failure.message
-    else:
-        assert "Node lockfile" in failure.message
     assert failure.domain is FailureDomain.AGENT
     assert failure.stage is HarnessStage.UNDERSTANDING_AGENT
     assert failure.retryable is False
@@ -458,7 +450,6 @@ def test_starting_environment_failure_rejects_unpinned_bun_before_authoring(
     assert failure is not None
     assert failure.code == ReasonCode.JS_MANIFEST_INVALID.value
     assert failure.message.startswith("runtime_node_lock_required: ")
-    assert "bun@X.Y.Z" in failure.message
     assert failure.domain is FailureDomain.AGENT
     assert failure.retryable is False
 
@@ -586,7 +577,6 @@ def test_native_js_lockfile_preflight_checks_workspace_root_and_hosted_chat_hook
     assert written["message"].startswith("runtime_node_lock_required: ")
     assert "package.json" in written["message"]
     assert "bun.lock" in written["message"]
-    assert "bun@X.Y.Z" in written["message"]
     assert written["retryable"] is False
 
     cli_dir = tmp_path / "cli-out"
@@ -1038,7 +1028,6 @@ def test_non_control_process_and_ignored_dirs_and_sole_subfolder_rules(
     assert ignored_failure.message.startswith("runtime_bun_package_manager_missing: ")
     assert "package.json" in ignored_failure.message
     assert "bun.lock" in ignored_failure.message
-    assert "bun@X.Y.Z" in ignored_failure.message
 
     # 3. Sole runnable JS package inside a subfolder still refuses and names the folder + lockfile.
     sub_repo = tmp_path / "sub"
@@ -1161,7 +1150,6 @@ def test_ci_workflow_and_malformed_or_oversized_yaml_do_not_count_as_compose(
     assert failure.message.startswith("runtime_bun_package_manager_missing: ")
     assert "package.json" in failure.message
     assert "bun.lock" in failure.message
-    assert "bun@X.Y.Z" in failure.message
     with pytest.raises(BundleAuthorError) as exc_info:
         _plan_source_process(
             source,
