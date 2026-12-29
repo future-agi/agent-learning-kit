@@ -11,9 +11,25 @@ from types import SimpleNamespace
 
 import pytest
 
-ADAPTER = (
-    Path(__file__).resolve().parents[2] / "src/fi/alk/harness/callback_http_adapter.py"
-)
+
+def _adapter_path() -> Path:
+    for entry in sys.path:
+        candidate = Path(entry or ".") / "fi/alk/harness/callback_http_adapter.py"
+        if candidate.is_file():
+            return candidate
+    try:
+        spec = importlib.util.find_spec("fi.alk.harness.callback_http_adapter")
+    except (ImportError, ModuleNotFoundError, ValueError):
+        spec = None
+    if spec is not None and spec.origin is not None:
+        return Path(spec.origin)
+    return (
+        Path(__file__).resolve().parents[2]
+        / "src/fi/alk/harness/callback_http_adapter.py"
+    )
+
+
+ADAPTER = _adapter_path()
 
 
 def _free_port() -> int:
@@ -1142,12 +1158,35 @@ def test_a_plain_class_with_only_hayhooks_method_names_must_name_its_method(
         _hayhooks_turn(tmp_path, monkeypatch, "PlainAgent")
 
 
-@pytest.mark.parametrize("entrypoint", ["ApiWrapper", "ApiWrapper.run_api"])
-def test_a_served_hayhooks_wrapper_answers_over_http(tmp_path, entrypoint):
+@pytest.mark.parametrize(
+    ("entrypoint", "text", "expected"),
+    [
+        ("ApiWrapper", "hello", "api:setup=1:hello"),
+        ("ApiWrapper.run_api", "hello", "api:setup=1:hello"),
+        ("StreamWrapper", "chunks", "The answer is 42"),
+        ("StreamWrapper.run_chat_completion", "chunks", "The answer is 42"),
+    ],
+)
+def test_a_served_hayhooks_wrapper_answers_over_http(
+    tmp_path, entrypoint, text, expected
+):
     (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
     (tmp_path / "hh_mod.py").write_text(_HAYHOOKS_WRAPPERS, encoding="utf-8")
     served = _serve(tmp_path, f"hh_mod:{entrypoint}")
     try:
-        assert _ask(next(served)) == "api:setup=1:hello"
+        body = json.dumps(
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": text}],
+                "new_message": {"role": "user", "content": text},
+            }
+        ).encode()
+        request = urllib.request.Request(
+            f"{next(served)}/invoke",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            assert json.loads(response.read())["content"] == expected
     finally:
         next(served, None)
