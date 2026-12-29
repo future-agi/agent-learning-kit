@@ -72,6 +72,7 @@ from .secrets import (
 )
 from .service_catalog import address, default_ports_for, profile_for
 from .source_discovery import parse_schema_from_entries
+from .world_roles import configuration_variable
 
 logger = logging.getLogger(__name__)
 
@@ -2037,10 +2038,23 @@ def _configuration_names(value: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def _store_variable(store: Any) -> str:
+    """The variable a managed service's address is set under for the contract's own store: the one its
+    structured configuration names, else the name read from config_key or configured_by."""
+    named = configuration_variable(store)
+    if named is not None:
+        return named
+    return _configuration_name(
+        str(getattr(store, "config_key", "") or "")
+        or str(getattr(store, "configured_by", "") or "")
+    )
+
+
 def _contract_runtime_configuration_names(contract: Any | None) -> list[str]:
     names: set[str] = set()
     store = getattr(contract, "data_store", None)
     if store is not None:
+        names.update(filter(None, [configuration_variable(store)]))
         for field_name in ("configured_by", "config_key", "password_from"):
             names.update(
                 _configuration_names(str(getattr(store, field_name, "") or ""))
@@ -2594,10 +2608,7 @@ def _managed_compose(
         )
         variable = ""
         if engine == primary_engine:
-            variable = _configuration_name(
-                str(getattr(store, "config_key", "") or "")
-                or str(getattr(store, "configured_by", "") or "")
-            )
+            variable = _store_variable(store)
         if declared_dependency is not None:
             reached = getattr(declared_dependency, "reached", None)
             variable = variable or _configuration_name(

@@ -2672,7 +2672,44 @@ def contract_tools(
                             "description": "How the code chooses its connection: the environment "
                             "variable it reads, the config file, or the constructor argument. "
                             "This is what makes substituting a store possible without editing "
-                            "the agent, so say if it is hardcoded.",
+                            "the agent, so say if it is hardcoded. This is the sentence for "
+                            "people; when the code reads an environment variable or a file, "
+                            "also record it exactly in configuration.",
+                        },
+                        "configuration": {
+                            "type": "object",
+                            "description": "The same seam named exactly, so it can be set without "
+                            "reading a name out of configured_by's sentence. Give it whenever the "
+                            "code reads its connection or location from an environment variable "
+                            "or a file; leave it out when it is hardcoded.",
+                            "properties": {
+                                "source": {
+                                    "type": "string",
+                                    "enum": [
+                                        "environment",
+                                        "file",
+                                        "provider_field",
+                                        "system_prompt",
+                                    ],
+                                    "description": "`environment` when the code reads an "
+                                    "environment variable, `file` when it reads a config file. "
+                                    "`provider_field` when a hosted provider's agent settings "
+                                    "hold it under a field. "
+                                    "`system_prompt` when it is written into the agent's prompt.",
+                                },
+                                "ref": {
+                                    "type": "string",
+                                    "description": "For `environment`, the variable's exact name "
+                                    "and nothing else, e.g. DATABASE_URL. For `file`, the path. "
+                                    "For `provider_field`, the field's name. For `system_prompt`, "
+                                    "the line of the prompt that states it.",
+                                },
+                                "section": {
+                                    "type": "string",
+                                    "description": "The key or section inside a file, if any.",
+                                },
+                            },
+                            "required": ["source", "ref"],
                         },
                         "schema_from": {
                             "anyOf": [

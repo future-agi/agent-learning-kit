@@ -5,23 +5,37 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import test_bundle_author_v2 as authoring
 import test_process_runtime as spawning
+from pydantic import ValidationError
 
 from fi.alk.harness import credentials
 from fi.alk.harness import process_runtime as pr
+from fi.alk.harness import provision
 from fi.alk.harness.bundle_author_v2 import (
     BundleAuthorError,
     EnvironmentPlanV2,
+    _named_split_families,
+    _reading_database_variable,
     author_bundle_v2,
     resolve_environment_plan,
 )
 from fi.alk.harness.bundle_v2 import SourceProcess
-from fi.alk.harness.contract import RuntimeConfigFile
+from fi.alk.harness.contract import (
+    AgentContract,
+    DataStore,
+    Runtime,
+    RuntimeConfigFile,
+    ToolSpec,
+)
 from fi.alk.harness.secrets import CONTROLLER_CONNECTION_NAMES, controller_name_reserved
+from fi.alk.harness.source_schema import live
+from fi.alk.harness.world.tools import ignored_filesystem_base_data
+from fi.alk.harness.world_roles import SPLIT_DATABASE_SETTINGS
 
 X = "ORDERS_STORE"
 WORLD = "{{WORLD_DATABASE_URL}}"
@@ -407,6 +421,119 @@ def test_a_whole_bundle_is_authored_with_the_readings_store(tmp_path: Path) -> N
     assert agent.environment[X] == WORLD
 
 
+_PROSE_FORMS = ["environment variable DATABASE_URL", "DATABASE_URL environment variable"]
+
+
+def _prose_store(configured_by: str | None, **configuration: Any) -> dict[str, Any]:
+    """The store of the reading that failed live: prose for people, and the exact seam when given."""
+    return {
+        "kind": "postgres",
+        "database": "usage",
+        "host": "localhost",
+        "port": 5544,
+        "user": "analyst",
+        "configured_by": configured_by,
+        **({"configuration": configuration} if configuration else {}),
+    }
+
+
+@pytest.mark.parametrize("configured_by", [*_PROSE_FORMS, "", None])
+@pytest.mark.parametrize("required", [False, True])
+def test_the_variable_the_configuration_names_is_the_worlds(
+    tmp_path: Path, configured_by: str | None, required: bool
+) -> None:
+    runtime = (
+        _native_runtime(required_environment={"agent": ["DATABASE_URL"]})
+        if required
+        else _native_runtime()
+    )
+    store = _prose_store(configured_by, source="environment", ref="DATABASE_URL")
+    plan = _plan(_native_source(tmp_path), runtime, data_store=store)
+
+    agent = _process(plan)
+    assert agent.environment["DATABASE_URL"] == WORLD
+    assert agent.depends_on.count("world-db") == 1
+    assert (
+        spawning._spawned_environment(agent, tmp_path / "run", {})["DATABASE_URL"]
+        == WORLD_ADDRESS
+    )
+
+
+def _authored_agent(tmp_path: Path, store: dict[str, Any]) -> SourceProcess:
+    tmp_path.mkdir(exist_ok=True)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    written = authoring._authoring(tmp_path)
+    (written / "contract.json").write_text(
+        json.dumps({"modality": "voice", "data_store": store}), encoding="utf-8"
+    )
+    bundle = author_bundle_v2(
+        source=source,
+        job=_job("LIVEKIT_API_KEY"),
+        authoring=written,
+        output=tmp_path / "bundle",
+    )
+    return next(process for process in bundle.processes if process.name == "agent")
+
+
+@pytest.mark.parametrize("configured_by", _PROSE_FORMS)
+def test_a_whole_bundle_is_authored_with_the_configurations_variable(
+    tmp_path: Path, configured_by: str
+) -> None:
+    # The store goes through the contract model first, as a saved reading does.
+    store = DataStore.model_validate(
+        _prose_store(configured_by, source="environment", ref="DATABASE_URL")
+    ).model_dump()
+
+    agent = _authored_agent(tmp_path, store)
+
+    assert agent.environment["DATABASE_URL"] == WORLD
+    assert "world-db" in agent.depends_on
+
+
+@pytest.mark.parametrize("configured_by", _PROSE_FORMS)
+def test_a_whole_bundle_with_prose_alone_sets_nothing(
+    tmp_path: Path, configured_by: str
+) -> None:
+    agent = _authored_agent(tmp_path / "prose", _prose_store(configured_by))
+    unnamed = _authored_agent(tmp_path / "unnamed", _prose_store(""))
+
+    assert "DATABASE_URL" not in agent.environment
+    assert agent.environment == unnamed.environment
+    assert agent.depends_on == unnamed.depends_on
+
+
+def test_a_store_with_no_configuration_is_written_as_before() -> None:
+    store = DataStore.model_validate(_store())
+
+    assert "configuration" not in store.model_dump()
+    assert "configuration" not in json.loads(store.model_dump_json())
+
+
+@pytest.mark.parametrize(
+    "configuration",
+    [
+        {"source": "code", "ref": "DATABASE_URL"},
+        {"source": "env", "ref": "DATABASE_URL"},
+        {"source": "environment", "ref": ""},
+        {"source": "environment", "ref": None},
+        {"source": "environment"},
+        {"ref": "DATABASE_URL"},
+        {},
+        "DATABASE_URL",
+        ["DATABASE_URL"],
+    ],
+)
+def test_a_configuration_the_platform_cannot_read_is_refused_and_sets_nothing(
+    tmp_path: Path, configuration: Any
+) -> None:
+    with pytest.raises(ValidationError):
+        DataStore.model_validate({"kind": "postgres", "configuration": configuration})
+    # A contract file written by hand is read as a plain mapping, so the build is checked too.
+    _is_as_before(tmp_path, {**_store(_PROSE_FORMS[0]), "configuration": configuration})
+
+
 # B. An agent whose source brings a Compose file.
 
 
@@ -717,6 +844,222 @@ def test_the_spellings_of_postgres(tmp_path: Path, kind: str) -> None:
 )
 def test_what_is_not_one_variable_name_sets_nothing(tmp_path: Path, name: Any) -> None:
     _is_as_before(tmp_path, _store(name))
+
+
+@pytest.mark.parametrize(
+    "configured_by",
+    [
+        *_PROSE_FORMS,
+        "hardcoded; DATABASE_URL is ignored",
+        "reads ANALYTICS_URL for the warehouse; the app DB is hardcoded",
+        "the DEFAULT_CONFIG dict in settings.py",
+        "environment variables DATABASE_URL and POSTGRES_URL",
+    ],
+)
+def test_a_name_inside_a_sentence_sets_nothing(
+    tmp_path: Path, configured_by: str
+) -> None:
+    assert _reading_database_variable(_store(configured_by), set()) == ""
+    _is_as_before(tmp_path, _store(configured_by))
+
+
+@pytest.mark.parametrize("configuration", [{"source": "file", "ref": "db.yaml"}, {}])
+def test_a_bare_name_is_read_as_before_beside_a_configuration_with_no_variable(
+    configuration: dict[str, str],
+) -> None:
+    store = {**_store(), "configuration": configuration}
+
+    assert _reading_database_variable(store, set()) == X
+
+
+_MANAGED_DEFAULT = "DATABASE_URL"
+
+
+def _managed_variable(tmp_path: Path, store: dict[str, Any]) -> str:
+    """The variable the managed service lane gives the agent its Postgres address under."""
+    source = tmp_path / "managed-source"
+    source.mkdir()
+    (source / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
+    contract = AgentContract(
+        agent="lanes",
+        tools=[ToolSpec(name="look_up", args=["order"])],
+        real_use_cases=["answer an order question"],
+        data_store=DataStore.model_validate(store),
+        runtime=Runtime(dockerfile="Dockerfile"),
+    )
+    target = provision._managed_compose(source, tmp_path / "managed-session", contract)
+    assert target is not None
+    environment = json.loads(target.read_text(encoding="utf-8"))["services"][
+        "agent-runtime"
+    ]["environment"]
+    (name,) = [
+        key for key, value in environment.items() if value.startswith("postgresql://")
+    ]
+    return name
+
+
+def _every_lane(tmp_path: Path, store: dict[str, Any]) -> dict[str, Any]:
+    """The variable each reader of the store takes: the process build, live capture, the managed
+    service lane, and the file store note."""
+    files = AgentContract.model_validate(
+        {
+            "agent": "lanes",
+            "modality": "chat",
+            "conversational": True,
+            "tools": [],
+            "real_use_cases": ["Answer order status questions"],
+            "data_store": {**store, "kind": "filesystem"},
+            "base_environment": {"orders": [{"id": "ORD-1"}]},
+        }
+    )
+    note = ignored_filesystem_base_data(files)
+    return {
+        "build": _reading_database_variable(store, set()),
+        "live": live._declared_env_vars({"data_store": store}),
+        "managed": _managed_variable(tmp_path, store),
+        "names": provision._contract_runtime_configuration_names(
+            SimpleNamespace(
+                data_store=DataStore.model_validate(store),
+                dependencies=[],
+                runtime_dependencies=[],
+            )
+        ),
+        "note": note[0] if note else "",
+    }
+
+
+def _named(source: str, ref: str, **store: Any) -> dict[str, Any]:
+    return {
+        "kind": "postgres",
+        "configured_by": "",
+        **store,
+        "configuration": {"source": source, "ref": ref},
+    }
+
+
+@pytest.mark.parametrize(
+    ("store", "name"),
+    [
+        (_named("environment", "DATABASE_URL", configured_by=_PROSE_FORMS[0]), "DATABASE_URL"),
+        (_named("environment", "APP_DSN"), "APP_DSN"),
+        (_named("environment", "database_url", configured_by=_PROSE_FORMS[0]), "database_url"),
+        (_named("environment", "APP_DSN", configured_by="DATABASE_URL"), "APP_DSN"),
+        (
+            _named(
+                "environment",
+                "APP_DSN",
+                configured_by="DATABASE_URL is legacy; the app reads APP_DSN",
+            ),
+            "APP_DSN",
+        ),
+        (_named("environment", "APP_DSN", config_key="DB_URL"), "APP_DSN"),
+        (_named("file", "db.yaml", configured_by="DATABASE_URL"), "DATABASE_URL"),
+        ({"kind": "postgres", "configured_by": "DATABASE_URL"}, "DATABASE_URL"),
+    ],
+)
+def test_every_lane_takes_the_same_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: dict[str, Any], name: str
+) -> None:
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
+    lanes = _every_lane(tmp_path, store)
+
+    assert lanes["build"] == lanes["managed"] == lanes["note"] == name
+    assert lanes["live"] == [name]
+    assert name in lanes["names"]
+
+
+@pytest.mark.parametrize(
+    ("source", "ref"),
+    [
+        ("environment", "the app address"),
+        ("environment", "postgresql://localhost/app"),
+        ("environment", "`app_dsn`"),
+        ("environment", "$app_dsn"),
+        ("environment", "the DATABASE_URL variable"),
+        ("environment", "DB-URL"),
+        ("environment", "DATABASE_URL, PG_DSN"),
+        ("file", "DATABASE_URL"),
+        ("file", "db.yaml"),
+        ("provider_field", "store"),
+        ("system_prompt", "store"),
+        (None, None),
+    ],
+)
+def test_no_lane_takes_a_variable_the_configuration_does_not_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str | None, ref: str | None
+) -> None:
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
+    store = _named(source or "", ref or "", configured_by="read where the app starts")
+    if source is None:
+        store["configuration"] = None
+
+    _is_as_before(tmp_path, store)
+    # The managed lane always sets its address under some name: its own default when none is named.
+    assert _every_lane(tmp_path, store) == {
+        "build": "",
+        "live": [],
+        "managed": _MANAGED_DEFAULT,
+        "names": provision._contract_runtime_configuration_names(None),
+        "note": "",
+    }
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "OPENAI_API_KEY",
+        "LIVEKIT_API_KEY",
+        "PGHOST",
+        "POSTGRES_HOST",
+        "POSTGRES_PASSWORD",
+        "DB_NAME",
+        "READ_ACTIONS",
+        "PYTHONPATH",
+    ],
+)
+# APP_DSN is a bare name that is not the managed lane's default, so a fallback to it would show.
+@pytest.mark.parametrize("configured_by", ["", _PROSE_FORMS[0], "DATABASE_URL", "APP_DSN"])
+def test_every_lane_refuses_a_kept_or_split_name_the_configuration_gives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: str, configured_by: str
+) -> None:
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
+    lanes = _every_lane(tmp_path, _named("environment", ref, configured_by=configured_by))
+
+    assert (lanes["build"], lanes["live"], lanes["managed"], lanes["note"]) == (
+        "",
+        [],
+        _MANAGED_DEFAULT,
+        "",
+    )
+    assert ref not in lanes["names"]
+
+
+@pytest.mark.parametrize(
+    "store",
+    [
+        {"kind": "postgres", "configured_by": "OPENAI_API_KEY"},
+        {"kind": "postgres", "configured_by": "PGHOST"},
+        _named("environment", "DATABASE_URL", kind="mysql"),
+    ],
+)
+def test_the_build_sets_nothing_for_a_bare_kept_or_split_name_or_another_engine(
+    store: dict[str, Any],
+) -> None:
+    assert _reading_database_variable(store, set()) == ""
+
+
+def test_a_split_family_the_configuration_names_is_named() -> None:
+    families = _named_split_families(_named("environment", "PGHOST"), SPLIT_DATABASE_SETTINGS)
+
+    assert [family[0] for family in families] == ["PGHOST"]
+    assert _named_split_families(_named("file", "PGHOST"), SPLIT_DATABASE_SETTINGS) == ()
+    assert [
+        family[0]
+        for family in _named_split_families(
+            {"kind": "postgres", "configured_by": "DB_HOST, DB_PORT"},
+            SPLIT_DATABASE_SETTINGS,
+        )
+    ] == ["DB_HOST"]
 
 
 @pytest.mark.parametrize("store", [None, {}, [], "postgres"])

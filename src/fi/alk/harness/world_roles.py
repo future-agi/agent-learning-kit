@@ -11,7 +11,9 @@ from collections.abc import Iterable
 from typing import NamedTuple
 
 from .bundle_v2 import EnvironmentBundleV2, ProcessUser, SourceProcess
+from .contract import configured_variable
 from .mcp_servers import READER_ROLE
+from .secrets import CONTROLLER_CONNECTION_NAMES, controller_name_reserved
 
 # The world's door (`svc-door`) reaches the database through a role of its own, in this group: a member of the world
 # group, so it changes the world's rows as the agent's tools do, and the only one with rights on the harness's tables.
@@ -59,6 +61,30 @@ SPLIT_DATABASE_SETTINGS: tuple[tuple[str, str, str, str, str], ...] = (
     ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"),
     ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD"),
 )
+SPLIT_DATABASE_NAMES: frozenset[str] = frozenset(
+    name for family in SPLIT_DATABASE_SETTINGS for name in family
+)
+# Switches the kit sets on an agent's process itself, never a database address.
+KIT_SWITCHES: frozenset[str] = frozenset({"OPENAI_AGENTS_DISABLE_TRACING", "READ_ACTIONS"})
+
+
+def database_variable_kept(name: str, kept: Iterable[str] = ()) -> bool:
+    """Whether the name is kept for another use, so it is never set to a database's address."""
+    return (
+        controller_name_reserved(name)
+        or name in CONTROLLER_CONNECTION_NAMES | {*kept} | KIT_SWITCHES
+    )
+
+
+def configuration_variable(data_store: object) -> str | None:
+    """The variable a store's structured `configuration` names: None when it names none, so the
+    reader's own rule for `configured_by` applies, and "" when the name is a split-family member
+    or kept for another use, which no reader sets."""
+    name = configured_variable(data_store)
+    if not name:
+        return None
+    return "" if name in SPLIT_DATABASE_NAMES or database_variable_kept(name) else name
+
 # The harness's tables in a world database, and what the door may do on each. The agent's own tools have no right on
 # any of them: they hold the call log grading reads, who may do what, and this trial's faults.
 DOOR_TABLE_RIGHTS = {
