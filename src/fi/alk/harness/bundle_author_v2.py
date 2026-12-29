@@ -45,6 +45,7 @@ from .catalogue import CATALOGUE
 from .scenario_tools import normalize_ip_or_host
 from .input_requests import env_read_patterns_for, strip_comments_preserving_lines
 from .source_model import LogicalType
+from .container_image.ddl_introspect import VENDOR_DIR_NAMES
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import (
     documented_ddl_statements as _documented_ddl_statements,
@@ -1135,16 +1136,51 @@ def _compose_source_schema_paths(
     return discovered
 
 
+_COMPOSE_WALK_SKIP_DIRS = VENDOR_DIR_NAMES | frozenset(
+    {".venv", "venv", ".tox", "dist", "build"}
+)
+
+
+def _contained_compose_files(source: Path, *, limit: int = 1024) -> list[str]:
+    """Return sorted relative POSIX paths to non-symlink Compose files inside ``source``."""
+    if not source.is_dir() or source.is_symlink():
+        return []
+    try:
+        resolved_root = source.resolve()
+    except OSError:
+        return []
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = [
+            name
+            for name in sorted(dirnames)
+            if name not in _COMPOSE_WALK_SKIP_DIRS and not (current / name).is_symlink()
+        ]
+        for filename in sorted(filenames):
+            if filename not in COMPOSE_FILE_NAMES:
+                continue
+            candidate = current / filename
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(resolved_root):
+                continue
+            found.append(candidate.relative_to(source).as_posix())
+            if len(found) >= limit:
+                return sorted(found)
+    return sorted(found)
+
+
 def _unselected_compose_schema_paths(
     source: Path, contract: dict[str, Any]
 ) -> list[Path]:
     """The schema a Compose file of the source mounts, for a contract whose own runtime mounts none."""
     folder = recorded_folder(contract.get("runtime"))
-    for name in live._walk_contained_files(
-        source, source, extensions=frozenset({".yaml", ".yml"})
-    ):
-        if Path(name).name not in COMPOSE_FILE_NAMES:
-            continue
+    for name in _contained_compose_files(source):
         if folder and not in_agent_scope(PurePosixPath(name), PurePosixPath(folder)):
             continue
         try:

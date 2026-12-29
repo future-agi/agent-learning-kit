@@ -491,6 +491,37 @@ def test_sibling_subfolder_compose_does_not_mark_schema_miss_repairable(
     assert exc_info.value.diagnostics == ()
 
 
+def test_vendor_and_symlinked_compose_files_do_not_mark_schema_miss_repairable(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    _compose_initdb_repo(source, subfolder="node_modules/pkg")
+    outside = tmp_path / "outside"
+    _compose_initdb_repo(outside)
+    (source / "docker-compose.yml").symlink_to(outside / "docker-compose.yml")
+    _write_world_ir(authoring)
+
+    native_contract: dict[str, Any] = {
+        "data_store": {"kind": "postgresql"},
+        "runtime": {"execution": "native", "command": ["python", "app.py"]},
+    }
+    (authoring / "contract.json").write_text(
+        json.dumps(native_contract), encoding="utf-8"
+    )
+
+    with pytest.raises(BundleAuthorError) as exc_info:
+        _generic_postgres_seed_artifacts(
+            authoring,
+            tmp_path / "staging",
+            source=source,
+            contract=native_contract,
+            prefix="",
+            job=_job({"live_schema": False}),
+        )
+    assert exc_info.value.diagnostics == ()
+
+
 def test_undeclared_sqlite_world_keeps_storage_declaration_priority_over_compose(
     tmp_path: Path,
 ) -> None:
