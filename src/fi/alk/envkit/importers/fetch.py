@@ -1032,9 +1032,6 @@ class HttpFetcher:
                     "Narrow the imported tree using '#subpath'.",
                     exit_code=2,
                 )
-        if fallback_error is not None and not results:
-            raise fallback_error
-
         results.sort(key=lambda pair: pair[0])
         return tuple(results)
 

@@ -2758,7 +2758,11 @@ def _seal_python_wheel_releases(
                 "scenario_key": task.id,
                 "scenario_name": f"{manifest.title} · {task.id}",
                 "name": manifest.title,
-                "situation": str(task.prompt)[:500],
+                "situation": (
+                    task.prompt[:500]
+                    if isinstance(task.prompt, str)
+                    else f"Training task ({task.id})"
+                ),
                 "outcome": "Verified by sealed env_package verifier.",
             }
             for task in train_tasks

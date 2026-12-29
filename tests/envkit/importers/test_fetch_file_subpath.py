@@ -109,3 +109,34 @@ def test_list_hf_files_extensionless_single_file_and_missing_subpath_error() -> 
         fetcher2._list_hf_files(ref_missing)
     assert exc_info.value.code is ImportErrorCode.UPSTREAM_GONE
 
+
+def test_list_github_files_lists_tree_cleanly() -> None:
+    fetcher = HttpFetcher()
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.HARBOR,
+        source_kind=SourceKind.GITHUB,
+        repo="org/harbor-tasks",
+        revision="c" * 40,
+        subpath="tasks/alpha",
+    )
+
+    def fake_get_json(
+        url: str, *, source_kind: SourceKind, extra_headers: Any = None
+    ) -> tuple[Any, dict[str, str]]:
+        del url, extra_headers
+        assert source_kind is SourceKind.GITHUB
+        return (
+            {
+                "truncated": False,
+                "tree": [
+                    {"type": "blob", "path": "tasks/alpha/task.toml", "size": 120},
+                    {"type": "blob", "path": "tasks/beta/task.toml", "size": 99},
+                ],
+            },
+            {},
+        )
+
+    fetcher._get_json = fake_get_json  # type: ignore[method-assign]
+    assert fetcher.list_files(ref) == (("task.toml", 120),)
+
+
