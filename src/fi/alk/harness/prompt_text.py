@@ -672,7 +672,9 @@ def _plain_strings(
             )
         ):
             dyn_lookup = _BindingLookup(active_bindings, shadowed, expr_budget)
-            rendered = string_value(node, resolver=dyn_lookup.resolve)
+            rendered = string_value(
+                node, resolver=dyn_lookup.resolve, allow_dynamic=True
+            )
             if dyn_lookup.hit_cap:
                 cap_reached = True
             elif rendered is not None:

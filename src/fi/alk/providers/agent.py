@@ -266,14 +266,15 @@ _LARGEST_PARSED_PROMPT = 256 * 1024
 _UNPARSEABLE = (SyntaxError, ValueError, MemoryError, RecursionError)
 
 
-def _flatten_add(node: ast.AST) -> list[ast.AST]:
+def _flatten_add(node: ast.AST, *, unwrap_tuples: bool = False) -> list[ast.AST]:
     """Iteratively flatten a chain or tree of ``+`` operations in left-to-right order."""
     operands: list[ast.AST] = []
     waiting: list[ast.AST] = [node]
     while waiting:
         one = waiting.pop()
-        while isinstance(one, ast.Tuple) and len(one.elts) == 1:
-            one = one.elts[0]
+        if unwrap_tuples:
+            while isinstance(one, ast.Tuple) and len(one.elts) == 1:
+                one = one.elts[0]
         if isinstance(one, ast.BinOp) and isinstance(one.op, ast.Add):
             waiting.extend((one.right, one.left))
         else:
@@ -316,6 +317,7 @@ def _static_str_arg(
         depth=depth + 1,
         allow_dynamic=False,
         require_literal=True,
+        allow_fstring_placeholders=False,
     )
     if evaluated is None:
         return None
@@ -398,59 +400,25 @@ def _eval_prompt_expr(
     *,
     resolver: Any = None,
     depth: int = 0,
-    allow_dynamic: bool = True,
+    allow_dynamic: bool = False,
     require_literal: bool = True,
+    allow_fstring_placeholders: bool = True,
 ) -> tuple[list[tuple[str, bool]], bool] | None:
     """Evaluate a Python prompt expression AST into ``(pieces, has_literal)``.
 
     Flattens ``+`` chains iteratively so arbitrarily long concatenations never hit Python's
-    recursion limit. When ``allow_dynamic`` is false, calls and unresolved references are
-    refused. Returns ``None`` for non-string or unsupported expressions.
+    recursion limit. When ``allow_dynamic`` is false, only static string literals, f-strings,
+    ``+`` chains, and ``strip``/``dedent`` transforms are accepted. Returns ``None`` for
+    non-string or unsupported expressions.
     """
     if node is None or depth > _MAX_EVAL_DEPTH:
         return None
-    while isinstance(node, ast.Tuple) and len(node.elts) == 1:
-        node = node.elts[0]
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, str):
-            return ([(node.value, False)], True)
-        return None
-    if isinstance(node, ast.JoinedStr):
-        pieces: list[tuple[str, bool]] = []
-        for part in node.values:
-            if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                pieces.append((part.value, False))
-            elif isinstance(part, ast.FormattedValue):
-                if (
-                    resolver is not None
-                    and part.conversion == -1
-                    and part.format_spec is None
-                    and isinstance(part.value, ast.Name)
-                ):
-                    resolved = resolver(part.value.id)
-                    if resolved is not None:
-                        pieces.append((resolved, False))
-                        continue
-                if not allow_dynamic:
-                    return None
-                if (
-                    part.conversion == -1
-                    and part.format_spec is None
-                    and isinstance(part.value, ast.Call)
-                ):
-                    dyn = _format_dynamic_piece(part.value, resolver, depth=depth + 1)
-                    if dyn is not None:
-                        pieces.append((dyn, False))
-                        continue
-                try:
-                    formatted = "{" + ast.unparse(part.value) + "}"
-                except _UNPARSEABLE:
-                    return None
-                pieces.append((formatted, False))
-        return (pieces, True)
+    if allow_dynamic:
+        while isinstance(node, ast.Tuple) and len(node.elts) == 1:
+            node = node.elts[0]
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        operands = _flatten_add(node)
-        pieces = []
+        operands = _flatten_add(node, unwrap_tuples=allow_dynamic)
+        pieces: list[tuple[str, bool]] = []
         has_literal = False
         for operand in operands:
             sub = _eval_prompt_expr(
@@ -458,7 +426,8 @@ def _eval_prompt_expr(
                 resolver=resolver,
                 depth=depth + 1,
                 allow_dynamic=allow_dynamic,
-                require_literal=False,
+                require_literal=not allow_dynamic,
+                allow_fstring_placeholders=allow_fstring_placeholders,
             )
             if sub is None:
                 return None
@@ -482,6 +451,7 @@ def _eval_prompt_expr(
                     depth=depth + 1,
                     allow_dynamic=allow_dynamic,
                     require_literal=require_literal,
+                    allow_fstring_placeholders=allow_fstring_placeholders,
                 )
                 if sub is None:
                     return None
@@ -496,6 +466,7 @@ def _eval_prompt_expr(
                     depth=depth + 1,
                     allow_dynamic=allow_dynamic,
                     require_literal=require_literal,
+                    allow_fstring_placeholders=allow_fstring_placeholders,
                 )
                 if sub is None:
                     return None
@@ -503,7 +474,8 @@ def _eval_prompt_expr(
                 joined = textwrap.dedent(_join_prompt_pieces(sub[0]))
                 return ([(joined, single_dynamic)], sub[1])
             if (
-                isinstance(func, ast.Attribute)
+                allow_dynamic
+                and isinstance(func, ast.Attribute)
                 and func.attr == "join"
                 and isinstance(func.value, ast.Constant)
                 and isinstance(func.value.value, str)
@@ -521,8 +493,9 @@ def _eval_prompt_expr(
                         elt,
                         resolver=resolver,
                         depth=depth + 1,
-                        allow_dynamic=allow_dynamic,
+                        allow_dynamic=True,
                         require_literal=False,
+                        allow_fstring_placeholders=allow_fstring_placeholders,
                     )
                     if sub is None:
                         return None
@@ -537,6 +510,46 @@ def _eval_prompt_expr(
             if dyn is not None:
                 return ([(dyn, True)], False)
         return None
+    if not allow_dynamic and isinstance(node, ast.Tuple) and len(node.elts) == 1:
+        node = node.elts[0]
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return ([(node.value, False)], True)
+        return None
+    if isinstance(node, ast.JoinedStr):
+        pieces = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                pieces.append((part.value, False))
+            elif isinstance(part, ast.FormattedValue):
+                if (
+                    resolver is not None
+                    and part.conversion == -1
+                    and part.format_spec is None
+                    and isinstance(part.value, ast.Name)
+                ):
+                    resolved = resolver(part.value.id)
+                    if resolved is not None:
+                        pieces.append((resolved, False))
+                        continue
+                if not allow_fstring_placeholders:
+                    return None
+                if (
+                    allow_dynamic
+                    and part.conversion == -1
+                    and part.format_spec is None
+                    and isinstance(part.value, ast.Call)
+                ):
+                    dyn = _format_dynamic_piece(part.value, resolver, depth=depth + 1)
+                    if dyn is not None:
+                        pieces.append((dyn, False))
+                        continue
+                try:
+                    formatted = "{" + ast.unparse(part.value) + "}"
+                except _UNPARSEABLE:
+                    return None
+                pieces.append((formatted, False))
+        return (pieces, True)
     if isinstance(node, ast.Name) and resolver is not None:
         resolved = resolver(node.id)
         if resolved is not None:
@@ -548,10 +561,19 @@ def _eval_prompt_expr(
     return None
 
 
-def string_value(node: ast.AST | None, *, resolver: Any = None) -> str | None:
+def string_value(
+    node: ast.AST | None,
+    *,
+    resolver: Any = None,
+    allow_dynamic: bool = False,
+) -> str | None:
     """Evaluate a Python prompt expression AST to plain text, or ``None`` if unsupported."""
     evaluated = _eval_prompt_expr(
-        node, resolver=resolver, allow_dynamic=True, require_literal=True
+        node,
+        resolver=resolver,
+        allow_dynamic=allow_dynamic,
+        require_literal=True,
+        allow_fstring_placeholders=True,
     )
     if evaluated is None:
         return None
@@ -584,12 +606,12 @@ def _yaml_scalar(text: str) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _prompt_text(raw: Any, is_text: bool, *, from_source: bool = True) -> str | None:
+def _prompt_text(raw: Any, is_text: bool) -> str | None:
     """The prompt's text in ``raw``: as it is when the save read it as text (a name or a key at
     its front is part of it), and otherwise with the lines' own wrapper taken off."""
     if is_text:
         return raw.strip() or None if isinstance(raw, str) else None
-    return _clean_prompt_text(raw, from_source=from_source)
+    return _clean_prompt_text(raw)
 
 
 def _extract_stmt_value(tree: ast.Module) -> ast.AST | None:
@@ -668,7 +690,7 @@ def _clean_prompt_text(raw: Any, *, from_source: bool = False) -> str | None:
     if value is None:
         return raw
     try:
-        extracted = string_value(value)
+        extracted = string_value(value, allow_dynamic=from_source)
     except RecursionError:
         return raw
     if extracted is not None:
@@ -880,9 +902,7 @@ def _worker_units(
         for part in raw_prompt_from
     )
 
-    excerpt = _prompt_text(
-        contract.get("system_prompt_excerpt"), is_text, from_source=bool(raw_prompt_from)
-    )
+    excerpt = _prompt_text(contract.get("system_prompt_excerpt"), is_text)
     had_root_prompt = bool(raw_prompt_from or excerpt)
     if coord_parts:
         coord_instructions: str | None = "\n\n".join(coord_parts)
@@ -1066,7 +1086,6 @@ def _authored_behaviour(
                 "instructions": _prompt_text(
                     contract.get("system_prompt_excerpt"),
                     bool(contract.get("system_prompt_is_text")),
-                    from_source=bool(contract.get("system_prompt_from")),
                 ),
                 "tools": tool_names,
                 "transitions": [],

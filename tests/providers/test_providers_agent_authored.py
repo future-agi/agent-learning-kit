@@ -1691,24 +1691,81 @@ def test_dynamic_concat_variants_clean_predictably(raw: str, expected: str) -> N
     assert _clean_prompt_text(raw, from_source=True) == expected
 
 
-def test_reader_written_quoted_multiline_instructions_stay_verbatim_as_on_dev() -> None:
-    """Reader-written instructions without prompt_from must not be merged as Python implicit
-    string concatenation, preserving exact dev behaviour and setup_hash."""
-    raw = '"Be polite."\n"Never share account data."'
-    agent = build_authored_agent(
-        _contract(
-            tools=[{"name": "t1"}],
-            workers=[{"id": "helper", "tools": ["t1"], "instructions": raw}],
-        )
-    )
-    assert agent["behaviour"][1]["instructions"] == raw
-    assert (
-        agent["setup_hash"]
-        == "sh1:8c7b459b6e6c84fed9fb0e9b587d26d4785ed0cc83d21d8ff4f6d7e27cb1166b"
-    )
+def test_dynamic_prompt_cleaning_applies_only_to_worker_prompt_from() -> None:
+    """Dynamic call placeholders, join(), and multiline parsing run only for worker
+    instructions backed by prompt_from; main prompts and reader-written worker instructions
+    keep exact dev text and setup_hash."""
+    cases = [
+        (
+            'PROMPT = f"You are {get_name()}."',
+            "You are {get_name()}.",
+            "You are [Dynamic: get_name].",
+            "sh1:58134a10c81f8958d5996a8057761d6865e9859516169761323769172228515d",
+            "sh1:07a2c2f566fbe119eb729154fbd5eb29b364659cc2e8db3a676f3eb274e657e4",
+            "sh1:05ce4a5932d25485d1d4a4e01d204a8833433399f48a7d945d397ea189a21249",
+        ),
+        (
+            'PROMPT = "You are a bot. " + load_rules("refund")',
+            'PROMPT = "You are a bot. " + load_rules("refund")',
+            "You are a bot. [Dynamic: load_rules(refund)]",
+            "sh1:1b955c089f0df537a05dace57f7bd633a57ff1b40d7867ae90c6f51cca5030e5",
+            "sh1:b39f54d0ae1347dca176ce68d51d76ac049f190abe48eef183c40447badb6059",
+            "sh1:ad7198c488ac13ccf56b42d44ae239aa4491a44bdbc42ead5ba39c27343ea511",
+        ),
+        (
+            'PROMPT = "\\n".join(["You are a bot.", "Be kind."])',
+            'PROMPT = "\\n".join(["You are a bot.", "Be kind."])',
+            "You are a bot.\nBe kind.",
+            "sh1:84f168d69d6e17107b8a8f077a7f6e4632443dca67a900e3fdc65daf2c25717e",
+            "sh1:484fdbb1e4404096f45209d8146d79a5763f00daad9953ba989dce1ecc95ab84",
+            "sh1:28841c9a9955c54d37ac7dbafa4cce82da95cf64767774177cb06e1d8b5454ac",
+        ),
+        (
+            '"Be polite."\n"Never share account data."',
+            '"Be polite."\n"Never share account data."',
+            "Be polite.Never share account data.",
+            "sh1:a9144f007a43b591e0f6555aff37b9da95660cd0ce2985119ccc2829811cdbcf",
+            "sh1:c7cb0dbcc92f039e1f7882119029fc74c1529aacd950cc8e5a2f08b07e0fe97e",
+            "sh1:8c7b459b6e6c84fed9fb0e9b587d26d4785ed0cc83d21d8ff4f6d7e27cb1166b",
+        ),
+    ]
+    for raw, dev_text, cleaned_text, hash_no_src, hash_with_src, hash_worker_no_src in cases:
+        excerpt_only = build_authored_agent(_contract(system_prompt_excerpt=raw))
+        assert excerpt_only["behaviour"][0]["instructions"] == dev_text
+        assert excerpt_only["setup_hash"] == hash_no_src
 
-    single = build_authored_agent(_contract(system_prompt_excerpt=raw))
-    assert single["behaviour"][0]["instructions"] == raw
+        excerpt_with_src = build_authored_agent(
+            _contract(
+                system_prompt_excerpt=raw,
+                system_prompt_from=[{"path": "app.py", "start_line": 1, "end_line": 3}],
+            )
+        )
+        assert excerpt_with_src["behaviour"][0]["instructions"] == dev_text
+        assert excerpt_with_src["setup_hash"] == hash_with_src
+
+        worker_reader_text = build_authored_agent(
+            _contract(
+                tools=[{"name": "t1"}],
+                workers=[{"id": "helper", "tools": ["t1"], "instructions": raw}],
+            )
+        )
+        assert worker_reader_text["behaviour"][1]["instructions"] == dev_text
+        assert worker_reader_text["setup_hash"] == hash_worker_no_src
+
+        worker_from_source = build_authored_agent(
+            _contract(
+                tools=[{"name": "t1"}],
+                workers=[
+                    {
+                        "id": "helper",
+                        "tools": ["t1"],
+                        "instructions": raw,
+                        "prompt_from": [{"path": "app.py", "start_line": 1, "end_line": 3}],
+                    }
+                ],
+            )
+        )
+        assert worker_from_source["behaviour"][1]["instructions"] == cleaned_text
 
 
 def test_long_plus_chains_evaluate_iteratively_without_recursion_error() -> None:
@@ -1737,12 +1794,15 @@ def test_long_plus_chains_evaluate_iteratively_without_recursion_error() -> None
         op=ast.Add(),
         right=ast.BinOp(left=ast.Constant(value="\n"), op=ast.Add(), right=right_node),
     )
-    mixed_result = string_value(mixed_right)
+    mixed_result = string_value(mixed_right, allow_dynamic=True)
     assert mixed_result == "Start\n[Dynamic: _load_skill(refund-policy)]\n" + "x" * 1999 + "z"
 
-    # Also verify a long parsed snippet via _clean_prompt_text.
+    # Also verify a long parsed snippet via _clean_prompt_text(from_source=True).
     parsed_chain = "PROMPT = " + " + ".join(['"a"'] * 500) + ' + _load_skill("p")'
-    assert _clean_prompt_text(parsed_chain) == "a" * 500 + " [Dynamic: _load_skill(p)]"
+    assert (
+        _clean_prompt_text(parsed_chain, from_source=True)
+        == "a" * 500 + " [Dynamic: _load_skill(p)]"
+    )
 
 
 @pytest.mark.parametrize(
