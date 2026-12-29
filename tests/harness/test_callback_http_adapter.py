@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import json
 import os
@@ -903,19 +904,21 @@ def test_truly_non_callable_object_is_still_rejected_for_agent_adapter(
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    _clear_modules(monkeypatch, "plain_noncallable", "agents", "rt_fixture")
-    for target in (
-        "plain_noncallable:VALUE",
-        "plain_noncallable:OBJ",
-        "rt_fixture:live",
-    ):
-        module = _load_fresh_adapter_module(
-            monkeypatch,
-            target,
-            module_name=f"cb_noncallable_{target.replace(':', '_')}",
-        )
-        with pytest.raises(RuntimeError, match="callback entrypoint is not callable"):
-            module._load_callback()
+    with _isolated_modules("plain_noncallable", "agents", "rt_fixture"):
+        for target in (
+            "plain_noncallable:VALUE",
+            "plain_noncallable:OBJ",
+            "rt_fixture:live",
+        ):
+            module = _load_fresh_adapter_module(
+                monkeypatch,
+                target,
+                module_name=f"cb_noncallable_{target.replace(':', '_')}",
+            )
+            with pytest.raises(
+                RuntimeError, match="callback entrypoint is not callable"
+            ):
+                module._load_callback()
 
 
 _STAND_IN_PYDANTIC_AI_MESSAGES = """
@@ -1097,10 +1100,23 @@ def _write_stand_in_pydantic_ai(root):
     (pkg / "__init__.py").write_text(_STAND_IN_PYDANTIC_AI_INIT, encoding="utf-8")
 
 
-def _clear_modules(monkeypatch, *prefixes):
-    for name in list(sys.modules):
-        if any(name == prefix or name.startswith(f"{prefix}.") for prefix in prefixes):
-            monkeypatch.delitem(sys.modules, name, raising=False)
+@contextlib.contextmanager
+def _isolated_modules(*prefixes):
+    def _matches(name):
+        return any(
+            name == prefix or name.startswith(f"{prefix}.") for prefix in prefixes
+        )
+
+    saved = {
+        name: sys.modules.pop(name) for name in list(sys.modules) if _matches(name)
+    }
+    try:
+        yield
+    finally:
+        for name in list(sys.modules):
+            if _matches(name):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved)
 
 
 @pytest.mark.parametrize(
@@ -1122,49 +1138,48 @@ def test_pydantic_ai_agent_and_bound_methods_run_multiturn_without_ambiguity(
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    _clear_modules(monkeypatch, "pydantic_ai", "pyd_fixture")
+    with _isolated_modules("pydantic_ai", "pyd_fixture"):
+        module = _load_fresh_adapter_module(
+            monkeypatch, entrypoint, module_name="cb_adapter_pai"
+        )
+        cb = module._load_callback()
 
-    module = _load_fresh_adapter_module(
-        monkeypatch, entrypoint, module_name="cb_adapter_pai"
-    )
-    cb = module._load_callback()
+        turn1 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert turn1["content"] == "turn=1:hello"
 
-    turn1 = _run_adapter_turn(
-        module,
-        cb,
-        {
-            "thread_id": "t1",
-            "messages": [{"role": "user", "content": "hello"}],
-            "new_message": {"role": "user", "content": "hello"},
-        },
-    )
-    assert turn1["content"] == "turn=1:hello"
+        turn2 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": turn1["content"]},
+                    {"role": "user", "content": "follow up"},
+                ],
+                "new_message": {"role": "user", "content": "follow up"},
+            },
+        )
+        assert turn2["content"] == "turn=2:follow up"
 
-    turn2 = _run_adapter_turn(
-        module,
-        cb,
-        {
-            "thread_id": "t1",
-            "messages": [
-                {"role": "user", "content": "hello"},
-                {"role": "assistant", "content": turn1["content"]},
-                {"role": "user", "content": "follow up"},
-            ],
-            "new_message": {"role": "user", "content": "follow up"},
-        },
-    )
-    assert turn2["content"] == "turn=2:follow up"
-
-    other_thread = _run_adapter_turn(
-        module,
-        cb,
-        {
-            "thread_id": "t2",
-            "messages": [{"role": "user", "content": "hello"}],
-            "new_message": {"role": "user", "content": "hello"},
-        },
-    )
-    assert other_thread["content"] == "turn=1:hello"
+        other_thread = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t2",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert other_thread["content"] == "turn=1:hello"
 
 
 def test_pydantic_ai_rebuilds_history_without_thread_id_after_restart_and_on_retry(
@@ -1189,93 +1204,92 @@ def test_pydantic_ai_rebuilds_history_without_thread_id_after_restart_and_on_ret
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    _clear_modules(monkeypatch, "pydantic_ai", "pyd_hist_fixture")
+    with _isolated_modules("pydantic_ai", "pyd_hist_fixture"):
+        follow_messages = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "turn=1:hello"},
+            {"role": "user", "content": "follow up"},
+        ]
 
-    follow_messages = [
-        {"role": "user", "content": "hello"},
-        {"role": "assistant", "content": "turn=1:hello"},
-        {"role": "user", "content": "follow up"},
-    ]
+        mod_modern = _load_fresh_adapter_module(
+            monkeypatch, "pyd_hist_fixture:modern_agent", module_name="cb_pai_modern"
+        )
+        cb_modern = mod_modern._load_callback()
+        no_tid = _run_adapter_turn(
+            mod_modern,
+            cb_modern,
+            {
+                "thread_id": "",
+                "messages": follow_messages,
+                "new_message": follow_messages[-1],
+            },
+        )
+        assert no_tid["content"] == "turn=2:follow up"
+        modern_call = sys.modules["pyd_hist_fixture"].modern_agent.calls[-1]
+        assert modern_call["system_prompts"] == ["Be brief."]
+        assert modern_call["conversation_id"] is None
+        assert modern_call["user_turns"] == 1
 
-    mod_modern = _load_fresh_adapter_module(
-        monkeypatch, "pyd_hist_fixture:modern_agent", module_name="cb_pai_modern"
-    )
-    cb_modern = mod_modern._load_callback()
-    no_tid = _run_adapter_turn(
-        mod_modern,
-        cb_modern,
-        {
-            "thread_id": "",
-            "messages": follow_messages,
-            "new_message": follow_messages[-1],
-        },
-    )
-    assert no_tid["content"] == "turn=2:follow up"
-    modern_call = sys.modules["pyd_hist_fixture"].modern_agent.calls[-1]
-    assert modern_call["system_prompts"] == ["Be brief."]
-    assert modern_call["conversation_id"] is None
-    assert modern_call["user_turns"] == 1
+        restarted = _run_adapter_turn(
+            mod_modern,
+            cb_modern,
+            {
+                "thread_id": "t-restarted",
+                "messages": follow_messages,
+                "new_message": follow_messages[-1],
+            },
+        )
+        assert restarted["content"] == "turn=2:follow up"
+        restarted_call = sys.modules["pyd_hist_fixture"].modern_agent.calls[-1]
+        assert restarted_call["system_prompts"] == ["Be brief."]
+        assert restarted_call["conversation_id"] == "t-restarted"
 
-    restarted = _run_adapter_turn(
-        mod_modern,
-        cb_modern,
-        {
-            "thread_id": "t-restarted",
-            "messages": follow_messages,
-            "new_message": follow_messages[-1],
-        },
-    )
-    assert restarted["content"] == "turn=2:follow up"
-    restarted_call = sys.modules["pyd_hist_fixture"].modern_agent.calls[-1]
-    assert restarted_call["system_prompts"] == ["Be brief."]
-    assert restarted_call["conversation_id"] == "t-restarted"
+        mod_legacy = _load_fresh_adapter_module(
+            monkeypatch, "pyd_hist_fixture:legacy_agent", module_name="cb_pai_legacy"
+        )
+        cb_legacy = mod_legacy._load_callback()
+        legacy_reply = _run_adapter_turn(
+            mod_legacy,
+            cb_legacy,
+            {
+                "thread_id": "",
+                "messages": follow_messages,
+                "new_message": follow_messages[-1],
+            },
+        )
+        assert legacy_reply["content"] == "turn=2:follow up"
+        legacy_call = sys.modules["pyd_hist_fixture"].legacy_agent.calls[-1]
+        assert legacy_call["system_prompts"] == ["Be brief."]
+        assert legacy_call["user_turns"] == 1
 
-    mod_legacy = _load_fresh_adapter_module(
-        monkeypatch, "pyd_hist_fixture:legacy_agent", module_name="cb_pai_legacy"
-    )
-    cb_legacy = mod_legacy._load_callback()
-    legacy_reply = _run_adapter_turn(
-        mod_legacy,
-        cb_legacy,
-        {
-            "thread_id": "",
-            "messages": follow_messages,
-            "new_message": follow_messages[-1],
-        },
-    )
-    assert legacy_reply["content"] == "turn=2:follow up"
-    legacy_call = sys.modules["pyd_hist_fixture"].legacy_agent.calls[-1]
-    assert legacy_call["system_prompts"] == ["Be brief."]
-    assert legacy_call["user_turns"] == 1
+        mod_deps = _load_fresh_adapter_module(
+            monkeypatch, "pyd_hist_fixture:deps_agent", module_name="cb_pai_retry"
+        )
+        cb_deps = mod_deps._load_callback()
+        t1 = _run_adapter_turn(
+            mod_deps,
+            cb_deps,
+            {
+                "thread_id": "t-retry",
+                "messages": [{"role": "user", "content": "first"}],
+                "new_message": {"role": "user", "content": "first"},
+            },
+        )
+        assert t1["content"] == "turns=1:hist=0:first"
 
-    mod_deps = _load_fresh_adapter_module(
-        monkeypatch, "pyd_hist_fixture:deps_agent", module_name="cb_pai_retry"
-    )
-    cb_deps = mod_deps._load_callback()
-    t1 = _run_adapter_turn(
-        mod_deps,
-        cb_deps,
-        {
+        retry_payload = {
             "thread_id": "t-retry",
-            "messages": [{"role": "user", "content": "first"}],
-            "new_message": {"role": "user", "content": "first"},
-        },
-    )
-    assert t1["content"] == "turns=1:hist=0:first"
-
-    retry_payload = {
-        "thread_id": "t-retry",
-        "messages": [
-            {"role": "user", "content": "first"},
-            {"role": "assistant", "content": t1["content"]},
-            {"role": "user", "content": "second"},
-        ],
-        "new_message": {"role": "user", "content": "second"},
-    }
-    t2_first = _run_adapter_turn(mod_deps, cb_deps, retry_payload)
-    t2_retry = _run_adapter_turn(mod_deps, cb_deps, retry_payload)
-    assert t2_first["content"] == "turns=2:hist=2:second"
-    assert t2_retry["content"] == "turns=2:hist=2:second"
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": t1["content"]},
+                {"role": "user", "content": "second"},
+            ],
+            "new_message": {"role": "user", "content": "second"},
+        }
+        t2_first = _run_adapter_turn(mod_deps, cb_deps, retry_payload)
+        t2_retry = _run_adapter_turn(mod_deps, cb_deps, retry_payload)
+        assert t2_first["content"] == "turns=2:hist=2:second"
+        assert t2_retry["content"] == "turns=2:hist=2:second"
 
 
 def test_pydantic_ai_agent_instantiates_default_deps_and_skips_required_deps(
@@ -1311,52 +1325,58 @@ def test_pydantic_ai_agent_instantiates_default_deps_and_skips_required_deps(
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    _clear_modules(monkeypatch, "pydantic_ai", "pyd_deps_fixture")
+    with _isolated_modules("pydantic_ai", "pyd_deps_fixture"):
+        mod_default = _load_fresh_adapter_module(
+            monkeypatch,
+            "pyd_deps_fixture:default_deps_agent",
+            module_name="cb_pai_default",
+        )
+        cb_default = mod_default._load_callback()
+        r1 = _run_adapter_turn(
+            mod_default,
+            cb_default,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "status"}],
+                "new_message": {"role": "user", "content": "status"},
+            },
+        )
+        assert r1["content"] == json.dumps({"summary": "guest:status", "turns": 1})
+        r2 = _run_adapter_turn(
+            mod_default,
+            cb_default,
+            {
+                "thread_id": "t1",
+                "messages": [
+                    {"role": "user", "content": "status"},
+                    {"role": "assistant", "content": r1["content"]},
+                    {"role": "user", "content": "details"},
+                ],
+                "new_message": {"role": "user", "content": "details"},
+            },
+        )
+        assert r2["content"] == json.dumps({"summary": "guest:details", "turns": 2})
 
-    mod_default = _load_fresh_adapter_module(
-        monkeypatch, "pyd_deps_fixture:default_deps_agent", module_name="cb_pai_default"
-    )
-    cb_default = mod_default._load_callback()
-    r1 = _run_adapter_turn(
-        mod_default,
-        cb_default,
-        {
-            "thread_id": "t1",
-            "messages": [{"role": "user", "content": "status"}],
-            "new_message": {"role": "user", "content": "status"},
-        },
-    )
-    assert r1["content"] == json.dumps({"summary": "guest:status", "turns": 1})
-    r2 = _run_adapter_turn(
-        mod_default,
-        cb_default,
-        {
-            "thread_id": "t1",
-            "messages": [
-                {"role": "user", "content": "status"},
-                {"role": "assistant", "content": r1["content"]},
-                {"role": "user", "content": "details"},
-            ],
-            "new_message": {"role": "user", "content": "details"},
-        },
-    )
-    assert r2["content"] == json.dumps({"summary": "guest:details", "turns": 2})
-
-    mod_req = _load_fresh_adapter_module(
-        monkeypatch, "pyd_deps_fixture:required_deps_agent", module_name="cb_pai_req"
-    )
-    cb_req = mod_req._load_callback()
-    r_req = _run_adapter_turn(
-        mod_req,
-        cb_req,
-        {
-            "thread_id": "t1",
-            "messages": [{"role": "user", "content": "ping"}],
-            "new_message": {"role": "user", "content": "ping"},
-        },
-    )
-    assert r_req["content"] == "turn=1:ping"
-    assert sys.modules["pyd_deps_fixture"].required_deps_agent.calls[-1]["deps"] is None
+        mod_req = _load_fresh_adapter_module(
+            monkeypatch,
+            "pyd_deps_fixture:required_deps_agent",
+            module_name="cb_pai_req",
+        )
+        cb_req = mod_req._load_callback()
+        r_req = _run_adapter_turn(
+            mod_req,
+            cb_req,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "ping"}],
+                "new_message": {"role": "user", "content": "ping"},
+            },
+        )
+        assert r_req["content"] == "turn=1:ping"
+        assert (
+            sys.modules["pyd_deps_fixture"].required_deps_agent.calls[-1]["deps"]
+            is None
+        )
 
 
 def test_callback_max_threads_env_configures_eviction_and_rejects_invalid_values(
@@ -1379,58 +1399,57 @@ def test_callback_max_threads_env_configures_eviction_and_rejects_invalid_values
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    _clear_modules(monkeypatch, "pydantic_ai", "pyd_limit_fixture")
-
-    monkeypatch.setenv("ALK_CALLBACK_MAX_THREADS", "2")
-    module = _load_fresh_adapter_module(
-        monkeypatch, "pyd_limit_fixture:limit_agent", module_name="cb_pai_limit"
-    )
-    assert module.MAX_THREADS == 2
-    cb = module._load_callback()
-
-    first_replies = {}
-    for tid in ("t1", "t2", "t3"):
-        reply = _run_adapter_turn(
-            module,
-            cb,
-            {
-                "thread_id": tid,
-                "messages": [{"role": "user", "content": "start"}],
-                "new_message": {"role": "user", "content": "start"},
-            },
+    with _isolated_modules("pydantic_ai", "pyd_limit_fixture"):
+        monkeypatch.setenv("ALK_CALLBACK_MAX_THREADS", "2")
+        module = _load_fresh_adapter_module(
+            monkeypatch, "pyd_limit_fixture:limit_agent", module_name="cb_pai_limit"
         )
-        assert reply["content"] == "deps=1:hist=0:start"
-        first_replies[tid] = reply["content"]
+        assert module.MAX_THREADS == 2
+        cb = module._load_callback()
 
-    def _follow(tid):
-        return _run_adapter_turn(
-            module,
-            cb,
-            {
-                "thread_id": tid,
-                "messages": [
-                    {"role": "user", "content": "start"},
-                    {"role": "assistant", "content": first_replies[tid]},
-                    {"role": "user", "content": "next"},
-                ],
-                "new_message": {"role": "user", "content": "next"},
-            },
-        )["content"]
+        first_replies = {}
+        for tid in ("t1", "t2", "t3"):
+            reply = _run_adapter_turn(
+                module,
+                cb,
+                {
+                    "thread_id": tid,
+                    "messages": [{"role": "user", "content": "start"}],
+                    "new_message": {"role": "user", "content": "start"},
+                },
+            )
+            assert reply["content"] == "deps=1:hist=0:start"
+            first_replies[tid] = reply["content"]
 
-    # t2 and t3 remain cached (native deps preserved); t1 was evicted and rebuilds history.
-    assert _follow("t2") == "deps=2:hist=2:next"
-    assert _follow("t3") == "deps=2:hist=2:next"
-    assert _follow("t1") == "deps=1:hist=2:next"
+        def _follow(tid):
+            return _run_adapter_turn(
+                module,
+                cb,
+                {
+                    "thread_id": tid,
+                    "messages": [
+                        {"role": "user", "content": "start"},
+                        {"role": "assistant", "content": first_replies[tid]},
+                        {"role": "user", "content": "next"},
+                    ],
+                    "new_message": {"role": "user", "content": "next"},
+                },
+            )["content"]
 
-    for idx, bad_value in enumerate(("0", "-3", "not-a-number")):
-        monkeypatch.setenv("ALK_CALLBACK_MAX_THREADS", bad_value)
-        bad_mod = _load_fresh_adapter_module(
-            monkeypatch,
-            "pyd_limit_fixture:limit_agent",
-            module_name=f"cb_pai_bad_{idx}",
-        )
-        assert bad_mod.MAX_THREADS == bad_mod.DEFAULT_MAX_THREADS == 256
-        assert "callback_max_threads_invalid" in capsys.readouterr().err
+        # t2 and t3 remain cached (native deps preserved); t1 was evicted and rebuilds history.
+        assert _follow("t2") == "deps=2:hist=2:next"
+        assert _follow("t3") == "deps=2:hist=2:next"
+        assert _follow("t1") == "deps=1:hist=2:next"
+
+        for idx, bad_value in enumerate(("0", "-3", "not-a-number")):
+            monkeypatch.setenv("ALK_CALLBACK_MAX_THREADS", bad_value)
+            bad_mod = _load_fresh_adapter_module(
+                monkeypatch,
+                "pyd_limit_fixture:limit_agent",
+                module_name=f"cb_pai_bad_{idx}",
+            )
+            assert bad_mod.MAX_THREADS == bad_mod.DEFAULT_MAX_THREADS == 256
+            assert "callback_max_threads_invalid" in capsys.readouterr().err
 
 
 _STAND_IN_OPENAI_AGENTS = """
@@ -1546,102 +1565,107 @@ def test_openai_agents_sdk_agent_runs_via_runner_with_context_and_handoffs(
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    _clear_modules(monkeypatch, "agents", "oai_fixture")
+    with _isolated_modules("agents", "oai_fixture"):
+        module = _load_fresh_adapter_module(
+            monkeypatch, "oai_fixture:router_agent", module_name="cb_adapter_oai"
+        )
+        cb = module._load_callback()
 
-    module = _load_fresh_adapter_module(
-        monkeypatch, "oai_fixture:router_agent", module_name="cb_adapter_oai"
-    )
-    cb = module._load_callback()
+        t1 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "call-1",
+                "messages": [{"role": "user", "content": "pick option"}],
+                "new_message": {"role": "user", "content": "pick option"},
+            },
+        )
+        assert t1["content"] == "routed (items=1)"
 
-    t1 = _run_adapter_turn(
-        module,
-        cb,
-        {
+        turn2_payload = {
             "thread_id": "call-1",
-            "messages": [{"role": "user", "content": "pick option"}],
-            "new_message": {"role": "user", "content": "pick option"},
-        },
-    )
-    assert t1["content"] == "routed (items=1)"
+            "messages": [
+                {"role": "user", "content": "pick option"},
+                {"role": "assistant", "content": t1["content"]},
+                {"role": "user", "content": "opt-A"},
+            ],
+            "new_message": {"role": "user", "content": "opt-A"},
+        }
+        t2 = _run_adapter_turn(module, cb, turn2_payload)
+        assert t2["content"] == "picked opt-A at STG-1 (prev=None, items=3)"
 
-    turn2_payload = {
-        "thread_id": "call-1",
-        "messages": [
-            {"role": "user", "content": "pick option"},
-            {"role": "assistant", "content": t1["content"]},
-            {"role": "user", "content": "opt-A"},
-        ],
-        "new_message": {"role": "user", "content": "opt-A"},
-    }
-    t2 = _run_adapter_turn(module, cb, turn2_payload)
-    assert t2["content"] == "picked opt-A at STG-1 (prev=None, items=3)"
+        # Retrying turn 2 must reuse turn 1's state and unmutated context, not turn 2's first attempt.
+        t2_retry = _run_adapter_turn(module, cb, turn2_payload)
+        assert t2_retry["content"] == "picked opt-A at STG-1 (prev=None, items=3)"
 
-    # Retrying turn 2 must reuse turn 1's state and unmutated context, not turn 2's first attempt.
-    t2_retry = _run_adapter_turn(module, cb, turn2_payload)
-    assert t2_retry["content"] == "picked opt-A at STG-1 (prev=None, items=3)"
+        # Without thread_id or after a restart, prior messages are rebuilt from the kit's history.
+        no_tid = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "",
+                "messages": turn2_payload["messages"],
+                "new_message": turn2_payload["new_message"],
+            },
+        )
+        assert no_tid["content"] == "routed (items=3)"
 
-    # Without thread_id or after a restart, prior messages are rebuilt from the kit's history.
-    no_tid = _run_adapter_turn(
-        module,
-        cb,
-        {
-            "thread_id": "",
-            "messages": turn2_payload["messages"],
-            "new_message": turn2_payload["new_message"],
-        },
-    )
-    assert no_tid["content"] == "routed (items=3)"
+        mod_restarted = _load_fresh_adapter_module(
+            monkeypatch,
+            "oai_fixture:router_agent",
+            module_name="cb_adapter_oai_restart",
+        )
+        cb_restarted = mod_restarted._load_callback()
+        restarted = _run_adapter_turn(mod_restarted, cb_restarted, turn2_payload)
+        assert restarted["content"] == "routed (items=3)"
 
-    mod_restarted = _load_fresh_adapter_module(
-        monkeypatch, "oai_fixture:router_agent", module_name="cb_adapter_oai_restart"
-    )
-    cb_restarted = mod_restarted._load_callback()
-    restarted = _run_adapter_turn(mod_restarted, cb_restarted, turn2_payload)
-    assert restarted["content"] == "routed (items=3)"
+        # A separate thread_id starts back at router_agent with a fresh context.
+        other = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "call-2",
+                "messages": [{"role": "user", "content": "new task"}],
+                "new_message": {"role": "user", "content": "new task"},
+            },
+        )
+        assert other["content"] == "routed (items=1)"
 
-    # A separate thread_id starts back at router_agent with a fresh context.
-    other = _run_adapter_turn(
-        module,
-        cb,
-        {
-            "thread_id": "call-2",
-            "messages": [{"role": "user", "content": "new task"}],
-            "new_message": {"role": "user", "content": "new task"},
-        },
-    )
-    assert other["content"] == "routed (items=1)"
+        # Context schema inferred through a Handoff wrapper's weakref.
+        mod_untyped = _load_fresh_adapter_module(
+            monkeypatch,
+            "oai_fixture:untyped_router",
+            module_name="cb_adapter_oai_untyped",
+        )
+        cb_untyped = mod_untyped._load_callback()
+        r_untyped = _run_adapter_turn(
+            mod_untyped,
+            cb_untyped,
+            {
+                "thread_id": "call-u",
+                "messages": [{"role": "user", "content": "pick option"}],
+                "new_message": {"role": "user", "content": "pick option"},
+            },
+        )
+        assert r_untyped["content"] == "routed (items=1)"
 
-    # Context schema inferred through a Handoff wrapper's weakref.
-    mod_untyped = _load_fresh_adapter_module(
-        monkeypatch, "oai_fixture:untyped_router", module_name="cb_adapter_oai_untyped"
-    )
-    cb_untyped = mod_untyped._load_callback()
-    r_untyped = _run_adapter_turn(
-        mod_untyped,
-        cb_untyped,
-        {
-            "thread_id": "call-u",
-            "messages": [{"role": "user", "content": "pick option"}],
-            "new_message": {"role": "user", "content": "pick option"},
-        },
-    )
-    assert r_untyped["content"] == "routed (items=1)"
-
-    # An agent whose context schema requires arguments still runs without crashing.
-    mod_req = _load_fresh_adapter_module(
-        monkeypatch, "oai_fixture:required_ctx_agent", module_name="cb_adapter_oai_req"
-    )
-    cb_req = mod_req._load_callback()
-    r_req = _run_adapter_turn(
-        mod_req,
-        cb_req,
-        {
-            "thread_id": "call-3",
-            "messages": [{"role": "user", "content": "hello"}],
-            "new_message": {"role": "user", "content": "hello"},
-        },
-    )
-    assert r_req["content"] == "ctx=None msg=hello items=1"
+        # An agent whose context schema requires arguments still runs without crashing.
+        mod_req = _load_fresh_adapter_module(
+            monkeypatch,
+            "oai_fixture:required_ctx_agent",
+            module_name="cb_adapter_oai_req",
+        )
+        cb_req = mod_req._load_callback()
+        r_req = _run_adapter_turn(
+            mod_req,
+            cb_req,
+            {
+                "thread_id": "call-3",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert r_req["content"] == "ctx=None msg=hello items=1"
 
 
 def _serve_custom(tmp_path, files, entrypoint):
