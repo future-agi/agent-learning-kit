@@ -1108,10 +1108,32 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
+def _accepts_messages_state(compiled: Any) -> bool:
+    """Whether a compiled ``StateGraph`` accepts a ``messages`` state input."""
+    builder = getattr(compiled, "builder", None)
+    if builder is not None:
+        schemas = getattr(builder, "schemas", None)
+        input_schema = getattr(builder, "input_schema", None)
+        if input_schema is None:
+            input_schema = getattr(builder, "input", None)
+        if isinstance(schemas, Mapping):
+            try:
+                fields = schemas.get(input_schema)
+            except TypeError:
+                fields = None
+            if fields is not None:
+                return isinstance(fields, Mapping) and "messages" in fields
+    input_channels = getattr(compiled, "input_channels", None)
+    if isinstance(input_channels, (list, tuple, set, frozenset)):
+        return "messages" in input_channels
+    channels = getattr(compiled, "channels", None)
+    return isinstance(channels, Mapping) and "messages" in channels
+
+
 def _compiled_langgraph_target(obj: Any) -> Any:
     try:
         from langchain_core.runnables.base import RunnableBindingBase
-        from langgraph.pregel import Pregel
+        from langgraph.graph.state import CompiledStateGraph
     except ImportError:
         return None
     if callable(obj) and getattr(obj, "__name__", None) in ("ainvoke", "invoke"):
@@ -1119,7 +1141,9 @@ def _compiled_langgraph_target(obj: Any) -> Any:
     cursor = obj
     while isinstance(cursor, RunnableBindingBase):
         cursor = cursor.bound
-    return obj if isinstance(cursor, Pregel) else None
+    if not isinstance(cursor, CompiledStateGraph):
+        return None
+    return obj if _accepts_messages_state(cursor) else None
 
 
 def _cached_entrypoint_object() -> Any:

@@ -20,12 +20,15 @@ All notable release changes for Agent Learning Kit are tracked here.
 - Route explicit `module:graph` compiled LangGraph entrypoints to the LangGraph HTTP adapter and attach a
   default `InMemoryStore` when a compiled graph has `store is None` (`fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.callback_http_adapter`, `fi.alk.harness.langgraph_http_adapter`): an explicit callable
-  entrypoint naming a graph declared in `langgraph.json` routes to `langgraph_http_adapter` at plan time,
+  entrypoint naming a graph declared in `langgraph.json` routes to `langgraph_http_adapter` at plan time
+  (leaving `.invoke`/`.ainvoke` entrypoints and `@entrypoint` function definitions for load-time inspection),
   and any other explicit chat callable entrypoint hands over from `callback_http_adapter.main()` to
   `langgraph_http_adapter` on the same event loop after loading when the loaded object is a compiled
-  LangGraph `Pregel` (including bindings and bound `ainvoke`/`invoke` methods). Checkpointer graphs remain
-  refused at load, explicit stores are preserved, the default `InMemoryStore` lives for the whole process,
-  and plain callables, classes, and non-LangGraph runnables stay on `callback_http_adapter`.
+  LangGraph `CompiledStateGraph` taking a `messages` state (including bindings and bound `ainvoke`/`invoke`
+  methods). Checkpointer graphs remain refused at load, explicit stores are preserved, the default
+  `InMemoryStore` lives for the whole process, and LangGraph functional-API (`@entrypoint`) workflows,
+  non-messages state graphs, plain callables, classes, and non-LangGraph runnables stay on
+  `callback_http_adapter`.
 - Mark rollouts cut off by the episode budget (`fi.alk.trainer_adapters.trl`): a rollout batch from
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward

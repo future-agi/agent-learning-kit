@@ -1837,11 +1837,9 @@ def _post_invoke(base: str, text: str, thread_id: str = "t1") -> str:
     ("entrypoint", "extra_graphs"),
     [
         ("memory_pkg.graph:graph", {}),
-        ("memory_pkg.graph:graph.ainvoke", {}),
-        ("memory_pkg.graph:graph.invoke", {}),
         ("memory_pkg.graph:graph", {"other": "./src/memory_pkg/other.py:graph"}),
     ],
-    ids=["plain", "bound-ainvoke", "bound-invoke", "multi-graph-config"],
+    ids=["plain", "multi-graph-config"],
 )
 def test_explicit_entrypoint_matching_langgraph_json_routes_to_langgraph_adapter(
     tmp_path: Path, entrypoint: str, extra_graphs: dict[str, str]
@@ -1875,6 +1873,43 @@ def test_explicit_entrypoint_matching_langgraph_json_routes_to_langgraph_adapter
     assert "ALK_CALLBACK_ENTRYPOINT" not in control.environment
     assert "ALK_LANGGRAPH_TIMEOUT_SECONDS" in control.environment
     assert control.run_command[-2:] == ["-c", _langgraph_adapter_source()]
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        "memory_pkg.graph:graph.ainvoke",
+        "memory_pkg.graph:graph.invoke",
+    ],
+    ids=["bound-ainvoke", "bound-invoke"],
+)
+def test_explicit_bound_method_matching_langgraph_json_defers_to_load_time_check(
+    tmp_path: Path, entrypoint: str
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _callback_adapter_source,
+        _langgraph_adapter_source,
+    )
+
+    repo = tmp_path / "repo"
+    pkg = repo / "src" / "memory_pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "graph.py").write_text("graph = object()\n", encoding="utf-8")
+    (repo / "langgraph.json").write_text(
+        json.dumps({"graphs": {"primary": "./src/memory_pkg/graph.py:graph"}}),
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, entrypoint)
+
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == entrypoint
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+    assert control.run_command[-3:] == [
+        "-c",
+        _callback_adapter_source(),
+        _langgraph_adapter_source(),
+    ]
 
 
 REAL_EXPLICIT_STORE_MODULE = (
@@ -2372,3 +2407,248 @@ def test_discovered_callback_keeps_two_arg_adapter_command_even_with_non_callabl
     )
     control = next(p for p in plan.processes if p.name == plan.control_service)
     assert control.run_command[-2:] == ["-c", _callback_adapter_source()]
+
+
+REAL_FUNCTIONAL_API_MODULE = """
+from langgraph.func import entrypoint
+from langgraph.graph import END, START, StateGraph
+
+
+@entrypoint()
+def wf(prompt: str) -> str:
+    return f"echo:{prompt}"
+
+
+@entrypoint()
+async def async_wf(prompt: str) -> str:
+    return f"echo:{prompt}"
+
+
+def _raw_wf(prompt: str) -> str:
+    return f"echo:{prompt}"
+
+
+wrapped_wf = entrypoint()(_raw_wf)
+
+str_builder = StateGraph(str)
+str_builder.add_node("echo", lambda text: f"echo:{text}")
+str_builder.add_edge(START, "echo")
+str_builder.add_edge("echo", END)
+str_graph = str_builder.compile()
+"""
+
+
+@pytest.mark.parametrize(
+    ("with_config", "entrypoint"),
+    [
+        (False, "wf_mod:wf.invoke"),
+        (False, "wf_mod:wf.ainvoke"),
+        (False, "wf_mod:async_wf.ainvoke"),
+        (True, "wf_mod:wf.invoke"),
+        (True, "wf_mod:wf.ainvoke"),
+        (True, "wf_mod:wrapped_wf.invoke"),
+        (False, "wf_mod:str_graph.invoke"),
+        (True, "wf_mod:str_graph.ainvoke"),
+    ],
+    ids=[
+        "no-config-wf-invoke",
+        "no-config-wf-ainvoke",
+        "no-config-async-wf-ainvoke",
+        "with-config-wf-invoke",
+        "with-config-wf-ainvoke",
+        "with-config-wrapped-wf-invoke",
+        "no-config-str-state-graph-invoke",
+        "with-config-str-state-graph-ainvoke",
+    ],
+)
+def test_functional_api_entrypoint_and_non_messages_graphs_stay_on_callback_adapter(
+    tmp_path: Path, with_config: bool, entrypoint: str
+) -> None:
+    pytest.importorskip("langgraph.func")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "wf_mod.py").write_text(REAL_FUNCTIONAL_API_MODULE, encoding="utf-8")
+    if with_config:
+        (repo / "langgraph.json").write_text(
+            json.dumps(
+                {
+                    "graphs": {
+                        "wf": "./wf_mod.py:wf",
+                        "wrapped": "./wf_mod.py:wrapped_wf",
+                        "str_graph": "./wf_mod.py:str_graph",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    control = _plan_explicit_callable(repo, entrypoint)
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == entrypoint
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "hi") == "echo:hi"
+
+
+@pytest.mark.parametrize(
+    ("with_config", "entrypoint"),
+    [
+        (False, "wf_mod:wf"),
+        (True, "wf_mod:wf"),
+        (True, "wf_mod:wrapped_wf"),
+    ],
+    ids=[
+        "no-config-bare-wf",
+        "with-config-bare-wf",
+        "with-config-bare-wrapped-wf",
+    ],
+)
+def test_functional_api_bare_entrypoint_stays_not_callable_as_on_callback_adapter(
+    tmp_path: Path, with_config: bool, entrypoint: str
+) -> None:
+    pytest.importorskip("langgraph.func")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "wf_mod.py").write_text(REAL_FUNCTIONAL_API_MODULE, encoding="utf-8")
+    if with_config:
+        (repo / "langgraph.json").write_text(
+            json.dumps(
+                {
+                    "graphs": {
+                        "wf": "./wf_mod.py:wf",
+                        "wrapped": "./wf_mod.py:wrapped_wf",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    control = _plan_explicit_callable(repo, entrypoint)
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == entrypoint
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    cmd, env = _planned_command_and_env(control, _free_port())
+    result = subprocess.run(
+        cmd,
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert result.returncode != 0
+    assert f"callback entrypoint is not callable: {entrypoint!r}" in result.stderr
+
+
+def test_root_messages_graph_bound_ainvoke_with_langgraph_json_hands_over_at_load(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("langgraph.store.memory")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "demo_graph.py").write_text(REAL_EXPLICIT_STORE_MODULE, encoding="utf-8")
+    (repo / "langgraph.json").write_text(
+        json.dumps({"graphs": {"agent": "./demo_graph.py:graph"}}),
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, "demo_graph:graph.ainvoke")
+    assert control.environment["ALK_CALLBACK_ENTRYPOINT"] == "demo_graph:graph.ainvoke"
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in control.environment
+
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "likes hiking") == "user=u1 count=0 last=likes hiking"
+        assert _post_invoke(base, "moved north") == "user=u1 count=1 last=moved north"
+
+
+def test_compiled_langgraph_target_accepts_only_messages_state_graphs() -> None:
+    pytest.importorskip("langgraph.func")
+    from typing import TypedDict
+
+    from langgraph.func import entrypoint
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    from fi.alk.harness.callback_http_adapter import _compiled_langgraph_target
+
+    class QueryInput(TypedDict):
+        query: str
+
+    class FullState(TypedDict):
+        query: str
+        messages: list
+
+    class CustomMsgState(TypedDict):
+        messages: list
+        extra: str
+
+    msg_graph = (
+        StateGraph(MessagesState)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+    custom_msg_graph = (
+        StateGraph(CustomMsgState)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+    query_input_graph = (
+        StateGraph(FullState, input_schema=QueryInput)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+    query_only_graph = (
+        StateGraph(QueryInput)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+    str_graph = (
+        StateGraph(str)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+    dict_graph = (
+        StateGraph(dict)
+        .add_node("n", lambda s: s)
+        .add_edge(START, "n")
+        .add_edge("n", END)
+        .compile()
+    )
+
+    @entrypoint()
+    def wf(prompt: str) -> str:
+        return f"echo:{prompt}"
+
+    assert _compiled_langgraph_target(msg_graph) is msg_graph
+    assert _compiled_langgraph_target(msg_graph.ainvoke) is msg_graph
+    assert _compiled_langgraph_target(msg_graph.invoke) is msg_graph
+    assert _compiled_langgraph_target(msg_graph.with_retry()) is not None
+    assert _compiled_langgraph_target(msg_graph.with_config(tags=["t"])) is not None
+    assert _compiled_langgraph_target(custom_msg_graph) is custom_msg_graph
+
+    assert _compiled_langgraph_target(query_input_graph) is None
+    assert _compiled_langgraph_target(query_only_graph) is None
+    assert _compiled_langgraph_target(str_graph) is None
+    assert _compiled_langgraph_target(str_graph.invoke) is None
+    assert _compiled_langgraph_target(dict_graph) is None
+    assert _compiled_langgraph_target(wf) is None
+    assert _compiled_langgraph_target(wf.invoke) is None
+    assert _compiled_langgraph_target(wf.ainvoke) is None
+    assert _compiled_langgraph_target(wf.with_retry().invoke) is None
+    assert _compiled_langgraph_target(wf.with_config(tags=["t"]).ainvoke) is None

@@ -5236,11 +5236,65 @@ def _langgraph_entrypoint(root: Path) -> str | None:
     return f"{graph_path.relative_to(root).as_posix()}:{attribute}"
 
 
+def _calls_langgraph_entrypoint(node: ast.AST | None) -> bool:
+    """Whether an AST expression is a LangGraph functional-API ``entrypoint(...)`` call."""
+    if not isinstance(node, ast.Call):
+        return False
+    callee = node.func
+    if isinstance(callee, ast.Call):
+        callee = callee.func
+    return (isinstance(callee, ast.Name) and callee.id == "entrypoint") or (
+        isinstance(callee, ast.Attribute) and callee.attr == "entrypoint"
+    )
+
+
+def _is_function_or_entrypoint_definition(path: Path, attribute: str) -> bool:
+    """Whether ``attribute`` in ``path`` is statically defined as a function (including
+    ``@entrypoint`` workflows) or assigned directly from an ``entrypoint(...)`` call."""
+    try:
+        if path.stat().st_size > 1_000_000:
+            return False
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    defined_as_func: bool | None = None
+    for stmt in _iter_callable_scope_stmts(tree.body):
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name == attribute
+        ):
+            defined_as_func = True
+        elif isinstance(stmt, ast.Assign) and any(
+            name == attribute
+            for target in stmt.targets
+            for name in _target_names(target)
+        ):
+            defined_as_func = _calls_langgraph_entrypoint(stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and any(
+            name == attribute for name in _target_names(stmt.target)
+        ):
+            defined_as_func = _calls_langgraph_entrypoint(stmt.value)
+        elif isinstance(stmt, ast.Import) and any(
+            (alias.asname or alias.name.split(".", 1)[0]) == attribute
+            for alias in stmt.names
+        ):
+            defined_as_func = False
+        elif isinstance(stmt, ast.ImportFrom) and any(
+            (alias.asname or alias.name) == attribute for alias in stmt.names
+        ):
+            defined_as_func = False
+    return bool(defined_as_func)
+
+
 def _declared_langgraph_entrypoint(
     run_folder: Path, entrypoint: str, *, root: Path
 ) -> str | None:
     """An explicit callable ``entrypoint`` as ``path.py:attribute`` when ``langgraph.json``
-    declares that same Python file and attribute (or its ``invoke``/``ainvoke`` method)."""
+    declares that same Python file and attribute.
+
+    Bound ``.invoke``/``.ainvoke`` entrypoints and function/``@entrypoint`` definitions stay
+    on the callback path so ``callback_http_adapter`` can inspect the loaded object and hand
+    over only compiled ``StateGraph`` graphs that accept a ``messages`` state."""
     folder = run_folder.resolve()
     config = folder / "langgraph.json"
     try:
@@ -5254,11 +5308,7 @@ def _declared_langgraph_entrypoint(
         return None
     path, _problem = verify_callable_entrypoint(folder, entrypoint, root=root)
     name, _, method = entrypoint.partition(":")[2].partition(".")
-    if (
-        path is None
-        or not path.is_relative_to(folder)
-        or method not in {"", "invoke", "ainvoke"}
-    ):
+    if path is None or not path.is_relative_to(folder) or method:
         return None
     for declaration in graphs.values():
         if not isinstance(declaration, str) or ":" not in declaration:
@@ -5267,7 +5317,11 @@ def _declared_langgraph_entrypoint(
         if attribute != name or not attribute.isidentifier():
             continue
         graph_path = (folder / file_name).resolve()
-        if graph_path == path and graph_path.suffix == ".py":
+        if (
+            graph_path == path
+            and graph_path.suffix == ".py"
+            and not _is_function_or_entrypoint_definition(graph_path, attribute)
+        ):
             return f"{graph_path.relative_to(folder).as_posix()}:{attribute}"
     return None
 
