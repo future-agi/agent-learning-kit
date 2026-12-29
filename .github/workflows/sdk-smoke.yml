@@ -699,6 +699,7 @@ jobs:
               tests/harness/test_native_authoring.py \
               tests/harness/test_import_roots.py \
               tests/harness/test_source_data_invariants_folder.py \
+              tests/harness/test_source_schema_unsupported_fallback.py \
               tests/harness/test_hosted_authoring_entrypoint.py \
               tests/harness/test_model_route.py \
               tests/harness/test_certify_only.py \
@@ -749,6 +750,7 @@ jobs:
               tests/harness/test_livekit_claude_reference.py \
               tests/harness/test_python_source_codecs.py \
               tests/harness/test_executor_completed_counts.py \
+              tests/harness/test_empty_world_deadlock.py \
               tests/harness/test_deep_agents_reference.py \
               tests/harness/test_langgraph_http_adapter.py \
               tests/harness/test_langgraph_reference.py \

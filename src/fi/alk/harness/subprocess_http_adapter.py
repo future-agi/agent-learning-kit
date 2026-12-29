@@ -376,7 +376,7 @@ def _invoke(
             stdin_data = ""
         elif mode is InputMode.STDIN_TEXT:
             argv, _ = _expand_command(COMMAND, utterance, environment)
-            stdin_data = utterance
+            stdin_data = utterance if utterance.endswith("\n") else utterance + "\n"
         else:
             argv, _ = _expand_command(COMMAND, utterance, environment)
             stdin_mode = os.environ.get("ALK_SUBPROCESS_STDIN_MODE", "").strip().lower()

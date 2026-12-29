@@ -8806,3 +8806,321 @@ def test_target_agent_stalled_after_agent_spoke_leaves_cause_none(
     )
     assert exc.code == "target_agent_stalled"
     assert exc.cause is None
+
+
+def test_tool_trace_unwraps_mcp_streamable_http_tools_call_rows(monkeypatch) -> None:
+    columns = [
+        "name",
+        "agent_tool",
+        "arguments",
+        "result",
+        "ok",
+        "error",
+        "at",
+        "outcome",
+        "refusal_code",
+        "endpoint",
+        "worker_id",
+    ]
+    sse_faq = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"Items can be returned within 30 days of purchase with a receipt."}],'
+        '"structuredContent":{"result":"Items can be returned within 30 days of purchase with a receipt."},"isError":false}}\r\n\r\n'
+    )
+    sse_topics = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"return_policy"},{"type":"text","text":"shipping_time"},{"type":"text","text":"support_hours"}],'
+        '"structuredContent":{"result":["return_policy","shipping_time","support_hours"]},"isError":false}}\r\n\r\n'
+    )
+    sse_multi = (
+        "event: message\n"
+        'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'
+        "event: message\n"
+        'data: {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\\"days\\": 30}"}],"isError":false}}\n\n'
+    )
+    sse_tool_error = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"Unknown topic"}],"isError":true}}\r\n\r\n'
+    )
+    json_rpc_error = {"jsonrpc": "2.0", "id": 6, "error": {"code": -32602, "message": "Invalid params"}}
+    json_direct = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {"content": [{"type": "text", "text": "3-5 business days"}], "isError": False},
+        }
+    )
+    mixed_content = {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "result": {
+            "content": [
+                {"type": "text", "text": "summary"},
+                {"type": "image", "data": "abc", "mimeType": "image/png"},
+            ],
+            "isError": False,
+        },
+    }
+    rows = [
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+            'event: message\r\ndata: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25"}}\r\n\r\n',
+            True,
+            "",
+            1.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_faq_topics", "arguments": {}}},
+            sse_topics,
+            True,
+            "",
+            2.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "lookup_faq",
+                    "arguments": {"topic": "return_policy"},
+                    "_meta": {"traceparent": "00-abc-def-03"},
+                },
+            },
+            sse_faq,
+            True,
+            "",
+            3.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            "get_policy_json",
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "get_policy_json", "arguments": {"id": 1}}},
+            sse_multi,
+            True,
+            "",
+            4.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "bad"}}},
+            sse_tool_error,
+            True,
+            "",
+            5.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {}}},
+            json_rpc_error,
+            True,
+            "",
+            6.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "shipping"}}},
+            json_direct,
+            True,
+            "",
+            7.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "missing"}}},
+            sse_tool_error,
+            True,
+            "",
+            8.0,
+            None,
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "blocked"}}},
+            {"detail": "forbidden"},
+            False,
+            "forbidden",
+            9.0,
+            None,
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            "lookup_faq",
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "restricted"}}},
+            {"detail": "forbidden"},
+            False,
+            "mcp is not permitted for reader",
+            10.0,
+            "refused",
+            "not_permitted",
+            "/mcp",
+            "reader",
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "render_card", "arguments": {"id": 2}}},
+            mixed_content,
+            True,
+            "",
+            11.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+    ]
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg(rows, columns))
+    calls = cr.collect_tool_trace_calls(_runtime(endpoints={"database": _postgres_endpoint()}))
+
+    assert [c.name for c in calls] == [
+        "mcp",
+        "list_faq_topics",
+        "lookup_faq",
+        "get_policy_json",
+        "lookup_faq",
+        "lookup_faq",
+        "lookup_faq",
+        "lookup_faq",
+        "lookup_faq",
+        "lookup_faq",
+        "render_card",
+    ]
+    assert calls[1].arguments == {}
+    assert calls[1].result == "return_policy\nshipping_time\nsupport_hours"
+    assert calls[1].ok is True
+    assert calls[2].arguments == {"topic": "return_policy"}
+    assert calls[2].result == "Items can be returned within 30 days of purchase with a receipt."
+    assert calls[2].ok is True
+    assert calls[3].arguments == {"id": 1}
+    assert calls[3].result == {"days": 30}
+    assert calls[3].ok is True
+    assert (calls[4].ok, calls[4].refused, calls[4].refusal_code, calls[4].error) == (False, False, "", "Unknown topic")
+    assert (calls[5].ok, calls[5].refused, calls[5].refusal_code, calls[5].error, calls[5].result) == (
+        False,
+        False,
+        "",
+        "Invalid params",
+        None,
+    )
+    assert (calls[6].ok, calls[6].refused, calls[6].result) == (True, False, "3-5 business days")
+    assert (calls[7].ok, calls[7].refused, calls[7].refusal_code, calls[7].error) == (False, False, "", "Unknown topic")
+    assert (calls[8].ok, calls[8].refused, calls[8].error) == (False, True, "forbidden")
+    assert (
+        calls[9].arguments,
+        calls[9].ok,
+        calls[9].refused,
+        calls[9].refusal_code,
+        calls[9].error,
+    ) == ({"topic": "restricted"}, False, True, "not_permitted", "mcp is not permitted for reader")
+    assert calls[10].ok is True
+    assert calls[10].result == mixed_content["result"]
+
+
+def test_mcp_world_row_and_otel_span_merge_into_one_attributed_call(monkeypatch, tmp_path: Path) -> None:
+    columns = ["name", "agent_tool", "arguments", "result", "ok", "error", "at", "outcome", "endpoint", "worker_id"]
+    sse_faq = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"Items can be returned within 30 days of purchase with a receipt."}],"isError":false}}\r\n\r\n'
+    )
+    rows = [
+        (
+            "mcp",
+            None,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "lookup_faq", "arguments": {"topic": "return_policy"}},
+            },
+            sse_faq,
+            True,
+            "",
+            10.05,
+            "committed",
+            "/mcp",
+            None,
+        ),
+    ]
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg(rows, columns))
+    trace_file = tmp_path / "agent-tool-calls.jsonl"
+    trace_file.write_text(
+        json.dumps(
+            {
+                "name": "lookup_faq",
+                "arguments": '{"topic": "return_policy"}',
+                "output": "Items can be returned within 30 days of purchase with a receipt.",
+                "is_error": False,
+                "at": 10.0,
+                "ended_at": 10.1,
+                "source": "otel",
+                "scope": "strands.telemetry.tracer",
+                "event_id": "0000000000000002",
+                "parent_event_id": "0000000000000001",
+                "parent_span_id": "",
+                "relationship": "observed",
+                "agent_key": "assistant",
+                "agent_role": "assistant",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    runtime = _runtime(
+        endpoints={"database": _postgres_endpoint()},
+        metadata={"tool_trace_path": str(trace_file)},
+    )
+    calls = cr.collect_seam_calls(runtime, cr.EvidenceSeam.TOOL_TRACE)
+    assert len(calls) == 1
+    (call,) = calls
+    assert call.name == "lookup_faq"
+    assert call.arguments == {"topic": "return_policy"}
+    assert call.result == "Items can be returned within 30 days of purchase with a receipt."
+    assert call.ok is True
+    assert call.worker_id == "assistant"
+    assert call.runtime_ids["event_id"] == "0000000000000002"
