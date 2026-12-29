@@ -1,4 +1,4 @@
-"""Regression tests for Node/LangGraph.js CLI validation, Node callable refusal, and attribution."""
+"""Regression tests for native Node LangGraph.js CLI validation and Node-only callable refusal."""
 
 from __future__ import annotations
 
@@ -15,14 +15,7 @@ from fi.alk.harness.bundle_author_v2 import (
     resolve_environment_plan,
 )
 from fi.alk.harness.contract import AgentContract, DataStore, Runtime, RuntimeInterface
-from fi.alk.harness.diagnostics import RepairOwner
-from fi.alk.harness.failure_reasons import (
-    REASON_BUCKETS,
-    FailureReason,
-    ReasonCode,
-    build_failure_cause_payload,
-    reason_of,
-)
+from fi.alk.harness.failure_reasons import reason_of
 from fi.alk.harness.job import HarnessJob
 from fi.alk.harness.repair_controller import (
     CandidateObservation,
@@ -96,7 +89,9 @@ def _write_langgraphjs_repo(
         ),
         encoding="utf-8",
     )
-    lock_text = "# yarn lockfile v1\n\n@langchain/langgraph@^0.2.0:\n  version \"0.2.1\"\n"
+    lock_text = (
+        '# yarn lockfile v1\n\n@langchain/langgraph@^0.2.0:\n  version "0.2.1"\n'
+    )
     if with_cli_in_lock:
         lock_text += '\n"@langchain/langgraph-cli@^0.1.20":\n  version "0.1.20"\n'
     (root / "yarn.lock").write_text(lock_text, encoding="utf-8")
@@ -225,8 +220,9 @@ def test_accept_contract_steers_npx_when_cli_installed_and_preserves_local_langg
         ["node", "node_modules/.bin/langgraphjs", "dev", "--no-browser"],
         ["./node_modules/.bin/langgraphjs", "dev"],
         ["langgraphjs", "dev"],
+        ["npx", "langgraphjs", "dev"],
     ):
-        dest = tmp_path / f"ok-{good_cmd[0].replace('/', '_')}"
+        dest = tmp_path / f"ok-{good_cmd[0].replace('/', '_')}-{len(good_cmd)}"
         dest.mkdir()
         accepted = accept_contract(
             _base_contract_payload(
@@ -284,7 +280,7 @@ def test_accept_contract_steers_npx_when_cli_installed_and_preserves_local_langg
     assert _is_accepted(accepted_compose), accepted_compose
 
 
-def test_accept_contract_rejects_node_bun_and_langgraphjs_callable_but_keeps_python_langgraph(
+def test_accept_contract_rejects_node_and_langgraphjs_callable_but_keeps_python_langgraph(
     tmp_path: Path,
 ) -> None:
     repo = _write_langgraphjs_repo(tmp_path / "js-repo")
@@ -294,13 +290,6 @@ def test_accept_contract_rejects_node_bun_and_langgraphjs_callable_but_keeps_pyt
     for bad_runtime in (
         {
             "language": "node",
-            "execution": "auto",
-            "command": [],
-            "interface": {"kind": "callable", "protocol": "fi.alk"},
-            "required_environment": {"agent": []},
-        },
-        {
-            "language": "bun",
             "execution": "auto",
             "command": [],
             "interface": {"kind": "callable", "protocol": "fi.alk"},
@@ -365,7 +354,9 @@ def test_runtime_repair_rejects_node_callable_and_uninstalled_langgraphjs_in_bot
             health_path="/ok",
             request_template={
                 "assistant_id": "memory_agent",
-                "input": {"messages": [{"role": "user", "content": "{{new_message_content}}"}]},
+                "input": {
+                    "messages": [{"role": "user", "content": "{{new_message_content}}"}]
+                },
             },
             response_path="messages.-1.content",
         ),
@@ -378,7 +369,7 @@ def test_runtime_repair_rejects_node_callable_and_uninstalled_langgraphjs_in_bot
     )
     base_hash = _contract_hash(contract)
 
-    # 1. RUNTIME_PLAN mode: patching Node repo to callable (with or without clearing language) is rejected.
+    # 1. RUNTIME_PLAN mode: patching Node-only langgraph.json repo to callable is rejected.
     for lang in ("node", ""):
         patch_callable = RuntimePlanPatch(
             mode=RuntimeRepairMode.RUNTIME_PLAN,
@@ -401,7 +392,7 @@ def test_runtime_repair_rejects_node_callable_and_uninstalled_langgraphjs_in_bot
                 allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
             )
 
-    # 2. CHAT_INGRESS mode: patching Node repo to callable is also rejected.
+    # 2. CHAT_INGRESS mode: patching Node-only repo to callable is also rejected.
     ingress_callable = RuntimePlanPatch(
         mode=RuntimeRepairMode.CHAT_INGRESS,
         base_contract_hash=base_hash,
@@ -462,14 +453,16 @@ def test_runtime_repair_rejects_node_callable_and_uninstalled_langgraphjs_in_bot
     assert repaired.runtime.command == ["node", "server.js"]
 
 
-def test_bundle_author_node_callable_raises_typed_unsupported_chat_ingress_not_callback_missing(
+def test_bundle_author_node_callable_raises_node_http_required_not_callback_missing(
     tmp_path: Path,
 ) -> None:
     repo = _write_langgraphjs_repo(tmp_path / "repo")
 
     # Native Node + callable without entrypoint MUST raise runtime_node_http_interface_required
-    # with ReasonCode.UNSUPPORTED_CHAT_INGRESS (never callback_entrypoint_missing).
-    with pytest.raises(BundleAuthorError, match="runtime_node_http_interface_required") as exc_info:
+    # (never Python callback_entrypoint_missing).
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_http_interface_required"
+    ):
         resolve_environment_plan(
             repo,
             _job(),
@@ -482,32 +475,6 @@ def test_bundle_author_node_callable_raises_typed_unsupported_chat_ingress_not_c
                 "interface": {"kind": "callable", "protocol": "fi.alk"},
             },
         )
-    assert exc_info.value.reason == FailureReason(
-        code=ReasonCode.UNSUPPORTED_CHAT_INGRESS,
-        owner=RepairOwner.UNSUPPORTED,
-    )
-
-    # Compose Node + callable/websocket ALSO carries ReasonCode.UNSUPPORTED_CHAT_INGRESS.
-    compose_repo = _write_langgraphjs_repo(tmp_path / "compose", with_compose=True)
-    with pytest.raises(BundleAuthorError, match="runtime_node_http_interface_required") as c_exc:
-        resolve_environment_plan(
-            compose_repo,
-            _job(),
-            contract_modality="chat",
-            contract_interface_kind="callable",
-            contract_runtime={
-                "language": "node",
-                "execution": "compose",
-                "compose_file": "compose.yml",
-                "service": "agent",
-                "command": [],
-                "interface": {"kind": "callable", "protocol": "fi.alk"},
-            },
-        )
-    assert c_exc.value.reason == FailureReason(
-        code=ReasonCode.UNSUPPORTED_CHAT_INGRESS,
-        owner=RepairOwner.UNSUPPORTED,
-    )
 
     # Full author_bundle_v2 with Node + callable + command MUST raise
     # runtime_node_http_interface_required (never generated_runtime_entrypoint_ambiguous).
@@ -529,7 +496,9 @@ def test_bundle_author_node_callable_raises_typed_unsupported_chat_ingress_not_c
         ),
         encoding="utf-8",
     )
-    with pytest.raises(BundleAuthorError, match="runtime_node_http_interface_required") as b_exc:
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_http_interface_required"
+    ):
         author_bundle_v2(
             source=repo,
             job=_job(),
@@ -537,50 +506,377 @@ def test_bundle_author_node_callable_raises_typed_unsupported_chat_ingress_not_c
             output=tmp_path / "bundle-out",
             include_scenarios=False,
         )
-    assert b_exc.value.reason == FailureReason(
-        code=ReasonCode.UNSUPPORTED_CHAT_INGRESS,
-        owner=RepairOwner.UNSUPPORTED,
-    )
 
 
-def test_runtime_node_http_interface_required_rejects_with_zero_repair_loops_and_outside_scope(
+def test_bun_unlocked_npm_and_monorepo_nested_bins_preserve_dev_behavior(
     tmp_path: Path,
 ) -> None:
-    # Prefix alias parsing (colon-delimited messages) maps to UNSUPPORTED_CHAT_INGRESS.
-    for prefix in ("runtime_node_http_interface_required", "runtime_bun_http_interface_required"):
-        parsed = reason_of(RuntimeError(f"{prefix}: callable unsupported for JS"))
-        assert parsed == FailureReason(
-            code=ReasonCode.UNSUPPORTED_CHAT_INGRESS,
-            owner=RepairOwner.UNSUPPORTED,
+    # R1: Bun with bun.lock containing transitive @langchain/langgraph-cli stays accepted.
+    bun_lock_repo = tmp_path / "bun-lock"
+    (bun_lock_repo / "src").mkdir(parents=True)
+    (bun_lock_repo / "src" / "graph.ts").write_text(
+        "export const graph = {};\n", encoding="utf-8"
+    )
+    (bun_lock_repo / "langgraph.json").write_text(
+        json.dumps({"node_version": "20", "graphs": {"agent": "./src/graph.ts:graph"}}),
+        encoding="utf-8",
+    )
+    (bun_lock_repo / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "bun-agent",
+                "packageManager": "bun@1.3.14",
+                "dependencies": {"@myorg/agent-kit": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bun_lock_repo / "bun.lock").write_text(
+        '{"lockfileVersion": 1, "packages": {"@langchain/langgraph-cli": ["@langchain/langgraph-cli@0.1.20"]}}',
+        encoding="utf-8",
+    )
+    o1 = tmp_path / "o1"
+    o1.mkdir()
+    assert _is_accepted(
+        accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "bun",
+                    "version": "1.3.14",
+                    "execution": "native",
+                    "command": ["bun", "node_modules/.bin/langgraphjs", "dev"],
+                    "required_environment": {"agent": []},
+                }
+            ),
+            o1,
+            source_root=bun_lock_repo,
+            require_setup_contract=True,
         )
-        assert REASON_BUCKETS[parsed.code] == "outside_scope"
-        payload = build_failure_cause_payload(None, parsed, kit_version="0.0.0-test")
-        assert payload["reason"]["code"] == "unsupported_chat_ingress"
-        assert payload["reason"]["owner"] == "unsupported"
-        # Bare message without ": " remains rejected by message parser (frozen rule).
-        assert reason_of(RuntimeError(prefix)) is None
+    )
 
-    # Wrapped RuntimeValidationError carrying the typed reason maps to unsupported_chat_ingress,
-    # RepairOwner.UNSUPPORTED, retryable=False, RepairAction.REJECT with 0 repair attempts.
-    bundle_err = BundleAuthorError(
-        "runtime_node_http_interface_required",
-        reason=FailureReason(
-            code=ReasonCode.UNSUPPORTED_CHAT_INGRESS,
-            owner=RepairOwner.UNSUPPORTED,
+    # R2: Bun running `bun x langgraphjs dev` stays accepted.
+    o2 = tmp_path / "o2"
+    o2.mkdir()
+    assert _is_accepted(
+        accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "bun",
+                    "version": "1.3.14",
+                    "execution": "native",
+                    "command": ["bun", "x", "langgraphjs", "dev"],
+                    "required_environment": {"agent": []},
+                }
+            ),
+            o2,
+            source_root=bun_lock_repo,
+            require_setup_contract=True,
+        )
+    )
+
+    # R3: Unlocked npm repo (no lockfile) with transitive dependency stays accepted for local bin.
+    unlocked_repo = tmp_path / "unlocked-npm"
+    (unlocked_repo / "src").mkdir(parents=True)
+    (unlocked_repo / "src" / "graph.ts").write_text(
+        "export const graph = {};\n", encoding="utf-8"
+    )
+    (unlocked_repo / "langgraph.json").write_text(
+        json.dumps({"node_version": "20", "graphs": {"agent": "./src/graph.ts:graph"}}),
+        encoding="utf-8",
+    )
+    (unlocked_repo / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "npm-agent",
+                "packageManager": "npm@10.8.2",
+                "dependencies": {"@myorg/langgraph-meta": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    o3 = tmp_path / "o3"
+    o3.mkdir()
+    assert _is_accepted(
+        accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "node",
+                    "execution": "native",
+                    "command": ["./node_modules/.bin/langgraphjs", "dev"],
+                    "required_environment": {"agent": []},
+                }
+            ),
+            o3,
+            source_root=unlocked_repo,
+            require_setup_contract=True,
+        )
+    )
+
+    # X1: Unlocked npm workspaces monorepo (no root dependencies, no lockfile) stays accepted.
+    unlocked_ws = tmp_path / "unlocked-ws"
+    (unlocked_ws / "src").mkdir(parents=True)
+    (unlocked_ws / "src" / "graph.ts").write_text(
+        "export const graph = {};\n", encoding="utf-8"
+    )
+    (unlocked_ws / "langgraph.json").write_text(
+        json.dumps({"node_version": "20", "graphs": {"agent": "./src/graph.ts:graph"}}),
+        encoding="utf-8",
+    )
+    (unlocked_ws / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "ws-root",
+                "private": True,
+                "packageManager": "npm@10.8.2",
+                "workspaces": ["packages/*"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ws_pkg = unlocked_ws / "packages" / "agent"
+    ws_pkg.mkdir(parents=True)
+    (ws_pkg / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "ws-agent",
+                "devDependencies": {"@langchain/langgraph-cli": "^0.1.20"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    o3_ws = tmp_path / "o3-ws"
+    o3_ws.mkdir()
+    assert _is_accepted(
+        accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "node",
+                    "execution": "native",
+                    "command": ["./node_modules/.bin/langgraphjs", "dev"],
+                    "required_environment": {"agent": []},
+                }
+            ),
+            o3_ws,
+            source_root=unlocked_ws,
+            require_setup_contract=True,
+        )
+    )
+
+    # R4: Monorepo nested binary launched from root stays accepted (with or without on-disk bin).
+    mono = tmp_path / "mono"
+    mono.mkdir()
+    (mono / "package.json").write_text(
+        json.dumps({"name": "mono", "private": True, "packageManager": "npm@10.8.2"}),
+        encoding="utf-8",
+    )
+    (mono / "package-lock.json").write_text(
+        json.dumps({"lockfileVersion": 3, "packages": {}}), encoding="utf-8"
+    )
+    sub = mono / "apps" / "agent"
+    (sub / "src").mkdir(parents=True)
+    (sub / "src" / "graph.ts").write_text(
+        "export const graph = {};\n", encoding="utf-8"
+    )
+    (sub / "langgraph.json").write_text(
+        json.dumps({"node_version": "20", "graphs": {"agent": "./src/graph.ts:graph"}}),
+        encoding="utf-8",
+    )
+    (sub / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "sub-agent",
+                "devDependencies": {"@langchain/langgraph-cli": "^0.1.20"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sub / "node_modules" / ".bin").mkdir(parents=True)
+    (sub / "node_modules" / ".bin" / "langgraphjs").write_text(
+        "#!/usr/bin/env node\n", encoding="utf-8"
+    )
+    o4 = tmp_path / "o4"
+    o4.mkdir()
+    assert _is_accepted(
+        accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "node",
+                    "execution": "native",
+                    "workdir": ".",
+                    "command": [
+                        "node",
+                        "apps/agent/node_modules/.bin/langgraphjs",
+                        "dev",
+                        "--config",
+                        "apps/agent/langgraph.json",
+                    ],
+                    "required_environment": {"agent": []},
+                }
+            ),
+            o4,
+            source_root=mono,
+            require_setup_contract=True,
+        )
+    )
+
+
+def test_mixed_python_node_repos_and_dev_recovery_paths_stay_unchanged(
+    tmp_path: Path,
+) -> None:
+    # R5 & R6: Polyglot repo with both JS langgraph.json and Python callable agent:run_agent.
+    poly = _write_langgraphjs_repo(tmp_path / "poly", with_server_js=True)
+    (poly / "agent.py").write_text(
+        "import os\ndef run_agent(message: str) -> str:\n    return os.environ['OPENAI_API_KEY']\n",
+        encoding="utf-8",
+    )
+    (poly / "requirements.txt").write_text("openai\n", encoding="utf-8")
+
+    # R5: RUNTIME_PLAN repair adding required_environment on an accepted Python callable stays allowed.
+    poly_callable = AgentContract(
+        agent="poly-agent",
+        modality="chat",
+        data_store=DataStore(kind="none"),
+        runtime=Runtime(
+            language="python",
+            execution="auto",
+            command=[],
+            interface=RuntimeInterface(
+                kind="callable", protocol="fi.alk", entrypoint="agent:run_agent"
+            ),
         ),
     )
+    repaired_env = validate_runtime_plan_patch(
+        poly,
+        poly_callable,
+        RuntimePlanPatch(
+            mode=RuntimeRepairMode.RUNTIME_PLAN,
+            base_contract_hash=_contract_hash(poly_callable),
+            diagnostic_codes=("generated_runtime_plan_invalid",),
+            runtime=poly_callable.runtime.model_copy(
+                update={"required_environment": {"agent": ["OPENAI_API_KEY"]}}
+            ),
+            evidence_paths=("agent.py",),
+            summary="Add OPENAI_API_KEY",
+        ),
+        allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        available_secret_aliases=frozenset({"OPENAI_API_KEY"}),
+    )
+    assert repaired_env.runtime is not None
+    assert repaired_env.runtime.required_environment == {"agent": ["OPENAI_API_KEY"]}
+
+    # R6: CHAT_INGRESS repair switching Python command to verified Python callable stays allowed.
+    poly_cmd = AgentContract(
+        agent="poly-agent",
+        modality="chat",
+        data_store=DataStore(kind="none"),
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "agent.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+    repaired_ingress = validate_runtime_plan_patch(
+        poly,
+        poly_cmd,
+        RuntimePlanPatch(
+            mode=RuntimeRepairMode.CHAT_INGRESS,
+            base_contract_hash=_contract_hash(poly_cmd),
+            diagnostic_codes=("chat_ingress_failed",),
+            runtime=Runtime(
+                language="python",
+                execution="auto",
+                command=[],
+                interface=RuntimeInterface(
+                    kind="callable", protocol="fi.alk", entrypoint="agent:run_agent"
+                ),
+            ),
+            evidence_paths=("agent.py",),
+            summary="Switch to Python callable",
+        ),
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert repaired_ingress.runtime is not None
+    assert repaired_ingress.runtime.interface is not None
+    assert repaired_ingress.runtime.interface.entrypoint == "agent:run_agent"
+
+    # R7: Full-stack repo repairing a misread Node frontend contract to Python callable stays allowed.
+    fullstack = tmp_path / "fullstack"
+    fullstack.mkdir()
+    (fullstack / "package.json").write_text(
+        json.dumps({"name": "ui", "packageManager": "npm@10.8.2"}), encoding="utf-8"
+    )
+    (fullstack / "server.js").write_text("console.log('ui');\n", encoding="utf-8")
+    (fullstack / "agent.py").write_text(
+        "def run_agent(message: str) -> str:\n    return message\n", encoding="utf-8"
+    )
+    (fullstack / "requirements.txt").write_text("openai\n", encoding="utf-8")
+    misread_node = AgentContract(
+        agent="fullstack-agent",
+        modality="chat",
+        data_store=DataStore(kind="none"),
+        runtime=Runtime(
+            language="node",
+            execution="native",
+            command=["node", "server.js"],
+            interface=RuntimeInterface(
+                kind="http",
+                protocol="json_template",
+                port=3000,
+                path="/chat",
+                request_template={"message": "{{new_message_content}}"},
+                response_path="reply",
+            ),
+        ),
+    )
+    repaired_py = validate_runtime_plan_patch(
+        fullstack,
+        misread_node,
+        RuntimePlanPatch(
+            mode=RuntimeRepairMode.RUNTIME_PLAN,
+            base_contract_hash=_contract_hash(misread_node),
+            diagnostic_codes=("generated_runtime_plan_invalid",),
+            runtime=Runtime(
+                language="python",
+                execution="auto",
+                command=[],
+                interface=RuntimeInterface(
+                    kind="callable", protocol="fi.alk", entrypoint="agent:run_agent"
+                ),
+            ),
+            evidence_paths=("agent.py",),
+            summary="Switch misread Node frontend to Python callable",
+        ),
+        allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+    )
+    assert repaired_py.runtime is not None
+    assert repaired_py.runtime.interface is not None
+    assert repaired_py.runtime.interface.entrypoint == "agent:run_agent"
+
+    # R8: Node HTTP server with wrong initial interface (websocket) retains dev's repair recovery path.
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_http_interface_required"
+    ) as exc_info:
+        resolve_environment_plan(
+            poly,
+            _job(),
+            contract_modality="chat",
+            contract_interface_kind="websocket",
+            contract_runtime={
+                "language": "node",
+                "execution": "native",
+                "command": ["node", "server.js"],
+                "interface": {"kind": "websocket", "protocol": "fi.alk"},
+            },
+        )
     val_err = authoring_runtime_validation.RuntimeValidationError(
         "runtime",
-        f"BundleAuthorError: {bundle_err}",
-        reason=reason_of(bundle_err),
+        f"BundleAuthorError: {exc_info.value}",
+        reason=reason_of(exc_info.value),
     )
     diag = authoring_runtime_validation._fallback_diagnostic(val_err)
-    assert diag.code == "unsupported_chat_ingress"
-    assert diag.owner is RepairOwner.UNSUPPORTED
-    assert diag.retryable is False
-
-    controller = RepairController()
-    decision = controller.decide(
+    decision = RepairController().decide(
         CandidateObservation(
             candidate_hash="sha256:test",
             phase=RepairPhase.RUNTIME,
@@ -588,21 +884,16 @@ def test_runtime_node_http_interface_required_rejects_with_zero_repair_loops_and
         ),
         error=val_err,
     )
-    assert decision.action is RepairAction.REJECT
-    assert controller.history.runtime_patches_used == 0
-    assert controller.history.environment_patches_used == 0
-
-    source = tmp_path / "src"
-    authoring = tmp_path / "auth"
-    source.mkdir()
-    authoring.mkdir()
-    (authoring / "contract.json").write_text("{}", encoding="utf-8")
-    failure = authoring_runtime_validation.early_readiness_refusal(
-        val_err,
-        job=SimpleNamespace(metadata={}),
-        source=source,
-        authoring=authoring,
+    assert decision.action is RepairAction.PATCH_ENVIRONMENT
+    auth = tmp_path / "auth"
+    auth.mkdir()
+    (auth / "contract.json").write_text("{}", encoding="utf-8")
+    assert (
+        authoring_runtime_validation.early_readiness_refusal(
+            val_err,
+            job=SimpleNamespace(metadata={}),
+            source=poly,
+            authoring=auth,
+        )
+        is None
     )
-    assert failure is not None
-    assert failure.code == "unsupported_chat_ingress"
-    assert failure.retryable is False

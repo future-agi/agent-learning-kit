@@ -51,6 +51,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   variables equal to the contract port without a remote or malformed `*_HOST`/`*_URL` peer now resolve
   to `{{PORT_<control>}}` across Python and JS/TS/Deno env-read forms (reusing `env_read_patterns_for`
   and `strip_comments_preserving_lines`) and clear `fixed_port=None` for parallel `W >= 2` execution.
+- Reject uninstalled native Node LangGraph.js CLI commands and Node-only `callable` ingress earlier
+  (`fi.alk.harness.framework_servers`, `fi.alk.harness.tools`, `fi.alk.harness.runtime_repair`,
+  `fi.alk.harness.bundle_author_v2`): contract acceptance and runtime repair now reject native Node
+  `npx @langchain/langgraph-cli dev` / `dlx` commands and locked Node packages invoking `langgraphjs dev`
+  without `@langchain/langgraph-cli`, refuse `interface.kind="callable"` on Node-only runtimes and JS-only
+  `langgraph.json` repositories, and raise `runtime_node_http_interface_required` before Python callback
+  discovery at bundle compile time. Bun, unlocked/nested npm binaries, mixed Python+Node repositories, and
+  existing runtime repair recovery paths are unchanged.
 
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with

@@ -497,13 +497,10 @@ def _callable_entrypoint_problem(
     if not is_within(run_folder, root) or not run_folder.is_dir():
         return None
 
-    if (
-        _is_node(runtime.language, runtime.command)
-        or runtime.language.strip().lower() == "bun"
-    ):
+    if _is_node(runtime.language, runtime.command):
         return (
-            "runtime_node_http_interface_required: Node.js/JavaScript/TypeScript and "
-            "Bun agents do not support interface.kind='callable' (callable adapters are "
+            "runtime_node_http_interface_required: Node.js/JavaScript/TypeScript "
+            "agents do not support interface.kind='callable' (callable adapters are "
             "Python-only). Declare runtime.interface.kind='http' (for an HTTP server or "
             "installed local langgraphjs dev), 'command' (for a noninteractive CLI), or "
             "'mcp' (for a stdio MCP server)."

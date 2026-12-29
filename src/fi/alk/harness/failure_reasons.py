@@ -143,8 +143,6 @@ _PREFIX_REASON_ALIASES: Mapping[str, ReasonCode] = MappingProxyType(
     {
         "source_schema_alembic_unsupported": ReasonCode.SOURCE_SCHEMA_UNSUPPORTED,
         "generic_pipeline_source_schema_required": ReasonCode.SOURCE_SCHEMA_UNSUPPORTED,
-        "runtime_node_http_interface_required": ReasonCode.UNSUPPORTED_CHAT_INGRESS,
-        "runtime_bun_http_interface_required": ReasonCode.UNSUPPORTED_CHAT_INGRESS,
     }
 )
 

@@ -2902,15 +2902,12 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
     )
 
 
-def _is_js_runtime(runtime: Runtime | None) -> bool:
+def _is_node_runtime(runtime: Runtime | None) -> bool:
     if runtime is None:
         return False
     from .bundle_author_v2 import _is_node
 
-    return (
-        _is_node(runtime.language, runtime.command)
-        or runtime.language.strip().lower() == "bun"
-    )
+    return _is_node(runtime.language, runtime.command)
 
 
 def _validate_ingress_callable(
@@ -2924,7 +2921,7 @@ def _validate_ingress_callable(
         verify_callable_entrypoint,
     )
 
-    if _is_js_runtime(runtime):
+    if _is_node_runtime(runtime):
         raise ValueError("runtime_node_http_interface_required")
     if runtime.command or runtime.interface is None:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
@@ -2933,8 +2930,6 @@ def _validate_ingress_callable(
         if not explicit_workdir.is_relative_to(root) or not explicit_workdir.is_dir():
             raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     _, callable_folder = _chat_ingress_scope(root, runtime)
-    if _is_langgraphjs_config(callable_folder):
-        raise ValueError("runtime_node_http_interface_required")
     evidence = set(evidence_files)
     explicit_ep = (runtime.interface.entrypoint or "").strip()
     if explicit_ep:
@@ -2961,6 +2956,8 @@ def _validate_ingress_callable(
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required") from exc
     if graph is not None and (callable_folder / "langgraph.json").resolve() in evidence:
         return
+    if _is_langgraphjs_config(callable_folder):
+        raise ValueError("runtime_node_http_interface_required")
     raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
 
 
@@ -3156,7 +3153,7 @@ def _validate_ingress_repair(
     ):
         raise ValueError("runtime_repair_framework_server_interface_immutable")
     if after is not None and after.kind == "callable":
-        if _is_js_runtime(original) or _is_js_runtime(runtime):
+        if _is_node_runtime(runtime):
             raise ValueError("runtime_node_http_interface_required")
         if (
             before is None
@@ -4595,7 +4592,11 @@ def validate_runtime_plan_patch(
     if placeholder_problem := unfillable_placeholder_problem(candidate.runtime):
         raise ValueError(placeholder_problem)
     if candidate.modality == "chat":
-        from .bundle_author_v2 import _is_langgraphjs_config
+        from .bundle_author_v2 import (
+            BundleAuthorError,
+            _discover_callback_entrypoint,
+            _is_langgraphjs_config,
+        )
         from .tools import _build_writes_the_interface
 
         if (
@@ -4603,17 +4604,28 @@ def validate_runtime_plan_patch(
             and candidate.runtime.interface is not None
             and candidate.runtime.interface.kind == "callable"
         ):
-            _, callable_folder = _chat_ingress_scope(root, candidate.runtime)
-            if (
-                _is_js_runtime(candidate.runtime)
-                or _is_js_runtime(contract.runtime)
-                or _is_langgraphjs_config(callable_folder)
-            ):
+            if _is_node_runtime(candidate.runtime):
                 raise ValueError(
                     "runtime_node_http_interface_required: Node.js/JavaScript/TypeScript "
-                    "and Bun agents do not support interface.kind='callable'; declare an "
+                    "agents do not support interface.kind='callable'; declare an "
                     "http, command, or mcp interface instead."
                 )
+            explicit_ep = (candidate.runtime.interface.entrypoint or "").strip()
+            if not explicit_ep:
+                _, callable_folder = _chat_ingress_scope(root, candidate.runtime)
+                try:
+                    discovered_callback = _discover_callback_entrypoint(callable_folder)
+                except BundleAuthorError:
+                    discovered_callback = "ambiguous"
+                if discovered_callback is None and _is_langgraphjs_config(
+                    callable_folder
+                ):
+                    raise ValueError(
+                        "runtime_node_http_interface_required: langgraph.json declares "
+                        "JavaScript/TypeScript graph(s) and cannot be served via Python "
+                        "interface.kind='callable'; declare an http, command, or mcp "
+                        "interface instead."
+                    )
         problem = generated_chat_interface_problem(candidate.runtime)
         if problem and not _build_writes_the_interface(
             candidate.runtime, root, recorded
