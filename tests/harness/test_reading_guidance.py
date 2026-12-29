@@ -83,3 +83,19 @@ def test_skill_tells_a_langgraph_app_without_the_cli_to_leave_the_command_empty(
         "map `/runs/wait`"
     ) in text
     assert not re.search(r"(?<!In that no-CLI shape, )[Dd]on't map the LangGraph server's `/runs/wait`", text)
+
+
+def test_workers_schema_and_skill_retain_deterministic_router_supervisor_nodes(tmp_path):
+    """TH-16851: Both the submit_contract workers schema and understand-agent SKILL.md
+    instruct the reader to include deterministic router/supervisor nodes with no LLM/prompt/tools."""
+    schema = contract_tools(tmp_path).tools[0].input_schema
+    workers_desc = _flat(schema["properties"]["workers"]["description"]).lower()
+    assert "deterministic" in workers_desc
+    assert "supervisor" in workers_desc
+    assert "no llm, prompt, or tools" in workers_desc
+    assert "transitions" in workers_desc
+
+    skill_text = _skill().lower()
+    assert "deterministic code router or supervisor" in skill_text
+    assert "no llm, prompt, or tools" in skill_text
+    assert "include that router node in `workers`" in skill_text

@@ -20,6 +20,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
+from ..providers.agent import _string_value as _render_prompt_expr
 from .model_citation import names_a_credential
 from .python_source import LARGEST_PARSED_MODULE, parsed, utf8_size
 
@@ -478,12 +479,20 @@ def plain_strings(
     *,
     bindings: Mapping[str, StaticBinding] | None = None,
     env_values: Mapping[str, str] | None = None,
+    allow_dynamic_concat: bool = False,
 ) -> PlainStrings:
-    """Each plain string in ``tree`` once, for every part of the prompt the file holds."""
+    """Each plain string in ``tree`` once, for every part of the prompt the file holds.
+
+    When ``allow_dynamic_concat`` is true, expressions that combine static string literals with
+    dynamic calls or references (such as ``_load_skill(...)`` in a ``+`` chain or ``sep.join``)
+    are also rendered cleanly instead of returning ``None``.
+    """
     resolved = (
         bindings if bindings is not None else module_bindings(tree, env_values=env_values)
     )
-    found = _plain_strings(tree, resolved)
+    found = _plain_strings(
+        tree, resolved, allow_dynamic_concat=allow_dynamic_concat
+    )
     by_line: dict[int, list[int]] = {}
     for index, (node, _) in enumerate(found):
         # The outermost strings don't overlap, so the lines they cover add up to about the
@@ -539,11 +548,16 @@ def _holds_a_control(text: str) -> bool:
 
 
 def _plain_strings(
-    tree: ast.Module, bindings: Mapping[str, StaticBinding] | None = None
+    tree: ast.Module,
+    bindings: Mapping[str, StaticBinding] | None = None,
+    *,
+    allow_dynamic_concat: bool = False,
 ) -> list[tuple[ast.expr, str]]:
     """Each string expression made only of plain literals, with its value, outermost only, and
     only where it stands as the text itself: not where code changes it when the agent runs (a
     method called on it, a ``%``, a call's positional argument, a ``+`` with something else).
+    When ``allow_dynamic_concat`` is true, standalone prompt expressions mixing static string
+    literals with dynamic calls/references (e.g. ``_load_skill(...)``) are rendered cleanly.
     Nothing here recurses: a file may hold a chain of ``+`` deeper than Python's call stack."""
     found: list[tuple[ast.expr, str]] = []
     total_resolved_bytes = 0
@@ -576,6 +590,21 @@ def _plain_strings(
             val, resolved_from_binding, hit_cap = _literal_value_with_flag(
                 operand, active_bindings, shadowed, max_bytes=remaining
             )
+            if (
+                val is None
+                and not hit_cap
+                and len(operands) > 1
+                and active_bindings
+                and isinstance(operand, ast.Name)
+                and operand.id not in shadowed
+            ):
+                binding = active_bindings.get(operand.id)
+                if binding is not None and binding.value is not None:
+                    if utf8_size(binding.value) > remaining:
+                        hit_cap = True
+                    else:
+                        val = binding.value
+                        resolved_from_binding = True
             if hit_cap:
                 cap_reached = True
                 all_plain = False
@@ -601,6 +630,51 @@ def _plain_strings(
                     total_resolved_bytes += chain_bytes
                 found.append((node, joined))
             continue
+        if (
+            allow_dynamic_concat
+            and stands_alone
+            and not cap_reached
+            and (
+                len(operands) > 1
+                or isinstance(node, (ast.JoinedStr, ast.Call))
+            )
+        ):
+            dyn_used_binding = False
+            dyn_binding_bytes = 0
+            dyn_hit_cap = False
+
+            def _resolve_name(name: str) -> str | None:
+                nonlocal dyn_used_binding, dyn_binding_bytes, dyn_hit_cap
+                if not active_bindings or name in shadowed or dyn_hit_cap:
+                    return None
+                binding = active_bindings.get(name)
+                if binding is None or binding.value is None:
+                    return None
+                size = utf8_size(binding.value)
+                remaining_budget = min(
+                    _MAX_RESOLVED_STRING_BYTES - dyn_binding_bytes,
+                    _MAX_TOTAL_RESOLVED_BYTES - total_resolved_bytes - dyn_binding_bytes,
+                )
+                if size > remaining_budget:
+                    dyn_hit_cap = True
+                    return None
+                dyn_used_binding = True
+                dyn_binding_bytes += size
+                return binding.value
+
+            rendered = _render_prompt_expr(node, resolver=_resolve_name)
+            if dyn_hit_cap:
+                cap_reached = True
+            elif rendered is not None:
+                rendered_bytes = utf8_size(rendered)
+                if (
+                    rendered_bytes <= _MAX_RESOLVED_STRING_BYTES
+                    and total_resolved_bytes + rendered_bytes <= _MAX_TOTAL_RESOLVED_BYTES
+                ):
+                    if dyn_used_binding:
+                        total_resolved_bytes += rendered_bytes
+                    found.append((node, rendered))
+                    continue
         if len(operands) > 1:
             # Joined with something else: its pieces are parts of a text only known at run time.
             waiting.extend(

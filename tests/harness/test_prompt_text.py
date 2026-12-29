@@ -1489,3 +1489,218 @@ def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
         "Use the ENG team unless told otherwise.",
         "Escalate to {TEAM_SLUG}.",
     ]
+
+
+# ---------------------------------------------------------------------------
+# TH-16852: Worker prompt_from static + mixed concatenation extraction
+# ---------------------------------------------------------------------------
+
+
+def test_copy_prompt_extracts_clean_text_for_worker_prompt_from(tmp_path) -> None:
+    source = (
+        'TEAM_NAME = "Billing & Revenue Operations"\n'
+        'LIMIT_DAYS = "90"\n'
+        'STATIC_WORKER = f"You serve {TEAM_NAME}."\n'
+        'PLUS_CONST_WORKER = TEAM_NAME + " specialist."\n'
+        'MIXED_WORKER = (\n'
+        '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+        '    + _load_skill("refund-policy")\n'
+        '    + f"\\nAlways check account status and {LIMIT_DAYS}-day credit limits before issuing credits."\n'
+        ')\n'
+    )
+    (tmp_path / "workers.py").write_text(source, encoding="utf-8", newline="")
+    contract = AgentContract(
+        agent="ops",
+        workers=[
+            DeclaredWorker(
+                id="static_fstring",
+                prompt_from=[PromptSource(path="workers.py", start_line=3, end_line=3)],
+            ),
+            DeclaredWorker(
+                id="plus_const",
+                prompt_from=[PromptSource(path="workers.py", start_line=4, end_line=4)],
+            ),
+            DeclaredWorker(
+                id="billing_full",
+                prompt_from=[PromptSource(path="workers.py", start_line=5, end_line=9)],
+            ),
+            DeclaredWorker(
+                id="billing_tight",
+                prompt_from=[PromptSource(path="workers.py", start_line=6, end_line=8)],
+            ),
+        ],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert contract.workers[0].instructions == "You serve Billing & Revenue Operations."
+    assert contract.workers[1].instructions == "Billing & Revenue Operations specialist."
+    expected_mixed = (
+        "You are a senior Billing & Revenue Operations specialist.\n"
+        "[Skill: refund-policy]\n"
+        "Always check account status and 90-day credit limits before issuing credits."
+    )
+    assert contract.workers[2].instructions == expected_mixed
+    assert contract.workers[3].instructions == expected_mixed
+
+
+def test_copy_prompt_resolves_static_module_constant_in_plus_chain(tmp_path) -> None:
+    source = (
+        'BASE = "You are a billing specialist.\\n"\n'
+        'PROMPT = BASE + "Always verify account status."\n'
+    )
+    assert copied(tmp_path, source, 2, 2)[1] == [
+        "You are a billing specialist.\nAlways verify account status."
+    ]
+
+
+def test_plain_strings_dynamic_concat_mode_and_control_char_rejection() -> None:
+    source = (
+        'BILLING_PROMPT = (\n'
+        '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+        '    + _load_skill("refund-policy")\n'
+        '    + "\\nAlways check account status and 90-day credit limits before issuing credits."\n'
+        ')\n'
+        'BAD = "Hi\\x00" + _load_skill("refund-policy")\n'
+    )
+    lines = source.split("\n")
+    tree = prompt_text_mod.python_tree(lines)
+    assert tree is not None
+
+    # Default strict mode keeps dynamic call concatenation as None.
+    strict = prompt_text_mod.plain_strings(tree)
+    assert prompt_text_mod.prompt_text(lines, 1, 5, strict) is None
+
+    # Dynamic concat mode renders the full expression and tight inner lines cleanly.
+    dynamic = prompt_text_mod.plain_strings(tree, allow_dynamic_concat=True)
+    expected = (
+        "You are a senior Billing & Revenue Operations specialist.\n"
+        "[Skill: refund-policy]\n"
+        "Always check account status and 90-day credit limits before issuing credits."
+    )
+    assert prompt_text_mod.prompt_text(lines, 1, 5, dynamic) == expected
+    assert prompt_text_mod.prompt_text(lines, 2, 4, dynamic) == expected
+    # Partial slice inside the + chain must still stay None.
+    assert prompt_text_mod.prompt_text(lines, 2, 2, dynamic) is None
+    # Control characters are still rejected in dynamic mode.
+    assert prompt_text_mod.prompt_text(lines, 6, 6, dynamic) is None
+
+
+def test_worker_prompt_masked_beside_secret_name_is_never_saved_as_bare_text(
+    tmp_path,
+) -> None:
+    secret = "blue-hunter-42"
+    (tmp_path / "door.py").write_text(
+        f'DOOR_PASSWORD = "{secret}"\n', encoding="utf-8", newline=""
+    )
+    contract = AgentContract(
+        agent="a",
+        workers=[
+            DeclaredWorker(
+                id="door",
+                prompt_from=[PromptSource(path="door.py", start_line=1, end_line=1)],
+            )
+        ],
+    )
+    assert _copy_prompt(contract, tmp_path, as_text=[]) == []
+    assert contract.workers[0].instructions == f'DOOR_PASSWORD = "{secret}"'
+
+
+def test_submit_contract_end_to_end_langgraph_supervisor_and_worker_skill_prompt(
+    tmp_path,
+) -> None:
+    """End-to-end TH-16851 + TH-16852: submit_contract -> saved contract.json ->
+    build_authored_agent preserves the 4-node supervisor graph and clean worker prompt."""
+    (tmp_path / "graph.py").write_text(
+        'BILLING_PROMPT = (\n'
+        '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+        '    + _load_skill("refund-policy")\n'
+        '    + "\\nAlways check account status and 90-day credit limits before issuing credits."\n'
+        ')\n'
+        'INCIDENT_PROMPT = "Handle P1 production incidents."\n'
+        'COMPLIANCE_PROMPT = "Review responses for regulatory compliance."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    result = asyncio.run(
+        submit.handler(
+            {
+                "agent": "enterprise_ops",
+                "modality": "chat",
+                "real_use_cases": ["issue billing credit", "triage outage"],
+                "hard_constraints": ["Always check 90-day credit limits."],
+                "tools": [
+                    {"name": "issue_credit", "args": ["account_id", "amount"]},
+                    {"name": "page_oncall", "args": ["service"]},
+                    {"name": "log_audit", "args": ["summary"]},
+                ],
+                "system_prompt_excerpt": (
+                    "You are a senior Billing & Revenue Operations specialist."
+                ),
+                "system_prompt_from": [
+                    {"path": "graph.py", "start_line": 1, "end_line": 5},
+                    {"path": "graph.py", "start_line": 6, "end_line": 6},
+                    {"path": "graph.py", "start_line": 7, "end_line": 7},
+                ],
+                "workers": [
+                    {
+                        "id": "supervisor",
+                        "name": "supervisor",
+                        "tools": [],
+                        "transitions": ["billing", "incident"],
+                    },
+                    {
+                        "id": "billing",
+                        "name": "billing",
+                        "tools": ["issue_credit"],
+                        "prompt_from": [
+                            {"path": "graph.py", "start_line": 1, "end_line": 5}
+                        ],
+                        "transitions": ["compliance"],
+                    },
+                    {
+                        "id": "incident",
+                        "name": "incident",
+                        "tools": ["page_oncall"],
+                        "prompt_from": [
+                            {"path": "graph.py", "start_line": 6, "end_line": 6}
+                        ],
+                        "transitions": ["compliance"],
+                    },
+                    {
+                        "id": "compliance",
+                        "name": "compliance",
+                        "tools": ["log_audit"],
+                        "prompt_from": [
+                            {"path": "graph.py", "start_line": 7, "end_line": 7}
+                        ],
+                    },
+                ],
+            }
+        )
+    )
+    assert not result.get("is_error"), result
+    saved = json.loads((destination / "contract.json").read_text(encoding="utf-8"))
+    expected_billing = (
+        "You are a senior Billing & Revenue Operations specialist.\n"
+        "[Skill: refund-policy]\n"
+        "Always check account status and 90-day credit limits before issuing credits."
+    )
+    billing_saved = next(w for w in saved["workers"] if w["id"] == "billing")
+    assert billing_saved["instructions"] == expected_billing
+
+    agent = build_authored_agent(saved)
+    assert agent["gaps"] == []
+    assert [u["id"] for u in agent["behaviour"]] == [
+        "supervisor",
+        "billing",
+        "incident",
+        "compliance",
+    ]
+    assert agent["behaviour"][0]["transitions"] == ["billing", "incident"]
+    assert agent["behaviour"][1]["instructions"] == expected_billing
+    assert agent["behaviour"][1]["transitions"] == ["compliance"]
+    assert agent["behaviour"][2]["instructions"] == "Handle P1 production incidents."
+    assert agent["behaviour"][3]["instructions"] == "Review responses for regulatory compliance."

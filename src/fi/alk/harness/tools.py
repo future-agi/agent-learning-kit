@@ -1503,6 +1503,7 @@ class _PromptReader:
     # Each Python file's AST, plain strings, and static bindings, walked once for all parts.
     trees_of: dict[Path, Any] = field(default_factory=dict)
     strings_of: dict[Path, Any] = field(default_factory=dict)
+    dynamic_strings_of: dict[Path, Any] = field(default_factory=dict)
     bindings_of: dict[Path, dict[str, Any]] = field(default_factory=dict)
     read_bytes: int = 0
     copied_bytes: int = 0
@@ -1513,6 +1514,8 @@ class _PromptReader:
         sources: list[Any],
         field_prefix: str,
         texts: list[str | None] | None = None,
+        *,
+        allow_dynamic_concat: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Each part's lines as written. When ``texts`` is given, each part's text is put in it
         too (see ``prompt_text``), or None for a part kept as written."""
@@ -1578,7 +1581,13 @@ class _PromptReader:
                 break
             parts.append(excerpt)
             if texts is not None:
-                resolved_text = self._text(path, lines, where, excerpt)
+                resolved_text = self._text(
+                    path,
+                    lines,
+                    where,
+                    excerpt,
+                    allow_dynamic_concat=allow_dynamic_concat,
+                )
                 if resolved_text is not None:
                     resolved_size = utf8_size(resolved_text)
                     if self.resolved_bytes + resolved_size > _LARGEST_PROMPT_FILE:
@@ -1589,7 +1598,13 @@ class _PromptReader:
         return parts, problems
 
     def _text(
-        self, path: Path, lines: list[str], where: Any, excerpt: str
+        self,
+        path: Path,
+        lines: list[str],
+        where: Any,
+        excerpt: str,
+        *,
+        allow_dynamic_concat: bool = False,
     ) -> str | None:
         """The part's text, or None to keep it as written."""
         from .prompt_text import module_bindings, plain_strings, prompt_text, python_tree
@@ -1611,11 +1626,26 @@ class _PromptReader:
             strings = self.strings_of[path]
             if strings is None:
                 return None
-            return prompt_text(lines, where.start_line, where.end_line, strings)
+            extracted = prompt_text(lines, where.start_line, where.end_line, strings)
+            if extracted is not None or not allow_dynamic_concat:
+                return extracted
+            tree = self.trees_of.get(path)
+            if tree is None:
+                return None
+            if path not in self.dynamic_strings_of:
+                self.dynamic_strings_of[path] = plain_strings(
+                    tree,
+                    bindings=self.bindings_of.get(path) or {},
+                    allow_dynamic_concat=True,
+                )
+            return prompt_text(
+                lines, where.start_line, where.end_line, self.dynamic_strings_of[path]
+            )
         except Exception as error:  # noqa: BLE001 - text is a nicety; the lines as written stand
             # Whatever reading the text fails on, the lines as written are saved, as before.
             self.trees_of[path] = None
             self.strings_of[path] = None
+            self.dynamic_strings_of[path] = None
             self.bindings_of[path] = {}
             _LOG.warning("prompt copy: kept as written (%s)", type(error).__name__)
             return None
@@ -1839,12 +1869,24 @@ def _copy_prompt(
     for w_index, worker in enumerate(contract.workers):
         if not worker.prompt_from:
             continue
+        w_texts: list[str | None] | None = None if as_text is None else []
         w_parts, w_problems = reader.copy(
-            worker.prompt_from, f"workers[{w_index}].prompt_from"
+            worker.prompt_from,
+            f"workers[{w_index}].prompt_from",
+            texts=w_texts,
+            allow_dynamic_concat=True,
         )
         problems.extend(w_problems)
         if w_parts and not w_problems:
             worker.instructions = "\n\n".join(w_parts)
+            if (
+                w_texts
+                and all(text is not None for text in w_texts)
+                and _redact(list(w_parts)) == list(w_parts)
+            ):
+                w_plain = [text for text in w_texts if text is not None]
+                if _redact(list(w_plain)) == list(w_plain):
+                    worker.instructions = "\n\n".join(w_plain)
             copied_sources.extend(worker.prompt_from)
 
     if copied_sources and not problems and contract.hard_constraints:
@@ -2492,15 +2534,19 @@ def contract_tools(
                         },
                         "required": ["id"],
                     },
-                    "description": "Agents this one hands work to, if any: an id no other worker has, the name the app "
-                    "gives the agent (its spans carry it), the names of the tools above that it holds, "
-                    "separate when its tools run through code of their own, with address_env naming the "
-                    "environment variable that code reads for its tools' base address, allowed_tools when it "
-                    "may use fewer tools than its code holds, process naming the environment process that runs "
-                    "it alone when the app serves it as its own service, prompt_from (file and line range where "
-                    "its prompt is written) or instructions (if built dynamically), parent (the parent worker id "
-                    "for nested sub-agents; omit for direct children of the coordinator), and transitions (ids of "
-                    "downstream workers it delegates or hands off to). Leave out for an agent that hands no work on.",
+                    "description": "Agents or graph nodes this app orchestrates or hands work to, if any: an id no "
+                    "other worker has, the name the app gives the node or agent (its spans carry it), the names of the "
+                    "tools above that it holds, separate when its tools run through code of their own, with "
+                    "address_env naming the environment variable that code reads for its tools' base address, "
+                    "allowed_tools when it may use fewer tools than its code holds, process naming the environment "
+                    "process that runs it alone when the app serves it as its own service, prompt_from (file and line "
+                    "range where its prompt is written) or instructions (if built dynamically), parent (the parent "
+                    "worker id for nested sub-agents; omit for direct children of the coordinator), and transitions "
+                    "(ids of downstream workers or graph nodes it delegates, routes, or hands off to). In multi-node "
+                    "graphs (such as LangGraph), include deterministic Python router or supervisor entry nodes (for "
+                    "example a supervisor node routing START -> supervisor -> {billing, incident}) in workers even "
+                    "when they have no LLM, prompt, or tools, with empty tools/instructions and transitions naming "
+                    "their downstream nodes. Leave out for a single agent that hands no work on.",
                 },
                 "data_schema": {
                     "type": "object",

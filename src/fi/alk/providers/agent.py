@@ -254,56 +254,379 @@ _OPEN_TRIPLE_ASSIGN = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(?:\s*:\s*[^=\n]+)?\s*=\s*"
     r"(?:[rRbBuUfF]{0,2})(\"\"\"|''')(?:\\\r?\n|\r?\n)?"
 )
+_ASSIGN_PREFIX = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\s*:\s*[^=\n]+)?\s*=(?!=)\s*"
+)
 _YAML_BLOCK = re.compile(r"^[A-Za-z_][\w.-]*[ \t]*:[ \t]*([|>])[+-]?[ \t]*\r?\n")
 _YAML_QUOTED = re.compile(r"^[A-Za-z_][\w.-]*[ \t]*:[ \t]*([\"'])(.*)\1[ \t]*$", re.S)
 _STRIP_METHODS = frozenset({"strip", "lstrip", "rstrip"})
 _DEDENT_CALLS = frozenset({"dedent", "cleandoc"})
+_SKILL_LOADER_RE = re.compile(r"(?:^|_)load_skills?$", re.IGNORECASE)
+_MAX_EVAL_DEPTH = 64
 _LARGEST_PARSED_PROMPT = 256 * 1024
 _UNPARSEABLE = (SyntaxError, ValueError, MemoryError, RecursionError)
 
 
-def _string_literal_value(node: ast.AST | None) -> str | None:
-    if isinstance(node, ast.Tuple) and len(node.elts) == 1:
-        node = node.elts[0]
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.JoinedStr):
-        parts: list[str] = []
-        for part in node.values:
-            if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                parts.append(part.value)
-            elif isinstance(part, ast.FormattedValue):
-                parts.append("{" + ast.unparse(part.value) + "}")
-        return "".join(parts)
+def _flatten_add(node: ast.AST) -> list[ast.AST]:
+    """Iteratively flatten a chain or tree of ``+`` operations in left-to-right order."""
+    operands: list[ast.AST] = []
+    waiting: list[ast.AST] = [node]
+    while waiting:
+        one = waiting.pop()
+        while isinstance(one, ast.Tuple) and len(one.elts) == 1:
+            one = one.elts[0]
+        if isinstance(one, ast.BinOp) and isinstance(one.op, ast.Add):
+            waiting.extend((one.right, one.left))
+        else:
+            operands.append(one)
+    return operands
+
+
+def _dotted_name(node: ast.AST) -> list[str] | None:
+    """Return dotted identifier/subscript segments for a simple reference chain."""
+    parts: list[str] = []
+    cur: ast.AST = node
+    for _ in range(_MAX_EVAL_DEPTH):
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+            return list(reversed(parts))
+        if isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+            continue
+        if isinstance(cur, ast.Subscript):
+            if isinstance(cur.slice, ast.Constant) and isinstance(cur.slice.value, str):
+                parts.append(cur.slice.value)
+            cur = cur.value
+            continue
+        return None
     return None
 
 
-def _string_value(node: ast.AST | None) -> str | None:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        operands: list[ast.AST] = []
-        while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            operands.append(node.right)
-            node = node.left
-        operands.append(node)
-        pieces = [_string_value(operand) for operand in reversed(operands)]
-        if any(piece is None for piece in pieces):
+def _static_str_arg(
+    node: ast.AST,
+    resolver: Any = None,
+) -> str | None:
+    """Evaluate a pure static string argument (literal, resolved constant, or ``+`` of them)."""
+    operands = _flatten_add(node)
+    pieces: list[str] = []
+    for operand in operands:
+        if isinstance(operand, ast.Constant) and isinstance(operand.value, str):
+            pieces.append(operand.value)
+        elif isinstance(operand, ast.Name) and resolver is not None:
+            resolved = resolver(operand.id)
+            if resolved is None:
+                return None
+            pieces.append(resolved)
+        else:
             return None
-        return "".join(piece for piece in pieces if piece is not None)
-    if isinstance(node, ast.Call) and not node.keywords:
-        func = node.func
-        if (
-            isinstance(func, ast.Attribute)
-            and func.attr in _STRIP_METHODS
-            and not node.args
-        ):
-            inner = _string_value(func.value)
-            return None if inner is None else getattr(inner, func.attr)()
-        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-        if name in _DEDENT_CALLS and len(node.args) == 1:
-            inner = _string_value(node.args[0])
-            return None if inner is None else textwrap.dedent(inner)
+    return "".join(pieces)
+
+
+def _format_dynamic_piece(
+    node: ast.AST,
+    resolver: Any = None,
+) -> tuple[str, bool] | None:
+    """Format a dynamic call or reference operand inside a prompt concatenation.
+
+    Returns ``(placeholder_text, is_skill_loader)`` or ``None`` for unsupported nodes.
+    """
+    if isinstance(node, ast.Call):
+        callee_path = _dotted_name(node.func)
+        if callee_path:
+            leaf = callee_path[-1]
+            label = ".".join(callee_path)
+        else:
+            if isinstance(node.func, ast.Attribute):
+                leaf = node.func.attr
+            elif isinstance(node.func, ast.Name):
+                leaf = node.func.id
+            else:
+                leaf = ""
+            try:
+                label = ast.unparse(node.func)
+            except _UNPARSEABLE:
+                label = leaf or "call"
+        string_args: list[str] = []
+        for arg in node.args:
+            val = _static_str_arg(arg, resolver)
+            if val is not None and val.strip():
+                string_args.append(val.strip())
+        for kw in node.keywords:
+            val = _static_str_arg(kw.value, resolver)
+            if val is not None and val.strip():
+                string_args.append(val.strip())
+        is_skill_loader = bool(leaf and _SKILL_LOADER_RE.search(leaf))
+        if is_skill_loader:
+            if string_args:
+                return f"[Skill: {', '.join(string_args)}]", True
+            if len(node.args) == 1:
+                arg_path = _dotted_name(node.args[0])
+                if arg_path:
+                    arg_label = ".".join(arg_path)
+                else:
+                    try:
+                        arg_label = ast.unparse(node.args[0])
+                    except _UNPARSEABLE:
+                        arg_label = "skill"
+                return f"[Skill: {arg_label}]", True
+            return f"[Dynamic: {label}]", True
+        if string_args:
+            return f"[Dynamic: {label}({', '.join(string_args)})]", False
+        return f"[Dynamic: {label}]", False
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        path = _dotted_name(node)
+        if path:
+            label = ".".join(path)
+        else:
+            try:
+                label = ast.unparse(node)
+            except _UNPARSEABLE:
+                return None
+        return f"[Dynamic: {label}]", False
+    return None
+
+
+def _join_prompt_pieces(pieces: Sequence[tuple[str, bool]]) -> str:
+    """Join ``(text, is_dynamic)`` prompt pieces, inserting one space only when a dynamic
+    placeholder directly abuts non-whitespace text."""
+    out: list[str] = []
+    prev_text = ""
+    prev_dynamic = False
+    for text, is_dynamic in pieces:
+        if not text:
+            continue
+        if out:
+            needs_gap = (prev_dynamic and not text[0].isspace()) or (
+                is_dynamic and not prev_text[-1].isspace()
+            )
+            if needs_gap:
+                out.append(" ")
+        out.append(text)
+        prev_text = text
+        prev_dynamic = is_dynamic
+    return "".join(out)
+
+
+def _is_string_transform_call(node: ast.Call) -> bool:
+    if node.keywords:
+        return False
+    func = node.func
+    if (
+        isinstance(func, ast.Attribute)
+        and func.attr in _STRIP_METHODS
+        and not node.args
+    ):
+        return True
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    if name in _DEDENT_CALLS and len(node.args) == 1:
+        return True
+    if (
+        isinstance(func, ast.Attribute)
+        and func.attr == "join"
+        and isinstance(func.value, ast.Constant)
+        and isinstance(func.value.value, str)
+        and len(node.args) == 1
+        and isinstance(node.args[0], (ast.List, ast.Tuple))
+    ):
+        return True
+    return False
+
+
+def _eval_prompt_expr(
+    node: ast.AST | None,
+    *,
+    resolver: Any = None,
+    depth: int = 0,
+    allow_dynamic: bool = False,
+) -> tuple[list[tuple[str, bool]], bool, bool] | None:
+    """Evaluate a Python prompt expression AST into ``(pieces, has_literal, has_skill_loader)``.
+
+    Flattens ``+`` chains iteratively so arbitrarily long concatenations never hit Python's
+    recursion limit. Returns ``None`` for non-string or unsupported expressions.
+    """
+    if node is None or depth > _MAX_EVAL_DEPTH:
         return None
-    return _string_literal_value(node)
+    while isinstance(node, ast.Tuple) and len(node.elts) == 1:
+        node = node.elts[0]
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return ([(node.value, False)], True, False)
+        return None
+    if isinstance(node, ast.JoinedStr):
+        pieces: list[tuple[str, bool]] = []
+        has_skill_loader = False
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                pieces.append((part.value, False))
+            elif isinstance(part, ast.FormattedValue):
+                if (
+                    resolver is not None
+                    and part.conversion == -1
+                    and part.format_spec is None
+                    and isinstance(part.value, ast.Name)
+                ):
+                    resolved = resolver(part.value.id)
+                    if resolved is not None:
+                        pieces.append((resolved, False))
+                        continue
+                if (
+                    part.conversion == -1
+                    and part.format_spec is None
+                    and isinstance(part.value, ast.Call)
+                ):
+                    dyn = _format_dynamic_piece(part.value, resolver)
+                    if dyn is not None and dyn[1]:
+                        pieces.append((dyn[0], True))
+                        has_skill_loader = True
+                        continue
+                try:
+                    formatted = "{" + ast.unparse(part.value) + "}"
+                except _UNPARSEABLE:
+                    return None
+                pieces.append((formatted, False))
+        return (pieces, True, has_skill_loader)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        operands = _flatten_add(node)
+        pieces = []
+        has_literal = False
+        has_skill_loader = False
+        for operand in operands:
+            if isinstance(operand, (ast.Constant, ast.JoinedStr)) or (
+                isinstance(operand, ast.Call) and _is_string_transform_call(operand)
+            ):
+                sub = _eval_prompt_expr(
+                    operand, resolver=resolver, depth=depth + 1, allow_dynamic=True
+                )
+                if sub is None:
+                    return None
+                sub_pieces, sub_lit, sub_skill = sub
+                pieces.extend(sub_pieces)
+                has_literal = has_literal or sub_lit
+                has_skill_loader = has_skill_loader or sub_skill
+            elif isinstance(operand, ast.Name) and resolver is not None:
+                resolved = resolver(operand.id)
+                if resolved is not None:
+                    pieces.append((resolved, False))
+                    has_literal = True
+                else:
+                    dyn = _format_dynamic_piece(operand, resolver)
+                    if dyn is None:
+                        return None
+                    pieces.append((dyn[0], True))
+            else:
+                dyn = _format_dynamic_piece(operand, resolver)
+                if dyn is None:
+                    return None
+                pieces.append((dyn[0], True))
+                has_skill_loader = has_skill_loader or dyn[1]
+        if not has_literal and not has_skill_loader and not allow_dynamic:
+            return None
+        return (pieces, has_literal, has_skill_loader)
+    if isinstance(node, ast.Call):
+        if not node.keywords:
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr in _STRIP_METHODS
+                and not node.args
+            ):
+                sub = _eval_prompt_expr(
+                    func.value,
+                    resolver=resolver,
+                    depth=depth + 1,
+                    allow_dynamic=allow_dynamic,
+                )
+                if sub is None:
+                    return None
+                single_dynamic = len(sub[0]) == 1 and sub[0][0][1]
+                joined = getattr(_join_prompt_pieces(sub[0]), func.attr)()
+                return ([(joined, single_dynamic)], sub[1], sub[2])
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name in _DEDENT_CALLS and len(node.args) == 1:
+                sub = _eval_prompt_expr(
+                    node.args[0],
+                    resolver=resolver,
+                    depth=depth + 1,
+                    allow_dynamic=allow_dynamic,
+                )
+                if sub is None:
+                    return None
+                single_dynamic = len(sub[0]) == 1 and sub[0][0][1]
+                joined = textwrap.dedent(_join_prompt_pieces(sub[0]))
+                return ([(joined, single_dynamic)], sub[1], sub[2])
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "join"
+                and isinstance(func.value, ast.Constant)
+                and isinstance(func.value.value, str)
+                and len(node.args) == 1
+                and isinstance(node.args[0], (ast.List, ast.Tuple))
+                and node.args[0].elts
+            ):
+                sep = func.value.value
+                pieces = []
+                has_literal = False
+                has_skill_loader = False
+                for idx, elt in enumerate(node.args[0].elts):
+                    if idx > 0 and sep:
+                        pieces.append((sep, False))
+                    while isinstance(elt, ast.Tuple) and len(elt.elts) == 1:
+                        elt = elt.elts[0]
+                    if isinstance(elt, (ast.Constant, ast.JoinedStr, ast.BinOp)) or (
+                        isinstance(elt, ast.Call) and _is_string_transform_call(elt)
+                    ):
+                        sub = _eval_prompt_expr(
+                            elt, resolver=resolver, depth=depth + 1, allow_dynamic=True
+                        )
+                        if sub is None:
+                            return None
+                        sub_pieces, sub_lit, sub_skill = sub
+                        pieces.extend(sub_pieces)
+                        has_literal = has_literal or sub_lit
+                        has_skill_loader = has_skill_loader or sub_skill
+                    elif isinstance(elt, ast.Name) and resolver is not None:
+                        resolved = resolver(elt.id)
+                        if resolved is not None:
+                            pieces.append((resolved, False))
+                            has_literal = True
+                        else:
+                            dyn = _format_dynamic_piece(elt, resolver)
+                            if dyn is None:
+                                return None
+                            pieces.append((dyn[0], True))
+                    else:
+                        dyn = _format_dynamic_piece(elt, resolver)
+                        if dyn is None:
+                            return None
+                        pieces.append((dyn[0], True))
+                        has_skill_loader = has_skill_loader or dyn[1]
+                if not has_literal and not has_skill_loader and not allow_dynamic:
+                    return None
+                return (pieces, has_literal, has_skill_loader)
+        dyn = _format_dynamic_piece(node, resolver)
+        if dyn is not None and (dyn[1] or allow_dynamic):
+            return ([(dyn[0], True)], False, dyn[1])
+        return None
+    if isinstance(node, ast.Name) and resolver is not None:
+        resolved = resolver(node.id)
+        if resolved is not None:
+            return ([(resolved, False)], True, False)
+    if allow_dynamic:
+        dyn = _format_dynamic_piece(node, resolver)
+        if dyn is not None:
+            return ([(dyn[0], True)], False, dyn[1])
+    return None
+
+
+def _string_value(node: ast.AST | None, *, resolver: Any = None) -> str | None:
+    evaluated = _eval_prompt_expr(node, resolver=resolver)
+    if evaluated is None:
+        return None
+    pieces, has_literal, has_skill_loader = evaluated
+    if not has_literal and not has_skill_loader:
+        return None
+    return _join_prompt_pieces(pieces)
 
 
 def _yaml_scalar(text: str) -> str | None:
@@ -337,6 +660,49 @@ def _prompt_text(raw: Any, is_text: bool) -> str | None:
     return _clean_prompt_text(raw)
 
 
+def _extract_stmt_value(tree: ast.Module) -> ast.AST | None:
+    if len(tree.body) != 1:
+        return None
+    stmt = tree.body[0]
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        return stmt.value
+    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        return stmt.value
+    if isinstance(stmt, ast.Expr):
+        return stmt.value
+    return None
+
+
+def _parse_multiline_prompt_expr(stripped: str) -> ast.AST | None:
+    """Parse multiline unparenthesized Python string concatenation snippets (for example lines
+    copied from inside ``(...)`` without their enclosing parentheses), while refusing leading
+    ``+`` bullet lines and blank-line-separated quoted prose paragraphs."""
+    if "\n" not in stripped:
+        return None
+    assign = _ASSIGN_PREFIX.match(stripped)
+    candidate = stripped[assign.end() :].strip() if assign is not None else stripped
+    if not candidate or candidate.startswith("+"):
+        return None
+    try:
+        wrapped = ast.parse(f"(\n{candidate}\n)")
+    except _UNPARSEABLE:
+        return None
+    if len(wrapped.body) != 1 or not isinstance(wrapped.body[0], ast.Expr):
+        return None
+    expr = wrapped.body[0].value
+    inner: ast.AST = expr
+    while isinstance(inner, ast.Tuple) and len(inner.elts) == 1:
+        inner = inner.elts[0]
+    if (
+        assign is None
+        and isinstance(inner, ast.Constant)
+        and isinstance(inner.value, str)
+        and re.search(r"\n[ \t]*\n", candidate)
+    ):
+        return None
+    return expr
+
+
 def _clean_prompt_text(raw: Any) -> str | None:
     """Strip Python string-assignment wrapper syntax (e.g. ``SYSTEM_PROMPT = \"\"\"...\"\"\"``)
     or a YAML ``key: value`` wrapper when copied directly from source lines, leaving plain
@@ -351,24 +717,23 @@ def _clean_prompt_text(raw: Any) -> str | None:
         return from_yaml
     if len(stripped) > _LARGEST_PARSED_PROMPT:
         return raw
+    value: ast.AST | None = None
     try:
         tree = ast.parse(stripped)
     except _UNPARSEABLE:
-        match = _OPEN_TRIPLE_ASSIGN.match(stripped)
-        if match is not None and match.group(1) not in stripped[match.end() :]:
-            cleaned = textwrap.dedent(stripped[match.end() :]).strip()
-            return cleaned or None
+        value = _parse_multiline_prompt_expr(stripped)
+        if value is None:
+            match = _OPEN_TRIPLE_ASSIGN.match(stripped)
+            if match is not None and match.group(1) not in stripped[match.end() :]:
+                cleaned = textwrap.dedent(stripped[match.end() :]).strip()
+                return cleaned or None
+            return raw
+    else:
+        value = _extract_stmt_value(tree)
+        if value is None:
+            value = _parse_multiline_prompt_expr(stripped)
+    if value is None:
         return raw
-    if len(tree.body) != 1:
-        return raw
-    stmt = tree.body[0]
-    value: ast.AST | None = None
-    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-        value = stmt.value
-    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-        value = stmt.value
-    elif isinstance(stmt, ast.Expr):
-        value = stmt.value
     try:
         extracted = _string_value(value)
     except RecursionError:
@@ -465,6 +830,38 @@ def _text_covered_by_workers(text: str, worker_norms: Sequence[str]) -> bool:
             rem = rem.replace(wn, " ")
             matched_any = True
     return matched_any and len(re.sub(r"[^a-z0-9]+", "", rem)) < 20
+
+
+def _reachable(start: str, edges: Mapping[str, Sequence[str]]) -> set[str]:
+    visited = {start}
+    stack = [start]
+    while stack:
+        current = stack.pop()
+        for target in edges.get(current, ()):
+            if target not in visited:
+                visited.add(target)
+                stack.append(target)
+    return visited
+
+
+def _router_entry_targets(
+    top_level: Sequence[str],
+    worker_edges: Mapping[str, Sequence[str]],
+    in_degree: Mapping[str, int],
+) -> list[str]:
+    """Entry workers for a synthesized promptless/toolless root router: every top-level worker
+    with no incoming worker-to-worker edge, plus one seed per unreachable cycle component."""
+    targets: list[str] = []
+    covered: set[str] = set()
+    for uid in top_level:
+        if in_degree.get(uid, 0) == 0:
+            targets.append(uid)
+            covered.update(_reachable(uid, worker_edges))
+    for uid in top_level:
+        if uid not in covered:
+            targets.append(uid)
+            covered.update(_reachable(uid, worker_edges))
+    return targets
 
 
 def _worker_units(
@@ -566,41 +963,95 @@ def _worker_units(
     parent_of = _worker_parents(workers, id_map, name_to_id)
     children_by_parent: dict[str, list[str]] = {}
     top_level: list[str] = []
+    worker_ids: list[str] = []
     for worker in workers:
         unit_id = id_map[str(worker["id"]).strip()]
+        worker_ids.append(unit_id)
         if unit_id in parent_of:
             children_by_parent.setdefault(parent_of[unit_id], []).append(unit_id)
         else:
             top_level.append(unit_id)
 
-    transitions_to_main = any(
-        str(target or "").strip() == MAIN_UNIT_ID
-        for worker in workers
-        for target in (worker.get("transitions") or ())
-    )
-    emit_main = (
-        bool(coord_instructions or coord_tools)
-        or transitions_to_main
-        or not had_root_prompt
-    )
     agent_root_name = str(contract.get("agent") or "").strip()
     root_aliases = {MAIN_UNIT_ID}
     if agent_root_name:
         root_aliases.add(agent_root_name)
 
+    worker_edges: dict[str, list[str]] = {}
+    in_degree: dict[str, int] = {uid: 0 for uid in worker_ids}
+    transitions_to_main = False
+    for worker in workers:
+        unit_id = id_map[str(worker["id"]).strip()]
+        peer_targets: list[str] = []
+        for raw_target in worker.get("transitions") or ():
+            resolved = _resolve_unit(raw_target, id_map, name_to_id)
+            if resolved == MAIN_UNIT_ID or (
+                resolved is None and str(raw_target or "").strip() in root_aliases
+            ):
+                transitions_to_main = True
+            elif resolved and resolved != unit_id:
+                peer_targets.append(resolved)
+        combined = list(
+            dict.fromkeys([*children_by_parent.get(unit_id, ()), *peer_targets])
+        )
+        worker_edges[unit_id] = combined
+        for target in combined:
+            if target in in_degree:
+                in_degree[target] += 1
+
+    sources = [uid for uid in worker_ids if in_degree[uid] == 0]
+    if len(worker_ids) <= 1:
+        sole_spanning_source = worker_ids[0] if worker_ids else None
+        has_spanning_root = True
+    elif len(sources) == 1:
+        sole_spanning_source = (
+            sources[0]
+            if len(_reachable(sources[0], worker_edges)) == len(worker_ids)
+            else None
+        )
+        has_spanning_root = sole_spanning_source is not None
+    elif len(sources) > 1:
+        sole_spanning_source = None
+        has_spanning_root = False
+    else:
+        sole_spanning_source = None
+        has_spanning_root = any(
+            len(_reachable(uid, worker_edges)) == len(worker_ids) for uid in worker_ids
+        )
+
+    had_any_prompt = had_root_prompt or any(worker_instructions_by_id.values())
+    has_worker_edges = any(worker_edges.values())
+    emit_main = (
+        bool(coord_instructions or coord_tools)
+        or transitions_to_main
+        or not has_spanning_root
+        or not (had_any_prompt or has_worker_edges)
+    )
+
     declared = bool(parent_of)
     units: list[dict[str, Any]] = []
     if emit_main:
+        main_transitions = (
+            top_level
+            if (coord_instructions or coord_tools)
+            else _router_entry_targets(top_level, worker_edges, in_degree)
+        )
         units.append(
             {
                 "id": MAIN_UNIT_ID,
                 "shape": "flow_node",
                 "instructions": coord_instructions,
                 "tools": coord_tools,
-                "transitions": top_level,
+                "transitions": main_transitions,
             }
         )
-    for worker in workers:
+    ordered_workers = workers
+    if not emit_main and sole_spanning_source is not None and len(workers) > 1:
+        ordered_workers = [
+            *(w for w in workers if id_map[str(w["id"]).strip()] == sole_spanning_source),
+            *(w for w in workers if id_map[str(w["id"]).strip()] != sole_spanning_source),
+        ]
+    for worker in ordered_workers:
         unit_id = id_map[str(worker["id"]).strip()]
         w_instructions = worker_instructions_by_id[unit_id]
         explicit: list[str | None] = []

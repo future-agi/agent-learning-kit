@@ -1069,3 +1069,39 @@ def test_a_credential_an_older_contract_holds_in_one_part_of_the_runtime_does_no
         saved=_kept_field_contract(runtime=older),
     )
     assert not [one for one in problems if "holds a credential" in one]
+
+
+def test_promptless_toolless_deterministic_supervisor_worker_validates_cleanly() -> None:
+    """TH-16851: A deterministic router/supervisor node with empty tools and no prompt
+    is valid in AgentContract.workers when its transitions name declared downstream workers."""
+    contract = AgentContract.model_validate(
+        {
+            "agent": "ops_graph",
+            "real_use_cases": ["triage billing and incident requests"],
+            "tools": [{"name": "issue_credit", "args": ["account_id"]}],
+            "workers": [
+                {
+                    "id": "supervisor",
+                    "name": "supervisor",
+                    "tools": [],
+                    "transitions": ["billing", "incident"],
+                },
+                {
+                    "id": "billing",
+                    "name": "billing",
+                    "tools": ["issue_credit"],
+                    "transitions": ["compliance"],
+                },
+                {
+                    "id": "incident",
+                    "name": "incident",
+                    "transitions": ["compliance"],
+                },
+                {
+                    "id": "compliance",
+                    "name": "compliance",
+                },
+            ],
+        }
+    )
+    assert validate_contract(contract) == []

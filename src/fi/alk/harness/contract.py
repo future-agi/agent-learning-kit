@@ -560,7 +560,12 @@ class PromptSource(BaseModel):
 
 
 class DeclaredWorker(BaseModel):
-    """An agent the app hands work to, as its source declares it.
+    """An agent or orchestration graph node the app delegates or routes work through, as its source declares it.
+
+    Includes both LLM sub-agents/specialists and deterministic code router or supervisor nodes (for example a
+    LangGraph ``supervisor(state)`` entry node routing ``START -> supervisor -> {billing, incident}``) even when
+    the router node has no LLM, prompt, or tools — recorded with empty ``tools``/``instructions`` and its outgoing
+    ``transitions``.
 
     Declared is not observed: a run shows whether the worker actually took part, from the spans the app exports.
     ``name`` is the name the app gives the agent, because that is the name its spans carry.
@@ -583,7 +588,7 @@ class DeclaredWorker(BaseModel):
     prompt_from: list[PromptSource] = Field(default_factory=list)
     # Optional parent worker id (empty or "main" for a direct child of the coordinator).
     parent: str = ""
-    # Optional downstream worker ids this worker delegates or transfers control to.
+    # Optional downstream worker/node ids this worker delegates, routes, or transfers control to.
     transitions: list[str] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
