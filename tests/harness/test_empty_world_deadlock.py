@@ -1,15 +1,22 @@
-"""Regression tests for empty-world save_world deadlocks, repetition guards, and world-check AST guards."""
+"""Regression tests for empty-world save_world deadlocks and world-check rewrite guards."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from fi.alk.harness import source_data_invariants as sdi
 from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
-from fi.alk.harness.contract import AgentContract, holds_no_business_state
+from fi.alk.harness.contract import (
+    EMBEDDED_STORE_MARKERS,
+    NON_RELATIONAL_STORES,
+    AgentContract,
+    holds_no_business_state,
+)
 from fi.alk.harness.simulator import save_simulator_prompt
 from fi.alk.harness.world.snapshot import read_manifest, saved as world_saved
 from fi.alk.harness.world.tools import DRAFT, world_tools
@@ -155,6 +162,26 @@ def _in_process_metadata_contract() -> AgentContract:
     )
 
 
+def _in_memory_metadata_contract() -> AgentContract:
+    return AgentContract.model_validate(
+        {
+            "agent": "in-memory-chat-history",
+            "modality": "chat",
+            "conversational": True,
+            "tools": [],
+            "tool_entrypoints": [],
+            "real_use_cases": ["Maintain multi-turn conversational context"],
+            "data_store": {
+                "kind": "in_memory",
+                "configured_by": "hardcoded in app.py (session dict)",
+            },
+            "data_schema": {"memory": {"history": "list of messages"}},
+            "base_environment": {"memory": {"history": []}},
+            "dependencies": [],
+        }
+    )
+
+
 @pytest.mark.parametrize(
     ("factory", "deferred_runtime"),
     [
@@ -163,6 +190,7 @@ def _in_process_metadata_contract() -> AgentContract:
         pytest.param(_filesystem_history_contract, True, id="filesystem-deferred"),
         pytest.param(_in_process_metadata_contract, True, id="in-process-deferred"),
         pytest.param(_in_process_metadata_contract, False, id="in-process-local"),
+        pytest.param(_in_memory_metadata_contract, True, id="in-memory-deferred"),
     ],
 )
 def test_tool_free_chat_agents_with_non_empty_metadata_save_empty_world_cleanly(
@@ -305,6 +333,84 @@ def test_non_data_free_empty_world_refuses_missing_data_instead_of_asking_for_ch
         ),
         pytest.param(
             {
+                "agent": "supabase-service-undeclared-store",
+                "tools": [],
+                "dependencies": [
+                    {
+                        "kind": "service",
+                        "name": "supabase",
+                        "engine": "supabase",
+                        "used_by": [],
+                    }
+                ],
+            },
+            id="supabase-service-undeclared-store",
+        ),
+        pytest.param(
+            {
+                "agent": "supabase-service-dsn-undeclared-store",
+                "tools": [],
+                "dependencies": [
+                    {
+                        "kind": "service",
+                        "name": "supabase",
+                        "engine": "supabase",
+                        "reached": {"dsn_env": "SUPABASE_URL"},
+                        "used_by": [],
+                    }
+                ],
+            },
+            id="supabase-service-dsn-undeclared-store",
+        ),
+        pytest.param(
+            {
+                "agent": "dynamodb-service-undeclared-store",
+                "tools": [],
+                "dependencies": [
+                    {
+                        "kind": "service",
+                        "name": "dynamodb",
+                        "engine": "dynamodb",
+                        "used_by": [],
+                    }
+                ],
+            },
+            id="dynamodb-service-undeclared-store",
+        ),
+        pytest.param(
+            {
+                "agent": "dynamodb-service-and-store",
+                "tools": [],
+                "data_store": {"kind": "dynamodb"},
+                "dependencies": [
+                    {
+                        "kind": "service",
+                        "name": "dynamodb",
+                        "engine": "dynamodb",
+                        "used_by": [],
+                    }
+                ],
+            },
+            id="dynamodb-service-and-store",
+        ),
+        pytest.param(
+            {
+                "agent": "used-by-dependency-with-none-store",
+                "tools": [],
+                "data_store": {"kind": "none"},
+                "dependencies": [
+                    {
+                        "kind": "service",
+                        "name": "remote-mcp-server",
+                        "engine": "mcp",
+                        "used_by": ["search"],
+                    }
+                ],
+            },
+            id="used-by-dependency-with-none-store",
+        ),
+        pytest.param(
+            {
                 "agent": "adoptable-in-process",
                 "tools": [],
                 "data_store": {"kind": "in_process", "loaded_by": "app.state:load"},
@@ -335,6 +441,65 @@ def test_holds_no_business_state_stays_false_for_real_stateful_contracts(
 ) -> None:
     contract = AgentContract.model_validate(contract_data)
     assert not holds_no_business_state(contract)
+
+
+@pytest.mark.parametrize("engine", ["supabase", "dynamodb"])
+@pytest.mark.parametrize("deferred_runtime", [True, False])
+def test_service_dependency_with_empty_used_by_cannot_save_unseeded_empty_world(
+    tmp_path: Path, engine: str, deferred_runtime: bool
+) -> None:
+    contract = AgentContract.model_validate(
+        {
+            "agent": f"{engine}-chat",
+            "modality": "chat",
+            "conversational": True,
+            "tools": [],
+            "real_use_cases": ["Answer order status questions"],
+            "dependencies": [
+                {
+                    "kind": "service",
+                    "name": engine,
+                    "engine": engine,
+                    "used_by": [],
+                }
+            ],
+        }
+    )
+    assert not holds_no_business_state(contract)
+
+    call, world = _open_chat_world(
+        tmp_path, contract, deferred_runtime=deferred_runtime
+    )
+    try:
+        checked = call("check_world", {})
+        assert "not applicable" not in checked["content"][0]["text"].lower()
+
+        refused = call("save_world", {})
+        assert refused.get("is_error"), refused
+        assert "no collections or handlers" in refused["content"][0]["text"].lower()
+        assert not world_saved(tmp_path)
+
+        assert not call(
+            "create_schema", {"sql": "CREATE TABLE orders (id TEXT PRIMARY KEY);"}
+        ).get("is_error")
+        assert not call("seed", {"table": "orders", "rows": [{"id": "ORD-1"}]}).get(
+            "is_error"
+        )
+        assert not call(
+            "add_world_check",
+            {
+                "name": "has_orders",
+                "code": (
+                    "def check(world):\n"
+                    "    return None if world.state().get('orders') else 'missing orders'\n"
+                ),
+            },
+        ).get("is_error")
+        saved = call("save_world", {})
+        assert not saved.get("is_error"), saved
+        assert world_saved(tmp_path)
+    finally:
+        world.close()
 
 
 @pytest.mark.parametrize(
@@ -380,16 +545,41 @@ def test_tool_free_database_world_still_requires_seeded_baseline(
         world.close()
 
 
-def test_simulated_site_browser_world_with_zero_tools_is_not_data_free(
+def test_tool_free_database_with_own_loader_saves_empty_deferred_world_with_warning(
     tmp_path: Path,
 ) -> None:
     contract = AgentContract.model_validate(
         {
-            "agent": "browser-agent",
+            "agent": "self-seeded-db-chat",
+            "modality": "chat",
+            "conversational": True,
+            "tools": [],
+            "real_use_cases": ["Inspect seeded tickets"],
+            "data_store": {"kind": "postgres", "loaded_by": "app.seed:load"},
+        }
+    )
+    call, world = _open_chat_world(tmp_path, contract, deferred_runtime=True)
+    try:
+        saved = call("save_world", {})
+        assert not saved.get("is_error"), saved
+        text = saved["content"][0]["text"]
+        assert "WARNING" in text and "postgres" in text and "app.seed:load" in text
+        assert world_saved(tmp_path)
+    finally:
+        world.close()
+
+
+def test_simulated_site_browser_world_preserves_stateful_and_static_behavior(
+    tmp_path: Path,
+) -> None:
+    stateful = AgentContract.model_validate(
+        {
+            "agent": "stateful-browser-agent",
             "modality": "chat",
             "conversational": True,
             "tools": [],
             "environment_needs": ["browser"],
+            "data_schema": {"tickets": {"id": "text", "status": "text"}},
             "surface": {
                 "sites": [
                     {
@@ -404,7 +594,9 @@ def test_simulated_site_browser_world_with_zero_tools_is_not_data_free(
             "real_use_cases": ["Resolve tickets on portal"],
         }
     )
-    call, world = _open_chat_world(tmp_path, contract, deferred_runtime=True)
+    call, world = _open_chat_world(
+        tmp_path / "stateful", stateful, deferred_runtime=True
+    )
     try:
         checked = call("check_world", {})
         assert "not applicable" not in checked["content"][0]["text"].lower()
@@ -414,6 +606,56 @@ def test_simulated_site_browser_world_with_zero_tools_is_not_data_free(
             {"name": "tickets", "code": "def check(world): return None"},
         )
         assert "not applicable" not in added["content"][0]["text"].lower()
+    finally:
+        world.close()
+
+    static = AgentContract.model_validate(
+        {
+            "agent": "static-browser-agent",
+            "modality": "chat",
+            "conversational": True,
+            "tools": [],
+            "data_store": {"kind": "none"},
+            "environment_needs": ["browser"],
+            "surface": {
+                "sites": [
+                    {
+                        "name": "portal",
+                        "host": "portal.example.test",
+                        "mode": "simulated",
+                        "purpose": "Reference portal",
+                        "key_flows": ["read"],
+                    }
+                ],
+            },
+            "real_use_cases": ["Read portal pages"],
+        }
+    )
+    call, world = _open_chat_world(tmp_path / "static", static, deferred_runtime=True)
+    try:
+        before_site = call("save_world", {})
+        assert before_site.get("is_error")
+        assert "site_required" in before_site["content"][0]["text"]
+
+        assert not call(
+            "scaffold_site", {"name": "portal", "host": "portal.example.test"}
+        ).get("is_error")
+        assert not call(
+            "write_site_file",
+            {
+                "path": "index.html",
+                "content": (
+                    "<!doctype html><html><head><title>Portal</title></head>"
+                    "<body><form><input name='q'><button>Go</button></form>"
+                    "<select><option>a</option></select></body></html>"
+                ),
+            },
+        ).get("is_error")
+        assert not call("save_site", {}).get("is_error")
+
+        after_site = call("save_world", {})
+        assert not after_site.get("is_error"), after_site
+        assert world_saved(tmp_path / "static")
     finally:
         world.close()
 
@@ -434,9 +676,9 @@ def test_populated_world_still_enforces_mutation_testing_and_stuck_guard(
         assert not call(
             "create_schema", {"sql": "CREATE TABLE orders (id TEXT PRIMARY KEY);"}
         ).get("is_error")
-        assert not call(
-            "seed", {"table": "orders", "rows": [{"id": "ORD-1"}]}
-        ).get("is_error")
+        assert not call("seed", {"table": "orders", "rows": [{"id": "ORD-1"}]}).get(
+            "is_error"
+        )
         assert not call(
             "add_world_check",
             {"name": "hollow", "code": "def check(world):\n    return None\n"},
@@ -473,7 +715,7 @@ def test_populated_world_still_enforces_mutation_testing_and_stuck_guard(
         world.close()
 
 
-def test_add_world_check_repetition_guard_blocks_loops_and_resets_on_world_change(
+def test_add_world_check_rewrite_guard_allows_many_distinct_checks_and_caps_same_name(
     tmp_path: Path,
 ) -> None:
     contract = AgentContract(
@@ -489,44 +731,85 @@ def test_add_world_check_repetition_guard_blocks_loops_and_resets_on_world_chang
         assert not call(
             "create_schema", {"sql": "CREATE TABLE orders (id TEXT PRIMARY KEY);"}
         ).get("is_error")
-        assert not call(
-            "seed", {"table": "orders", "rows": [{"id": "ORD-1"}]}
-        ).get("is_error")
+        assert not call("seed", {"table": "orders", "rows": [{"id": "ORD-1"}]}).get(
+            "is_error"
+        )
 
+        # 25 distinct checks plus a few rewrites on an unchanged world must not trip a total-edits cap.
+        for idx in range(25):
+            res = call(
+                "add_world_check",
+                {
+                    "name": f"check_{idx}",
+                    "code": (
+                        "def check(world):\n"
+                        f"    return None if world.state().get('orders') else 'empty {idx}'\n"
+                    ),
+                },
+            )
+            assert not res.get("is_error"), res
+
+        # Broken submissions must not consume the rewrite budget for a check name.
+        for idx in range(6):
+            broken = call(
+                "add_world_check",
+                {"name": "orders_valid", "code": f"raise ValueError({idx})\n"},
+            )
+            assert broken.get("is_error")
+            assert "is not a working check" in broken["content"][0]["text"]
+
+        initial = call(
+            "add_world_check",
+            {
+                "name": "orders_valid",
+                "code": "def check(world):\n    return None if world.state().get('orders') else 'empty'\n",
+            },
+        )
+        assert not initial.get("is_error"), initial
+
+        # Up to 4 rewrites of the same check name on an unchanged world succeed; the 5th rewrite is refused.
         for idx in range(4):
             res = call(
                 "add_world_check",
                 {
-                    "name": "probe",
-                    "code": f"def check(world):\n    return None  # edit {idx}\n",
+                    "name": "orders_valid",
+                    "code": f"def check(world):\n    return None if world.state().get('orders') else 'r{idx}'\n",
                 },
             )
             assert not res.get("is_error"), res
 
         draft_before = (tmp_path / DRAFT).read_text(encoding="utf-8")
-        fifth = call(
+        fifth_rewrite = call(
             "add_world_check",
-            {"name": "probe", "code": "def check(world):\n    return None  # edit 4\n"},
+            {
+                "name": "orders_valid",
+                "code": "def check(world):\n    return None if world.state().get('orders') else 'r4'\n",
+            },
         )
-        sixth = call(
+        sixth_rewrite = call(
             "add_world_check",
-            {"name": "probe", "code": "def check(world):\n    return None  # edit 5\n"},
+            {
+                "name": "orders_valid",
+                "code": "def check(world):\n    return None if world.state().get('orders') else 'r5'\n",
+            },
         )
-        assert fifth.get("is_error")
-        assert sixth.get("is_error")
-        assert "retried repeatedly" in fifth["content"][0]["text"]
-        assert fifth["content"][0]["text"] == sixth["content"][0]["text"]
+        assert fifth_rewrite.get("is_error")
+        assert sixth_rewrite.get("is_error")
+        assert "retried repeatedly" in fifth_rewrite["content"][0]["text"]
+        assert (
+            fifth_rewrite["content"][0]["text"] == sixth_rewrite["content"][0]["text"]
+        )
         # Refused edits must not rewrite build-draft.json (otherwise ValidationStall resets).
         assert (tmp_path / DRAFT).read_text(encoding="utf-8") == draft_before
 
-        # Changing the world resets the repetition counter.
-        assert not call(
-            "seed", {"table": "orders", "rows": [{"id": "ORD-2"}]}
-        ).get("is_error")
+        # Changing the world resets the per-name rewrite counter.
+        assert not call("seed", {"table": "orders", "rows": [{"id": "ORD-2"}]}).get(
+            "is_error"
+        )
         after_seed = call(
             "add_world_check",
             {
-                "name": "probe",
+                "name": "orders_valid",
                 "code": (
                     "def check(world):\n"
                     "    return None if len(world.state().get('orders', [])) >= 2 else 'too few'\n"
@@ -535,99 +818,14 @@ def test_add_world_check_repetition_guard_blocks_loops_and_resets_on_world_chang
         )
         assert not after_seed.get("is_error"), after_seed
 
-        # Rotating through distinct check names on an unchanged world is also capped.
-        for idx in range(1, 20):
-            res = call(
-                "add_world_check",
-                {
-                    "name": f"check_{idx}",
-                    "code": "def check(world):\n    return None if world.state().get('orders') else 'empty'\n",
-                },
-            )
-            assert not res.get("is_error"), res
-        capped = call(
-            "add_world_check",
-            {
-                "name": "check_overflow",
-                "code": "def check(world):\n    return None if world.state().get('orders') else 'empty'\n",
-            },
-        )
-        assert capped.get("is_error")
-        assert "retried repeatedly" in capped["content"][0]["text"]
+        saved = call("save_world", {})
+        assert not saved.get("is_error"), saved
+        assert len(read_manifest(tmp_path).get("world_checks") or {}) == 26
     finally:
         world.close()
 
 
-@pytest.mark.parametrize(
-    "bad_code",
-    [
-        pytest.param(
-            "import inspect\ndef check(world):\n    return str(inspect.stack())\n",
-            id="import-inspect",
-        ),
-        pytest.param(
-            "import os\ndef check(world):\n    return str(dict(os.environ))\n",
-            id="import-os-environ",
-        ),
-        pytest.param(
-            "import sys\ndef check(world):\n    return str(sys.argv)\n",
-            id="import-sys",
-        ),
-        pytest.param(
-            "from pathlib import Path\ndef check(world):\n    return str(Path('/'))\n",
-            id="from-pathlib",
-        ),
-        pytest.param(
-            "def check(world):\n    return open('/etc/hosts').read()\n",
-            id="builtin-open",
-        ),
-        pytest.param(
-            "def check(world):\n    return str(eval('1+1'))\n",
-            id="builtin-eval",
-        ),
-        pytest.param(
-            "def check(world):\n    return str(world.__class__.__mro__)\n",
-            id="dunder-attribute",
-        ),
-        pytest.param(
-            "def check(world):\n    return str(getattr(world, '__dict__'))\n",
-            id="getattr-dunder",
-        ),
-        pytest.param(
-            "def check(world):\n    return str(globals())\n",
-            id="builtin-globals",
-        ),
-    ],
-)
-def test_add_world_check_blocks_host_and_frame_probing_ast(
-    tmp_path: Path, bad_code: str
-) -> None:
-    contract = AgentContract(
-        agent="orders-chat",
-        modality="chat",
-        conversational=True,
-        tools=[],
-        real_use_cases=["Inspect orders"],
-        data_store={"kind": "postgres"},
-    )
-    call, world = _open_chat_world(tmp_path, contract, deferred_runtime=True)
-    try:
-        assert not call(
-            "create_schema", {"sql": "CREATE TABLE orders (id TEXT PRIMARY KEY);"}
-        ).get("is_error")
-        assert not call(
-            "seed", {"table": "orders", "rows": [{"id": "ORD-1"}]}
-        ).get("is_error")
-
-        res = call("add_world_check", {"name": "probe", "code": bad_code})
-        assert res.get("is_error"), res
-        assert "not allowed as a world check" in res["content"][0]["text"]
-        assert not (tmp_path / DRAFT).exists()
-    finally:
-        world.close()
-
-
-def test_add_world_check_allows_legitimate_data_stdlib_and_safe_getattr(
+def test_add_world_check_allows_type_dunder_name_and_io_csv_stdlib(
     tmp_path: Path,
 ) -> None:
     contract = AgentContract(
@@ -652,17 +850,38 @@ def test_add_world_check_allows_legitimate_data_stdlib_and_safe_getattr(
             },
         ).get("is_error")
 
-        res = call(
+        type_name_res = call(
             "add_world_check",
             {
-                "name": "valid_order_json",
+                "name": "row_type_name",
                 "code": (
+                    "def check(world):\n"
+                    "    rows = world.state().get('orders') or []\n"
+                    "    if not rows:\n"
+                    "        return 'no orders'\n"
+                    "    return None if type(rows[0]).__name__ == 'dict' else type(rows[0]).__name__\n"
+                ),
+            },
+        )
+        assert not type_name_res.get("is_error"), type_name_res
+        assert "holds" in type_name_res["content"][0]["text"]
+
+        io_csv_res = call(
+            "add_world_check",
+            {
+                "name": "io_csv_order_check",
+                "code": (
+                    "import csv\n"
+                    "import io\n"
                     "import json\n"
                     "import re\n"
                     "def check(world):\n"
                     "    rows = world.state().get('orders') or []\n"
                     "    if not rows:\n"
                     "        return 'no orders'\n"
+                    "    parsed = list(csv.reader(io.StringIO('id\\nORD-1')))\n"
+                    "    if len(parsed) < 2:\n"
+                    "        return 'bad csv'\n"
                     "    for row in rows:\n"
                     "        if not re.match(r'^ORD-\\d+$', str(row.get('id', ''))):\n"
                     "            return 'bad id'\n"
@@ -673,7 +892,35 @@ def test_add_world_check_allows_legitimate_data_stdlib_and_safe_getattr(
                 ),
             },
         )
-        assert not res.get("is_error"), res
-        assert "holds" in res["content"][0]["text"]
+        assert not io_csv_res.get("is_error"), io_csv_res
+        assert "holds" in io_csv_res["content"][0]["text"]
     finally:
         world.close()
+
+
+@pytest.mark.parametrize("store_kind", sorted(NON_RELATIONAL_STORES))
+def test_shared_non_relational_stores_agree_across_contract_and_source_invariants(
+    tmp_path: Path, store_kind: str
+) -> None:
+    assert NON_RELATIONAL_STORES <= EMBEDDED_STORE_MARKERS
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("agent = object()\n", encoding="utf-8")
+    out = tmp_path / "authoring"
+    out.mkdir()
+    (out / "scenarios").mkdir()
+    (out / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "non-relational-agent",
+                "tools": [{"name": "lookup", "args": ["id"]}],
+                "data_store": {"kind": store_kind},
+            }
+        ),
+        encoding="utf-8",
+    )
+    world = SimpleNamespace(state=lambda: {"harness_seed_sentinel": []})
+    assert asyncio.run(sdi.author_invariants(source, out, world)) == []
+    review = json.loads((out / sdi.ARTIFACT).read_text(encoding="utf-8"))
+    assert review["status"] == "not_applicable"

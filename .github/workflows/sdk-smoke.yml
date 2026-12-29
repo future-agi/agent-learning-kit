@@ -748,6 +748,7 @@ jobs:
               tests/harness/test_livekit_claude_reference.py \
               tests/harness/test_python_source_codecs.py \
               tests/harness/test_executor_completed_counts.py \
+              tests/harness/test_empty_world_deadlock.py \
               tests/harness/test_deep_agents_reference.py \
               tests/harness/test_langgraph_http_adapter.py \
               tests/harness/test_langgraph_reference.py \

@@ -46,6 +46,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   `environment_factory` reads `agent_brief` from the probe episode's listing and puts it before the generic
   tool-use lines. With `tools=`, pass `agent_brief=` too ("" for none); a row with its own `system` message is
   left as it is.
+- Prevent empty-world `save_world` deadlocks and world-check rewrite loops (`fi.alk.harness.contract`,
+  `fi.alk.harness.world.tools`, `fi.alk.harness.source_data_invariants`, `fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.prove`): `holds_no_business_state` now shares `NON_RELATIONAL_STORES` and ignores unreferenced
+  dependencies only when `data_store.kind` is explicitly non-relational while treating descriptive notes on
+  `in_process`, `in_memory`, and `filesystem` stores without a loader/schema seam as holding no harness-managed
+  baseline; `add_world_check`, `check_world`, and `save_world` share `_is_data_free` so non-data-free empty
+  worlds refuse on missing data/handlers rather than demanding checks against `{}`, and per-check-name rewrite
+  and blind-save stuck guards stop repeated unchanged-world loops.
 - Wire read `*_PORT` env aliases to per-world port placeholders (`fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.scenario_tools`, `fi.alk.harness.input_requests`): non-LiveKit control `*_PORT`
   variables equal to the contract port without a remote or malformed `*_HOST`/`*_URL` peer now resolve

@@ -2849,59 +2849,38 @@ def is_data_free_conversation(contract: AgentContract) -> bool:
     return bool(contract.conversational and holds_no_business_state(contract))
 
 
-_PRIVATE_NON_RELATIONAL_DATA_STORES = frozenset(
-    {"in_process", "in_memory", "filesystem"}
-)
-_DATASTORE_DEPENDENCY_KINDS = frozenset({"datastore", "database", "db", "store"})
-_DATASTORE_ENGINE_MARKERS = (
-    "postgres",
-    "mysql",
-    "mariadb",
-    "clickhouse",
+NON_RELATIONAL_STORES = frozenset({"none", "in_process", "in_memory", "filesystem"})
+# Found anywhere in a store kind in lower case with "_" for each "-" and space: the store is one the agent embeds.
+EMBEDDED_STORE_MARKERS = NON_RELATIONAL_STORES | {
+    "memory",
     "sqlite",
-    "redis",
-    "mongo",
-)
-
-
-def _dependency_holds_business_state(dependency: Dependency) -> bool:
-    """Whether a dependency represents stateful data or is used by declared tools."""
-    if dependency.used_by:
-        return True
-    kind = str(dependency.kind or "").strip().lower()
-    if kind in _DATASTORE_DEPENDENCY_KINDS:
-        return True
-    engine = str(dependency.engine or "").strip().lower()
-    return any(marker in engine for marker in _DATASTORE_ENGINE_MARKERS)
+    "file_store",
+    "local_state",
+}
 
 
 def holds_no_business_state(contract: AgentContract) -> bool:
-    """Whether the contract names no tool, stateful dependency, harness-seeded schema/data,
-    or relational data store: nothing a world could hold for the agent, whether or not it
-    converses (a crew that turns one request into a file is not conversational, and has no
-    more state than a chat agent)."""
+    """Whether the contract names no tool, dependency, schema, base data or data store: nothing a world could
+    hold for the agent, whether or not it converses (a crew that turns one request into a file is not
+    conversational, and has no more state than a chat agent).
+
+    A data store declared as one of `NON_RELATIONAL_STORES` says where the agent keeps its data, so a dependency
+    no tool uses adds none, and what the contract notes of the agent's own files or memory is no baseline."""
     if contract.tools or contract.tool_entrypoints:
-        return False
-    if any(_dependency_holds_business_state(dep) for dep in contract.dependencies):
         return False
     store = (
         contract.data_store.model_dump(exclude_defaults=True)
         if contract.data_store
         else {}
     )
-    store_kind = str(store.get("kind") or "").strip().lower()
-    private_non_relational = store_kind in _PRIVATE_NON_RELATIONAL_DATA_STORES
-    if store_kind in {"", "none", *_PRIVATE_NON_RELATIONAL_DATA_STORES}:
-        store.pop("kind", None)
-    if private_non_relational:
-        # Descriptive configuration notes on an explicitly private non-relational store
-        # (such as local chat-history JSON paths) do not create a harness database baseline;
-        # only an adoptable loader/schema seam or server address implies world-managed state.
-        store.pop("configured_by", None)
-        store.pop("config_key", None)
-        store.pop("version", None)
-        if not store:
-            return True
+    kind = str(store.pop("kind", "")).strip().lower()
+    non_relational = kind in NON_RELATIONAL_STORES
+    if kind and not non_relational:
+        return False
+    if any(one.used_by or not non_relational for one in contract.dependencies):
+        return False
+    if non_relational and kind != "none":
+        return not store.keys() - {"configured_by", "config_key", "version"}
     return not (contract.data_schema or contract.base_environment or store)
 
 

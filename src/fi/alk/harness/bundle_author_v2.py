@@ -86,6 +86,7 @@ from .contract import (
     _CHANNEL_WORKER_ID,
     COMMAND_INPUT_FILE_PLACEHOLDER,
     COMMAND_MESSAGE_PLACEHOLDER,
+    EMBEDDED_STORE_MARKERS,
     AgentContract,
     CommandInput,
     CommandInputMode,
@@ -1473,17 +1474,7 @@ def _generic_postgres_seed_artifacts(
     store_kind = _store_kind(contract).strip().lower()
     normalized_store_kind = store_kind.replace("-", "_").replace(" ", "_")
     embedded_store = any(
-        marker in normalized_store_kind
-        for marker in (
-            "none",
-            "in_process",
-            "in_memory",
-            "memory",
-            "sqlite",
-            "filesystem",
-            "file_store",
-            "local_state",
-        )
+        marker in normalized_store_kind for marker in EMBEDDED_STORE_MARKERS
     )
     declared_tools = contract.get("tools")
     explicitly_tool_free = isinstance(declared_tools, list) and not declared_tools
