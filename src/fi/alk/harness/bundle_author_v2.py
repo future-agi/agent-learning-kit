@@ -2834,17 +2834,153 @@ def _validate_js_manifest_lane(
     )
 
 
+_JS_MANIFEST_WALK_SKIP_DIRS = _COMPOSE_WALK_SKIP_DIRS | frozenset(
+    {"out", "target", "coverage"}
+)
+_OTHER_RUNNABLE_MANIFEST_NAMES = frozenset(
+    (*COMPOSE_FILE_NAMES, *_PYTHON_MANIFEST_NAMES, "langgraph.json")
+)
+_JS_MANIFEST_WALK_MAX_DIRS = 4096
+
+
+def _is_other_runnable_manifest(filename: str) -> bool:
+    if filename in _OTHER_RUNNABLE_MANIFEST_NAMES:
+        return True
+    lowered = filename.lower()
+    return lowered.startswith("requirements") and lowered.endswith(".txt")
+
+
+def _checked_js_package_dirs(
+    source_root: Path, member_root: Path, pkg_dir: Path
+) -> tuple[frozenset[Path], Path]:
+    """Return all package dirs belonging to this JS manifest check and the primary manifest dir."""
+    from .instrumentation_evidence import names_workspace_member
+
+    checked: set[Path] = {member_root, pkg_dir}
+    manifest_dir = pkg_dir
+    pkg_json = pkg_dir / "package.json"
+    if pkg_json.is_file() and not pkg_json.is_symlink():
+        try:
+            member_manifest = _node_manifest(pkg_json)
+            ws_root, ws_manifest, ws_pnpm_doc, is_workspace = _node_workspace_root(
+                source_root, pkg_dir, member_manifest
+            )
+        except BundleAuthorError:
+            is_workspace = False
+            ws_root = pkg_dir
+            ws_manifest = {}
+            ws_pnpm_doc = None
+        if is_workspace:
+            if pkg_dir == ws_root:
+                checked.add(ws_root)
+                manifest_dir = ws_root
+            else:
+                member_rel = pkg_dir.relative_to(ws_root).as_posix()
+                listed = False
+                if (
+                    ws_pnpm_doc is not None
+                    and isinstance(ws_pnpm_doc.get("packages"), list)
+                    and names_workspace_member(
+                        {"workspaces": ws_pnpm_doc["packages"]}, member_rel
+                    )
+                ):
+                    listed = True
+                elif "workspaces" in ws_manifest and names_workspace_member(
+                    ws_manifest, member_rel
+                ):
+                    listed = True
+                if listed:
+                    checked.add(ws_root)
+                    manifest_dir = ws_root
+    return frozenset(checked), manifest_dir
+
+
+def _has_other_runnable_target(
+    source_root: Path, checked_pkg_dirs: frozenset[Path]
+) -> bool:
+    """Return True when ``source_root`` has a Compose file, Python manifest, or another ``package.json``."""
+    if not source_root.is_dir() or source_root.is_symlink():
+        return True
+    try:
+        resolved_root = source_root.resolve()
+    except OSError:
+        return True
+    checked_resolved = frozenset(path.resolve() for path in checked_pkg_dirs)
+    visited_dirs = 0
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        visited_dirs += 1
+        if visited_dirs > _JS_MANIFEST_WALK_MAX_DIRS:
+            return True
+        current = Path(dirpath)
+        dirnames[:] = [
+            name
+            for name in sorted(dirnames)
+            if name not in _JS_MANIFEST_WALK_SKIP_DIRS
+            and not name.startswith(".")
+            and not (current / name).is_symlink()
+        ]
+        for filename in sorted(filenames):
+            is_pkg = filename == "package.json"
+            if not is_pkg and not _is_other_runnable_manifest(filename):
+                continue
+            candidate = current / filename
+            if not candidate.is_file():
+                continue
+            try:
+                resolved_candidate = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved_candidate.is_relative_to(resolved_root):
+                continue
+            if is_pkg:
+                if current.resolve() not in checked_resolved:
+                    return True
+            else:
+                return True
+    return False
+
+
+def _js_manifest_refusal_message(
+    primary_message: str,
+    *,
+    source_root: Path,
+    display_dir: Path,
+    lock_dir: Path,
+) -> str:
+    """Attach portable manifest path and lockfile names to a terminal JS manifest refusal."""
+    rel_display = display_dir.relative_to(source_root).as_posix()
+    manifest_rel = (
+        "package.json" if rel_display == "." else f"{rel_display}/package.json"
+    )
+    rel_lock = lock_dir.relative_to(source_root).as_posix()
+    found_locks = [
+        name if rel_lock == "." else f"{rel_lock}/{name}"
+        for name in _NODE_ALL_LOCKS
+        if (lock_dir / name).exists()
+    ]
+    lock_detail = (
+        f"found {', '.join(found_locks)}" if found_locks else "no lockfile found"
+    )
+    context = f"{manifest_rel}; {lock_detail}"
+    if ": " in primary_message:
+        return f"{primary_message} ({context})"
+    return f"{primary_message}: {context}"
+
+
 def _check_js_manifest(
     source: Path,
     member: Path,
     lane: str,
     *,
     expected_bun_version: str = "",
+    control: bool = True,
 ) -> _NodePackageManifest | _BunPackageManifest:
     """Validate packageManager and lockfile rules for ``lane``, shared by planner and preflight.
 
-    Attaches ``ReasonCode.JS_MANIFEST_INVALID`` (``RepairOwner.SOURCE``) only when the failure
-    is a packageManager/lockfile defect that neither the Bun nor the Node lane accepts.
+    Attaches ``ReasonCode.JS_MANIFEST_INVALID`` (``RepairOwner.SOURCE``) only when validating
+    the control agent, neither the Bun nor the Node lane accepts the package, and the
+    repository contains no other runnable target (Compose file, Python manifest, or other
+    ``package.json``).
     """
     source_root, member_root = source.resolve(), member.resolve()
     try:
@@ -2855,6 +2991,8 @@ def _check_js_manifest(
             expected_bun_version=expected_bun_version,
         )
     except BundleAuthorError as primary:
+        if not control:
+            raise
         code = _error_code(primary)
         if code not in _JS_MANIFEST_REFUSAL_CODES:
             raise
@@ -2866,13 +3004,28 @@ def _check_js_manifest(
         try:
             _validate_js_manifest_lane(source_root, other_member, other_lane)
         except BundleAuthorError:
-            raise BundleAuthorError(
-                str(primary),
-                reason=FailureReason(
-                    code=ReasonCode.JS_MANIFEST_INVALID,
-                    owner=RepairOwner.SOURCE,
-                ),
-            ) from None
+            checked_dirs, manifest_dir = _checked_js_package_dirs(
+                source_root, member_root, pkg_dir
+            )
+            if not _has_other_runnable_target(source_root, checked_dirs):
+                display_dir = (
+                    member_root
+                    if code == "runtime_node_package_manager_mismatch"
+                    else manifest_dir
+                )
+                message = _js_manifest_refusal_message(
+                    str(primary),
+                    source_root=source_root,
+                    display_dir=display_dir,
+                    lock_dir=manifest_dir,
+                )
+                raise BundleAuthorError(
+                    message,
+                    reason=FailureReason(
+                        code=ReasonCode.JS_MANIFEST_INVALID,
+                        owner=RepairOwner.SOURCE,
+                    ),
+                ) from None
         raise
 
 
@@ -2925,17 +3078,9 @@ def native_js_lockfile_refusal(
     else:
         member = agent_root
 
-    if execution == "auto":
-        if any(
-            (folder / name).is_file()
-            for folder in {source_root, agent_root, member}
-            for name in COMPOSE_FILE_NAMES
-        ):
-            return None
-
     lane = "node" if is_node else "bun"
     try:
-        _check_js_manifest(source_root, member, lane)
+        _check_js_manifest(source_root, member, lane, control=True)
     except BundleAuthorError as exc:
         if refusal_of(exc) is None:
             return None
@@ -4226,7 +4371,9 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     ):
         raise BundleAuthorError("runtime_node_python_options_invalid")
     source, member = source.resolve(), kwargs["root"].resolve()
-    manifest_info = _check_js_manifest(source, member, "node")
+    manifest_info = _check_js_manifest(
+        source, member, "node", control=bool(kwargs.get("control", False))
+    )
     assert isinstance(manifest_info, _NodePackageManifest)
     member_manifest_path = manifest_info.member_manifest_path
     member_manifest = manifest_info.member_manifest
@@ -4464,6 +4611,7 @@ def _plan_source_process(
         root,
         "bun",
         expected_bun_version=str(kwargs.get("version") or ""),
+        control=bool(kwargs.get("control", False)),
     )
     assert isinstance(bun_info, _BunPackageManifest)
     package_root = bun_info.package_root

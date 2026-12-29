@@ -72,12 +72,13 @@ All notable release changes for Agent Learning Kit are tracked here.
   and `strip_comments_preserving_lines`) and clear `fixed_port=None` for parallel `W >= 2` execution.
 
 - Refuse unbuildable native JavaScript lockfile and `packageManager` layouts early without repair loops
-  (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`, `fi.alk.harness.diagnostics`,
-  `fi.alk.harness.authoring_runtime_validation`, `fi.alk.harness.authoring_entrypoint`,
-  `fi.alk.harness.hosted_chat_entrypoint`, `fi.alk.harness.cli`): shared the Bun and Node `packageManager`/lockfile
-  validation between the planner and preflight, attaching `ReasonCode.JS_MANIFEST_INVALID` (`RepairOwner.SOURCE`,
-  `user_actionable`) only when neither the Bun nor the Node lane accepts the package, while keeping repairable
-  mismatches (npm read as Bun, pinned Bun read as Node, unlocked repo with `pnpm` command) repairable.
+  (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`,
+  `fi.alk.harness.authoring_entrypoint`, `fi.alk.harness.hosted_chat_entrypoint`, `fi.alk.harness.cli`):
+  shared the Bun and Node `packageManager`/lockfile validation between the planner and preflight, attaching
+  `ReasonCode.JS_MANIFEST_INVALID` (`RepairOwner.SOURCE`, `user_actionable`) and naming the manifest and
+  lockfile(s) only when planning the control agent, neither the Bun nor the Node lane accepts the package,
+  and the repository has no Compose file, Python manifest, or other `package.json`, while keeping
+  multi-service Compose setups, multi-package/polyglot repos, and repairable JS mismatches repairable.
 
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with

@@ -20,8 +20,9 @@ from fi.alk.harness.bundle_author_v2 import (
     BundleAuthorError,
     _plan_source_process,
     native_js_lockfile_refusal,
+    resolve_environment_plan,
 )
-from fi.alk.harness.contract import AgentContract
+from fi.alk.harness.contract import AgentContract, write_contract
 from fi.alk.harness.diagnostics import RepairOwner, diagnostic_policy
 from fi.alk.harness.failure_file import FAILURE_FILE
 from fi.alk.harness.failure_reasons import (
@@ -35,6 +36,11 @@ from fi.alk.harness.failure_reasons import (
 from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
 from fi.alk.harness.job import FailureDomain, HarnessJob, HarnessStage
 from fi.alk.harness.repair_controller import RepairAction, RepairController
+from fi.alk.harness.runtime_repair import (
+    RuntimePlanPatch,
+    _contract_hash,
+    apply_runtime_plan_patch,
+)
 
 
 def _job() -> HarnessJob:
@@ -194,6 +200,12 @@ def test_planner_and_preflight_agree_on_unbuildable_lockfile_repos(
     planner_err = planner_exc.value
     planner_code = str(planner_err).partition(":")[0].strip()
     assert planner_code == expected_code
+    assert "package.json" in str(planner_err)
+    if locks:
+        for lock_name in locks:
+            assert lock_name in str(planner_err)
+    else:
+        assert "no lockfile found" in str(planner_err)
     assert planner_err.reason == FailureReason(
         code=ReasonCode.JS_MANIFEST_INVALID,
         owner=RepairOwner.SOURCE,
@@ -205,6 +217,7 @@ def test_planner_and_preflight_agree_on_unbuildable_lockfile_repos(
     assert failure is not None
     assert failure.code == planner_code
     assert failure.message == str(planner_err)
+    assert "package.json" in failure.message
     assert failure.domain is FailureDomain.AGENT
     assert failure.stage is HarnessStage.UNDERSTANDING_AGENT
     assert failure.retryable is False
@@ -552,4 +565,410 @@ def test_native_js_lockfile_preflight_checks_workspace_root_and_hosted_chat_hook
     written = json.loads((workspace / FAILURE_FILE).read_text(encoding="utf-8"))
     assert written["domain"] == "agent"
     assert written["code"] == "runtime_node_lock_required"
+    assert "package.json" in written["message"]
+    assert "bun.lock" in written["message"]
     assert written["retryable"] is False
+
+
+def _write_repo_files(root: Path, files: dict[str, object]) -> None:
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            content if isinstance(content, str) else json.dumps(content),
+            encoding="utf-8",
+        )
+
+
+def _assert_repairs_and_certifies(
+    tmp_path: Path,
+    *,
+    files: dict[str, object],
+    initial_contract: AgentContract,
+    patch_runtime: dict[str, object],
+    evidence_paths: tuple[str, ...],
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_repo_files(source, files)
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    write_contract(initial_contract, authoring)
+    job = _job()
+
+    assert native_js_lockfile_refusal(source, initial_contract) is None
+
+    validate_calls = 0
+    repair_calls = 0
+
+    def _current_contract() -> AgentContract:
+        return AgentContract.model_validate_json(
+            (authoring / "contract.json").read_text(encoding="utf-8")
+        )
+
+    async def run_validate(_job_arg, src: Path, _auth: Path) -> int:
+        nonlocal validate_calls
+        validate_calls += 1
+        current = _current_contract()
+        body = current.model_dump(mode="json")
+        try:
+            resolve_environment_plan(
+                src,
+                job,
+                contract_modality="chat",
+                contract_interface_kind=body["runtime"]["interface"]["kind"],
+                contract_runtime=body["runtime"],
+                runtime_dependencies=[],
+                tool_entrypoints=[],
+                dependencies=[],
+                data_store=None,
+            )
+        except BundleAuthorError as err:
+            assert reason_of(err) is None
+            raise RuntimeValidationError(
+                "runtime",
+                f"BundleAuthorError: {err}",
+                reason=reason_of(err),
+            ) from err
+        return 1
+
+    async def run_repair(_phase: str, _guidance: str) -> int:
+        nonlocal repair_calls
+        repair_calls += 1
+        current = _current_contract()
+        apply_runtime_plan_patch(
+            source,
+            authoring / "contract.json",
+            RuntimePlanPatch(
+                base_contract_hash=_contract_hash(current),
+                runtime={**current.runtime.model_dump(), **patch_runtime},
+                evidence_paths=evidence_paths,
+                diagnostic_codes=("generated_runtime_plan_invalid",),
+                summary="select runnable target",
+            ),
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )
+        return 0
+
+    controller = RepairController()
+    asyncio.run(
+        validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=run_validate,
+            repair=run_repair,
+            controller=controller,
+        )
+    )
+    assert validate_calls == 2
+    assert repair_calls == 1
+    assert [d.action for d in controller.history.decisions] == [
+        RepairAction.PATCH_ENVIRONMENT,
+        RepairAction.CERTIFY,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("web_locks", "depends_on_web", "initial_kwargs", "patch_runtime", "evidence"),
+    [
+        pytest.param(
+            {"web/bun.lock": "{}"},
+            False,
+            {"language": "python", "command": [], "execution": "auto"},
+            {
+                "execution": "compose",
+                "compose_file": "docker-compose.yml",
+                "service": "agent",
+            },
+            ("docker-compose.yml",),
+            id="compose-no-service-web-unpinned-bun",
+        ),
+        pytest.param(
+            {"web/package-lock.json": "{}", "web/yarn.lock": "# yarn lockfile v1\n"},
+            False,
+            {"language": "python", "command": [], "execution": "auto"},
+            {
+                "execution": "compose",
+                "compose_file": "docker-compose.yml",
+                "service": "agent",
+            },
+            ("docker-compose.yml",),
+            id="compose-no-service-web-dual-node-locks",
+        ),
+        pytest.param(
+            {"web/bun.lock": "{}"},
+            True,
+            {
+                "language": "python",
+                "command": ["python", "main.py"],
+                "execution": "auto",
+                "workdir": "agent",
+            },
+            {"execution": "native"},
+            ("agent/main.py",),
+            id="compose-agent-depends-on-web-unpinned-bun",
+        ),
+    ],
+)
+def test_compose_python_agent_with_unbuildable_web_sidecar_stays_repairable(
+    tmp_path: Path,
+    web_locks: dict[str, str],
+    depends_on_web: bool,
+    initial_kwargs: dict[str, object],
+    patch_runtime: dict[str, object],
+    evidence: tuple[str, ...],
+) -> None:
+    compose_body = (
+        "services:\n"
+        "  web:\n"
+        "    build: ./web\n"
+        "    command: node server.js\n"
+        "    ports: ['3000:3000']\n"
+        "  agent:\n"
+        "    build: ./agent\n"
+        "    command: python main.py\n"
+        "    ports: ['4111:4111']\n"
+    )
+    if depends_on_web:
+        compose_body += "    depends_on: [web]\n"
+    files: dict[str, object] = {
+        "docker-compose.yml": compose_body,
+        "web/package.json": {"name": "web", "scripts": {"start": "node server.js"}},
+        "web/server.js": "console.log('web');\n",
+        **web_locks,
+        "agent/main.py": "import uvicorn\n",
+        "agent/requirements.txt": "fastapi\nuvicorn\n",
+    }
+    _assert_repairs_and_certifies(
+        tmp_path,
+        files=files,
+        initial_contract=_contract(**initial_kwargs),
+        patch_runtime=patch_runtime,
+        evidence_paths=evidence,
+    )
+
+
+@pytest.mark.parametrize(
+    ("files", "initial_kwargs", "patch_runtime", "evidence"),
+    [
+        pytest.param(
+            {
+                "package.json": {"name": "root", "scripts": {"start": "node server.js"}},
+                "bun.lock": "{}",
+                "server.js": "",
+                "agent/package.json": {
+                    "name": "agent",
+                    "scripts": {"start": "node server.js"},
+                },
+                "agent/package-lock.json": "{}",
+                "agent/server.js": "",
+            },
+            {"language": "node", "command": ["node", "server.js"], "execution": "native"},
+            {"workdir": "agent"},
+            ("agent/package.json",),
+            id="root-unpinned-bun-to-agent-npm",
+        ),
+        pytest.param(
+            {
+                "package.json": {"name": "root", "scripts": {"start": "node server.js"}},
+                "package-lock.json": "{}",
+                "yarn.lock": "# yarn lockfile v1\n",
+                "server.js": "",
+                "agent/package.json": {
+                    "name": "agent",
+                    "scripts": {"start": "node server.js"},
+                },
+                "agent/package-lock.json": "{}",
+                "agent/server.js": "",
+            },
+            {"language": "node", "command": ["node", "server.js"], "execution": "native"},
+            {"workdir": "agent"},
+            ("agent/package.json",),
+            id="root-dual-locks-to-agent-npm",
+        ),
+        pytest.param(
+            {
+                "package.json": {"name": "root"},
+                "bun.lock": "{}",
+                "agent/package.json": {
+                    "name": "agent",
+                    "packageManager": "bun@1.3.14",
+                },
+                "agent/bun.lock": "{}",
+                "agent/server.ts": "Bun.serve({port:4111,fetch:()=>new Response('ok')});\n",
+            },
+            {
+                "language": "bun",
+                "command": ["bun", "run", "server.ts"],
+                "execution": "native",
+            },
+            {"workdir": "agent"},
+            ("agent/package.json",),
+            id="root-unpinned-bun-to-agent-pinned-bun",
+        ),
+        pytest.param(
+            {
+                "package.json": {"name": "root", "scripts": {"start": "node server.js"}},
+                "bun.lock": "{}",
+                "server.js": "",
+                "agent/main.py": "import uvicorn\n",
+                "agent/requirements.txt": "fastapi\nuvicorn\n",
+            },
+            {"language": "node", "command": ["node", "server.js"], "execution": "native"},
+            {"language": "python", "workdir": "agent", "command": ["python", "main.py"]},
+            ("agent/main.py",),
+            id="root-node-read-with-python-agent-in-subdir",
+        ),
+        pytest.param(
+            {
+                "frontend/package.json": {
+                    "name": "web",
+                    "scripts": {"start": "node server.js"},
+                },
+                "frontend/bun.lock": "{}",
+                "frontend/server.js": "",
+                "backend/main.py": "import uvicorn\n",
+                "backend/requirements.txt": "fastapi\nuvicorn\n",
+            },
+            {
+                "language": "node",
+                "command": ["node", "server.js"],
+                "execution": "native",
+                "workdir": "frontend",
+            },
+            {
+                "language": "python",
+                "workdir": "backend",
+                "command": ["python", "main.py"],
+            },
+            ("backend/main.py",),
+            id="frontend-contract-with-python-backend",
+        ),
+        pytest.param(
+            {
+                "package.json": {"name": "root"},
+                "bun.lock": "{}",
+                "server.ts": "Bun.serve({port:4111,fetch:()=>new Response('ok')});\n",
+                "main.py": "import uvicorn\n",
+                "requirements.txt": "fastapi\nuvicorn\n",
+                "docker-compose.yml": (
+                    "services:\n"
+                    "  agent:\n"
+                    "    build: .\n"
+                    "    command: python main.py\n"
+                    "    ports: ['4111:4111']\n"
+                ),
+            },
+            {
+                "language": "bun",
+                "command": ["bun", "run", "server.ts"],
+                "execution": "native",
+            },
+            {
+                "execution": "compose",
+                "compose_file": "docker-compose.yml",
+                "service": "agent",
+                "language": "python",
+                "command": ["python", "main.py"],
+            },
+            ("docker-compose.yml",),
+            id="native-bun-contract-with-compose-python-agent",
+        ),
+    ],
+)
+def test_multi_target_repos_stay_repairable_when_contract_points_at_unbuildable_js(
+    tmp_path: Path,
+    files: dict[str, object],
+    initial_kwargs: dict[str, object],
+    patch_runtime: dict[str, object],
+    evidence: tuple[str, ...],
+) -> None:
+    _assert_repairs_and_certifies(
+        tmp_path,
+        files=files,
+        initial_contract=_contract(**initial_kwargs),
+        patch_runtime=patch_runtime,
+        evidence_paths=evidence,
+    )
+
+
+def test_non_control_process_and_ignored_dirs_and_sole_subfolder_rules(
+    tmp_path: Path,
+) -> None:
+    # 1. Non-control process (control=False) never attaches JS_MANIFEST_INVALID.
+    sidecar_repo = tmp_path / "sidecar"
+    sidecar_repo.mkdir()
+    _write_repo_files(
+        sidecar_repo,
+        {
+            "package.json": {"name": "tool"},
+            "bun.lock": "{}",
+            "server.js": "",
+        },
+    )
+    with pytest.raises(BundleAuthorError) as sidecar_exc:
+        _plan_source_process(
+            sidecar_repo,
+            **{
+                **_plan_kwargs(
+                    sidecar_repo, language="node", command=["node", "server.js"]
+                ),
+                "control": False,
+            },
+        )
+    assert sidecar_exc.value.reason is None
+
+    # 2. Manifests inside node_modules / .venv / dist / .next do not suppress refusal.
+    ignored_repo = tmp_path / "ignored"
+    ignored_repo.mkdir()
+    _write_repo_files(
+        ignored_repo,
+        {
+            "package.json": {"name": "app"},
+            "bun.lock": "{}",
+            "server.ts": "Bun.serve({port:4111,fetch:()=>new Response('ok')});\n",
+            "node_modules/dep/package.json": {"name": "dep"},
+            ".venv/lib/pyproject.toml": "[project]\nname = 'venv'\n",
+            "dist/package.json": {"name": "dist"},
+            ".next/package.json": {"name": "next"},
+        },
+    )
+    ignored_failure = native_js_lockfile_refusal(
+        ignored_repo,
+        _contract(language="bun", command=["bun", "run", "server.ts"]),
+    )
+    assert ignored_failure is not None
+    assert ignored_failure.code == "runtime_bun_package_manager_missing"
+    assert "package.json" in ignored_failure.message
+    assert "bun.lock" in ignored_failure.message
+
+    # 3. Sole runnable JS package inside a subfolder still refuses and names the folder + lockfile.
+    sub_repo = tmp_path / "sub"
+    sub_repo.mkdir()
+    _write_repo_files(
+        sub_repo,
+        {
+            "agent/package.json": {"name": "agent"},
+            "agent/bun.lock": "{}",
+            "agent/server.js": "",
+        },
+    )
+    sub_contract = _contract(language="node", command=["node", "server.js"])
+    sub_failure = native_js_lockfile_refusal(sub_repo, sub_contract, subfolder="agent")
+    assert sub_failure is not None
+    assert sub_failure.code == "runtime_node_lock_required"
+    assert "agent/package.json" in sub_failure.message
+    assert "agent/bun.lock" in sub_failure.message
+    with pytest.raises(BundleAuthorError) as sub_exc:
+        _plan_source_process(
+            sub_repo,
+            **_plan_kwargs(
+                sub_repo / "agent", language="node", command=["node", "server.js"]
+            ),
+        )
+    assert sub_exc.value.reason == FailureReason(
+        code=ReasonCode.JS_MANIFEST_INVALID,
+        owner=RepairOwner.SOURCE,
+    )
+    assert str(sub_exc.value) == sub_failure.message
