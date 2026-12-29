@@ -24,7 +24,7 @@ import time
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args
 
 # Main thread only: with livekit installed this import registers plugins.
 try:
@@ -35,6 +35,7 @@ except Exception:  # noqa: BLE001 - generalized callable repos may not install f
 
 _PROMPT_PARAMS = (
     "prompt",
+    "user_prompt",
     "message",
     "task",
     "query",
@@ -377,6 +378,294 @@ def _text_of(content: Any, depth: int = 0) -> str:
 # --- end text_of ---
 
 
+_MAX_THREAD_STATES = 256
+
+
+def _remember_thread_state(store: dict[str, Any], key: str, value: Any) -> None:
+    if key in store:
+        del store[key]
+    elif len(store) >= _MAX_THREAD_STATES:
+        oldest = next(iter(store))
+        del store[oldest]
+    store[key] = value
+
+
+def _is_fresh_conversation(messages: list[dict[str, Any]]) -> bool:
+    return not any(
+        str(item.get("role") or "").strip().lower() in _AGENT_ROLES
+        for item in messages
+    )
+
+
+def _default_schema_instance(schema: Any) -> Any:
+    """Construct ``schema()`` when ``schema`` is a zero-arg dataclass or Pydantic BaseModel."""
+    if not isinstance(schema, type):
+        return None
+    is_supported = dataclasses.is_dataclass(schema)
+    if not is_supported:
+        try:
+            from pydantic import BaseModel
+
+            is_supported = issubclass(schema, BaseModel)
+        except Exception:  # noqa: BLE001 - pydantic optional or non-class schema
+            is_supported = False
+    if not is_supported:
+        return None
+    try:
+        return schema()
+    except Exception:  # noqa: BLE001 - required fields or validation prevent zero-arg defaults
+        return None
+
+
+def _is_pydantic_ai_agent(obj: Any) -> bool:
+    """Whether ``obj`` is an instance of a Pydantic AI ``Agent`` / ``AbstractAgent``."""
+    if obj is None or inspect.isclass(obj) or "pydantic_ai" not in sys.modules:
+        return False
+    for module_name, class_name in (
+        ("pydantic_ai.agent", "AbstractAgent"),
+        ("pydantic_ai", "Agent"),
+    ):
+        try:
+            mod = importlib.import_module(module_name)
+            cls = getattr(mod, class_name, None)
+        except Exception:  # noqa: BLE001 - optional customer framework
+            continue
+        if isinstance(cls, type) and isinstance(obj, cls):
+            return True
+    return False
+
+
+def _wrap_pydantic_ai_agent(agent: Any, *, prefer_method: str | None = None) -> Any:
+    """Wrap a Pydantic AI ``Agent`` so each turn passes ``user_prompt`` and native ``message_history``."""
+    use_sync = prefer_method == "run_sync" and callable(
+        getattr(agent, "run_sync", None)
+    )
+    if not use_sync and callable(getattr(agent, "run", None)):
+        runner = agent.run
+    elif callable(getattr(agent, "run_sync", None)):
+        runner = agent.run_sync
+        use_sync = True
+    else:
+        return agent
+
+    try:
+        params = inspect.signature(runner).parameters
+        has_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = True
+
+    accepts_history = "message_history" in params or has_var_kw
+    accepts_conversation_id = "conversation_id" in params
+    accepts_deps = "deps" in params
+    deps_type = getattr(agent, "deps_type", None)
+    state_by_thread: dict[str, tuple[list[Any], Any]] = {}
+    lock = threading.Lock()
+
+    def _prepare_call(
+        payload: dict[str, Any],
+    ) -> tuple[str, str, Any, dict[str, Any]]:
+        utterance, messages, thread_id = _utterance_and_messages(payload)
+        key = thread_id.strip()
+        history: list[Any] | None = None
+        deps: Any = None
+        if key:
+            with lock:
+                if _is_fresh_conversation(messages):
+                    state_by_thread.pop(key, None)
+                elif key in state_by_thread:
+                    history, deps = state_by_thread[key]
+        if deps is None and accepts_deps:
+            deps = _default_schema_instance(deps_type)
+        kwargs: dict[str, Any] = {}
+        if history and accepts_history:
+            kwargs["message_history"] = list(history)
+        if key and accepts_conversation_id:
+            kwargs["conversation_id"] = key
+        if deps is not None and accepts_deps:
+            kwargs["deps"] = deps
+        return utterance, key, deps, kwargs
+
+    def _record_result(key: str, deps: Any, result: Any) -> None:
+        if not key:
+            return
+        all_messages_fn = getattr(result, "all_messages", None)
+        if not callable(all_messages_fn):
+            return
+        try:
+            next_history = list(all_messages_fn())
+        except Exception:  # noqa: BLE001 - best-effort conversation history capture
+            return
+        with lock:
+            _remember_thread_state(state_by_thread, key, (next_history, deps))
+
+    if use_sync:
+
+        def _run_pydantic_ai_sync(payload: dict[str, Any]) -> Any:
+            utterance, key, deps, kwargs = _prepare_call(payload)
+            result = runner(utterance, **kwargs)
+            _record_result(key, deps, result)
+            return result
+
+        return _run_pydantic_ai_sync
+
+    async def _run_pydantic_ai_async(payload: dict[str, Any]) -> Any:
+        utterance, key, deps, kwargs = _prepare_call(payload)
+        result = runner(utterance, **kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        _record_result(key, deps, result)
+        return result
+
+    return _run_pydantic_ai_async
+
+
+def _openai_agents_runner(obj: Any) -> Any:
+    """Return ``agents.Runner`` if ``obj`` is an OpenAI Agents SDK ``Agent``, else None."""
+    if obj is None or inspect.isclass(obj) or "agents" not in sys.modules:
+        return None
+    try:
+        agents_mod = importlib.import_module("agents")
+    except Exception:  # noqa: BLE001 - optional customer framework
+        return None
+    runner = getattr(agents_mod, "Runner", None)
+    if runner is None or not callable(getattr(runner, "run", None)):
+        return None
+    for class_name in ("AgentBase", "Agent"):
+        cls = getattr(agents_mod, class_name, None)
+        if isinstance(cls, type) and isinstance(obj, cls):
+            return runner
+    return None
+
+
+def _openai_agent_context_schema(agent: Any) -> type | None:
+    """Infer a zero-arg constructible context schema from ``Agent[TContext]`` or its handoffs."""
+    candidates: list[Any] = [agent]
+    for item in getattr(agent, "handoffs", ()) or ():
+        candidates.append(item)
+        nested = getattr(item, "agent", None)
+        if nested is not None:
+            candidates.append(nested)
+    for candidate in candidates:
+        orig = getattr(candidate, "__orig_class__", None)
+        if orig is None:
+            continue
+        for arg in get_args(orig):
+            if _default_schema_instance(arg) is not None:
+                return arg
+    return None
+
+
+def _normalize_openai_input_items(
+    messages: list[dict[str, Any]], utterance: str
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for message in messages:
+        role = str(message.get("role") or "").strip().lower()
+        if role not in ("user", "assistant"):
+            continue
+        content = message.get("content")
+        if content is None:
+            continue
+        text = _extract_content_blocks(content)
+        if text:
+            items.append({"role": role, "content": text})
+    if utterance and (
+        not items
+        or items[-1].get("role") != "user"
+        or items[-1].get("content") != utterance
+    ):
+        items.append({"role": "user", "content": utterance})
+    if not items:
+        items.append({"role": "user", "content": utterance})
+    return items
+
+
+def _wrap_openai_agent(root_agent: Any, runner: Any) -> Any:
+    """Wrap an OpenAI Agents SDK ``Agent`` so turns invoke ``Runner.run`` with per-thread state."""
+    context_schema = _openai_agent_context_schema(root_agent)
+    try:
+        params = inspect.signature(runner.run).parameters
+        accepts_context = "context" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_context = True
+
+    state_by_thread: dict[str, tuple[Any, list[dict[str, Any]], Any]] = {}
+    lock = threading.Lock()
+
+    async def _run_openai_agent(payload: dict[str, Any]) -> Any:
+        utterance, messages, thread_id = _utterance_and_messages(payload)
+        key = thread_id.strip()
+        fresh = not key or _is_fresh_conversation(messages)
+        prior: tuple[Any, list[dict[str, Any]], Any] | None = None
+        if key:
+            with lock:
+                if fresh:
+                    state_by_thread.pop(key, None)
+                else:
+                    prior = state_by_thread.get(key)
+        if prior is not None:
+            current_agent, prior_items, context = prior
+            input_items = [*prior_items, {"role": "user", "content": utterance}]
+        else:
+            current_agent = root_agent
+            context = _default_schema_instance(context_schema)
+            input_items = (
+                [{"role": "user", "content": utterance}]
+                if fresh
+                else _normalize_openai_input_items(messages, utterance)
+            )
+        run_kwargs: dict[str, Any] = {}
+        if context is not None and accepts_context:
+            run_kwargs["context"] = context
+        result = runner.run(current_agent, input_items, **run_kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        if key:
+            to_input_list = getattr(result, "to_input_list", None)
+            if callable(to_input_list):
+                try:
+                    next_items = list(to_input_list())
+                except Exception:  # noqa: BLE001 - fallback to message transcript
+                    next_items = [
+                        *input_items,
+                        {"role": "assistant", "content": _json_body(result)["content"]},
+                    ]
+            else:
+                next_items = [
+                    *input_items,
+                    {"role": "assistant", "content": _json_body(result)["content"]},
+                ]
+            next_agent = getattr(result, "last_agent", None) or current_agent
+            with lock:
+                _remember_thread_state(
+                    state_by_thread, key, (next_agent, next_items, context)
+                )
+        return result
+
+    return _run_openai_agent
+
+
+def _adapt_entrypoint(obj: Any) -> Any:
+    """Adapt framework agent instances and bound run methods that need SDK-aware invocation."""
+    if callable(obj):
+        if getattr(obj, "__name__", None) in ("run", "run_sync"):
+            owner = getattr(obj, "__self__", None)
+            if _is_pydantic_ai_agent(owner):
+                return _wrap_pydantic_ai_agent(owner, prefer_method=obj.__name__)
+        return obj
+    if _is_pydantic_ai_agent(obj):
+        return _wrap_pydantic_ai_agent(obj)
+    runner = _openai_agents_runner(obj)
+    if runner is not None:
+        return _wrap_openai_agent(obj, runner)
+    return obj
+
+
 def _load_callback() -> Any:
     target = os.environ["ALK_CALLBACK_ENTRYPOINT"]
     module_name, separator, attribute = target.partition(":")
@@ -439,6 +728,7 @@ def _load_callback() -> Any:
             "(likely an argparse CLI); use interface.kind='command' with the CLI "
             "command instead of kind='callable'"
         ) from None
+    obj = _adapt_entrypoint(obj)
     if not callable(obj):
         raise RuntimeError(f"callback entrypoint is not callable: {target!r}")
     return obj
@@ -607,7 +897,15 @@ def _reply_text(value: Any) -> str:
 
 # Keys a callback's dict commonly puts its answer under, read in this order when it
 # has no ``content`` or ``message``.
-_ANSWER_KEYS = ("output", "result", "response", "text", "answer", "final_result")
+_ANSWER_KEYS = (
+    "output",
+    "final_output",
+    "result",
+    "response",
+    "text",
+    "answer",
+    "final_result",
+)
 
 # Keys a flat reply never sends: a model's reasoning and its signatures.
 _REASONING_KEYS = frozenset(
@@ -689,12 +987,13 @@ def _speaks(value: Mapping) -> bool:
     )
 
 
-def _object_text(value: Any) -> str:
+def _object_text(value: Any, depth: int = 0) -> str:
     """The reply in an object that is not a dict.
 
     A number is its digits and bytes are their text. A message, a block or a list of
-    them is read by the shared rule; else a ``text``, ``output``, ``result`` or
-    ``response`` field is (a LlamaIndex ``Response`` keeps its text in ``response``).
+    them is read by the shared rule; else a ``final_output``, ``text``, ``output``,
+    ``result`` or ``response`` field is (a LlamaIndex ``Response`` keeps its text in
+    ``response``, Pydantic AI in ``output``, and OpenAI Agents SDK in ``final_output``).
     Any other object's printed form is never the reply. An object whose printed form
     is the default ``<... object at 0x...>`` is a class the entrypoint did not run, and
     is said so.
@@ -709,10 +1008,31 @@ def _object_text(value: Any) -> str:
         or getattr(value, "content", None) is not None
     ):
         return _reply_text(value)
-    for attr in ("text", "output", "result", "response"):
+    for attr in ("final_output", "text", "output", "result", "response"):
         candidate = getattr(value, attr, None)
         if isinstance(candidate, (str, list)):
             return _reply_text(candidate)
+        if (
+            not depth
+            and candidate is not None
+            and candidate is not value
+            and (
+                isinstance(candidate, (dict, int, float, bytes, bytearray))
+                or callable(getattr(candidate, "model_dump", None))
+                or (
+                    dataclasses.is_dataclass(candidate)
+                    and not isinstance(candidate, type)
+                )
+            )
+        ):
+            if dataclasses.is_dataclass(candidate) and not isinstance(candidate, type):
+                if _is_block_or_message(candidate):
+                    return _reply_text(candidate)
+                try:
+                    candidate = dataclasses.asdict(candidate)
+                except Exception:  # noqa: BLE001 - non-deepcopyable field inside dataclass
+                    return ""
+            return _json_body(candidate, depth + 1)["content"]
     if hasattr(value, "content"):
         return ""  # a message with no content is an empty turn, not an unrun class
     rendered = repr(value)
@@ -767,7 +1087,7 @@ def _json_body(value: Any, depth: int = 0) -> dict[str, Any]:
             return {"content": ""}
         return {"content": _json_body(final, depth + 1)["content"]}
     else:
-        body = {"content": _object_text(value)}
+        body = {"content": _object_text(value, depth)}
     if "content" in body and not isinstance(body["content"], str):
         body["content"] = _reply_text(body["content"])
     if "content" not in body and "message" in body:
@@ -852,6 +1172,36 @@ def _wants_agent_input(callback: Any, params: list[inspect.Parameter]) -> bool:
     return name == "agent_callback" and len(positional) == 1
 
 
+def _expects_non_sequence_object(annotation: Any) -> bool:
+    """Whether ``annotation`` explicitly names a non-sequence object rather than a message list."""
+    if annotation is inspect.Parameter.empty or annotation is None:
+        return False
+    if annotation is Any or annotation is object:
+        return False
+    text = (
+        annotation
+        if isinstance(annotation, str)
+        else (
+            annotation.__name__ if isinstance(annotation, type) else str(annotation)
+        )
+    ).lower()
+    return not any(
+        token in text
+        for token in (
+            "list",
+            "sequence",
+            "iterable",
+            "collection",
+            "tuple",
+            "any",
+            "object",
+            "dict",
+            "mapping",
+            "message",
+        )
+    )
+
+
 def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
     utterance, messages, thread_id = _utterance_and_messages(payload)
     try:
@@ -881,11 +1231,27 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
             break
     for name in _MESSAGES_PARAMS:
         if name in param_map:
+            param = param_map[name]
+            if (
+                name == "conversation"
+                and matched
+                and param.default is not inspect.Parameter.empty
+                and _expects_non_sequence_object(param.annotation)
+            ):
+                continue
             bound_kwargs[name] = messages
             matched = True
             break
     for name in _THREAD_PARAMS:
         if name in param_map:
+            if name == "conversation_id" and "conversation" in bound_kwargs:
+                continue
+            if (
+                name == "conversation_id"
+                and not thread_id
+                and param_map[name].default is not inspect.Parameter.empty
+            ):
+                continue
             bound_kwargs[name] = thread_id
             break
     if not matched:
