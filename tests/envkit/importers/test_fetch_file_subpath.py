@@ -51,3 +51,61 @@ def test_list_hf_files_falls_back_to_parent_for_single_file_subpath() -> None:
     assert len(requested_urls) == 2
     assert requested_urls[0].endswith("/tree/e8e81e4945270b6212204bad99de1e598f7fb077/music.parquet?recursive=true")
     assert requested_urls[1].endswith("/tree/e8e81e4945270b6212204bad99de1e598f7fb077")
+    # Single-file subpath resolves directly to music.parquet (not music.parquet/music.parquet).
+    _clean, url = fetcher._resolve_file_url(ref, "music.parquet")
+    assert url.endswith("/resolve/e8e81e4945270b6212204bad99de1e598f7fb077/music.parquet")
+
+
+def test_list_hf_files_extensionless_single_file_and_missing_subpath_error() -> None:
+    import pytest
+
+    # Extensionless single-file subpath (#LICENSE) resolves cleanly without dot heuristic.
+    fetcher = HttpFetcher()
+    ref_license = UpstreamRef(
+        ecosystem=Ecosystem.MIMO,
+        source_kind=SourceKind.HF_DATASET,
+        repo="org/repo",
+        revision="b" * 40,
+        subpath="LICENSE",
+    )
+
+    def fake_get_json_license(
+        url: str, *, source_kind: SourceKind
+    ) -> tuple[Any, dict[str, str]]:
+        del source_kind
+        if url.endswith("/LICENSE?recursive=true"):
+            raise UpstreamImportError(
+                ImportErrorCode.UPSTREAM_GONE, "404", "file", exit_code=2
+            )
+        return ([{"type": "file", "path": "LICENSE", "size": 500}], {})
+
+    fetcher._get_json = fake_get_json_license  # type: ignore[method-assign]
+    assert fetcher._list_hf_files(ref_license) == (("LICENSE", 500),)
+    _clean, resolved_url = fetcher._resolve_file_url(ref_license, "LICENSE")
+    assert resolved_url.endswith(f"/resolve/{'b' * 40}/LICENSE")
+
+    # Missing directory subpath under existing parent re-raises UPSTREAM_GONE (not empty list).
+    fetcher2 = HttpFetcher()
+    ref_missing = UpstreamRef(
+        ecosystem=Ecosystem.MIMO,
+        source_kind=SourceKind.HF_DATASET,
+        repo="org/repo",
+        revision="b" * 40,
+        subpath="does-not-exist",
+    )
+
+    def fake_get_json_missing(
+        url: str, *, source_kind: SourceKind
+    ) -> tuple[Any, dict[str, str]]:
+        del source_kind
+        if "does-not-exist" in url:
+            raise UpstreamImportError(
+                ImportErrorCode.UPSTREAM_GONE, "404", "missing", exit_code=2
+            )
+        return ([{"type": "file", "path": "other.parquet", "size": 100}], {})
+
+    fetcher2._get_json = fake_get_json_missing  # type: ignore[method-assign]
+    with pytest.raises(UpstreamImportError) as exc_info:
+        fetcher2._list_hf_files(ref_missing)
+    assert exc_info.value.code is ImportErrorCode.UPSTREAM_GONE
+

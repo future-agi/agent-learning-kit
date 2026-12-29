@@ -3328,7 +3328,15 @@ def test_certified_releases_include_platform_register_contract_files(
     with tarfile.open(env_tar, "r:gz") as tf:
         assert "policy.json" in tf.getnames()
         policy = json.loads(tf.extractfile("policy.json").read().decode("utf-8"))
-        assert policy["title"] == "Parcel desk"
+        assert policy == {"rules": []}
+    # Verify canonical ALK Policy schema loads cleanly via load_policy().
+    from fi.alk.harness.releases import load_policy
+
+    extracted_env = tmp_path / "extracted_env"
+    with tarfile.open(env_tar, "r:gz") as tf:
+        tf.extractall(extracted_env)
+    loaded_policy = load_policy(extracted_env)
+    assert loaded_policy.rules == []
 
     for archive_name in (SUITE_RELEASE_ARCHIVE, PUBLIC_SUITE_RELEASE_ARCHIVE):
         suite_tar = out_dir / archive_name

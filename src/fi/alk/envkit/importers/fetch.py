@@ -617,6 +617,7 @@ class HttpFetcher:
         self._dns_resolver = dns_resolver
         self._total_bytes_read = 0
         self._known_sha256: dict[tuple[SourceKind, str, str, str], str] = {}
+        self._single_file_subpaths: set[tuple[SourceKind, str, str, str]] = set()
         self._owns_client = client is None
         if client is not None:
             self._client = client
@@ -864,6 +865,9 @@ class HttpFetcher:
         if not ref.subpath:
             return clean
         if clean == ref.subpath:
+            self._single_file_subpaths.add(
+                (ref.source_kind, ref.repo, ref.revision, ref.subpath)
+            )
             return PurePosixPath(clean).name
         prefix = f"{ref.subpath}/"
         if clean.startswith(prefix):
@@ -898,6 +902,7 @@ class HttpFetcher:
         results: list[tuple[str, int]] = []
         seen_pages = 0
         fallback_to_parent = False
+        fallback_error: UpstreamImportError | None = None
         while next_url is not None:
             seen_pages += 1
             if seen_pages > 200:
@@ -919,6 +924,7 @@ class HttpFetcher:
                     # Single-file '#subpath' (e.g. '#music.parquet') returns 404 on HF /tree/<rev>/<file>.
                     # Query its parent directory once and let _filter_subpath select the exact file.
                     fallback_to_parent = True
+                    fallback_error = exc
                     parent_dir = str(PurePosixPath(ref.subpath).parent)
                     if parent_dir in ("", "."):
                         next_url = base_url
@@ -968,6 +974,9 @@ class HttpFetcher:
             link_header = headers.get("link", "")
             match = _NEXT_LINK_RE.search(link_header)
             next_url = match.group(1) if match else None
+
+        if fallback_error is not None and not results:
+            raise fallback_error
 
         results.sort(key=lambda pair: pair[0])
         return tuple(results)
@@ -1023,6 +1032,9 @@ class HttpFetcher:
                     "Narrow the imported tree using '#subpath'.",
                     exit_code=2,
                 )
+        if fallback_error is not None and not results:
+            raise fallback_error
+
         results.sort(key=lambda pair: pair[0])
         return tuple(results)
 
@@ -1033,7 +1045,8 @@ class HttpFetcher:
             upstream_path = clean_path
         elif clean_path == ref.subpath or (
             clean_path == PurePosixPath(ref.subpath).name
-            and "." in PurePosixPath(ref.subpath).name
+            and (ref.source_kind, ref.repo, ref.revision, ref.subpath)
+            in self._single_file_subpaths
         ):
             upstream_path = ref.subpath
         else:
@@ -1380,30 +1393,33 @@ class HttpFetcher:
                             exit_code=2,
                         )
                     content_range = response.headers.get("content-range", "").strip()
-                    if content_range:
-                        match = _CONTENT_RANGE_RE.fullmatch(content_range)
-                        if match is None:
-                            raise _RangeNotSupportedError(
-                                f"Unexpected Content-Range header: {content_range!r}"
-                            )
-                        cr_start = int(match.group(1))
-                        cr_end = int(match.group(2))
-                        cr_total = match.group(3)
-                        if cr_start != start or cr_end != end:
-                            raise _RangeNotSupportedError(
-                                f"Server returned range {cr_start}-{cr_end} instead of {start}-{end}"
-                            )
-                        if (
-                            expected_total_size is not None
-                            and cr_total != "*"
-                            and int(cr_total) != expected_total_size
-                        ):
-                            raise UpstreamImportError(
-                                ImportErrorCode.INTEGRITY_MISMATCH,
-                                f"Upstream Parquet size changed ({cr_total} != {expected_total_size}).",
-                                "Refusing inconsistent upstream file size during range streaming.",
-                                exit_code=2,
-                            )
+                    if not content_range:
+                        raise _RangeNotSupportedError(
+                            "HTTP 206 Partial Content response missing required Content-Range header"
+                        )
+                    match = _CONTENT_RANGE_RE.fullmatch(content_range)
+                    if match is None:
+                        raise _RangeNotSupportedError(
+                            f"Unexpected Content-Range header: {content_range!r}"
+                        )
+                    cr_start = int(match.group(1))
+                    cr_end = int(match.group(2))
+                    cr_total = match.group(3)
+                    if cr_start != start or cr_end != end:
+                        raise _RangeNotSupportedError(
+                            f"Server returned range {cr_start}-{cr_end} instead of {start}-{end}"
+                        )
+                    if (
+                        expected_total_size is not None
+                        and cr_total != "*"
+                        and int(cr_total) != expected_total_size
+                    ):
+                        raise UpstreamImportError(
+                            ImportErrorCode.INTEGRITY_MISMATCH,
+                            f"Upstream Parquet size changed ({cr_total} != {expected_total_size}).",
+                            "Refusing inconsistent upstream file size during range streaming.",
+                            exit_code=2,
+                        )
                     chunks: list[bytes] = []
                     got = 0
                     for chunk in response.iter_bytes(chunk_size=65536):
@@ -1571,9 +1587,12 @@ class HttpFetcher:
             is_parquet = lower.endswith(".parquet")
             if is_parquet:
                 file_size = file_sizes.get(rel_path, 0)
+                # Keep full-file SHA-256 verification via read_bytes(allow_shard_cap=True)
+                # whenever limit is None and the shard fits within the remaining budget.
+                # Stream via HTTP 206 Range only for bounded partial reads (>16 MiB) or
+                # shards exceeding the remaining cumulative byte cap.
                 should_stream_parquet = file_size > 0 and (
-                    file_size > self.max_file_bytes
-                    or self._total_bytes_read + file_size > self.max_total_bytes
+                    self._total_bytes_read + file_size > self.max_total_bytes
                     or (
                         limit is not None
                         and file_size > _PARQUET_RANGE_THRESHOLD_BYTES
@@ -1581,6 +1600,7 @@ class HttpFetcher:
                 )
                 if should_stream_parquet:
                     remaining = (limit - yielded) if limit is not None else None
+                    file_yielded = 0
                     try:
                         for row in self._stream_parquet_rows(
                             ref,
@@ -1590,10 +1610,20 @@ class HttpFetcher:
                         ):
                             yield row
                             yielded += 1
+                            file_yielded += 1
                             if limit is not None and yielded >= limit:
                                 return
                         continue
                     except _RangeNotSupportedError:
+                        # Never fall back after already yielding rows from this file —
+                        # doing so would silently emit duplicate rows from row 0.
+                        if file_yielded > 0:
+                            raise UpstreamImportError(
+                                ImportErrorCode.FETCH_DENIED,
+                                f"Upstream stopped honoring HTTP Range requests mid-file for {rel_path!r} after {file_yielded} row(s).",
+                                "Retry the import or use a mirror with stable HTTP 206 Range support.",
+                                exit_code=2,
+                            ) from None
                         # Server does not support HTTP 206 Range requests; fall back to
                         # full-file download only if it fits within the cumulative cap.
                         if self._total_bytes_read + file_size > self.max_total_bytes:

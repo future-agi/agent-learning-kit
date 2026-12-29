@@ -73,6 +73,7 @@ from fi.alk.harness.public_material import inspect_public_file
 from fi.alk.harness.releases import (
     ENVIRONMENT_MANIFEST,
     ENVIRONMENT_RELEASE_SCHEMA,
+    POLICY,
     PROOFS,
     PROVISION,
     SCENARIOS,
@@ -82,6 +83,7 @@ from fi.alk.harness.releases import (
     TOOLS,
     WORLD,
     HandlerMode,
+    Policy,
     PolicyProfile,
     ReleaseError,
     SuiteScenario,
@@ -2448,14 +2450,8 @@ def _seal_python_wheel_environment(
         json.dumps(tools_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    policy_payload = {
-        "domain": manifest.domain.value,
-        "title": manifest.title,
-        "summary": manifest.summary,
-        "policy": manifest.summary or manifest.title,
-        "wiki": manifest.summary or manifest.title,
-    }
-    (env_dir / "policy.json").write_text(
+    policy_payload = Policy(rules=[]).model_dump(mode="json")
+    (env_dir / POLICY).write_text(
         json.dumps(policy_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
@@ -2636,9 +2632,11 @@ def _seal_python_wheel_releases(
             "scenario_name": f"{manifest.title} · {task.id}",
             "name": manifest.title,
             "situation": (
-                str(task.prompt)[:500]
-                if task.split == TRAIN
+                task.prompt[:500]
+                if task.split == TRAIN and isinstance(task.prompt, str)
                 else f"Held-out evaluation task ({task.id})"
+                if task.split != TRAIN
+                else f"Training task ({task.id})"
             ),
             "outcome": "Verified by sealed env_package verifier.",
         }
@@ -5983,14 +5981,8 @@ def _seal_harbor_releases(
         json.dumps(list(tool_definitions), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    harbor_policy_payload = {
-        "domain": manifest.domain.value,
-        "title": manifest.title,
-        "summary": manifest.summary,
-        "policy": manifest.summary or manifest.title,
-        "wiki": manifest.summary or manifest.title,
-    }
-    (env_dir / "policy.json").write_text(
+    harbor_policy_payload = Policy(rules=[]).model_dump(mode="json")
+    (env_dir / POLICY).write_text(
         json.dumps(harbor_policy_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )

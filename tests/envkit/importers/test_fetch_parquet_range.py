@@ -156,3 +156,74 @@ def test_fetch_range_bytes_rejects_200_and_size_mismatch_and_total_cap() -> None
             expected_total_size=999,
         )
     assert exc_cap.value.code is ImportErrorCode.SIZE_LIMIT
+
+    # HTTP 206 without Content-Range MUST be rejected as _RangeNotSupportedError.
+    def handler_missing_cr(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(206, content=b"01234567")
+
+    fetcher4 = HttpFetcher(
+        transport=httpx.MockTransport(handler_missing_cr),
+        dns_resolver=_public_dns,
+    )
+    with pytest.raises(_RangeNotSupportedError):
+        fetcher4._fetch_range_bytes(
+            url,
+            source_kind=SourceKind.HF_DATASET,
+            start=0,
+            end=7,
+            expected_total_size=100,
+        )
+
+
+def test_read_rows_refuses_mid_file_range_drop_without_duplicate_rows() -> None:
+    """If Range fails AFTER yielding rows, read_rows must fail-closed instead of duplicating from row 0."""
+    fetcher = HttpFetcher(dns_resolver=_public_dns)
+    ref = _make_ref()
+    fetcher.list_files = lambda _ref: (("data/train.parquet", 250 * 1024 * 1024),)  # type: ignore[method-assign]
+
+    def partial_then_drop(*_args: object, **_kwargs: object):
+        yield {"prompt": "q1"}
+        yield {"prompt": "q2"}
+        raise _RangeNotSupportedError("server stopped honoring Range")
+
+    fetcher._stream_parquet_rows = partial_then_drop  # type: ignore[method-assign]
+
+    collected: list[dict[str, object]] = []
+    with pytest.raises(UpstreamImportError) as exc_info:
+        for row in fetcher.read_rows(ref, "train", limit=10):
+            collected.append(dict(row))
+    assert exc_info.value.code is ImportErrorCode.FETCH_DENIED
+    assert len(collected) == 2
+
+
+def test_read_rows_keeps_sha256_read_bytes_for_64_to_200mb_full_parquet() -> None:
+    """When limit=None and a 100 MiB shard fits inside max_total_bytes, use read_bytes (SHA-256 verified)."""
+    fetcher = HttpFetcher(dns_resolver=_public_dns)
+    ref = _make_ref()
+    shard_size = 100 * 1024 * 1024
+    fetcher.list_files = lambda _ref: (("data/train.parquet", shard_size),)  # type: ignore[method-assign]
+
+    called: list[str] = []
+
+    def fail_if_streamed(*_args: object, **_kwargs: object):
+        called.append("stream")
+        yield {"prompt": "unexpected"}
+
+    def fake_read_bytes(*_args: object, **_kwargs: object) -> bytes:
+        called.append("read_bytes")
+        raise UpstreamImportError(
+            ImportErrorCode.INTEGRITY_MISMATCH,
+            "sha256 checked",
+            "sentinel",
+            exit_code=2,
+        )
+
+    fetcher._stream_parquet_rows = fail_if_streamed  # type: ignore[method-assign]
+    fetcher.read_bytes = fake_read_bytes  # type: ignore[method-assign]
+
+    with pytest.raises(UpstreamImportError) as exc_info:
+        list(fetcher.read_rows(ref, "train", limit=None))
+    assert exc_info.value.code is ImportErrorCode.INTEGRITY_MISMATCH
+    assert called == ["read_bytes"]
+

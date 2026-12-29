@@ -441,19 +441,25 @@ class HostedAgentCallRunner:
             source_key,
             scenario.scenario_key,
         )
-        if is_benchmark_world and not str(document.get("instruction") or "").strip():
+        raw_instruction = document.get("instruction")
+        if is_benchmark_world and not (
+            isinstance(raw_instruction, str) and raw_instruction.strip()
+        ):
             bench_obs = (runtime.metadata or {}).get("benchmark_observation")
-            obs_prompt = (
-                str(
-                    bench_obs.get("prompt") or bench_obs.get("instruction") or ""
-                ).strip()
-                if isinstance(bench_obs, Mapping)
-                else ""
-            )
-            fallback_instruction = (
-                str(document.get("prompt") or document.get("user_instruction") or "").strip()
-                or obs_prompt
-            )
+            obs_prompt = ""
+            if isinstance(bench_obs, Mapping):
+                for key in ("prompt", "instruction"):
+                    candidate = bench_obs.get(key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        obs_prompt = candidate.strip()
+                        break
+            fallback_instruction = ""
+            for key in ("prompt", "user_instruction"):
+                candidate = document.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    fallback_instruction = candidate.strip()
+                    break
+            fallback_instruction = fallback_instruction or obs_prompt
             if fallback_instruction:
                 document = {**document, "instruction": fallback_instruction}
         conversation_scenario = _conversation_scenario(document)
