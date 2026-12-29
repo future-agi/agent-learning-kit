@@ -21,7 +21,8 @@ All notable release changes for Agent Learning Kit are tracked here.
     or `run_sync` with custom signatures or plain `str`/`dict` results on the plain callback path while
     keeping framework `Agent` runs wrapped; prefer overridden `run_chat_completion`/
     `run_chat_completion_async` ahead of `run_api`/`run_api_async` on Hayhooks wrappers and pick the
-    highest-priority fillable run method lazily (falling back to plain `run` when overridden Hayhooks
+    highest-priority fillable run method lazily (deferring `**kwargs`-only chat methods whose parameters
+    are hidden behind any other fillable method, and falling back to plain `run` when overridden Hayhooks
     methods require unfillable parameters).
   - MCP, stdio, world, and Node hook follow-ups: match JSON-RPC ids in `_extract_mcp_jsonrpc_response` when
     `request_id` is known (preferring exact id matches, then string/int equivalents, then null/missing-id

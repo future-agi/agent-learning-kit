@@ -3136,6 +3136,28 @@ def test_hayhooks_decorated_run_chat_completion_without_wraps_uses_lookup_name(
         "    def run_api(self, question: str) -> str:\n"
         "        return f'api:{question}'\n"
         "\n"
+        "class BareTenantChatAndApiWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_no_wraps\n"
+        "    def run_chat_completion(self, model, messages, body, tenant):\n"
+        "        return f'chat:{tenant}'\n"
+        "\n"
+        "    def run_api(self, question: str) -> str:\n"
+        "        return f'api-tenant:{question}'\n"
+        "\n"
+        "class BareQuestionChatAndApiWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_no_wraps\n"
+        "    def run_chat_completion(self, question: str) -> str:\n"
+        "        return f'chat-q:{question}'\n"
+        "\n"
+        "    def run_api(self, question: str) -> str:\n"
+        "        return f'api-q:{question}'\n"
+        "\n"
         "class DecoratedExtraChatAndApiWrapper(BasePipelineWrapper):\n"
         "    def setup(self):\n"
         "        self.ready = True\n"
@@ -3146,6 +3168,26 @@ def test_hayhooks_decorated_run_chat_completion_without_wraps_uses_lookup_name(
         "\n"
         "    def run_api(self, question: str) -> str:\n"
         "        return f'api-extra:{question}'\n"
+        "\n"
+        "class HiddenChatAndRunWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_no_wraps\n"
+        "    def run_chat_completion(self, model, messages, body):\n"
+        "        return 'chat:' + '|'.join(m['content'] for m in messages)\n"
+        "\n"
+        "    def run(self, message: str) -> str:\n"
+        "        return f'run:{message}'\n"
+        "\n"
+        "class HiddenChatOnlyWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_no_wraps\n"
+        "    def run_chat_completion(self, model, messages, body):\n"
+        "        assert model == 'default' and body['messages'] == messages\n"
+        "        return 'chat-only:' + '|'.join(m['content'] for m in messages)\n"
         "\n"
         "class QueryOnlyChatWrapper(BasePipelineWrapper):\n"
         "    def setup(self):\n"
@@ -3176,8 +3218,12 @@ def test_hayhooks_decorated_run_chat_completion_without_wraps_uses_lookup_name(
     monkeypatch.syspath_prepend(str(tmp_path))
     with _isolated_modules("hayhooks", "hh_decorated_fixture"):
         for target_name, expected in (
-            ("DecoratedChatAndApiWrapper", "chat:weather"),
+            ("DecoratedChatAndApiWrapper", "api:weather"),
+            ("BareTenantChatAndApiWrapper", "api-tenant:weather"),
+            ("BareQuestionChatAndApiWrapper", "api-q:weather"),
             ("DecoratedExtraChatAndApiWrapper", "api-extra:weather"),
+            ("HiddenChatAndRunWrapper", "run:weather"),
+            ("HiddenChatOnlyWrapper", "chat-only:weather"),
             ("QueryOnlyChatWrapper", "chat-query:weather"),
             ("chat_handler", "chat:weather"),
             ("api_handler", "stream:weather"),
@@ -3199,11 +3245,11 @@ def test_hayhooks_decorated_run_chat_completion_without_wraps_uses_lookup_name(
             )
             assert turn["content"] == expected
 
-        # Decorated (*args, **kwargs) run_chat_completion preserves multi-turn history.
+        # A wrapper with only a hidden (*args, **kwargs) chat method still uses it with history.
         module = _load_fresh_adapter_module(
             monkeypatch,
-            "hh_decorated_fixture:DecoratedChatAndApiWrapper",
-            module_name="cb_hh_dec_history",
+            "hh_decorated_fixture:HiddenChatOnlyWrapper",
+            module_name="cb_hh_dec_hidden_only_history",
         )
         cb = module._load_callback()
         turn = _run_adapter_turn(
@@ -3219,7 +3265,7 @@ def test_hayhooks_decorated_run_chat_completion_without_wraps_uses_lookup_name(
                 "new_message": {"role": "user", "content": "weather"},
             },
         )
-        assert turn["content"] == "chat:first|reply|weather"
+        assert turn["content"] == "chat-only:first|reply|weather"
 
 
 def test_can_fill_hayhooks_method_matches_call_hayhooks_method_parity(adapter_module):

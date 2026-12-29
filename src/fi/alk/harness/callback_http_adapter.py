@@ -966,6 +966,7 @@ def _load_callback() -> Any:
                 if hayhooks_methods:
                     first_callable: Any = None
                     first_name: str | None = None
+                    deferred_chat: tuple[Any, str] | None = None
                     for method_name in method_names:
                         candidate = getattr(instance, method_name, None)
                         if not callable(candidate):
@@ -974,9 +975,28 @@ def _load_callback() -> Any:
                             first_callable = candidate
                             first_name = method_name
                         if _can_fill_hayhooks_method(candidate, method_name):
+                            if (
+                                method_name in _HAYHOOKS_RUN_METHODS
+                                and "chat_completion" in method_name
+                            ):
+                                try:
+                                    cand_params = inspect.signature(
+                                        candidate
+                                    ).parameters
+                                except (TypeError, ValueError):
+                                    cand_params = {}
+                                if "messages" not in cand_params and any(
+                                    p.kind is inspect.Parameter.VAR_KEYWORD
+                                    for p in cand_params.values()
+                                ):
+                                    if deferred_chat is None:
+                                        deferred_chat = (candidate, method_name)
+                                    continue
                             bound = candidate
                             bound_name = method_name
                             break
+                    if bound is None and deferred_chat is not None:
+                        bound, bound_name = deferred_chat
                     if bound is None:
                         bound = first_callable
                         bound_name = first_name
