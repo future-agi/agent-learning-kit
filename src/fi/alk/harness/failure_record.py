@@ -44,6 +44,7 @@ _HARNESS_CODES = frozenset(
         "store_statement_failed",
         "resource_capacity_unknown",
         "resource_capacity_unavailable",
+        "runtime_isolation_failed",
     }
 )
 # A seed that failed only for the harness's own fingerprint check.
@@ -94,14 +95,45 @@ def _diagnostic_codes(exc: BaseException) -> tuple[str, ...]:
     return ()
 
 
+def _soft_problem_codes(exc: BaseException) -> tuple[str, ...]:
+    """The codes of soft problems carried by ``exc`` or its explicit ``__cause__`` chain.
+
+    Deliberately skips ``__context__`` so an unrelated hard exception raised inside an ``except``
+    block never inherits a stale CUA soft-certification code.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        problems = getattr(current, "soft_problems", None) or ()
+        if problems:
+            return tuple(
+                str(getattr(item, "code", "")).strip()
+                for item in problems
+                if str(getattr(item, "code", "")).strip()
+            )
+        current = current.__cause__
+    return ()
+
+
 def _own_text(exc: BaseException) -> str:
     return str(exc).split(_AGENT_OUTPUT, 1)[0].strip()
 
 
 def _domain(
-    phase: str, typed: tuple[str, str, str | None, str] | None, codes: set[str]
+    phase: str,
+    typed: tuple[str, str, str | None, str] | None,
+    codes: set[str],
+    *,
+    soft_codes: tuple[str, ...] = (),
 ) -> str:
     """Whose failure this is, decided here from the error itself: the one rule, which the platform reads as `domain`."""
+    if typed is not None and typed[1] == "runtime_isolation_failed":
+        return "harness"
+    if typed is None and any(
+        code.startswith("cua_certification_failed") for code in (*soft_codes, *codes)
+    ):
+        return "harness"
     if phase == "scenarios" and typed is None:
         return "harness"
     if phase != "runtime" or typed is None:
@@ -140,22 +172,32 @@ def record(
         else:
             line = " ".join(redact_outbound_text(_own_text(exc)).split())
             diag_codes = _diagnostic_codes(exc)
+            soft_codes = _soft_problem_codes(exc)
             if typed:
                 code: str | None = typed[1]
             else:
                 first_diag = next(
                     (item.strip() for item in diag_codes if item.strip()), None
                 )
+                first_soft = next(
+                    (item.strip() for item in soft_codes if item.strip()), None
+                )
                 cause = getattr(exc, "cause", None)
                 cause_value = getattr(cause, "value", None)
-                code = first_diag or (
-                    cause_value
-                    if isinstance(cause_value, str) and cause_value
-                    else None
+                code = (
+                    first_diag
+                    or first_soft
+                    or (
+                        cause_value
+                        if isinstance(cause_value, str) and cause_value
+                        else None
+                    )
                 )
             body = {
                 "schema_version": SCHEMA_VERSION,
-                "domain": _domain(phase, typed, set(diag_codes)),
+                "domain": _domain(
+                    phase, typed, set(diag_codes), soft_codes=soft_codes
+                ),
                 "phase": phase,
                 "stage": typed[0] if typed else None,
                 "code": code,

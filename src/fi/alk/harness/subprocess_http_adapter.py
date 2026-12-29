@@ -138,6 +138,84 @@ _TRACING_BANNER = re.compile(
     r"(?:\n+`register` has set this TracerProvider.*\nTo disable this behavior.*)?\n?",
     re.MULTILINE,
 )
+_NPM_SCRIPT_BANNER_LINE = re.compile(r"^>\s+\S+")
+
+
+def _extract_jsonrpc_error(obj: Any) -> str | None:
+    if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0" or "result" in obj:
+        return None
+    err = obj.get("error")
+    if not isinstance(err, dict):
+        return None
+    code = err.get("code")
+    message = err.get("message")
+    if isinstance(code, bool) or not isinstance(code, int) or not isinstance(message, str):
+        return None
+    summary = f"code={code} message={message!r}"
+    data = err.get("data")
+    if data is not None:
+        data_text = data if isinstance(data, str) else json.dumps(data, separators=(",", ":"))
+        summary += f" data={data_text[:200]!r}"
+    return summary
+
+
+def _jsonrpc_error_detail(text: str) -> str | None:
+    """Return a summary when ``text`` is purely raw JSON-RPC 2.0 protocol error envelope(s).
+
+    Accepts a single JSON-RPC 2.0 error object, a JSON-RPC 2.0 error batch array, or an NDJSON
+    stream of JSON-RPC 2.0 envelopes with no ``result`` (optionally preceded by npm/yarn/pnpm
+    ``> pkg@ver start`` script banner lines). Returns ``None`` for prose or markdown mentioning
+    JSON-RPC or whenever any ``result`` payload is present.
+    """
+    cleaned = _ANSI.sub("", text).strip()
+    if not cleaned:
+        return None
+    lines = cleaned.splitlines()
+    start = 0
+    while start < len(lines):
+        stripped = lines[start].strip()
+        if not stripped or _NPM_SCRIPT_BANNER_LINE.match(stripped):
+            start += 1
+            continue
+        break
+    payload = "\n".join(lines[start:]).strip()
+    if not payload or payload[0] not in "{[":
+        return None
+    try:
+        parsed = json.loads(payload)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return _extract_jsonrpc_error(parsed)
+    if isinstance(parsed, list) and parsed:
+        if not all(isinstance(item, dict) and item.get("jsonrpc") == "2.0" for item in parsed):
+            return None
+        if any("result" in item for item in parsed):
+            return None
+        for item in parsed:
+            detail = _extract_jsonrpc_error(item)
+            if detail is not None:
+                return detail
+        return None
+    non_empty = [line.strip() for line in payload.splitlines() if line.strip()]
+    if len(non_empty) < 2:
+        return None
+    frames: list[dict[str, Any]] = []
+    for line in non_empty:
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
+            return None
+        if "result" in frame:
+            return None
+        frames.append(frame)
+    for frame in frames:
+        detail = _extract_jsonrpc_error(frame)
+        if detail is not None:
+            return detail
+    return None
 
 
 def _response_text(stdout: str, stderr: str) -> str:
@@ -147,6 +225,13 @@ def _response_text(stdout: str, stderr: str) -> str:
         if not reply:
             raise RuntimeError(
                 "submitted command produced only an OpenTelemetry tracing startup banner and no chat response"
+            )
+        jsonrpc_error = _jsonrpc_error_detail(reply)
+        if jsonrpc_error is not None:
+            raise RuntimeError(
+                "submitted command returned a JSON-RPC 2.0 protocol error instead of a chat "
+                f"response ({jsonrpc_error}); stdio JSON-RPC/ACP/MCP servers cannot be driven "
+                "as plain-text command chat interfaces"
             )
         return reply[-20_000:]
     detail = _ANSI.sub("", stderr).strip()

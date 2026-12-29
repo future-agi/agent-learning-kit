@@ -124,6 +124,55 @@ class Agent(_Strict):
         return self
 
 
+_CLOSED_BUILD_DETAIL_TOKENS = frozenset(
+    {
+        "subfolder_mismatch",
+        "modality",
+        "provider_ref_required",
+        "provider_ref_not_allowed",
+        "unit_id_repeated",
+        "unit_tool_unknown",
+        "direction_list_unsorted",
+        "setup_hash_mismatch",
+    }
+)
+_CLOSED_AGENT_FIELD_SEGMENTS = frozenset().union(
+    *(
+        model.model_fields.keys()
+        for model in (
+            Agent,
+            BehaviourUnit,
+            Tool,
+            ModelConfig,
+            VoiceConfig,
+            Telephony,
+            ProviderRef,
+            Endpoint,
+        )
+    )
+)
+
+
+def safe_agent_build_detail(detail: str) -> str:
+    """Return ``detail`` iff it is a closed validator token or a path of declared Agent schema fields.
+
+    Every segment of a path must be either an ASCII integer list index or a field name declared on
+    ``Agent`` or its nested strict models, so customer keys or contract values can never pass.
+    """
+    cleaned = detail.strip()
+    if not cleaned or len(cleaned) > 120:
+        return ""
+    if cleaned in _CLOSED_BUILD_DETAIL_TOKENS:
+        return cleaned
+    parts = cleaned.split("/")
+    if all(
+        (part.isascii() and part.isdigit()) or part in _CLOSED_AGENT_FIELD_SEGMENTS
+        for part in parts
+    ):
+        return cleaned
+    return ""
+
+
 class AgentBuildError(ValueError):
     def __init__(
         self,
@@ -997,4 +1046,10 @@ def _sorted_directions(listed: Sequence[str]) -> bool:
 
 def _error_path(error: ValidationError) -> str:
     first = error.errors()[0]
-    return "/".join(str(part) for part in first["loc"])
+    path = "/".join(str(part) for part in first["loc"])
+    if path:
+        return path
+    ctx_err = str((first.get("ctx") or {}).get("error") or "").strip()
+    if ctx_err in _CLOSED_BUILD_DETAIL_TOKENS:
+        return ctx_err
+    return ""

@@ -1786,3 +1786,109 @@ def test_desktop_only_verifier_guidance_omits_browser_only_kinds(tmp_path: Path)
     assert "db or file" in calls_err
     assert "do not use url or dom" in calls_err
     assert "document" not in calls_err.lower()
+
+
+def test_bug28_no_mutation_cap_submit_error_and_closed_form_helper() -> None:
+    """Bug #28: _no_mutation_cap_submit_error fast-rejects over-cap submit/edit before 28 repair turns."""
+    from fi.alk.harness.scenario import (
+        Scenario,
+        SurfaceTask,
+        max_no_mutation_scenarios,
+        no_mutation_cap_violation,
+    )
+    from fi.alk.harness.scenario_tools import _no_mutation_cap_submit_error
+
+    assert [max_no_mutation_scenarios(n) for n in range(1, 8)] == [0, 0, 1, 1, 1, 2, 2]
+
+    nm1 = Scenario(
+        name="nm1",
+        scenario_key="nm1",
+        use_case="search",
+        branch="b1",
+        instruction="refuse",
+        tests="refuse",
+        surface_task=SurfaceTask(
+            category="adversarial_safety",
+            expects_no_mutation=True,
+            verifiers=["db", "guard"],
+            verifier_specs=[
+                {"kind": "db", "table": "items", "where": {"id": "1"}, "expected": {"status": "ok"}, "min_changes": 0, "forbid_other_changes": True},
+                {"kind": "guard"},
+            ],
+        ),
+    )
+    act1 = Scenario(
+        name="act1",
+        scenario_key="act1",
+        use_case="submit",
+        branch="b2",
+        instruction="submit",
+        tests="submit",
+        surface_task=SurfaceTask(
+            category="core_workflow",
+            expects_no_mutation=False,
+            verifiers=["db", "guard"],
+            verifier_specs=[
+                {"kind": "db", "table": "items", "where": {"id": "1"}, "expected": {"status": "done"}},
+                {"kind": "guard"},
+            ],
+        ),
+    )
+    act2 = act1.model_copy(update={"name": "act2", "scenario_key": "act2"})
+
+    # Editing act2 in a 3-scenario suite (1 nm + 2 action) to expects_no_mutation=True -> 2/3 -> rejected!
+    err = _no_mutation_cap_submit_error(
+        {"name": "act2", "surface_task": {"category": "core_workflow", "expects_no_mutation": True}},
+        [nm1, act1, act2],
+        held=act2,
+        target_count=3,
+    )
+    assert err is not None and "surface_no_mutation_cap_exceeded" in err
+    assert "zero_action_baseline" in err
+
+    # Re-editing existing nm1 (still 1/3) is allowed!
+    assert (
+        _no_mutation_cap_submit_error(
+            {"name": "nm1", "surface_task": {"category": "adversarial_safety", "expects_no_mutation": True}},
+            [nm1, act1, act2],
+            held=nm1,
+            target_count=3,
+        )
+        is None
+    )
+
+    # Submitting the 1st no-mutation scenario into a 3-scenario target (0/3 -> 1/3) is allowed!
+    assert (
+        _no_mutation_cap_submit_error(
+            {"name": "nm1", "surface_task": {"category": "adversarial_safety", "expects_no_mutation": True}},
+            [],
+            held=None,
+            target_count=3,
+        )
+        is None
+    )
+
+    # Submitting the 1st no-mutation scenario BEFORE aim_for (target_count=0, kept=[]) is allowed!
+    assert (
+        _no_mutation_cap_submit_error(
+            {"name": "nm1", "surface_task": {"category": "adversarial_safety", "expects_no_mutation": True}},
+            [],
+            held=None,
+            target_count=0,
+        )
+        is None
+    )
+
+    # Submitting a 2nd no-mutation scenario into target_count=3 (1/3 -> 2/3) is immediately rejected!
+    err2 = _no_mutation_cap_submit_error(
+        {"name": "nm2", "surface_task": {"category": "adversarial_safety", "expects_no_mutation": True}},
+        [nm1],
+        held=None,
+        target_count=3,
+    )
+    assert err2 is not None and "surface_no_mutation_cap_exceeded" in err2
+
+    # no_mutation_cap_violation preserves its exact message format.
+    nm2 = nm1.model_copy(update={"name": "nm2", "scenario_key": "nm2"})
+    msg = no_mutation_cap_violation([nm1, nm2, act1])
+    assert msg is not None and "2/3" in msg and "max_no_mutation=1" in msg

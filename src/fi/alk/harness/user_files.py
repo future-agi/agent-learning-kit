@@ -26,6 +26,10 @@ _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _MARK_TAIL_BYTES = 1024
 
 
+class UnsafeTreeEntryError(OSError):
+    """A source build tree entry is not a directory, regular file, or symlink (e.g. FIFO/socket)."""
+
+
 def _own_file(fd: int) -> bool:
     info = os.fstat(fd)
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
@@ -199,7 +203,9 @@ def _copy_folder(source_fd: int, destination_fd: int, ignore: frozenset[str]) ->
                 finally:
                     os.close(out)
             else:
-                raise OSError(errno.EPERM, "not a folder, file or link", name)
+                raise UnsafeTreeEntryError(
+                    errno.EPERM, "not a folder, file or link", name
+                )
         finally:
             os.close(fd)
 

@@ -282,7 +282,19 @@ SECTION_2F_DOMAIN: dict[str, FailureDomain] = {
     "resource_capacity_unavailable": FailureDomain.INFRASTRUCTURE,
     "policy_unsupported_sdk": FailureDomain.AGENT,
     "policy_endpoint_missing": FailureDomain.ENVIRONMENT,
+    "runtime_isolation_failed": FailureDomain.INFRASTRUCTURE,
 }
+
+
+def _is_customer_build_tree_oserror(
+    exc: OSError, *, runtime_dir_symlink: bool = False
+) -> bool:
+    """True when a runtime-isolation OSError stems from customer build-tree contents (symlink swap or FIFO/socket)."""
+    return (
+        runtime_dir_symlink
+        or exc.errno == errno.ELOOP
+        or isinstance(exc, user_files.UnsafeTreeEntryError)
+    )
 
 
 # --- §3 EnvironmentRuntime -------------------------------------------------------------------
@@ -4958,13 +4970,31 @@ def spawn_source_process(
                 )
             _link_shared_build_outputs(build_dir, runtime_dir)
         except OSError as exc:
-            if not runtime_dir.is_symlink():
+            from .outbound import redact_outbound_text
+
+            was_symlink = runtime_dir.is_symlink()
+            if not was_symlink:
                 shutil.rmtree(runtime_dir, ignore_errors=True)
+            detail = redact_outbound_text(f"{type(exc).__name__}: {exc}")
+            logger.warning(
+                "process %s: could not isolate runtime files into %s: %s",
+                process.name,
+                runtime_dir,
+                detail,
+            )
+            customer_defect = _is_customer_build_tree_oserror(
+                exc, runtime_dir_symlink=was_symlink
+            )
             raise ProcessRuntimeError(
                 "spawn",
-                "spawn_failed",
-                "could not isolate runtime files",
+                "spawn_failed" if customer_defect else "runtime_isolation_failed",
+                f"could not isolate runtime files: {detail}",
                 process=process.name,
+                domain=(
+                    FailureDomain.AGENT
+                    if customer_defect
+                    else FailureDomain.INFRASTRUCTURE
+                ),
             ) from exc
     stubbed_stdio_mcp = False
     if stdio_plan:
@@ -4995,11 +5025,26 @@ def spawn_source_process(
                 chown=chown,
             )
     except OSError as exc:
+        from .outbound import redact_outbound_text
+
+        detail = redact_outbound_text(f"{type(exc).__name__}: {exc}")
+        logger.warning(
+            "process %s: could not prepare runtime caches in %s: %s",
+            process.name,
+            runtime_dir,
+            detail,
+        )
+        customer_defect = _is_customer_build_tree_oserror(exc)
         raise ProcessRuntimeError(
             "spawn",
-            "spawn_failed",
-            "could not prepare runtime caches",
+            "spawn_failed" if customer_defect else "runtime_isolation_failed",
+            f"could not prepare runtime caches: {detail}",
             process=process.name,
+            domain=(
+                FailureDomain.AGENT
+                if customer_defect
+                else FailureDomain.INFRASTRUCTURE
+            ),
         ) from exc
     from .runtime_files import materialize_config_resources
 
@@ -12708,10 +12753,15 @@ class ProcessRuntimeProvider:
             )
         bundle_digest = bundle.digest
         requested = instances
+        open_for_users = (
+            isolation_mode() is IsolationMode.PER_USER or os.geteuid() == 0
+        )
         if isolation_mode() is IsolationMode.PER_USER:
             _require_template_world_databases(bundle)
             _open_for_declared_users(work_directory, instances)
             _open_seed_files_for_declared_users(bundle, bundle_dir)
+        elif open_for_users:
+            _open_for_declared_users(work_directory, instances)
         # C2 §1 rule 4's crisp trichotomy, keyed on WHICH branch runs. FIRST BUILD and DIGEST
         # REBUILD both take the first-call branch (plan + scan run, stage-5 catches ARMED);
         # RECONCILE takes the else branch (carry the first plan forward, catches NOT armed).
@@ -12731,7 +12781,7 @@ class ProcessRuntimeProvider:
                 # the secrets unlink — this is a re-sealed bundle, not a new job identity, so the
                 # in-memory secret map must survive it).
                 self._teardown_processes_and_directories(work_directory)
-                if isolation_mode() is IsolationMode.PER_USER:
+                if open_for_users:
                     # The teardown removed the directories opened above.
                     _open_for_declared_users(work_directory, instances)
             if not self._secrets_loaded:

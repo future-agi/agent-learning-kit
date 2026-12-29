@@ -3577,9 +3577,65 @@ def contract_tools(
             if provider_owned_state
             else checked.contract
         )
-        result = _save_contract(
-            _provider_prompt_copied(kept, provider_prompt), destination
-        )
+        to_save = _provider_prompt_copied(kept, provider_prompt)
+        if "agent-document" not in asked_before:
+            from pydantic import ValidationError as PydanticValidationError
+
+            from ..providers.agent import AgentBuildError
+            from .scenario_source import authored_agent_document
+
+            log = logging.getLogger(__name__)
+            harness_internal_details = frozenset(
+                {
+                    "setup_hash_mismatch",
+                    "subfolder_mismatch",
+                    "provider_ref_required",
+                    "provider_ref_not_allowed",
+                }
+            )
+            try:
+                authored_agent_document(
+                    json.dumps(to_save.model_dump(mode="json")),
+                    subfolder=None if provider_owned_state else (subfolder or None),
+                    framework=None,
+                    source=None,
+                )
+            except AgentBuildError as exc:
+                if exc.detail in harness_internal_details:
+                    log.warning(
+                        "submit_contract: internal agent document check detail=%s",
+                        exc.detail,
+                    )
+                else:
+                    nudged.add("agent-document")
+                    where = f": {exc.detail}" if exc.detail else ""
+                    return _problems(
+                        [
+                            f"Contract failed agent document validation ({exc.code}{where}). "
+                            "Fix the offending contract field (for example modality, tools, "
+                            "workers, or instrumentation) and submit again. "
+                            "If this genuinely does not apply, submit again as is."
+                        ]
+                    )
+            except PydanticValidationError as exc:
+                first_loc = "/".join(
+                    str(part) for part in (exc.errors()[0].get("loc") or ())
+                )
+                nudged.add("agent-document")
+                where = f" at {first_loc}" if first_loc else ""
+                return _problems(
+                    [
+                        f"Contract failed agent document validation{where}. "
+                        "Fix the offending contract field and submit again. "
+                        "If this genuinely does not apply, submit again as is."
+                    ]
+                )
+            except Exception:  # noqa: BLE001 - never crash submit_contract on unexpected preview errors
+                log.warning(
+                    "submit_contract: agent document pre-check raised unexpectedly",
+                    exc_info=True,
+                )
+        result = _save_contract(to_save, destination)
         # After the write: if it raised, nothing was saved for an earlier call to defer to.
         saved = mine
         return result

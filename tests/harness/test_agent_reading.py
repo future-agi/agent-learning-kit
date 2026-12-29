@@ -4001,3 +4001,110 @@ def test_reset_stateless_session_refuses_conversation_session() -> None:
     stage = Stage(SessionSpec(system_prompt="", conversation=conv), name="chat")
     with pytest.raises(RuntimeError, match="ConversationSession"):
         asyncio.run(stage.reset_stateless_session())
+
+
+@pytest.mark.parametrize(
+    ("raw_detail", "expected_detail", "expect_in_message"),
+    [
+        ("instrumentation", "instrumentation", True),
+        ("tools/0/private_detail", None, False),
+    ],
+    ids=["safe-schema-field", "unsafe-customer-key-stripped"],
+)
+def test_bug31_reading_result_preserves_safe_detail_and_strips_unsafe_detail(
+    tmp_path: Path,
+    model,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_detail: str,
+    expected_detail: str | None,
+    expect_in_message: bool,
+) -> None:
+    """Bug #31: reading_result preserves closed-allowlist AgentBuildError details and strips unsafe ones."""
+    from fi.alk.harness import reading_result
+    from fi.alk.providers.agent import AgentBuildError
+
+    _repo(tmp_path)
+    monkeypatch.setattr(
+        reading_result,
+        "authored_agent_document",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AgentBuildError("agent_invalid", raw_detail)
+        ),
+    )
+    model(_writes(CHAT, cost_usd=0.05))
+    assert _run(tmp_path, _job()) == 78
+    failure = _failure_in(tmp_path / "reading")
+    assert failure["code"] == "agent_document_invalid"
+    expected_details = {"class": "AgentBuildError", "code": "agent_invalid"}
+    if expected_detail is not None:
+        expected_details["detail"] = expected_detail
+    assert failure["details"] == expected_details
+    if expect_in_message:
+        assert raw_detail in failure["message"]
+    else:
+        assert raw_detail not in failure["message"]
+
+
+@pytest.mark.parametrize("resubmit_fixed", [True, False], ids=["fix-on-retry", "resubmit-as-is"])
+def test_bug31_submit_contract_nudges_once_on_agent_document_error(
+    tmp_path: Path, model, monkeypatch: pytest.MonkeyPatch, resubmit_fixed: bool
+) -> None:
+    """Bug #31: submit_contract runs authored_agent_document, nudges once with field detail, and allows retry."""
+    from fi.alk.harness import reading_result, scenario_source
+    from fi.alk.providers.agent import AgentBuildError
+
+    _repo(tmp_path)
+    bad_contract = {**CHAT, "one_liner": "BROKEN_AGENT_DOC"}
+    second_contract = (
+        {**CHAT, "one_liner": "FIXED_AGENT_DOC"} if resubmit_fixed else bad_contract
+    )
+    real_builder = scenario_source.authored_agent_document
+
+    def _guarded_builder(contract_text: str, **kwargs):
+        if "BROKEN_AGENT_DOC" in contract_text:
+            raise AgentBuildError("agent_invalid", "behaviour/0/id")
+        return real_builder(contract_text, **kwargs)
+
+    monkeypatch.setattr(scenario_source, "authored_agent_document", _guarded_builder)
+    monkeypatch.setattr(reading_result, "authored_agent_document", _guarded_builder)
+
+    replies: list[dict] = []
+
+    async def two_submits(live):
+        tool = next(
+            spec
+            for spec in live.spec.servers[CONTRACT_SERVER].tools
+            if spec.name == "submit_contract"
+        )
+        # First call may receive an unrelated thin-contract nudge; submit until agent-document check runs.
+        for _ in range(3):
+            res = await tool.handler(dict(bad_contract))
+            replies.append(res)
+            text = str((res.get("content") or [{}])[0].get("text") or "")
+            if "agent document validation" in text:
+                break
+        replies.append(await tool.handler(dict(second_contract)))
+        yield _done(cost_usd=0.08)
+
+    model(two_submits)
+    exit_code = _run(tmp_path, _job())
+    assert any(
+        "agent document validation" in str((r.get("content") or [{}])[0].get("text") or "")
+        and "behaviour/0/id" in str((r.get("content") or [{}])[0].get("text") or "")
+        and r.get("is_error") is True
+        for r in replies[:-1]
+    )
+    # Second call after the nudge must NOT loop: it saves cleanly either way.
+    assert not replies[-1].get("is_error")
+    if resubmit_fixed:
+        assert exit_code == 0
+        assert (tmp_path / "reading" / "agent.json").is_file()
+        saved = json.loads(
+            (tmp_path / "reading" / "contract.json").read_text(encoding="utf-8")
+        )
+        assert saved["one_liner"] == "FIXED_AGENT_DOC"
+    else:
+        assert exit_code == 78
+        failure = _failure_in(tmp_path / "reading")
+        assert failure["code"] == "agent_document_invalid"
+        assert failure["details"]["detail"] == "behaviour/0/id"

@@ -2560,8 +2560,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     solvability.add_argument(
         "--model",
-        default="vertex_ai/gemini-3.7-flash",
-        help="vision model for the reference solver",
+        default=None,
+        help=(
+            "vision model for the reference solver "
+            "(defaults to ALK_SOLVABILITY_MODEL / ALK_HARNESS_MODEL / "
+            "SIMULATOR_LLM_MODEL / DEFAULT_REFERENCE_MODEL)"
+        ),
     )
     solvability.add_argument(
         "--budget-seconds",

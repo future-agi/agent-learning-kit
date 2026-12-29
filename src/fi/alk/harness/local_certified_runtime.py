@@ -185,8 +185,9 @@ async def run_frozen_bundle(
     more behavioral checks failed.
     """
     work.mkdir(parents=True, exist_ok=True)
-    # Runtime children execute as svc-* users and must traverse this controller-owned parent.
-    work.chmod(0o755)
+    # Runtime children execute as svc-* users and must traverse this controller-owned parent
+    # without listing sibling files inside it.
+    work.chmod(0o711)
     job_path = work / "job.json"
     if not job_path.is_file():
         job_path.write_text(job.model_dump_json(), encoding="utf-8")
@@ -347,9 +348,10 @@ async def run_local_certified(
         prefix=f"alk-local-certified-{job.job_id[:8]}-", dir=temporary_parent
     ) as raw:
         work = Path(raw)
-        # Runtime children execute as svc-* users and must traverse this controller-owned parent.
-        # Per-process trees are chowned by the provider; the credential handoff stays mode 0600.
-        work.chmod(0o755)
+        # Runtime children execute as svc-* users and must traverse this controller-owned parent
+        # without listing sibling files inside it. Per-process trees are chowned by the provider;
+        # the credential handoff stays mode 0600.
+        work.chmod(0o711)
         (work / "job.json").write_text(job.model_dump_json(), encoding="utf-8")
         secrets = work / "secrets.json"
         secrets.write_text(json.dumps(values), encoding="utf-8")

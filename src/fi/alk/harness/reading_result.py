@@ -349,24 +349,36 @@ def document(
         )
         return EXIT_REFUSED
     except Exception as exc:
+        from ..providers.agent import AgentBuildError, safe_agent_build_detail
+
         code = str(getattr(exc, "code", "") or "")
+        safe_detail = (
+            safe_agent_build_detail(str(getattr(exc, "detail", "") or ""))
+            if isinstance(exc, AgentBuildError)
+            else ""
+        )
         logger.warning(
-            "agent document not built: class=%s code=%s",
+            "agent document not built: class=%s code=%s detail=%s",
             type(exc).__name__,
             code,
+            safe_detail,
             # pydantic's trace repeats values from the contract, which the mask can't know.
             exc_info=not isinstance(exc, ValidationError),
         )
         details = {"class": type(exc).__name__, "code": code}
-        if getattr(exc, "detail", "") == "subfolder_mismatch":
-            # Named as the build names it: the one detail that is ours, not the contract's.
-            details["detail"] = "subfolder_mismatch"
+        if safe_detail:
+            # Closed allowlist only: declared Agent schema field names, integer indices, and
+            # closed validator tokens (including subfolder_mismatch) — never contract values.
+            details["detail"] = safe_detail
+        suffix = f"{type(exc).__name__}{': ' + code if code else ''}"
+        if safe_detail:
+            suffix += f" ({safe_detail})"
         write_reading_failure(
             reading_failure(
                 FailureDomain.INFRASTRUCTURE,
                 AGENT_DOCUMENT_INVALID,
                 "The agent's description could not be built from its saved contract "
-                f"({type(exc).__name__}{': ' + code if code else ''}).",
+                f"({suffix}).",
                 retryable=False,
                 details=details,
             ),
