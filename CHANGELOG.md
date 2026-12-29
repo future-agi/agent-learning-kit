@@ -30,6 +30,13 @@ All notable release changes for Agent Learning Kit are tracked here.
   stage. Before, the error was dropped and the call failed with `response_path segment not found`. A reply or a
   refusal in the same stream is still used first. ADK's `errorCode` and `errorMessage` (a blocked reply) are read
   too, and so is an error that a declared `sse` stream ends on, which used to read as an incomplete stream.
+- Hosted callable adapters now serve Pydantic AI `Agent` instances (and their bound `.run` and `.run_sync`
+  methods) and OpenAI Agents SDK `Agent` instances (`fi.alk.harness.callback_http_adapter`): each turn runs
+  through the framework's async entrypoint, keeping native history, dependencies, handoffs and context per
+  `thread_id` (bounded by `ALK_CALLBACK_MAX_THREADS`, default 256), rebuilding history from the kit's messages
+  when `thread_id` is absent or after a restart, and avoiding duplicate replay on a retried turn. Reply reading
+  also handles `user_prompt` parameters, `final_output` fields and structured `BaseModel`/dataclass/dict outputs
+  on result objects while leaving existing callback signatures and reply precedence unchanged.
 - A held-out evaluation can name its training run (`fi.alk.trainer`, `fi.alk.rl_cli`, TH-16453):
   `start_evaluation(..., training_run=None)` and `alk rl eval-start --training-run <name>` send the labelled
   run's name, so the result shows on that run; left out, the request is unchanged.
