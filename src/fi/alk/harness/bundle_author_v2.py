@@ -5214,6 +5214,10 @@ def _parse_dockerfile_spec(
         tuple[
             tuple[bool, list[str], str] | None,
             tuple[bool, list[str], str] | None,
+            dict[str, str],
+            Path,
+            bool,
+            bool,
         ],
     ] = {}
     current_stage: str | None = None
@@ -5232,18 +5236,33 @@ def _parse_dockerfile_spec(
         instr, rest = parts[0].upper(), parts[1].strip()
         if instr == "FROM":
             if current_stage is not None:
-                stages[current_stage] = (entrypoint, cmd)
+                stages[current_stage] = (
+                    entrypoint,
+                    cmd,
+                    dict(env),
+                    workdir_path,
+                    workdir_set,
+                    workdir_valid,
+                )
             base_stage, current_stage = _parse_dockerfile_from(rest)
             inherited = stages.get(base_stage)
             if inherited is not None:
-                entrypoint, cmd = inherited
+                (
+                    entrypoint,
+                    cmd,
+                    inherited_env,
+                    workdir_path,
+                    workdir_set,
+                    workdir_valid,
+                ) = inherited
+                env = dict(inherited_env)
             else:
                 entrypoint = None
                 cmd = None
-            env = {}
-            workdir_path = root_resolved
-            workdir_set = False
-            workdir_valid = True
+                env = {}
+                workdir_path = root_resolved
+                workdir_set = False
+                workdir_valid = True
             unapplied_runs = []
         elif instr == "ENTRYPOINT":
             entrypoint = _parse_dockerfile_command_arg(rest, dockerfile)

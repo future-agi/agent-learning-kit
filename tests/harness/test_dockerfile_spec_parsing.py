@@ -206,6 +206,106 @@ def test_multistage_from_stage_inherits_cmd_and_entrypoint_until_overridden(
     assert dockerfile_run(unrelated_final) is None
 
 
+def test_multistage_from_stage_inherits_workdir_and_env_without_mutating_base(
+    tmp_path: Path,
+) -> None:
+    # 1. Single-stage vs FROM base produces identical workdir, env, and command.
+    single = tmp_path / "single"
+    (single / "api").mkdir(parents=True)
+    _write_dockerfile(
+        single,
+        (
+            "FROM python:3.11\n"
+            "WORKDIR /api\n"
+            "ENV MODE=prod\n"
+            'CMD ["python", "server.py"]\n'
+        ),
+    )
+    derived = tmp_path / "derived"
+    (derived / "api").mkdir(parents=True)
+    _write_dockerfile(
+        derived,
+        (
+            "FROM python:3.11 AS base\n"
+            "WORKDIR /api\n"
+            "ENV MODE=prod\n"
+            'CMD ["python", "server.py"]\n'
+            "FROM base\n"
+        ),
+    )
+    single_spec = _parse_dockerfile_spec(single)
+    derived_spec = _parse_dockerfile_spec(derived)
+    assert derived_spec == single_spec
+    assert derived_spec.workdir == "api"
+    assert derived_spec.env == {"MODE": "prod"}
+    assert derived_spec.command == ["uv", "run", "--no-sync", "python", "server.py"]
+
+    # 2. 3-stage chain a -> b -> c preserves and accumulates inherited state.
+    chain = tmp_path / "chain"
+    (chain / "api" / "v2").mkdir(parents=True)
+    _write_dockerfile(
+        chain,
+        (
+            "FROM python:3.11 AS a\n"
+            "WORKDIR /api\n"
+            "ENV A=1 SHARED=from_a\n"
+            'ENTRYPOINT ["python"]\n'
+            "FROM a AS b\n"
+            "WORKDIR v2\n"
+            "ENV B=2 SHARED=from_b\n"
+            'CMD ["server.py"]\n'
+            "FROM b AS c\n"
+            "ENV C=3\n"
+        ),
+    )
+    chain_spec = _parse_dockerfile_spec(chain)
+    assert chain_spec.workdir == "api/v2"
+    assert chain_spec.env == {"A": "1", "B": "2", "C": "3", "SHARED": "from_b"}
+    assert chain_spec.command == ["uv", "run", "--no-sync", "python", "server.py"]
+
+    # 3. Overriding WORKDIR and ENV in a derived stage does not mutate base for later stages.
+    isolated = tmp_path / "isolated"
+    (isolated / "api").mkdir(parents=True)
+    (isolated / "other").mkdir(parents=True)
+    _write_dockerfile(
+        isolated,
+        (
+            "FROM python:3.11 AS base\n"
+            "WORKDIR /api\n"
+            "ENV MODE=prod ONLY_BASE=yes\n"
+            'CMD ["python", "server.py"]\n'
+            "FROM base AS mutated\n"
+            "WORKDIR /other\n"
+            "ENV MODE=dev EXTRA=1\n"
+            'CMD ["python", "other.py"]\n'
+            "FROM base AS clean_copy\n"
+        ),
+    )
+    isolated_spec = _parse_dockerfile_spec(isolated)
+    assert isolated_spec.workdir == "api"
+    assert isolated_spec.env == {"MODE": "prod", "ONLY_BASE": "yes"}
+    assert isolated_spec.command == ["uv", "run", "--no-sync", "python", "server.py"]
+
+    # 4. FROM an external image resets entrypoint, cmd, workdir, and env.
+    reset = tmp_path / "reset"
+    (reset / "api").mkdir(parents=True)
+    _write_dockerfile(
+        reset,
+        (
+            "FROM python:3.11 AS base\n"
+            "WORKDIR /api\n"
+            "ENV MODE=prod\n"
+            'ENTRYPOINT ["python"]\n'
+            'CMD ["server.py"]\n'
+            "FROM python:3.12-slim\n"
+        ),
+    )
+    reset_spec = _parse_dockerfile_spec(reset)
+    assert reset_spec.command is None
+    assert reset_spec.workdir is None
+    assert reset_spec.env == {}
+
+
 def _harness_job(job_id: str) -> object:
     from fi.alk.harness.job import HarnessJob
 
