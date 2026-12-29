@@ -49,6 +49,13 @@ All notable release changes for Agent Learning Kit are tracked here.
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
   `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`
   launches a packaged module, keeping the runnable server entry instead of falling back to another file.
+- Unwrap single-dict tool handler arguments using the sealed contract's declared argument names
+  (`fi.alk.harness.process_runtime`, `fi.alk.harness.in_process_door_bootstrap`,
+  `fi.alk.harness.livekit_tool_trace_bootstrap`): when spawning a process with world-door or Python
+  tool-trace bindings, the runtime passes each tool's declared argument names from `contract.json` in
+  `ALK_TOOL_DECLARED_ARGS`. Both bootstraps unwrap a single mapping parameter only when the contract
+  declares the inner keys rather than that parameter name, leaving tools that declare a dict argument and
+  other frameworks unchanged, while keeping `claude_agent_sdk` route-mode unwrapping intact.
 - Serve an environment's agent brief with the task listing (`fi.alk.harness.ors_routes`,
   `fi.alk.harness.bundle_releases`): a packaged environment's `sample_agent.md` is sealed into its release as
   `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,
