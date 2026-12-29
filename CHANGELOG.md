@@ -14,10 +14,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   shared budgeted binding resolution) applies only to worker prompts copied from source
   (`worker.prompt_from`) whose text could not already be read by prior prompt cleaning; only
   those prompts re-hash on the next read, while plain literals, triple-quoted strings,
-  parenthesised literals, plain text files, YAML values, and reader-written
-  `worker.instructions` keep identical saved text, behaviour text, and `setup_hash`; main
-  prompts keep it too, except one written as text + CONST, which a new read now saves as its
-  full text.
+  parenthesised literals, plain text files, YAML values, reader-written
+  `worker.instructions`, and all main prompts keep identical saved text, behaviour text, and
+  `setup_hash`.
 - Reject unprovisioned Python minors in hosted runs without repair loops
   (`fi.alk.harness.compose_discovery`, `fi.alk.harness.generated_runtime`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`,

@@ -1,17 +1,17 @@
 """The agent's prompt, read from the lines that hold it as the text it is.
 
 A prompt written in Python is copied from its lines as the code that holds it: its quotes, the
-name it is given to, the brackets around it. When the lines hold one string made only of plain
-literals, a ``+`` chain of literals and single-bound unshadowed non-credential module constants,
-or an f-string whose ``{NAME}`` placeholders resolve to those constants or environment defaults,
-the prompt is that string's text instead. Nothing is run: the text is read from the parsed file.
-In the default strict mode of ``plain_strings()``, anything whose text is only known when the
-agent runs (a shadowed, dynamically rebound, or unknown name, a call, or a format spec) stays as
-written. When ``allow_dynamic_concat=True`` (used for worker prompts), concatenations and
-f-strings that mix static text with runtime calls or references render the dynamic parts as
-``[Dynamic: ...]`` placeholders. In both modes, text holding a control character other than a line
-break or a tab, or one that shows as nothing, stays as written: the escape as written is safer to
-store and show than the character.
+name it is given to, the brackets around it. In the default strict mode of ``plain_strings()``,
+when the lines hold one string made only of plain literals or an f-string whose ``{NAME}``
+placeholders all resolve to single-bound, unshadowed, non-credential module constants or
+environment defaults, the prompt is that string's text instead. Nothing is run: the text is read
+from the parsed file. Anything whose text is only known when the agent runs (a shadowed,
+dynamically rebound, or unknown name, a call, a format spec, or a bare name in a ``+`` chain)
+stays as written. When ``allow_dynamic_concat=True`` (used for worker prompts), ``+`` chains also
+resolve those single-bound module constants and concatenations or f-strings that mix static text
+with runtime calls or references render the dynamic parts as ``[Dynamic: ...]`` placeholders. In
+both modes, text holding a control character other than a line break or a tab, or one that shows
+as nothing, stays as written: the escape as written is safer to store and show than the character.
 """
 
 from __future__ import annotations
@@ -634,7 +634,8 @@ def _plain_strings(
                 operand, active_bindings, shadowed, max_bytes=remaining
             )
             if (
-                val is None
+                allow_dynamic_concat
+                and val is None
                 and not hit_cap
                 and len(operands) > 1
                 and isinstance(operand, ast.Name)

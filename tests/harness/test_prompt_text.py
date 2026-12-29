@@ -1734,14 +1734,71 @@ def test_copy_prompt_keeps_plain_literal_worker_prompt_as_written_with_dev_hash(
     assert multi_agent["behaviour"][1]["instructions"] == expected_multi
 
 
-def test_copy_prompt_resolves_static_module_constant_in_plus_chain(tmp_path) -> None:
-    source = (
-        'BASE = "You are a billing specialist.\\n"\n'
-        'PROMPT = BASE + "Always verify account status."\n'
+def test_copy_prompt_keeps_main_plus_constant_as_written_with_dev_hash(tmp_path) -> None:
+    """Main prompts written as text + CONST or A + B stay as written with no as_text and
+    exact dev setup_hash (both single-agent and multi-worker), while worker prompt_from
+    with + CONST still resolves."""
+    (tmp_path / "app.py").write_text(
+        'RULES = "Never refund above 100 dollars."\n'
+        'SYSTEM_PROMPT = "You are a support bot. " + RULES\n'
+        'A = "One. "\n'
+        'B = "Two."\n'
+        'BOTH = A + B\n',
+        encoding="utf-8",
+        newline="",
     )
-    assert copied(tmp_path, source, 2, 2)[1] == [
-        "You are a billing specialist.\nAlways verify account status."
+
+    main_cases = [
+        (
+            AgentContract(
+                agent="support",
+                system_prompt_from=[PromptSource(path="app.py", start_line=2, end_line=2)],
+            ),
+            'SYSTEM_PROMPT = "You are a support bot. " + RULES',
+            "sh1:cd907fb86a6d409f3469c705396aa425be6b535d890215765a0ed4e8c1ce60b9",
+        ),
+        (
+            AgentContract(
+                agent="support",
+                system_prompt_from=[PromptSource(path="app.py", start_line=5, end_line=5)],
+            ),
+            "BOTH = A + B",
+            "sh1:664f16711f985ad035d9f0a730b6834dd539e248615a2e8e60efce813b94e89e",
+        ),
+        (
+            AgentContract(
+                agent="support",
+                system_prompt_from=[PromptSource(path="app.py", start_line=2, end_line=2)],
+                workers=[
+                    DeclaredWorker(id="billing", instructions="Handle billing."),
+                    DeclaredWorker(id="shipping", instructions="Handle shipping."),
+                ],
+            ),
+            'SYSTEM_PROMPT = "You are a support bot. " + RULES',
+            "sh1:14bbb541582ceb7af3e237b8f4fe28c20d33015937e14363c5c601945671454d",
+        ),
     ]
+    for contract, expected_saved, expected_hash in main_cases:
+        as_text: list[str] = []
+        assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+        assert contract.system_prompt_excerpt == expected_saved
+        assert as_text == []
+        agent = build_authored_agent(contract.model_dump(mode="json"))
+        assert agent["setup_hash"] == expected_hash
+
+    worker_contract = AgentContract(
+        agent="support",
+        workers=[
+            DeclaredWorker(
+                id="w",
+                prompt_from=[PromptSource(path="app.py", start_line=2, end_line=2)],
+            )
+        ],
+    )
+    assert _copy_prompt(worker_contract, tmp_path, as_text=[]) == []
+    assert worker_contract.workers[0].instructions == (
+        "You are a support bot. Never refund above 100 dollars."
+    )
 
 
 def test_plain_strings_dynamic_concat_mode_and_control_char_rejection() -> None:

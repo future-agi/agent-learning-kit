@@ -48,7 +48,7 @@ from .backends import tool, tool_server
 from .backends.files import secret_text
 from .source_discovery import parse_schema_from_entries
 
-from ..providers.agent import _redact
+from ..providers.agent import _redact, clean_prompt_text
 from .contract import (
     conversational_flag,
     field_value,
@@ -1820,8 +1820,6 @@ def _worker_part_needs_resolved_text(raw: str, plain: str) -> bool:
     """Whether ``plain`` resolves something beyond what strict prompt cleaning already extracts."""
     if raw == plain:
         return False
-    from ..providers.agent import clean_prompt_text
-
     normalized_plain = textwrap.dedent(plain).strip() or None
     return clean_prompt_text(raw) != normalized_plain
 
