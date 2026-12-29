@@ -711,6 +711,174 @@ def _adk_interface_for(command: list[str], app_name: str) -> dict[str, Any]:
     }
 
 
+def _is_langgraphjs_server_command(command: list[str]) -> bool:
+    """Return whether argv starts the LangGraph.js ``dev`` server."""
+    normalized = [str(item).strip() for item in command]
+    for token, following in zip(normalized, normalized[1:]):
+        if following != "dev":
+            continue
+        if Path(token).name == "langgraphjs" or token.split("@")[:2] == [
+            "",
+            "langchain/langgraph-cli",
+        ]:
+            return True
+    return False
+
+
+_LANGGRAPHJS_PACKAGE = "@langchain/langgraph-cli"
+_NODE_LOCKFILE_NAMES = (
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "npm-shrinkwrap.json",
+)
+_MAX_NODE_MANIFEST_BYTES = 2_000_000
+_MAX_NODE_LOCKFILE_BYTES = 10_000_000
+
+
+def _uses_langgraphjs_package_runner(command: list[str]) -> bool:
+    """Whether a LangGraph.js ``dev`` argv relies on runtime package downloads (``npx @...`` / ``dlx``)."""
+    normalized = [str(item).strip() for item in command if str(item).strip()]
+    if not normalized:
+        return False
+    head = Path(normalized[0]).name.casefold()
+    if head in {"bunx", "pnpx"}:
+        return True
+    if head == "npx" and len(normalized) >= 2 and normalized[1].startswith("-"):
+        return True
+    if head in {"pnpm", "yarn", "bun"} and any(
+        token.casefold() in {"dlx", "x"} for token in normalized[1:3]
+    ):
+        return True
+    return any(
+        token.split("@")[:2] == ["", "langchain/langgraph-cli"] for token in normalized
+    )
+
+
+def _has_langgraphjs_cli_installed(resolved_root: Path, workdir: Path) -> bool | None:
+    """Whether ``@langchain/langgraph-cli`` (or ``node_modules/.bin/langgraphjs``) is declared
+    or present between ``workdir`` and ``resolved_root``. Returns ``None`` when no Node
+    ``package.json`` exists or a lockfile is too large to prove absence."""
+    saw_manifest = False
+    oversized_lock = False
+    for folder in (workdir, *workdir.parents):
+        if not folder.is_relative_to(resolved_root):
+            break
+        local_bin = folder / "node_modules" / ".bin" / "langgraphjs"
+        try:
+            if local_bin.exists():
+                return True
+        except OSError:
+            pass
+        pkg_path = folder / "package.json"
+        try:
+            pkg_real = pkg_path.resolve()
+            if (
+                pkg_real.is_relative_to(resolved_root)
+                and pkg_real.is_file()
+                and pkg_real.stat().st_size <= _MAX_NODE_MANIFEST_BYTES
+            ):
+                saw_manifest = True
+                manifest = json.loads(pkg_real.read_text(encoding="utf-8"))
+                if isinstance(manifest, dict):
+                    for section in (
+                        "dependencies",
+                        "devDependencies",
+                        "optionalDependencies",
+                        "peerDependencies",
+                    ):
+                        deps = manifest.get(section)
+                        if isinstance(deps, dict) and _LANGGRAPHJS_PACKAGE in deps:
+                            return True
+                    bins = manifest.get("bin")
+                    if isinstance(bins, dict) and "langgraphjs" in bins:
+                        return True
+        except (OSError, RuntimeError, ValueError):
+            pass
+        for lock_name in _NODE_LOCKFILE_NAMES:
+            lock_path = folder / lock_name
+            try:
+                lock_real = lock_path.resolve()
+                if not (lock_real.is_relative_to(resolved_root) and lock_real.is_file()):
+                    continue
+                if lock_real.stat().st_size > _MAX_NODE_LOCKFILE_BYTES:
+                    oversized_lock = True
+                    continue
+                if _LANGGRAPHJS_PACKAGE in lock_real.read_text(
+                    encoding="utf-8", errors="ignore"
+                ):
+                    return True
+            except (OSError, RuntimeError):
+                pass
+    if oversized_lock:
+        return None
+    return False if saw_manifest else None
+
+
+def langgraphjs_cli_command_problem(
+    root: Path, runtime: dict[str, Any]
+) -> str | None:
+    """Return a refusal when a native LangGraph.js ``dev`` command relies on online package
+    downloads (``npx @langchain/langgraph-cli`` / ``dlx``) or invokes ``langgraphjs dev`` in
+    a project that does not declare ``@langchain/langgraph-cli``."""
+    command = [str(item) for item in (runtime.get("command") or [])]
+    if not command or not _is_langgraphjs_server_command(command):
+        return None
+    execution = str(runtime.get("execution") or "auto").strip().lower()
+    if (
+        execution == "compose"
+        or str(runtime.get("compose_file") or "").strip()
+        or str(runtime.get("service") or "").strip()
+        or str(runtime.get("dockerfile") or "").strip()
+    ):
+        return None
+    resolved_root = root.resolve()
+    workdir = _workdir(root, runtime).resolve()
+    if not workdir.is_relative_to(resolved_root) or not workdir.is_dir():
+        return None
+    if execution != "native":
+        from .runtime_selection import COMPOSE_FILE_NAMES
+
+        subfolder = str(runtime.get("source_subfolder") or "").strip()
+        lookup = (root / subfolder).resolve() if subfolder else resolved_root
+        if (
+            (
+                lookup.is_relative_to(resolved_root)
+                and any((lookup / name).is_file() for name in COMPOSE_FILE_NAMES)
+            )
+            or (workdir / "Dockerfile").is_file()
+            or (lookup.is_relative_to(resolved_root) and (lookup / "Dockerfile").is_file())
+        ):
+            return None
+    installed = _has_langgraphjs_cli_installed(resolved_root, workdir)
+    if _uses_langgraphjs_package_runner(command):
+        if installed is True:
+            return (
+                "runtime_node_command_required: native Node.js cannot run package-spec "
+                "or dlx commands (no online package downloads at runtime). "
+                "'@langchain/langgraph-cli' is declared in this repository, so run its "
+                "installed local binary instead: ['./node_modules/.bin/langgraphjs', 'dev'] "
+                "or ['node', 'node_modules/.bin/langgraphjs', 'dev']."
+            )
+        return (
+            "runtime_node_command_required: native Node.js cannot run "
+            "'npx @langchain/langgraph-cli dev' or 'dlx' (no online package downloads at "
+            "runtime), and '@langchain/langgraph-cli' is not declared in package.json or "
+            "its lockfile. Inspect the repository for an actual HTTP server, "
+            "noninteractive CLI (kind='command'), or MCP server (kind='mcp'); Node.js "
+            "agents do not support interface.kind='callable'."
+        )
+    if installed is False:
+        return (
+            "runtime_node_command_required: '@langchain/langgraph-cli' is not declared "
+            "in package.json or its lockfile, so 'langgraphjs dev' is not installed in "
+            "the native Node.js sandbox. Inspect the repository for an actual HTTP "
+            "server, noninteractive CLI (kind='command'), or MCP server (kind='mcp'); "
+            "Node.js agents do not support interface.kind='callable'."
+        )
+    return None
+
+
 def _is_langgraph_server_command(command: list[str]) -> bool:
     """Return whether argv starts the Python or JS LangGraph ``dev`` server, by any path to the CLI:
     ``langgraph`` (Python) or ``langgraphjs`` (LangGraph.js, also run as its npm package

@@ -5170,6 +5170,32 @@ _JS_GRAPH_SUFFIXES = frozenset(
 )
 
 
+def _is_langgraphjs_config(root: Path) -> bool:
+    """Return True when ``root/langgraph.json`` declares only JavaScript/TypeScript graphs."""
+    path = root / "langgraph.json"
+    try:
+        resolved = path.resolve()
+        if (
+            not resolved.is_relative_to(root.resolve())
+            or not resolved.is_file()
+            or resolved.stat().st_size > _LANGGRAPH_JSON_LARGEST
+        ):
+            return False
+        document = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError):
+        return False
+    graphs = document.get("graphs") if isinstance(document, dict) else None
+    return (
+        isinstance(graphs, dict)
+        and bool(graphs)
+        and all(
+            isinstance(value, str)
+            and Path(value.rsplit(":", 1)[0]).suffix in _JS_GRAPH_SUFFIXES
+            for value in graphs.values()
+        )
+    )
+
+
 def _langgraph_entrypoint(root: Path) -> str | None:
     """Read a source-declared Python LangGraph graph without guessing an agent script."""
 
@@ -8896,7 +8922,13 @@ def resolve_environment_plan(
                 and contract_interface_kind not in {"http", "command", "mcp"}
             ):
                 # Only HTTP, command (subprocess bridge), or MCP stdio routes reach a Node control service.
-                raise BundleAuthorError("runtime_node_http_interface_required")
+                raise BundleAuthorError(
+                    "runtime_node_http_interface_required",
+                    reason=FailureReason(
+                        code=ReasonCode.UNSUPPORTED_CHAT_INGRESS,
+                        owner=RepairOwner.UNSUPPORTED,
+                    ),
+                )
             # A Node control service, declared or inferred, starts in runtime.workdir when that folder
             # is inside its build context; else in the context, as every Compose service does on dev.
             if (
@@ -9234,6 +9266,19 @@ def resolve_environment_plan(
             environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
         if langchain_gateway_model:
             environment["ALK_LANGCHAIN_GATEWAY_MODEL"] = "1"
+        if js_runtime and not (
+            is_http_runtime
+            or is_command_adapter
+            or is_mcp_adapter
+            or is_streamlit_adapter
+        ):
+            raise BundleAuthorError(
+                f"runtime_{js_runtime}_http_interface_required",
+                reason=FailureReason(
+                    code=ReasonCode.UNSUPPORTED_CHAT_INGRESS,
+                    owner=RepairOwner.UNSUPPORTED,
+                ),
+            )
         callback_entrypoint = (
             (
                 contract_interface_entrypoint
@@ -9269,13 +9314,6 @@ def resolve_environment_plan(
                     "ALK_CALLBACK_ENTRYPOINT": callback_entrypoint,
                 }
             )
-        if js_runtime and not (
-            is_http_runtime
-            or is_command_adapter
-            or is_mcp_adapter
-            or is_streamlit_adapter
-        ):
-            raise BundleAuthorError(f"runtime_{js_runtime}_http_interface_required")
         single_df = _parse_dockerfile_spec(
             run_folder if subfolder else component,
             project=component,
@@ -11078,6 +11116,22 @@ def _author_bundle_v2_impl(
                     ),
                 )
             contract_body = {**contract_body, "runtime": runtime}
+        if (
+            contract_modality == "chat"
+            and contract_interface_kind == "callable"
+            and isinstance(runtime, dict)
+        ):
+            raw_lang = str(runtime.get("language") or "").strip().lower()
+            raw_cmd = [str(item) for item in (runtime.get("command") or [])]
+            if raw_lang == "bun" or _is_node(raw_lang, raw_cmd):
+                js_kind = "bun" if raw_lang == "bun" else "node"
+                raise BundleAuthorError(
+                    f"runtime_{js_kind}_http_interface_required",
+                    reason=FailureReason(
+                        code=ReasonCode.UNSUPPORTED_CHAT_INGRESS,
+                        owner=RepairOwner.UNSUPPORTED,
+                    ),
+                )
         if (
             contract_modality == "chat"
             and contract_interface_kind == "callable"

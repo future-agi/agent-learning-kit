@@ -451,7 +451,11 @@ def _build_writes_the_interface(
         return False
     if runtime.interface is not None and runtime.interface.kind:
         return False
-    from .framework_servers import framework_server_command, server_runtime
+    from .framework_servers import (
+        framework_server_command,
+        langgraphjs_cli_command_problem,
+        server_runtime,
+    )
 
     # Asked of the command alone first, so no other command costs a lookup on disk.
     if not framework_server_command(list(runtime.command)):
@@ -459,7 +463,10 @@ def _build_writes_the_interface(
     try:
         with path_lookup_budget():
             bound = bind_runtime(runtime.model_dump(), source_root, subfolder)
-            return server_runtime(Path(source_root), dict(bound or {})) is not None
+            bound_dict = dict(bound or {})
+            if langgraphjs_cli_command_problem(Path(source_root), bound_dict) is not None:
+                return False
+            return server_runtime(Path(source_root), bound_dict) is not None
     except (OSError, RuntimeError, ValueError, SubfolderNotFound, PathLookupsSpent):
         # A folder or workdir that can't be bound is refused on its own line further on.
         return False
@@ -472,6 +479,8 @@ def _callable_entrypoint_problem(
     from .bundle_author_v2 import (
         BundleAuthorError,
         _discover_callback_entrypoint,
+        _is_langgraphjs_config,
+        _is_node,
         _langgraph_entrypoint,
         verify_callable_entrypoint,
     )
@@ -487,6 +496,18 @@ def _callable_entrypoint_problem(
     )
     if not is_within(run_folder, root) or not run_folder.is_dir():
         return None
+
+    if (
+        _is_node(runtime.language, runtime.command)
+        or runtime.language.strip().lower() == "bun"
+    ):
+        return (
+            "runtime_node_http_interface_required: Node.js/JavaScript/TypeScript and "
+            "Bun agents do not support interface.kind='callable' (callable adapters are "
+            "Python-only). Declare runtime.interface.kind='http' (for an HTTP server or "
+            "installed local langgraphjs dev), 'command' (for a noninteractive CLI), or "
+            "'mcp' (for a stdio MCP server)."
+        )
 
     explicit_ep = (
         (runtime.interface.entrypoint if runtime.interface is not None else "") or ""
@@ -550,6 +571,15 @@ def _callable_entrypoint_problem(
             "runtime.interface.kind='http' for a server or 'command' with command_input "
             "(stdin_json, stdin_text, argv with {{new_message_content}}, or temp_file with "
             "{{input_file}}) for a noninteractive CLI."
+        )
+
+    if _is_langgraphjs_config(run_folder):
+        return (
+            "runtime_node_http_interface_required: langgraph.json declares "
+            "JavaScript/TypeScript graph(s), which cannot be served via Python "
+            "interface.kind='callable'. Serve it over HTTP with an installed local CLI "
+            "(for example ['./node_modules/.bin/langgraphjs', 'dev']) or declare a "
+            "Node.js http, command, or mcp interface."
         )
 
     return (
@@ -869,6 +899,18 @@ def _checked_against_source(
                 "runtime: the command hands an interpreter its program as an argument "
                 "(-c, -e, -p, --eval, --print); name the source file it runs instead"
             )
+        if (
+            require_setup_contract
+            and not subfolder_failed
+            and contract.modality == "chat"
+            and runtime.command
+        ):
+            from .framework_servers import langgraphjs_cli_command_problem
+
+            if lgjs_problem := langgraphjs_cli_command_problem(
+                source_root, runtime.model_dump()
+            ):
+                problems.append(lgjs_problem)
         if (
             require_setup_contract
             and not subfolder_failed

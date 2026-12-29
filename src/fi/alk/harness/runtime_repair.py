@@ -2902,16 +2902,30 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
     )
 
 
+def _is_js_runtime(runtime: Runtime | None) -> bool:
+    if runtime is None:
+        return False
+    from .bundle_author_v2 import _is_node
+
+    return (
+        _is_node(runtime.language, runtime.command)
+        or runtime.language.strip().lower() == "bun"
+    )
+
+
 def _validate_ingress_callable(
     root: Path, runtime: Runtime, evidence_files: list[Path]
 ) -> None:
     from .bundle_author_v2 import (
         BundleAuthorError,
         _discover_callback_entrypoint,
+        _is_langgraphjs_config,
         _langgraph_entrypoint,
         verify_callable_entrypoint,
     )
 
+    if _is_js_runtime(runtime):
+        raise ValueError("runtime_node_http_interface_required")
     if runtime.command or runtime.interface is None:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     if runtime.source_subfolder and runtime.workdir:
@@ -2919,6 +2933,8 @@ def _validate_ingress_callable(
         if not explicit_workdir.is_relative_to(root) or not explicit_workdir.is_dir():
             raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     _, callable_folder = _chat_ingress_scope(root, runtime)
+    if _is_langgraphjs_config(callable_folder):
+        raise ValueError("runtime_node_http_interface_required")
     evidence = set(evidence_files)
     explicit_ep = (runtime.interface.entrypoint or "").strip()
     if explicit_ep:
@@ -3140,6 +3156,8 @@ def _validate_ingress_repair(
     ):
         raise ValueError("runtime_repair_framework_server_interface_immutable")
     if after is not None and after.kind == "callable":
+        if _is_js_runtime(original) or _is_js_runtime(runtime):
+            raise ValueError("runtime_node_http_interface_required")
         if (
             before is None
             or before.kind != "callable"
@@ -3846,6 +3864,7 @@ def validate_runtime_plan_patch(
         adk_cli_chat_problem,
         adk_server_evidenced,
         langgraph_config_problem,
+        langgraphjs_cli_command_problem,
     )
 
     # A `langgraph dev` server reads only a LangGraph JSON config: any other file is never the fix.
@@ -3855,6 +3874,10 @@ def validate_runtime_plan_patch(
     if contract.modality == "chat" and patch.runtime.command:
         if adk_problem := adk_cli_chat_problem(list(patch.runtime.command)):
             raise ValueError(adk_problem)
+        if lgjs_problem := langgraphjs_cli_command_problem(
+            root, patch.runtime.model_dump()
+        ):
+            raise ValueError(lgjs_problem)
     if not set(patch.diagnostic_codes) or not set(patch.diagnostic_codes).issubset(
         allowed_diagnostic_codes
     ):
@@ -4572,8 +4595,25 @@ def validate_runtime_plan_patch(
     if placeholder_problem := unfillable_placeholder_problem(candidate.runtime):
         raise ValueError(placeholder_problem)
     if candidate.modality == "chat":
+        from .bundle_author_v2 import _is_langgraphjs_config
         from .tools import _build_writes_the_interface
 
+        if (
+            candidate.runtime is not None
+            and candidate.runtime.interface is not None
+            and candidate.runtime.interface.kind == "callable"
+        ):
+            _, callable_folder = _chat_ingress_scope(root, candidate.runtime)
+            if (
+                _is_js_runtime(candidate.runtime)
+                or _is_js_runtime(contract.runtime)
+                or _is_langgraphjs_config(callable_folder)
+            ):
+                raise ValueError(
+                    "runtime_node_http_interface_required: Node.js/JavaScript/TypeScript "
+                    "and Bun agents do not support interface.kind='callable'; declare an "
+                    "http, command, or mcp interface instead."
+                )
         problem = generated_chat_interface_problem(candidate.runtime)
         if problem and not _build_writes_the_interface(
             candidate.runtime, root, recorded

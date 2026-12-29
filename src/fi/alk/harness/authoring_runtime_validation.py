@@ -803,6 +803,12 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
         code = "process_dependency_timeout"
         stage = HarnessStage.BUILDING_ENVIRONMENT
     elif (
+        (resolved_reason := reason_of(error)) is not None
+        and resolved_reason.code is ReasonCode.UNSUPPORTED_CHAT_INGRESS
+    ):
+        code = "unsupported_chat_ingress"
+        stage = HarnessStage.CONNECTING_AGENT
+    elif (
         detail.removeprefix("BundleAuthorError: ")
         == "generic_pipeline_source_schema_required: no source-owned PostgreSQL schema found"
         and authoring is not None
