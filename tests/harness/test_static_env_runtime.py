@@ -1747,3 +1747,29 @@ def test_ts_text_openai_explicit_key_scan_is_bounded(
     adversarial = "x: {\n" * 200_000 + "const k = { apiKey: 'v' }; new OpenAI(x)\n"
     assert ser._ts_text_openai_key_scan(adversarial)[0] is False
     assert sum(scanned) <= ser._TS_TEXT_SCAN_BUDGET + 4096
+
+
+def test_js_ts_runner_prefers_declared_ts_node_over_uninstalled_tsx(
+    tmp_path: Path,
+) -> None:
+    """Static TS runtime detection must prefer declared ts-node over uninstalled tsx."""
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "express-ts-agent",
+                    "dependencies": {"express": "^4.21.0"},
+                    "devDependencies": {"ts-node": "^10.9.2", "typescript": "^5.7.0"},
+                }
+            ),
+            "src/index.ts": (
+                "import express from 'express';\n"
+                "const app = express();\n"
+                "app.get('/chat', (req, res) => res.send('ok'));\n"
+                "app.listen(3000);\n"
+            ),
+        },
+    )
+    res = analyze_env_and_runtime(tmp_path, ["src/index.ts"], "custom_loop")
+    assert res["run_mode"]["start_command"] == "npx ts-node src/index.ts"

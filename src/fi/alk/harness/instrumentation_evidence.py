@@ -483,7 +483,7 @@ def _read_package_manifest(path: Path) -> tuple[dict[str, Any], bool]:
     return manifest, False
 
 
-def _package_manifest(path: Path) -> dict[str, Any]:
+def package_manifest(path: Path) -> dict[str, Any]:
     """A package.json's fields; none for a link, a non-file, or one too large to read."""
     manifest, _ = _read_package_manifest(path)
     return manifest

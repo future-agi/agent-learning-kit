@@ -286,6 +286,7 @@ SECTION_2F_DOMAIN: dict[str, FailureDomain] = {
     "resource_capacity_unavailable": FailureDomain.INFRASTRUCTURE,
     "policy_unsupported_sdk": FailureDomain.AGENT,
     "policy_endpoint_missing": FailureDomain.ENVIRONMENT,
+    "runtime_isolation_failed": FailureDomain.INFRASTRUCTURE,
 }
 
 
@@ -855,6 +856,11 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
 _NODE_TOOL_HOOK = "tool_trace_node.cjs"
 _NODE_TOOL_TRACE_HOOK = _NODE_TOOL_HOOK
+_NODE_TOOL_TRACE_FILES = (
+    _NODE_TOOL_TRACE_HOOK,
+    "tool_trace_node_family.cjs",
+    "tool_trace_node_esm.mjs",
+)
 
 
 def _hook_auth_token_path(world_dir: Path) -> Path:
@@ -4717,7 +4723,9 @@ def expand_surface_placeholders(
 
 
 def _format_os_error(exc: OSError, *, step: str) -> str:
-    """Format an ``OSError`` with step, error class, symbolic errno, and strerror without host paths."""
+    """Format an ``OSError`` with step, error class, symbolic errno, and redacted strerror without host paths."""
+    from .outbound import redact_outbound_text
+
     err_name = type(exc).__name__
     err_code = errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno is not None else ""
     reason = (exc.strerror or "").strip() if isinstance(exc.strerror, str) else ""
@@ -4728,7 +4736,7 @@ def _format_os_error(exc: OSError, *, step: str) -> str:
             reason = ""
     if not reason and exc.filename is None and exc.filename2 is None:
         reason = str(exc).strip()
-    reason = reason[:200] or err_name
+    reason = redact_outbound_text(reason)[:200] or err_name
     code_part = f"[{err_code}]" if err_code else ""
     return f"step={step}, {err_name}{code_part}: {reason}"
 
@@ -4887,13 +4895,15 @@ def spawn_source_process(
                 verify_content=True,
             )
         if node_tool_trace_due:
-            # The Node in-process tool-call capture preload, named in NODE_OPTIONS below.
-            user_files.place_file(
-                world_dir / _NODE_TOOL_TRACE_HOOK,
-                Path(__file__).with_name(_NODE_TOOL_TRACE_HOOK).read_bytes(),
-                0o444,
-                verify_content=True,
-            )
+            # The Node in-process tool-call capture preload, named in NODE_OPTIONS below,
+            # and the modules it loads from its own folder.
+            for hook_name in _NODE_TOOL_TRACE_FILES:
+                user_files.place_file(
+                    world_dir / hook_name,
+                    Path(__file__).with_name(hook_name).read_bytes(),
+                    0o444,
+                    verify_content=True,
+                )
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
             user_files.place_file(
@@ -6321,6 +6331,17 @@ def wait_for_dependency(
 
 _OUTPUT_TAIL_LINES = 40
 _OUTPUT_TAIL_CHARS = 1500
+_INLINE_BASE64_DATA_URL_RE = re.compile(
+    r"(data:[A-Za-z0-9.+/-]+(?:;[A-Za-z0-9.=+-]+)*;base64,)([A-Za-z0-9+/=_-]{120,})"
+)
+
+
+def _compact_inline_data_urls(text: str) -> str:
+    """Replace large base64 data: URLs in stack frames so real error messages survive tail slicing."""
+    return _INLINE_BASE64_DATA_URL_RE.sub(
+        lambda match: f"{match.group(1)}<omitted {len(match.group(2))} base64 chars>",
+        text,
+    )
 
 
 def _output_tail(handle: SpawnedProcess, secret_values=None) -> str:
@@ -6333,7 +6354,9 @@ def _output_tail(handle: SpawnedProcess, secret_values=None) -> str:
         if secret_values
         else output
     ).splitlines()[-_OUTPUT_TAIL_LINES:]
-    tail = "\n".join(line.rstrip() for line in lines if line.strip())
+    tail = "\n".join(
+        _compact_inline_data_urls(line.rstrip()) for line in lines if line.strip()
+    )
     if not tail:
         return "; process wrote no output"
     if len(tail) > _OUTPUT_TAIL_CHARS:
@@ -12942,10 +12965,15 @@ class ProcessRuntimeProvider:
             )
         bundle_digest = bundle.digest
         requested = instances
+        open_for_users = (
+            isolation_mode() is IsolationMode.PER_USER or os.geteuid() == 0
+        )
         if isolation_mode() is IsolationMode.PER_USER:
             _require_template_world_databases(bundle)
             _open_for_declared_users(work_directory, instances)
             _open_seed_files_for_declared_users(bundle, bundle_dir)
+        elif open_for_users:
+            _open_for_declared_users(work_directory, instances)
         # C2 §1 rule 4's crisp trichotomy, keyed on WHICH branch runs. FIRST BUILD and DIGEST
         # REBUILD both take the first-call branch (plan + scan run, stage-5 catches ARMED);
         # RECONCILE takes the else branch (carry the first plan forward, catches NOT armed).
@@ -12965,7 +12993,7 @@ class ProcessRuntimeProvider:
                 # the secrets unlink — this is a re-sealed bundle, not a new job identity, so the
                 # in-memory secret map must survive it).
                 self._teardown_processes_and_directories(work_directory)
-                if isolation_mode() is IsolationMode.PER_USER:
+                if open_for_users:
                     # The teardown removed the directories opened above.
                     _open_for_declared_users(work_directory, instances)
             if not self._secrets_loaded:

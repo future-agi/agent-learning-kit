@@ -451,7 +451,11 @@ def _build_writes_the_interface(
         return False
     if runtime.interface is not None and runtime.interface.kind:
         return False
-    from .framework_servers import framework_server_command, server_runtime
+    from .framework_servers import (
+        framework_server_command,
+        langgraphjs_cli_command_problem,
+        server_runtime,
+    )
 
     # Asked of the command alone first, so no other command costs a lookup on disk.
     if not framework_server_command(list(runtime.command)):
@@ -459,22 +463,34 @@ def _build_writes_the_interface(
     try:
         with path_lookup_budget():
             bound = bind_runtime(runtime.model_dump(), source_root, subfolder)
-            return server_runtime(Path(source_root), dict(bound or {})) is not None
+            bound_dict = dict(bound or {})
+            if langgraphjs_cli_command_problem(Path(source_root), bound_dict) is not None:
+                return False
+            return server_runtime(Path(source_root), bound_dict) is not None
     except (OSError, RuntimeError, ValueError, SubfolderNotFound, PathLookupsSpent):
         # A folder or workdir that can't be bound is refused on its own line further on.
         return False
 
 
 def _callable_entrypoint_problem(
-    runtime: Runtime, source_root: Path, subfolder: str | None
+    runtime: Runtime,
+    source_root: Path,
+    subfolder: str | None,
+    *,
+    node_only: bool = False,
 ) -> str | None:
     """Verify a declared callable chat interface has a valid entrypoint, callback, or LangGraph graph."""
     from .bundle_author_v2 import (
+        _NODE_LANGUAGES,
         BundleAuthorError,
+        _callable_graph_without_callback,
         _discover_callback_entrypoint,
+        _is_langgraphjs_config,
+        _is_node,
         _langgraph_entrypoint,
         verify_callable_entrypoint,
     )
+    from .framework_servers import NODE_CALLABLE_REFUSAL
     from .runtime_selection import (
         NativeSelection,
         RuntimeSelectionError,
@@ -488,10 +504,24 @@ def _callable_entrypoint_problem(
     if not is_within(run_folder, root) or not run_folder.is_dir():
         return None
 
+    if _is_node(runtime.language, runtime.command):
+        if (
+            node_only
+            and (runtime.language or "").strip().lower() not in _NODE_LANGUAGES
+            and _callable_graph_without_callback(
+                root, run_folder, runtime.model_dump()
+            )
+            is not None
+        ):
+            return None
+        return NODE_CALLABLE_REFUSAL
+
     explicit_ep = (
         (runtime.interface.entrypoint if runtime.interface is not None else "") or ""
     ).strip()
     if explicit_ep:
+        if node_only:
+            return None
         if runtime.execution == "compose" or bool((runtime.dockerfile or "").strip()):
             return (
                 "callable-entrypoint-invalid: interface.kind='callable' requires native "
@@ -523,6 +553,8 @@ def _callable_entrypoint_problem(
     try:
         callback_entrypoint = _discover_callback_entrypoint(run_folder)
     except BundleAuthorError as exc:
+        if node_only:
+            return None
         return (
             f"callable-entrypoint-invalid: {exc}. Resolve the callback ambiguity, or declare "
             "runtime.interface.kind='http' for a server or 'command' with command_input for a "
@@ -534,6 +566,8 @@ def _callable_entrypoint_problem(
     try:
         langgraph_entrypoint = _langgraph_entrypoint(run_folder)
     except BundleAuthorError as exc:
+        if node_only:
+            return None
         return (
             f"callable-entrypoint-invalid: {exc}. Fix langgraph.json, or declare "
             "runtime.interface.kind='http' for a server or 'command' with command_input for a "
@@ -541,7 +575,7 @@ def _callable_entrypoint_problem(
         )
 
     if langgraph_entrypoint is not None:
-        if not runtime.command:
+        if node_only or not runtime.command:
             return None
         return (
             "callable-entrypoint-missing: interface.kind='callable' with runtime.command "
@@ -551,6 +585,12 @@ def _callable_entrypoint_problem(
             "(stdin_json, stdin_text, argv with {{new_message_content}}, or temp_file with "
             "{{input_file}}) for a noninteractive CLI."
         )
+
+    if _is_langgraphjs_config(run_folder):
+        return NODE_CALLABLE_REFUSAL
+
+    if node_only:
+        return None
 
     return (
         "callable-entrypoint-missing: interface.kind='callable' requires "
@@ -870,14 +910,27 @@ def _checked_against_source(
                 "(-c, -e, -p, --eval, --print); name the source file it runs instead"
             )
         if (
-            require_setup_contract
-            and not subfolder_failed
+            not subfolder_failed
+            and contract.modality == "chat"
+            and runtime.command
+        ):
+            from .framework_servers import langgraphjs_cli_command_problem
+
+            if lgjs_problem := langgraphjs_cli_command_problem(
+                source_root, runtime.model_dump()
+            ):
+                problems.append(lgjs_problem)
+        if (
+            not subfolder_failed
             and contract.modality == "chat"
             and runtime.interface is not None
             and runtime.interface.kind == "callable"
         ):
             if callable_problem := _callable_entrypoint_problem(
-                runtime, source_root, subfolder
+                runtime,
+                source_root,
+                subfolder,
+                node_only=not require_setup_contract,
             ):
                 problems.append(callable_problem)
         elif (
@@ -934,7 +987,13 @@ def _checked_against_source(
         problems.append(unanswered)
     stage_ended("runtime", None)
     if problems:
-        return _problems(problems, arrived)
+        return _problems(
+            sorted(
+                problems,
+                key=lambda item: not item.startswith("runtime_node_command_required:"),
+            ),
+            arrived,
+        )
     instrumentation = saved_instrumentation(
         source_root, runtime, subfolder, reached=reached, found=instrumentation
     )
@@ -3577,9 +3636,65 @@ def contract_tools(
             if provider_owned_state
             else checked.contract
         )
-        result = _save_contract(
-            _provider_prompt_copied(kept, provider_prompt), destination
-        )
+        to_save = _provider_prompt_copied(kept, provider_prompt)
+        if "agent-document" not in asked_before:
+            from pydantic import ValidationError as PydanticValidationError
+
+            from ..providers.agent import AgentBuildError
+            from .scenario_source import authored_agent_document
+
+            log = logging.getLogger(__name__)
+            harness_internal_details = frozenset(
+                {
+                    "setup_hash_mismatch",
+                    "subfolder_mismatch",
+                    "provider_ref_required",
+                    "provider_ref_not_allowed",
+                }
+            )
+            try:
+                authored_agent_document(
+                    json.dumps(to_save.model_dump(mode="json")),
+                    subfolder=None if provider_owned_state else (subfolder or None),
+                    framework=None,
+                    source=None,
+                )
+            except AgentBuildError as exc:
+                if exc.detail in harness_internal_details:
+                    log.warning(
+                        "submit_contract: internal agent document check detail=%s",
+                        exc.detail,
+                    )
+                else:
+                    nudged.add("agent-document")
+                    where = f": {exc.detail}" if exc.detail else ""
+                    return _problems(
+                        [
+                            f"Contract failed agent document validation ({exc.code}{where}). "
+                            "Fix the offending contract field (for example modality, tools, "
+                            "workers, or instrumentation) and submit again. "
+                            "If this genuinely does not apply, submit again as is."
+                        ]
+                    )
+            except PydanticValidationError as exc:
+                first_loc = "/".join(
+                    str(part) for part in (exc.errors()[0].get("loc") or ())
+                )
+                nudged.add("agent-document")
+                where = f" at {first_loc}" if first_loc else ""
+                return _problems(
+                    [
+                        f"Contract failed agent document validation{where}. "
+                        "Fix the offending contract field and submit again. "
+                        "If this genuinely does not apply, submit again as is."
+                    ]
+                )
+            except Exception:  # noqa: BLE001 - never crash submit_contract on unexpected preview errors
+                log.warning(
+                    "submit_contract: agent document pre-check raised unexpectedly",
+                    exc_info=True,
+                )
+        result = _save_contract(to_save, destination)
         # After the write: if it raised, nothing was saved for an earlier call to defer to.
         saved = mine
         return result

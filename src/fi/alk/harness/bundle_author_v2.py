@@ -2942,11 +2942,26 @@ def _node_option_unsupported(
     )
 
 
+def _is_node_file_operand(value: str) -> bool:
+    return value in (".", "..") or value.startswith(("./", "../", "/", "file:"))
+
+
 def _node_startup_operands(
     command: Sequence[str], where: str = "argv"
 ) -> list[tuple[int, str, str]]:
-    """The operands Node opens as files to start ``command``, as (argv index, role, value): path-valued
-    preloads, then the entry script. Arguments after the entry script belong to the application.
+    """The operands Node opens as files to start ``command``: path-valued preloads, then the entry script."""
+    return [
+        operand
+        for operand in _node_operands(command, where)
+        if operand[1] == "entry script" or _is_node_file_operand(operand[2])
+    ]
+
+
+def _node_operands(
+    command: Sequence[str], where: str = "argv"
+) -> list[tuple[int, str, str]]:
+    """What Node loads to start ``command``, as (argv index, role, value): its preloads, then the entry
+    script. Arguments after the entry script belong to the application.
 
     An option outside ``_NODE_OPTIONS`` is refused, so no other startup file can be left out of the bundle.
     """
@@ -2991,9 +3006,7 @@ def _node_startup_operands(
             raise _node_option_unsupported(
                 f"{where}[{index}]", token, "write the option's value after `=`"
             )
-        if arity == "preload" and (
-            value in (".", "..") or value.startswith(("./", "../", "/", "file:"))
-        ):
+        if arity == "preload":
             operands.append((index, f"{name} preload", value))
         index += 1
     if index < len(command) and command[index] != "-":
@@ -3176,6 +3189,90 @@ _NODE_DEPENDENCY_SECTIONS = (
     "optionalDependencies",
     "peerDependencies",
 )
+
+
+def node_declared_packages(*manifests: Mapping[str, Any]) -> set[str]:
+    """Return all package names declared in dependency sections across the given manifests."""
+    declared: set[str] = set()
+    for manifest in manifests:
+        for section in _NODE_DEPENDENCY_SECTIONS:
+            mapping = manifest.get(section)
+            if isinstance(mapping, dict):
+                declared.update(
+                    name for name in mapping if isinstance(name, str) and name
+                )
+    return declared
+
+
+def node_preload_packages(command: Sequence[str]) -> list[str]:
+    """The packages a ``node`` command preloads by name, such as ``tsx`` in ``node --import tsx``."""
+    if not command or Path(command[0]).name.casefold() != "node":
+        return []
+    raw_values: list[str] = []
+    try:
+        operands = _node_operands(command)
+    except BundleAuthorError:
+        index = 1
+        while index < len(command):
+            token = command[index]
+            if token == "--" or token == "-" or not token.startswith("-"):
+                break
+            name, joined, value = (
+                token.partition("=") if token.startswith("--") else (token, "", "")
+            )
+            normalized = (
+                "--" + name[2:].replace("_", "-") if name.startswith("--") else name
+            )
+            arity = _NODE_OPTIONS.get(normalized)
+            if arity == "preload":
+                if not joined:
+                    if index + 1 >= len(command) or command[index + 1].startswith("-"):
+                        index += 1
+                        continue
+                    index += 1
+                    value = command[index]
+                raw_values.append(value)
+            elif (
+                arity == "value" or normalized in {"--env-file", "--env-file-if-exists"}
+            ) and not joined:
+                index += 1
+            index += 1
+    else:
+        raw_values = [
+            value for _index, role, value in operands if role != "entry script"
+        ]
+    names = [
+        value
+        for value in raw_values
+        if value
+        and not _is_node_file_operand(value)
+        and not value.startswith("#")
+        and ":" not in value
+    ]
+    return list(
+        dict.fromkeys(
+            "/".join(name.split("/")[: 2 if name.startswith("@") else 1])
+            for name in names
+        )
+    )
+
+
+def _node_launches_ts_node(command: Sequence[str], manifest: Mapping[str, Any]) -> bool:
+    """Whether ``command``, or the package.json script it runs, starts through ts-node."""
+    script, scripts = _node_script_launch_name(command), manifest.get("scripts")
+    bodies = (
+        [scripts.get(f"{prefix}{script}") for prefix in ("pre", "")]
+        if script and isinstance(scripts, dict)
+        else []
+    )
+    launch = " ".join([*command, *(body for body in bodies if isinstance(body, str))])
+    return (
+        re.search(
+            r"(?<![\w-])ts-node(?:-(?:esm|dev|transpile-only|script))?(?![\w-])",
+            launch,
+        )
+        is not None
+    )
 
 
 def _manifest_uses_workspace_protocol(manifest: dict[str, Any]) -> bool:
@@ -4079,6 +4176,8 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     node_env = dict(kwargs.get("environment") or {})
     if command and Path(command[0]).name == "npx":
         node_env.setdefault("npm_config_offline", "true")
+    if _node_launches_ts_node(command, member_manifest):
+        node_env.setdefault("TS_NODE_LOG_ERROR", "1")
     if lock_manager == "pnpm":
         node_env.setdefault("npm_config_manage_package_manager_versions", "false")
         node_env.setdefault("pnpm_config_manage_package_manager_versions", "false")
@@ -4768,7 +4867,7 @@ def _parse_dockerfile_spec(
     )
 
 
-def _dockerfile_run(
+def dockerfile_run(
     root: Path,
     project: Path | None = None,
     entry: Path | None = None,
@@ -4777,6 +4876,7 @@ def _dockerfile_run(
     dockerfile_path: Path | None = None,
     source_root: Path | None = None,
 ) -> list[str] | None:
+    """Return the final-stage launch command from a Dockerfile, or None when absent."""
     return _parse_dockerfile_spec(
         root,
         project=project,
@@ -4785,6 +4885,9 @@ def _dockerfile_run(
         dockerfile_path=dockerfile_path,
         source_root=source_root,
     ).command
+
+
+_dockerfile_run = dockerfile_run
 
 
 def _undeclared_node_dockerfile_run(
@@ -5264,6 +5367,36 @@ _JS_GRAPH_SUFFIXES = frozenset(
 )
 
 
+def _graphs_are_langgraphjs(graphs: Any) -> bool:
+    return (
+        isinstance(graphs, dict)
+        and bool(graphs)
+        and all(
+            isinstance(value, str)
+            and Path(value.rsplit(":", 1)[0]).suffix in _JS_GRAPH_SUFFIXES
+            for value in graphs.values()
+        )
+    )
+
+
+def _is_langgraphjs_config(root: Path) -> bool:
+    """Return True when ``root/langgraph.json`` declares only JavaScript/TypeScript graphs."""
+    path = root / "langgraph.json"
+    try:
+        resolved = path.resolve()
+        if (
+            not resolved.is_relative_to(root.resolve())
+            or not resolved.is_file()
+            or resolved.stat().st_size > _LANGGRAPH_JSON_LARGEST
+        ):
+            return False
+        document = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError):
+        return False
+    graphs = document.get("graphs") if isinstance(document, dict) else None
+    return _graphs_are_langgraphjs(graphs)
+
+
 def _langgraph_entrypoint(root: Path) -> str | None:
     """Read a source-declared Python LangGraph graph without guessing an agent script."""
 
@@ -5275,15 +5408,7 @@ def _langgraph_entrypoint(root: Path) -> str | None:
     except (OSError, RuntimeError, ValueError) as exc:
         raise BundleAuthorError(f"langgraph_config_invalid: {exc}") from exc
     graphs = document.get("graphs") if isinstance(document, dict) else None
-    if (
-        isinstance(graphs, dict)
-        and graphs
-        and all(
-            isinstance(value, str)
-            and Path(value.rsplit(":", 1)[0]).suffix in _JS_GRAPH_SUFFIXES
-            for value in graphs.values()
-        )
-    ):
+    if _graphs_are_langgraphjs(graphs):
         # A LangGraph.js graph has no Python callable: its own JS dev server serves it (`server_runtime`).
         return None
     if not isinstance(graphs, dict) or not graphs:
@@ -9328,6 +9453,13 @@ def resolve_environment_plan(
             environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
         if langchain_gateway_model:
             environment["ALK_LANGCHAIN_GATEWAY_MODEL"] = "1"
+        if js_runtime and not (
+            is_http_runtime
+            or is_command_adapter
+            or is_mcp_adapter
+            or is_streamlit_adapter
+        ):
+            raise BundleAuthorError(f"runtime_{js_runtime}_http_interface_required")
         callback_entrypoint = (
             (
                 contract_interface_entrypoint
@@ -9363,13 +9495,6 @@ def resolve_environment_plan(
                     "ALK_CALLBACK_ENTRYPOINT": callback_entrypoint,
                 }
             )
-        if js_runtime and not (
-            is_http_runtime
-            or is_command_adapter
-            or is_mcp_adapter
-            or is_streamlit_adapter
-        ):
-            raise BundleAuthorError(f"runtime_{js_runtime}_http_interface_required")
         single_df = _parse_dockerfile_spec(
             run_folder if subfolder else component,
             project=component,
@@ -11172,6 +11297,15 @@ def _author_bundle_v2_impl(
                     ),
                 )
             contract_body = {**contract_body, "runtime": runtime}
+        if (
+            contract_modality == "chat"
+            and contract_interface_kind == "callable"
+            and isinstance(runtime, dict)
+        ):
+            raw_lang = str(runtime.get("language") or "").strip().lower()
+            raw_cmd = [str(item) for item in (runtime.get("command") or [])]
+            if _is_node(raw_lang, raw_cmd):
+                raise BundleAuthorError("runtime_node_http_interface_required")
         if (
             contract_modality == "chat"
             and contract_interface_kind == "callable"

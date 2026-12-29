@@ -29,6 +29,12 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 from .backends import SessionSpec, tool, tool_server
 from .backends.base import ToolSpec
 from .backends.files import file_tools, secret_text
+from .bundle_author_v2 import (
+    BundleAuthorError,
+    dockerfile_run,
+    node_declared_packages,
+    node_preload_packages,
+)
 from .contract import (
     AgentContract,
     CommandInputMode,
@@ -47,6 +53,7 @@ from .diagnostics import (
     UnsupportedTargetRefusal,
     normalize_portable_evidence,
 )
+from .instrumentation_evidence import package_manifest
 from .runtime_selection import COMPOSE_FILE_NAMES
 from .session import DONE, RESULT, TOOL, Event, Stage
 from .source_folder import SubfolderNotFound, bind_runtime, contract_folder, recorded_root
@@ -79,6 +86,19 @@ _PACKAGE_RUNNER_SUBCOMMANDS = {
     "yarn": {"dlx"},
 }
 _PACKAGE_RUNNERS = {"npx"}
+_TS_RUNNER_PACKAGES = {"tsx": "tsx", "ts-node": "ts-node", "ts-node-esm": "ts-node"}
+_NODE_RUNNER_WRAPPER_SUBCOMMANDS = {
+    "bun": {"x"},
+    "npm": {"exec"},
+    "pnpm": {"dlx", "exec"},
+    "yarn": {"dlx", "exec"},
+}
+_NODE_COMMAND_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_NODE_ENTRYPOINT_WRAPPERS = frozenset({"tini", "dumb-init", "docker-entrypoint.sh"})
+_NODE_ENTRYPOINT_WRAPPER_VALUE_OPTIONS = {
+    "tini": frozenset({"-e", "-p"}),
+    "dumb-init": frozenset({"-r", "--rewrite"}),
+}
 _SAFE_RUNNER_FLAGS = frozenset({"--no-sync", "--frozen", "--offline", "--quiet", "-q"})
 UNSUPPORTED_CHAT_INGRESS_CODE = "unsupported_chat_ingress"
 DEFAULT_RUNTIME_REPAIR_ATTEMPT_TIMEOUT_SECONDS = 900.0
@@ -2902,16 +2922,28 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
     )
 
 
+def _is_node_runtime(runtime: Runtime | None) -> bool:
+    if runtime is None:
+        return False
+    from .bundle_author_v2 import _is_node
+
+    return _is_node(runtime.language, runtime.command)
+
+
 def _validate_ingress_callable(
     root: Path, runtime: Runtime, evidence_files: list[Path]
 ) -> None:
     from .bundle_author_v2 import (
         BundleAuthorError,
         _discover_callback_entrypoint,
+        _is_langgraphjs_config,
         _langgraph_entrypoint,
         verify_callable_entrypoint,
     )
+    from .framework_servers import NODE_CALLABLE_REFUSAL
 
+    if _is_node_runtime(runtime):
+        raise ValueError(NODE_CALLABLE_REFUSAL)
     if runtime.command or runtime.interface is None:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     if runtime.source_subfolder and runtime.workdir:
@@ -2945,6 +2977,8 @@ def _validate_ingress_callable(
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required") from exc
     if graph is not None and (callable_folder / "langgraph.json").resolve() in evidence:
         return
+    if _is_langgraphjs_config(callable_folder):
+        raise ValueError(NODE_CALLABLE_REFUSAL)
     raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
 
 
@@ -3140,6 +3174,10 @@ def _validate_ingress_repair(
     ):
         raise ValueError("runtime_repair_framework_server_interface_immutable")
     if after is not None and after.kind == "callable":
+        if _is_node_runtime(runtime):
+            from .framework_servers import NODE_CALLABLE_REFUSAL
+
+            raise ValueError(NODE_CALLABLE_REFUSAL)
         if (
             before is None
             or before.kind != "callable"
@@ -3793,6 +3831,192 @@ def _validate_observed_change(
     return observed_command_grounded, observed_http_only
 
 
+def _node_command_packages(command: Sequence[str]) -> list[str]:
+    """Node preload packages and TypeScript runner packages required by ``command``."""
+    tokens = list(command)
+    while tokens:
+        head = Path(tokens[0]).name.casefold()
+        if _NODE_COMMAND_ENV_RE.match(tokens[0]):
+            tokens = tokens[1:]
+        elif head in {"env", "cross-env", "exec", "corepack"}:
+            tokens = tokens[1:]
+        elif head in _NODE_ENTRYPOINT_WRAPPERS:
+            value_options = _NODE_ENTRYPOINT_WRAPPER_VALUE_OPTIONS.get(
+                head, frozenset()
+            )
+            index = 1
+            while index < len(tokens):
+                token = tokens[index]
+                if token == "--":
+                    index += 1
+                    break
+                if token in value_options:
+                    index += 2
+                    continue
+                if token.startswith("-"):
+                    index += 1
+                    continue
+                break
+            tokens = tokens[index:]
+        else:
+            break
+    if not tokens:
+        return []
+    head = Path(tokens[0]).name.casefold()
+    if head == "node":
+        return node_preload_packages(tokens)
+    bare_head = head.partition("@")[0] if not head.startswith("@") else head
+    if bare_head in _TS_RUNNER_PACKAGES:
+        return [_TS_RUNNER_PACKAGES[bare_head]]
+    if (
+        head in {"sh", "bash", "dash"}
+        and len(tokens) >= 3
+        and tokens[1] in {"-c", "-lc"}
+    ):
+        return sorted(_shell_command_packages(tokens[2]))
+    if head == "nodemon":
+        found: list[str] = []
+        for idx, token in enumerate(tokens[1:], start=1):
+            if token in {"--exec", "-x"} and idx + 1 < len(tokens):
+                found.extend(_shell_command_packages(tokens[idx + 1]))
+            elif token.startswith("--exec="):
+                found.extend(_shell_command_packages(token.split("=", 1)[1]))
+        return list(dict.fromkeys(found))
+    target_start: int | None = None
+    if head in _STANDALONE_RUNNERS:
+        target_start = 1
+    elif head in _NODE_RUNNER_WRAPPER_SUBCOMMANDS:
+        verb = _runner_verb(tokens, 0)
+        if (
+            verb is not None
+            and tokens[verb].casefold() in _NODE_RUNNER_WRAPPER_SUBCOMMANDS[head]
+        ):
+            target_start = verb + 1
+    if target_start is None:
+        return []
+    index = target_start
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            index += 1
+            break
+        if token in _RUNNER_VALUE_OPTIONS or token in _PROGRAM_VALUE_OPTIONS:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        break
+    return _node_command_packages(tokens[index:]) if index < len(tokens) else []
+
+
+def _shell_command_packages(text: str) -> set[str]:
+    """Node preload/runner packages launched by any subcommand in a shell command line."""
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=";|&")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = text.split()
+    packages: set[str] = set()
+    current: list[str] = []
+    for token in tokens:
+        if token in {"&&", "||", ";", "|", "&"}:
+            if current:
+                packages.update(_node_command_packages(current))
+                current = []
+        else:
+            current.append(token)
+    if current:
+        packages.update(_node_command_packages(current))
+    return packages
+
+
+def _dockerfile_launched_packages(
+    root: Path, folders: Sequence[Path], dockerfile: str = ""
+) -> set[str]:
+    """Node preload/runner packages launched by the final stage of the active in-repo Dockerfile."""
+    candidates: list[Path] = []
+    if dockerfile:
+        candidates.append(root / dockerfile)
+    candidates.extend(folder / "Dockerfile" for folder in folders)
+    seen: set[Path] = set()
+    for path in candidates:
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved in seen or not resolved.is_relative_to(root):
+            continue
+        seen.add(resolved)
+        try:
+            command = dockerfile_run(
+                path.parent, dockerfile_path=path, source_root=root
+            )
+        except BundleAuthorError:
+            return set()
+        if command:
+            return set(_node_command_packages(command))
+        if resolved.is_file():
+            return set()
+    return set()
+
+
+def _bin_installed_node_packages(root: Path, folders: Sequence[Path]) -> set[str]:
+    """TypeScript runner packages whose binary is present under in-repo ``node_modules/.bin``."""
+    installed: set[str] = set()
+    for folder in folders:
+        bin_dir = folder / "node_modules" / ".bin"
+        if not bin_dir.is_dir():
+            continue
+        for bin_name, package in _TS_RUNNER_PACKAGES.items():
+            candidate = bin_dir / bin_name
+            try:
+                if candidate.is_file() and candidate.resolve().is_relative_to(root):
+                    installed.add(package)
+            except OSError:
+                continue
+    return installed
+
+
+def _refuse_undeclared_node_packages(
+    root: Path,
+    workdir: Path,
+    command: Sequence[str],
+    *,
+    current_command: Sequence[str] = (),
+    dockerfile: str = "",
+) -> set[str]:
+    """Refuse a TypeScript runner or a Node preload that is neither declared in package.json,
+    launched by the repository (package.json scripts, Dockerfile, current command), nor present
+    under ``node_modules/.bin``."""
+    root, workdir = root.resolve(), workdir.resolve()
+    folders = [
+        folder for folder in (workdir, *workdir.parents) if folder.is_relative_to(root)
+    ]
+    manifests = [package_manifest(folder / "package.json") for folder in folders]
+    if not any(manifests):
+        return set()
+    allowed = node_declared_packages(*manifests)
+    for manifest in manifests:
+        scripts = manifest.get("scripts")
+        if isinstance(scripts, dict):
+            for body in scripts.values():
+                if isinstance(body, str) and body.strip():
+                    allowed.update(_shell_command_packages(body))
+    allowed.update(_dockerfile_launched_packages(root, folders, dockerfile))
+    if current_command:
+        allowed.update(_node_command_packages(current_command))
+    allowed.update(_bin_installed_node_packages(root, folders))
+    for package in _node_command_packages(command):
+        if package not in allowed:
+            raise ValueError(
+                f"runtime_repair_node_package_not_declared: {package!r} is not declared in "
+                "package.json; keep the runner and preloads it declares"
+            )
+    return allowed
+
+
 def validate_runtime_plan_patch(
     source_root: Path,
     contract: AgentContract,
@@ -3846,6 +4070,7 @@ def validate_runtime_plan_patch(
         adk_cli_chat_problem,
         adk_server_evidenced,
         langgraph_config_problem,
+        langgraphjs_cli_command_problem,
     )
 
     # A `langgraph dev` server reads only a LangGraph JSON config: any other file is never the fix.
@@ -3855,6 +4080,10 @@ def validate_runtime_plan_patch(
     if contract.modality == "chat" and patch.runtime.command:
         if adk_problem := adk_cli_chat_problem(list(patch.runtime.command)):
             raise ValueError(adk_problem)
+        if lgjs_problem := langgraphjs_cli_command_problem(
+            root, patch.runtime.model_dump()
+        ):
+            raise ValueError(lgjs_problem)
     if not set(patch.diagnostic_codes) or not set(patch.diagnostic_codes).issubset(
         allowed_diagnostic_codes
     ):
@@ -4378,12 +4607,32 @@ def validate_runtime_plan_patch(
         launcher = Path(runtime.command[0]).name.casefold()
         if launcher in _SHELL_LAUNCHERS or _runs_inline_code(runtime.command):
             raise ValueError("runtime_repair_inline_or_shell_command_forbidden")
+        verb = _runner_verb(runtime.command, 0)
+        subcommand = runtime.command[verb].casefold() if verb is not None else ""
+        if command_changed and (
+            launcher in _PACKAGE_RUNNERS
+            or subcommand in _PACKAGE_RUNNER_SUBCOMMANDS.get(launcher, set())
+        ):
+            raise ValueError("runtime_repair_registry_package_execution_forbidden")
+        allowed_node_packages: set[str] = set()
+        if command_changed and not observed_command_grounded:
+            allowed_node_packages = _refuse_undeclared_node_packages(
+                root,
+                workdir,
+                runtime.command,
+                current_command=contract.runtime.command if contract.runtime else (),
+                dockerfile=runtime.dockerfile
+                or (contract.runtime.dockerfile if contract.runtime else ""),
+            )
         if (
             command_changed
             and not observed_command_grounded
             and launcher not in _SAFE_RUNTIME_LAUNCHERS
+            and _TS_RUNNER_PACKAGES.get(launcher) not in allowed_node_packages
             and not adk_server_evidenced(root, list(runtime.command), runtime.workdir, declared)
-            and not _whole_word(runtime.command[0], declared)
+            and not _whole_word(
+                runtime.command[0].removeprefix("./node_modules/.bin/"), declared
+            )
         ):
             raise ValueError("runtime_repair_launcher_not_source_evidenced")
         if (
@@ -4424,13 +4673,6 @@ def validate_runtime_plan_patch(
                 ):
                     raise ValueError("runtime_repair_launcher_not_source_evidenced")
         entry_tokens = runtime.command[1:]
-        verb = _runner_verb(runtime.command, 0)
-        subcommand = runtime.command[verb].casefold() if verb is not None else ""
-        if command_changed and (
-            launcher in _PACKAGE_RUNNERS
-            or subcommand in _PACKAGE_RUNNER_SUBCOMMANDS.get(launcher, set())
-        ):
-            raise ValueError("runtime_repair_registry_package_execution_forbidden")
         if launcher == "bun":
             directories, entry_tokens = _bun_cwd(entry_tokens)
             if len(directories) > 1:
@@ -4572,8 +4814,43 @@ def validate_runtime_plan_patch(
     if placeholder_problem := unfillable_placeholder_problem(candidate.runtime):
         raise ValueError(placeholder_problem)
     if candidate.modality == "chat":
+        from .bundle_author_v2 import (
+            _NODE_LANGUAGES,
+            BundleAuthorError,
+            _callable_graph_without_callback,
+            _discover_callback_entrypoint,
+            _is_langgraphjs_config,
+        )
+        from .framework_servers import NODE_CALLABLE_REFUSAL
         from .tools import _build_writes_the_interface
 
+        if (
+            candidate.runtime is not None
+            and candidate.runtime.interface is not None
+            and candidate.runtime.interface.kind == "callable"
+        ):
+            _, callable_folder = _chat_ingress_scope(root, candidate.runtime)
+            declared_node = (
+                candidate.runtime.language or ""
+            ).strip().lower() in _NODE_LANGUAGES
+            if declared_node or (
+                _is_node_runtime(candidate.runtime)
+                and _callable_graph_without_callback(
+                    root, callable_folder, candidate.runtime.model_dump()
+                )
+                is None
+            ):
+                raise ValueError(NODE_CALLABLE_REFUSAL)
+            explicit_ep = (candidate.runtime.interface.entrypoint or "").strip()
+            if not explicit_ep:
+                try:
+                    discovered_callback = _discover_callback_entrypoint(callable_folder)
+                except BundleAuthorError:
+                    discovered_callback = "ambiguous"
+                if discovered_callback is None and _is_langgraphjs_config(
+                    callable_folder
+                ):
+                    raise ValueError(NODE_CALLABLE_REFUSAL)
         problem = generated_chat_interface_problem(candidate.runtime)
         if problem and not _build_writes_the_interface(
             candidate.runtime, root, recorded
@@ -5485,6 +5762,8 @@ Entrypoint capabilities supported natively by ALK:
   "{{new_message_content}}" in request_template (never "{{messages}}", which renders a list).
 - Native Python runs on the sandbox's preinstalled 3.11–3.14; CPython downloads are blocked, so set
   runtime.version empty or to one of those that requires-python admits, never a version outside them.
+- A native Node or TypeScript command keeps the runner and the --import, --require and --loader
+  preloads that package.json declares; never switch to one it does not declare.
 Call the tool once the smallest complete correction is known, then stop."""
     if allowed == {"generated_runtime_plan_invalid"}:
         from .compose_integration import runtime_capability_briefing

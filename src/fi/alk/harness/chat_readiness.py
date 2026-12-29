@@ -65,6 +65,136 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_NPM_SCRIPT_BANNER_LINE = re.compile(r"^>\s+\S+")
+_JSONRPC_ERROR_KEYS = frozenset({"jsonrpc", "id", "error"})
+_JSONRPC_ERROR_FIELD_KEYS = frozenset({"code", "message", "data"})
+_JSONRPC_NOTIFICATION_KEYS = frozenset({"jsonrpc", "method", "params"})
+
+
+def _jsonrpc_error_object_detail(obj: object) -> str | None:
+    """Return a concise description when ``obj`` is a strict JSON-RPC 2.0 Section 5 error object."""
+    if not isinstance(obj, dict) or obj.keys() != _JSONRPC_ERROR_KEYS:
+        return None
+    if obj["jsonrpc"] != "2.0":
+        return None
+    req_id = obj["id"]
+    if req_id is not None and (
+        isinstance(req_id, bool) or not isinstance(req_id, (str, int))
+    ):
+        return None
+    error = obj["error"]
+    if not isinstance(error, dict) or not (error.keys() <= _JSONRPC_ERROR_FIELD_KEYS):
+        return None
+    code = error.get("code")
+    message = error.get("message")
+    if isinstance(code, bool) or not isinstance(code, int) or not isinstance(message, str):
+        return None
+    detail = f"code={code}, message={message[:200]}"
+    data = error.get("data")
+    if isinstance(data, str) and data.strip():
+        detail += f": {data.strip()[:200]}"
+    return detail
+
+
+def _is_jsonrpc_notification(obj: object) -> bool:
+    """Return True when ``obj`` is a strict JSON-RPC 2.0 Section 4.1 notification."""
+    return (
+        isinstance(obj, dict)
+        and obj.get("jsonrpc") == "2.0"
+        and isinstance(obj.get("method"), str)
+        and bool(obj["method"])
+        and obj.keys() <= _JSONRPC_NOTIFICATION_KEYS
+    )
+
+
+def _jsonrpc_error_value_detail(parsed: object) -> tuple[bool, str | None]:
+    """Return ``(valid_frame, first_error_detail)`` for a parsed JSON-RPC frame or batch."""
+    single = _jsonrpc_error_object_detail(parsed)
+    if single is not None:
+        return True, single
+    if _is_jsonrpc_notification(parsed):
+        return True, None
+    if isinstance(parsed, list) and parsed:
+        first_detail: str | None = None
+        for elem in parsed:
+            elem_detail = _jsonrpc_error_object_detail(elem)
+            if elem_detail is not None:
+                if first_detail is None:
+                    first_detail = elem_detail
+                continue
+            if not _is_jsonrpc_notification(elem):
+                return False, None
+        return True, first_detail
+    return False, None
+
+
+def _jsonrpc_error_detail(text: str) -> str | None:
+    """Return a summary when ``text`` consists strictly of JSON-RPC 2.0 error envelope(s)."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text).strip()
+    if not cleaned or len(cleaned) > 100_000:
+        return None
+    lines = cleaned.splitlines()
+    start = 0
+    while start < len(lines):
+        stripped = lines[start].strip()
+        if not stripped or _NPM_SCRIPT_BANNER_LINE.match(stripped):
+            start += 1
+            continue
+        break
+    payload = "\n".join(lines[start:]).strip()
+    if not payload or not payload.startswith(("{", "[")):
+        return None
+    try:
+        parsed = json.loads(payload)
+    except ValueError:
+        non_empty = [line.strip() for line in payload.splitlines() if line.strip()]
+        if len(non_empty) < 2:
+            return None
+        first_detail: str | None = None
+        for line in non_empty:
+            if not line.startswith(("{", "[")):
+                return None
+            try:
+                item = json.loads(line)
+            except ValueError:
+                return None
+            valid, line_detail = _jsonrpc_error_value_detail(item)
+            if not valid:
+                return None
+            if first_detail is None and line_detail is not None:
+                first_detail = line_detail
+        return first_detail
+    valid, detail = _jsonrpc_error_value_detail(parsed)
+    return detail if valid else None
+
+
+def _jsonrpc_protocol_workflow_error(transcript_text: str) -> str | None:
+    if not transcript_text:
+        return None
+    try:
+        parsed = json.loads(transcript_text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    raw_messages = parsed.get("messages")
+    if not isinstance(raw_messages, list):
+        return None
+    assistant_replies = [
+        str(item.get("content") or "").strip()
+        for item in raw_messages
+        if isinstance(item, Mapping) and item.get("role") == "assistant"
+    ]
+    if not assistant_replies:
+        return None
+    errors = [_jsonrpc_error_detail(reply) for reply in assistant_replies]
+    if all(err is not None for err in errors):
+        return (
+            "Chat target returned raw JSON-RPC 2.0 protocol error(s) across all "
+            f"{len(assistant_replies)} turn(s) instead of answering ({errors[0]})."
+        )
+    return None
 
 
 def _tool_not_bound_failure(
@@ -384,21 +514,33 @@ async def probe_chat_ingress(
             )
         }
         valid_tools = all(_usable_tool_call(call) for call in response.tool_calls or [])
+        jsonrpc_error = (
+            _jsonrpc_error_detail(response.content)
+            if bool(trace.get("success")) and valid_tools and not response.tool_calls
+            else None
+        )
         if (
             not trace.get("success")
             or not valid_tools
             or not (response.content.strip() or response.tool_calls)
+            or jsonrpc_error is not None
         ):
             code = (
                 _failure_code(trace)
                 if not trace.get("success")
                 else "chat_ingress_failed"
             )
-            detail = trace.get("error") or (
-                "Chat returned malformed tool calls"
-                if not valid_tools
-                else "Chat returned no text or tool calls"
-            )
+            if jsonrpc_error is not None:
+                detail = (
+                    "Chat target returned a raw JSON-RPC 2.0 protocol error instead of "
+                    f"answering ({jsonrpc_error})"
+                )
+            else:
+                detail = trace.get("error") or (
+                    "Chat returned malformed tool calls"
+                    if not valid_tools
+                    else "Chat returned no text or tool calls"
+                )
             detail = _enrich_422_detail(trace, str(detail))
             if code == "chat_ingress_timeout":
                 detail = f"Chat ingress request timed out with a {timeout:g}s deadline"
@@ -864,6 +1006,9 @@ async def probe_chat_workflow(
             outcome.turns == 0 or (not graded and requires_tool_evidence)
         ):
             raise simulator_failure(simulator_error)
+        jsonrpc_workflow_error = _jsonrpc_protocol_workflow_error(artifacts.transcript)
+        if jsonrpc_workflow_error is not None:
+            raise failure("chat_ingress_failed", jsonrpc_workflow_error)
         if not graded and requires_tool_evidence:
             raise failure(
                 "chat_tool_evidence_unverified",

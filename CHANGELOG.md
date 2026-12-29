@@ -49,6 +49,17 @@ All notable release changes for Agent Learning Kit are tracked here.
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward
   functions; one warning per batch for each kind of cut-off. Grading is unchanged.
+- Node tool-trace ESM hook and TypeScript runner repair (`fi.alk.harness.process_runtime`,
+  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.runtime_repair`, `fi.alk.harness.static_env_runtime`):
+  the Node ESM tool-trace loader now lives in `tool_trace_node_esm.mjs` and shares `familyForSpecifier` with
+  `tool_trace_node.cjs` via `tool_trace_node_family.cjs` (staged together into each world directory) so Node
+  stack traces no longer inline a multi-KB `data:text/javascript;base64,...` URL, and `_output_tail` compacts
+  large inline base64 `data:` URLs before truncation. Native Node launches through `ts-node` default
+  `TS_NODE_LOG_ERROR=1` (keeping full type-aware compilation and decorator metadata while logging type errors
+  instead of crashing), static TS runner detection prefers declared `ts-node` over uninstalled `tsx`, and
+  runtime repair refuses switching a command to an undeclared Node preload or TypeScript runner while still
+  allowing runners the repository already launches (in `package.json` scripts, the final stage of its active
+  `Dockerfile`, or the current command) or installs under `node_modules/.bin`.
 - A one-shot command's reply no longer includes a tracing SDK's start-up banner
   (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
   Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only
@@ -138,6 +149,15 @@ All notable release changes for Agent Learning Kit are tracked here.
   variables equal to the contract port without a remote or malformed `*_HOST`/`*_URL` peer now resolve
   to `{{PORT_<control>}}` across Python and JS/TS/Deno env-read forms (reusing `env_read_patterns_for`
   and `strip_comments_preserving_lines`) and clear `fixed_port=None` for parallel `W >= 2` execution.
+- Reject uninstalled native Node LangGraph.js CLI commands and Node-only `callable` ingress earlier
+  (`fi.alk.harness.framework_servers`, `fi.alk.harness.tools`, `fi.alk.harness.runtime_repair`,
+  `fi.alk.harness.bundle_author_v2`): contract acceptance and runtime repair now reject native Node
+  `npx @langchain/langgraph-cli dev` / `dlx` commands and locked Node packages (or unlocked packages
+  declaring no dependencies or workspaces) invoking `langgraphjs dev` without `@langchain/langgraph-cli`,
+  refuse `interface.kind="callable"` on Node-only runtimes and JS-only `langgraph.json` repositories,
+  and raise `runtime_node_http_interface_required` before Python callback discovery at bundle compile
+  time. Bun, unlocked packages with dependencies or workspaces, nested npm binaries, mixed Python+Node
+  repositories, and existing runtime repair recovery paths are unchanged.
 
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with
