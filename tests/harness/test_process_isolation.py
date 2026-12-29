@@ -1642,7 +1642,8 @@ def test_bug25_runtime_isolation_oserror_preserves_redacted_detail_and_splits_do
             require_declared_user=False,
         )
     assert fifo_err.value.code == "spawn_failed"
-    assert fifo_err.value.domain is FailureDomain.AGENT
+    assert fifo_err.value.domain is None
+    assert fifo_err.value.diagnostics == ()
     assert "not a folder, file or link" in str(fifo_err.value)
 
     # 3. Harness OSError in prepare_runtime_environment -> spawn_failed + INFRASTRUCTURE.
