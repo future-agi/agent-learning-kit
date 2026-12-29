@@ -24,7 +24,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 import yaml
@@ -45,7 +45,16 @@ from .catalogue import CATALOGUE
 from .scenario_tools import normalize_ip_or_host
 from .input_requests import env_read_patterns_for, strip_comments_preserving_lines
 from .source_model import LogicalType
-from .container_image.ddl_introspect import VENDOR_DIR_NAMES
+from .compose_discovery import (
+    COMPOSE_WALK_MAX_DIRS as _JS_MANIFEST_WALK_MAX_DIRS,
+    COMPOSE_WALK_SKIP_DIRS as _COMPOSE_WALK_SKIP_DIRS,
+    COMPOSE_YAML_MAX_TOTAL_BYTES as _JS_MANIFEST_YAML_MAX_TOTAL_BYTES,
+    WalkTruncated as _WalkTruncated,
+    ancestor_dirs_within as _ancestor_dirs_within,
+    contained_compose_files as _contained_compose_files,
+    has_compose_file,
+    iter_contained_files as _iter_contained_files,
+)
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import (
     documented_ddl_statements as _documented_ddl_statements,
@@ -1136,96 +1145,6 @@ def _compose_source_schema_paths(
                     if candidate.is_file() and _schema_like(candidate)
                 )
     return discovered
-
-
-_COMPOSE_WALK_SKIP_DIRS = VENDOR_DIR_NAMES | frozenset(
-    {".venv", "venv", ".tox", "dist", "build"}
-)
-
-
-class _WalkTruncated(Exception):
-    """Raised when ``_iter_contained_files`` exceeds its directory budget."""
-
-
-def _iter_contained_files(
-    source: Path,
-    *,
-    match: Callable[[Path], bool] | None = None,
-    skip_dirs: frozenset[str] = _COMPOSE_WALK_SKIP_DIRS,
-    keep_dirs: Iterable[Path] = (),
-    skip_hidden: bool = False,
-    allow_file_symlinks: bool = False,
-    max_dirs: int | None = None,
-) -> Iterator[tuple[Path, str]]:
-    """Yield ``(candidate, rel_posix)`` for matching regular files contained inside ``source``.
-
-    Skips directory symlinks, ``.git``, ``skip_dirs`` (and optionally dot-directories) except
-    resolved directories in ``keep_dirs``, and any file whose resolved path escapes ``source``
-    (or any file symlink unless ``allow_file_symlinks`` is True). Raises ``_WalkTruncated``
-    when ``max_dirs`` is exceeded.
-    """
-    if not source.is_dir() or source.is_symlink():
-        return
-    try:
-        resolved_root = source.resolve()
-    except OSError:
-        return
-    kept = frozenset(keep_dirs)
-    visited_dirs = 0
-    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-        visited_dirs += 1
-        if max_dirs is not None and visited_dirs > max_dirs:
-            raise _WalkTruncated
-        current = Path(dirpath)
-        dirnames[:] = [
-            name
-            for name in sorted(dirnames)
-            if name != ".git"
-            and not (current / name).is_symlink()
-            and (
-                (current / name) in kept
-                or (
-                    name not in skip_dirs
-                    and (not skip_hidden or not name.startswith("."))
-                )
-            )
-        ]
-        for filename in sorted(filenames):
-            candidate = current / filename
-            if match is not None and not match(candidate):
-                continue
-            if (
-                not allow_file_symlinks and candidate.is_symlink()
-            ) or not candidate.is_file():
-                continue
-            try:
-                resolved = candidate.resolve()
-            except OSError:
-                continue
-            if not resolved.is_relative_to(resolved_root):
-                continue
-            yield candidate, candidate.relative_to(resolved_root).as_posix()
-
-
-def _contained_compose_files(
-    source: Path,
-    *,
-    limit: int = 1024,
-    keep_dirs: Iterable[Path] = (),
-    max_dirs: int | None = None,
-) -> list[str]:
-    """Return sorted relative POSIX paths to non-symlink Compose files inside ``source``."""
-    found: list[str] = []
-    for _, rel in _iter_contained_files(
-        source,
-        match=lambda path: path.name in COMPOSE_FILE_NAMES,
-        keep_dirs=keep_dirs,
-        max_dirs=max_dirs,
-    ):
-        found.append(rel)
-        if len(found) >= limit:
-            return sorted(found)
-    return sorted(found)
 
 
 def _unselected_compose_schema_paths(
@@ -2889,8 +2808,6 @@ _OTHER_RUNNABLE_MANIFEST_NAMES = frozenset(
         "langgraph.json",
     }
 )
-_JS_MANIFEST_WALK_MAX_DIRS = 4096
-_JS_MANIFEST_YAML_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 
 
 def _is_other_runnable_manifest(path: Path) -> bool:
@@ -2899,61 +2816,6 @@ def _is_other_runnable_manifest(path: Path) -> bool:
         or is_python_manifest(path)
         or path.name.lower().endswith(".py")
     )
-
-
-def _is_yaml_file(path: Path) -> bool:
-    return path.suffix.lower() in {".yml", ".yaml"} and path.name != "pnpm-lock.yaml"
-
-
-def _is_compose_yaml_file(
-    path: Path, remaining_bytes: list[int] | None = None
-) -> bool:
-    """Return True when ``path`` is a YAML mapping with a top-level ``services`` mapping.
-
-    Ignores unreadable, non-UTF8, non-mapping, syntactically invalid, and oversized files.
-    Raises ``_WalkTruncated`` only when the cumulative YAML scan budget is exhausted.
-    """
-    if not _is_yaml_file(path):
-        return False
-    try:
-        with path.open("rb") as handle:
-            raw = handle.read(_LARGEST_RUNTIME_MANIFEST + 1)
-    except OSError:
-        return False
-    if len(raw) > _LARGEST_RUNTIME_MANIFEST:
-        return False
-    if remaining_bytes is not None:
-        remaining_bytes[0] -= len(raw)
-        if remaining_bytes[0] < 0:
-            raise _WalkTruncated
-    try:
-        text = raw.decode("utf-8").lstrip("\ufeff")
-        doc = bounded_yaml_load(text)
-    except (UnicodeError, ValueError, RecursionError, yaml.YAMLError):
-        return False
-    return isinstance(doc, Mapping) and isinstance(doc.get("services"), Mapping)
-
-
-def _ancestor_dirs_within(root: Path, targets: Iterable[Path]) -> frozenset[Path]:
-    """Return all target directories and their ancestors strictly inside ``root``."""
-    kept: set[Path] = set()
-    for target in targets:
-        cur = target
-        while cur != root and cur.is_relative_to(root):
-            kept.add(cur)
-            cur = cur.parent
-    return frozenset(kept)
-
-
-def _in_unkept_hidden_dir(
-    candidate: Path, root: Path, keep_dirs: frozenset[Path]
-) -> bool:
-    cur = candidate.parent
-    while cur != root and cur.is_relative_to(root):
-        if cur.name.startswith(".") and cur not in keep_dirs:
-            return True
-        cur = cur.parent
-    return False
 
 
 def _workspace_member_spec(
@@ -3036,34 +2898,27 @@ def _has_other_runnable_target(
         return True
     checked_resolved = frozenset(path.resolve() for path in checked_pkg_dirs)
     keep_dirs = _ancestor_dirs_within(resolved_root, checked_resolved)
+    if has_compose_file(
+        source_root,
+        keep_dirs=keep_dirs,
+        yaml_skip_dirs=_JS_MANIFEST_WALK_SKIP_DIRS,
+        max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
+        max_yaml_bytes=_JS_MANIFEST_YAML_MAX_TOTAL_BYTES,
+        max_file_bytes=_LARGEST_RUNTIME_MANIFEST,
+    ):
+        return True
     try:
-        if _contained_compose_files(
-            source_root,
-            limit=1,
-            keep_dirs=keep_dirs,
-            max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
-        ):
-            return True
-        yaml_budget = [_JS_MANIFEST_YAML_MAX_TOTAL_BYTES]
         for candidate, _ in _iter_contained_files(
             source_root,
             match=lambda path: (
-                path.name == "package.json"
-                or _is_other_runnable_manifest(path)
-                or _is_yaml_file(path)
+                path.name == "package.json" or _is_other_runnable_manifest(path)
             ),
             skip_dirs=_JS_MANIFEST_WALK_SKIP_DIRS,
             keep_dirs=keep_dirs,
-            skip_hidden=False,
+            skip_hidden=True,
             allow_file_symlinks=True,
             max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
         ):
-            if _is_yaml_file(candidate):
-                if _is_compose_yaml_file(candidate, yaml_budget):
-                    return True
-                continue
-            if _in_unkept_hidden_dir(candidate, resolved_root, keep_dirs):
-                continue
             if candidate.name == "package.json":
                 if candidate.parent.resolve() not in checked_resolved:
                     return True

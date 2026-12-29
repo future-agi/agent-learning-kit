@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import urllib.parse
+from collections import deque
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ from packaging.utils import canonicalize_name
 if TYPE_CHECKING:
     from packaging.specifiers import SpecifierSet
 
+from .compose_discovery import ancestor_dirs_within, has_compose_file
 from .diagnostics import DiagnosticLocation, RepairOwner
 from .failure_reasons import (
     FailureReason,
@@ -522,7 +524,15 @@ def is_hosted_sandbox_execution(*, require_declared_user: bool = False) -> bool:
 
 
 def _minor_in_specifier(minor: str, specifier: SpecifierSet) -> bool:
-    """Return True if any patch release of ``minor`` satisfies ``specifier``."""
+    """Return True if the ``.0`` or ``.9999`` boundary release of ``minor`` satisfies ``specifier``.
+
+    Use this helper for Python version selection (``_native_python_minor``,
+    ``_docker_python``, ``install_ladder._allowed_next_pythons``), where a narrow
+    patch-only constraint such as ``==3.12.10`` or ``!=3.12.0,<3.12.3`` must not
+    cause selection of a moving ``3.12`` minor. For hosted admissibility checks
+    (whether a project allows any patch release of a shipped minor at all), use
+    ``failure_reasons.specifier_admits_minor`` instead.
+    """
     from packaging.version import Version
 
     return Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier
@@ -553,15 +563,13 @@ def _source_has_python_escape_hatch(
     max_dirs: int = 500,
 ) -> bool:
     """Return True when the repository has a Compose file or another runnable Python package
-    (outside ``current_root``) that admits at least one shipped Python minor.
+    (outside ``current_root``) that admits at least one shipped Python minor, or when the
+    bounded repository walk is truncated.
     """
-    from collections import deque
-
     from .static_env_runtime import (
         EXAMPLE_DIRS,
         SKIP_DIRS,
         TEST_DOC_DIRS,
-        _is_compose_file,
     )
 
     try:
@@ -572,24 +580,22 @@ def _source_has_python_escape_hatch(
     if not repo_root.is_dir():
         return False
 
+    keep_dirs = ancestor_dirs_within(repo_root, (active_root,))
+    if has_compose_file(
+        repo_root,
+        keep_dirs=keep_dirs,
+        max_dirs=max_dirs,
+    ):
+        return True
+
     non_agent_dirs = SKIP_DIRS | TEST_DOC_DIRS | EXAMPLE_DIRS
     queue: deque[tuple[Path, int]] = deque([(repo_root, 0)])
     visited = 0
-    while queue and visited < max_dirs:
+    while queue:
+        if visited >= max_dirs:
+            return True
         folder, depth = queue.popleft()
         visited += 1
-        try:
-            with os.scandir(folder) as listing:
-                for entry in listing:
-                    try:
-                        if entry.is_file(follow_symlinks=False) and _is_compose_file(
-                            Path(entry.name)
-                        ):
-                            return True
-                    except OSError:
-                        continue
-        except OSError:
-            continue
 
         if folder != active_root:
             pyproject = folder / "pyproject.toml"

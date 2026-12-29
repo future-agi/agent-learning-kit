@@ -25,6 +25,7 @@ from fi.alk.harness.bundle_author_v2 import (
     _plan_python,
 )
 from fi.alk.harness.bundle_v2 import SourceProcess
+from fi.alk.harness.compose_discovery import has_compose_file
 from fi.alk.harness.diagnostics import RepairOwner, diagnostic_policy
 from fi.alk.harness.failure_reasons import (
     FailureReason,
@@ -39,6 +40,7 @@ from fi.alk.harness.generated_runtime import (
     _native_python_minor,
     _pyproject_admits_native_python,
     _python_language_version,
+    _source_has_python_escape_hatch,
     is_hosted_sandbox_execution,
     repo_admits_shipped_python,
 )
@@ -1111,7 +1113,7 @@ def test_compose_repo_with_unshipped_python_stays_repairable(
     assert build_exc.value.reason is None
 
 
-def test_dockerfile_only_or_example_compose_does_not_bypass_unshipped_refusal(
+def test_dockerfile_only_or_non_compose_yaml_does_not_bypass_unshipped_refusal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1125,7 +1127,9 @@ def test_dockerfile_only_or_example_compose_does_not_bypass_unshipped_refusal(
     )
     (source / ".python-version").write_text("3.10\n", encoding="utf-8")
     (source / "Dockerfile").write_text("FROM python:3.10-slim\n", encoding="utf-8")
-    (source / "docker-compose.example.yml").write_text("services: {}\n", encoding="utf-8")
+    (source / "docker-compose.example.yml").write_text(
+        "# template without services mapping\nversion: '3.9'\n", encoding="utf-8"
+    )
 
     with pytest.raises(BundleAuthorError) as plan_exc:
         _plan_python(
@@ -1672,11 +1676,16 @@ def test_minor_selection_keeps_dev_behavior_separate_from_patch_admissibility(
     assert reason_31210.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
 
 
+@pytest.mark.parametrize("hosted", [False, True], ids=["local", "hosted"])
 def test_uninstalled_patch_pin_31210_preserves_python_version_unsupported_and_ask(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    hosted: bool,
 ) -> None:
-    _set_local_env(monkeypatch)
+    if hosted:
+        _set_hosted_env(monkeypatch)
+    else:
+        _set_local_env(monkeypatch)
     repo = tmp_path / "patch31210"
     repo.mkdir()
     (repo / "agent.py").write_text("print('hi')\n", encoding="utf-8")
@@ -1684,6 +1693,8 @@ def test_uninstalled_patch_pin_31210_preserves_python_version_unsupported_and_as
         '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.12.10"\n',
         encoding="utf-8",
     )
+    if hosted:
+        assert repo_admits_shipped_python(repo, repo) is True
 
     with pytest.raises(pr.ProcessRuntimeError) as build_exc:
         pr.build_process_tree(
@@ -1692,7 +1703,7 @@ def test_uninstalled_patch_pin_31210_preserves_python_version_unsupported_and_as
                 build_commands=[["uv", "sync", "--python", "python3.12"]],
             ),
             source_root=repo,
-            build_root=tmp_path / "build-local",
+            build_root=tmp_path / ("build-hosted" if hosted else "build-local"),
             run=lambda step, *, cwd, env, **k: subprocess.CompletedProcess(
                 step,
                 1,
@@ -1715,13 +1726,16 @@ def test_uninstalled_patch_pin_31210_preserves_python_version_unsupported_and_as
         origin_stage=build_exc.value.stage,
         origin_code=build_exc.value.code,
     )
+    diag = _fallback_diagnostic(val_exc)
+    assert diag.code == "generated_runtime_plan_invalid"
+    assert diag.owner is RepairOwner.AUTHORING
     decision = RepairController(
         input_policy=InputPolicy.from_job(_job(input_requests_enabled=True))
     ).decide(
         CandidateObservation(
             candidate_hash="sha256:patch31210",
             phase=RepairPhase.RUNTIME,
-            diagnostics=(_fallback_diagnostic(val_exc),),
+            diagnostics=(diag,),
         ),
         error=val_exc,
         source=repo,
@@ -1894,3 +1908,218 @@ def test_build_failed_preserves_python_version_reason_with_docs_or_compose(
             origin_code=exc_info.value.code,
         )
         assert _fallback_diagnostic(val_exc).code == "generated_runtime_plan_invalid"
+
+
+@pytest.mark.parametrize(
+    ("extra_files", "expect_repairable"),
+    [
+        (
+            {"deploy/stack.yml": "services:\n  agent:\n    build: ..\n"},
+            True,
+        ),
+        (
+            {"docker-stack.yml": "services:\n  agent:\n    build: .\n"},
+            True,
+        ),
+        (
+            {".docker/docker-compose.yml": "services:\n  agent:\n    build: ..\n"},
+            True,
+        ),
+        (
+            {".devcontainer/docker-compose.yml": "services:\n  agent:\n    build: ..\n"},
+            True,
+        ),
+        (
+            {".docker/stack.yml": "services:\n  agent:\n    build: ..\n"},
+            True,
+        ),
+        (
+            {"compose.dev.yml": "services:\n  agent:\n    build: .\n"},
+            True,
+        ),
+        (
+            {
+                ".github/workflows/ci.yml": (
+                    "name: CI\n"
+                    "on: [push]\n"
+                    "jobs:\n"
+                    "  test:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    services:\n"
+                    "      postgres:\n"
+                    "        image: postgres:16\n"
+                    "    steps:\n"
+                    "      - run: echo ok\n"
+                )
+            },
+            False,
+        ),
+        (
+            {"deploy/config.yml": "app:\n  port: 8080\n  workers: 2\n"},
+            False,
+        ),
+        (
+            {"deploy/list-services.yml": "services:\n  - agent\n  - db\n"},
+            False,
+        ),
+        (
+            {"deploy/broken.yml": "services: [unclosed\n"},
+            False,
+        ),
+    ],
+    ids=[
+        "deploy_stack_yml",
+        "docker_stack_yml",
+        "dot_docker_compose_yml",
+        "dot_devcontainer_compose_yml",
+        "dot_docker_stack_yml",
+        "compose_dev_yml",
+        "github_workflow_without_top_level_services",
+        "deploy_config_without_services",
+        "yaml_with_non_mapping_services",
+        "malformed_yaml",
+    ],
+)
+def test_hosted_compose_content_and_hidden_dir_detection_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_files: dict[str, str],
+    expect_repairable: bool,
+) -> None:
+    _set_hosted_env(monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.15.*"\n',
+        encoding="utf-8",
+    )
+    (repo / ".python-version").write_text("3.15\n", encoding="utf-8")
+    for rel, content in extra_files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    assert has_compose_file(repo) is expect_repairable
+    assert repo_admits_shipped_python(repo, repo) is expect_repairable
+
+    with pytest.raises(BundleAuthorError) as plan_exc:
+        _plan_python(
+            repo,
+            name="agent",
+            root=repo,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+
+    with pytest.raises(pr.ProcessRuntimeError) as build_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["uv", "sync", "--python", "==3.15.*"]],
+            ),
+            source_root=repo,
+            build_root=tmp_path / "build",
+            run=lambda step, *, cwd, env, **k: subprocess.CompletedProcess(
+                step,
+                2,
+                stdout="",
+                stderr=(
+                    "error: No interpreter found for Python ==3.15.* "
+                    "in managed installations or search path\n"
+                ),
+            ),
+        )
+
+    assert build_exc.value.code == "runtime_unsupported"
+    plan_val = RuntimeValidationError(
+        "runtime",
+        f"BundleAuthorError: {plan_exc.value}",
+        reason=plan_exc.value.reason,
+        origin_error_type="GeneratedRuntimeError",
+        origin_stage="plan",
+    )
+    build_val = RuntimeValidationError(
+        "runtime",
+        f"ProcessRuntimeError: {build_exc.value}",
+        reason=build_exc.value.reason,
+        origin_error_type="ProcessRuntimeError",
+        origin_stage=build_exc.value.stage,
+        origin_code=build_exc.value.code,
+    )
+    if expect_repairable:
+        assert plan_exc.value.reason is None
+        assert build_exc.value.reason is None
+        assert _fallback_diagnostic(plan_val).owner is RepairOwner.AUTHORING
+        assert _fallback_diagnostic(build_val).owner is RepairOwner.AUTHORING
+    else:
+        assert plan_exc.value.reason is not None
+        assert plan_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+        assert build_exc.value.reason is not None
+        assert build_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+        assert _fallback_diagnostic(plan_val).owner is RepairOwner.SOURCE
+        assert _fallback_diagnostic(build_val).owner is RepairOwner.SOURCE
+
+
+def test_hosted_truncated_escape_hatch_walk_fails_open_as_repairable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_hosted_env(monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.15.*"\n',
+        encoding="utf-8",
+    )
+    (repo / ".python-version").write_text("3.15\n", encoding="utf-8")
+    for idx in range(4):
+        (repo / f"dir_{idx}").mkdir()
+
+    # Exact budget (5 dirs: root + dir_0..dir_3) does not truncate and refuses.
+    assert has_compose_file(repo, max_dirs=5) is False
+    assert _source_has_python_escape_hatch(repo, repo, max_dirs=5) is False
+
+    # Exceeding max_dirs in Compose walk fails open as repairable.
+    assert has_compose_file(repo, max_dirs=3) is True
+    assert _source_has_python_escape_hatch(repo, repo, max_dirs=3) is True
+
+    # Exceeding cumulative YAML byte budget fails open as repairable.
+    (repo / "dir_0" / "a.yml").write_text("key: " + ("x" * 128) + "\n", encoding="utf-8")
+    (repo / "dir_1" / "b.yml").write_text("key: " + ("y" * 128) + "\n", encoding="utf-8")
+    assert has_compose_file(repo, max_dirs=10, max_yaml_bytes=100) is True
+
+    # Exceeding max_dirs in the Python-package walk itself also fails open as repairable.
+    from fi.alk.harness import generated_runtime as gr
+
+    monkeypatch.setattr(gr, "has_compose_file", lambda *_a, **_kw: False)
+    assert _source_has_python_escape_hatch(repo, repo, max_dirs=5) is False
+    assert _source_has_python_escape_hatch(repo, repo, max_dirs=3) is True
+
+    # End-to-end hosted plan stays repairable when the default walk budget is exceeded.
+    monkeypatch.undo()
+    _set_hosted_env(monkeypatch)
+    large_repo = tmp_path / "large"
+    large_repo.mkdir()
+    (large_repo / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (large_repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.15.*"\n',
+        encoding="utf-8",
+    )
+    (large_repo / ".python-version").write_text("3.15\n", encoding="utf-8")
+    for idx in range(505):
+        (large_repo / f"sub_{idx:03d}").mkdir()
+
+    assert repo_admits_shipped_python(large_repo, large_repo) is True
+    with pytest.raises(BundleAuthorError) as plan_exc:
+        _plan_python(
+            large_repo,
+            name="agent",
+            root=large_repo,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert plan_exc.value.reason is None
