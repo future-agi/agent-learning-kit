@@ -1907,7 +1907,7 @@ def _launch_command(
     planner's manifests decide, not the next folder's CMD."""
     if runtime.command or runtime.language.strip():
         return list(runtime.command)
-    from .bundle_author_v2 import BundleAuthorError, DockerfileUnread, _dockerfile_run
+    from .bundle_author_v2 import BundleAuthorError, DockerfileUnread, dockerfile_run
 
     root = source_root.resolve()
     workdir = (
@@ -1917,7 +1917,7 @@ def _launch_command(
         if not folder.is_relative_to(root) or not folder.is_dir():
             continue
         try:
-            command = _dockerfile_run(folder, largest=_SAVE_DOCKERFILE_BYTES)
+            command = dockerfile_run(folder, largest=_SAVE_DOCKERFILE_BYTES)
         except DockerfileUnread:
             return []
         except BundleAuthorError:

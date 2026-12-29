@@ -8,7 +8,7 @@ import pytest
 
 from fi.alk.harness.bundle_author_v2 import (
     BundleAuthorError,
-    _dockerfile_run,
+    dockerfile_run,
     _parse_dockerfile_spec,
 )
 
@@ -22,7 +22,7 @@ def test_shell_form_cmd_uses_sh_c(tmp_path: Path) -> None:
         tmp_path,
         "FROM python:3.12-slim\nCMD uvicorn app:app --host 0.0.0.0 --port $PORT\n",
     )
-    assert _dockerfile_run(tmp_path) == [
+    assert dockerfile_run(tmp_path) == [
         "sh",
         "-c",
         "uvicorn app:app --host 0.0.0.0 --port $PORT",
@@ -37,7 +37,7 @@ def test_entrypoint_without_cmd_exec_and_shell_form(tmp_path: Path) -> None:
         exec_dir,
         'FROM python:3.12-slim\nENTRYPOINT ["uvicorn", "server:app", "--port", "8080"]\n',
     )
-    assert _dockerfile_run(exec_dir) == [
+    assert dockerfile_run(exec_dir) == [
         ".venv/bin/uvicorn",
         "server:app",
         "--port",
@@ -50,7 +50,7 @@ def test_entrypoint_without_cmd_exec_and_shell_form(tmp_path: Path) -> None:
         shell_dir,
         "FROM node:20-slim\nENTRYPOINT node dist/server.js\n",
     )
-    assert _dockerfile_run(shell_dir) == ["sh", "-c", "node dist/server.js"]
+    assert dockerfile_run(shell_dir) == ["sh", "-c", "node dist/server.js"]
 
 
 def test_entrypoint_and_cmd_args_combine_per_docker_semantics(tmp_path: Path) -> None:
@@ -61,7 +61,7 @@ def test_entrypoint_and_cmd_args_combine_per_docker_semantics(tmp_path: Path) ->
         both_exec,
         'FROM python:3.12-slim\nENTRYPOINT ["python", "-m"]\nCMD ["app.server", "--port", "8000"]\n',
     )
-    assert _dockerfile_run(both_exec) == [
+    assert dockerfile_run(both_exec) == [
         ".venv/bin/python",
         "-m",
         "app.server",
@@ -75,7 +75,7 @@ def test_entrypoint_and_cmd_args_combine_per_docker_semantics(tmp_path: Path) ->
         shell_ep,
         'FROM python:3.12-slim\nENTRYPOINT python app.py\nCMD ["--ignored"]\n',
     )
-    assert _dockerfile_run(shell_ep) == ["sh", "-c", "python app.py"]
+    assert dockerfile_run(shell_ep) == ["sh", "-c", "python app.py"]
 
 
 def test_env_workdir_containment_and_unapplied_runs(tmp_path: Path) -> None:
@@ -138,7 +138,7 @@ CMD ["python", "main.py"]
     bad.mkdir()
     _write_dockerfile(bad, 'FROM python:3.12\nCMD ["unterminated\n')
     with pytest.raises(BundleAuthorError, match="dockerfile_command_invalid"):
-        _dockerfile_run(bad)
+        dockerfile_run(bad)
 
 
 def test_multistage_from_stage_inherits_cmd_and_entrypoint_until_overridden(
@@ -150,7 +150,7 @@ def test_multistage_from_stage_inherits_cmd_and_entrypoint_until_overridden(
         inherit_cmd,
         'FROM node:22 AS base\nCMD ["tsx", "src/agent.ts"]\nFROM base\nCOPY . .\n',
     )
-    assert _dockerfile_run(inherit_cmd) == ["tsx", "src/agent.ts"]
+    assert dockerfile_run(inherit_cmd) == ["tsx", "src/agent.ts"]
 
     inherit_ep = tmp_path / "inherit_ep"
     inherit_ep.mkdir()
@@ -158,7 +158,7 @@ def test_multistage_from_stage_inherits_cmd_and_entrypoint_until_overridden(
         inherit_ep,
         'FROM node:22 AS base\nENTRYPOINT ["tsx"]\nFROM base AS run\nCMD ["src/agent.ts"]\n',
     )
-    assert _dockerfile_run(inherit_ep) == ["tsx", "src/agent.ts"]
+    assert dockerfile_run(inherit_ep) == ["tsx", "src/agent.ts"]
 
     transitive = tmp_path / "transitive"
     transitive.mkdir()
@@ -173,7 +173,7 @@ def test_multistage_from_stage_inherits_cmd_and_entrypoint_until_overridden(
             "COPY . .\n"
         ),
     )
-    assert _dockerfile_run(transitive) == ["tsx", "src/agent.ts"]
+    assert dockerfile_run(transitive) == ["tsx", "src/agent.ts"]
 
     override_cmd = tmp_path / "override_cmd"
     override_cmd.mkdir()
@@ -181,7 +181,7 @@ def test_multistage_from_stage_inherits_cmd_and_entrypoint_until_overridden(
         override_cmd,
         'FROM node:22 AS base\nCMD ["tsx", "src/agent.ts"]\nFROM base\nCMD ["node", "dist/agent.js"]\n',
     )
-    assert _dockerfile_run(override_cmd) == ["node", "dist/agent.js"]
+    assert dockerfile_run(override_cmd) == ["node", "dist/agent.js"]
 
     override_ep = tmp_path / "override_ep"
     override_ep.mkdir()
@@ -195,7 +195,7 @@ def test_multistage_from_stage_inherits_cmd_and_entrypoint_until_overridden(
             'ENTRYPOINT ["node", "dist/agent.js"]\n'
         ),
     )
-    assert _dockerfile_run(override_ep) == ["node", "dist/agent.js"]
+    assert dockerfile_run(override_ep) == ["node", "dist/agent.js"]
 
     unrelated_final = tmp_path / "unrelated_final"
     unrelated_final.mkdir()
@@ -203,7 +203,7 @@ def test_multistage_from_stage_inherits_cmd_and_entrypoint_until_overridden(
         unrelated_final,
         'FROM node:22 AS base\nCMD ["tsx", "src/agent.ts"]\nFROM node:22-slim\nCOPY . .\n',
     )
-    assert _dockerfile_run(unrelated_final) is None
+    assert dockerfile_run(unrelated_final) is None
 
 
 def _harness_job(job_id: str) -> object:

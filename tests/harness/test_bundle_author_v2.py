@@ -25,7 +25,7 @@ from fi.alk.harness.bundle_author_v2 import (
     _contract_column_declarations,
     _contract_sql_type,
     _docker_python,
-    _dockerfile_run,
+    dockerfile_run,
     _observed_by_frameworks,
     _source_schema_artifacts,
     _sqlite_sql,
@@ -12601,7 +12601,7 @@ def test_a_python_dockerfile_cmd_starts_the_jobs_entry_with_its_launcher(
         },
     )
 
-    assert _dockerfile_run(source, entry=source / entry) == [
+    assert dockerfile_run(source, entry=source / entry) == [
         ".venv/bin/python",
         started,
         "--port",

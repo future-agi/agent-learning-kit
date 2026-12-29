@@ -5490,9 +5490,6 @@ def dockerfile_run(
     ).command
 
 
-_dockerfile_run = dockerfile_run
-
-
 def _undeclared_node_dockerfile_run(
     root: Path, workdir: str, entry: Path | None = None
 ) -> list[str] | None:
@@ -5505,7 +5502,7 @@ def _undeclared_node_dockerfile_run(
     if folder == root or not folder.is_relative_to(root) or not folder.is_dir():
         return None
     try:
-        command = _dockerfile_run(folder, entry=entry, source_root=root)
+        command = dockerfile_run(folder, entry=entry, source_root=root)
     except BundleAuthorError:
         # Not proven Node: the plan goes on with no command, as before the Node lane.
         return None
@@ -9417,7 +9414,7 @@ def resolve_environment_plan(
         language = runtime_model.language.lower()
         if subfolder:
             runtime_command = (
-                _dockerfile_run(
+                dockerfile_run(
                     run_folder,
                     project=_runtime_component(root, runtime_workdir),
                     entry=named_entry,
@@ -9428,7 +9425,7 @@ def resolve_environment_plan(
         elif language in _NODE_LANGUAGES:
             # A declared Node process launches in runtime.workdir, so that Dockerfile is the one.
             runtime_command = (
-                _dockerfile_run(
+                dockerfile_run(
                     _runtime_component(root, runtime_workdir, python_project=False),
                     entry=named_entry,
                     source_root=root,
@@ -9438,7 +9435,7 @@ def resolve_environment_plan(
         else:
             # The root Dockerfile first, as before the Node lane; a workdir `node` CMD only fills its gap.
             runtime_command = (
-                _dockerfile_run(run_folder, entry=named_entry, source_root=root)
+                dockerfile_run(run_folder, entry=named_entry, source_root=root)
                 or (
                     not language
                     and _undeclared_node_dockerfile_run(
