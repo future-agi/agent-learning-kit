@@ -1672,17 +1672,16 @@ test("the ingest pair leaves the environment when the hook does not act", async 
   }
 });
 
-test("the program lists match the tool-call hook's", () => {
-  const list = (file, name) => {
-    const source = fs.readFileSync(path.join(path.dirname(HOOK), file), "utf8");
-    const [, body] = source.match(new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`));
-    return body.match(/"[^"]+"/g).map((one) => JSON.parse(one)).sort();
-  };
-  const [ours, tools] = [HOOK, "tool_trace_node.cjs"].map((file) => path.basename(file));
-  assert.deepEqual(list(ours, "PACKAGE_MANAGER_FILES"), list(tools, "PKG_MANAGER_FILES"));
-  assert.deepEqual(list(ours, "SYSTEM_SHELLS"), list(tools, "SYSTEM_SHELLS"));
+test("both Node hooks share one program-lists module", () => {
+  const harnessDir = path.dirname(HOOK);
+  const shared = require(path.join(harnessDir, "node_hook_programs.cjs"));
+  for (const file of [path.basename(HOOK), "tool_trace_node.cjs"]) {
+    const source = fs.readFileSync(path.join(harnessDir, file), "utf8");
+    assert.ok(source.includes('require("./node_hook_programs.cjs")'), file);
+    assert.ok(!/const\s+(?:SYSTEM_SHELLS|PACKAGE_MANAGER_FILES|PKG_MANAGER_FILES|TOOLCHAIN_NAMES)\s*=/.test(source), file);
+  }
   assert.deepEqual(
-    [...list(ours, "NODE_PROGRAMS"), ...list(ours, "PACKAGE_MANAGER_PROGRAMS"), "bun"].sort(),
-    list(tools, "TOOLCHAIN_NAMES"),
+    [...shared.NODE_PROGRAMS, ...shared.PACKAGE_MANAGER_PROGRAMS, "bun"].sort(),
+    [...shared.TOOLCHAIN_NAMES].sort(),
   );
 });

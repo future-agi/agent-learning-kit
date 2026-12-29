@@ -32,8 +32,9 @@ def test_node_suite_passes() -> None:
 def test_node_loads_the_hook_from_the_option_the_sandbox_sets(tmp_path: Path) -> None:
     world = tmp_path / 'w0 "agent"'
     world.mkdir()
+    for name in pr._NODE_MARK_FILES:
+        shutil.copyfile(_HOOK.with_name(name), world / name)
     hook = world / _HOOK.name
-    shutil.copyfile(_HOOK, hook)
     for program in (["-e", "0"], ["--input-type=module", "-e", "await 0"]):
         result = subprocess.run(
             [_NODE, *program],
@@ -60,7 +61,9 @@ def test_a_node_child_of_a_hooked_python_process_exports_with_our_key(
 
     world = tmp_path / "world"
     world.mkdir()
-    for name in ("simulation_mark_bootstrap.py", _HOOK.name, *pr._NODE_TOOL_TRACE_FILES):
+    for name in dict.fromkeys(
+        ("simulation_mark_bootstrap.py", *pr._NODE_MARK_FILES, *pr._NODE_TOOL_TRACE_FILES)
+    ):
         shutil.copyfile(_HOOK.with_name(name), world / name)
     (world / "sitecustomize.py").write_text(
         pr._SIMULATION_MARK_SITECUSTOMIZE, encoding="utf-8"
@@ -154,7 +157,9 @@ def test_python_hook_captures_project_root_at_start_and_checks_child_cwd(
 
     world = tmp_path / "world"
     world.mkdir()
-    for name in ("simulation_mark_bootstrap.py", _HOOK.name, *pr._NODE_TOOL_TRACE_FILES):
+    for name in dict.fromkeys(
+        ("simulation_mark_bootstrap.py", *pr._NODE_MARK_FILES, *pr._NODE_TOOL_TRACE_FILES)
+    ):
         shutil.copyfile(_HOOK.with_name(name), world / name)
     (world / "sitecustomize.py").write_text(
         pr._SIMULATION_MARK_SITECUSTOMIZE, encoding="utf-8"
@@ -268,15 +273,34 @@ def test_a_projects_own_node_tool_gets_the_ingest_key_and_never_the_token(
 
 
 def test_the_script_rules_of_both_mark_hooks_match() -> None:
-    import re
+    import json
 
     from fi.alk.harness import simulation_mark_bootstrap as bootstrap
 
-    source = _HOOK.read_text(encoding="utf-8")
-    shells = re.search(r"const SYSTEM_SHELLS = new Set\(\[([^\]]*)\]\)", source)
-    start = re.search(r"const SCRIPT_START_BYTES = (\d+);", source)
-    assert set(re.findall(r'"([^"]+)"', shells[1])) == bootstrap._SYSTEM_SHELLS
-    assert int(start[1]) == bootstrap._SCRIPT_START_BYTES
+    shared = _HOOK.with_name(pr._NODE_HOOK_PROGRAMS)
+    result = subprocess.run(
+        [
+            _NODE,
+            "-e",
+            (
+                "const p = require(process.argv[1]);\n"
+                "console.log(JSON.stringify({\n"
+                "  shells: [...p.SYSTEM_SHELLS],\n"
+                "  start: p.SCRIPT_START_BYTES,\n"
+                "  toolchain: [...p.TOOLCHAIN_NAMES],\n"
+                "}));\n"
+            ),
+            str(shared),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    loaded = json.loads(result.stdout)
+    assert set(loaded["shells"]) == bootstrap._SYSTEM_SHELLS
+    assert int(loaded["start"]) == bootstrap._SCRIPT_START_BYTES
+    assert set(loaded["toolchain"]) == bootstrap._HOOKED_NODE_LAUNCHERS
 
 
 def test_node_reads_only_first_line_of_two_line_call_file(tmp_path: Path) -> None:
