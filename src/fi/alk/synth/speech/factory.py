@@ -223,6 +223,13 @@ def _build_synth_row(
     extra = spec.extra if isinstance(spec.extra, Mapping) else {}
     family = str(extra.get("family") or "transcription").strip() or "transcription"
     prompt = str(extra.get("prompt") or DEFAULT_ASR_PROMPT).strip() or DEFAULT_ASR_PROMPT
+    stanza_mutations = processed.stanza.get("mutations") if isinstance(processed.stanza, Mapping) else ()
+    has_crosstalk = bool(
+        (script.crosstalk_text or "").strip()
+        or (isinstance(stanza_mutations, Sequence) and "call_center_crosstalk" in stanza_mutations)
+    )
+    if has_crosstalk:
+        prompt = _ensure_crosstalk_focus_prompt(prompt)
     corpus_lang = _normalize_corpus_language(script.language)
     unit = error_unit_for(corpus_lang)
 
@@ -241,6 +248,7 @@ def _build_synth_row(
         "code_switched": script.code_switched,
         "domain": script.domain,
         "duration_s": round(processed.duration_s, 4),
+        "has_crosstalk": has_crosstalk,
         "normalization": "nfc-whitespace.v1",
         "phoneme_estimate": script.phoneme_estimate,
         "silence_ratio": round(float(processed.metrics.get("silence_ratio", 0.0)), 4),

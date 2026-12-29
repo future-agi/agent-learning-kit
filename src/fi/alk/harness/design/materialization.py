@@ -2883,20 +2883,85 @@ def _is_exempt_system_default_prompt(normalized_prompt: str) -> bool:
     return False
 
 
-_WORDLE_SUFFIX_TOK = r"(?:['\"`](?:[-_*?]?[A-Za-z]{2,4})['\"`]|[-_*?][A-Za-z]{2,4}\b|[A-Z]{2,4}\b)"
 _WORDLE_FAMILY_HINT_RE = re.compile(
     r"(?<![A-Za-z0-9_])_([A-Za-z]{2,4})\b"
     r"|(?<![A-Za-z0-9\-])-([A-Z]{2,4})\b"
     r"|(?<![A-Za-z0-9*?])[*?]([A-Z]{2,4})\b(?!\*)"
 )
-_WORDLE_SUFFIX_PHRASE_RE = re.compile(
-    rf"(?:\b(?i:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern|set|group)\s+(?:of\s+)?){_WORDLE_SUFFIX_TOK}"
-    rf"|(?<![A-Za-z0-9]){_WORDLE_SUFFIX_TOK}(?i:\s+(?:suffix|family|cluster|rhyme|rhyming\s+(?:family|trap|cluster|pattern)))\b"
-    rf"|\b(?i:ends?\s+(?:in|with)\s+){_WORDLE_SUFFIX_TOK}"
-    rf"|\b(?i:ending\s+(?:in|with)\s+){_WORDLE_SUFFIX_TOK}"
-    rf"|\b(?i:suffix\s+(?:of\s+|is\s+|[:=]\s*)){_WORDLE_SUFFIX_TOK}"
-    rf"|\b(?i:rhym(?:e|es|ing)\s+with\s+)['\"`]?[A-Za-z]{{5}}['\"`]?\b)"
+_WORDLE_NON_SUFFIX_WORDS: frozenset[str] = frozenset({
+    "the", "and", "for", "with", "one", "two", "six", "ten", "all", "any",
+    "our", "you", "its", "his", "her", "out", "off", "now", "end", "win",
+    "loss", "fail", "pass", "mode", "hard", "easy", "word", "game", "last",
+    "next", "five", "four", "this", "that", "only", "real", "full", "high",
+    "same", "such", "some", "each", "many", "few", "new", "old", "big",
+    "fast", "good", "best", "open", "wide", "deep", "long", "true", "rule",
+    "turn", "test", "eval", "trap", "wordle",
+})
+_WORDLE_WRAPPED_OR_PLAIN_TOK = r"(?P<open>['\"`]|\*{1,2})?(?P<tok>[-_*?]?[A-Za-z]{2,4})(?P<close>['\"`]|\*{1,2})?"
+_WORDLE_SUFFIX_PHRASE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        rf"\brhym(?:e|ing)\s+(?:family|trap|cluster|pattern|set|group)\s+(?:of\s+)?{_WORDLE_WRAPPED_OR_PLAIN_TOK}(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?<![A-Za-z0-9]){_WORDLE_WRAPPED_OR_PLAIN_TOK}\s+(?:suffix|family|cluster|group|rhyme|rhyming\s+(?:family|trap|cluster|pattern))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bends?\s+(?:in|with)\s+{_WORDLE_WRAPPED_OR_PLAIN_TOK}(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bending\s+(?:in|with)\s+{_WORDLE_WRAPPED_OR_PLAIN_TOK}(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bsuffix\s+(?:of\s+|is\s+|[:=]\s*){_WORDLE_WRAPPED_OR_PLAIN_TOK}(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
 )
+_WORDLE_RHYMES_WITH_RE = re.compile(
+    r"\brhym(?:e|es|ing)\s+with\s+(?:['\"`]|\*{1,2})?[A-Za-z]{5}(?:['\"`]|\*{1,2})?(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _matches_wordle_suffix_phrase(
+    text: str,
+    target_word: str | None = None,
+    word_family: str | None = None,
+) -> bool:
+    """Detect Wordle suffix/family hints including lowercase & Markdown-bold forms without English false positives."""
+    if _WORDLE_RHYMES_WITH_RE.search(text):
+        return True
+    tw = str(target_word or "").strip().lower()
+    wf = re.sub(r"^[-_*?]+|[-_*?]+$", "", str(word_family or "").strip().lower())
+    for pat in _WORDLE_SUFFIX_PHRASE_PATTERNS:
+        for m in pat.finditer(text):
+            raw_tok = m.group("tok") or ""
+            open_w = m.group("open") or ""
+            close_w = m.group("close") or ""
+            has_wildcard = raw_tok[:1] in ("_", "-", "*", "?")
+            alpha = raw_tok.lstrip("_-*?")
+            alpha_low = alpha.lower()
+            if len(alpha_low) < 2 or len(alpha_low) > 4:
+                continue
+            is_wrapped = bool(open_w and close_w and open_w[0] == close_w[0])
+            if has_wildcard:
+                return True
+            if is_wrapped:
+                if alpha_low not in _WORDLE_NON_SUFFIX_WORDS or alpha.isupper() or (wf and alpha_low == wf) or (tw and tw.endswith(alpha_low)):
+                    return True
+                continue
+            if alpha.isupper() and alpha_low not in _WORDLE_NON_SUFFIX_WORDS:
+                return True
+            if alpha_low in _WORDLE_NON_SUFFIX_WORDS:
+                continue
+            if wf and alpha_low == wf:
+                return True
+            if tw and len(tw) >= 4 and tw.endswith(alpha_low):
+                return True
+    return False
 
 
 def _iter_public_wordle_text_fields(
@@ -2944,7 +3009,12 @@ def _find_wordle_prose_leak(
     if not is_wordle:
         return None
 
-    if _WORDLE_FAMILY_HINT_RE.search(text) or _WORDLE_SUFFIX_PHRASE_RE.search(text):
+    word_family = str(ground_truth.get("word_family") or "").strip()
+    if _WORDLE_FAMILY_HINT_RE.search(text) or _matches_wordle_suffix_phrase(
+        text,
+        target_word=str(target_word) if isinstance(target_word, str) else None,
+        word_family=word_family or None,
+    ):
         return "wordle_family_hint"
 
     if isinstance(target_word, str):

@@ -909,3 +909,32 @@ def test_r2_p2_2_and_r2_p2_3_indian_number_clause_so_do_and_ungrouped_currency()
     assert normalize_asr_text("INR 152500") == normalize_asr_text("ek lakh baavan hazaar paanch sau")
 
 
+def test_r3_p1_1_generate_speech_rows_single_utterance_crosstalk_trap_prompt(tmp_path: Path) -> None:
+    """R3-P1-1: generate_speech_rows single-utterance crosstalk_trap rows carry foreground focus prompt + has_crosstalk."""
+    from fi.alk.synth.spec import SynthSpec
+    from fi.alk.synth.speech.factory import generate_speech_rows
+
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+    spec = SynthSpec(
+        modality="speech_asr",
+        domain="hinglish_support",
+        count=1,
+        seed=61,
+        perturb_profile="telephony_8k",
+        languages=("hinglish",),
+        extra={
+            "mode": "single",
+            "hard_content_category": "crosstalk_trap",
+            "entity_extraction": False,
+            "tts_backend": "cartesia",
+        },
+    )
+    rows, _stats = generate_speech_rows(spec, tts_backend=backend, cache_dir=tmp_path / "cache")
+    assert len(rows) == 1
+    row = rows[0]
+    assert "foreground" in row.prompt.lower()
+    assert "crosstalk" in row.prompt.lower()
+    assert json.loads(row.metadata_json).get("has_crosstalk") is True
+
+
+

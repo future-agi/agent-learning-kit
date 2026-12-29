@@ -1111,3 +1111,93 @@ def test_r2_p2_4_wordle_prose_regex_no_false_positives_on_clean_prompts(clean_te
     wf_chk = next(c for c in rep.checks if c.id == "proc.wordle_family_leak")
     assert wf_chk.verdict == "PASS", f"False positive on {clean_text!r}: {wf_chk.observed}"
 
+
+@pytest.mark.parametrize(
+    "leaked_text",
+    [
+        "The answer ends in ight.",
+        "Avoid the ight suffix.",
+        "Watch out for the rhyming family ight.",
+        "Rhyme trap: **IGHT** family.",
+        "It ends in **IGHT**.",
+        "The *IGHT* group is hard.",
+        "Try words ending with `ight`.",
+        "A word that rhymes with **night**.",
+    ],
+)
+def test_r3_p1_2_wordle_prose_guard_blocks_lowercase_and_markdown_bold_suffix_leaks(leaked_text: str) -> None:
+    gt = {"verifier_id": "wordle_exact.v1", "target_word": "light", "word_family": "_IGHT", "hard_mode": True}
+    assert mat_mod._find_wordle_prose_leak(leaked_text, gt) == "wordle_family_hint", f"Missed leak: {leaked_text!r}"
+    rep = audit_materialized_scenario(
+        {
+            "scenario_key": "wordle_leak_prose",
+            "split": "train",
+            "modality": "procedural_sim",
+            "verifier_id": "wordle_exact.v1",
+            "brief": leaked_text,
+            "instruction": leaked_text,
+        },
+        gt,
+    )
+    wf_chk = next(c for c in rep.checks if c.id == "proc.wordle_family_leak")
+    assert wf_chk.verdict == "FAIL", f"Alignment gate missed leak {leaked_text!r}"
+
+
+def test_r3_p2_speech_single_speaker_and_crosstalk_and_schema_only_json_and_wordle_redaction() -> None:
+    # R3-P2-2: 1-speaker clip with target_speaker="caller" must NOT false-block target_speaker_prompt_contract
+    mono = audit_materialized_scenario(
+        {
+            "scenario_key": "mono_speech",
+            "modality": "speech_asr",
+            "verifier_id": "asr_error_rate.v1",
+            "instruction": "Transcribe the spoken audio verbatim.",
+            "metadata": {"speaker_count": 1, "duration_s": 12.0},
+        },
+        {"verifier_id": "asr_error_rate.v1", "target_speaker": "caller", "reference": "Hello world"},
+    )
+    assert "speech.target_speaker_prompt_contract" not in mono.blocking_check_ids
+
+    # R3-P2-3: 1-speaker clip with call_center_crosstalk in acoustic_stanza MUST trigger target_speaker_prompt_contract
+    ct_mono = audit_materialized_scenario(
+        {
+            "scenario_key": "ct_mono_speech",
+            "modality": "speech_asr",
+            "verifier_id": "asr_error_rate.v1",
+            "instruction": "Transcribe the spoken audio verbatim.",
+            "metadata": {"speaker_count": 1, "acoustic_stanza": {"mutations": ["call_center_crosstalk"]}},
+        },
+        {"verifier_id": "asr_error_rate.v1", "reference": "Hello world"},
+    )
+    assert "speech.target_speaker_prompt_contract" in ct_mono.blocking_check_ids
+
+    # R3-P2-5: Schema-only JSON entity prompt {"transcript": "...", "entities": {"gstin": "..."}} passes!
+    schema_only = audit_materialized_scenario(
+        {
+            "scenario_key": "schema_only_speech",
+            "modality": "speech_asr",
+            "verifier_id": "spoken_entities.v1",
+            "instruction": 'Return {"transcript": "...", "entities": {"gstin": "..."}}.',
+            "metadata": {"speaker_count": 1},
+        },
+        {"verifier_id": "spoken_entities.v1", "reference": "27AABCU9603R1ZM", "entities": {"gstin": "27AABCU9603R1ZM"}},
+    )
+    ent_chk = next(c for c in schema_only.checks if c.id == "speech.entities_prompt_contract")
+    assert ent_chk.verdict == "PASS"
+
+    # Part 2 P2: proc.wordle_adversarial observed string does not expose raw float rate
+    adv = audit_materialized_scenario(
+        {
+            "scenario_key": "wordle_adv_redact",
+            "split": "test",
+            "modality": "procedural_sim",
+            "verifier_id": "wordle_exact.v1",
+            "brief": "Adversarial hard-mode 5-letter Wordle puzzle.",
+            "instruction": "Play Wordle with **Hard mode** enabled.",
+        },
+        {"verifier_id": "wordle_exact.v1", "target_word": "wound", "hard_mode": True, "greedy_hard_mode_failure_rate": 0.65},
+    )
+    adv_chk = next(c for c in adv.checks if c.id == "proc.wordle_adversarial")
+    assert adv_chk.verdict == "PASS"
+    assert "0.65" not in adv_chk.observed
+
+

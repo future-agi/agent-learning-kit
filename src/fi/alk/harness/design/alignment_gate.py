@@ -210,20 +210,11 @@ def _find_forbidden_decision_keys_in_page_text(
     return sorted(hits)
 
 
-# Rhyming suffix families that MUST NEVER leak into agent-visible Wordle fields on any split (R2-P2-4).
-_WORDLE_SUFFIX_TOK = r"(?:['\"`](?:[-_*?]?[A-Za-z]{2,4})['\"`]|[-_*?][A-Za-z]{2,4}\b|[A-Z]{2,4}\b)"
+# Rhyming suffix families that MUST NEVER leak into agent-visible Wordle fields on any split (R3-P1-2).
 _WORDLE_FAMILY_PATTERN_RE = re.compile(
     r"(?<![A-Za-z0-9_])_([A-Za-z]{2,4})\b"
     r"|(?<![A-Za-z0-9\-])-([A-Z]{2,4})\b"
     r"|(?<![A-Za-z0-9*?])[*?]([A-Z]{2,4})\b(?!\*)"
-)
-_WORDLE_SUFFIX_HINT_RE = re.compile(
-    rf"(?:\b(?i:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern|set|group)\s+(?:of\s+)?){_WORDLE_SUFFIX_TOK}"
-    rf"|(?<![A-Za-z0-9]){_WORDLE_SUFFIX_TOK}(?i:\s+(?:suffix|family|cluster|rhyme|rhyming\s+(?:family|trap|cluster|pattern)))\b"
-    rf"|\b(?i:ends?\s+(?:in|with)\s+){_WORDLE_SUFFIX_TOK}"
-    rf"|\b(?i:ending\s+(?:in|with)\s+){_WORDLE_SUFFIX_TOK}"
-    rf"|\b(?i:suffix\s+(?:of\s+|is\s+|[:=]\s*)){_WORDLE_SUFFIX_TOK}"
-    rf"|\b(?i:rhym(?:e|es|ing)\s+with\s+)['\"`]?[A-Za-z]{{5}}['\"`]?\b)"
 )
 
 _WORD_NUMBERS: dict[str, int] = {
@@ -1402,6 +1393,7 @@ def _audit_speech_stage_b(
                     missing_keys.append(ent_key)
             has_json_hint = bool(
                 re.search(r"\b(?:json|object|keys?|fields?|extract)\b", inst_low)
+                or ("{" in instruction and "}" in instruction)
             )
             ok_ent = (not missing_keys) and has_json_hint
             checks.append(
@@ -1422,15 +1414,26 @@ def _audit_speech_stage_b(
         target_speaker = str(
             ground_truth.get("target_speaker") or meta.get("target_speaker") or ""
         ).strip().lower()
+        stanza_mutations = (
+            meta.get("acoustic_stanza", {}).get("mutations")
+            if isinstance(meta.get("acoustic_stanza"), Mapping)
+            else ()
+        )
         has_crosstalk = bool(
             ground_truth.get("crosstalk")
             or ground_truth.get("has_crosstalk")
+            or ground_truth.get("crosstalk_text")
             or meta.get("crosstalk")
             or meta.get("has_crosstalk")
             or meta.get("crosstalk_voice_id")
+            or (
+                isinstance(stanza_mutations, Sequence)
+                and not isinstance(stanza_mutations, (str, bytes))
+                and "call_center_crosstalk" in stanza_mutations
+            )
         )
         is_multi_speaker_or_crosstalk = (
-            obs_speakers >= 2 or min_speakers >= 2 or bool(target_speaker) or has_crosstalk
+            obs_speakers >= 2 or min_speakers >= 2 or has_crosstalk
         )
         if is_multi_speaker_or_crosstalk:
             speaker_tokens: list[str] = [
@@ -1768,7 +1771,7 @@ def _audit_procedural_stage_b(
                     id="proc.wordle_adversarial",
                     stage="B",
                     claim="greedy_hard_mode_failure_rate >= 0.40 for adversarial Wordle",
-                    observed=f"greedy_hard_mode_failure_rate={fail_rate}",
+                    observed="meets_threshold" if ok else "below_threshold",
                     verdict="PASS" if ok else "FAIL",
                     severity="BLOCK",
                 )
@@ -1801,12 +1804,18 @@ def _audit_procedural_stage_b(
                 if joined:
                     public_text_fields.append((list_field, joined))
 
-        from .materialization import _WORDLE_STANDARD_BOILERPLATE_WORDS  # noqa: PLC0415
+        from .materialization import (  # noqa: PLC0415
+            _WORDLE_STANDARD_BOILERPLATE_WORDS,
+            _matches_wordle_suffix_phrase,
+        )
 
+        word_family = str(ground_truth.get("word_family") or "").strip()
         for field_name, field_text in public_text_fields:
             if _WORDLE_FAMILY_PATTERN_RE.search(field_text):
                 leak_categories.add(f"family_pattern:{field_name}")
-            if _WORDLE_SUFFIX_HINT_RE.search(field_text):
+            if _matches_wordle_suffix_phrase(
+                field_text, target_word=target_word, word_family=word_family
+            ):
                 leak_categories.add(f"suffix_hint:{field_name}")
             if target_word and re.search(
                 rf"(?<!\w){re.escape(target_word)}(?!\w)", field_text, re.IGNORECASE
