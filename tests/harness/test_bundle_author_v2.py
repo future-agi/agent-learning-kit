@@ -4168,14 +4168,14 @@ def test_native_python_never_requests_unprovisioned_minor(
 
 
 @pytest.mark.parametrize(
-    ("declared", "requires"),
+    ("declared", "requires", "expect_source_refusal"),
     [
-        ("3.10", ">=3.10,<3.11"),
-        ("3.15", "==3.15.*"),
-        ("3.12", "==3.15.*"),
-        ("3.15.3", "==3.15.*"),
-        ("3.10", ">=3.11"),
-        ("3.12", ">=3.13"),
+        ("3.10", ">=3.10,<3.11", True),
+        ("3.15", "==3.15.*", True),
+        ("3.12", "==3.15.*", True),
+        ("3.15.3", "==3.15.*", True),
+        ("3.10", ">=3.11", False),
+        ("3.12", ">=3.13", False),
     ],
     ids=[
         "only_310_allowed",
@@ -4187,14 +4187,19 @@ def test_native_python_never_requests_unprovisioned_minor(
     ],
 )
 def test_native_python_refuses_unprovisioned_only_projects(
-    tmp_path: Path, declared: str, requires: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    declared: str,
+    requires: str,
+    expect_source_refusal: bool,
 ) -> None:
-    """Bug #36: projects whose requires-python admits no preinstalled native Python refuse cleanly
-    at plan time instead of emitting ==3.15.* or contradictory ==3.12.*,==3.15.* to uv sync."""
+    """Bug #36: hosted projects whose requires-python admits no preinstalled native Python refuse
+    cleanly at plan time instead of emitting ==3.15.* or contradictory ==3.12.*,==3.15.* to uv sync."""
     from fi.alk.harness.bundle_author_v2 import _plan_python
     from fi.alk.harness.failure_reasons import ReasonCode
     from fi.alk.harness.generated_runtime import _python_language_version
 
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
     (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text(
         f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n',
@@ -4210,8 +4215,11 @@ def test_native_python_refuses_unprovisioned_only_projects(
             needs_secrets=False,
             version=declared,
         )
-    assert exc_info.value.reason is not None
-    assert exc_info.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+    if expect_source_refusal:
+        assert exc_info.value.reason is not None
+        assert exc_info.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+    else:
+        assert exc_info.value.reason is None
     if declared == "3.10":
         # Docker image-tag path (interpreter_selector=False) still accepts 3.10.
         assert _python_language_version(tmp_path, "3.10") == "3.10"
@@ -4284,12 +4292,16 @@ def test_native_plan_without_declared_version_substitutes_unprovisioned_dockerfi
     ],
 )
 def test_docker_python_refuses_when_no_native_python_is_admitted(
-    tmp_path: Path, dockerfile_text: str, requires: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dockerfile_text: str,
+    requires: str,
 ) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_python
     from fi.alk.harness.failure_reasons import ReasonCode
     from fi.alk.harness.generated_runtime import GeneratedRuntimeError
 
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
     (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
     if dockerfile_text:
         (tmp_path / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")

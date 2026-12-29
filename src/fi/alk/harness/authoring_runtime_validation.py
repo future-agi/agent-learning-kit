@@ -68,7 +68,12 @@ from .releases import kit_version
 from .world.snapshot import world_state_digest
 from .catalogue import load_catalogue
 from .certification import CheckStatus
-from .generated_runtime import installed_frameworks
+from .generated_runtime import (
+    GeneratedRuntimeError,
+    installed_frameworks,
+    is_hosted_sandbox_execution,
+    repo_admits_shipped_python,
+)
 from .privilege import isolation_mode
 
 if TYPE_CHECKING:
@@ -745,6 +750,63 @@ _REFUSAL_DIAGNOSTICS = {
 }
 
 
+def _extract_error_origin(
+    exc: BaseException | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Extract closed ``(error_type, stage, code)`` metadata without retaining ``exc``."""
+    current = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, GeneratedRuntimeError):
+            return ("GeneratedRuntimeError", "plan", None)
+        if isinstance(current, process_runtime.ProcessRuntimeError):
+            return ("ProcessRuntimeError", current.stage, current.code)
+        origin_type = getattr(current, "origin_error_type", None)
+        if origin_type is not None:
+            return (
+                origin_type,
+                getattr(current, "origin_stage", None),
+                getattr(current, "origin_code", None),
+            )
+        current = current.__cause__
+    return (None, None, None)
+
+
+def _is_evaluated_python_version_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` originated from plan-time or build/runtime_unsupported checks."""
+    origin_type, origin_stage, origin_code = _extract_error_origin(exc)
+    if origin_type == "GeneratedRuntimeError":
+        return True
+    if origin_type == "ProcessRuntimeError":
+        return origin_stage == "build" and origin_code == "runtime_unsupported"
+    return False
+
+
+def _is_evaluated_python_version_refusal(
+    exc: BaseException,
+    reason: FailureReason | None = None,
+) -> bool:
+    """Return True when a ``PYTHON_VERSION_UNSUPPORTED`` error came from an evaluated
+    plan-time or build/runtime_unsupported check rather than an ordinary ``build_failed``
+    pip/uv log."""
+    origin_type, origin_stage, origin_code = _extract_error_origin(exc)
+    if origin_type is not None:
+        if origin_type == "GeneratedRuntimeError":
+            return True
+        return (
+            origin_type == "ProcessRuntimeError"
+            and origin_stage == "build"
+            and origin_code == "runtime_unsupported"
+        )
+    resolved = reason if reason is not None else reason_of(exc)
+    return bool(
+        resolved is not None
+        and resolved.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+        and resolved.evaluated_python_refusal
+    )
+
+
 def _fallback_diagnostic(error, *, authoring: Path | None = None):
     from .diagnostics import HarnessDiagnostic
     from .job import HarnessStage
@@ -824,6 +886,14 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
         stage = HarnessStage.BUILDING_ENVIRONMENT
     elif (refusal := refusal_of(error)) is not None:
         code = _REFUSAL_DIAGNOSTICS[REASON_OWNERS[refusal.code]]
+        stage = HarnessStage.BUILDING_ENVIRONMENT
+    elif (
+        is_hosted_sandbox_execution()
+        and (resolved_reason := reason_of(error)) is not None
+        and resolved_reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+        and _is_evaluated_python_version_refusal(error, resolved_reason)
+    ):
+        code = "python_version_unsupported"
         stage = HarnessStage.BUILDING_ENVIRONMENT
     elif error.phase == "runtime" or _looks_like_runtime_plan_failure(normalized):
         code = "generated_runtime_plan_invalid"
@@ -1038,6 +1108,9 @@ class RuntimeValidationError(RuntimeError):
         unconfirmed_proxy_blocked_hosts: Sequence[str] = (),
         retryable_probe_candidate: bool = False,
         reason: FailureReason | None = None,
+        origin_error_type: str | None = None,
+        origin_stage: str | None = None,
+        origin_code: str | None = None,
     ):
         self.phase = phase
         self.diagnostics = tuple(diagnostics)
@@ -1053,6 +1126,9 @@ class RuntimeValidationError(RuntimeError):
         )
         self.retryable_probe_candidate = retryable_probe_candidate
         self.reason: FailureReason | None = reason
+        self.origin_error_type: str | None = origin_error_type
+        self.origin_stage: str | None = origin_stage
+        self.origin_code: str | None = origin_code
         self.process_evidence = ""
         self.target_process_evidence = ""
         super().__init__(detail)
@@ -1098,6 +1174,9 @@ def _with_egress_note(
         blocked_egress_notes=normalized_hosts,
         unconfirmed_proxy_blocked_hosts=error.unconfirmed_proxy_blocked_hosts,
         reason=error.reason,
+        origin_error_type=error.origin_error_type,
+        origin_stage=error.origin_stage,
+        origin_code=error.origin_code,
     )
     annotated.process_evidence = error.process_evidence
     annotated.target_process_evidence = error.target_process_evidence
@@ -4411,6 +4490,9 @@ async def validate_once(
                 blocked_egress_notes=exc.blocked_egress_notes,
                 unconfirmed_proxy_blocked_hosts=exc.unconfirmed_proxy_blocked_hosts,
                 reason=exc.reason,
+                origin_error_type=exc.origin_error_type,
+                origin_stage=exc.origin_stage,
+                origin_code=exc.origin_code,
             )
         except Exception as exc:
             from .input_needed import (
@@ -4448,6 +4530,7 @@ async def validate_once(
                     else ()
                 ),
             )
+            origin_error_type, origin_stage, origin_code = _extract_error_origin(exc)
             validation_error = RuntimeValidationError(
                 phase,
                 redacted_detail,
@@ -4456,6 +4539,9 @@ async def validate_once(
                 failure=exc_failure,
                 input_request=detected_input,
                 reason=reason_of(exc),
+                origin_error_type=origin_error_type,
+                origin_stage=origin_stage,
+                origin_code=origin_code,
             )
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -4606,9 +4692,21 @@ def _classify_validation_reason(
         npm_reason = classify_npm_lockfile(combined)
         if npm_reason is not None:
             return npm_reason
-        py_reason = classify_python_version(build_log=combined)
-        if py_reason is not None:
-            return py_reason
+        if is_hosted_sandbox_execution():
+            # Plan-time (GeneratedRuntimeError) and build/runtime_unsupported paths already
+            # evaluate repo_admits_shipped_python and leave reason=None when the repository
+            # stays repairable; do not re-attach a source-owned reason from logs.
+            if not _is_evaluated_python_version_error(exc):
+                job_source = getattr(job, "source", None)
+                subfolder = getattr(job_source, "subfolder", None)
+                if repo_admits_shipped_python(source, subfolder) is not True:
+                    py_reason = classify_python_version(build_log=combined)
+                    if py_reason is not None:
+                        return py_reason
+        else:
+            py_reason = classify_python_version(build_log=combined)
+            if py_reason is not None:
+                return py_reason
 
     if has_env_missing_signal(combined) and source.is_dir():
         try:

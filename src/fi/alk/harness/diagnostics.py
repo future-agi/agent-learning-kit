@@ -239,6 +239,10 @@ _POLICIES = MappingProxyType(
             domain=FailureDomain.AGENT,
             owner=RepairOwner.SOURCE,
         ),
+        "python_version_unsupported": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.SOURCE,
+        ),
         "generated_runtime_plan_invalid": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,
