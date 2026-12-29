@@ -1291,6 +1291,8 @@ class HostedChatRuntime:
         self._tool_names: dict[str, str] = {}
         # Calls to a tool the session was never offered (a name the model made up): logged, never shown as a card.
         self._unoffered_calls: set[str] = set()
+        # Internal worker delegation calls (Agent/Task): suppressed from user cards; errors still logged.
+        self._delegation_calls: set[str] = set()
         self._checkpoint_lock = asyncio.Lock()
         self._last_tool_checkpoint_at: float | None = None
         self._tool_checkpoint_debounce_seconds = _tool_checkpoint_debounce_seconds()
@@ -4880,7 +4882,18 @@ class HostedChatRuntime:
                 elif event.kind == TOOL:
                     call_id = str(event.detail.get("call_id") or "")
                     offered = self._offered_tools()
-                    if offered is not None and event.tool.rsplit("__", 1)[-1] not in offered:
+                    short_tool = event.tool.rsplit("__", 1)[-1]
+                    if offered is not None and short_tool not in offered:
+                        spec = getattr(getattr(self.conversation, "stage", None), "spec", None)
+                        if short_tool in {"Agent", "Task"} and bool(getattr(spec, "workers", None)):
+                            # Internal worker delegation: suppress user-facing tool card without
+                            # mislogging as an unoffered tool, while keeping error results visible.
+                            delegation_calls = getattr(self, "_delegation_calls", None)
+                            if delegation_calls is None:
+                                delegation_calls = set()
+                                self._delegation_calls = delegation_calls
+                            delegation_calls.add(call_id)
+                            continue
                         # The provider refuses it and the model carries on; the person has nothing to act on.
                         self._unoffered_calls.add(call_id)
                         print(f"builder_called_unoffered_tool tool={event.tool!r}", file=sys.stderr)
@@ -4922,6 +4935,15 @@ class HostedChatRuntime:
                             )
                 elif event.kind == RESULT:
                     call_id = str(event.detail.get("call_id") or "")
+                    delegation_calls = getattr(self, "_delegation_calls", None)
+                    if delegation_calls is not None and call_id in delegation_calls:
+                        delegation_calls.discard(call_id)
+                        if event.detail.get("is_error"):
+                            print(
+                                f"builder_delegation_tool_error text={_redact(event.text)!r}",
+                                file=sys.stderr,
+                            )
+                        continue
                     if call_id in self._unoffered_calls:
                         self._unoffered_calls.discard(call_id)
                         print(f"builder_unoffered_tool_result text={_redact(event.text)!r}", file=sys.stderr)
@@ -5001,7 +5023,10 @@ class HostedChatRuntime:
         if spec is None:
             return None
         try:
-            return {one.rsplit("__", 1)[-1] for one in (*spec.granted_anywhere(), DELEGATE_TOOL)}
+            granted = tuple(spec.granted_anywhere())
+            if getattr(spec, "workers", None):
+                granted = (*granted, DELEGATE_TOOL)
+            return {one.rsplit("__", 1)[-1] for one in granted}
         except Exception:  # noqa: BLE001 - unknown means every card is shown, as before
             return None
 

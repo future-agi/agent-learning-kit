@@ -8,10 +8,11 @@ import logging
 import re
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fi._diagnostics import _SECRET_FIELD, sanitize_diagnostic
@@ -28,6 +29,7 @@ from .diagnostics import (
     DiagnosticLocation,
     HarnessDiagnostic,
     RepairOwner,
+    is_local_companion_connection_error,
 )
 from .egress_failure import (
     EGRESS_BLOCKED,
@@ -340,7 +342,60 @@ def _chat_target_cause(trace):
     return None
 
 
-def _failure_code(trace):
+_HARNESS_ENDPOINT_ADDRESS_FIELDS = (
+    "address",
+    "tool_address",
+    "door_address",
+    "store_address",
+    "log_address",
+    "reader_address",
+)
+
+
+def _port_from_address(value: object) -> int | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        port = urlsplit(value.strip()).port
+    except ValueError:
+        return None
+    return port if isinstance(port, int) and port > 0 else None
+
+
+def _runtime_harness_loopback_ports(
+    runtime: Any,
+    *,
+    endpoint: str | None = None,
+    interface: Any = None,
+) -> frozenset[int]:
+    """Return every loopback port owned by the harness or target agent for ``runtime``."""
+    ports: set[int] = set()
+    proxy_server = getattr(getattr(runtime, "_egress_proxy", None), "server", None)
+    server_address = getattr(proxy_server, "server_address", None)
+    if (
+        isinstance(server_address, tuple)
+        and len(server_address) >= 2
+        and isinstance(server_address[1], int)
+        and server_address[1] > 0
+    ):
+        ports.add(server_address[1])
+    endpoints = getattr(runtime, "endpoints", None)
+    if isinstance(endpoints, Mapping):
+        for ep in endpoints.values():
+            for field in _HARNESS_ENDPOINT_ADDRESS_FIELDS:
+                port = _port_from_address(getattr(ep, field, None))
+                if port is not None:
+                    ports.add(port)
+    ep_port = _port_from_address(endpoint)
+    if ep_port is not None:
+        ports.add(ep_port)
+    iface_port = getattr(interface, "port", None)
+    if isinstance(iface_port, int) and not isinstance(iface_port, bool) and iface_port > 0:
+        ports.add(iface_port)
+    return frozenset(ports)
+
+
+def _failure_code(trace, *, excluded_ports: Iterable[int] = ()):
     if trace.get("timeout_error") is True:
         return "chat_ingress_timeout"
     status = trace.get("status_code", 0)
@@ -366,9 +421,19 @@ def _failure_code(trace):
         status in {502, 503, 504}
         and stage != "tool_events"
         and not trace.get("network_error")
-        and (PROVIDER_CREDENTIALS_MISSING.search(body) or PROVIDER_UNCONFIGURED.search(body))
+        and (
+            PROVIDER_CREDENTIALS_MISSING.search(body)
+            or PROVIDER_UNCONFIGURED.search(body)
+        )
     ):
         return "chat_ingress_failed"
+    if (
+        status in {502, 503, 504}
+        and stage != "tool_events"
+        and not trace.get("network_error")
+        and is_local_companion_connection_error(body, excluded_ports=excluded_ports)
+    ):
+        return "local_companion_service_unavailable"
     if (
         stage != "tool_events"
         and not trace.get("network_error")
@@ -526,7 +591,12 @@ async def probe_chat_ingress(
             or jsonrpc_error is not None
         ):
             code = (
-                _failure_code(trace)
+                _failure_code(
+                    trace,
+                    excluded_ports=_runtime_harness_loopback_ports(
+                        runtime, endpoint=endpoint, interface=interface
+                    ),
+                )
                 if not trace.get("success")
                 else "chat_ingress_failed"
             )
@@ -962,6 +1032,7 @@ async def probe_chat_workflow(
                 raise
 
     handlers = None
+    runner = None
     try:
         context = CallRunnerContext(
             job=job,
@@ -1061,7 +1132,17 @@ async def probe_chat_workflow(
             receipt["tool_call_count"] = len(graded_calls(exc.partial.calls))
             receipt["turns"] = exc.partial.turns
         raise failure(
-            _failure_code(artifacts.trace),
+            _failure_code(
+                artifacts.trace,
+                excluded_ports=_runtime_harness_loopback_ports(
+                    runtime,
+                    interface=getattr(
+                        getattr(getattr(runner, "_contract", None), "runtime", None),
+                        "interface",
+                        None,
+                    ),
+                ),
+            ),
             str(exc),
             cause=_chat_target_cause(artifacts.trace),
             confirmed_blocked_hosts=(

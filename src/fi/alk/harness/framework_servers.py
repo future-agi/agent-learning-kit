@@ -13,7 +13,7 @@ import json
 import os
 import re
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from .contract import Runtime
@@ -1246,6 +1246,61 @@ def langgraphjs_cli_command_problem(
             f"instead; {NODE_CALLABLE_UNSUPPORTED_GUIDANCE}"
         )
     return None
+
+
+_LANGGRAPHJS_LOCKFILES = frozenset(
+    {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "npm-shrinkwrap.json"}
+)
+
+
+def langgraphjs_server_evidenced(
+    root: Path, runtime: dict[str, Any], evidence_files: Sequence[Path]
+) -> bool:
+    """Whether a LangGraph.js ``dev`` server command is grounded in cited ``langgraph.json`` and
+    a cited manifest/lockfile declaring ``@langchain/langgraph-cli``."""
+    command = [str(item) for item in (runtime.get("command") or [])]
+    if not command or not _is_langgraphjs_server_command(command):
+        return False
+    if langgraphjs_cli_command_problem(root, runtime) is not None:
+        return False
+    if langgraph_config_problem(root, runtime) is not None:
+        return False
+    resolved_root = root.resolve()
+    config = _langgraph_config(resolved_root, runtime)
+    if config is None:
+        return False
+    evidence = {path.resolve() for path in evidence_files}
+    if config.resolve() not in evidence:
+        return False
+    workdir = _workdir(resolved_root, runtime).resolve()
+    allowed_dirs: set[Path] = set()
+    for base in (workdir, config.resolve().parent):
+        for cur in (base, *base.parents):
+            if not cur.is_relative_to(resolved_root):
+                break
+            allowed_dirs.add(cur)
+    for path in evidence:
+        if path.parent not in allowed_dirs:
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if path.name == "package.json" and size <= 1_000_000:
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if isinstance(manifest, dict) and _manifest_declares_langgraphjs(manifest)[0]:
+                return True
+        elif path.name in _LANGGRAPHJS_LOCKFILES and size <= 10_000_000:
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _LANGGRAPHJS_PACKAGE in text:
+                return True
+    return False
 
 
 def _is_langgraph_server_command(command: list[str]) -> bool:

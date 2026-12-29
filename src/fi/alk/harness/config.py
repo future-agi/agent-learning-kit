@@ -351,7 +351,13 @@ UNWANTED = (
     "NotebookEdit",
     "WebFetch",
     "WebSearch",
+    "Agent",
+    "Task",
+    "SendMessage",
 )
+
+# Host delegation tool names in Claude Code (matching `backends.claude.DELEGATION_TOOLS`).
+_DELEGATION_TOOLS = frozenset({"Agent", "Task"})
 
 
 _SECRET_COMMANDS = re.compile(
@@ -490,6 +496,26 @@ def gate_hooks(
         here = tools_of(payload)
         if name in here:
             arguments = payload.get("tool_input") or {}
+            if name in _DELEGATION_TOOLS and per_worker is not None:
+                raw_type = arguments.get("subagent_type") if isinstance(arguments, dict) else None
+                if not isinstance(raw_type, str) or raw_type not in per_worker:
+                    if per_worker:
+                        delegation_reason = (
+                            f"{name} may only delegate to this stage's defined workers "
+                            f"({', '.join(sorted(per_worker))}); got subagent_type="
+                            f"{raw_type!r}."
+                        )
+                    else:
+                        delegation_reason = (
+                            f"{name} is not part of this stage because no workers are defined."
+                        )
+                    return {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": delegation_reason,
+                        }
+                    }
             try:
                 refusal = secret_refusal(name, arguments, payload.get("cwd"))
                 root = root_of(payload)
