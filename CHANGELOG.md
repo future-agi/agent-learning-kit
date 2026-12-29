@@ -23,8 +23,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   now gets the ingest key when it loads that hook, also through a tool of the project's own, such as
   `tsx agent.ts` or `cross-env X=1 tsx agent.ts`. The hook takes the key out of the environment before the agent's
   own code runs, and hands it on only to Node processes and workers that load the hook too, so an agent started by
-  a tool that opens a shell, such as `concurrently`, does not get it. Before, such an agent's traces went out with
-  its own keys, or not at all.
+  a tool that opens a shell, such as `concurrently`, does not get it; when loaded without a key pair, the hook
+  drops the customer's Future AGI headers on the collector's two trace routes so those exports are refused instead
+  of filed in the customer's project. Before, such an agent's traces went out with its own keys, or not at all.
 - Mark rollouts cut off by the episode budget (`fi.alk.trainer_adapters.trl`): a rollout batch from
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward

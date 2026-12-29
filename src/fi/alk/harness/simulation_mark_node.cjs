@@ -32,7 +32,10 @@
  * enables supported traceAI SDK instrumentors on a private provider (leaving the customer's
  * own tracing and global OpenTelemetry provider untouched) and marks calls partial on
  * uncovered SDKs or uninstrumented model-host requests. Without `FI_SIMULATION_INSTRUMENT`,
- * nothing runs without the ingest key and collector endpoint. As in the Python hook, the ingest
+ * nothing runs without the collector endpoint; when the endpoint is set without an ingest key
+ * pair, the hook drops the customer's Future AGI headers on the collector's two trace routes so
+ * exports from un-keyed children (such as those started through a shell) are refused instead of
+ * filed in the customer's project. As in the Python hook, the ingest
  * key stays under its own names, and leaves the environment before the process's own code runs.
  * Only a Node process or worker that loads this hook is handed it again (see
  * `passToNodeChildren`). The process's FI_* variables are never read, set or changed, so an SDK
@@ -1923,18 +1926,21 @@ function install(ingest) {
     return;
   }
   const collector = destinations(env[TRACES_ENDPOINT]);
-  if (!apiKey || !secretKey || collector === null) return;
-  if (!HEADER_VALUE.test(apiKey) || !HEADER_VALUE.test(secretKey)) {
+  if (collector === null) return;
+  const hasPair = Boolean(apiKey && secretKey);
+  if (hasPair && (!HEADER_VALUE.test(apiKey) || !HEADER_VALUE.test(secretKey))) {
     // Not a key: as a header it would fail the request or add one.
     write("failed");
     return;
   }
-  const ours = [
-    [AUTH_HEADERS[0], apiKey],
-    [AUTH_HEADERS[1], secretKey],
-  ];
-  const pairs = readPairs(env.OTEL_RESOURCE_ATTRIBUTES);
-  const calls = env[CALL_FILE] ? new CallWindows(env[CALL_FILE]) : null;
+  const ours = hasPair
+    ? [
+        [AUTH_HEADERS[0], apiKey],
+        [AUTH_HEADERS[1], secretKey],
+      ]
+    : AUTH_HEADERS.map((name) => [name, ""]);
+  const pairs = hasPair ? readPairs(env.OTEL_RESOURCE_ATTRIBUTES) : null;
+  const calls = hasPair && env[CALL_FILE] ? new CallWindows(env[CALL_FILE]) : null;
   if (calls) {
     calls.observe();
     setInterval(() => {
@@ -1984,6 +1990,13 @@ function install(ingest) {
       } catch (_) {
         write("failed");
         return originalFetch.call(this, input, init);
+      }
+      if (!hasPair) {
+        for (const name of AUTH_HEADERS) {
+          request.headers.delete(name);
+          request.headers.set(name, "");
+        }
+        return originalFetch.call(this, request);
       }
       const headers = new Headers(request.headers);
       for (const name of AUTH_HEADERS) headers.delete(name);
@@ -2050,11 +2063,8 @@ function install(ingest) {
    * headers, to follow a redirect for one, never copies the ingest key.
    */
   function buffered(req, callerHeaders) {
-    const originalWrite = req.write;
-    const originalEnd = req.end;
     const originalSetHeader = req.setHeader;
     const originalGetHeaders = req.getHeaders;
-    const chunks = [];
     const ourValue = new Map(ours);
     const callerValue = new Map(
       headerEntries(callerHeaders)
@@ -2100,6 +2110,10 @@ function install(ingest) {
       }
       return headers;
     };
+    if (!hasPair) return;
+    const originalWrite = req.write;
+    const originalEnd = req.end;
+    const chunks = [];
     req.write = function (chunk, encoding, callback) {
       const done = typeof encoding === "function" ? encoding : callback;
       const buffer = chunkBuffer(chunk, encoding);
@@ -2252,6 +2266,7 @@ function install(ingest) {
   function markedDispatch(opts) {
     const iterable = opts.headers && !Array.isArray(opts.headers) && opts.headers[Symbol.iterator];
     const headers = iterable ? Object.fromEntries(opts.headers) : opts.headers;
+    if (!hasPair) return { ...opts, headers: withoutAuth(headers) };
     const valueOf = (name) =>
       headerEntries(headers).find(([one]) => String(one).toLowerCase() === name)?.[1];
     if (String(valueOf(AUTH_HEADERS[0])) === apiKey) return opts;
@@ -2284,7 +2299,7 @@ function install(ingest) {
           stockUndiciAgent(this, Agent, stockFactory)
         ) {
           sent = markedDispatch(opts);
-          if (opts.maxRedirections || privateField(this, "maxRedirections")) {
+          if (hasPair && (opts.maxRedirections || privateField(this, "maxRedirections"))) {
             sent = { ...sent, maxRedirections: 0 };
           }
         }
@@ -2318,8 +2333,10 @@ function install(ingest) {
   patchRequest(https, "https:");
   // `import("http")` and `import { request } from "node:http"` read the ESM view of the module.
   nodeModule.syncBuiltinESMExports();
-  write("applied");
-  passToNodeChildren(ingest);
+  if (hasPair) {
+    write("applied");
+    passToNodeChildren(ingest);
+  }
 }
 
 const ingestPair = takeIngestPair(process.env);

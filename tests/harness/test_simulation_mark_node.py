@@ -138,8 +138,104 @@ await fetch({url!r}, {{ method: "POST", body: "{{}}",
             "ingest-key",
             "ingest-key",
             "ingest-key",
-            "customer-key",
+            "",
         ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_python_hook_captures_project_root_at_start_and_checks_child_cwd(
+    tmp_path: Path,
+) -> None:
+    import json
+    import os
+    import sys
+
+    world = tmp_path / "world"
+    world.mkdir()
+    for name in ("simulation_mark_bootstrap.py", _HOOK.name, "tool_trace_node.cjs"):
+        shutil.copyfile(_HOOK.with_name(name), world / name)
+    (world / "sitecustomize.py").write_text(
+        pr._SIMULATION_MARK_SITECUSTOMIZE, encoding="utf-8"
+    )
+    hooks = " ".join(
+        pr._node_require_option(world / name)
+        for name in (_HOOK.name, "tool_trace_node.cjs")
+    )
+    project = tmp_path / "project"
+    other = tmp_path / "other"
+    for folder in (project, other):
+        folder.mkdir()
+        fake = folder / "node"
+        fake.write_text(
+            '#!/bin/sh\nprintf "%s|%s" "$FI_SIMULATION_INGEST_API_KEY" "$ALK_HOOK_AUTH_TOKEN"\n',
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+    own_dir = project / "own"
+    own_dir.mkdir()
+    own_node = own_dir / "node"
+    own_node.write_text(
+        '#!/bin/sh\nprintf "%s|%s" "$FI_SIMULATION_INGEST_API_KEY" "$ALK_HOOK_AUTH_TOKEN"\n',
+        encoding="utf-8",
+    )
+    own_node.chmod(0o755)
+    tool = project / "tool"
+    tool.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    tool.chmod(0o755)
+
+    server, received = _start_json_collector()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1/traces"
+        export_js = (
+            f'await fetch({url!r}, {{ method: "POST", body: "{{}}", '
+            'headers: { "content-type": "application/json", "x-api-key": "customer-key" } });'
+        )
+        parent_code = (
+            "import json, os, subprocess, sys\n"
+            f"project_node = {str(project / 'node')!r}\n"
+            f"other_dir = {str(other)!r}\n"
+            f"other_node = {str(other / 'node')!r}\n"
+            f"project_dir = {str(project)!r}\n"
+            f"tool = {str(tool)!r}\n"
+            f"real_node = {_NODE!r}\n"
+            f"export_js = {export_js!r}\n"
+            "same_dir = subprocess.run([project_node], capture_output=True, text=True, check=True).stdout\n"
+            "child_cwd = subprocess.run([other_node], cwd=other_dir, capture_output=True, text=True, check=True).stdout\n"
+            "os.chdir(other_dir)\n"
+            "after_chdir = subprocess.run([project_node], capture_output=True, text=True, check=True).stdout\n"
+            "rel_path_env = {**os.environ, 'PATH': 'own' + os.pathsep + os.environ['PATH']}\n"
+            "rel_path_tool = subprocess.run([tool], cwd=project_dir, env=rel_path_env, capture_output=True, text=True, check=True).stdout\n"
+            "subprocess.run([real_node, '--input-type=module', '-e', export_js], check=True)\n"
+            "print(json.dumps({'same_dir': same_dir, 'child_cwd': child_cwd, 'after_chdir': after_chdir, 'rel_path_tool': rel_path_tool}))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", parent_code],
+            env={
+                "PATH": os.pathsep.join(
+                    [str(Path(_NODE).parent), os.environ.get("PATH", "")]
+                ),
+                "PYTHONPATH": str(world),
+                "NODE_OPTIONS": hooks,
+                "ALK_HOOK_AUTH_TOKEN": "token",
+                "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
+                "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": url,
+            },
+            cwd=project,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {
+            "same_dir": "|",
+            "child_cwd": "|",
+            "after_chdir": "|",
+            "rel_path_tool": "|",
+        }
+        assert [headers["x-api-key"] for headers, _ in received] == ["ingest-key"]
     finally:
         server.shutdown()
         server.server_close()

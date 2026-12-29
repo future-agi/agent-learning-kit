@@ -457,37 +457,54 @@ test("a span is stamped with the call that ran when it started, or with none", a
   assert.equal(attributes(marked.resourceSpans[0].resource.attributes)["fi.simulation.job_id"], "job-1");
 });
 
-test("nothing is changed without the key, without the endpoint, or while the sandbox measures", async (t) => {
+test("nothing is changed without the endpoint or while the sandbox measures, and a missing key drops collector auth", async (t) => {
   const collector = await stub();
   t.after(() => collector.server.close());
   const body = JSON.stringify(otlp([span("llm", 1n)]));
   const script = `
     await fetch("http://127.0.0.1:${collector.port}/v1/traces", {
-      method: "POST", headers: { "content-type": "application/json", "x-api-key": "customer-key" },
+      method: "POST", headers: { "content-type": "application/json", "x-api-key": "customer-key", "x-secret-key": "customer-secret" },
       body: ${JSON.stringify(body)},
     });
   `;
   const full = envFor(collector);
-  const variants = [
-    { ...full, FI_SIMULATION_INGEST_SECRET_KEY: "" },
+  const untouched = [
     { ...full, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "" },
     { ...full, FI_SIMULATION_INSTRUMENT: "traceai" },
   ];
-  for (const env of variants) {
+  for (const env of untouched) {
     const result = await run(script, env);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stderr, "");
   }
-  assert.equal(collector.seen.length, variants.length);
+  assert.equal(collector.seen.length, untouched.length);
   for (const sent of collector.seen) {
     assert.equal(sent.headers["x-api-key"], "customer-key");
+    assert.equal(sent.body.toString(), body);
+  }
+
+  // Without the key pair, the customer's auth headers on the collector trace route are dropped
+  // so our collector refuses the export instead of storing it in the customer's project.
+  const withoutPair = [
+    { ...full, FI_SIMULATION_INGEST_SECRET_KEY: "" },
+    { ...full, FI_SIMULATION_INGEST_API_KEY: "", FI_SIMULATION_INGEST_SECRET_KEY: "" },
+  ];
+  for (const env of withoutPair) {
+    const result = await run(script, env);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, "");
+  }
+  assert.equal(collector.seen.length, untouched.length + withoutPair.length);
+  for (const sent of collector.seen.slice(untouched.length)) {
+    assert.equal(sent.headers["x-api-key"], "");
+    assert.equal(sent.headers["x-secret-key"], "");
     assert.equal(sent.body.toString(), body);
   }
 
   // Without the origin mark the resource is not merged; the key and the call stamp still are.
   const result = await run(script, { ...full, OTEL_RESOURCE_ATTRIBUTES: "fi.simulation.job_id=job-1" });
   assert.equal(result.code, 0, result.stderr);
-  const sent = collector.seen[variants.length];
+  const sent = collector.seen[untouched.length + withoutPair.length];
   assert.equal(sent.headers["x-api-key"], "ingest-key");
   assert.deepEqual(attributes(JSON.parse(sent.body.toString()).resourceSpans[0].resource.attributes), {
     "service.name": "fixed",
@@ -1440,9 +1457,9 @@ test("the ingest pair leaves the environment, and only children that load the ho
       spawnSync: "ingest-key",
       worker: "ingest-key",
       "worker with its own env": "ingest-key",
-      "worker sharing env": "customer-key",
+      "worker sharing env": "",
       unhooked: "customer-key",
-      shell: "customer-key",
+      shell: "",
     },
   );
 });
@@ -1461,8 +1478,95 @@ test("only a package manager hands the pair on through a shell", async (t) => {
   }
   assert.deepEqual(
     collector.seen.map((sent) => [sent.headers["x-child"], sent.headers["x-api-key"]]),
-    [["agent", "customer-key"], ["manager", "ingest-key"]],
+    [["agent", ""], ["manager", "ingest-key"]],
   );
+});
+
+test("a shell-started child with no pair drops customer auth only on the collector's two trace routes", async (t) => {
+  const collector = await stub();
+  const other = await stub();
+  t.after(() => {
+    collector.server.close();
+    other.server.close();
+  });
+  const undiciDir = fs.mkdtempSync(path.join(os.tmpdir(), "alk-undici-"));
+  const undiciFile = path.join(undiciDir, "node_modules", "undici", "lib", "dispatcher", "agent.js");
+  fs.mkdirSync(path.dirname(undiciFile), { recursive: true });
+  fs.writeFileSync(undiciFile, UNDICI_AGENT);
+  const childFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "alk-shell-child-")), "child.mjs");
+  fs.writeFileSync(
+    childFile,
+    `
+    import http from "node:http";
+    import Agent from ${JSON.stringify(undiciFile)};
+    const collector = "http://127.0.0.1:${collector.port}";
+    const other = "http://127.0.0.1:${other.port}";
+    const auth = { "content-type": "application/json", "X-Api-Key": "customer-key", "X-Secret-Key": "customer-secret" };
+    if (JSON.stringify(process.env).includes("ingest-")) process.exit(9);
+
+    // Collector's two trace routes: fetch, http (including late setHeader/appendHeader), and undici.
+    await fetch(collector + "/v1/traces", { method: "POST", headers: { ...auth, "x-case": "fetch-otlp" }, body: "{}" });
+    await fetch(collector + "/tracer/v1/traces", { method: "POST", headers: { ...auth, "x-case": "fetch-traceai" }, body: "{}" });
+    for (const [label, route] of [["http-otlp", "/v1/traces"], ["http-traceai", "/tracer/v1/traces"]]) {
+      await new Promise((resolve, reject) => {
+        const req = http.request(collector + route, { method: "POST", headers: { ...auth, "x-case": label } }, (res) => {
+          res.resume();
+          res.on("end", resolve);
+        });
+        req.on("error", reject);
+        req.setHeader("X-Api-Key", "customer-key");
+        req.appendHeader("X-Secret-Key", "customer-secret");
+        req.end("{}");
+      });
+    }
+    const undiciSend = (agent, more) => new Promise((resolve) => agent.dispatch({
+      origin: collector,
+      path: "/v1/traces",
+      method: "POST",
+      headers: { ...auth, ...more.headers },
+      body: "{}",
+      ...more,
+    }, resolve));
+    await undiciSend(new Agent(), { path: "/v1/traces", headers: { ...auth, "x-case": "undici-otlp" } });
+    await undiciSend(new Agent(), { path: "/tracer/v1/traces", headers: { ...auth, "x-case": "undici-traceai" }, body: new FormData() });
+
+    // Unrelated requests must keep the customer's headers untouched.
+    await fetch(other + "/v1/traces", { method: "POST", headers: { ...auth, "x-case": "other-host" }, body: "{}" });
+    await fetch(collector + "/api/evals", { method: "POST", headers: { ...auth, "x-case": "other-route" }, body: "{}" });
+    await fetch(collector + "/v1/traces", { method: "GET", headers: { ...auth, "x-case": "get-traces" } });
+    await undiciSend(new Agent(), { path: "/api/evals", headers: { ...auth, "x-case": "undici-other-route" } });
+    await undiciSend(new Agent({ connect: () => {} }), { path: "/v1/traces", headers: { ...auth, "x-case": "undici-custom-agent" } });
+    `,
+  );
+  const parent = `
+    import { spawnSync } from "node:child_process";
+    const child = spawnSync("/bin/sh", ["-c", ${JSON.stringify(`"${process.execPath}" "${childFile}"`)}], { encoding: "utf8" });
+    if (child.status !== 0) {
+      process.stderr.write(child.stderr || "");
+      process.exit(child.status ?? 1);
+    }
+    console.log(JSON.stringify({ childStderr: child.stderr }));
+  `;
+  const result = await run(parent, envFor(collector));
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, "simulation mark hook: applied\n");
+  assert.deepEqual(JSON.parse(result.stdout.trim()), { childStderr: "" });
+  const byCase = Object.fromEntries(
+    [...collector.seen, ...other.seen].map((sent) => [sent.headers["x-case"], keysOf(sent)]),
+  );
+  assert.deepEqual(byCase, {
+    "fetch-otlp": ["", ""],
+    "fetch-traceai": ["", ""],
+    "http-otlp": ["", ""],
+    "http-traceai": ["", ""],
+    "undici-otlp": ["", ""],
+    "undici-traceai": ["", ""],
+    "other-host": THEIRS,
+    "other-route": THEIRS,
+    "get-traces": THEIRS,
+    "undici-other-route": THEIRS,
+    "undici-custom-agent": THEIRS,
+  });
 });
 
 // The scripts a project keeps its tools in, by name: npm links to the tool, pnpm writes a shell one.
@@ -1512,10 +1616,10 @@ test("a project's own tool gets the pair only when Node runs it", async (t) => {
       [`./${bin}/npm-tool`]: "ingest-key",
       "flags-tool": "ingest-key",
       "pnpm-tool": "ingest-key",
-      "shell-tool": "customer-key",
-      "./tools/pnpm-copy": "customer-key",
-      "./node_modules/npm/bin/npm-cli.js": "customer-key",
-      "a node of the project's": "customer-key",
+      "shell-tool": "",
+      "./tools/pnpm-copy": "",
+      "./node_modules/npm/bin/npm-cli.js": "",
+      "a node of the project's": "",
     },
   );
 });
