@@ -1482,12 +1482,8 @@ def _match_introspection_params(
             )
             if has_other_required:
                 continue
-            if _is_required_param(param_map[name]) or (
-                not matched
-                and not any(
-                    payload_name in param_map for payload_name in _PAYLOAD_PARAMS
-                )
-            ):
+            param = param_map[name]
+            if _is_required_param(param) or param.default is None:
                 bound[name] = "utterance"
                 matched = True
             break
