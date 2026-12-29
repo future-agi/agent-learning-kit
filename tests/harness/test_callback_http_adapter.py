@@ -3228,8 +3228,8 @@ def test_hayhooks_decorated_run_chat_completion_without_wraps_uses_lookup_name(
         "        self.ready = True\n"
         "\n"
         "    @_decorate_no_wraps\n"
-        "    def run_chat_completion(self, model, messages, body):\n"
-        "        assert model == 'default' and body['messages'] == messages\n"
+        "    def run_chat_completion(self, prompt, messages, **kwargs):\n"
+        "        assert prompt == messages[-1]['content'] and kwargs['thread_id'] == 't1'\n"
         "        return 'chat-only:' + '|'.join(m['content'] for m in messages)\n"
         "\n"
         "class QueryOnlyChatWrapper(BasePipelineWrapper):\n"
@@ -3376,10 +3376,19 @@ def test_plan_hayhooks_call_matches_call_hayhooks_method_parity(adapter_module):
             return ("var-pos", args)
 
         def chat_kwargs(self, *args, **kwargs):
-            return ("kwargs", kwargs["model"], kwargs["messages"], kwargs["body"]["stream"])
+            return (
+                "kwargs",
+                kwargs["prompt"],
+                kwargs["message"],
+                kwargs["query"],
+                kwargs["task"],
+                kwargs["input"],
+                kwargs["messages"],
+                kwargs["thread_id"],
+            )
 
         def chat_model_and_kwargs(self, model, **kwargs):
-            return ("model-kwargs", model, kwargs["messages"])
+            return ("model-kwargs", model, kwargs)
 
         def chat_question_and_kwargs(self, question, **kwargs):
             return ("question-kwargs", question, kwargs)
@@ -3597,7 +3606,16 @@ def test_plan_hayhooks_call_matches_call_hayhooks_method_parity(adapter_module):
             shapes.chat_kwargs,
             "run_chat_completion",
             "none",
-            ("kwargs", "default", payload["messages"], False),
+            (
+                "kwargs",
+                "Check weather",
+                "Check weather",
+                "Check weather",
+                "Check weather",
+                "Check weather",
+                payload["messages"],
+                "t-hh-parity",
+            ),
             (),
         ),
         (
@@ -3605,7 +3623,7 @@ def test_plan_hayhooks_call_matches_call_hayhooks_method_parity(adapter_module):
             shapes.chat_model_and_kwargs,
             "run_chat_completion",
             "none",
-            ("model-kwargs", "default", payload["messages"]),
+            ("model-kwargs", "Check weather", {}),
             (),
         ),
         (
@@ -3890,12 +3908,36 @@ def test_hayhooks_loader_three_way_chat_priority(tmp_path, monkeypatch):
         "async def _a_model_query(self, model='m', query=None): return f'chat:{model}:{query}'\n"
         "def _var_pos(self, *args): return f'chat:{args[0]}'\n"
         "async def _a_var_pos(self, *args): return f'chat:{args[0]}'\n"
-        "def _var_kw(self, **kwargs): return 'chat:' + kwargs['messages'][-1]['content']\n"
-        "async def _a_var_kw(self, **kwargs): return 'chat:' + kwargs['messages'][-1]['content']\n"
+        "def _var_kw(self, **kwargs):\n"
+        "    assert sorted(kwargs) == ['input', 'message', 'messages', 'prompt', 'query', 'task', 'thread_id']\n"
+        "    return 'chat:' + kwargs['prompt']\n"
+        "async def _a_var_kw(self, **kwargs):\n"
+        "    assert sorted(kwargs) == ['input', 'message', 'messages', 'prompt', 'query', 'task', 'thread_id']\n"
+        "    return 'chat:' + kwargs['prompt']\n"
         "@_bare\n"
         "def _bare_std(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
         "@_bare\n"
         "async def _a_bare_std(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
+        "@_bare\n"
+        "def _bare_prompt(self, prompt, **kwargs): return f'chat:{prompt}'\n"
+        "@_bare\n"
+        "async def _a_bare_prompt(self, prompt, **kwargs): return f'chat:{prompt}'\n"
+        "@_bare\n"
+        "def _bare_message(self, message, **kwargs): return f'chat:{message}'\n"
+        "@_bare\n"
+        "async def _a_bare_message(self, message, **kwargs): return f'chat:{message}'\n"
+        "@_bare\n"
+        "def _bare_query(self, query, **kwargs): return f'chat:{query}'\n"
+        "@_bare\n"
+        "async def _a_bare_query(self, query, **kwargs): return f'chat:{query}'\n"
+        "@_bare\n"
+        "def _bare_input(self, input, **kwargs): return f'chat:{input}'\n"
+        "@_bare\n"
+        "async def _a_bare_input(self, input, **kwargs): return f'chat:{input}'\n"
+        "@_bare\n"
+        "def _bare_task(self, task, **kwargs): return f'chat:{task}'\n"
+        "@_bare\n"
+        "async def _a_bare_task(self, task, **kwargs): return f'chat:{task}'\n"
         "def _tenant(self, model, messages, body, tenant): return f'chat:{tenant}'\n"
         "async def _a_tenant(self, model, messages, body, tenant): return f'chat:{tenant}'\n"
         "\n"
@@ -3923,6 +3965,11 @@ def test_hayhooks_loader_three_way_chat_priority(tmp_path, monkeypatch):
         "    ('VarPos', _var_pos, _a_var_pos),\n"
         "    ('VarKw', _var_kw, _a_var_kw),\n"
         "    ('Bare', _bare_std, _a_bare_std),\n"
+        "    ('BarePrompt', _bare_prompt, _a_bare_prompt),\n"
+        "    ('BareMessage', _bare_message, _a_bare_message),\n"
+        "    ('BareQuery', _bare_query, _a_bare_query),\n"
+        "    ('BareInput', _bare_input, _a_bare_input),\n"
+        "    ('BareTask', _bare_task, _a_bare_task),\n"
         "    ('Tenant', _tenant, _a_tenant),\n"
         "):\n"
         "    globals().update(_make_variants(_prefix, _sync_fn, _async_fn))\n",
@@ -3953,7 +4000,12 @@ def test_hayhooks_loader_three_way_chat_priority(tmp_path, monkeypatch):
         ("ModelQuery", "chat:m:weather", "chat:m:weather", "chat:m:weather"),
         ("VarPos", "api:weather", "run:weather", "chat:weather"),
         ("VarKw", "api:weather", "run:weather", "chat:weather"),
-        ("Bare", "api:weather", "run:weather", "chat:weather"),
+        ("Bare", "api:weather", "run:weather", None),
+        ("BarePrompt", "api:weather", "run:weather", "chat:weather"),
+        ("BareMessage", "api:weather", "run:weather", "chat:weather"),
+        ("BareQuery", "api:weather", "run:weather", "chat:weather"),
+        ("BareInput", "api:weather", "run:weather", "chat:weather"),
+        ("BareTask", "api:weather", "run:weather", "chat:weather"),
         ("Tenant", "api:weather", "run:weather", None),
     ]
     with _isolated_modules("hayhooks", "hh_delivers_fixture"):

@@ -25,9 +25,8 @@ All notable release changes for Agent Learning Kit are tracked here.
     (`"message"` for a recognised message slot before `run_api*`, `"guess"` for an unrecognised first
     positional parameter after `run_api*` and before plain `run`, and `"none"` for `()`, `(model)`,
     `(body)`, `_THREAD_PARAMS`, `(*args)`, and `**kwargs`-only/bare-decorated chat methods only when no
-    other method can be filled, with a `run_chat_completion(self, **kwargs)`-only wrapper receiving
-    `model`, `messages`, and `body` as Hayhooks passes rather than `dev`'s generic `input`/`prompt`/
-    `query`/`thread_id` kwargs).
+    other method can be filled, with chat methods without `"messages"` keeping `dev`'s introspection
+    keyword set when invoked).
   - MCP, stdio, world, and Node hook follow-ups: match JSON-RPC ids in `_extract_mcp_jsonrpc_response` when
     `request_id` is known (preferring exact id matches, then string/int equivalents, then null/missing-id
     responses and `"server-error"` error replies, then the last unmatched error even when unmatched results

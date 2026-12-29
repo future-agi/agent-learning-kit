@@ -25,7 +25,7 @@ import time
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from typing import Any, get_args
+from typing import Any, Literal, get_args
 
 # Main thread only: with livekit installed this import registers plugins.
 try:
@@ -178,7 +178,7 @@ def _plan_hayhooks_call(
     *,
     probe: bool = False,
     strict: bool = False,
-) -> tuple[list[Any], dict[str, Any], str] | None:
+) -> tuple[list[Any], dict[str, Any], Literal["message", "guess", "none"]] | None:
     """Build ``(pos_args, kw_args, tier)`` for a Hayhooks method, or ``None``.
 
     ``tier`` is ``"message"`` when a recognised slot (``messages`` in the chat branch,
@@ -202,20 +202,13 @@ def _plan_hayhooks_call(
     params = sig.parameters
     param_list = list(params.values())
     takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in param_list)
-    only_chat_meta = not any(
-        p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-        and p.name not in _HAYHOOKS_CHAT_META_PARAMS
-        for p in param_list
-    )
-    if is_chat and ("messages" in params or (takes_any and only_chat_meta)):
+    if is_chat and "messages" in params:
         _, messages, _ = _utterance_and_messages(payload)
         arguments: dict[str, Any] = {"model": _HAYHOOKS_MODEL, "messages": messages}
         arguments["body"] = {**arguments, "stream": False}
         pos_args: list[Any] = []
         kw_args = {
-            arg: arguments[arg]
-            for arg in arguments
-            if takes_any or arg in params
+            arg: arguments[arg] for arg in arguments if takes_any or arg in params
         }
         use_chat_branch = True
     else:
@@ -241,10 +234,9 @@ def _plan_hayhooks_call(
         raise TypeError(
             f"cannot satisfy required parameters of {label}: {detail}"
         ) from None
-    if not is_chat:
+    tier: Literal["message", "guess", "none"]
+    if not is_chat or use_chat_branch:
         tier = "message"
-    elif use_chat_branch:
-        tier = "message" if "messages" in params else "none"
     elif (
         _wants_agent_input(method, param_list)
         or _match_introspection_params(param_list)[1]
