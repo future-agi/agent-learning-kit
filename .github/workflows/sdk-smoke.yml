@@ -624,6 +624,7 @@ jobs:
               tests/test_retell_evidence.py \
               tests/test_retell_webcall_bridge.py \
               tests/harness/test_process_runtime.py \
+              tests/harness/test_spawn_isolation_infra.py \
               tests/harness/test_compile_postgres.py \
               tests/harness/test_compile_sqlite.py \
               tests/harness/test_compile_self_referencing_fk.py \
@@ -715,6 +716,7 @@ jobs:
               tests/harness/test_reading_guidance.py \
               tests/harness/test_reading_replay.py \
               tests/harness/test_chat_readiness.py \
+              tests/harness/test_subprocess_jsonrpc_rejection.py \
               tests/harness/test_python_tool_trace_bootstrap.py \
               tests/harness/test_workflow_intent.py \
               tests/harness/test_simulation_mark_bootstrap.py \

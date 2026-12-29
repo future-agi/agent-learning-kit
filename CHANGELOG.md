@@ -86,6 +86,18 @@ All notable release changes for Agent Learning Kit are tracked here.
   `ALK_TOOL_DECLARED_ARGS`. Both bootstraps unwrap a single mapping parameter only when the contract
   declares the inner keys rather than that parameter name, leaving tools that declare a dict argument and
   other frameworks unchanged, while keeping `claude_agent_sdk` route-mode unwrapping intact.
+- Pre-spawn runtime isolation and cache `OSError`s (`fi.alk.harness.process_runtime`,
+  `fi.alk.harness.diagnostics`, `fi.alk.harness.authoring_runtime_validation`, `fi.alk.harness.user_files`):
+  `spawn_source_process` now logs and reports the failing step, error class, symbolic `errno`, and `strerror`
+  without host paths. Disk-full errors (`ENOSPC`) during isolation or cache setup are classified as
+  `FailureDomain.ENVIRONMENT` (`platform disk space limit (ENOSPC)`) with no infrastructure diagnostic on the
+  runtime-validation lane so large build trees remain repairable, while staying `FailureDomain.INFRASTRUCTURE`
+  (retried) on real runs where multi-world fan-out or mid-run state can fill the sandbox disk. Other
+  isolation and cache filesystem errors (such as `EIO`, `EACCES`, or `EDQUOT`) attach a retryable
+  `runtime_spawn_infrastructure_failed` diagnostic for bounded infrastructure retries with zero
+  `runtime_repair` loops. Build-created non-regular file errors (FIFOs and Unix sockets,
+  `not a folder, file or link`) and unrelated spawn errors (port conflicts, stdio MCP rewrites,
+  managed-engine spawn) keep their existing recovery paths.
 - Serve an environment's agent brief with the task listing (`fi.alk.harness.ors_routes`,
   `fi.alk.harness.bundle_releases`): a packaged environment's `sample_agent.md` is sealed into its release as
   `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,
@@ -100,6 +112,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   `environment_factory` reads `agent_brief` from the probe episode's listing and puts it before the generic
   tool-use lines. With `tools=`, pass `agent_brief=` too ("" for none); a row with its own `system` message is
   left as it is.
+- Reject strict JSON-RPC 2.0 error envelopes returned on stdout by one-shot commands
+  (`fi.alk.harness.subprocess_http_adapter`, TH-16777): `_response_text` now raises `RuntimeError`
+  (HTTP `500`) when a subprocess exits `0` with stdout consisting strictly of JSON-RPC 2.0 Section 5
+  error object(s) (`{"jsonrpc": "2.0", "id": ..., "error": {"code": ..., "message": ...}}`),
+  preventing unsupported stdio JSON-RPC / ACP servers from false-passing chat readiness. Normal
+  prose, plain JSON replies, custom JSON payloads with extra reply keys, and JSON-RPC `result`
+  responses are unchanged. Environments built before this change keep the previous adapter copy
+  until rebuilt.
 - Prevent empty-world `save_world` deadlocks and world-check rewrite loops (`fi.alk.harness.contract`,
   `fi.alk.harness.world.tools`, `fi.alk.harness.source_data_invariants`, `fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.prove`): `holds_no_business_state` now shares `NON_RELATIONAL_STORES` and ignores unreferenced
