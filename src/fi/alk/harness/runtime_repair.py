@@ -5398,8 +5398,14 @@ def _is_interactive_repl_module(path: Path) -> bool:
     return False
 
 
-def _repo_has_alternative_chat_ingress(
-    root: Path, agent_root: Path, callable_folder: Path, entrypoint_path: Path
+_ALT_INGRESS_WALK_MAX_DIRS = 500
+
+
+def _scope_has_declared_alternative_chat_ingress(
+    agent_root: Path,
+    callable_folder: Path,
+    *,
+    include_package_json: bool,
 ) -> bool:
     from .bundle_author_v2 import (
         BundleAuthorError,
@@ -5412,11 +5418,14 @@ def _repo_has_alternative_chat_ingress(
         return resolved.is_relative_to(agent_root) and resolved.is_file()
 
     for scope_folder in dict.fromkeys((callable_folder, agent_root)):
-        if has_contained_file(scope_folder, "langgraph.json") or has_contained_file(
-            scope_folder, "package.json"
+        if has_contained_file(scope_folder, "langgraph.json") or (
+            include_package_json and has_contained_file(scope_folder, "package.json")
         ):
             return True
-        if any(has_contained_file(scope_folder, filename) for filename in COMPOSE_FILE_NAMES):
+        if any(
+            has_contained_file(scope_folder, filename)
+            for filename in COMPOSE_FILE_NAMES
+        ):
             return True
     try:
         if _discover_callback_entrypoint(callable_folder) is not None:
@@ -5427,6 +5436,16 @@ def _repo_has_alternative_chat_ingress(
         if _langgraph_entrypoint(callable_folder) is not None:
             return True
     except BundleAuthorError:
+        return True
+    return False
+
+
+def _repo_has_alternative_chat_ingress(
+    root: Path, agent_root: Path, callable_folder: Path, entrypoint_path: Path
+) -> bool:
+    if _scope_has_declared_alternative_chat_ingress(
+        agent_root, callable_folder, include_package_json=True
+    ):
         return True
 
     for directory, subdirectories, filenames in os.walk(agent_root):
@@ -5500,16 +5519,15 @@ def _repo_has_alternative_chat_ingress(
     return False
 
 
-_PYTHON_ACP_PROTOCOL_SYMBOLS = frozenset(
+_PYTHON_ACP_SERVER_SYMBOLS = frozenset(
     {
         "AgentSideConnection",
         "run_agent",
         "stdio_streams",
-        "InitializeResponse",
-        "NewSessionResponse",
-        "PromptResponse",
     }
 )
+_PYTHON_ACP_STDIO_MODULES = frozenset({"acp.stdio", "agent_client_protocol.stdio"})
+_PYTHON_ACP_ROOT_MODULES = frozenset({"acp", "agent_client_protocol"})
 _PYTHON_JSONRPC_SERVER_LIBS = frozenset({"pygls", "jsonrpcserver", "pylsp_jsonrpc"})
 _JSONRPC_STANDARD_ERROR_CODES = frozenset({-32700, -32600, -32601, -32602, -32603})
 _JS_ENTRYPOINT_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"})
@@ -5551,7 +5569,11 @@ def _is_python_stdio_jsonrpc_or_acp_module(path: Path) -> str | None:
     except (OSError, SyntaxError, ValueError):
         return None
 
+    nodes = list(ast.walk(tree))
+    sys_names: set[str] = set()
     acp_module_aliases: set[str] = set()
+    has_noninteractive_cli = False
+    has_acp_server = False
     has_jsonrpc_server_lib = False
     reads_stdin = False
     has_stdio_io_hint = False
@@ -5561,65 +5583,73 @@ def _is_python_stdio_jsonrpc_or_acp_module(path: Path) -> str | None:
     has_jsonrpc_error_dict = False
     has_jsonrpc_result_dict = False
 
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 name = alias.name
                 top = name.split(".", 1)[0]
+                if top in _NONINTERACTIVE_CLI_IMPORTS:
+                    has_noninteractive_cli = True
+                if name == "sys":
+                    sys_names.add(alias.asname or "sys")
                 if (
                     name == "mcp.server"
                     or name.startswith("mcp.server.")
                     or top == "fastmcp"
                 ):
                     has_mcp_server_import = True
-                elif top == "agent_client_protocol":
-                    return "ACP server"
-                elif name in {"acp.stdio", "acp.schema"} or name.startswith(
-                    ("acp.stdio.", "acp.schema.")
+                elif name in _PYTHON_ACP_STDIO_MODULES or name.startswith(
+                    tuple(f"{mod}." for mod in _PYTHON_ACP_STDIO_MODULES)
                 ):
-                    return "ACP server"
-                elif name == "acp":
-                    acp_module_aliases.add(alias.asname or "acp")
+                    has_acp_server = True
+                elif name in _PYTHON_ACP_ROOT_MODULES:
+                    acp_module_aliases.add(alias.asname or name)
                 elif top in _PYTHON_JSONRPC_SERVER_LIBS:
                     has_jsonrpc_server_lib = True
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             top = mod.split(".", 1)[0]
+            if top in _NONINTERACTIVE_CLI_IMPORTS:
+                has_noninteractive_cli = True
+            if mod == "sys":
+                if any(alias.name == "argv" for alias in node.names):
+                    has_noninteractive_cli = True
+                if any(alias.name == "stdin" for alias in node.names):
+                    reads_stdin = True
+                    has_stdio_io_hint = True
             if mod == "mcp.server" or mod.startswith("mcp.server.") or top == "fastmcp":
                 has_mcp_server_import = True
-            elif top == "agent_client_protocol":
-                return "ACP server"
-            elif mod in {"acp.stdio", "acp.schema"} or mod.startswith(
-                ("acp.stdio.", "acp.schema.")
+            elif mod in _PYTHON_ACP_STDIO_MODULES or mod.startswith(
+                tuple(f"{prefix}." for prefix in _PYTHON_ACP_STDIO_MODULES)
             ):
-                return "ACP server"
-            elif mod == "acp" and any(
-                alias.name in _PYTHON_ACP_PROTOCOL_SYMBOLS for alias in node.names
+                has_acp_server = True
+            elif mod in _PYTHON_ACP_ROOT_MODULES and any(
+                alias.name in _PYTHON_ACP_SERVER_SYMBOLS for alias in node.names
             ):
-                return "ACP server"
+                has_acp_server = True
             elif top in _PYTHON_JSONRPC_SERVER_LIBS:
                 has_jsonrpc_server_lib = True
-            elif mod == "sys" and any(alias.name == "stdin" for alias in node.names):
-                reads_stdin = True
-                has_stdio_io_hint = True
-        elif isinstance(node, ast.Attribute):
+
+    for node in nodes:
+        if isinstance(node, ast.Attribute):
             if (
                 isinstance(node.value, ast.Name)
                 and node.value.id in acp_module_aliases
-                and node.attr in _PYTHON_ACP_PROTOCOL_SYMBOLS
+                and node.attr in _PYTHON_ACP_SERVER_SYMBOLS
             ):
-                return "ACP server"
-            if (
-                isinstance(node.value, ast.Name)
-                and node.value.id == "sys"
-                and node.attr == "stdin"
-            ):
-                reads_stdin = True
-                has_stdio_io_hint = True
+                has_acp_server = True
+            if isinstance(node.value, ast.Name) and node.value.id in sys_names:
+                if node.attr == "argv":
+                    has_noninteractive_cli = True
+                elif node.attr == "stdin":
+                    reads_stdin = True
+                    has_stdio_io_hint = True
             if node.attr in {"start_io", "stdio", "stdio_server"}:
                 has_stdio_io_hint = True
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if node.value in {"tools/list", "tools/call"}:
+            if node.value in _ALK_ENV_INPUT_VARS:
+                has_noninteractive_cli = True
+            elif node.value in {"tools/list", "tools/call"}:
                 has_mcp_method_literal = True
             elif node.value in {"session/new", "session/prompt"}:
                 has_acp_method_literal = True
@@ -5639,8 +5669,10 @@ def _is_python_stdio_jsonrpc_or_acp_module(path: Path) -> str | None:
                 if "result" in pairs:
                     has_jsonrpc_result_dict = True
 
-    if has_mcp_server_import:
+    if has_mcp_server_import or has_noninteractive_cli:
         return None
+    if has_acp_server:
+        return "ACP server"
     if has_jsonrpc_server_lib and has_stdio_io_hint:
         return "stdio JSON-RPC server"
     if reads_stdin and not has_mcp_method_literal:
@@ -5827,33 +5859,17 @@ def stdio_jsonrpc_or_acp_command_problem(
 def _js_repo_has_alternative_chat_ingress(
     root: Path, agent_root: Path, callable_folder: Path, entrypoint_path: Path
 ) -> bool:
-    from .bundle_author_v2 import (
-        BundleAuthorError,
-        _discover_callback_entrypoint,
-        _langgraph_entrypoint,
-    )
-
-    def has_contained_file(folder: Path, filename: str) -> bool:
-        resolved = (folder / filename).resolve()
-        return resolved.is_relative_to(agent_root) and resolved.is_file()
-
-    for scope_folder in dict.fromkeys((callable_folder, agent_root)):
-        if has_contained_file(scope_folder, "langgraph.json"):
-            return True
-        if any(has_contained_file(scope_folder, name) for name in COMPOSE_FILE_NAMES):
-            return True
-    try:
-        if _discover_callback_entrypoint(callable_folder) is not None:
-            return True
-    except BundleAuthorError:
-        return True
-    try:
-        if _langgraph_entrypoint(callable_folder) is not None:
-            return True
-    except BundleAuthorError:
+    if _scope_has_declared_alternative_chat_ingress(
+        agent_root, callable_folder, include_package_json=False
+    ):
         return True
 
+    visited_dirs = 0
     for directory, subdirectories, filenames in os.walk(agent_root):
+        visited_dirs += 1
+        if visited_dirs > _ALT_INGRESS_WALK_MAX_DIRS:
+            # Fail open on large trees so truncation never causes a false terminal refusal.
+            return True
         subdirectories[:] = sorted(
             name
             for name in subdirectories

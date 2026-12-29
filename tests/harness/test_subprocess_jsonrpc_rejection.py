@@ -642,3 +642,263 @@ def test_validate_once_refuses_stdio_jsonrpc_server_with_unsupported_diagnostic(
     assert repair_calls == []
     recorded = json.loads(failure_path.read_text(encoding="utf-8"))
     assert recorded["domain"] == "agent"
+
+
+def test_contract_preserves_multimode_clis_acp_clients_and_nonstandard_jsonrpc_helpers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fi.alk.harness import runtime_repair as rr
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.tools import accept_contract
+
+    # 1. Multi-mode JS CLI with optional --acp mode: accepted without --acp, refused with --acp.
+    for case_name, source_text in (
+        (
+            "js_process_argv",
+            "import fs from 'node:fs';\n"
+            "import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk';\n"
+            "if (process.argv.includes('--acp')) {\n"
+            "  new AgentSideConnection(() => ({}), ndJsonStream(process.stdout, process.stdin));\n"
+            "} else {\n"
+            "  console.log(fs.readFileSync(0, 'utf8'));\n"
+            "}\n",
+        ),
+        (
+            "js_util_parse_args",
+            "import { parseArgs } from 'node:util';\n"
+            "import { AgentSideConnection } from '@agentclientprotocol/sdk';\n"
+            "const { values } = parseArgs({ options: { acp: { type: 'boolean' } } });\n"
+            "if (values.acp) { new AgentSideConnection(); }\n",
+        ),
+        (
+            "js_commander",
+            "import { Command } from 'commander';\n"
+            "import { AgentSideConnection } from '@agentclientprotocol/sdk';\n"
+            "const program = new Command();\n"
+            "if (program.opts().acp) { new AgentSideConnection(); }\n",
+        ),
+        (
+            "js_alk_env",
+            "import { AgentSideConnection } from '@agentclientprotocol/sdk';\n"
+            "if (process.env.ALK_USER_MESSAGE) { console.log(process.env.ALK_USER_MESSAGE); }\n"
+            "else { new AgentSideConnection(); }\n",
+        ),
+    ):
+        src = tmp_path / case_name
+        src.mkdir()
+        (src / "cli.mjs").write_text(source_text, encoding="utf-8")
+        plain_payload = _chat_contract_payload(
+            {
+                "language": "node",
+                "execution": "native",
+                "command": ["node", "cli.mjs"],
+                "interface": {
+                    "kind": "command",
+                    "protocol": "fi.alk",
+                    "command_input": {"mode": "stdin_text"},
+                },
+            }
+        )
+        res_plain = accept_contract(
+            plain_payload,
+            tmp_path / f"out_{case_name}_plain",
+            source_root=src,
+            require_setup_contract=True,
+        )
+        assert not res_plain.get("is_error"), (case_name, res_plain)
+        assert (
+            rr.detect_unsupported_chat_ingress(
+                src, AgentContract.model_validate(plain_payload)
+            )
+            is None
+        )
+        acp_payload = _chat_contract_payload(
+            {
+                "language": "node",
+                "execution": "native",
+                "command": ["node", "cli.mjs", "--acp"],
+                "interface": {"kind": "command", "protocol": "fi.alk"},
+            }
+        )
+        res_acp = accept_contract(
+            acp_payload,
+            tmp_path / f"out_{case_name}_acp",
+            source_root=src,
+            require_setup_contract=True,
+        )
+        assert res_acp.get("is_error") is True
+        assert "unsupported-chat-interface" in _problem_codes(res_acp)
+
+    # 2. Multi-mode Python CLI with argparse / sys.argv / ALK_USER_MESSAGE:
+    # accepted without --acp, refused when --acp is explicitly passed.
+    for case_name, source_text in (
+        (
+            "py_argparse_acp",
+            "import argparse, sys\n"
+            "from acp import AgentSideConnection, run_agent\n"
+            "parser = argparse.ArgumentParser()\n"
+            "parser.add_argument('--acp', action='store_true')\n"
+            "args = parser.parse_args()\n"
+            "if args.acp:\n"
+            "    run_agent(AgentSideConnection)\n"
+            "else:\n"
+            "    print(sys.stdin.read())\n",
+        ),
+        (
+            "py_sys_argv_acp",
+            "import sys\n"
+            "from acp import AgentSideConnection, run_agent\n"
+            "if '--acp' in sys.argv:\n"
+            "    run_agent(AgentSideConnection)\n"
+            "else:\n"
+            "    print(sys.stdin.read())\n",
+        ),
+        (
+            "py_alk_env_acp",
+            "import os\n"
+            "import acp.stdio\n"
+            "msg = os.environ.get('ALK_USER_MESSAGE', '')\n"
+            "print(msg or acp.stdio)\n",
+        ),
+    ):
+        src = tmp_path / case_name
+        src.mkdir()
+        (src / "cli.py").write_text(source_text, encoding="utf-8")
+        plain_payload = _chat_contract_payload(
+            {
+                "language": "python",
+                "execution": "native",
+                "command": ["python", "cli.py"],
+                "interface": {"kind": "command", "protocol": "fi.alk"},
+            }
+        )
+        res_plain = accept_contract(
+            plain_payload,
+            tmp_path / f"out_{case_name}_plain",
+            source_root=src,
+            require_setup_contract=True,
+        )
+        assert not res_plain.get("is_error"), (case_name, res_plain)
+        assert (
+            rr.detect_unsupported_chat_ingress(
+                src, AgentContract.model_validate(plain_payload)
+            )
+            is None
+        )
+        acp_payload = _chat_contract_payload(
+            {
+                "language": "python",
+                "execution": "native",
+                "command": ["python", "cli.py", "--acp"],
+                "interface": {"kind": "command", "protocol": "fi.alk"},
+            }
+        )
+        res_acp = accept_contract(
+            acp_payload,
+            tmp_path / f"out_{case_name}_acp",
+            source_root=src,
+            require_setup_contract=True,
+        )
+        assert res_acp.get("is_error") is True
+        assert "unsupported-chat-interface" in _problem_codes(res_acp)
+
+    # 3. Python ACP clients (ClientSideConnection / acp.schema) and MCP-server modules
+    # plus Node ACP client (ClientSideConnection + ndJsonStream) are accepted.
+    for case_name, filename, lang, cmd, source_text in (
+        (
+            "py_acp_client",
+            "cli.py",
+            "python",
+            ["python", "cli.py"],
+            "import sys\n"
+            "from agent_client_protocol import ClientSideConnection\n"
+            "print(sys.stdin.read(), ClientSideConnection)\n",
+        ),
+        (
+            "py_acp_schema_only",
+            "cli.py",
+            "python",
+            ["python", "cli.py"],
+            "import sys\n"
+            "import acp.schema\n"
+            "print(sys.stdin.read(), acp.schema)\n",
+        ),
+        (
+            "py_acp_plus_mcp_server",
+            "cli.py",
+            "python",
+            ["python", "cli.py"],
+            "from acp import AgentSideConnection\n"
+            "from mcp.server import Server\n"
+            "print(AgentSideConnection, Server)\n",
+        ),
+        (
+            "js_acp_client_ndjson",
+            "cli.mjs",
+            "node",
+            ["node", "cli.mjs"],
+            "import { ClientSideConnection, ndJsonStream } from '@agentclientprotocol/sdk';\n"
+            "console.log(ClientSideConnection, ndJsonStream);\n",
+        ),
+        (
+            "js_nonstandard_neg_code",
+            "cli.mjs",
+            "node",
+            ["node", "cli.mjs"],
+            "function formatFallback(msg) {\n"
+            "  return { jsonrpc: '2.0', error: { code: -1, message: msg } };\n"
+            "}\n"
+            "process.stdin.on('data', (chunk) => console.log(String(chunk), formatFallback('ok')));\n",
+        ),
+    ):
+        src = tmp_path / case_name
+        src.mkdir()
+        (src / filename).write_text(source_text, encoding="utf-8")
+        payload = _chat_contract_payload(
+            {
+                "language": lang,
+                "execution": "native",
+                "command": cmd,
+                "interface": {"kind": "command", "protocol": "fi.alk"},
+            }
+        )
+        res = accept_contract(
+            payload,
+            tmp_path / f"out_{case_name}",
+            source_root=src,
+            require_setup_contract=True,
+        )
+        assert not res.get("is_error"), (case_name, res)
+        assert (
+            rr.detect_unsupported_chat_ingress(
+                src, AgentContract.model_validate(payload)
+            )
+            is None
+        )
+
+    # 4. Bounded walk in _js_repo_has_alternative_chat_ingress fails open on truncation
+    # so large repos are never falsely terminal-refused.
+    big_js = tmp_path / "big_js_acp"
+    big_js.mkdir()
+    (big_js / "acp.mjs").write_text(
+        "import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk';\n"
+        "export const conn = new AgentSideConnection(() => ({}), ndJsonStream(process.stdout, process.stdin));\n",
+        encoding="utf-8",
+    )
+    for idx in range(4):
+        (big_js / f"dir_{idx}").mkdir()
+    big_payload = _chat_contract_payload(
+        {
+            "language": "node",
+            "execution": "native",
+            "command": ["node", "acp.mjs"],
+            "interface": {"kind": "command", "protocol": "fi.alk"},
+        }
+    )
+    monkeypatch.setattr(rr, "_ALT_INGRESS_WALK_MAX_DIRS", 2)
+    assert (
+        rr.detect_unsupported_chat_ingress(
+            big_js, AgentContract.model_validate(big_payload)
+        )
+        is None
+    )

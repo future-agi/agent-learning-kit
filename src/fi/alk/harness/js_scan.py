@@ -621,10 +621,11 @@ def _tokenize_js(text: str, work: Any | None = None) -> list[tuple[str, str, int
             prev_allows_regex = word in _REGEX_PRECEDING_KEYWORDS
             continue
         if ch.isdigit():
+            start = i
             i += 1
             while i < n and (text[i].isalnum() or text[i] in (".", "_")):
                 i += 1
-            tokens.append(("NUM", "", line))
+            tokens.append(("NUM", text[start : min(i, start + 32)], line))
             prev_allows_regex = False
             continue
         if ch == "{":
@@ -3460,6 +3461,29 @@ def scan_js_instrumentation_imports(
 _JS_ACP_PACKAGES = frozenset(
     {"@agentclientprotocol/sdk", "@zed-industries/agent-client-protocol"}
 )
+_JS_ACP_SERVER_SYMBOLS = frozenset({"AgentSideConnection", "runAgent"})
+_JS_JSONRPC_STANDARD_ERROR_CODES = frozenset(
+    {"32700", "32600", "32601", "32602", "32603"}
+)
+_JS_CLI_ARG_PACKAGES = frozenset(
+    {
+        "commander",
+        "yargs",
+        "cac",
+        "meow",
+        "minimist",
+        "citty",
+        "clipanion",
+        "oclif",
+        "@oclif/core",
+        "arg",
+        "sade",
+        "yargs-parser",
+        "mri",
+        "cleye",
+    }
+)
+_JS_ALK_ENV_INPUT_VARS = frozenset({"ALK_USER_MESSAGE", "ALK_MESSAGES_JSON"})
 
 
 def _object_literal_prop_open_brace(
@@ -3502,7 +3526,7 @@ def _object_literal_is_jsonrpc_error(
     end: int,
     matches: dict[int, int],
 ) -> bool:
-    """Whether object literal ``[start, end)`` has JSON-RPC error fields (negative ``code`` and ``message``)."""
+    """Whether object literal ``[start, end)`` has a standard JSON-RPC 2.0 error code and ``message``."""
     if start >= end or tokens[start][:2] != ("OP", "{"):
         return False
     limit = _clamp_unmatched(start, end, matches)
@@ -3526,6 +3550,7 @@ def _object_literal_is_jsonrpc_error(
                 and tokens[j + 1][:2] == ("OP", ":")
                 and tokens[j + 2][:2] == ("OP", "-")
                 and tokens[j + 3][0] == "NUM"
+                and tokens[j + 3][1] in _JS_JSONRPC_STANDARD_ERROR_CODES
             ):
                 has_neg_code = True
         elif kind in ("ID", "STR") and val == "message":
@@ -3557,18 +3582,53 @@ def scan_js_stdio_jsonrpc_or_acp(
     # MCP stdio servers are supported via interface.kind="mcp".
     if "@modelcontextprotocol/sdk" in imported_roots:
         return None
+    # Multi-mode CLIs that inspect argv, read ALK env vars, or parse CLI flags
+    # can run non-ACP chat modes when invoked without --acp/--experimental-acp.
+    if imported_roots & _JS_CLI_ARG_PACKAGES:
+        return None
+    util_aliases = {
+        alias
+        for alias, spec in (*namespace_aliases.items(), *default_aliases.items())
+        if _npm_package_root(spec) in {"util", "node:util"}
+    }
+    has_util_parse_args = any(
+        _npm_package_root(spec) in {"util", "node:util"} and prop == "parseArgs"
+        for spec, prop in named_aliases.values()
+    ) or (
+        bool(util_aliases)
+        and any(
+            tokens[i][0] == "ID"
+            and tokens[i][1] in util_aliases
+            and tokens[i + 1][:2] == ("OP", ".")
+            and tokens[i + 2][:2] == ("ID", "parseArgs")
+            for i in range(len(tokens) - 2)
+        )
+    )
+    has_process_argv = any(
+        _npm_package_root(spec) in {"process", "node:process"} and prop == "argv"
+        for spec, prop in named_aliases.values()
+    ) or any(
+        tokens[i][:2] == ("ID", "process")
+        and tokens[i + 1][:2] == ("OP", ".")
+        and tokens[i + 2][:2] == ("ID", "argv")
+        for i in range(len(tokens) - 2)
+    )
+    has_alk_env_input = any(
+        kind in ("ID", "STR") and val in _JS_ALK_ENV_INPUT_VARS
+        for kind, val, _ in tokens
+    )
+    if has_util_parse_args or has_process_argv or has_alk_env_input:
+        return None
     if imported_roots & _JS_ACP_PACKAGES:
         acp_named = {
             prop
             for spec, prop in named_aliases.values()
             if _npm_package_root(spec) in _JS_ACP_PACKAGES
         }
-        has_ns_or_default = any(
-            _npm_package_root(spec) in _JS_ACP_PACKAGES
-            for spec in (*namespace_aliases.values(), *default_aliases.values())
-        )
-        # Skip files that only import ClientSideConnection (ACP client, not server).
-        if has_ns_or_default or not acp_named or (acp_named - {"ClientSideConnection"}):
+        # Only flag server-side ACP entrypoints (not ClientSideConnection/ndJsonStream clients).
+        if (acp_named & _JS_ACP_SERVER_SYMBOLS) or any(
+            kind == "ID" and val in _JS_ACP_SERVER_SYMBOLS for kind, val, _ in tokens
+        ):
             return "ACP server"
     has_process_stdin = any(
         tokens[i][:2] == ("ID", "process")
