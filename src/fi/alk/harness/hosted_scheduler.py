@@ -1585,30 +1585,9 @@ class _Verdict:
     unmeasured: bool = False
 
 
-_PROHIBITION_NOOP_NAME_RE = re.compile(
-    r"(?:^|_)(?:no|not_called|never_called|never_call|refuse|refused|blocked|duplicate_blocked"
-    r"|do_not|dont|noop|no_op|must_not|prohibit|prohibited|forbid|forbidden|abstain"
-    r"|zero_call|without_calling|skip)(?:_|$)",
-    re.IGNORECASE,
-)
-_PROHIBITION_NOOP_WHAT_RE = re.compile(
-    r"\b(?:do\s+not|don't|must\s+not|never|not\s+call(?:ed)?|refus(?:e|es|ed)|block(?:s|ed)?"
-    r"|abstain|no[- ]op|without\s+calling|duplicate\s+blocked)\b",
-    re.IGNORECASE,
-)
-
-
-def _is_prohibition_or_noop_goal(goal: Any) -> bool:
-    """Return True when a sub-goal explicitly checks a prohibition or zero-call no-op."""
-    if bool(getattr(goal, "allow_zero_activity", False)) or bool(getattr(goal, "noop", False)):
-        return True
-    name = str(getattr(goal, "name", "") or "").strip()
-    if name and _PROHIBITION_NOOP_NAME_RE.search(name):
-        return True
-    what = str(getattr(goal, "what", "") or "").strip()
-    if what and _PROHIBITION_NOOP_WHAT_RE.search(what):
-        return True
-    return False
+def _allows_zero_activity(goal: Any) -> bool:
+    """Return True only when a sub-goal explicitly sets ``allows_zero_activity=True`` (R2-P1-6)."""
+    return bool(getattr(goal, "allows_zero_activity", False))
 
 
 def _classify_ready(value: object) -> _Verdict:
@@ -5318,7 +5297,7 @@ class HostedScheduler:
                 outcome.value,
                 require_explicit_or_evidence=has_private_oracle and not effective_judged,
                 has_activity=_has_hybrid_world_activity(lane, call_outcome),
-                allow_silent_noop=_is_prohibition_or_noop_goal(goal),
+                allow_silent_noop=_allows_zero_activity(goal),
             )
             both = effective_judged and getattr(goal, "both", False)
             if verdict.broken and (both or not effective_judged):

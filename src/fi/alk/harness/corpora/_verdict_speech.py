@@ -489,9 +489,14 @@ _INDIAN_SCALE_TRIGGER_WORDS: frozenset[str] = frozenset(
     }
 )
 _INDIAN_GROUPED_NUM_RE = re.compile(
-    r"(?:₹|\brs\.?\s*|\binr\s*)?\b\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?\b",
+    r"(?:₹\s*|\brs\.?\s*|\binr\s+)?\b\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?\b",
     re.IGNORECASE,
 )
+_INDIAN_CURRENCY_NUM_RE = re.compile(
+    r"(?:₹\s*|\brs\.?\s*|\binr\s+)\d+(?:,\d{2,3})*(?:\.\d+)?\b",
+    re.IGNORECASE,
+)
+_CLAUSE_END_PUNCT_RE = re.compile(r"[,;:.!?]+$")
 _TRANSCRIPT_JSON_KEYS: tuple[str, ...] = (
     "transcript",
     "verbatim_transcript",
@@ -579,12 +584,15 @@ def normalize_indian_numbers_for_asr(text: str) -> str:
         romanize_devanagari,
     )
 
-    # Step 1: Collapse Indian comma-grouped numerals (e.g. ₹1,52,500 -> 152500)
+    # Step 1: Collapse Indian comma-grouped numerals (e.g. ₹1,52,500 -> 152500) AND
+    # currency-prefixed ungrouped numerals (e.g. Rs. 152500 / INR 152500 -> 152500),
+    # strictly respecting word boundaries so "hrs 152500" / "hrs 1,00,000" stay untouched.
     def _strip_indian_group(match: re.Match[str]) -> str:
-        raw_num = re.sub(r"^(?:₹|rs\.?\s*|inr\s*)", "", match.group(0), flags=re.IGNORECASE)
+        raw_num = re.sub(r"^(?:₹\s*|rs\.?\s*|inr\s*)", "", match.group(0), flags=re.IGNORECASE)
         return raw_num.replace(",", "")
 
     cleaned = _INDIAN_GROUPED_NUM_RE.sub(_strip_indian_group, text)
+    cleaned = _INDIAN_CURRENCY_NUM_RE.sub(_strip_indian_group, cleaned)
 
     # Step 2: Token-level scan preserving original script/punctuation for non-number words
     raw_tokens = cleaned.split()
@@ -602,8 +610,9 @@ def normalize_indian_numbers_for_asr(text: str) -> str:
     i = 0
     while i < n:
         w = norm_tokens[i]
-        # Never convert bare Indian scale nouns (e.g. "in lakhs and crores") without a leading number/modifier.
-        if w in _INDIAN_SCALE_TRIGGER_WORDS:
+        # Never convert bare Indian scale nouns (e.g. "in lakhs and crores") without a leading number/modifier,
+        # and never treat bare English conjunction "so" as Hindi "sau" (100).
+        if w in _INDIAN_SCALE_TRIGGER_WORDS or w == "so":
             out.append(raw_tokens[i])
             i += 1
             continue
@@ -614,7 +623,7 @@ def normalize_indian_numbers_for_asr(text: str) -> str:
             continue
 
         j = i
-        while j < n and norm_tokens[j] and (
+        while j < n and norm_tokens[j] and norm_tokens[j] != "so" and (
             norm_tokens[j] in _ALL_NUM_CONT_TOKENS or bool(_NUMBER_TOKEN_RE.match(norm_tokens[j]))
         ):
             # Never merge two separate amounts across "and"/"aur" when the next token is a
@@ -628,6 +637,9 @@ def normalize_indian_numbers_for_asr(text: str) -> str:
                     except Exception:
                         pass
             j += 1
+            # Never cross clause-ending punctuation (e.g. "five lakh, so we paused").
+            if _CLAUSE_END_PUNCT_RE.search(raw_tokens[j - 1]):
+                break
 
         # Require an Indian scale word (lakh/crore/hazaar/sau/arab) inside the candidate span
         # so standalone ambiguous words like Hindi "do" ("give") are never mutated.
@@ -637,7 +649,8 @@ def normalize_indian_numbers_for_asr(text: str) -> str:
             span = norm_tokens[i:k]
             if not any(tok in _INDIAN_SCALE_TRIGGER_WORDS for tok in span):
                 continue
-            if span[-1] in ("and", "aur", "point", "dashamlav"):
+            # Never swallow trailing connectors or bare Hindi verb "do" ("give" in "ek lakh do").
+            if span[-1] in ("and", "aur", "point", "dashamlav", "do", "so"):
                 continue
             parsed = _parse_numeric_tokens(span)
             if parsed is not None:

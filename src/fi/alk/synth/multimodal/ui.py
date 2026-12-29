@@ -1471,26 +1471,58 @@ def build_saas_screen_spec(
                 table_cells_list.append({"row": r_name, "col": c_name, "value": cell_v, "type": ctype})
         tr_parts.append(f"<tr>{''.join(tds)}</tr>")
 
+    eff_target_low = (eff_target_label or "").casefold()
+
+    # Deduplicate clickable filter_chips and nav_items against eff_target_label so strictly
+    # ONE enabled unoccluded clickable element has label == eff_target_label (R2-P1-2).
+    raw_chips = list(profile.filter_chips[: (2 if is_mobile else 4)])
+    if eff_target_label:
+        used_chip_low = {c.casefold() for c in raw_chips} | {eff_target_low}
+        chip_fallbacks = ("Scope: Default", "Window: 14d", "Tier: Standard", "Status: Open")
+        dedup_chips: list[str] = []
+        for ch in raw_chips:
+            if ch.casefold() == eff_target_low:
+                repl = next((c for c in chip_fallbacks if c.casefold() not in used_chip_low), f"{ch} Filter")
+                used_chip_low.add(repl.casefold())
+                dedup_chips.append(repl)
+            else:
+                dedup_chips.append(ch)
+        raw_chips = dedup_chips
+
     chips_html = "".join(
         f'<button type="button" class="filter-chip{" active" if idx == 0 else ""}" '
         f'data-gt="filter_chip_{idx}" data-gt-id="filter_chip_{idx}" data-gt-role="filter_chip">'
         f"{_esc(ch)}</button>"
-        for idx, ch in enumerate(profile.filter_chips[: (2 if is_mobile else 4)])
+        for idx, ch in enumerate(raw_chips)
     )
 
+    raw_nav_items = list(profile.nav_items)
+    nav_render_pairs: list[tuple[str, bool]] = []
+    used_nav_low = {item.casefold() for item in raw_nav_items} | ({eff_target_low} if eff_target_label else set())
+    nav_fallbacks = ("Workspace", "Directory", "System", "Reports", "History", "Operations")
+    for item in raw_nav_items:
+        is_active_nav = item == profile.active_nav
+        display_item = item
+        if eff_target_label and item.casefold() == eff_target_low:
+            display_item = next(
+                (cand for cand in nav_fallbacks if cand.casefold() not in used_nav_low),
+                f"{item} Section",
+            )
+            used_nav_low.add(display_item.casefold())
+        nav_render_pairs.append((display_item, is_active_nav))
+
     nav_html = "".join(
-        f'<div class="nav-item{" active" if item == profile.active_nav else ""}" '
+        f'<div class="nav-item{" active" if is_active else ""}" '
         f'data-gt="nav_tab_{idx}" data-gt-id="nav_tab_{idx}" data-gt-role="nav_item" '
-        f'data-gt-type="{"nav_active" if item == profile.active_nav else "nav_inactive"}">'
-        f"{_esc(item)}</div>"
-        for idx, item in enumerate(profile.nav_items)
+        f'data-gt-type="{"nav_active" if is_active else "nav_inactive"}">'
+        f"{_esc(display_item)}</div>"
+        for idx, (display_item, is_active) in enumerate(nav_render_pairs)
     )
 
     # Decide where eff_target_label renders so it is guaranteed enabled & unoccluded!
     target_in_modal = False
     target_in_dropdown = False
     target_in_toast = False
-    eff_target_low = (eff_target_label or "").casefold()
     explicit_target_role: str | None = None
     for ctrl in norm_controls:
         if eff_target_label and ctrl["label"].casefold() == eff_target_low and ctrl.get("role"):

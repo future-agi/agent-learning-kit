@@ -92,12 +92,52 @@ FORBIDDEN_ANSWER_KEY_PREFIXES: tuple[str, ...] = (
     "flag_",
 )
 
+_ALLOWED_DOCUMENT_STATUS_KEYS: frozenset[str] = frozenset(
+    {
+        "payment_status",
+        "gst_status",
+        "approval_date",
+    }
+)
+_KYC_NATIVE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "risk_score",
+        "pep_status",
+    }
+)
+# Keys whose space-separated English phrases ("is valid", "is fraud", etc.) can appear
+# in ordinary document prose ("This invoice is valid for 30 days.") and must only match
+# in page_text as explicit snake_case tokens or structured field labels (R2-P1-2).
+_PROSE_AMBIGUOUS_LABEL_KEYS: frozenset[str] = frozenset(
+    {
+        "is_valid",
+        "is_fraud",
+        "is_duplicate",
+        "is_compliant",
+        "should_post",
+        "should_flag",
+    }
+)
+
 _FORBIDDEN_MULTIWORD_PAGE_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (
         key,
-        re.compile(
-            r"\b" + r"[\s_-]+".join(re.escape(part) for part in key.split("_")) + r"\b",
-            re.IGNORECASE,
+        (
+            re.compile(
+                r"(?:\b"
+                + re.escape(key)
+                + r"\b|\b"
+                + r"[\s\-]+".join(re.escape(part) for part in key.split("_"))
+                + r"\s*[:=]|(?:^|[\n\r\t|])\s*"
+                + r"[\s\-]+".join(re.escape(part) for part in key.split("_"))
+                + r"(?:\s+(?:true|false|yes|no|pass|fail|0|1)\b|\s*$))",
+                re.IGNORECASE | re.MULTILINE,
+            )
+            if key in _PROSE_AMBIGUOUS_LABEL_KEYS
+            else re.compile(
+                r"\b" + r"[\s_-]+".join(re.escape(part) for part in key.split("_")) + r"\b",
+                re.IGNORECASE,
+            )
         ),
     )
     for key in sorted(FORBIDDEN_ANSWER_KEY_NAMES)
@@ -115,12 +155,23 @@ _FORBIDDEN_DECISION_VALUE_LINE_RE = re.compile(
 )
 
 
-def is_forbidden_document_decision_key(key: str) -> bool:
+def is_forbidden_document_decision_key(
+    key: str,
+    *,
+    template_family: str | None = None,
+) -> bool:
     """Return True if ``key`` is an ERP/oracle/decision key that must never appear on documents."""
     raw = str(key or "").strip().lower()
     snake = re.sub(r"[\s\-]+", "_", raw).strip("_")
     if not snake:
         return True
+    if snake in _ALLOWED_DOCUMENT_STATUS_KEYS:
+        return False
+    if snake.startswith("analyte_") and snake.endswith("_flag"):
+        return False
+    eff_family = str(template_family or "").strip().lower()
+    if (eff_family == "kyc_form" or eff_family.startswith("kyc_form")) and snake in _KYC_NATIVE_ALLOWED_KEYS:
+        return False
     if snake in FORBIDDEN_ANSWER_KEY_NAMES:
         return True
     if any(snake.startswith(prefix) for prefix in FORBIDDEN_ANSWER_KEY_PREFIXES):
@@ -130,34 +181,49 @@ def is_forbidden_document_decision_key(key: str) -> bool:
     return bool(is_non_document_decision_key(snake))
 
 
-def _find_forbidden_decision_keys_in_page_text(page_text: str) -> list[str]:
+def _find_forbidden_decision_keys_in_page_text(
+    page_text: str,
+    *,
+    template_family: str | None = None,
+) -> list[str]:
     """Scan rendered document ``page_text`` for snake_case and Title Case/space-separated decision keys."""
     text = str(page_text or "")
     if not text.strip():
         return []
+    eff_family = str(template_family or "").strip().lower()
+    is_kyc = eff_family == "kyc_form" or eff_family.startswith("kyc_form")
     hits: set[str] = set()
     for key, pattern in _FORBIDDEN_MULTIWORD_PAGE_TEXT_PATTERNS:
+        if is_kyc and key in _KYC_NATIVE_ALLOWED_KEYS:
+            continue
         if pattern.search(text):
             hits.add(key)
     for m in _FORBIDDEN_PREFIX_SNAKE_PAGE_TEXT_RE.finditer(text):
-        hits.add(m.group(0).lower())
+        tok = m.group(0).lower()
+        if tok in _ALLOWED_DOCUMENT_STATUS_KEYS:
+            continue
+        if is_kyc and tok in _KYC_NATIVE_ALLOWED_KEYS:
+            continue
+        hits.add(tok)
     for m in _FORBIDDEN_DECISION_VALUE_LINE_RE.finditer(text):
         hits.add(m.group(1).lower())
     return sorted(hits)
 
 
-# Rhyming suffix families that MUST NEVER leak into agent-visible Wordle fields on any split.
+# Rhyming suffix families that MUST NEVER leak into agent-visible Wordle fields on any split (R2-P2-4).
+_WORDLE_SUFFIX_TOK = r"(?:['\"`](?:[-_*?]?[A-Za-z]{2,4})['\"`]|[-_*?][A-Za-z]{2,4}\b|[A-Z]{2,4}\b)"
 _WORDLE_FAMILY_PATTERN_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:[_*?]([A-Za-z]{2,5})|-([A-Z]{2,5}))\b"
+    r"(?<![A-Za-z0-9_])_([A-Za-z]{2,4})\b"
+    r"|(?<![A-Za-z0-9\-])-([A-Z]{2,4})\b"
+    r"|(?<![A-Za-z0-9*?])[*?]([A-Z]{2,4})\b(?!\*)"
 )
 _WORDLE_SUFFIX_HINT_RE = re.compile(
-    r"(?:\b(?:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern|set|group)\s+(?:of\s+)?['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
-    r"|['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?\s+(?:suffix|family|cluster|rhyme|rhyming\s+(?:family|trap|cluster|pattern))"
-    r"|ends?\s+(?:in|with)\s+['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
-    r"|ending\s+(?:in|with)\s+['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
-    r"|rhym(?:e|es|ing)\s+with\s+['\"`]?([A-Za-z]{3,6})['\"`]?"
-    r"|suffix\s+(?:of\s+|is\s+|[:=]\s*)['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?)\b)",
-    re.IGNORECASE,
+    rf"(?:\b(?i:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern|set|group)\s+(?:of\s+)?){_WORDLE_SUFFIX_TOK}"
+    rf"|(?<![A-Za-z0-9]){_WORDLE_SUFFIX_TOK}(?i:\s+(?:suffix|family|cluster|rhyme|rhyming\s+(?:family|trap|cluster|pattern)))\b"
+    rf"|\b(?i:ends?\s+(?:in|with)\s+){_WORDLE_SUFFIX_TOK}"
+    rf"|\b(?i:ending\s+(?:in|with)\s+){_WORDLE_SUFFIX_TOK}"
+    rf"|\b(?i:suffix\s+(?:of\s+|is\s+|[:=]\s*)){_WORDLE_SUFFIX_TOK}"
+    rf"|\b(?i:rhym(?:e|es|ing)\s+with\s+)['\"`]?[A-Za-z]{{5}}['\"`]?\b)"
 )
 
 _WORD_NUMBERS: dict[str, int] = {
@@ -615,7 +681,7 @@ def extract_brief_claims(scenario_doc: Mapping[str, Any]) -> list[BriefClaim]:
         if re.search(r"\badversarial\b", spaced_low):
             _add("Adversarial", True, source, "adversarial")
         for m_wf in _WORDLE_FAMILY_PATTERN_RE.finditer(text):
-            fam = "_" + (m_wf.group(1) or m_wf.group(2) or "").upper()
+            fam = "_" + (m_wf.group(1) or m_wf.group(2) or m_wf.group(3) or "").upper()
             _add("WordFamily", {"family": fam}, source, m_wf.group(0))
         if re.search(
             r"\b(?:fractions?\s+required|fraction\s+trap|non[- ]?integer\s+intermediate|requires?\s+fraction)\b",
@@ -948,7 +1014,7 @@ def _audit_document_stage_b(
             comp_sum = (cgst or Decimal("0")) + (sgst or Decimal("0")) + (igst or Decimal("0"))
             if abs(comp_sum - tax_amt) > Decimal("1.00"):
                 gst_errors.append("tax_components_do_not_sum_to_tax_amount")
-        # Check subtotal + tax == grand_total (unless grand_total or subtotal was overwritten)
+        # Check subtotal + tax == grand_total (or subtotal == grand_total under Reverse Charge / RCM)
         sub = _parse_decimal(fields.get("subtotal", fields.get("taxable_subtotal")), allow_currency=True)
         gt_tot = _parse_decimal(fields.get("grand_total"), allow_currency=True)
         gt_overwritten = (
@@ -962,10 +1028,45 @@ def _audit_document_stage_b(
         eff_tax = tax_amt
         if eff_tax is None and (has_intra or has_inter):
             eff_tax = (cgst or Decimal("0")) + (sgst or Decimal("0")) + (igst or Decimal("0"))
-        if sub is not None and eff_tax is not None and gt_tot is not None and not gt_overwritten and not sub_overwritten:
+
+        mat_spec_inner = (
+            scenario_doc.get("materialization_spec", {}).get("spec", {})
+            if isinstance(scenario_doc.get("materialization_spec"), Mapping)
+            and isinstance(scenario_doc.get("materialization_spec", {}).get("spec"), Mapping)
+            else {}
+        )
+        rcm_raw = next(
+            (
+                cand
+                for cand in (
+                    fields.get("reverse_charge"),
+                    ground_truth.get("reverse_charge"),
+                    meta.get("reverse_charge"),
+                    mat_spec_inner.get("reverse_charge"),
+                )
+                if cand is not None
+            ),
+            None,
+        )
+        if rcm_raw is True:
+            is_reverse_charge = True
+        elif rcm_raw is False:
+            is_reverse_charge = False
+        elif isinstance(rcm_raw, str):
+            is_reverse_charge = rcm_raw.strip().lower() in ("yes", "y", "true", "1", "rcm", "applicable")
+        else:
+            is_reverse_charge = bool(
+                re.search(r"reverse\s+charge\s*(?:\(rcm\))?\s*[:\-]?\s*yes\b", page_text, re.IGNORECASE)
+            )
+
+        if sub is not None and gt_tot is not None and not gt_overwritten and not sub_overwritten:
             tol = max(Decimal("1.00"), Decimal("0.01") * abs(gt_tot))
-            if abs((sub + eff_tax) - gt_tot) > tol:
-                gst_errors.append("subtotal_plus_tax_mismatch_grand_total")
+            if is_reverse_charge:
+                if abs(sub - gt_tot) > tol:
+                    gst_errors.append("rcm_subtotal_mismatch_grand_total")
+            elif eff_tax is not None:
+                if abs((sub + eff_tax) - gt_tot) > tol:
+                    gst_errors.append("subtotal_plus_tax_mismatch_grand_total")
         checks.append(
             AlignmentCheck(
                 id="doc.gst_arithmetic",
@@ -978,11 +1079,29 @@ def _audit_document_stage_b(
         )
 
     # 7. Zero answer-key / decision keys leaked in page_text or OCR fields
+    mat_spec_doc = (
+        scenario_doc.get("materialization_spec", {}).get("spec", {})
+        if isinstance(scenario_doc.get("materialization_spec"), Mapping)
+        and isinstance(scenario_doc.get("materialization_spec", {}).get("spec"), Mapping)
+        else {}
+    )
+    template_family = str(
+        meta.get("template_family")
+        or meta.get("family")
+        or ground_truth.get("template_family")
+        or ground_truth.get("family")
+        or mat_spec_doc.get("family")
+        or mat_spec_doc.get("template_variant")
+        or ""
+    ).strip().lower()
     leaked_in_text = _find_forbidden_decision_keys_in_page_text(
-        str(ground_truth.get("page_text") or "")
+        str(ground_truth.get("page_text") or ""),
+        template_family=template_family,
     )
     leaked_in_fields = sorted(
-        str(k) for k in fields if is_forbidden_document_decision_key(str(k))
+        str(k)
+        for k in fields
+        if is_forbidden_document_decision_key(str(k), template_family=template_family)
     )
     all_leaked = sorted(set(leaked_in_text) | set(leaked_in_fields))
     checks.append(
@@ -1260,6 +1379,88 @@ def _audit_speech_stage_b(
             )
         )
 
+    # 9. R2-P1-1: Prompt-to-verifier contract for spoken_entities.v1 & multi-speaker/crosstalk ASR
+    instruction = _agent_instruction(scenario_doc)
+    verifier_id = str(
+        scenario_doc.get("verifier_id") or ground_truth.get("verifier_id") or ""
+    ).strip().lower()
+    if instruction:
+        inst_low = instruction.lower()
+        gt_entities = (
+            ground_truth.get("entities")
+            if isinstance(ground_truth.get("entities"), Mapping)
+            else {}
+        )
+        if verifier_id == "spoken_entities.v1" and gt_entities:
+            missing_keys: list[str] = []
+            for ent_key in sorted(str(k).strip() for k in gt_entities if str(k).strip()):
+                key_pat = re.compile(
+                    r"\b" + r"[\s_-]+".join(re.escape(p) for p in ent_key.split("_")) + r"\b",
+                    re.IGNORECASE,
+                )
+                if not key_pat.search(instruction):
+                    missing_keys.append(ent_key)
+            has_json_hint = bool(
+                re.search(r"\b(?:json|object|keys?|fields?|extract)\b", inst_low)
+            )
+            ok_ent = (not missing_keys) and has_json_hint
+            checks.append(
+                AlignmentCheck(
+                    id="speech.entities_prompt_contract",
+                    stage="B",
+                    claim="spoken_entities.v1 prompt specifies JSON extraction and all required entity keys",
+                    observed=(
+                        "all_entity_keys_prompted"
+                        if ok_ent
+                        else f"missing_keys={missing_keys}, has_json_hint={has_json_hint}"
+                    ),
+                    verdict="PASS" if ok_ent else "FAIL",
+                    severity="BLOCK",
+                )
+            )
+
+        target_speaker = str(
+            ground_truth.get("target_speaker") or meta.get("target_speaker") or ""
+        ).strip().lower()
+        has_crosstalk = bool(
+            ground_truth.get("crosstalk")
+            or ground_truth.get("has_crosstalk")
+            or meta.get("crosstalk")
+            or meta.get("has_crosstalk")
+            or meta.get("crosstalk_voice_id")
+        )
+        is_multi_speaker_or_crosstalk = (
+            obs_speakers >= 2 or min_speakers >= 2 or bool(target_speaker) or has_crosstalk
+        )
+        if is_multi_speaker_or_crosstalk:
+            speaker_tokens: list[str] = [
+                r"\bforeground\b",
+                r"\bprimary\s+speaker\b",
+                r"\btarget\s+speaker\b",
+                r"\bmain\s+speaker\b",
+                r"\bignore\b.{0,30}\b(?:background|other|crosstalk|agent|second)\b",
+                r"\bonly\s+(?:the\s+)?(?:caller|customer|agent|user|speaker)\b",
+            ]
+            if target_speaker:
+                speaker_tokens.append(rf"\b{re.escape(target_speaker)}\b")
+                if target_speaker in ("caller", "customer", "user"):
+                    speaker_tokens.extend([r"\bcaller\b", r"\bcustomer\b", r"\buser\b"])
+                elif target_speaker in ("agent", "representative", "support"):
+                    speaker_tokens.extend([r"\bagent\b", r"\brepresentative\b", r"\bsupport\b"])
+            else:
+                speaker_tokens.extend([r"\bcaller\b", r"\bcustomer\b", r"\bagent\b"])
+            names_target = any(re.search(pat, inst_low) for pat in speaker_tokens)
+            checks.append(
+                AlignmentCheck(
+                    id="speech.target_speaker_prompt_contract",
+                    stage="B",
+                    claim="multi-speaker or crosstalk speech prompt specifies target/foreground speaker",
+                    observed=f"names_target_speaker={names_target}",
+                    verdict="PASS" if names_target else "FAIL",
+                    severity="BLOCK",
+                )
+            )
+
     return checks
 
 
@@ -1459,15 +1660,32 @@ def _audit_vqa_and_ui_stage_b(
             )
         )
 
-    # DisabledLookalike check
+    # DisabledLookalike check (R2-P1-3: inspect disabled_targets & interactive_elements as well as grounding_targets!)
     if _get_claims(claims, "DisabledLookalike"):
         has_disabled = False
-        if isinstance(grounding_targets, Sequence) and not isinstance(grounding_targets, (str, bytes)):
-            has_disabled = any(
-                isinstance(el, Mapping)
-                and (el.get("disabled") is True or el.get("aria_disabled") is True)
-                for el in grounding_targets
-            )
+        for explicit_disabled_key in ("disabled_targets", "disabled_lookalikes"):
+            raw_dis = ground_truth.get(explicit_disabled_key)
+            if (
+                isinstance(raw_dis, Sequence)
+                and not isinstance(raw_dis, (str, bytes))
+                and len(raw_dis) > 0
+            ):
+                has_disabled = True
+                break
+        if not has_disabled:
+            for elem_source in (
+                ground_truth.get("interactive_elements"),
+                ground_truth.get("grounding_targets"),
+                ground_truth.get("elements"),
+            ):
+                if isinstance(elem_source, Sequence) and not isinstance(elem_source, (str, bytes)):
+                    if any(
+                        isinstance(el, Mapping)
+                        and (el.get("disabled") is True or el.get("aria_disabled") is True)
+                        for el in elem_source
+                    ):
+                        has_disabled = True
+                        break
         checks.append(
             AlignmentCheck(
                 id="ui.disabled_lookalike",
@@ -2134,37 +2352,52 @@ def _negative_procedural_state(
             if isinstance(ground_truth.get("verifier_payload"), Mapping)
             else {}
         )
-        if isinstance(world_init, Mapping) and str(world_init.get("task_id") or "").strip():
-            from ...synth.procedural.portsim import replay_portsim_plan_in_world  # noqa: PLC0415
-
+        if isinstance(world_init, Mapping):
+            # R2-P1-5: When world_init exists, ALWAYS return the real no-op simulator replay result;
+            # never fall back to fabricated {"feasible": False, "charged_cost": 1e9}!
             try:
-                charge, _verdict = replay_portsim_plan_in_world(
-                    world_init,
-                    vf or {"task_id": str(world_init["task_id"])},
-                    (),
-                )
-                return {"audit": {"ok": True}, "charge": dict(charge)}
-            except Exception:  # noqa: BLE001
-                pass
+                if world_init.get("ships") is not None:
+                    from ...synth.procedural.portsim import replay_portsim_plan_in_world  # noqa: PLC0415
+
+                    charge, verdict = replay_portsim_plan_in_world(
+                        world_init,
+                        vf or {"task_id": str(world_init.get("task_id") or "")},
+                        (),
+                    )
+                    audit_ok = bool(verdict.get("grading_status") == "graded")
+                    return {"audit": {"ok": audit_ok}, "charge": dict(charge)}
+                from ...bench.runners._sim import PortSimWorld  # noqa: PLC0415
+
+                world = PortSimWorld(dict(world_init))
+                while not world.done_watches:
+                    world.advance()
+                return {"audit": dict(world.audit()), "charge": dict(world.charge())}
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "audit": {"ok": False, "problems": [f"negative_control_simulator_error:{type(exc).__name__}"]},
+                    "charge": {},
+                }
         return {
             "audit": {"ok": True},
             "charge": {"feasible": False, "charged_cost": 1e9, "clean_fraction": 0.0},
         }
     if vid == "airops_recovery.v1":
         world_init = ground_truth.get("world_init")
-        if isinstance(world_init, Mapping) and str(world_init.get("task_id") or "").strip():
+        if isinstance(world_init, Mapping):
+            # R2-P1-5: Always return the real no-op AirOpsWorld replay result (if no-op is feasible
+            # and passes threshold, negative_control MUST FAIL as vacuous!).
             from ...bench.runners._sim import AirOpsWorld  # noqa: PLC0415
 
             try:
                 world = AirOpsWorld(dict(world_init))
                 while not world.done_watches:
                     world.advance()
-                real_audit = world.audit()
-                real_charge = world.charge()
-                if not real_charge.get("feasible"):
-                    return {"audit": dict(real_audit), "charge": dict(real_charge)}
-            except Exception:  # noqa: BLE001
-                pass
+                return {"audit": dict(world.audit()), "charge": dict(world.charge())}
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "audit": {"ok": False, "problems": [f"negative_control_simulator_error:{type(exc).__name__}"]},
+                    "charge": {},
+                }
         return {
             "audit": {"ok": True},
             "charge": {"feasible": False, "charged_cost": 1e9, "clean_fraction": 0.0},
@@ -2247,6 +2480,9 @@ def _audit_stage_c(
     vid_low = str(
         scenario_doc.get("verifier_id") or ground_truth.get("verifier_id") or ""
     ).strip().lower()
+    if vid_low in ("portsim_berth.v1", "airops_recovery.v1"):
+        # R2-P1-5: Simulator error during negative control (graded=False) must fail loudly!
+        neg_ok = neg_ok and neg_empty.graded and neg_braces.graded
     wrong_word_passed: bool | None = None
     if vid_low == "wordle_exact.v1":
         tw = str(ground_truth.get("target_word") or "").strip().lower()
@@ -2333,7 +2569,9 @@ def core_ground_truth_digest(
             if text_ref is not None:
                 core["page_text"] = _normalize_ws(str(text_ref))
             else:
-                core["payload"] = ground_truth
+                core["payload"] = {
+                    k: v for k, v in ground_truth.items() if k != "_gt_nonce"
+                }
     elif modality == "speech_asr":
         ref = (
             ground_truth.get("reference")
@@ -2373,9 +2611,13 @@ def core_ground_truth_digest(
             core["bug_class"] = ground_truth.get("bug_class")
             core["buggy_sql"] = _normalize_ws(str(ground_truth["buggy_sql"]))
         else:
-            core["payload"] = ground_truth
+            core["payload"] = {
+                k: v for k, v in ground_truth.items() if k != "_gt_nonce"
+            }
     else:
-        core["payload"] = ground_truth
+        core["payload"] = {
+            k: v for k, v in ground_truth.items() if k != "_gt_nonce"
+        }
 
     raw = json.dumps(core, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return "sha256:" + hashlib.sha256(raw).hexdigest()

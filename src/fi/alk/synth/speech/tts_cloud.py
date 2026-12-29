@@ -435,6 +435,8 @@ class _BaseCloudTtsBackend(TtsBackend):
                 model=params["model"],
                 sample_rate=params["sample_rate"],
                 speed=params["speed"],
+                volume=params.get("volume"),
+                emotion=params.get("emotion"),
             )
             if cached is not None:
                 return cached
@@ -450,6 +452,8 @@ class _BaseCloudTtsBackend(TtsBackend):
                 model=params["model"],
                 cache_sample_rate=params["sample_rate"],
                 speed=params["speed"],
+                volume=params.get("volume"),
+                emotion=params.get("emotion"),
             )
             roundtripped = self._cache.get(
                 self.name,
@@ -459,6 +463,8 @@ class _BaseCloudTtsBackend(TtsBackend):
                 model=params["model"],
                 sample_rate=params["sample_rate"],
                 speed=params["speed"],
+                volume=params.get("volume"),
+                emotion=params.get("emotion"),
             )
             if roundtripped is not None:
                 return roundtripped

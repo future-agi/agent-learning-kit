@@ -741,3 +741,171 @@ def test_p2_2_and_p2_14_cartesia_test_split_genders_devanagari_and_cache_params(
     assert b1.cache_params() != b3.cache_params()
     assert len(_CARTESIA_VOICES_BY_LANG["en-in"]) == 8
 
+
+def test_r2_p1_1_custom_dialogue_prompt_scopes_target_speaker_and_crosstalk_trap_focus(
+    tmp_path: Path,
+) -> None:
+    """R2-P1-1: Custom dialogue prompts always scope target_speaker; crosstalk_trap prompts instruct foreground focus."""
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+
+    # 1. Custom prompt on multi-speaker ASR dialogue lacking 'caller' -> appends caller-only instruction
+    res_dlg_asr = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "entity_extraction": False,
+            "tts_backend": "cartesia",
+            "prompt": "Provide an accurate verbatim transcript of this support call.",
+        },
+        seed=51,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_dlg_asr.verifier_id == "asr_error_rate.v1"
+    assert "caller" in res_dlg_asr.prompt.lower()
+    assert "only the caller's spoken turns" in res_dlg_asr.prompt.lower()
+
+    # 2. Custom prompt on multi-speaker spoken_entities dialogue lacking 'caller' -> scopes caller + JSON contract
+    res_dlg_ent = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "tts_backend": "cartesia",
+            "prompt": "Extract all payment details from this phone recording.",
+        },
+        seed=52,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_dlg_ent.verifier_id == "spoken_entities.v1"
+    assert "only the caller's spoken turns" in res_dlg_ent.prompt.lower()
+    assert '"transcript"' in res_dlg_ent.prompt
+    assert '"entities"' in res_dlg_ent.prompt
+
+    # 3. Custom prompt ALREADY mentioning 'caller' is NOT duplicated
+    res_dlg_already = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "entity_extraction": False,
+            "tts_backend": "cartesia",
+            "prompt": "Transcribe only what the caller says verbatim.",
+        },
+        seed=53,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_dlg_already.prompt == "Transcribe only what the caller says verbatim."
+
+    # 4. Single-utterance crosstalk_trap (both default and custom prompt) instructs foreground focus
+    res_ct_default = materialize_utterance(
+        {
+            "domain": "hinglish_support",
+            "hard_content_category": "crosstalk_trap",
+            "tts_backend": "cartesia",
+        },
+        seed=54,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert "foreground" in res_ct_default.prompt.lower()
+    assert "crosstalk" in res_ct_default.prompt.lower()
+
+    res_ct_custom = materialize_utterance(
+        {
+            "domain": "hinglish_support",
+            "hard_content_category": "crosstalk_trap",
+            "entity_extraction": False,
+            "tts_backend": "cartesia",
+            "prompt": "Transcribe this customer call.",
+        },
+        seed=55,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_ct_custom.verifier_id == "asr_error_rate.v1"
+    assert "foreground" in res_ct_custom.prompt.lower()
+    assert "crosstalk" in res_ct_custom.prompt.lower()
+
+
+def test_r2_p2_1_tts_disk_cache_keys_include_volume_and_emotion(tmp_path: Path) -> None:
+    """R2-P2-1: TtsDiskCache & cloud backend synthesize include volume and emotion in cache keys."""
+    from fi.alk.synth.speech.tts_base import TtsDiskCache
+    from fi.alk.synth.speech.tts_cloud import HttpResponse
+
+    cache = TtsDiskCache(tmp_path / "disk_cache")
+    k_base = cache.cache_key("cartesia", "v1", "hi", "hello", model="sonic-3", sample_rate=24000, speed=1.0)
+    k_vol1 = cache.cache_key("cartesia", "v1", "hi", "hello", model="sonic-3", sample_rate=24000, speed=1.0, volume=1.0, emotion="calm")
+    k_vol2 = cache.cache_key("cartesia", "v1", "hi", "hello", model="sonic-3", sample_rate=24000, speed=1.0, volume=1.5, emotion="calm")
+    k_emo2 = cache.cache_key("cartesia", "v1", "hi", "hello", model="sonic-3", sample_rate=24000, speed=1.0, volume=1.0, emotion="confident")
+    assert len({k_base, k_vol1, k_vol2, k_emo2}) == 4
+
+    calls: list[dict[str, Any]] = []
+
+    def _transport(
+        method: str, url: str, headers: dict[str, str], body: bytes, timeout_s: float
+    ) -> HttpResponse:
+        _ = method, url, headers, timeout_s
+        payload = json.loads(body.decode("utf-8"))
+        calls.append(payload)
+        pcm = np.full(2400, 0.1 * len(calls), dtype="<f4")
+        return HttpResponse(status_code=200, body=pcm.tobytes(), headers={"content-type": "application/octet-stream"})
+
+    b_calm = CartesiaTtsBackend(
+        api_key="k", volume=1.0, emotion="calm", cache=cache, http_transport=_transport
+    )
+    b_conf = CartesiaTtsBackend(
+        api_key="k", volume=1.0, emotion="confident", cache=cache, http_transport=_transport
+    )
+    b_loud = CartesiaTtsBackend(
+        api_key="k", volume=1.5, emotion="calm", cache=cache, http_transport=_transport
+    )
+    voice = b_calm.voices("hi", "train")[0]
+    b_calm.synthesize("Namaste", voice, lang="hi", seed=1)
+    b_calm.synthesize("Namaste", voice, lang="hi", seed=1)  # cache hit!
+    b_conf.synthesize("Namaste", voice, lang="hi", seed=1)  # distinct emotion -> miss!
+    b_loud.synthesize("Namaste", voice, lang="hi", seed=1)  # distinct volume -> miss!
+    assert len(calls) == 3
+
+    # Also verify get_or_synthesize passes volume & emotion from backend.cache_params()
+    b_calm_nocache = CartesiaTtsBackend(api_key="k", volume=1.0, emotion="calm", http_transport=_transport)
+    b_conf_nocache = CartesiaTtsBackend(api_key="k", volume=1.0, emotion="confident", http_transport=_transport)
+    _, _, hit1 = cache.get_or_synthesize(b_calm_nocache, "Namaste", voice, lang="hi", seed=1)
+    _, _, hit2 = cache.get_or_synthesize(b_conf_nocache, "Namaste", voice, lang="hi", seed=1)
+    assert hit1 is True
+    assert hit2 is True
+    assert len(calls) == 3
+
+
+def test_r2_p2_2_and_r2_p2_3_indian_number_clause_so_do_and_ungrouped_currency() -> None:
+    """R2-P2-2: Never swallow trailing 'so'/'do' across clauses; R2-P2-3: strip Rs./INR on ungrouped numerals."""
+    from fi.alk.harness.corpora.verdict import normalize_asr_text
+
+    # R2-P2-2: English 'so' (with or without comma) & trailing Hindi verb 'do' are never swallowed
+    assert normalize_indian_numbers_for_asr("It costs five lakh, so we paused") == "It costs 500000, so we paused"
+    assert normalize_asr_text("It costs five lakh, so we paused") == "it costs 500000 so we paused"
+    assert normalize_indian_numbers_for_asr("five lakh so we paused") == "500000 so we paused"
+    assert normalize_indian_numbers_for_asr("mujhe ek lakh do") == "mujhe 100000 do"
+    assert normalize_indian_numbers_for_asr("ek lakh do hazaar") == "102000"
+    assert normalize_indian_numbers_for_asr("do lakh") == "200000"
+    assert normalize_indian_numbers_for_asr("ek lakh do sau") == "100200"
+
+    # R2-P2-3: Ungrouped Rs./INR/₹ numerals normalize identically to Indian-grouped numerals, preserving 'hrs'
+    assert normalize_indian_numbers_for_asr("Rs. 152500") == "152500"
+    assert normalize_indian_numbers_for_asr("INR 152500") == "152500"
+    assert normalize_indian_numbers_for_asr("₹152500") == "152500"
+    assert normalize_indian_numbers_for_asr("Rs. 1,52,500") == "152500"
+    assert normalize_indian_numbers_for_asr("hrs 152500") == "hrs 152500"
+    assert normalize_indian_numbers_for_asr("hrs 1,00,000") == "hrs 100000"
+    assert normalize_asr_text("Rs. 152500") == normalize_asr_text("Rs. 1,52,500")
+    assert normalize_asr_text("INR 152500") == normalize_asr_text("ek lakh baavan hazaar paanch sau")
+
+

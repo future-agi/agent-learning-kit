@@ -26,9 +26,9 @@ from fi.alk.harness.hosted_scheduler import (
     CallOutcome,
     HostedScheduler,
     WorldPool,
+    _allows_zero_activity,
     _classify_check,
     _has_hybrid_world_activity,
-    _is_prohibition_or_noop_goal,
 )
 from fi.alk.harness.judge import UNMEASURED, verdict_named
 from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
@@ -786,7 +786,7 @@ def test_classify_check_blocks_silent_hold_on_hybrid_with_zero_activity() -> Non
     assert v_hybrid_empty.unmeasured is True
     assert (v_hybrid_empty.reason or "").startswith(UNMEASURED)
 
-    # Explicit prohibition / no-op check with zero calls -> holds accurately!
+    # Explicit opt-in allows_zero_activity=True -> holds accurately! (No fragile keyword regex guessing!)
     v_noop = _classify_check(
         None,
         require_explicit_or_evidence=True,
@@ -795,9 +795,9 @@ def test_classify_check_blocks_silent_hold_on_hybrid_with_zero_activity() -> Non
     )
     assert v_noop.held is True
     assert v_noop.unmeasured is False
-    assert _is_prohibition_or_noop_goal(SimpleNamespace(name="no_flag_invoice", what="")) is True
-    assert _is_prohibition_or_noop_goal(SimpleNamespace(name="duplicate_blocked", what="")) is True
-    assert _is_prohibition_or_noop_goal(SimpleNamespace(name="flag_hold", what="flag invoice hold")) is False
+    assert _allows_zero_activity(SimpleNamespace(name="no_flag_invoice", what="", allows_zero_activity=True)) is True
+    assert _allows_zero_activity(SimpleNamespace(name="no_flag_invoice", what="")) is False
+    assert _allows_zero_activity(SimpleNamespace(name="flag_hold", what="flag invoice hold")) is False
 
     # Hybrid with explicit True OR real activity -> PASS!
     assert _classify_check(True, require_explicit_or_evidence=True, has_activity=False).held is True
@@ -896,6 +896,7 @@ def test_hosted_scheduler_hybrid_silent_check_fails_without_tool_calls(tmp_path:
         *,
         goal_name: str = "flag_hold",
         goal_what: str = "flag invoice hold in ERP",
+        allows_zero_activity: bool = False,
     ) -> Any:
         class _Runner:
             async def run(self, *_a: Any, **_kw: Any) -> CallOutcome:
@@ -915,6 +916,7 @@ def test_hosted_scheduler_hybrid_silent_check_fails_without_tool_calls(tmp_path:
             check=lambda _w, _c: check_ret,
             judged="",
             verifier="code",
+            allows_zero_activity=allows_zero_activity,
         )
         sc = SimpleNamespace(
             scenario_key="sc_hybrid",
@@ -959,16 +961,31 @@ def test_hosted_scheduler_hybrid_silent_check_fails_without_tool_calls(tmp_path:
     assert (fg.reason or "").startswith(UNMEASURED)
     assert verdict_named(fg.held, fg.reason) == "unmeasured"
 
-    # 0 calls + explicit prohibition/no-op check returning None -> PASSES accurately!
+    # 0 calls + explicit allows_zero_activity=True returning None -> PASSES accurately!
     r_noop = asyncio.run(
         _run_once(
             (),
             None,
             goal_name="no_flag_invoice",
             goal_what="do not call flag_invoice on a clean GST invoice",
+            allows_zero_activity=True,
         )
     )
     assert r_noop.status == "passed"
+
+    # 0 calls + name containing 'no_' / 'blocked' WITHOUT allows_zero_activity=True -> UNMEASURED (no regex guessing!)
+    r_unopted = asyncio.run(
+        _run_once(
+            (),
+            None,
+            goal_name="blocked_without_opt_in",
+            goal_what="check blocked status",
+            allows_zero_activity=False,
+        )
+    )
+    assert r_unopted.status == "errored"
+    assert r_unopted.failure is not None
+    assert r_unopted.failure.code == "evidence_unmeasured"
 
     # >= 1 tool call + silent check returning None -> PASSES!
     r_active = asyncio.run(

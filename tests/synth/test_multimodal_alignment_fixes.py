@@ -482,3 +482,29 @@ def test_p2_7_panels_guard_and_p2_10_modal_occlusion_html_escape(
     assert "&lt;script&gt;evil()&lt;/script&gt;" in mutated_html
     assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in mutated_html
 
+
+def test_r2_p1_2_ui_target_label_deduplicates_nav_items_and_filter_chips(
+    live_chromium: str,
+) -> None:
+    """R2-P1-2: target_label colliding with a nav_item ('Dashboards') or filter_chip ('Alerting') renders uniquely."""
+    for target_lbl in ("Dashboards", "Alerting"):
+        res = materialize_visual(
+            {
+                "domain": "ui",
+                "skin": "metrics",
+                "task_type": "grounding",
+                "target_label": target_lbl,
+            },
+            seed=412,
+            split="test",
+        )
+        assert res.quality["passed"] is True
+        clickable = res.ground_truth["grounding_targets"]
+        hits = [
+            c
+            for c in clickable
+            if str(c.get("label") or "").strip().casefold() == target_lbl.casefold()
+        ]
+        assert len(hits) == 1, f"target_label={target_lbl!r} collided with nav/chip controls: {hits}"
+
+

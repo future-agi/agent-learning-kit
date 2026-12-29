@@ -2282,15 +2282,15 @@ def _apply_field_overrides(
             if m_cell or m_rtot:
                 if table_rows_copy is None:
                     table_rows_copy = [
-                        {**r, "values_str": list(r.get("values_str") or ())}
+                        {**r, "value_strs": list(r.get("value_strs") or ())}
                         for r in (out.get("rows") or ())
                     ]
                 r_idx = int((m_cell or m_rtot).group(1))
                 if 0 <= r_idx < len(table_rows_copy):
                     if m_cell:
                         c_idx = int(m_cell.group(2))
-                        if 0 <= c_idx < len(table_rows_copy[r_idx]["values_str"]):
-                            table_rows_copy[r_idx]["values_str"][c_idx] = _format_override_currency(
+                        if 0 <= c_idx < len(table_rows_copy[r_idx]["value_strs"]):
+                            table_rows_copy[r_idx]["value_strs"][c_idx] = _format_override_currency(
                                 raw_val, symbol
                             )
                     else:
@@ -2300,10 +2300,10 @@ def _apply_field_overrides(
                 continue
             if m_ctot:
                 c_idx = int(m_ctot.group(1))
-                col_tot_strs = list(out.get("col_totals_str") or ())
+                col_tot_strs = list(out.get("col_total_strs") or ())
                 if 0 <= c_idx < len(col_tot_strs):
                     col_tot_strs[c_idx] = _format_override_currency(raw_val, symbol)
-                    out["col_totals_str"] = col_tot_strs
+                    out["col_total_strs"] = col_tot_strs
                 continue
             if key in ("report_id", "report_date"):
                 out[key] = str(raw_val)

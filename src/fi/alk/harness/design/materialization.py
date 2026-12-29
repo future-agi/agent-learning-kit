@@ -18,6 +18,7 @@ Connects the standard design pipeline (`Design -> Scenario -> Seal -> Run`) to
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib
 import inspect
 import json
@@ -195,6 +196,7 @@ _FORBIDDEN_PUBLIC_GT_KEYS: frozenset[str] = frozenset(
         "word_family",
         "rhyming_family",
         "bug_class",
+        "_gt_nonce",
     }
 ) | _FORBIDDEN_PUBLIC_ORACLE_KEYS
 
@@ -230,6 +232,9 @@ _FORBIDDEN_TEST_ANSWER_KEYS: frozenset[str] = frozenset(
         "word_family",
         "rhyming_family",
         "bug_class",
+        "greedy_failure_rate",
+        "greedy_hard_mode_failure_rate",
+        "_gt_nonce",
     }
 )
 
@@ -881,17 +886,23 @@ def _discover_existing_tool_specs(
     workspace: Path,
     world_bindings: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return normalized, `ToolDefinition`-valid tool definitions from workspace or bindings."""
+    """Return normalized, `ToolDefinition`-valid tool definitions from workspace or bindings.
+
+    R2-P1-4: Only catch `(OSError, json.JSONDecodeError)` around file I/O and JSON parsing;
+    run `_normalize_and_validate_tool_specs` outside the `try` so Pydantic `ValidationError`
+    fails loudly instead of silently returning `[]`.
+    """
     tools_path = workspace / TOOLS
     if tools_path.is_file():
+        raw_disk: Any = None
         try:
-            raw = json.loads(tools_path.read_text(encoding="utf-8"))
-            if isinstance(raw, list) and raw:
-                items = [dict(item) for item in raw if isinstance(item, Mapping)]
-                if items:
-                    return _normalize_and_validate_tool_specs(items)
-        except (OSError, ValueError):
-            pass
+            raw_disk = json.loads(tools_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw_disk = None
+        if isinstance(raw_disk, list) and raw_disk:
+            items = [dict(item) for item in raw_disk if isinstance(item, Mapping)]
+            if items:
+                return _normalize_and_validate_tool_specs(items)
 
     for wb_source in (world_bindings, _load_materialization_config(workspace).get("world_bindings")):
         if isinstance(wb_source, Mapping):
@@ -905,16 +916,17 @@ def _discover_existing_tool_specs(
     for meta_file, field_name in (("manifest.json", "tool_specs"), ("contract.json", "tools")):
         p = workspace / meta_file
         if p.is_file():
+            raw_meta: Any = None
             try:
                 raw_meta = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(raw_meta, Mapping):
-                    raw_tools = raw_meta.get(field_name)
-                    if isinstance(raw_tools, list) and raw_tools:
-                        items = [dict(t) for t in raw_tools if isinstance(t, Mapping)]
-                        if items:
-                            return _normalize_and_validate_tool_specs(items)
-            except (OSError, ValueError):
-                pass
+            except (OSError, json.JSONDecodeError):
+                raw_meta = None
+            if isinstance(raw_meta, Mapping):
+                raw_tools = raw_meta.get(field_name)
+                if isinstance(raw_tools, list) and raw_tools:
+                    items = [dict(t) for t in raw_tools if isinstance(t, Mapping)]
+                    if items:
+                        return _normalize_and_validate_tool_specs(items)
     return []
 
 
@@ -1062,6 +1074,7 @@ def _parse_and_upsert_sub_goals(
                 ),
                 verifier=verifier_id or ("code" if is_python_check_fn else "llm"),
                 comparison="" if is_python_check_fn else raw_check,
+                allows_zero_activity=bool(raw.get("allows_zero_activity", False)),
             )
             if sg_name in existing_by_name:
                 catalogue.sub_goals[existing_by_name[sg_name]] = sg
@@ -2870,17 +2883,19 @@ def _is_exempt_system_default_prompt(normalized_prompt: str) -> bool:
     return False
 
 
+_WORDLE_SUFFIX_TOK = r"(?:['\"`](?:[-_*?]?[A-Za-z]{2,4})['\"`]|[-_*?][A-Za-z]{2,4}\b|[A-Z]{2,4}\b)"
 _WORDLE_FAMILY_HINT_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:[_*?]([A-Za-z]{2,5})|-([A-Z]{2,5}))\b"
+    r"(?<![A-Za-z0-9_])_([A-Za-z]{2,4})\b"
+    r"|(?<![A-Za-z0-9\-])-([A-Z]{2,4})\b"
+    r"|(?<![A-Za-z0-9*?])[*?]([A-Z]{2,4})\b(?!\*)"
 )
 _WORDLE_SUFFIX_PHRASE_RE = re.compile(
-    r"(?:\b(?:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern|set|group)\s+(?:of\s+)?['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
-    r"|['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?\s+(?:suffix|family|cluster|rhyme|rhyming\s+(?:family|trap|cluster|pattern))"
-    r"|ends?\s+(?:in|with)\s+['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
-    r"|ending\s+(?:in|with)\s+['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
-    r"|rhym(?:e|es|ing)\s+with\s+['\"`]?([A-Za-z]{3,6})['\"`]?"
-    r"|suffix\s+(?:of\s+|is\s+|[:=]\s*)['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?)\b)",
-    re.IGNORECASE,
+    rf"(?:\b(?i:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern|set|group)\s+(?:of\s+)?){_WORDLE_SUFFIX_TOK}"
+    rf"|(?<![A-Za-z0-9]){_WORDLE_SUFFIX_TOK}(?i:\s+(?:suffix|family|cluster|rhyme|rhyming\s+(?:family|trap|cluster|pattern)))\b"
+    rf"|\b(?i:ends?\s+(?:in|with)\s+){_WORDLE_SUFFIX_TOK}"
+    rf"|\b(?i:ending\s+(?:in|with)\s+){_WORDLE_SUFFIX_TOK}"
+    rf"|\b(?i:suffix\s+(?:of\s+|is\s+|[:=]\s*)){_WORDLE_SUFFIX_TOK}"
+    rf"|\b(?i:rhym(?:e|es|ing)\s+with\s+)['\"`]?[A-Za-z]{{5}}['\"`]?\b)"
 )
 
 
@@ -3407,6 +3422,16 @@ def _write_single_materialized_scenario(
                 f"hybrid fact consistency failed for scenario {key!r}: "
                 + "; ".join(consistency["mismatches"])
             )
+
+    # R2-P0-1: Inject a 128-bit cryptographic nonce keyed by the private workspace seal secret
+    # into private `ground_truth` before hashing so low-entropy spaces (e.g. 5-letter Wordle words)
+    # can NEVER be offline dictionary brute-forced from public `scenario.json["ground_truth_digest"]`.
+    if "_gt_nonce" not in ground_truth:
+        ground_truth["_gt_nonce"] = hmac.new(
+            _workspace_seal_secret(workspace),
+            f"gt_nonce:{key}:{split}:{seed}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:32]
 
     gt_bytes = _canonical_json_bytes(ground_truth)
     ground_truth_digest = sha256_prefixed(gt_bytes)
@@ -4221,11 +4246,17 @@ def _parse_scenario_request(
         if dtype == "document":
             from .alignment_gate import is_forbidden_document_decision_key  # noqa: PLC0415
 
+            doc_family = str(
+                spec_mut.get("family")
+                or spec_mut.get("template_family")
+                or spec_mut.get("document_type")
+                or ""
+            ).strip().lower()
             existing_ov = (
                 {
                     k: v
                     for k, v in spec_mut["field_overrides"].items()
-                    if not is_forbidden_document_decision_key(str(k))
+                    if not is_forbidden_document_decision_key(str(k), template_family=doc_family)
                 }
                 if isinstance(spec_mut.get("field_overrides"), Mapping)
                 else {}
@@ -4235,7 +4266,7 @@ def _parse_scenario_request(
             doc_only_facts = {
                 k: v
                 for k, v in scenario_facts.items()
-                if not is_forbidden_document_decision_key(str(k))
+                if not is_forbidden_document_decision_key(str(k), template_family=doc_family)
             }
             if doc_only_facts or existing_ov:
                 spec_mut["field_overrides"] = {**doc_only_facts, **existing_ov}

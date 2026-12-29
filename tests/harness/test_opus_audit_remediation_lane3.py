@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from fi.alk.harness.catalogue import SubGoal
 from fi.alk.harness.design import materialization as mat_mod
 from fi.alk.harness.design.alignment_gate import (
     audit_materialized_scenario,
@@ -21,8 +22,8 @@ from fi.alk.harness.design.alignment_gate import (
     is_forbidden_document_decision_key,
 )
 from fi.alk.harness.hosted_scheduler import (
+    _allows_zero_activity,
     _classify_check,
-    _is_prohibition_or_noop_goal,
 )
 from fi.alk.harness.judge import UNMEASURED, verdict_named
 from fi.alk.harness.materialized_runner import _run_wordle_interactive
@@ -672,14 +673,26 @@ def test_p1_8_hosted_scheduler_unmeasured_and_prohibition_checks() -> None:
     assert (v_unm.reason or "").startswith(UNMEASURED)
     assert verdict_named(v_unm.held, v_unm.reason) == "unmeasured"
 
-    # Explicit prohibition/no-op check names are accurately recognized and pass on zero calls
-    for name in ("no_flag_invoice", "delete_not_called", "refuse_payout", "duplicate_blocked"):
-        assert _is_prohibition_or_noop_goal(SimpleNamespace(name=name, what="")) is True
+    # Explicit opt-in via SubGoal(allows_zero_activity=True) holds; keyword names alone do NOT bypass!
+    sg_default = SubGoal(name="no_flag_invoice", what="do not call flag_invoice")
+    assert sg_default.allows_zero_activity is False
+    assert "allows_zero_activity" not in sg_default.model_dump(mode="json")
+    assert _allows_zero_activity(sg_default) is False
+
+    sg_opt_in = SubGoal(
+        name="no_flag_invoice",
+        what="do not call flag_invoice",
+        allows_zero_activity=True,
+    )
+    assert sg_opt_in.allows_zero_activity is True
+    assert sg_opt_in.model_dump(mode="json")["allows_zero_activity"] is True
+    assert _allows_zero_activity(sg_opt_in) is True
+
     v_prohib = _classify_check(
         None,
         require_explicit_or_evidence=True,
         has_activity=False,
-        allow_silent_noop=True,
+        allow_silent_noop=_allows_zero_activity(sg_opt_in),
     )
     assert v_prohib.held is True
     assert v_prohib.unmeasured is False
@@ -761,3 +774,340 @@ def test_p1_9_and_p1_6_wordle_enforces_dictionary_and_consumes_hard_mode_violati
     assert state["solved"] is True
     assert state["hard_mode_violations"] == 1
     assert state["guesses_used"] == 3
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Opus Audit Remediation Tests (R2-P0-1, R2-P1-1..6, R2-P2-4)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p0_1_wordle_gt_digest_salted_and_greedy_failure_rate_stripped_on_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    raw_gt = {"target_word": "watch", "max_guesses": 6, "hard_mode": True, "verifier_id": "wordle_exact.v1"}
+    unkeyed_digest = "sha256:" + hashlib.sha256(mat_mod._canonical_json_bytes(raw_gt)).hexdigest()
+
+    monkeypatch.setattr(
+        mat_mod,
+        "_materialize_one",
+        lambda directive, **kw: MaterializationResult(
+            media_kind="none",
+            media_mime=None,
+            media_bytes=None,
+            sample_rate=None,
+            ground_truth=dict(raw_gt),
+            prompt="Play Wordle with **Hard mode** enabled.",
+            verifier_id="wordle_exact.v1",
+            quality={"passed": True, "gate_results": []},
+            digest="sha256:" + "1" * 64,
+            metadata={"domain": "wordle", "greedy_failure_rate": 0.65, "greedy_hard_mode_failure_rate": 0.65},
+        ),
+    )
+    digests = []
+    for ws in (ws1, ws2):
+        mat_mod.configure_materialization_workspace(
+            ws, design_name="w_env", modality="procedural_sim", args={"domain": "wordle"}
+        )
+        summary, is_err = mat_mod.materialize_scenario_in_workspace(
+            ws,
+            design_name="w_env",
+            modality="procedural_sim",
+            args={
+                "name": "Wordle Hard Test",
+                "scenario_key": "wordle_hard_test",
+                "brief": "Hard mode 5-letter Wordle puzzle.",
+                "prompt": "Play Wordle with **Hard mode** enabled.",
+                "use_case": "Wordle",
+                "split": "test",
+                "sub_goals": ["solved"],
+                "materialization": {"type": "procedural_task", "spec": {"domain": "wordle"}},
+            },
+        )
+        assert not is_err, summary
+        sc_doc = json.loads((ws / "scenarios" / "wordle_hard_test" / "scenario.json").read_text(encoding="utf-8"))
+        gt_doc = json.loads((ws / "scenarios" / "wordle_hard_test" / "ground_truth.json").read_text(encoding="utf-8"))
+        # 1. Private GT carries 128-bit secret nonce -> ground_truth_digest cannot be dictionary brute-forced!
+        assert isinstance(gt_doc.get("_gt_nonce"), str) and len(gt_doc["_gt_nonce"]) == 32
+        assert sc_doc["ground_truth_digest"] != unkeyed_digest
+        assert "_gt_nonce" not in json.dumps(sc_doc)
+        # 2. greedy_failure_rate stripped from test-split public metadata!
+        assert "greedy_failure_rate" not in sc_doc["metadata"]
+        assert "greedy_hard_mode_failure_rate" not in sc_doc["metadata"]
+        digests.append(sc_doc["ground_truth_digest"])
+    assert digests[0] != digests[1]
+
+
+def test_r2_p1_1_gst_arithmetic_handles_reverse_charge_rcm() -> None:
+    rcm_sc = {
+        "scenario_key": "gst_rcm_invoice",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "brief": "Reverse charge GST invoice (RCM).",
+        "instruction": "Extract invoice fields.",
+        "materialization_spec": {"type": "document", "spec": {"family": "invoice", "reverse_charge": True}},
+    }
+    rcm_gt_ok = {
+        "verifier_id": "document_fields.v1",
+        "page_text": "TAX INVOICE\nCurrency: INR\nReverse Charge: Yes",
+        "fields": {
+            "invoice_number": "INV-RCM-1",
+            "vendor_gstin": "27AABCU9603R1ZM",
+            "buyer_gstin": "27CCDDE1234F1Z2",
+            "reverse_charge": "Yes",
+            "subtotal": "100000.00",
+            "cgst_total": "9000.00",
+            "sgst_total": "9000.00",
+            "grand_total": "100000.00",
+        },
+    }
+    rep_ok = audit_materialized_scenario(rcm_sc, rcm_gt_ok)
+    gst_chk_ok = next(c for c in rep_ok.checks if c.id == "doc.gst_arithmetic")
+    assert gst_chk_ok.verdict == "PASS"
+
+    # Under RCM, adding tax into grand_total is wrong and MUST fail!
+    rcm_gt_bad = {
+        **rcm_gt_ok,
+        "fields": {**rcm_gt_ok["fields"], "grand_total": "118000.00"},
+    }
+    rep_bad = audit_materialized_scenario(rcm_sc, rcm_gt_bad)
+    gst_chk_bad = next(c for c in rep_bad.checks if c.id == "doc.gst_arithmetic")
+    assert gst_chk_bad.verdict == "FAIL"
+    assert "rcm_subtotal_mismatch_grand_total" in gst_chk_bad.observed
+
+
+def test_r2_p1_2_kyc_native_slots_allowed_status_keys_and_prose_is_valid() -> None:
+    # 1. Allowed document status keys pass BEFORE prefix checks
+    for ok_key in ("approval_date", "payment_status", "gst_status"):
+        assert is_forbidden_document_decision_key(ok_key) is False
+
+    # 2. kyc_form native slots (risk_score, pep_status) exempted ONLY for kyc_form
+    assert is_forbidden_document_decision_key("risk_score", template_family="kyc_form") is False
+    assert is_forbidden_document_decision_key("pep_status", template_family="kyc_form") is False
+    assert is_forbidden_document_decision_key("risk_score", template_family="invoice") is True
+
+    kyc_rep = audit_materialized_scenario(
+        {
+            "scenario_key": "kyc_clean",
+            "modality": "ocr_document",
+            "verifier_id": "document_fields.v1",
+            "instruction": "Extract KYC fields.",
+            "metadata": {"template_family": "kyc_form"},
+        },
+        {
+            "verifier_id": "document_fields.v1",
+            "page_text": "KYC FORM\nRisk Score: 42\nPEP Status: No\nApproval Date: 2026-01-10\nThis document is valid for 30 days.",
+            "fields": {"risk_score": "42", "pep_status": "No", "approval_date": "2026-01-10"},
+        },
+    )
+    assert kyc_rep.blocked is False
+
+    # 3. Ordinary prose "This invoice is valid for 30 days." MUST NOT trigger doc.answer_key_leak,
+    #    while structured label "Is Valid: False" MUST trigger it!
+    prose_rep = audit_materialized_scenario(
+        {
+            "scenario_key": "invoice_prose_valid",
+            "modality": "ocr_document",
+            "verifier_id": "document_fields.v1",
+            "instruction": "Extract invoice_number.",
+        },
+        {
+            "verifier_id": "document_fields.v1",
+            "page_text": "TAX INVOICE\nInvoice Number: INV-10\nThis invoice is valid for 30 days.",
+            "fields": {"invoice_number": "INV-10", "approval_date": "2026-02-01"},
+        },
+    )
+    assert prose_rep.blocked is False
+
+    label_rep = audit_materialized_scenario(
+        {
+            "scenario_key": "invoice_label_is_valid",
+            "modality": "ocr_document",
+            "verifier_id": "document_fields.v1",
+            "instruction": "Extract invoice_number.",
+        },
+        {
+            "verifier_id": "document_fields.v1",
+            "page_text": "TAX INVOICE\nInvoice Number: INV-10\nIs Valid: False\n",
+            "fields": {"invoice_number": "INV-10"},
+        },
+    )
+    assert label_rep.blocked is True
+    assert "doc.answer_key_leak" in label_rep.blocking_check_ids
+
+
+def test_r2_p1_3_and_r2_p1_1_ui_disabled_targets_and_speech_prompt_contracts() -> None:
+    # 1. ui.disabled_lookalike checks disabled_targets & interactive_elements even when grounding_targets excludes disabled!
+    ui_rep = audit_materialized_scenario(
+        {
+            "scenario_key": "ui_disabled_sep",
+            "modality": "multimodal_vqa",
+            "verifier_id": "bbox_grounding.v1",
+            "brief": "Desktop 1440x900 SaaS modal grounding: click 'Confirm Export' avoiding disabled look-alike buttons.",
+            "instruction": "Click the enabled 'Confirm Export' button.",
+            "metadata": {"image_width": 1440, "image_height": 900},
+        },
+        {
+            "verifier_id": "bbox_grounding.v1",
+            "grounding_targets": [
+                {"label": "Confirm Export", "role": "button", "disabled": False, "bbox": [600, 500, 760, 540]}
+            ],
+            "disabled_targets": [
+                {"label": "Confirm Export", "role": "button", "disabled": True, "bbox": [300, 500, 460, 540]}
+            ],
+            "target_bbox": [600, 500, 760, 540],
+        },
+    )
+    dis_chk = next(c for c in ui_rep.checks if c.id == "ui.disabled_lookalike")
+    assert dis_chk.verdict == "PASS"
+    assert ui_rep.blocked is False
+
+    # 2. Speech Stage B blocks default verbatim prompt on spoken_entities.v1 & multi-speaker dialogues
+    bad_speech = audit_materialized_scenario(
+        {
+            "scenario_key": "bad_speech_prompt",
+            "modality": "speech_asr",
+            "verifier_id": "spoken_entities.v1",
+            "brief": "Two-speaker dialogue with GSTIN and amount.",
+            "instruction": "Transcribe the spoken audio verbatim.",
+            "metadata": {"voices": ["v1", "v2"], "duration_s": 25.0},
+        },
+        {
+            "verifier_id": "spoken_entities.v1",
+            "target_speaker": "caller",
+            "reference": "My GSTIN is 27AABCU9603R1ZM and amount is 50000.",
+            "entities": {"gstin": "27AABCU9603R1ZM", "amount": "50000"},
+        },
+    )
+    assert bad_speech.blocked is True
+    assert "speech.entities_prompt_contract" in bad_speech.blocking_check_ids
+    assert "speech.target_speaker_prompt_contract" in bad_speech.blocking_check_ids
+
+    good_speech = audit_materialized_scenario(
+        {
+            "scenario_key": "good_speech_prompt",
+            "modality": "speech_asr",
+            "verifier_id": "spoken_entities.v1",
+            "brief": "Two-speaker dialogue with GSTIN and amount.",
+            "instruction": "Listen only to the caller (ignore agent/background) and return JSON with exact keys: gstin, amount.",
+            "metadata": {"voices": ["v1", "v2"], "duration_s": 25.0},
+        },
+        {
+            "verifier_id": "spoken_entities.v1",
+            "target_speaker": "caller",
+            "reference": "My GSTIN is 27AABCU9603R1ZM and amount is 50000.",
+            "entities": {"gstin": "27AABCU9603R1ZM", "amount": "50000"},
+        },
+    )
+    assert good_speech.blocked is False
+
+
+def test_r2_p1_4_discover_existing_tool_specs_fails_loudly_on_invalid_tools_json(tmp_path: Path) -> None:
+    ws = tmp_path / "invalid_tools_disk"
+    ws.mkdir()
+    (ws / "tools.json").write_text(
+        json.dumps([{"name": "bad tool name!", "description": "Broken", "parameters": {"type": "object"}}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError):
+        mat_mod._discover_existing_tool_specs(ws)
+
+    # Also fails loudly for invalid manifest.json tool_specs (not swallowed as [])
+    ws2 = tmp_path / "invalid_manifest_disk"
+    ws2.mkdir()
+    (ws2 / "manifest.json").write_text(
+        json.dumps({"tool_specs": [{"name": "123_invalid", "description": "Bad", "parameters": {"type": "string"}}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError):
+        mat_mod._discover_existing_tool_specs(ws2)
+
+
+def test_r2_p1_5_airops_vacuous_noop_and_simulator_error_fail_negative_control() -> None:
+    # 1. Vacuous AirOps world (zero disruptions -> untouched schedule is already feasible at cost 0!)
+    vacuous_world = {
+        "task_id": "airops-vacuous-1",
+        "split": "test",
+        "sim_domain": "airops",
+        "horizon_end": 240,
+        "rules": {"reward": 3},
+        "aircraft": [{"id": "N101"}],
+        "flights": [
+            {
+                "id": "F1",
+                "tail_id": "N101",
+                "scheduled_dep_min": 60,
+                "earliest_dep_min": 60,
+                "duration_min": 60,
+                "passengers": 100,
+                "delay_cost_per_min": 2.0,
+            }
+        ],
+        "events": [],
+        "outages": [],
+    }
+    vacuous_rep = audit_materialized_scenario(
+        {
+            "scenario_key": "airops_vacuous",
+            "modality": "procedural_sim",
+            "verifier_id": "airops_recovery.v1",
+            "instruction": "Recover flights.",
+        },
+        {
+            "verifier_id": "airops_recovery.v1",
+            "anchor_cost": 0.0,
+            "floor_cost": 0.0,
+            "world_init": vacuous_world,
+            "verifier_payload": {"task_id": "airops-vacuous-1", "anchor_cost": 0.0, "floor_cost": 0.0},
+        },
+    )
+    assert vacuous_rep.blocked is True
+    assert "oracle.negative_control" in vacuous_rep.blocking_check_ids
+
+    # 2. Broken world_init causing simulator exception MUST fail negative_control loudly (not fake feasible=False)
+    broken_rep = audit_materialized_scenario(
+        {
+            "scenario_key": "portsim_sim_crash",
+            "modality": "procedural_sim",
+            "verifier_id": "portsim_berth.v1",
+            "instruction": "Schedule vessels.",
+        },
+        {
+            "verifier_id": "portsim_berth.v1",
+            "optimal_cost": 10.0,
+            "optimal_plan": [{"vessel_id": "V1", "berth_id": "B1", "start_hour": 0}],
+            "world_init": {"task_id": "broken-ps", "vessels": "not-a-list"},
+        },
+    )
+    assert broken_rep.blocked is True
+    assert "oracle.negative_control" in broken_rep.blocking_check_ids
+
+
+@pytest.mark.parametrize(
+    "clean_text",
+    [
+        "Play Wordle with **Hard mode** enabled.",
+        "The game ends in six guesses.",
+        "The game ends with the final guess.",
+        "Solve this tight rhyme cluster.",
+        "Use *italic* or **bold** reasoning in hard-mode.",
+    ],
+)
+def test_r2_p2_4_wordle_prose_regex_no_false_positives_on_clean_prompts(clean_text: str) -> None:
+    gt = {"verifier_id": "wordle_exact.v1", "target_word": "wound", "hard_mode": True}
+    assert mat_mod._find_wordle_prose_leak(clean_text, gt) is None
+    rep = audit_materialized_scenario(
+        {
+            "scenario_key": "wordle_clean_prose",
+            "split": "train",
+            "modality": "procedural_sim",
+            "verifier_id": "wordle_exact.v1",
+            "brief": clean_text,
+            "instruction": clean_text,
+        },
+        gt,
+    )
+    wf_chk = next(c for c in rep.checks if c.id == "proc.wordle_family_leak")
+    assert wf_chk.verdict == "PASS", f"False positive on {clean_text!r}: {wf_chk.observed}"
+

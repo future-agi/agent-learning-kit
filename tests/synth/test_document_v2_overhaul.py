@@ -1387,3 +1387,22 @@ def test_part2_p2_direct_degrade_and_critic_resolve_photo_profile_aliases() -> N
     for alias in ("desk_photo", "glare", "curl"):
         reasons = critic.critique_document(white_img, {"fields": {}}, profile=alias)
         assert any("photo_realism_" in r for r in reasons), f"alias={alias} missed photo realism: {reasons}"
+
+
+def test_r2_p1_3_table_cell_and_column_total_overrides_render_in_html() -> None:
+    """R2-P1-3: table r<i>_c<j> and col_<j>_total field overrides update value_strs / col_total_strs in rendered HTML."""
+    tmpl = templates.build_document_template(
+        family="table",
+        language="en",
+        split="train",
+        seed=73,
+        field_overrides={
+            "r0_c0": "$1,234.56",
+            "col_0_total": "$9,876.54",
+        },
+    )
+    assert 'data-gt="r0_c0" data-gt-role="field" data-gt-type="currency">$1,234.56</td>' in tmpl.html
+    assert 'data-gt="col_0_total" data-gt-role="field" data-gt-type="currency">$9,876.54</td>' in tmpl.html
+    assert tmpl.data["rows"][0]["value_strs"][0] == "$1,234.56"
+    assert tmpl.data["col_total_strs"][0] == "$9,876.54"
+

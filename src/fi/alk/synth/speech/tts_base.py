@@ -104,18 +104,28 @@ class TtsDiskCache:
         model: str = "",
         sample_rate: int | None = None,
         speed: float | None = None,
+        volume: float | None = None,
+        emotion: str | None = None,
     ) -> str:
-        payload = canonical_json_bytes(
-            {
-                "provider": str(provider).strip().lower(),
-                "voice": str(voice).strip(),
-                "lang": str(lang).strip().lower(),
-                "text": str(text),
-                "model": str(model or "").strip(),
-                "sample_rate": int(sample_rate) if sample_rate is not None else None,
-                "speed": round(float(speed), 6) if speed is not None else None,
-            }
+        key_obj: dict[str, Any] = {
+            "provider": str(provider).strip().lower(),
+            "voice": str(voice).strip(),
+            "lang": str(lang).strip().lower(),
+            "text": str(text),
+            "model": str(model or "").strip(),
+            "sample_rate": int(sample_rate) if sample_rate is not None else None,
+            "speed": round(float(speed), 6) if speed is not None else None,
+        }
+        if volume is not None:
+            key_obj["volume"] = round(float(volume), 6)
+        cleaned_emotion = (
+            str(emotion).strip().lower()
+            if emotion is not None and str(emotion).strip()
+            else None
         )
+        if cleaned_emotion is not None:
+            key_obj["emotion"] = cleaned_emotion
+        payload = canonical_json_bytes(key_obj)
         return hashlib.sha256(payload).hexdigest()
 
     def path_for(
@@ -128,6 +138,8 @@ class TtsDiskCache:
         model: str = "",
         sample_rate: int | None = None,
         speed: float | None = None,
+        volume: float | None = None,
+        emotion: str | None = None,
     ) -> Path:
         key = self.cache_key(
             provider,
@@ -137,6 +149,8 @@ class TtsDiskCache:
             model=model,
             sample_rate=sample_rate,
             speed=speed,
+            volume=volume,
+            emotion=emotion,
         )
         safe_provider = "".join(c if c.isalnum() or c in "-_" else "_" for c in provider.lower())
         return self.root / safe_provider / key[:2] / f"{key}.wav"
@@ -151,6 +165,8 @@ class TtsDiskCache:
         model: str = "",
         sample_rate: int | None = None,
         speed: float | None = None,
+        volume: float | None = None,
+        emotion: str | None = None,
     ) -> tuple[np.ndarray, int] | None:
         path = self.path_for(
             provider,
@@ -160,6 +176,8 @@ class TtsDiskCache:
             model=model,
             sample_rate=sample_rate,
             speed=speed,
+            volume=volume,
+            emotion=emotion,
         )
         if not path.is_file():
             return None
@@ -178,6 +196,8 @@ class TtsDiskCache:
         model: str = "",
         cache_sample_rate: Any = _UNSET,
         speed: float | None = None,
+        volume: float | None = None,
+        emotion: str | None = None,
     ) -> Path:
         if cache_sample_rate is _UNSET:
             key_sr: int | None = int(sample_rate)
@@ -193,6 +213,8 @@ class TtsDiskCache:
             model=model,
             sample_rate=key_sr,
             speed=speed,
+            volume=volume,
+            emotion=emotion,
         )
         path.parent.mkdir(parents=True, exist_ok=True)
         wav_bytes = encode_pcm16_wav(np.asarray(pcm, dtype=np.float32), int(sample_rate))
@@ -221,12 +243,18 @@ class TtsDiskCache:
         model: str | None = None,
         sample_rate: int | None = None,
         speed: float | None = None,
+        volume: float | None = None,
+        emotion: str | None = None,
     ) -> tuple[np.ndarray, int, bool]:
         """Return ``(pcm_f32, sample_rate, cache_hit)``."""
         params = backend.cache_params()
         eff_model = params["model"] if model is None else str(model).strip()
         eff_sr = params["sample_rate"] if sample_rate is None else int(sample_rate)
         eff_speed = params["speed"] if speed is None else round(float(speed), 6)
+        eff_volume = params.get("volume") if volume is None else round(float(volume), 6)
+        eff_emotion = params.get("emotion") if emotion is None else (
+            str(emotion).strip().lower() if str(emotion).strip() else None
+        )
 
         cached = self.get(
             backend.name,
@@ -236,6 +264,8 @@ class TtsDiskCache:
             model=eff_model,
             sample_rate=eff_sr,
             speed=eff_speed,
+            volume=eff_volume,
+            emotion=eff_emotion,
         )
         if cached is not None:
             return cached[0], cached[1], True
@@ -250,6 +280,8 @@ class TtsDiskCache:
             model=eff_model,
             cache_sample_rate=eff_sr,
             speed=eff_speed,
+            volume=eff_volume,
+            emotion=eff_emotion,
         )
         # Re-read quantized PCM16 representation so first run and cached reseal are byte-identical!
         roundtripped = self.get(
@@ -260,6 +292,8 @@ class TtsDiskCache:
             model=eff_model,
             sample_rate=eff_sr,
             speed=eff_speed,
+            volume=eff_volume,
+            emotion=eff_emotion,
         )
         if roundtripped is not None:
             return roundtripped[0], roundtripped[1], False

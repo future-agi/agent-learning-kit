@@ -307,6 +307,8 @@ class _CompiledSubGoal:
     compares: str = ""
     # Whose result: the task, or `worker:<id>`, whose check is given only that worker's calls.
     subject: str = "task"
+    # Explicit opt-in for hybrid prohibition/no-op checks that may hold silently with zero activity.
+    allows_zero_activity: bool = False
 
     @property
     def worker(self) -> str:
@@ -558,6 +560,7 @@ def _load_catalogue_claims(bundle_dir: Path) -> dict[str, dict[str, str]]:
             "subject": goal.subject,
             "overlay": goal.overlay,
             "conversation_only": "yes" if goal.conversation_only() else "",
+            "allows_zero_activity": "yes" if goal.allows_zero_activity else "",
         }
     return claims
 
@@ -796,6 +799,8 @@ def _with_claims(
             compares=claims[goal.name].get("contract", "") or goal.compares,
             actor=claims[goal.name].get("actor", "") or goal.actor,
             subject=claims[goal.name].get("subject") or goal.subject,
+            allows_zero_activity=bool(claims[goal.name].get("allows_zero_activity"))
+            or goal.allows_zero_activity,
         )
         if goal.name in claims
         else goal

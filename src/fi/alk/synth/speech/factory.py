@@ -77,6 +77,44 @@ def _default_dialogue_asr_prompt(target_speaker: str) -> str:
     return f"Transcribe only the {speaker_label}'s spoken turns verbatim."
 
 
+def _ensure_target_speaker_scope(
+    prompt: str,
+    target_speaker: str,
+    *,
+    include_entities: bool = False,
+) -> str:
+    """Ensure a custom multi-speaker dialogue prompt names ``target_speaker`` so agent turns are excluded."""
+    base = str(prompt or "").strip()
+    speaker_label = str(target_speaker or "caller").strip() or "caller"
+    if not base:
+        return base
+    if re.search(rf"(?<![A-Za-z0-9_]){re.escape(speaker_label)}(?![A-Za-z0-9_])", base, re.IGNORECASE):
+        return base
+    suffix = (
+        f"Transcribe and extract entities from only the {speaker_label}'s spoken turns, ignoring other speakers."
+        if include_entities
+        else f"Transcribe only the {speaker_label}'s spoken turns verbatim, ignoring other speakers."
+    )
+    sep = " " if base.endswith((".", "!", "?", ":")) else ". "
+    return f"{base}{sep}{suffix}"
+
+
+def _ensure_crosstalk_focus_prompt(prompt: str) -> str:
+    """Ensure a single-utterance crosstalk-trap prompt instructs focusing on the foreground speaker."""
+    base = str(prompt or "").strip()
+    if not base:
+        base = DEFAULT_ASR_PROMPT
+    if re.search(
+        r"\b(foreground|primary\s+speaker|main\s+speaker|crosstalk|background\s+(?:speaker|voice|chatter|conversation))\b",
+        base,
+        re.IGNORECASE,
+    ):
+        return base
+    suffix = "Focus only on the primary foreground speaker and ignore any background crosstalk voices."
+    sep = " " if base.endswith((".", "!", "?", ":")) else ". "
+    return f"{base}{sep}{suffix}"
+
+
 def _ensure_spoken_entities_prompt(
     raw_prompt: str,
     entity_keys: Sequence[str],
@@ -101,6 +139,8 @@ def _ensure_spoken_entities_prompt(
             )
         else:
             base = "Transcribe the spoken audio verbatim and extract the spoken entities."
+    elif is_dialogue and target_speaker:
+        base = _ensure_target_speaker_scope(base, target_speaker, include_entities=True)
     if not keys:
         return base
 
@@ -450,16 +490,26 @@ def generate_speech_rows(
             )
             row_kind = "fields" if verifier_id == "spoken_entities.v1" else "text"
             raw_extra_prompt = str(extra.get("prompt") or "").strip()
+            is_multi_spk_row = (
+                int(dlg_res.metadata.get("speaker_count", 1)) > 1
+                or bool(dlg_script.crosstalk_text)
+            )
             if verifier_id == "spoken_entities.v1" and dlg_script.entities:
                 prompt = _ensure_spoken_entities_prompt(
                     raw_extra_prompt,
                     sorted(dlg_script.entities.keys()),
                     target_speaker=dlg_script.target_speaker,
-                    is_dialogue=True,
+                    is_dialogue=is_multi_spk_row,
                 )
             elif raw_extra_prompt:
-                prompt = raw_extra_prompt
-            elif dlg_res.metadata.get("speaker_count", 1) > 1 or bool(dlg_script.crosstalk_text):
+                prompt = (
+                    _ensure_target_speaker_scope(
+                        raw_extra_prompt, dlg_script.target_speaker, include_entities=False
+                    )
+                    if is_multi_spk_row
+                    else raw_extra_prompt
+                )
+            elif is_multi_spk_row:
                 prompt = _default_dialogue_asr_prompt(dlg_script.target_speaker)
             else:
                 prompt = DEFAULT_ASR_PROMPT
@@ -1096,7 +1146,13 @@ def materialize_dialogue(
             is_dialogue=is_multi_speaker_dialogue,
         )
     elif raw_custom_prompt:
-        prompt = raw_custom_prompt
+        prompt = (
+            _ensure_target_speaker_scope(
+                raw_custom_prompt, target_speaker, include_entities=False
+            )
+            if is_multi_speaker_dialogue
+            else raw_custom_prompt
+        )
     elif is_multi_speaker_dialogue:
         prompt = _default_dialogue_asr_prompt(target_speaker)
     else:
@@ -1434,14 +1490,25 @@ def materialize_utterance(
         )
 
         raw_custom_prompt = str(parsed.prompt or "").strip()
+        has_crosstalk_trap = bool(script.crosstalk_text and script.crosstalk_text.strip()) or any(
+            str(m.get("operator") or "").lower() == "call_center_crosstalk" for m in applied_muts
+        )
         if verifier_id == "spoken_entities.v1" and merged_entities:
+            base_for_entities = raw_custom_prompt
+            if has_crosstalk_trap:
+                base_for_entities = _ensure_crosstalk_focus_prompt(
+                    base_for_entities
+                    or "Transcribe the spoken audio verbatim and extract the spoken entities."
+                )
             prompt = _ensure_spoken_entities_prompt(
-                raw_custom_prompt,
+                base_for_entities,
                 sorted(merged_entities.keys()),
                 is_dialogue=False,
             )
         else:
             prompt = raw_custom_prompt or DEFAULT_ASR_PROMPT
+            if has_crosstalk_trap:
+                prompt = _ensure_crosstalk_focus_prompt(prompt)
         ground_truth: dict[str, Any] = {
             "written_form": script.written_form,
             "spoken_form": script.spoken_form,

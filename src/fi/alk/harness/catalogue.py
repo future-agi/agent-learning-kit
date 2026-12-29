@@ -71,6 +71,9 @@ class SubGoal(BaseModel):
     # Its part in the weighted reward: "progress" earns credit, "guard" earns none and zeroes the reward when it
     # fails. Empty: derived when an episode opens (`reward_weighting.terms_at_open`).
     role: str = ""
+    # Opt-in for deterministic prohibition/no-op hybrid world checks that legitimately hold with zero tool calls
+    # and zero DB state delta even when returning None/"" (R2-P1-6).
+    allows_zero_activity: bool = False
 
     @field_validator("subject")
     @classmethod
@@ -113,6 +116,8 @@ class SubGoal(BaseModel):
             data.pop("weight", None)
         if not data.get("role"):
             data.pop("role", None)
+        if not data.get("allows_zero_activity"):
+            data.pop("allows_zero_activity", None)
         return data
 
     @property
