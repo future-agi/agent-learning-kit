@@ -814,6 +814,12 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
     ):
         code = "generated_storage_declaration_missing"
         stage = HarnessStage.BUILDING_ENVIRONMENT
+    elif (
+        (resolved_reason := reason_of(error)) is not None
+        and resolved_reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+    ):
+        code = "python_version_unsupported"
+        stage = HarnessStage.BUILDING_ENVIRONMENT
     elif error.phase == "runtime" or _looks_like_runtime_plan_failure(normalized):
         code = "generated_runtime_plan_invalid"
         stage = HarnessStage.BUILDING_ENVIRONMENT

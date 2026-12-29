@@ -621,7 +621,11 @@ def _python_language_version(
         project = SpecifierSet(requires)
         if interpreter_selector:
             declared = _native_python_minor(declared, project, supported)
-        if re.fullmatch(r"3\.\d+", declared) and supported(declared):
+        if (
+            re.fullmatch(r"3\.\d+", declared)
+            and supported(declared)
+            and (not interpreter_selector or declared in _NATIVE_PYTHONS)
+        ):
             if interpreter_selector:
                 return str(SpecifierSet(f"=={declared}.*,{requires}".rstrip(",")))
             # Image tags select a moving patch; installation validates Requires-Python.
@@ -631,6 +635,10 @@ def _python_language_version(
                 re.fullmatch(r"3\.\d+(?:\.\d+)?", declared)
                 and Version(declared) in project
                 and supported(declared)
+                and (
+                    not interpreter_selector
+                    or ".".join(declared.split(".")[:2]) in _NATIVE_PYTHONS
+                )
             ):
                 return declared
         else:

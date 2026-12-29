@@ -2211,6 +2211,10 @@ _MISSING_INTERPRETER_OUTPUT_PATTERNS = (
         r"\bpython downloads are set to ['\"]?never['\"]?\b",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"\bpython-build-standalone\b|\bfailed to download\b.{0,80}\b(?:cpython|python)\b",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -2971,6 +2975,8 @@ def build_process_tree(
     env.update(runtime_environment)
     for vcs_key, vcs_value in _vcs_versioning_bypass_env(build_dir).items():
         env.setdefault(vcs_key, vcs_value)
+    # Sandbox egress blocks CPython downloads; fail immediately on unshipped minors instead of retrying.
+    env.setdefault("UV_PYTHON_DOWNLOADS", "never")
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     for step in process.build_commands:
@@ -3066,9 +3072,13 @@ def build_process_tree(
                 retain_log=retain_process_log,
                 secret_purposes=secret_purposes,
             )
-            if network_attempt < max(
-                0, build_step_network_retries
-            ) and _is_transient_build_network_failure(result):
+            if (
+                network_attempt < max(0, build_step_network_retries)
+                and not _is_missing_interpreter_build_output(
+                    f"{result.stderr or ''}\n{result.stdout or ''}"
+                )
+                and _is_transient_build_network_failure(result)
+            ):
                 delay = min(8.0, 2.0**network_attempt)
                 logger.warning(
                     "transient package-network failure building %s; retrying %r in %.1fs "
@@ -3153,6 +3163,14 @@ def build_process_tree(
                 build_reason = _classify_build_step_failure(
                     build_dir, process.working_directory, raw_build_log
                 )
+                if build_reason is None:
+                    cpython_match = re.search(
+                        r"\bcpython-(\d+\.\d+)(?:\.\d+)?\b",
+                        raw_build_log,
+                        re.IGNORECASE,
+                    )
+                    if cpython_match is not None:
+                        build_reason = classify_python_version(cpython_match.group(1))
                 raise ProcessRuntimeError(
                     "build",
                     "runtime_unsupported",
