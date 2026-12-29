@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 from .backends import SessionSpec, tool, tool_server
 from .backends.base import ToolSpec
 from .backends.files import file_tools, secret_text
+from .bundle_author_v2 import node_declared_packages, node_preload_packages
 from .contract import (
     AgentContract,
     CommandInputMode,
@@ -81,6 +82,15 @@ _PACKAGE_RUNNER_SUBCOMMANDS = {
 }
 _PACKAGE_RUNNERS = {"npx"}
 _TS_RUNNER_PACKAGES = {"tsx": "tsx", "ts-node": "ts-node", "ts-node-esm": "ts-node"}
+_NODE_RUNNER_WRAPPER_SUBCOMMANDS = {
+    "bun": {"x"},
+    "npm": {"exec"},
+    "pnpm": {"dlx", "exec"},
+    "yarn": {"dlx", "exec"},
+}
+_NODE_COMMAND_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_DOCKERFILE_LAUNCH_RE = re.compile(r"^\s*(CMD|ENTRYPOINT)\s+(.+)$", re.IGNORECASE)
+_LARGEST_DOCKERFILE_BYTES = 1_048_576
 _SAFE_RUNNER_FLAGS = frozenset({"--no-sync", "--frozen", "--offline", "--quiet", "-q"})
 UNSUPPORTED_CHAT_INGRESS_CODE = "unsupported_chat_ingress"
 DEFAULT_RUNTIME_REPAIR_ATTEMPT_TIMEOUT_SECONDS = 900.0
@@ -3795,22 +3805,211 @@ def _validate_observed_change(
     return observed_command_grounded, observed_http_only
 
 
-def _refuse_undeclared_node_packages(root: Path, workdir: Path, command: list[str]) -> None:
-    """Refuse a TypeScript runner or a Node preload that no package.json from ``workdir`` up declares."""
-    from .bundle_author_v2 import node_declared_packages, node_preload_packages
+def _node_command_packages(command: Sequence[str]) -> list[str]:
+    """Node preload packages and TypeScript runner packages required by ``command``."""
+    tokens = list(command)
+    while tokens:
+        head = Path(tokens[0]).name.casefold()
+        if _NODE_COMMAND_ENV_RE.match(tokens[0]):
+            tokens = tokens[1:]
+        elif head in {"env", "cross-env", "exec", "corepack"}:
+            tokens = tokens[1:]
+        else:
+            break
+    if not tokens:
+        return []
+    head = Path(tokens[0]).name.casefold()
+    if head == "node":
+        return node_preload_packages(tokens)
+    bare_head = head.partition("@")[0] if not head.startswith("@") else head
+    if bare_head in _TS_RUNNER_PACKAGES:
+        return [_TS_RUNNER_PACKAGES[bare_head]]
+    if (
+        head in {"sh", "bash", "dash"}
+        and len(tokens) >= 3
+        and tokens[1] in {"-c", "-lc"}
+    ):
+        return sorted(_shell_command_packages(tokens[2]))
+    if head == "nodemon":
+        found: list[str] = []
+        for idx, token in enumerate(tokens[1:], start=1):
+            if token in {"--exec", "-x"} and idx + 1 < len(tokens):
+                found.extend(_shell_command_packages(tokens[idx + 1]))
+            elif token.startswith("--exec="):
+                found.extend(_shell_command_packages(token.split("=", 1)[1]))
+        return list(dict.fromkeys(found))
+    target_start: int | None = None
+    if head in _STANDALONE_RUNNERS:
+        target_start = 1
+    elif head in _NODE_RUNNER_WRAPPER_SUBCOMMANDS:
+        verb = _runner_verb(tokens, 0)
+        if (
+            verb is not None
+            and tokens[verb].casefold() in _NODE_RUNNER_WRAPPER_SUBCOMMANDS[head]
+        ):
+            target_start = verb + 1
+    if target_start is None:
+        return []
+    index = target_start
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            index += 1
+            break
+        if token in _RUNNER_VALUE_OPTIONS or token in _PROGRAM_VALUE_OPTIONS:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        break
+    return _node_command_packages(tokens[index:]) if index < len(tokens) else []
 
-    folders = [folder for folder in (workdir, *workdir.parents) if folder.is_relative_to(root)]
+
+def _shell_command_packages(text: str) -> set[str]:
+    """Node preload/runner packages launched by any subcommand in a shell command line."""
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=";|&")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = text.split()
+    packages: set[str] = set()
+    current: list[str] = []
+    for token in tokens:
+        if token in {"&&", "||", ";", "|", "&"}:
+            if current:
+                packages.update(_node_command_packages(current))
+                current = []
+        else:
+            current.append(token)
+    if current:
+        packages.update(_node_command_packages(current))
+    return packages
+
+
+def _dockerfile_launched_packages(
+    root: Path, folders: Sequence[Path], dockerfile: str = ""
+) -> set[str]:
+    """Node preload/runner packages launched by CMD/ENTRYPOINT in in-repo Dockerfiles."""
+    candidates: list[Path] = []
+    if dockerfile:
+        candidates.append(root / dockerfile)
+    candidates.extend(folder / "Dockerfile" for folder in folders)
+    seen: set[Path] = set()
+    packages: set[str] = set()
+    for path in candidates:
+        try:
+            resolved = path.resolve()
+            if (
+                resolved in seen
+                or not resolved.is_relative_to(root)
+                or not resolved.is_file()
+            ):
+                continue
+            seen.add(resolved)
+            with resolved.open("rb") as handle:
+                raw = handle.read(_LARGEST_DOCKERFILE_BYTES + 1)
+            if len(raw) > _LARGEST_DOCKERFILE_BYTES:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        joined: list[str] = []
+        buf = ""
+        for raw_line in text.splitlines():
+            stripped = raw_line.rstrip()
+            if not buf and stripped.lstrip().startswith("#"):
+                continue
+            if stripped.endswith("\\"):
+                buf += stripped[:-1].rstrip() + " "
+            else:
+                joined.append((buf + stripped).strip())
+                buf = ""
+        if buf.strip():
+            joined.append(buf.strip())
+        last_entrypoint: list[str] = []
+        last_cmd: list[str] = []
+        for line in joined:
+            match = _DOCKERFILE_LAUNCH_RE.match(line)
+            if not match:
+                continue
+            kind, body = match.group(1).upper(), match.group(2).strip()
+            if not body:
+                continue
+            if body.startswith("["):
+                try:
+                    parsed = json.loads(body)
+                except ValueError:
+                    continue
+                if isinstance(parsed, list) and all(
+                    isinstance(item, str) for item in parsed
+                ):
+                    packages.update(_node_command_packages(parsed))
+                    if kind == "ENTRYPOINT":
+                        last_entrypoint = parsed
+                    else:
+                        last_cmd = parsed
+            else:
+                packages.update(_shell_command_packages(body))
+        if last_entrypoint and last_cmd:
+            packages.update(_node_command_packages([*last_entrypoint, *last_cmd]))
+    return packages
+
+
+def _bin_installed_node_packages(root: Path, folders: Sequence[Path]) -> set[str]:
+    """TypeScript runner packages whose binary is present under in-repo ``node_modules/.bin``."""
+    installed: set[str] = set()
+    for folder in folders:
+        bin_dir = folder / "node_modules" / ".bin"
+        if not bin_dir.is_dir():
+            continue
+        for bin_name, package in _TS_RUNNER_PACKAGES.items():
+            candidate = bin_dir / bin_name
+            try:
+                if candidate.is_file() and candidate.resolve().is_relative_to(root):
+                    installed.add(package)
+            except OSError:
+                continue
+    return installed
+
+
+def _refuse_undeclared_node_packages(
+    root: Path,
+    workdir: Path,
+    command: Sequence[str],
+    *,
+    current_command: Sequence[str] = (),
+    dockerfile: str = "",
+) -> set[str]:
+    """Refuse a TypeScript runner or a Node preload that is neither declared in package.json,
+    launched by the repository (package.json scripts, Dockerfile, current command), nor present
+    under ``node_modules/.bin``."""
+    root, workdir = root.resolve(), workdir.resolve()
+    folders = [
+        folder for folder in (workdir, *workdir.parents) if folder.is_relative_to(root)
+    ]
     manifests = [package_manifest(folder / "package.json") for folder in folders]
     if not any(manifests):
-        return
-    declared = node_declared_packages(*manifests)
-    runner = _TS_RUNNER_PACKAGES.get(Path(command[0]).name.casefold())
-    for package in (*node_preload_packages(command), *([runner] if runner else [])):
-        if package not in declared:
+        return set()
+    allowed = node_declared_packages(*manifests)
+    for manifest in manifests:
+        scripts = manifest.get("scripts")
+        if isinstance(scripts, dict):
+            for body in scripts.values():
+                if isinstance(body, str) and body.strip():
+                    allowed.update(_shell_command_packages(body))
+    allowed.update(_dockerfile_launched_packages(root, folders, dockerfile))
+    if current_command:
+        allowed.update(_node_command_packages(current_command))
+    allowed.update(_bin_installed_node_packages(root, folders))
+    for package in _node_command_packages(command):
+        if package not in allowed:
             raise ValueError(
                 f"runtime_repair_node_package_not_declared: {package!r} is not declared in "
                 "package.json; keep the runner and preloads it declares"
             )
+    return allowed
 
 
 def validate_runtime_plan_patch(
@@ -4398,14 +4597,32 @@ def validate_runtime_plan_patch(
         launcher = Path(runtime.command[0]).name.casefold()
         if launcher in _SHELL_LAUNCHERS or _runs_inline_code(runtime.command):
             raise ValueError("runtime_repair_inline_or_shell_command_forbidden")
+        verb = _runner_verb(runtime.command, 0)
+        subcommand = runtime.command[verb].casefold() if verb is not None else ""
+        if command_changed and (
+            launcher in _PACKAGE_RUNNERS
+            or subcommand in _PACKAGE_RUNNER_SUBCOMMANDS.get(launcher, set())
+        ):
+            raise ValueError("runtime_repair_registry_package_execution_forbidden")
+        allowed_node_packages: set[str] = set()
         if command_changed and not observed_command_grounded:
-            _refuse_undeclared_node_packages(root, workdir, runtime.command)
+            allowed_node_packages = _refuse_undeclared_node_packages(
+                root,
+                workdir,
+                runtime.command,
+                current_command=contract.runtime.command if contract.runtime else (),
+                dockerfile=runtime.dockerfile
+                or (contract.runtime.dockerfile if contract.runtime else ""),
+            )
         if (
             command_changed
             and not observed_command_grounded
             and launcher not in _SAFE_RUNTIME_LAUNCHERS
+            and _TS_RUNNER_PACKAGES.get(launcher) not in allowed_node_packages
             and not adk_server_evidenced(root, list(runtime.command), runtime.workdir, declared)
-            and not _whole_word(runtime.command[0].removeprefix("./node_modules/.bin/"), declared)
+            and not _whole_word(
+                runtime.command[0].removeprefix("./node_modules/.bin/"), declared
+            )
         ):
             raise ValueError("runtime_repair_launcher_not_source_evidenced")
         if (
@@ -4446,13 +4663,6 @@ def validate_runtime_plan_patch(
                 ):
                     raise ValueError("runtime_repair_launcher_not_source_evidenced")
         entry_tokens = runtime.command[1:]
-        verb = _runner_verb(runtime.command, 0)
-        subcommand = runtime.command[verb].casefold() if verb is not None else ""
-        if command_changed and (
-            launcher in _PACKAGE_RUNNERS
-            or subcommand in _PACKAGE_RUNNER_SUBCOMMANDS.get(launcher, set())
-        ):
-            raise ValueError("runtime_repair_registry_package_execution_forbidden")
         if launcher == "bun":
             directories, entry_tokens = _bun_cwd(entry_tokens)
             if len(directories) > 1:

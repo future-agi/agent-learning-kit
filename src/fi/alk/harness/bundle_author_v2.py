@@ -3114,15 +3114,43 @@ def node_preload_packages(command: Sequence[str]) -> list[str]:
     """The packages a ``node`` command preloads by name, such as ``tsx`` in ``node --import tsx``."""
     if not command or Path(command[0]).name.casefold() != "node":
         return []
+    raw_values: list[str] = []
     try:
         operands = _node_operands(command)
     except BundleAuthorError:
-        return []
+        index = 1
+        while index < len(command):
+            token = command[index]
+            if token == "--" or token == "-" or not token.startswith("-"):
+                break
+            name, joined, value = (
+                token.partition("=") if token.startswith("--") else (token, "", "")
+            )
+            normalized = (
+                "--" + name[2:].replace("_", "-") if name.startswith("--") else name
+            )
+            arity = _NODE_OPTIONS.get(normalized)
+            if arity == "preload":
+                if not joined:
+                    if index + 1 >= len(command) or command[index + 1].startswith("-"):
+                        index += 1
+                        continue
+                    index += 1
+                    value = command[index]
+                raw_values.append(value)
+            elif (
+                arity == "value" or normalized in {"--env-file", "--env-file-if-exists"}
+            ) and not joined:
+                index += 1
+            index += 1
+    else:
+        raw_values = [
+            value for _index, role, value in operands if role != "entry script"
+        ]
     names = [
         value
-        for _index, role, value in operands
-        if role != "entry script"
-        and value
+        for value in raw_values
+        if value
         and not _is_node_file_operand(value)
         and not value.startswith("#")
         and ":" not in value

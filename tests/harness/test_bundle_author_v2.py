@@ -18175,6 +18175,7 @@ def test_native_node_plan_leaves_ts_node_alone_when_it_does_not_start_the_agent(
     [
         (["node", "--import", "tsx", "src/index.ts"], ["tsx"]),
         (["node", "--import=tsx/esm", "src/index.ts"], ["tsx"]),
+        (["node", "--watch", "--import", "tsx", "src/index.ts"], ["tsx"]),
         (["node", "--import=", "src/index.ts"], []),
         (["node", "--title", "tsx", "-r", "@acme/trace/register", "a.js"], ["@acme/trace"]),
         (["node", "--require", "./boot.cjs", "--import", "node:fs", "a.js"], []),

@@ -30,7 +30,8 @@ All notable release changes for Agent Learning Kit are tracked here.
   `TS_NODE_LOG_ERROR=1` (keeping full type-aware compilation and decorator metadata while logging type errors
   instead of crashing), static TS runner detection prefers declared `ts-node` over uninstalled `tsx`, and
   runtime repair refuses switching a command to an undeclared Node preload or TypeScript runner while still
-  allowing runners the repository itself uses or receives through a dependency.
+  allowing runners the repository already launches (in `package.json` scripts, `Dockerfile`, or the current
+  command) or installs under `node_modules/.bin`.
 - A one-shot command's reply no longer includes a tracing SDK's start-up banner
   (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
   Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only

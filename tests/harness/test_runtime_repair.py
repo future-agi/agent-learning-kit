@@ -990,6 +990,119 @@ def test_runtime_patch_keeps_a_runner_the_repository_itself_starts_with(
     )
 
 
+@pytest.mark.parametrize(
+    "source_kind",
+    ["package_script", "dockerfile", "current_command", "node_modules_bin"],
+)
+@pytest.mark.parametrize(
+    "repaired_command",
+    [
+        ["tsx", "src/agent.ts"],
+        ["./node_modules/.bin/tsx", "src/agent.ts"],
+        ["node", "--import", "tsx", "src/agent.ts"],
+    ],
+)
+def test_runtime_patch_allows_hoisted_runner_launched_by_source_or_installed_bin(
+    tmp_path: Path, source_kind: str, repaired_command: list[str]
+) -> None:
+    """A runner provided by a dependency is allowed in repair when launched by package.json
+    scripts, Dockerfile, the current command, or present under node_modules/.bin."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "agent.ts").write_text(
+        "console.log('ready');\n", encoding="utf-8"
+    )
+    manifest: dict[str, object] = {
+        "name": "graph-agent",
+        "dependencies": {"@langchain/langgraph-cli": "^1.0.0"},
+    }
+    current_command = ["node", "dist/agent.js"]
+    if source_kind == "package_script":
+        manifest["scripts"] = {"start": "tsx src/agent.ts"}
+    elif source_kind == "dockerfile":
+        (tmp_path / "Dockerfile").write_text(
+            "FROM node:22\nCMD tsx src/agent.ts\n", encoding="utf-8"
+        )
+    elif source_kind == "current_command":
+        current_command = ["npx", "tsx", "src/old.ts"]
+    elif source_kind == "node_modules_bin":
+        cli = tmp_path / "node_modules" / "tsx" / "dist" / "cli.mjs"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+        bin_dir = tmp_path / "node_modules" / ".bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "tsx").symlink_to("../tsx/dist/cli.mjs")
+    (tmp_path / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    http_iface = RuntimeInterface(kind="http", port=3000, path="/chat")
+    contract = AgentContract(
+        agent="graph-agent",
+        runtime=Runtime(language="node", command=current_command, interface=http_iface),
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=Runtime(
+            language="node", command=repaired_command, interface=http_iface
+        ),
+        evidence_paths=("package.json", "src/agent.ts"),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Use the repository TypeScript runner.",
+    )
+    validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["npx", "tsx", "src/agent.ts"],
+        ["pnpm", "exec", "tsx", "src/agent.ts"],
+        ["yarn", "exec", "tsx", "src/agent.ts"],
+        ["tsx", "src/agent.ts"],
+        ["./node_modules/.bin/tsx", "src/agent.ts"],
+        ["node", "--import", "tsx", "src/agent.ts"],
+    ],
+)
+def test_node_runner_guard_treats_npx_tsx_and_tsx_identically(
+    tmp_path: Path, command: list[str]
+) -> None:
+    """npx tsx, package-manager exec tsx, tsx, .bin/tsx and node --import tsx share one rule."""
+    from fi.alk.harness.runtime_repair import _refuse_undeclared_node_packages
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "agent.ts").write_text(
+        "console.log('ready');\n", encoding="utf-8"
+    )
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "ts-node-agent",
+                "scripts": {"start": "ts-node src/agent.ts", "note": "echo try tsx"},
+                "devDependencies": {"ts-node": "^10.9.2"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="^runtime_repair_node_package_not_declared:"):
+        _refuse_undeclared_node_packages(tmp_path, tmp_path, command)
+
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "graph-agent",
+                "scripts": {"start": "tsx src/agent.ts"},
+                "dependencies": {"@langchain/langgraph-cli": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    allowed = _refuse_undeclared_node_packages(tmp_path, tmp_path, command)
+    assert "tsx" in allowed
+
+
 def test_compose_repair_path_is_relative_to_repository_not_workdir(tmp_path):
     (tmp_path / "service").mkdir()
     (tmp_path / "deployment").mkdir()
