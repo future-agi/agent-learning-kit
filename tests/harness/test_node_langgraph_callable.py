@@ -501,9 +501,9 @@ def test_bundle_author_node_callable_raises_node_http_required_not_callback_miss
         ),
         encoding="utf-8",
     )
-    with pytest.raises(
-        BundleAuthorError, match="runtime_node_http_interface_required"
-    ):
+    from fi.alk.harness.framework_servers import NODE_CALLABLE_REFUSAL
+
+    with pytest.raises(BundleAuthorError) as exc_info:
         author_bundle_v2(
             source=repo,
             job=_job(),
@@ -511,6 +511,7 @@ def test_bundle_author_node_callable_raises_node_http_required_not_callback_miss
             output=tmp_path / "bundle-out",
             include_scenarios=False,
         )
+    assert exc_info.value.args == (NODE_CALLABLE_REFUSAL,)
 
 
 def test_bun_unlocked_npm_and_monorepo_nested_bins_preserve_dev_behavior(

@@ -100,6 +100,7 @@ from .contract import (
     runtime_public_environment,
 )
 from .framework_servers import (
+    NODE_CALLABLE_REFUSAL,
     adk_cli_chat_problem,
     server_app,
     server_command,
@@ -11900,7 +11901,7 @@ def _author_bundle_v2_impl(
             raw_lang = str(runtime.get("language") or "").strip().lower()
             raw_cmd = [str(item) for item in (runtime.get("command") or [])]
             if _is_node(raw_lang, raw_cmd):
-                raise BundleAuthorError("runtime_node_http_interface_required")
+                raise BundleAuthorError(NODE_CALLABLE_REFUSAL)
         if (
             contract_modality == "chat"
             and contract_interface_kind == "callable"
