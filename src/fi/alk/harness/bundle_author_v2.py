@@ -148,6 +148,7 @@ from .secrets import (
 from .source_discovery import parse_schema_from_entries
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
+    COMPOSE_MAX_BYTES,
     ComposeSelection,
     bounded_yaml_load,
     select_runtime,
@@ -2849,10 +2850,10 @@ def _is_compose_yaml_file(
         return False
     try:
         with path.open("rb") as handle:
-            raw = handle.read(_LARGEST_RUNTIME_MANIFEST + 1)
+            raw = handle.read(COMPOSE_MAX_BYTES + 1)
     except OSError:
         return False
-    if len(raw) > _LARGEST_RUNTIME_MANIFEST:
+    if len(raw) > COMPOSE_MAX_BYTES:
         return False
     if remaining_bytes is not None:
         remaining_bytes[0] -= len(raw)

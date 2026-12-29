@@ -46,6 +46,7 @@ from fi.alk.harness.failure_reasons import (
 from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
 from fi.alk.harness.job import FailureDomain, HarnessJob, HarnessStage
 from fi.alk.harness.repair_controller import RepairAction, RepairController
+from fi.alk.harness.runtime_selection import COMPOSE_MAX_BYTES
 from fi.alk.harness.runtime_repair import (
     RuntimePlanPatch,
     _contract_hash,
@@ -1139,7 +1140,9 @@ def test_ci_workflow_and_malformed_or_oversized_yaml_do_not_count_as_compose(
     )
     (source / "deploy" / "binary.yml").write_bytes(b"\xff\xfe\x00\x00services:\n")
     (source / "deploy" / "oversized.yml").write_bytes(
-        b"services:\n  agent:\n    image: alpine\n# " + b"x" * (1024 * 1024 + 64) + b"\n"
+        b"services:\n  agent:\n    image: alpine\n# "
+        + b"x" * (COMPOSE_MAX_BYTES + 64)
+        + b"\n"
     )
 
     contract = _contract(
@@ -1402,3 +1405,37 @@ def test_compose_yaml_scan_skips_parse_without_services_and_keeps_real_compose(
     )
     assert bundle_author_v2._is_compose_yaml_file(nested_services) is False
     assert len(parsed) == 6
+
+
+@pytest.mark.parametrize("compose_name", ["stack.yml", "docker-compose.prod.yml"])
+def test_compose_yaml_between_1mib_and_compose_max_bytes_stays_repairable(
+    tmp_path: Path, compose_name: str
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_repo_files(
+        source,
+        {
+            "package.json": {"name": "app", "scripts": {"start": "bun run server.ts"}},
+            "bun.lock": "{}",
+            "server.ts": "Bun.serve({port:4111,fetch:()=>new Response('ok')});\n",
+        },
+    )
+    large_compose = (
+        b"services:\n  agent:\n    build: .\n    ports: ['4111:4111']\n# "
+        + b"x" * (1500 * 1024)
+        + b"\n"
+    )
+    assert 1024 * 1024 < len(large_compose) < COMPOSE_MAX_BYTES
+    (source / compose_name).write_bytes(large_compose)
+
+    contract = _contract(
+        language="bun", command=["bun", "run", "server.ts"], execution="native"
+    )
+    assert native_js_lockfile_refusal(source, contract) is None
+    with pytest.raises(BundleAuthorError) as exc_info:
+        _plan_source_process(
+            source,
+            **_plan_kwargs(source, language="bun", command=["bun", "run", "server.ts"]),
+        )
+    assert exc_info.value.reason is None
