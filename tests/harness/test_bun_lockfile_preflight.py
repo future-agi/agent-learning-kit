@@ -26,6 +26,11 @@ from fi.alk.harness.bundle_author_v2 import (
     refuse_saved_native_js_lockfile,
     resolve_environment_plan,
 )
+from fi.alk.harness.contained_walk import (
+    CONTAINED_WALK_SKIP_DIRS,
+    WalkTruncated,
+    walk_contained_files,
+)
 from fi.alk.harness.contract import AgentContract, write_contract
 from fi.alk.harness.diagnostics import RepairOwner, diagnostic_policy
 from fi.alk.harness.failure_file import FAILURE_FILE
@@ -1310,3 +1315,58 @@ def test_shared_walk_preserves_contained_compose_files_symlink_and_name_rules(
         "sub/compose.yaml",
     ]
     assert _contained_compose_files(source, limit=1) == ["docker-compose.yml"]
+
+
+def test_contained_walk_shared_helper_extensions_start_symlinks_and_budget(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.sql").write_text("select 1;\n", encoding="utf-8")
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_repo_files(
+        root,
+        {
+            "migrations/001.sql": "create table t (id int);\n",
+            "migrations/nested/003.sql": "create table u (id int);\n",
+            "migrations/002.py": "print('ok')\n",
+            "migrations/README.md": "docs\n",
+            "migrations/vendor/ignored.sql": "select 1;\n",
+            "migrations/build/ignored.sql": "select 1;\n",
+            "other/a.sql": "select 2;\n",
+        },
+    )
+    (root / "linked_migrations").symlink_to(
+        root / "migrations", target_is_directory=True
+    )
+    (root / "migrations" / "escape.sql").symlink_to(outside / "secret.sql")
+
+    assert {"node_modules", ".venv", "venv", ".tox", "dist", "build", ".git"} <= (
+        CONTAINED_WALK_SKIP_DIRS
+    )
+    assert walk_contained_files(
+        root,
+        root / "migrations",
+        extensions=frozenset({".sql", ".py"}),
+    ) == [
+        "migrations/001.sql",
+        "migrations/002.py",
+        "migrations/nested/003.sql",
+    ]
+    assert (
+        walk_contained_files(
+            root,
+            root / "migrations",
+            extensions=frozenset({".sql", ".py"}),
+            limit=1,
+        )
+        == ["migrations/001.sql"]
+    )
+    assert walk_contained_files(root, root / "linked_migrations") == []
+    assert walk_contained_files(root, root / "linked_migrations" / "nested") == []
+    assert walk_contained_files(root, outside) == []
+
+    with pytest.raises(WalkTruncated):
+        walk_contained_files(root, max_dirs=1)
