@@ -1999,12 +1999,20 @@ class HostedChatCallRunner:
                 if isinstance(exc, HTTPCallFailure)
                 else None
             )
+            from .process_diagnostics import filter_harness_diagnostic_redactions
+
+            filtered_target_secrets = (
+                filter_harness_diagnostic_redactions(
+                    self._context.target_provider_secret_values, target_only=True
+                )
+                or {}
+            )
             wrapped = CallAborted(
                 f"chat_target_failed: {type(exc).__name__}: "
                 + sanitize_diagnostic(
                     str(exc),
                     {
-                        **self._context.target_provider_secret_values,
+                        **filtered_target_secrets,
                         **getattr(runtime, "_local_auth_values", {}),
                     },
                 ),

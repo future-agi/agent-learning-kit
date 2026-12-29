@@ -54,6 +54,8 @@ import importlib.util
 import inspect
 import json
 import os
+import re
+import shlex
 import sys
 import urllib.parse
 
@@ -72,7 +74,10 @@ _HOOK_SIG_FIELD = "_alk_sig"
 _HOOK_AUTH_TOKEN = ""
 _CACHED_INGEST: tuple[str, str] | None = None
 _CHILD_ENV_HOOKED = False
+_PROJECT_ROOT: tuple[str, ...] = ()
 _HOOK_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+_NODE_TOOL_HOOK = "tool_trace_node.cjs"
+_NODE_MARK_HOOK = "simulation_mark_node.cjs"
 _TRACES_ENDPOINT = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
 _GENERIC_ENDPOINT = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _TRACES_HEADERS = "OTEL_EXPORTER_OTLP_TRACES_HEADERS"
@@ -873,10 +878,22 @@ def _hook_propagation_pairs() -> list:
     pairs = []
     if _HOOK_AUTH_TOKEN:
         pairs.append((_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN))
-    if _CACHED_INGEST is not None:
-        pairs.append((_INGEST_API_KEY, _CACHED_INGEST[0]))
-        pairs.append((_INGEST_SECRET_KEY, _CACHED_INGEST[1]))
-    return pairs
+    return pairs + _ingest_pairs()
+
+
+def _ingest_pairs() -> list:
+    if _CACHED_INGEST is None:
+        return []
+    return [(_INGEST_API_KEY, _CACHED_INGEST[0]), (_INGEST_SECRET_KEY, _CACHED_INGEST[1])]
+
+
+def _path_in(exe: object, cwd: object) -> str:
+    """`exe` as a child started in `cwd` finds it; a bare name is left to its PATH."""
+    text = os.fsdecode(exe) if isinstance(exe, (bytes, bytearray)) else str(exe or "")
+    if not os.path.dirname(text) or os.path.isabs(text):
+        return text
+    folder = os.fsdecode(cwd) if cwd else os.getcwd()  # type: ignore[arg-type]
+    return os.path.join(os.path.abspath(folder), text)
 
 
 def _is_hooked_python_executable(exe: object) -> bool:
@@ -928,6 +945,32 @@ def _python_argv_loads_sitecustomize(argv: object) -> bool:
     return True
 
 
+def _uv_run_python_argv(argv: object, cwd: object = None) -> list[str]:
+    """The Python command in ``uv run <flags> <python> ...``, or an empty list.
+
+    A bare name is accepted by its form alone, so a project whose ``.venv/bin/python`` is
+    another program passes it the token when uv resolves the name; a path must lead to the
+    interpreter running this process. Without ``--no-sync``, uv syncs before it starts Python and whatever
+    that sync runs inherits the token; the subprocess adapter always passes ``--no-sync``.
+    """
+    items = [
+        os.fsdecode(raw) if isinstance(raw, (bytes, bytearray)) else str(raw)
+        for raw in argv or []  # type: ignore[attr-defined]
+    ]
+    if items[1:2] != ["run"] or os.path.basename(items[0]) not in _UV_LAUNCHERS:
+        return []
+    command = items[2:]
+    while command and command[0] in _UV_RUN_FLAGS:
+        command = command[1:]
+    if not command or not _INTERPRETER.fullmatch(os.path.basename(command[0])):
+        return []
+    if os.path.dirname(command[0]) and not _is_hooked_python_executable(
+        _path_in(command[0], cwd)
+    ):
+        return []
+    return command
+
+
 def _pythonpath_has_hook_first(pythonpath: str) -> bool:
     if not pythonpath:
         return False
@@ -940,10 +983,13 @@ def _pythonpath_has_hook_first(pythonpath: str) -> bool:
         return False
 
 
-def _should_propagate_to_child(executables: object, argv: object, pythonpath: str) -> bool:
+def _should_propagate_to_child(
+    executables: object, argv: object, pythonpath: str, cwd: object = None
+) -> bool:
     if not _hook_propagation_pairs():
         return False
-    if not _python_argv_loads_sitecustomize(argv):
+    uv_python_argv = _uv_run_python_argv(argv, cwd)
+    if not _python_argv_loads_sitecustomize(uv_python_argv or argv):
         return False
     if not _pythonpath_has_hook_first(pythonpath):
         return False
@@ -956,25 +1002,215 @@ def _should_propagate_to_child(executables: object, argv: object, pythonpath: st
     existing = []
     for cand in candidates:
         text = os.fsdecode(cand) if isinstance(cand, (bytes, bytearray)) else str(cand)
+        if not uv_python_argv:
+            text = _path_in(text, cwd)
         if text and os.path.exists(text):
             existing.append(text)
     if not existing:
         return False
+    if uv_python_argv:
+        return all(_is_launcher_outside_cwd(cand, _UV_LAUNCHERS, cwd) for cand in existing)
     return all(_is_hooked_python_executable(cand) for cand in existing)
 
 
-def _extract_pythonpath_from_env_list(env_list: object) -> str:
+_UV_LAUNCHERS = frozenset({"uv"})
+# Copies of `_UV_RUN_FLAGS` and `_INTERPRETER` in bundle_author_v2.py: change them together.
+_UV_RUN_FLAGS = frozenset({"--no-sync", "--frozen", "--locked", "--offline"})
+_INTERPRETER = re.compile(r"python[0-9.]*")
+_HOOKED_NODE_LAUNCHERS = frozenset(
+    {"node", "nodejs", "npm", "npx", "pnpm", "yarn", "tsx", "ts-node", "bun"}
+)
+
+
+def _dir_roots(folder: object) -> tuple[str, ...]:
+    if not folder:
+        return ()
+    try:
+        if isinstance(folder, bytearray):
+            text = os.fsdecode(bytes(folder))
+        elif isinstance(folder, (str, bytes, os.PathLike)):
+            text = os.fsdecode(folder)
+        else:
+            text = str(folder)
+        if not text:
+            return ()
+        abs_path = os.path.abspath(text)
+        real_path = os.path.realpath(abs_path)
+        return (abs_path, real_path) if real_path != abs_path else (abs_path,)
+    except OSError:
+        return ()
+
+
+def _inside_dir(target: str, directory: str) -> bool:
+    return target == directory or target.startswith(directory + os.sep)
+
+
+def _is_launcher_outside_cwd(
+    exe: object, names: frozenset[str], cwd: object = None
+) -> bool:
+    if not exe:
+        return False
+    text = os.fsdecode(exe) if isinstance(exe, (bytes, bytearray)) else str(exe)
+    if not text or not os.path.isabs(text):
+        return False
+    if os.path.basename(text).lower() not in names:
+        return False
+    try:
+        if not os.path.isfile(text):
+            return False
+        abs_exe = os.path.abspath(text)
+        real_exe = os.path.realpath(abs_exe)
+        active_cwd = cwd if cwd else os.getcwd()
+    except OSError:
+        return False
+    roots = set(_PROJECT_ROOT)
+    roots.update(_dir_roots(active_cwd))
+    if not roots:
+        return False
+    return not any(
+        _inside_dir(abs_exe, root) or _inside_dir(real_exe, root) for root in roots
+    )
+
+
+def _node_options_has_hook(node_options: str, hook: str) -> bool:
+    if not node_options:
+        return False
+    try:
+        expected = os.path.realpath(os.path.join(_HOOK_DIR, hook))
+    except OSError:
+        return False
+    try:
+        tokens = shlex.split(node_options)
+    except ValueError:
+        tokens = node_options.split()
+    for index, token in enumerate(tokens):
+        candidate = ""
+        if token.startswith("--require="):
+            candidate = token.split("=", 1)[1]
+        elif token in ("--require", "-r") and index + 1 < len(tokens):
+            candidate = tokens[index + 1]
+        if candidate:
+            try:
+                if os.path.realpath(candidate) == expected:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _node_child_pairs(
+    executables: object, node_options: str, search_path: str = "", cwd: object = None
+) -> list:
+    """What the hooks a Node child loads need: the token for the tool-call hook, and the ingest
+    key for the mark hook, which takes it out of the child's environment. bun does not load the
+    mark hook, so it is not given the key. A script that Node runs, such as the project's own
+    ``node_modules/.bin/tsx``, is given the key and never the token."""
+    pairs = []
+    if (
+        _HOOK_AUTH_TOKEN
+        and _node_options_has_hook(node_options, _NODE_TOOL_HOOK)
+        and _is_node_launch(executables, _HOOKED_NODE_LAUNCHERS, cwd=cwd)
+    ):
+        pairs.append((_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN))
+    if _node_options_has_hook(node_options, _NODE_MARK_HOOK) and _is_node_launch(
+        executables, _HOOKED_NODE_LAUNCHERS - {"bun"}, search_path, cwd
+    ):
+        pairs += _ingest_pairs()
+    return pairs
+
+
+# The mark hook's copies are SYSTEM_SHELLS and SCRIPT_START_BYTES: change them together.
+_SYSTEM_SHELLS = frozenset(
+    {
+        "/bin/sh",
+        "/usr/bin/sh",
+        "/bin/bash",
+        "/usr/bin/bash",
+        "/bin/dash",
+        "/usr/bin/dash",
+    }
+)
+_SCRIPT_START_BYTES = 16384
+
+
+def _is_node_script(exe: str, search_path: str, cwd: object = None) -> bool:
+    """Whether the file is a script that a Node program from outside the project runs, by its
+    first line. pnpm writes a package's command as a shell script that ends in ``exec node``."""
+    real = os.path.realpath(exe)
+    try:
+        with open(real, "rb") as script:
+            text = script.read(_SCRIPT_START_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return False
+    if not text.startswith("#!"):
+        return False
+    words = text.partition("\n")[0][2:].split() or [""]
+    interpreter = words[0]
+    if os.path.basename(interpreter) == "env":
+        named = [w for w in words[1:] if not w.startswith("-") and "=" not in w]
+        interpreter = named[0] if named else ""
+    elif interpreter in _SYSTEM_SHELLS:
+        folder = os.path.dirname(real)
+        of_pnpm = os.path.basename(folder) == ".bin" and not os.path.exists(
+            os.path.join(folder, "node")
+        )
+        runs_node = re.search(r"^\s*exec node\s", text, re.MULTILINE)
+        interpreter = "node" if of_pnpm and runs_node else ""
+    if interpreter and not os.path.isabs(interpreter):
+        try:
+            base_cwd = os.path.abspath(os.fsdecode(cwd) if cwd else os.getcwd())
+        except OSError:
+            return False
+        placed = [
+            os.path.normpath(os.path.join(base_cwd, d, interpreter))
+            for d in search_path.split(os.pathsep)
+            if d
+        ]
+        runnable = [p for p in placed if os.path.isfile(p) and os.access(p, os.X_OK)]
+        interpreter = runnable[0] if runnable else ""
+    return _is_launcher_outside_cwd(interpreter, _HOOKED_NODE_LAUNCHERS - {"bun"}, cwd)
+
+
+def _is_node_launch(
+    executables: object,
+    names: frozenset[str],
+    search_path: str = "",
+    cwd: object = None,
+) -> bool:
+    if isinstance(executables, (str, bytes, bytearray)):
+        candidates = [executables]
+    else:
+        candidates = list(executables or [])  # type: ignore[arg-type]
+    if not candidates:
+        return False
+    existing = []
+    for cand in candidates:
+        text = os.fsdecode(cand) if isinstance(cand, (bytes, bytearray)) else str(cand)
+        if text and os.path.exists(_path_in(text, cwd)):
+            existing.append(text)
+    if not existing:
+        return False
+    return all(
+        _is_launcher_outside_cwd(cand, names, cwd)
+        or (bool(search_path) and _is_node_script(_path_in(cand, cwd), search_path, cwd))
+        for cand in existing
+    )
+
+
+def _extract_from_env_list(env_list: object, name: str) -> str:
     if env_list is None:
-        return os.environ.get("PYTHONPATH", "")
+        return os.environ.get(name, "")
+    prefix = f"{name}="
     for entry in env_list:  # type: ignore[attr-defined]
         text = os.fsdecode(entry) if isinstance(entry, (bytes, bytearray)) else str(entry)
-        if text.startswith("PYTHONPATH="):
+        if text.startswith(prefix):
             return text.split("=", 1)[1]
     return ""
 
 
-def _inject_env_list(env_list: object) -> list:
-    pairs = _hook_propagation_pairs()
+def _inject_env_list(env_list: object, pairs: list | None = None) -> list:
+    if pairs is None:
+        pairs = _hook_propagation_pairs()
     injected_keys = {k for k, _ in pairs}
     result = []
     if env_list is None:
@@ -992,8 +1228,9 @@ def _inject_env_list(env_list: object) -> list:
     return result
 
 
-def _inject_env_mapping(env: object) -> dict:
-    pairs = _hook_propagation_pairs()
+def _inject_env_mapping(env: object, pairs: list | None = None) -> dict:
+    if pairs is None:
+        pairs = _hook_propagation_pairs()
     if env is None:
         merged = dict(os.environ)
     else:
@@ -1001,6 +1238,16 @@ def _inject_env_mapping(env: object) -> dict:
     for k, v in pairs:
         merged[k] = v
     return merged
+
+
+def _env_text(env: object, name: str) -> str:
+    if env is None:
+        return ""
+    try:
+        val = env.get(name, "")  # type: ignore[attr-defined]
+        return os.fsdecode(val) if isinstance(val, (bytes, bytearray)) else str(val)
+    except Exception:
+        return ""
 
 
 def _install_child_env_hooks() -> None:
@@ -1025,9 +1272,20 @@ def _install_child_env_hooks() -> None:
                     argv = args_list[0]
                     executable_list = args_list[1]
                     env_list = args_list[5]
-                    pypath = _extract_pythonpath_from_env_list(env_list)
-                    if _should_propagate_to_child(executable_list, argv, pypath):
-                        args_list[5] = _inject_env_list(env_list)
+                    pypath = _extract_from_env_list(env_list, "PYTHONPATH")
+                    if _should_propagate_to_child(
+                        executable_list, argv, pypath, args_list[4]
+                    ):
+                        pairs = _hook_propagation_pairs()
+                    else:
+                        pairs = _node_child_pairs(
+                            executable_list,
+                            _extract_from_env_list(env_list, "NODE_OPTIONS"),
+                            _extract_from_env_list(env_list, "PATH"),
+                            args_list[4],
+                        )
+                    if pairs:
+                        args_list[5] = _inject_env_list(env_list, pairs)
                 return orig_fork_exec(*args_list, **kwargs)
 
             _wrapped_fork_exec.__alk_child_env__ = True  # type: ignore[attr-defined]
@@ -1047,19 +1305,15 @@ def _install_child_env_hooks() -> None:
                 def _wrapped_spawn(
                     path: object, argv: object, env: object, *rest: object, **kw: object
                 ) -> object:
-                    pypath = ""
-                    if env is not None:
-                        try:
-                            val = env.get("PYTHONPATH", "")  # type: ignore[attr-defined]
-                            pypath = (
-                                os.fsdecode(val)
-                                if isinstance(val, (bytes, bytearray))
-                                else str(val)
-                            )
-                        except Exception:
-                            pypath = ""
+                    pypath = _env_text(env, "PYTHONPATH")
                     if _should_propagate_to_child(path, argv, pypath):
-                        env = _inject_env_mapping(env)
+                        pairs = _hook_propagation_pairs()
+                    else:
+                        pairs = _node_child_pairs(
+                            path, _env_text(env, "NODE_OPTIONS"), _env_text(env, "PATH")
+                        )
+                    if pairs:
+                        env = _inject_env_mapping(env, pairs)
                     return fn(path, argv, env, *rest, **kw)  # type: ignore[operator]
 
                 _wrapped_spawn.__alk_child_env__ = True  # type: ignore[attr-defined]
@@ -1071,11 +1325,15 @@ def _install_child_env_hooks() -> None:
 
 
 def install() -> None:
-    global _installed, _HOOK_AUTH_TOKEN, _CACHED_INGEST
+    global _installed, _HOOK_AUTH_TOKEN, _CACHED_INGEST, _PROJECT_ROOT
     if _installed:
         return
     _installed = True
     try:
+        try:
+            _PROJECT_ROOT = _dir_roots(os.getcwd())
+        except OSError:
+            _PROJECT_ROOT = ()
         token = os.environ.pop(_HOOK_AUTH_ENV, "").strip()
         if token:
             _HOOK_AUTH_TOKEN = token

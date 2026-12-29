@@ -222,6 +222,7 @@ class _PrefetchedEpisode:
     episode: sdk.Episode | None = None
     prompt: str | None = None
     observation: sdk.Observation | None = None
+    agent_brief: str | None = None
     dropped: Dropped | None = None
     fatal_error: BaseException | None = None
 
@@ -346,6 +347,10 @@ class FutureAgiEnvironment:
     _tool_name_map: Mapping[str, str] = {}
     _listed_tool_schemas: Mapping[str, Mapping[str, Any]] = {}
     _speech_tool: str | None = None
+    # The environment's brief for its agent, read from the probe episode's listing; None when it has none.
+    _agent_brief: str | None = None
+    # True when the probe read that brief: each episode then reads its own, whose clock line is its own world's.
+    _brief_per_episode: bool = False
     _terminal_tool: str | None = None
     _terminal_arg: str | None = None
 
@@ -359,6 +364,7 @@ class FutureAgiEnvironment:
         self._initial_observation: sdk.Observation | None = None
         self._last_tool_media: tuple[Media, ...] = ()
         self._pending_answer: str | None = None
+        self._episode_brief: str | None = None
 
     @classmethod
     def prefetch(cls, tasks: Iterable[Any]) -> None:
@@ -427,7 +433,11 @@ class FutureAgiEnvironment:
                 else sdk.Observation(parts=(episode.prompt(),))
             )
             return _PrefetchedEpisode(
-                stack=stack, episode=episode, prompt=obs.text, observation=obs
+                stack=stack,
+                episode=episode,
+                prompt=obs.text,
+                observation=obs,
+                agent_brief=cls._read_episode_brief(episode),
             )
         except Exception as error:
             stack.close()
@@ -439,6 +449,14 @@ class FutureAgiEnvironment:
         except BaseException as fatal:
             stack.close()
             return _PrefetchedEpisode(fatal_error=fatal)
+
+    @classmethod
+    def _read_episode_brief(cls, episode: Any) -> str | None:
+        """This episode's own brief, from its own listing; None when the class reads none per episode."""
+        if not cls._brief_per_episode:
+            return None
+        # Not noted on the episode, so its terminal tool keeps the name it was opened with.
+        return str(episode._listing(format="openai", note=False).get("agent_brief") or "") or None
 
     def _close(self) -> None:
         coordinator = getattr(type(self), "_coordinator", None)
@@ -472,6 +490,7 @@ class FutureAgiEnvironment:
         self._initial_observation = None
         self._last_tool_media = ()
         self._pending_answer = None
+        self._episode_brief = None
         coordinator = getattr(type(self), "_coordinator", None)
         if coordinator is not None:
             key = _task_key(task_index=task_index, task=task)
@@ -486,6 +505,7 @@ class FutureAgiEnvironment:
                     return None
                 self._stack = entry.stack
                 self._episode = entry.episode
+                self._episode_brief = entry.agent_brief
                 coordinator.register_active(self)
                 obs = entry.observation or (
                     sdk.Observation(parts=(entry.prompt,))
@@ -517,6 +537,7 @@ class FutureAgiEnvironment:
                 if hasattr(self._episode, "observation")
                 else sdk.Observation(parts=(self._episode.prompt(),))
             )
+            self._episode_brief = self._read_episode_brief(self._episode)
             self._initial_observation = obs
             return obs if obs.media else obs.text
         except Exception as error:
@@ -771,12 +792,17 @@ def environment_factory(
     max_concurrent_sessions: int = DEFAULT_MAX_CONCURRENT_SESSIONS,
     reward_fn: RewardFn | None = None,
     tools: list[Mapping[str, Any]] | None = None,
+    agent_brief: str | None = None,
     **sdk_options: Any,
 ) -> type[FutureAgiEnvironment]:
     """A class for ``environment_factory``. Reads the tools from one short episode unless ``tools`` is given.
 
     When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
+
+    The probe's listing also carries the environment's ``agent_brief``, which opens the default system prompt. When
+    the probe read one, each episode reads its own from its own listing (the clock line is that episode's world's).
+    With ``tools=`` nothing reads it: pass ``agent_brief=`` too ("" for none); a brief passed in is used as given.
 
     Weighted reward::
 
@@ -799,6 +825,7 @@ def environment_factory(
         round=round,
         checkpoint=checkpoint,
     )
+    brief_per_episode = False
     if tools is None:
         with sdk.episode(
             environment,
@@ -810,6 +837,9 @@ def environment_factory(
             terminal = probe.terminal_tool
             terminal_arg = getattr(probe, "terminal_arg", None)
             openai_listing = probe._listing(format="openai")
+            if agent_brief is None:
+                agent_brief = str(openai_listing.get("agent_brief") or "") or None
+                brief_per_episode = agent_brief is not None
             for entry in openai_listing.get("tools") or []:
                 if isinstance(entry, Mapping):
                     ename = str(_function_part(entry).get("name") or "")
@@ -831,6 +861,13 @@ def environment_factory(
         terminal = None
         terminal_arg = None
         speech_tool = _speech_tool_from_specs(tools)
+        if agent_brief is None:
+            # Logged, not warned: callers that pass tools= count their warnings or turn them into errors.
+            logger.warning(
+                "environment_factory(tools=...) opens no probe episode, so the environment's agent brief (its role, "
+                "the world's clock, its policy) was not read: pass agent_brief= (the tool listing's `agent_brief`) or "
+                "put your own system prompt in every prompt, or the model is told only how to use the tools"
+            )
     gate = SessionGate.for_process(max_concurrent_sessions)
     namespace: dict[str, Any] = {
         "environment": environment,
@@ -866,6 +903,8 @@ def environment_factory(
     namespace["_tool_name_map"] = tool_name_map
     namespace["_listed_tool_schemas"] = listed_tool_schemas
     namespace["_speech_tool"] = speech_tool
+    namespace["_agent_brief"] = agent_brief
+    namespace["_brief_per_episode"] = brief_per_episode
     namespace["_terminal_tool"] = terminal
     namespace["_terminal_arg"] = terminal_arg
     return type(
@@ -921,8 +960,19 @@ def _is_futureagi_environment(obj: Any) -> bool:
     return False
 
 
-def _default_system_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
-    if getattr(env_cls, "_terminal_arg", None):
+def _default_system_prompt(env: FutureAgiEnvironment | type[FutureAgiEnvironment]) -> str:
+    """The environment's own brief for its agent when the listing served one (its role, the world's clock, what it
+    may do), then how to speak and end; the generic line alone only when the environment has no brief. An open
+    episode's own brief comes before its class's."""
+    brief = str(getattr(env, "_episode_brief", None) or getattr(env, "_agent_brief", None) or "").strip()
+    how = _tool_use_prompt(env)
+    return f"{brief}\n\n{how}" if brief else how
+
+
+def _tool_use_prompt(env_cls: FutureAgiEnvironment | type[FutureAgiEnvironment]) -> str:
+    # The platform's policy evaluation picks between the same two lines by the same test: an episode that takes
+    # its answer in the terminal call and has nobody to speak to.
+    if getattr(env_cls, "_terminal_arg", None) is not None and getattr(env_cls, "_speech_tool", None) is None:
         return sdk.CORPUS_SYSTEM_PROMPT
     raw_to_method = {
         raw: method for method, raw in getattr(env_cls, "_tool_name_map", {}).items()
@@ -944,13 +994,13 @@ def _default_system_prompt(env_cls: type[FutureAgiEnvironment]) -> str:
 
 
 def _with_default_system_prompt(
-    prompt: Any, env_cls: type[FutureAgiEnvironment]
+    prompt: Any, env: FutureAgiEnvironment | type[FutureAgiEnvironment]
 ) -> Any:
     if not isinstance(prompt, list):
         return prompt
     if any(isinstance(m, Mapping) and m.get("role") == "system" for m in prompt):
         return prompt
-    return [{"role": "system", "content": _default_system_prompt(env_cls)}, *prompt]
+    return [{"role": "system", "content": _default_system_prompt(env)}, *prompt]
 
 
 def _append_observation(
@@ -1161,9 +1211,14 @@ def _run_rollout_tools(
             )
         else:
             tool_messages.append({"role": "tool", "name": name, "content": content})
-        if env._ended or env.dropped is not None or env._fatal_error is not None:
+        if _rollout_over(env):
             break
     return tool_messages
+
+
+def _rollout_over(env: FutureAgiEnvironment) -> bool:
+    """Whether this rollout's episode takes no more turns: it ended, was dropped, or holds a fatal error."""
+    return bool(env._ended or env.dropped is not None or env._fatal_error is not None)
 
 
 def _generation_media_args(
@@ -1263,6 +1318,16 @@ def _generate_single_turn_resilient(
     return out_ids, (out_lps if saw_lps else None), errors
 
 
+def _warn_once(trainer: Any, key: str, text: str) -> None:
+    """Warn once per run (per trainer) for each key; every batch still marks its rows in ``alk_truncated``."""
+    warned = getattr(trainer, "_alk_warned", None)
+    if warned is None:
+        warned = trainer._alk_warned = set()
+    if key not in warned:
+        warned.add(key)
+        warnings.warn(text, stacklevel=3)
+
+
 def _drop_rollout(env: FutureAgiEnvironment, reason: str, detail: str) -> None:
     env.dropped = Dropped(f"{reason}: {detail}")
     env._close()
@@ -1334,6 +1399,7 @@ def make_rollout_func(
                 "logprobs": [],
                 "env_mask": [],
                 "rewards": [],
+                "alk_truncated": [],
             }
 
         batch_inputs = getattr(trainer, "_alk_batch_inputs", None)
@@ -1386,7 +1452,9 @@ def make_rollout_func(
             max_iters = getattr(trainer, "max_tool_calling_iterations", None)
         if max_iters is None:
             max_iters = DEFAULT_MAX_TOOL_CALLING_ITERATIONS
-        clipped_by_max_completion = False
+        # Rollouts cut off by the token budget or the tool-turn cap; still graded on the world as it stood.
+        clipped: set[int] = set()
+        capped: set[int] = set()
         pad_id = resolve_pad_id(tokenizer)
 
         try:
@@ -1411,7 +1479,8 @@ def make_rollout_func(
             prompt_ids: list[list[int]] = []
             row_media: list[RowMedia] = []
             for i, obs in enumerate(observations):
-                base_prompt = _with_default_system_prompt(prompts[i], env_classes[i])
+                # Built from the episode reset just opened, so the brief (and its clock line) is this episode's own.
+                base_prompt = _with_default_system_prompt(prompts[i], envs[i])
                 aug_prompt = (
                     _append_observation(base_prompt, obs)
                     if obs is not None
@@ -1495,12 +1564,7 @@ def make_rollout_func(
                     active_idxs = [
                         idx
                         for idx in active_idxs
-                        if idx not in stopped
-                        and not (
-                            envs[idx]._ended
-                            or envs[idx].dropped is not None
-                            or envs[idx]._fatal_error is not None
-                        )
+                        if idx not in stopped and not _rollout_over(envs[idx])
                     ]
                     if not active_idxs:
                         break
@@ -1589,11 +1653,7 @@ def make_rollout_func(
                     surviving: list[int] = []
                     for idx in idxs_with_tool:
                         env = envs[idx]
-                        if (
-                            env._ended
-                            or env.dropped is not None
-                            or env._fatal_error is not None
-                        ):
+                        if _rollout_over(env):
                             continue
                         msgs = tool_msgs_by_idx[idx]
                         msg_has_media = any(
@@ -1642,7 +1702,7 @@ def make_rollout_func(
                             and total_len > max_completion_length
                         ):
                             # Drop the entire suffix (and its media) so placeholder runs are never split.
-                            clipped_by_max_completion = True
+                            clipped.add(idx)
                             stopped.add(idx)
                             continue
                         suffix_by_idx[idx] = suffix
@@ -1708,7 +1768,7 @@ def make_rollout_func(
                                 - len(suffix)
                             )
                             if budget < len(post_seq):
-                                clipped_by_max_completion = True
+                                clipped.add(idx)
                                 stopped.add(idx)
                                 post_seq = post_seq[: max(0, budget)]
                                 if post_lp is not None:
@@ -1725,17 +1785,46 @@ def make_rollout_func(
                         last_turn_ids[idx] = post_seq
                         last_prefix_ids[idx] = next_prompt_ids[pos]
 
+                else:
+                    # Every tool turn was used: a rollout still going has an undelivered last turn.
+                    capped = {
+                        idx
+                        for idx in active_idxs
+                        if idx not in stopped and not _rollout_over(envs[idx])
+                    }
+
             # Phase 3: concurrent finish() + LLM-judge grading across all N rollouts.
             # Calling get_reward() on the caller thread avoids nested executor deadlock: the first
             # get_reward() triggers coordinator.finish_all_and_wait(), submitting all active
             # episodes to the coordinator's ThreadPoolExecutor at once.
             rewards = [env.get_reward() for env in envs]
-            if clipped_by_max_completion and max_completion_length is not None:
-                longest = max((len(c) for c in completion_ids), default=0)
-                warnings.warn(
-                    f"episode completion reached max_completion_length={max_completion_length} "
-                    f"(longest={longest}); increase max_completion_length so episodes are not truncated",
-                    stacklevel=2,
+            # What cut each row off, or None, so a cut-off episode is not read as a failed attempt. Returned as
+            # ``alk_truncated``: TRL copies extra rollout keys over same-named dataset columns.
+            truncated = [
+                "max_completion_length"
+                if idx in clipped
+                else "max_tool_calling_iterations"
+                if idx in capped
+                else None
+                for idx in range(len(envs))
+            ]
+            if capped:
+                _warn_once(
+                    trainer,
+                    "max_tool_calling_iterations",
+                    f"{len(capped)} of {len(envs)} episodes were cut off by max_tool_calling_iterations={int(max_iters)} "
+                    "before they ended themselves. A cut-off episode is graded on the world as it stood, so most read "
+                    "as failed; increase max_tool_calling_iterations so episodes are not truncated",
+                )
+            if clipped and max_completion_length is not None:
+                _warn_once(
+                    trainer,
+                    "max_completion_length",
+                    f"{len(clipped)} of {len(envs)} episodes were cut off by "
+                    f"max_completion_length={max_completion_length}. That is a budget for the whole episode "
+                    "(every model turn plus every tool result and reply between them), not for one turn. "
+                    "A cut-off episode is graded on the world as it stood, so most read as failed; "
+                    "increase max_completion_length so episodes are not truncated",
                 )
 
             # Attach per-row media so TRL's old/ref log-prob passes (run right after rollout_func)
@@ -1750,6 +1839,7 @@ def make_rollout_func(
                 "logprobs": logprobs,
                 "env_mask": env_mask,
                 "rewards": rewards,
+                "alk_truncated": truncated,
             }
         finally:
             for cls in distinct_classes:
@@ -1796,8 +1886,7 @@ def _get_grpo_trainer_class() -> type:
             self._alk_batch_inputs: list[dict[str, Any]] | None = None
             self._alk_logp_media: list[RowMedia] | None = None
             self._alk_placeholder_ids: frozenset[int] = frozenset()
-            # The newest batch a rollout produced, exactly as TRL trained on it: ``prompt_ids``, ``completion_ids``,
-            # ``logprobs``, ``env_mask`` and ``rewards`` row by row, plus each row's ``tasks`` handle.
+            # The newest rollout batch as TRL trained on it; Path A (``make_rollout_func``) adds ``alk_truncated`` per row.
             self.last_rollout: dict[str, Any] | None = None
             # Labels reach whichever side plays the episodes: the environment class (Path A) or a Path B rollout.
             label_target = (

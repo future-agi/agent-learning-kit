@@ -14181,6 +14181,40 @@ def test_the_tool_trace_is_read_from_the_process_that_writes_it(tmp_path: Path, 
     assert "tool_spans_join" not in metadata
 
 
+def _traced_agent(body: dict[str, Any]) -> dict[str, Any]:
+    for process in body["processes"]:
+        if process["name"] == "agent":
+            process["environment"]["HARNESS_TOOL_TRACE"] = "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    return body
+
+
+@pytest.mark.parametrize("instances", [1, 2], ids=["one world", "after the conformance gate"])
+def test_the_reader_holds_the_token_of_the_agent_now_running(tmp_path: Path, instances: int) -> None:
+    source, bundle_dir = _provision_dirs(tmp_path)
+    provider = _sql_spy_provider()
+    runtimes = asyncio.run(
+        provider.provision(
+            _manifest(_traced_agent),
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=instances,
+            require_declared_user=False,
+        )
+    )
+
+    def running_token(runtime: Any) -> str:
+        return provider.agent_process(runtime).environment["ALK_HOOK_AUTH_TOKEN"]
+
+    assert len(runtimes) == instances
+    for runtime in runtimes:
+        started_with = running_token(runtime)
+        assert runtime.metadata["hook_auth_token"] == started_with
+        asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+        assert running_token(runtime) != started_with
+        assert runtime.metadata["hook_auth_token"] == running_token(runtime)
+
+
 def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_starts(tmp_path: Path) -> None:
     world_dir = tmp_path / "worlds" / "w0" / "svc"
     world_dir.mkdir(parents=True)
@@ -14243,6 +14277,70 @@ def test_the_sealed_harness_interpreter_falls_back_to_this_process_only_where_mi
     # Any other command is left exactly as sealed.
     assert runtime.harness_interpreter(command[1:]) == ["server.py"]
     assert runtime.harness_interpreter(["node", "x.js"]) == ["node", "x.js"]
+
+
+def test_a_process_whose_tool_calls_are_recorded_is_told_the_contracts_argument_names(
+    tmp_path: Path,
+) -> None:
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "tools": [
+                    {"name": "add_to_cart", "args": ["product_id", "quantity"]},
+                    {"name": "get_cart", "args": []},
+                    {"name": "", "args": ["empty_name"]},
+                    {"args": ["no_name"]},
+                ]
+            }
+        )
+    )
+    bindings = json.dumps([{"name": "add_to_cart", "module": "shop", "callable": "add"}])
+
+    def spawned(work: Path, setting: str | None, folder: Path | None) -> dict[str, dict[str, str]]:
+        def bound(body: dict[str, Any]) -> dict[str, Any]:
+            body["readiness"] = []
+            if setting:
+                body["processes"][2]["environment"] = {setting: bindings}
+            return body
+
+        manifest = _manifest(bound)
+        for name in ("tools-api", "agent"):
+            pr.build_tree_dir(work, name).mkdir(parents=True)
+        envs: dict[str, dict[str, str]] = {}
+
+        def fake_runner(argv, *, cwd, env, log_path, user=None, group=None):
+            envs[argv[0]] = dict(env)
+            return FakeHandle()
+
+        context = pr.SpawnContext(
+            work_directory=work,
+            port_plan=pr.plan_ports(manifest, instances=1),
+            credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
+            secret_values={},
+            secret_purposes={},
+            runner=fake_runner,
+            sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+            bundle_dir=folder,
+        )
+        pr.spawn_world(manifest, world_index=0, context=context)
+        return envs
+
+    for setting in ("ALK_WORLD_DOOR_BINDINGS", "ALK_TOOL_TRACE_BINDINGS"):
+        envs = spawned(tmp_path / setting, setting, bundle_dir)
+        told = {argv0: env["ALK_TOOL_DECLARED_ARGS"] for argv0, env in envs.items() if "ALK_TOOL_DECLARED_ARGS" in env}
+        assert {argv0: json.loads(names) for argv0, names in told.items()} == {
+            "python3": {"add_to_cart": ["product_id", "quantity"], "get_cart": []}
+        }
+
+    for work, setting, folder in (
+        ("unbound", None, bundle_dir),
+        ("no-contract", "ALK_WORLD_DOOR_BINDINGS", tmp_path / "missing"),
+        ("no-bundle", "ALK_WORLD_DOOR_BINDINGS", None),
+    ):
+        envs = spawned(tmp_path / work, setting, folder)
+        assert not [argv0 for argv0, env in envs.items() if "ALK_TOOL_DECLARED_ARGS" in env]
 
 
 def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_the_trainers_key(

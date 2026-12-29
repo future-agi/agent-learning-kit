@@ -663,6 +663,10 @@ def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_
     assert _deals_in(written) == left and len(left[first]) == len(deals[first]) - 3
 
 
+# How _deals_in reads a case dealt by count alone, with no cell named.
+ANY_CELL = ("", "")
+
+
 def _deals_in(said: str) -> dict[str, list[tuple[str, str]]]:
     """Each deal's cells, one entry per case, read from the deal lines the planner is handed."""
     deals: dict[str, list[tuple[str, str]]] = {}
@@ -673,6 +677,9 @@ def _deals_in(said: str) -> dict[str, list[tuple[str, str]]]:
             deals[current] = []
         elif current and line.startswith("  - "):
             placed, times = line[4:].rsplit(" x", 1)
+            if placed == "any cell":
+                deals[current] += [ANY_CELL] * int(times)
+                continue
             levels = dict(part.split("=") for part in placed.split(", "))
             deals[current] += [(levels["task"], levels["disposition"])] * int(times)
     return deals
@@ -882,6 +889,82 @@ def test_a_round_is_dealt_by_default_once_more_is_left_than_one_writer_s_share(t
     assert len(dealt) == 5 and all(len(cells) == 4 for cells in dealt.values())
     said = _text(asyncio.run(handlers["submit_scenario"](_case("d1-0", dealt["d1"][0], "d1"))))
     assert "kept" in said
+
+
+def _reopened(tmp_path, monkeypatch, saved_tasks: list[str]):
+    """A session on a suite that already holds one case per task given, with no grid declared."""
+    monkeypatch.delenv("ALK_HARNESS_DEAL_ABOVE", raising=False)
+    monkeypatch.delenv("ALK_HARNESS_CASES_PER_WRITER", raising=False)
+    plain = {axis: "plain" for axis in CANONICAL_AXES}
+    saved = [Scenario(name=f"saved-{index}", coverage={**plain, "task": task}) for index, task in enumerate(saved_tasks)]
+    monkeypatch.setattr(tools_module, "accept_scenario", _kept_as_given)
+    server, kept = scenario_tools(
+        _environment(tmp_path), tmp_path, tmp_path, wanted=max(len(saved), 1), can_grow=True, start_from=saved
+    )
+    return {one.name: one.handler for one in server.tools}, kept
+
+
+def test_adding_to_a_reopened_suite_with_no_grid_is_dealt_by_count_and_may_add_a_new_task(tmp_path, monkeypatch):
+    handlers, kept = _reopened(tmp_path, monkeypatch, ["t1", "t2", "t1"])
+    assert not asyncio.run(handlers["aim_for"]({"count": 503})).get("is_error")
+
+    # More than one writer's share is left: the session may not write them alone.
+    assert asyncio.run(handlers["submit_scenario"](_case("alone", ("t3", "hurried")))).get("is_error")
+    assert len(kept) == 3
+
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+    assert len(deals) == -(-500 // cases_per_writer()) >= 30
+    assert sum(deals.values(), []) == [ANY_CELL] * 500
+    # A task the suite never held is kept under a deal.
+    assert not asyncio.run(handlers["submit_scenario"](_case("new-task", ("t3", "hurried"), "d1"))).get("is_error")
+    assert len(kept) == 4
+
+
+# Only a plain Add (no asked_for) is dealt by count: one that asks for levels is never dealt, now or later.
+@pytest.mark.parametrize(
+    ("between", "then"),
+    [
+        (None, None),
+        ({"end_round": True}, {"count": 63}),
+        ({"deal": True}, {"count": 63}),
+    ],
+)
+def test_an_add_that_asks_for_levels_is_never_dealt_and_steers_no_later_round(tmp_path, monkeypatch, between, then):
+    handlers, kept = _reopened(tmp_path, monkeypatch, ["t1", "t2", "t3"])
+    assert not asyncio.run(handlers["aim_for"]({"count": 43, "asked_for": {"task": ["t1"]}})).get("is_error")
+    if between:
+        asyncio.run(handlers["suite_progress"](between))
+    if then:
+        assert not asyncio.run(handlers["aim_for"](then)).get("is_error")
+
+    assert not _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+    assert not asyncio.run(handlers["submit_scenario"](_case("alone", ("t2", "hurried")))).get("is_error")
+    assert len(kept) == 4
+
+
+def test_a_first_suite_with_no_grid_is_never_dealt(tmp_path, monkeypatch):
+    handlers, kept = _reopened(tmp_path, monkeypatch, [])
+    assert not asyncio.run(handlers["aim_for"]({"count": 100})).get("is_error")
+
+    for task in ("t1", "t2"):
+        assert not asyncio.run(handlers["submit_scenario"](_case(f"first-{task}", (task, "hurried")))).get("is_error")
+
+    assert len(kept) == 2 and not _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+
+
+def test_cannot_widen_with_no_grid_short_of_the_count_is_refused_and_changes_nothing(tmp_path, monkeypatch):
+    handlers, kept = _reopened(tmp_path, monkeypatch, ["t1", "t2", "t1"])
+    assert not asyncio.run(handlers["aim_for"]({"count": 303})).get("is_error")
+
+    cut = {"count": 50, "cannot_widen": "fifty is enough", "variations": True, "asked_for": {"task": ["t1"]}}
+    assert asyncio.run(handlers["aim_for"](cut)).get("is_error")
+    assert asyncio.run(handlers["aim_for"]({**cut, "count": 5, "variations": False, "axes": _grid()})).get("is_error")
+
+    # Variations stayed off, so a case still needs a deal; the count and grid are as they were and no level was asked for.
+    assert asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))).get("is_error")
+    assert len(kept) == 3
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
+    assert len(deals) == -(-300 // cases_per_writer()) and sum(deals.values(), []) == [ANY_CELL] * 300
 
 
 def test_a_suite_within_one_writer_s_share_needs_no_deal(tmp_path, monkeypatch):

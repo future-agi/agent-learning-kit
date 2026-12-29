@@ -1922,3 +1922,112 @@ def test_tool_trace_proxy_mcp_streamable_http_headers_and_405(monkeypatch):
     finally:
         proxy_server.shutdown()
         upstream.shutdown()
+
+
+def test_tool_trace_proxy_records_agent_tool_for_mcp_tools_call(monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib import request as url_request
+
+    from fi.alk.harness import tool_trace_proxy
+    from fi.alk.harness.world_door import HttpExecutor
+
+    seen_bodies: list[bytes] = []
+
+    class _Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            size = int(self.headers.get("content-length") or 0)
+            seen_bodies.append(self.rfile.read(size))
+            body = (
+                b'event: message\r\ndata: {"jsonrpc":"2.0","id":3,"result":'
+                b'{"content":[{"type":"text","text":"30 days"}],"isError":false}}\r\n\r\n'
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    log = MemoryLog()
+    door = WorldDoor(HttpExecutor(f"http://127.0.0.1:{upstream.server_port}"), log, DictRoster({}))
+    monkeypatch.setattr(tool_trace_proxy, "_door", lambda: door)
+    monkeypatch.setattr(tool_trace_proxy, "_channels_given", lambda: False)
+    proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), tool_trace_proxy.Handler)
+    threading.Thread(target=proxy_server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{proxy_server.server_port}"
+    try:
+        init_payload = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+        call_payload = (
+            b'{"jsonrpc":"2.0","id":3,"method":"tools/call",'
+            b'"params":{"name":"lookup_faq","arguments":{"topic":"return_policy"}}}'
+        )
+        for payload in (init_payload, call_payload):
+            req = url_request.Request(
+                f"{base}/mcp",
+                data=payload,
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            )
+            with url_request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200
+        assert seen_bodies == [init_payload, call_payload]
+        rows = log.rows()
+        assert len(rows) == 2
+        assert rows[0]["agent_tool"] is None
+        assert rows[1]["name"] == "mcp"
+        assert rows[1]["action"] == "mcp"
+        assert rows[1]["agent_tool"] == "lookup_faq"
+    finally:
+        proxy_server.shutdown()
+        upstream.shutdown()
+
+
+def test_tool_trace_proxy_extracts_mcp_tool_name_only_for_jsonrpc_tools_call(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from fi.alk.harness import tool_trace_proxy, world_door
+
+    assert tool_trace_proxy.mcp_tool_name is world_door.mcp_tool_name
+    assert (
+        world_door.mcp_tool_name(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "lookup_faq", "arguments": {"topic": "return_policy"}},
+            }
+        )
+        == "lookup_faq"
+    )
+    assert world_door.mcp_tool_name({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) == ""
+    assert world_door.mcp_tool_name({"method": "tools/call", "params": {"name": "lookup_faq"}}) == ""
+    assert world_door.mcp_tool_name({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "   "}}) == ""
+
+    # Confirm the standalone bundle layout (proxy.py + world_door.py without fi.alk) imports mcp_tool_name.
+    bundled = tmp_path / "tool-proxy"
+    bundled.mkdir()
+    (bundled / "proxy.py").write_bytes(Path(tool_trace_proxy.__file__).read_bytes())
+    (bundled / "world_door.py").write_bytes(Path(world_door.__file__).read_bytes())
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                f"import sys; sys.path.insert(0, {str(bundled)!r}); import proxy; "
+                'assert proxy.mcp_tool_name({"jsonrpc": "2.0", "id": 1, "method": "tools/call", '
+                '"params": {"name": "lookup_faq", "arguments": {}}}) == "lookup_faq"'
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr

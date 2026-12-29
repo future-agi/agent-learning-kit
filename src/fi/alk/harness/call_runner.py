@@ -121,6 +121,7 @@ from .world_door import (
     is_committed,
     is_read,
     logged_as,
+    mcp_tool_name,
     named_alike,
     numbered_call,
     own_tool,
@@ -168,7 +169,7 @@ from .usage import (
 from .scenario import DEFAULT_VOICEMAIL_STYLE, voicemail_enabled
 from .scenario_clock import dated_document, record_date_shift
 from .voicemail_audio import clip_for
-from .simulation_worker_events import CREWAI_SCOPE, crewai_withheld
+from .simulation_worker_events import CREWAI_SCOPE, content_text, crewai_withheld
 from .simulator_voice import (
     CLEANUP_TIMEOUT_SECONDS,
     CONNECT_TIMEOUT_SECONDS,
@@ -1978,6 +1979,64 @@ def _action_log_rows(
     return logged_rows(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
 
 
+def _extract_mcp_jsonrpc_response(raw_result: Any, request_id: Any = None) -> dict[str, Any] | None:
+    """The JSON-RPC 2.0 response in a proxied MCP answer: a JSON body, or the events of an SSE (`text/event-stream`)
+    one, where the response to `request_id` is taken before any other; None when it holds none. An SSE line ends only
+    at CR or LF: `splitlines` also breaks on characters a JSON string may hold as they are (U+2028, U+0085)."""
+    if isinstance(raw_result, dict):
+        return (
+            raw_result
+            if raw_result.get("jsonrpc") == "2.0" and ("result" in raw_result or "error" in raw_result)
+            else None
+        )
+    if not isinstance(raw_result, str):
+        return None
+    events: list[list[str]] = [[]]
+    for line in re.split(r"\r\n|\n|\r", raw_result):
+        if not line:
+            events.append([])
+        elif line.startswith("data:"):
+            events[-1].append(line[5:].removeprefix(" "))
+    responses: list[dict[str, Any]] = []
+    for payload in (raw_result, *("\n".join(lines) for lines in events if lines)):
+        try:
+            parsed = json.loads(payload)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0" and ("result" in parsed or "error" in parsed):
+            responses.append(parsed)
+    own = [one for one in responses if request_id is not None and one.get("id") == request_id]
+    answered = own or responses
+    return answered[-1] if answered else None
+
+
+def _unwrap_mcp_tool_call(
+    arguments: Mapping[str, Any], raw_result: Any, ok: bool, error: str
+) -> tuple[dict[str, Any], Any, bool, str]:
+    """A proxied MCP `tools/call` row as the tool's own arguments, result, `ok` and error. The error an MCP answer
+    carries (a tool's `isError`, a JSON-RPC `error`) is a call that failed; whether the world refused it is the door's
+    `outcome` to say."""
+    given = arguments["params"].get("arguments")
+    tool_arguments = dict(given) if isinstance(given, dict) else {}
+    response = _extract_mcp_jsonrpc_response(raw_result, arguments.get("id"))
+    if response is None:
+        return tool_arguments, raw_result, ok, error
+    failure = response.get("error")
+    if failure is not None:
+        message = failure.get("message") if isinstance(failure, dict) else None
+        return tool_arguments, None, False, str(message or json.dumps(failure, default=str))
+    answer = response.get("result")
+    if not isinstance(answer, dict):
+        return tool_arguments, answer, ok, error
+    text = content_text(answer.get("content"))
+    result = text
+    if result is None:
+        result = answer if answer.get("structuredContent") is None else answer["structuredContent"]
+    if answer.get("isError") is True:
+        return tool_arguments, result, False, text or json.dumps(result, default=str)
+    return tool_arguments, result, ok, error
+
+
 def collect_tool_trace_calls(
     runtime: EnvironmentRuntime,
     *,
@@ -2039,21 +2098,24 @@ def collect_tool_trace_calls(
         if not isinstance(arguments, dict):
             arguments = {}
         ok = logged_ok(record.get("ok", True))
-        result = _structured(record.get("result"))
-        error = _truncate(str(record.get("error") or ""))
+        result, error = record.get("result"), str(record.get("error") or "")
         raw_at = record.get("at")
         at = float(raw_at) if isinstance(raw_at, (int, float)) else 0.0
         # The door says what happened; a row from before it did reads any failure as a refusal.
         outcome = record.get("outcome")
         refused = outcome == "refused" if outcome else not ok
+        mcp_tool = mcp_tool_name(arguments)
+        if mcp_tool:
+            name = mcp_tool
+            arguments, result, ok, error = _unwrap_mcp_tool_call(arguments, result, ok, error)
         row_call_id = _clean_call_execution_id(record.get("call_execution_id")) or active_call_id or ""
         calls.append(
             Call(
                 name=name,
                 arguments=arguments,
-                result=result,
+                result=_structured(result),
                 ok=ok,
-                error=error,
+                error=_truncate(error),
                 refused=refused,
                 at=at,
                 endpoint=str(record.get("endpoint") or ""),
@@ -7661,12 +7723,20 @@ class CallRunnerImpl:
         )
         agent_session_error: _AgentSessionError | None = None
         if should_inspect_agent_log:
+            from .process_diagnostics import filter_harness_diagnostic_redactions
+
+            filtered_target_secrets = (
+                filter_harness_diagnostic_redactions(
+                    self._context.target_provider_secret_values, target_only=True
+                )
+                or {}
+            )
             # Prefix keys by source so overlapping env names across target, simulator, and local
             # auth maps never overwrite one another before redaction.
             secret_values = {
                 **{
                     f"target:{key}": value
-                    for key, value in self._context.target_provider_secret_values.items()
+                    for key, value in filtered_target_secrets.items()
                 },
                 **{
                     f"simulator:{key}": value

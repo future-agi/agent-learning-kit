@@ -174,6 +174,19 @@ MCP_REQUEST_HEADERS = ("accept", "mcp-session-id", "mcp-protocol-version")
 MCP_RESPONSE_HEADERS = ("mcp-session-id",)
 
 
+def mcp_tool_name(arguments: Any) -> str:
+    """The tool an MCP `tools/call` request names, from its JSON-RPC 2.0 body; empty for any other call."""
+    if (
+        not isinstance(arguments, Mapping)
+        or arguments.get("jsonrpc") != "2.0"
+        or arguments.get("method") != "tools/call"
+        or not isinstance(arguments.get("params"), Mapping)
+    ):
+        return ""
+    name = arguments["params"].get("name")
+    return name.strip() if isinstance(name, str) else ""
+
+
 def forwarded(headers: Any, names: Iterable[str]) -> dict[str, str]:
     """The named headers whose value is printable ASCII, so none can split or inject a header."""
     if headers is None:
@@ -2556,11 +2569,15 @@ class SurfaceExecutor:
         desktop = self._resolve_desktop()
         browser = self._resolve_browser()
         if desktop is not None and self.browser is None:
-            res = (
-                dict(desktop.execute_action({"action": "screenshot"}, actor=AGENT))
-                if hasattr(desktop, "execute_action")
-                else {}
-            )
+            desktop_terminated = bool(getattr(desktop, "terminated", False))
+            if desktop_terminated:
+                res = {}
+            else:
+                res = (
+                    dict(desktop.execute_action({"action": "screenshot"}, actor=AGENT))
+                    if hasattr(desktop, "execute_action")
+                    else {}
+                )
             raw_b64 = res.get("image_base64")
             if isinstance(raw_b64, str) and raw_b64:
                 png = base64.b64decode(raw_b64)

@@ -278,12 +278,16 @@ class SSEReducer:
         if frame.event_id:
             self.last_event_id = frame.event_id
         if _matches(envelope, self.spec.failure):
-            message = _select(envelope, "data.message")
+            messages = (
+                _select(envelope, path)
+                for path in ("data.message", "data.error.message", "data.error")
+            )
             self._fail(
                 "sse_application",
-                message
-                if isinstance(message, str) and message
-                else "SSE endpoint declared failure",
+                next(
+                    (value for value in messages if isinstance(value, str) and value),
+                    "SSE endpoint declared failure",
+                ),
                 bytes_received,
             )
         matched: list[tuple[int, HTTPStreamText, str]] = []

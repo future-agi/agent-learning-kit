@@ -4,7 +4,8 @@ This is the lowest-common-denominator runtime boundary for a repository that shi
 command but no server or importable ``agent_callback``.  The submitted command remains the code
 under test.  Each turn is supplied via ``ALK_SUBPROCESS_INPUT`` (JSON stdin by default, raw text
 stdin, a literal argv slot, or a private per-turn temp file path) alongside explicit environment
-variables, and its stdout is returned as the assistant response.
+variables, and its stdout, without a tracing SDK's start-up banner, is returned as the assistant
+response.
 
 With ``ALK_SUBPROCESS_MODE=persistent`` the command is started once per conversation (the
 request's ``thread_id``) instead of once per turn. Each turn is written to its stdin as one JSON
@@ -180,43 +181,102 @@ INPUT_SPEC = _input_spec(COMMAND)
 PERSISTENT = _persistent_spec()
 
 
-_BANNER_SEP_CHARS = frozenset("-=+_|─━═ ")
+_TRACING_BANNER = re.compile(
+    r"^(?:\U0001F52D )?OpenTelemetry Tracing Details(?: \U0001F52D)?[ \t]*"
+    r"(?:\n\|(?:  .*|[ \t]*$))+"
+    r"(?:\n+`register` has set this TracerProvider.*\nTo disable this behavior.*)?\n?",
+    re.MULTILINE,
+)
 
 
-def _is_telemetry_banner_only(text: str) -> bool:
-    """Return True when ``text`` contains only an OpenTelemetry tracing startup banner."""
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    if not lines or "OpenTelemetry Tracing Details" not in lines[0]:
-        return False
-    banner_closed = False
-    for ln in lines[1:]:
-        stripped = ln.strip()
-        if banner_closed:
-            return False
-        if (
-            "set_global_tracer_provider" in stripped
-            or stripped.startswith("To disable this behavior")
-        ):
-            banner_closed = True
-            continue
-        if (
-            stripped.startswith("|")
-            or set(stripped) <= _BANNER_SEP_CHARS
-            or stripped.startswith("`register` has set this TracerProvider")
-        ):
-            continue
-        return False
-    return True
+_JSONRPC_ERROR_KEYS = frozenset({"jsonrpc", "id", "error"})
+_JSONRPC_ERROR_FIELD_KEYS = frozenset({"code", "message", "data"})
+
+
+def _jsonrpc_error_object_detail(obj: Any) -> str | None:
+    """Return a concise description when ``obj`` is a strict JSON-RPC 2.0 Section 5 error object."""
+    if not isinstance(obj, dict) or obj.keys() != _JSONRPC_ERROR_KEYS:
+        return None
+    if obj["jsonrpc"] != "2.0":
+        return None
+    req_id = obj["id"]
+    if req_id is not None and (
+        isinstance(req_id, bool) or not isinstance(req_id, (str, int))
+    ):
+        return None
+    error = obj["error"]
+    if not isinstance(error, dict) or not (error.keys() <= _JSONRPC_ERROR_FIELD_KEYS):
+        return None
+    code = error.get("code")
+    message = error.get("message")
+    if isinstance(code, bool) or not isinstance(code, int) or not isinstance(message, str):
+        return None
+    detail = f"code={code}, message={message[:200]}"
+    data = error.get("data")
+    if isinstance(data, str) and data.strip():
+        detail += f": {data.strip()[:200]}"
+    return detail
+
+
+def _jsonrpc_error_value_detail(parsed: Any) -> str | None:
+    single = _jsonrpc_error_object_detail(parsed)
+    if single is not None:
+        return single
+    if isinstance(parsed, list) and parsed:
+        first_detail: str | None = None
+        for elem in parsed:
+            elem_detail = _jsonrpc_error_object_detail(elem)
+            if elem_detail is None:
+                return None
+            if first_detail is None:
+                first_detail = elem_detail
+        return first_detail
+    return None
+
+
+def _jsonrpc_error_envelope_detail(text: str) -> str | None:
+    """Return a detail string when the entire reply consists strictly of JSON-RPC 2.0 error
+    envelope object(s) (single object, JSON-RPC batch array, or NDJSON lines)."""
+    stripped = text.strip()
+    if not stripped or not stripped.startswith(("{", "[")) or len(stripped) > 100_000:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+        if len(lines) < 2:
+            return None
+        first_detail: str | None = None
+        for line in lines:
+            if not line.startswith(("{", "[")):
+                return None
+            try:
+                item = json.loads(line)
+            except ValueError:
+                return None
+            line_detail = _jsonrpc_error_value_detail(item)
+            if line_detail is None:
+                return None
+            if first_detail is None:
+                first_detail = line_detail
+        return first_detail
+    return _jsonrpc_error_value_detail(parsed)
 
 
 def _response_text(stdout: str, stderr: str) -> str:
     cleaned = _ANSI.sub("", stdout).strip()
     if cleaned:
-        if _is_telemetry_banner_only(cleaned):
+        reply = _TRACING_BANNER.sub("", cleaned).strip()
+        if not reply:
             raise RuntimeError(
                 "submitted command produced only an OpenTelemetry tracing startup banner and no chat response"
             )
-        return cleaned[-20_000:]
+        rpc_error = _jsonrpc_error_envelope_detail(reply)
+        if rpc_error is not None:
+            raise RuntimeError(
+                f"submitted command returned a JSON-RPC 2.0 error envelope instead of a chat response ({rpc_error})"
+            )
+        return reply[-20_000:]
     detail = _ANSI.sub("", stderr).strip()
     if detail:
         raise RuntimeError(f"submitted command produced no stdout: {detail[-2000:]}")
@@ -365,7 +425,7 @@ def _invoke(
             stdin_data = ""
         elif mode is InputMode.STDIN_TEXT:
             argv, _ = _expand_command(COMMAND, utterance, environment)
-            stdin_data = utterance
+            stdin_data = utterance if utterance.endswith("\n") else utterance + "\n"
         else:
             argv, _ = _expand_command(COMMAND, utterance, environment)
             stdin_mode = os.environ.get("ALK_SUBPROCESS_STDIN_MODE", "").strip().lower()

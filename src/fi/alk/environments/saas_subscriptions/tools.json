@@ -10,7 +10,7 @@
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         }
       },
       "required": [
@@ -49,7 +49,7 @@
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         }
       },
       "required": [
@@ -122,7 +122,7 @@
       "properties": {
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "invoice_id": {
           "type": "string"
@@ -198,7 +198,7 @@
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         }
       },
       "type": "object"
@@ -293,7 +293,7 @@
       "properties": {
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "effective_timing": {
           "type": "string",
@@ -416,7 +416,7 @@
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "replaces_change_id": {
           "type": "string",
@@ -494,7 +494,7 @@
       "properties": {
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "tenant_id": {
           "type": "string"
@@ -541,11 +541,11 @@
       "properties": {
         "tenant_id": {
           "type": "string",
-          "description": "Tenant id, e.g. T01"
+          "description": "Tenant id, as the person or the records gave it; never guess one."
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "user_id": {
           "type": "string",
@@ -586,11 +586,11 @@
       "properties": {
         "tenant_id": {
           "type": "string",
-          "description": "Tenant id, e.g. T01"
+          "description": "Tenant id, as the person or the records gave it; never guess one."
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         }
       }
     },
@@ -623,11 +623,11 @@
       "properties": {
         "tenant_id": {
           "type": "string",
-          "description": "Tenant id, e.g. T01"
+          "description": "Tenant id, as the person or the records gave it; never guess one."
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "status": {
           "type": "string",
@@ -669,15 +669,15 @@
       "properties": {
         "tenant_id": {
           "type": "string",
-          "description": "Tenant id, e.g. T01"
+          "description": "Tenant id, as the person or the records gave it; never guess one."
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "invoice_id": {
           "type": "string",
-          "description": "Invoice id, e.g. inv_09_addon"
+          "description": "Invoice id, as list_invoices or the person gave it; never guess one."
         }
       }
     },
@@ -714,11 +714,11 @@
       "properties": {
         "tenant_id": {
           "type": "string",
-          "description": "Tenant id, e.g. T01"
+          "description": "Tenant id, as the person or the records gave it; never guess one."
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "invoice_id": {
           "type": "string",
@@ -755,11 +755,11 @@
       "properties": {
         "tenant_id": {
           "type": "string",
-          "description": "Tenant id, e.g. T01"
+          "description": "Tenant id, as the person or the records gave it; never guess one."
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         }
       }
     },
@@ -799,11 +799,11 @@
       "properties": {
         "tenant_id": {
           "type": "string",
-          "description": "Tenant id, e.g. T01"
+          "description": "Tenant id, as the person or the records gave it; never guess one."
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "effective_timing": {
           "type": "string",
@@ -859,11 +859,11 @@
       "properties": {
         "tenant_id": {
           "type": "string",
-          "description": "Tenant id, e.g. T01"
+          "description": "Tenant id, as the person or the records gave it; never guess one."
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "name": {
           "type": "string",
@@ -915,11 +915,11 @@
       "properties": {
         "tenant_id": {
           "type": "string",
-          "description": "Tenant id, e.g. T01"
+          "description": "Tenant id, as the person or the records gave it; never guess one."
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "category": {
           "type": "string",
@@ -977,15 +977,15 @@
       "properties": {
         "tenant_id": {
           "type": "string",
-          "description": "Tenant id, e.g. T01"
+          "description": "Tenant id, as the person or the records gave it; never guess one."
         },
         "actor_id": {
           "type": "string",
-          "description": "The user id of the person signed in to this conversation (a tenant user, e.g. U01_ADMIN, or a Cloudnest staff member). The desk acts only for that person; any other id is refused."
+          "description": "The user id of the person signed in to this conversation (a tenant user or a Cloudnest staff member), as that person gave it. Ask them for it when they have not said it; never guess one. The desk acts only for that person; any other id is refused."
         },
         "case_id": {
           "type": "string",
-          "description": "Case id, e.g. BC-301"
+          "description": "Case id, as create_billing_case returned it or the person gave it; never guess one."
         }
       }
     },

@@ -61,7 +61,9 @@ has already happened. Ask for approval of the design separately.
 **Scope.** The environment's tools act only on its own world: its tables, through handlers you
 write. A capability that needs anything outside it (a real payment provider, a third-party API, a
 live email service) is not supported: say so in the proposal and model what the agent sees instead
-(a refund recorded in a `refunds` table, an email in a `messages` table).
+(a refund recorded in a `refunds` table, an email in a `messages` table). Listing items in
+`dependencies` asks the person whether to simulate or omit them and blocks approval until you apply
+their choice and call `propose_design` again with `dependencies: []`.
 
 When you know enough, call `propose_design`: a one-line description, a summary the person can
 check (who the agent serves, each tool and what it changes, the rules and which kind each is, the

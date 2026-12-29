@@ -23,7 +23,7 @@ from contextlib import closing
 import sys
 import tempfile
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
@@ -45,6 +45,7 @@ from .catalogue import CATALOGUE
 from .scenario_tools import normalize_ip_or_host
 from .input_requests import env_read_patterns_for, strip_comments_preserving_lines
 from .source_model import LogicalType
+from .container_image.ddl_introspect import VENDOR_DIR_NAMES
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import (
     documented_ddl_statements as _documented_ddl_statements,
@@ -86,6 +87,7 @@ from .contract import (
     _CHANNEL_WORKER_ID,
     COMMAND_INPUT_FILE_PLACEHOLDER,
     COMMAND_MESSAGE_PLACEHOLDER,
+    EMBEDDED_STORE_MARKERS,
     AgentContract,
     CommandInput,
     CommandInputMode,
@@ -149,13 +151,14 @@ from .source_folder import (
     SubfolderNotFound,
     agent_folder,
     bind_runtime,
+    in_agent_scope,
     recorded_folder,
     recorded_root,
     refuse_unusable_folder,
     saved_runtime,
 )
 from .job import HarnessJob
-from .job import ProviderExecutionMode, SourceKind
+from .job import HarnessStage, ProviderExecutionMode, SourceKind
 from .process_preflight import preflight_bundle
 from .provision import source_fingerprint
 from .provider_lifecycle import ProviderRepositoryManifest, load_provider_manifest
@@ -178,7 +181,7 @@ from .node_workspace_compile import (
     plan_node_package_compile,
     plan_node_workspace_compile,
 )
-from .diagnostics import DiagnosticLocation, RepairOwner
+from .diagnostics import DiagnosticLocation, HarnessDiagnostic, RepairOwner
 from .failure_reasons import (
     FailureReason,
     ReasonCode,
@@ -202,6 +205,7 @@ class BundleAuthorError(RuntimeError):
         missing_inputs: Sequence[EnvironmentObligation | str] = (),
         reason_code: str = "",
         reason: FailureReason | None = None,
+        diagnostics: Sequence[HarnessDiagnostic] = (),
     ) -> None:
         super().__init__(message)
         self.missing_inputs: tuple[EnvironmentObligation | str, ...] = tuple(
@@ -209,6 +213,7 @@ class BundleAuthorError(RuntimeError):
         )
         self.reason_code: str = reason_code
         self.reason: FailureReason | None = reason
+        self.diagnostics: tuple[HarnessDiagnostic, ...] = tuple(diagnostics)
 
 
 class SealedScenarioRefused(BundleAuthorError):
@@ -1132,6 +1137,99 @@ def _compose_source_schema_paths(
     return discovered
 
 
+_COMPOSE_WALK_SKIP_DIRS = VENDOR_DIR_NAMES | frozenset(
+    {".venv", "venv", ".tox", "dist", "build"}
+)
+
+
+def _contained_compose_files(source: Path, *, limit: int = 1024) -> list[str]:
+    """Return sorted relative POSIX paths to non-symlink Compose files inside ``source``."""
+    if not source.is_dir() or source.is_symlink():
+        return []
+    try:
+        resolved_root = source.resolve()
+    except OSError:
+        return []
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = [
+            name
+            for name in sorted(dirnames)
+            if name not in _COMPOSE_WALK_SKIP_DIRS and not (current / name).is_symlink()
+        ]
+        for filename in sorted(filenames):
+            if filename not in COMPOSE_FILE_NAMES:
+                continue
+            candidate = current / filename
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(resolved_root):
+                continue
+            found.append(candidate.relative_to(source).as_posix())
+            if len(found) >= limit:
+                return sorted(found)
+    return sorted(found)
+
+
+def _unselected_compose_schema_paths(
+    source: Path, contract: dict[str, Any]
+) -> list[Path]:
+    """The schema a Compose file of the source mounts, for a contract whose own runtime mounts none."""
+    folder = recorded_folder(contract.get("runtime"))
+    for name in _contained_compose_files(source):
+        if folder and not in_agent_scope(PurePosixPath(name), PurePosixPath(folder)):
+            continue
+        try:
+            paths = _compose_source_schema_paths(
+                source, {"compose_file": name, "source_subfolder": folder}
+            )
+        except BundleAuthorError:
+            continue
+        if paths:
+            return paths
+    return []
+
+
+def _source_schema_required(
+    detail: str, *, source: Path, authoring: Path, contract: dict[str, Any]
+) -> BundleAuthorError:
+    """The missing-schema refusal, marked repairable when selecting Compose would supply a schema.
+
+    A contract that never declared the store behind ``world.sqlite`` is left unmarked: declaring
+    the store comes first.
+    """
+    message = f"generic_pipeline_source_schema_required: {detail}"
+    undeclared_store = (
+        contract.get("data_store") is None and (authoring / "world.sqlite").is_file()
+    )
+    paths = (
+        [] if undeclared_store else _unselected_compose_schema_paths(source, contract)
+    )
+    if not paths:
+        return BundleAuthorError(message)
+    root = source.resolve()
+    mounted = ", ".join(path.relative_to(root).as_posix() for path in paths)
+    return BundleAuthorError(
+        message,
+        diagnostics=(
+            HarnessDiagnostic.create(
+                stage=HarnessStage.BUILDING_ENVIRONMENT,
+                component="runtime_validation",
+                code="generated_runtime_plan_invalid",
+                message=(
+                    f"{message}; the selected runtime leaves out the Compose database that "
+                    f"mounts {mounted}"
+                ),
+            ),
+        ),
+    )
+
+
 def _source_schema_paths(
     source: Path, *, contract: dict[str, Any] | None = None
 ) -> list[Path]:
@@ -1473,17 +1571,7 @@ def _generic_postgres_seed_artifacts(
     store_kind = _store_kind(contract).strip().lower()
     normalized_store_kind = store_kind.replace("-", "_").replace(" ", "_")
     embedded_store = any(
-        marker in normalized_store_kind
-        for marker in (
-            "none",
-            "in_process",
-            "in_memory",
-            "memory",
-            "sqlite",
-            "filesystem",
-            "file_store",
-            "local_state",
-        )
+        marker in normalized_store_kind for marker in EMBEDDED_STORE_MARKERS
     )
     declared_tools = contract.get("tools")
     explicitly_tool_free = isinstance(declared_tools, list) and not declared_tools
@@ -1495,8 +1583,11 @@ def _generic_postgres_seed_artifacts(
     ):
         source_schemas = live.captured(authoring, source, job=job)
         if not source_schemas:
-            raise BundleAuthorError(
-                "generic_pipeline_source_schema_required: no source-owned PostgreSQL schema found"
+            raise _source_schema_required(
+                "no source-owned PostgreSQL schema found",
+                source=source,
+                authoring=authoring,
+                contract=contract,
             )
     if not canonical_world.is_file() and not legacy_world.is_file():
         raise BundleAuthorError(
@@ -1520,9 +1611,11 @@ def _generic_postgres_seed_artifacts(
                 source_schemas = rows
                 schema_sql = _postgres_schema_sql(rows, contract=contract)
             else:
-                raise BundleAuthorError(
-                    "generic_pipeline_source_schema_required: canonical World IR requires "
-                    "source-owned schema metadata"
+                raise _source_schema_required(
+                    "canonical World IR requires source-owned schema metadata",
+                    source=source,
+                    authoring=authoring,
+                    contract=contract,
                 )
         else:
             schema_sql = _sqlite_sql(
@@ -8344,10 +8437,18 @@ def resolve_environment_plan(
     )
     from .instrumentation_evidence import (
         langgraph_checkpoint_schemas,
+        uses_langchain_chat_models,
         uses_langgraph_postgres_checkpointer,
     )
 
     langgraph_postgres_checkpointer = uses_langgraph_postgres_checkpointer(agent_root)
+    langchain_gateway_model = uses_langchain_chat_models(agent_root) and (
+        job.routes_target_model_through_gateway()
+        or bool(
+            job.available_target_environment_names()
+            & {"OPENAI_BASE_URL", "OPENAI_API_BASE"}
+        )
+    )
     checkpoint_schemas = (
         langgraph_checkpoint_schemas(agent_root)
         if langgraph_postgres_checkpointer
@@ -8809,6 +8910,8 @@ def resolve_environment_plan(
                     _sdk_tracing_off_until_the_hook(environment)
             if langgraph_postgres_checkpointer:
                 environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
+            if langchain_gateway_model:
+                environment["ALK_LANGCHAIN_GATEWAY_MODEL"] = "1"
             if is_livekit and service_name == control_name:
                 environment.setdefault(
                     "LIVEKIT_AGENT_NAME",
@@ -9244,6 +9347,8 @@ def resolve_environment_plan(
             _sdk_tracing_off_until_the_hook(environment)
         if langgraph_postgres_checkpointer:
             environment["ALK_LANGGRAPH_POSTGRES_SETUP"] = "1"
+        if langchain_gateway_model:
+            environment["ALK_LANGCHAIN_GATEWAY_MODEL"] = "1"
         callback_entrypoint = (
             (
                 contract_interface_entrypoint
@@ -10049,7 +10154,16 @@ def resolve_environment_plan(
     trace_environment: dict[str, str] = {}
     # Read from the planned control process: a Compose command or Dockerfile CMD can be all that makes it Node.
     node_control = _node_control(processes, control_name)
-    if (runtime_model.command or compose) and not voice and not node_control:
+    if node_control and not voice:
+        processes = [
+            process.model_copy(
+                update={"environment": {**process.environment, **_NODE_TOOL_TRACE_ENVIRONMENT}}
+            )
+            if isinstance(process, SourceProcess) and process.name == control_name
+            else process
+            for process in processes
+        ]
+    elif (runtime_model.command or compose) and not voice:
         trace_environment = _source_tool_trace_environment(
             root,
             runtime_model,
@@ -10209,6 +10323,12 @@ _CALLBACK_SPAN_ENVIRONMENT = {
     "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl",
     "ALK_OBSERVE_FRAMEWORKS": "1",
     _SPANS_NEWLY_ON: "empty_list_only",
+}
+
+
+_NODE_TOOL_TRACE_ENVIRONMENT = {
+    "HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/agent-tool-calls.jsonl",
+    "ALK_NODE_TOOL_TRACE": "1",
 }
 
 
@@ -10776,7 +10896,7 @@ def _with_source_tool_trace(
         }
         if bindings:
             environment["ALK_TOOL_TRACE_BINDINGS"] = json.dumps(bindings)
-        if bindings or "ALK_OBSERVE_FRAMEWORKS" in environment:
+        if bindings or {"ALK_OBSERVE_FRAMEWORKS", "ALK_NODE_TOOL_TRACE"} & environment.keys():
             environment["HARNESS_TOOL_TRACE"] = "{{WORLD_DIR}}/agent-tool-calls.jsonl"
         updated.append(process.model_copy(update={"environment": environment}))
     return tuple(updated)
@@ -10975,7 +11095,25 @@ def _author_bundle_v2_impl(
             ):
                 # A source-owned framework server's API is deterministic; do not retain stale
                 # model-authored request shapes (an OpenAI chat route for ``langgraph dev``).
-                runtime = native_runtime
+                # Preserve only explicit selector/failure-rule overrides on the matching path.
+                native_interface = dict(native_runtime["interface"])
+                if (
+                    interface.get("protocol") == "json_template"
+                    and interface.get("path") == native_interface.get("path")
+                ):
+                    if (
+                        isinstance(interface.get("response_path"), str)
+                        and interface["response_path"].strip()
+                    ):
+                        native_interface["response_path"] = interface["response_path"]
+                    if (
+                        isinstance(interface.get("refusal_path"), str)
+                        and interface["refusal_path"].strip()
+                    ):
+                        native_interface["refusal_path"] = interface["refusal_path"]
+                    if interface.get("failure_rule") is not None:
+                        native_interface["failure_rule"] = interface["failure_rule"]
+                runtime = {**native_runtime, "interface": native_interface}
                 contract_body = {**contract_body, "runtime": runtime}
                 contract_interface_kind = "http"
         elif (

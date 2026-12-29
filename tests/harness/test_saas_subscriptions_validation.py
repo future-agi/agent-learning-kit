@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -33,9 +34,11 @@ from fi.alk.environments import designed
 from fi.alk.harness.catalogue import load_catalogue
 from fi.alk.harness.checks import reference_of, run_check, run_world_check
 from fi.alk.harness.folder import read_folder
-from fi.alk.harness.prove import run_steps
+from fi.alk.harness.prove import prepared, run_steps
 from fi.alk.harness.releases import WORLD
 from fi.alk.harness.scenario import Step
+from fi.alk.harness.world.kinds import resolve as world_kind
+from fi.alk.harness.world.runtime import GeneratedWorld
 from fi.alk.harness.world.snapshot import restore
 from scenario_quality import judge_reply, live_judge, passing_prefixes, passing_read_last, read_last
 
@@ -1227,3 +1230,61 @@ def test_a_slack_post_replays_with_its_key_and_posts_once(built: Path) -> None:
         assert len(desk) == 1
     finally:
         world.close()
+
+
+def _seeded(world, kind: str = "sqlite") -> set[str]:
+    """Every value the world holds, as its kind reads it: whichever store keeps it, not only a `world.sql`."""
+    return world_kind(kind).values_present(world)
+
+
+def _seeded_ids_named(world, tools, kind: str = "sqlite") -> list[str]:
+    """The ids the world holds that a tool description names."""
+    seeded = _seeded(world, kind)
+
+    def descriptions(node):
+        if isinstance(node, dict):
+            yield from (value for key, value in node.items() if key == "description" and isinstance(value, str))
+            node = list(node.values())
+        for one in node if isinstance(node, list) else ():
+            yield from descriptions(one)
+
+    words = [word.strip(".") for text in descriptions(tools) for word in re.findall(r"[\w@.-]+", text)]
+    # An id holds a digit; plain words ("user", "active") are seeded values too and are fine to say.
+    return [word for word in words if word in seeded and any(c.isdigit() for c in word)]
+
+
+def test_no_tool_description_names_a_seeded_id(built: Path) -> None:
+    """No tool description names an id the seeded world holds, or one a scenario's own `setup.py` seeds: a model
+    copies it and the desk refuses the call."""
+    tools = json.loads((HERE / "tools.json").read_text(encoding="utf-8"))
+    world = restore(built / WORLD)
+    try:
+        base = _seeded(world)
+        assert "U01_ADMIN" in base  # the built world's ids are what is read
+        assert _seeded_ids_named(world, tools) == []
+    finally:
+        world.close()
+
+    # Each scenario's world after its setup: the ids only that setup seeds are read too.
+    named, added = {}, set()
+    for key in KEYS:
+        world, applied, _ready = prepared(_scenario(key), built / WORLD)
+        try:
+            assert applied.ok, f"{key}: {applied.said}"
+            added |= _seeded(world) - base
+            if found := _seeded_ids_named(world, tools):
+                named[key] = found
+        finally:
+            world.close()
+    assert "APP-BL-407" in added  # seeded by one setup.py only, never by world.sql
+    assert named == {}
+
+    # A world with no SQL behind it is read the same way.
+    plain = GeneratedWorld(":memory:", kind="in_process")
+    try:
+        plain.put("users", {"role": "admin"}, key="K9_ROOT")
+        plain.put("documents", {"id": "DOC-7781", "state": "draft"})
+        tools = [{"name": "get_user", "description": "Read a user, for example K9_ROOT, or a draft like DOC-7781."}]
+        assert _seeded_ids_named(plain, tools, kind="in_process") == ["K9_ROOT", "DOC-7781"]
+    finally:
+        plain.close()

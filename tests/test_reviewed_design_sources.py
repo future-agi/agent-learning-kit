@@ -1095,6 +1095,112 @@ def test_detaching_a_server_still_removes_a_folder_no_other_server_reads(
     assert "its folder attached/kb2 removed" in result["content"][0]["text"]
 
 
+def test_propose_design_with_dependencies_offers_dependency_options_and_explains_block(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.design.tools import APPROVAL_OPTIONS, DEPENDENCY_OPTIONS
+
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
+    open_design(tmp_path, name="returns")
+    asked: list[tuple[str, list[dict[str, str]]]] = []
+    replies = iter(
+        [
+            "Simulate in world tables",
+            "Omit them",
+            "simulate Stripe, omit Twilio",
+            "Build this: Approve the design and start building",
+            "Build this",
+        ]
+    )
+
+    async def person(question, options):
+        asked.append((question, options))
+        return next(replies)
+
+    stage, tools = _stage(tmp_path, approve=person)
+    base = {
+        "one_liner": "Handle returns",
+        "summary": "Answer return requests",
+        "use_cases": ["Damaged item"],
+        "modality": "chat",
+        "dependencies": ["Stripe API", "Twilio SMS"],
+    }
+    try:
+        # 1. "Simulate in world tables" -> offers DEPENDENCY_OPTIONS (never "Build this"), tells model to simulate & clear dependencies
+        r1 = _tool(stage, "design", "propose_design", base)
+        assert not r1.get("is_error")
+        assert asked[0][1] == DEPENDENCY_OPTIONS
+        assert "Unresolved external dependencies" in asked[0][0]
+        assert all(opt["id"] != "approve" for opt in asked[0][1])
+        text1 = r1["content"][0]["text"]
+        assert "simulate the listed dependencies (Stripe API, Twilio SMS)" in text1
+        assert "dependencies=[]" in text1
+        assert load_design(tmp_path).stage == "interview"
+
+        # 2. "Omit them"
+        r2 = _tool(stage, "design", "propose_design", base)
+        text2 = r2["content"][0]["text"]
+        assert "omit the listed dependencies (Stripe API, Twilio SMS)" in text2
+        assert "dependencies=[]" in text2
+
+        # 3. Mixed free text
+        r3 = _tool(stage, "design", "propose_design", base)
+        text3 = r3["content"][0]["text"]
+        assert "cannot be approved while dependencies remain listed" in text3
+        assert "dependencies=[]" in text3
+
+        # 4. Stale "Build this" while dependencies remain non-empty
+        r4 = _tool(stage, "design", "propose_design", base)
+        text4 = r4["content"][0]["text"]
+        assert "cannot be approved while dependencies remain listed" in text4
+        assert "dependencies=[]" in text4
+
+        # 5. Re-propose with dependencies=[] -> offers APPROVAL_OPTIONS and approves to stage == "world"
+        r5 = _tool(stage, "design", "propose_design", {**base, "dependencies": []})
+        assert not r5.get("is_error")
+        assert asked[4][1] == APPROVAL_OPTIONS
+        assert "Unresolved external dependencies" not in asked[4][0]
+        assert load_design(tmp_path).stage == "world"
+    finally:
+        tools.world.close()
+
+
+def test_propose_design_missing_modality_and_dependencies_asks_modality_first(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.design.tools import MODALITY_OPTIONS
+
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
+    open_design(tmp_path, name="returns")
+    asked: list[tuple[str, list[dict[str, str]]]] = []
+
+    async def person(question, options):
+        asked.append((question, options))
+        return "Chat"
+
+    stage, tools = _stage(tmp_path, approve=person)
+    try:
+        res = _tool(
+            stage,
+            "design",
+            "propose_design",
+            {
+                "one_liner": "Handle returns",
+                "summary": "Answer return requests",
+                "use_cases": ["Damaged item"],
+                "dependencies": ["Stripe API"],
+            },
+        )
+        assert not res.get("is_error")
+        assert asked[0][1] == MODALITY_OPTIONS
+        # Must ask modality first without double-asking about dependencies in approval_question.
+        assert "How do people reach this agent?" in asked[0][0]
+        assert "Unresolved external dependencies" not in asked[0][0]
+        assert "modality chat" in res["content"][0]["text"]
+    finally:
+        tools.world.close()
+
+
 @pytest.fixture(autouse=True)
 def _source_judge_agrees(monkeypatch):
     """No judge runs offline, and a release now holds an unjudged case; these flows assume it agrees.
