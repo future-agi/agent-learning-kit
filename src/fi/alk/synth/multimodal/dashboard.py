@@ -221,7 +221,10 @@ def generate_dashboard_spec(
 
     # 1. Dual-axis panel chart (Monthly Revenue $M vs Operating Margin %)
     months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun")
-    rev_vals = tuple(round(rng.uniform(42.0, 96.0), 1) for _ in months)
+    rev_raw = [round(rng.uniform(42.0, 96.0), 1) for _ in months]
+    peak_r_idx = rng.randrange(len(months))
+    rev_raw[peak_r_idx] = round(max(rev_raw) + 6.3, 1)
+    rev_vals = tuple(rev_raw)
     # Guarantee unique argmax on both series
     margin_raw = [round(rng.uniform(14.0, 36.0), 1) for _ in months]
     peak_m_idx = rng.randrange(len(months))

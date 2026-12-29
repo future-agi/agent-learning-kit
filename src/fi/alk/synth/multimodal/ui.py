@@ -1525,6 +1525,39 @@ def build_saas_screen_spec(
         else:
             actions_list[0] = target_action
 
+    # Deduplicate any OTHER enabled toolbar action sharing eff_target_label (case-insensitively)
+    # so eff_target_label renders on ONLY ONE enabled unoccluded control across toolbar + overlays.
+    if eff_target_label:
+        used_toolbar_low = {a.label.casefold() for a in actions_list} | {eff_target_low}
+        fallback_labels = (
+            "Manage Views",
+            "Audit Log",
+            "Share Snapshot",
+            "Archive Item",
+            "Bulk Update",
+            "Configure Alerts",
+        )
+        for idx, act in enumerate(actions_list):
+            if (
+                not act.disabled
+                and not act.aria_disabled
+                and act.key != "btn_custom_target"
+                and act.label.casefold() == eff_target_low
+            ):
+                replacement_lbl = next(
+                    (cand for cand in fallback_labels if cand.casefold() not in used_toolbar_low),
+                    f"{act.label} Settings",
+                )
+                used_toolbar_low.add(replacement_lbl.casefold())
+                actions_list[idx] = UIActionSpec(
+                    act.key,
+                    replacement_lbl,
+                    f"trigger {replacement_lbl}",
+                    act.style,
+                    disabled=False,
+                    aria_disabled=False,
+                )
+
     # Render any additional custom target_controls not yet placed
     placed_labels = {a.label.casefold() for a in actions_list}
     if eff_target_label:
@@ -1564,19 +1597,25 @@ def build_saas_screen_spec(
             placed_labels.add(lbl.casefold())
 
     if disabled_lookalike:
-        # Ensure a visually identical primary-styled disabled look-alike button exists on the toolbar.
+        # Ensure a visually identical primary-styled disabled look-alike button exists on the toolbar,
+        # without clobbering a custom disabled control supplied via target_controls.
         lookalike_lbl = eff_target_label or actions_list[0].label
+        lookalike_spec = UIActionSpec(
+            "btn_disabled_lookalike",
+            lookalike_lbl,
+            f"disabled look-alike of {lookalike_lbl}",
+            "primary",
+            disabled=True,
+            aria_disabled=False,
+        )
+        placed_lookalike = False
         for idx, act in enumerate(actions_list):
-            if act.disabled and not act.aria_disabled:
-                actions_list[idx] = UIActionSpec(
-                    "btn_disabled_lookalike",
-                    lookalike_lbl,
-                    f"disabled look-alike of {lookalike_lbl}",
-                    "primary",
-                    disabled=True,
-                    aria_disabled=False,
-                )
+            if act.disabled and not act.aria_disabled and not act.key.startswith("btn_ctrl_disabled_"):
+                actions_list[idx] = lookalike_spec
+                placed_lookalike = True
                 break
+        if not placed_lookalike:
+            actions_list.append(lookalike_spec)
 
     actions = tuple(actions_list)
     actions_bar_html = _render_actions_bar(actions)
@@ -1591,6 +1630,11 @@ def build_saas_screen_spec(
         )
         if target_in_dropdown and eff_target_label:
             dd_opts = [eff_target_label, *[o for o in dd_opts if o.casefold() != eff_target_low]][:4]
+        elif eff_target_label:
+            dd_opts = [o for o in dd_opts if o.casefold() != eff_target_low]
+            if not dd_opts:
+                dd_opts = ["Export as JSON", "Schedule Weekly Digest"]
+                dd_opts = [o for o in dd_opts if o.casefold() != eff_target_low] or ["Inspect Options"]
         dd_items_html = "".join(
             f'<button type="button" class="dropdown-item" role="menuitem" '
             f'data-gt="dropdown_opt_{idx}" data-gt-id="dropdown_opt_{idx}" '
@@ -1606,6 +1650,8 @@ def build_saas_screen_spec(
     if "toast" in norm_overlays:
         eff_toast_text = str(toast_text or profile.toast_text)
         eff_toast_btn = eff_target_label if (target_in_toast and eff_target_label) else "Dismiss"
+        if not target_in_toast and eff_target_label and eff_toast_btn.casefold() == eff_target_low:
+            eff_toast_btn = "Close Notice" if eff_target_low != "close notice" else "Hide Alert"
         toast_html = (
             '<div class="toast-banner" role="status" data-gt="toast_banner" '
             'data-gt-id="toast_banner" data-gt-role="toast">'
@@ -1624,8 +1670,17 @@ def build_saas_screen_spec(
         if target_in_modal and eff_target_label:
             if any(tok in eff_target_low for tok in ("cancel", "dismiss", "close")):
                 cancel_lbl = eff_target_label
+                if confirm_lbl.casefold() == eff_target_low:
+                    confirm_lbl = "Apply Changes"
             else:
                 confirm_lbl = eff_target_label
+                if cancel_lbl.casefold() == eff_target_low:
+                    cancel_lbl = "Go Back"
+        elif eff_target_label:
+            if cancel_lbl.casefold() == eff_target_low:
+                cancel_lbl = "Close Dialog"
+            if confirm_lbl.casefold() == eff_target_low:
+                confirm_lbl = "Apply Changes"
         modal_html = (
             '<dialog open class="ui-modal" data-gt="modal_dialog" '
             'data-gt-id="modal_dialog" data-gt-role="dialog">'
@@ -1650,6 +1705,7 @@ def build_saas_screen_spec(
         )
     )
 
+    alerts_btn_label = "Notifications" if eff_target_low == "alerts (2)" else "Alerts (2)"
     body = f"""
     <div class="app-frame">
       <header class="topnav">
@@ -1660,7 +1716,7 @@ def build_saas_screen_spec(
         </div>
         <div class="topnav-right">
           <input class="search-input" type="text" value="status:active" readonly data-gt="global_search" data-gt-id="global_search" data-gt-role="input" />
-          <button type="button" class="icon-btn" data-gt="btn_notifications" data-gt-id="btn_notifications" data-gt-role="button">Alerts (2)</button>
+          <button type="button" class="icon-btn" data-gt="btn_notifications" data-gt-id="btn_notifications" data-gt-role="button">{_esc(alerts_btn_label)}</button>
         </div>
       </header>
       <div class="workspace">

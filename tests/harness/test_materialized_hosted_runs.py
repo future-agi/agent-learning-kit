@@ -827,7 +827,7 @@ def test_ocr_document_pass_and_fail_including_damage_occlusion(tmp_path: Path) -
             "media_bytes": _TINY_PNG,
             "verifier_id": "document_fields.v1",
             "ground_truth": {
-                "fields": {"invoice_number": "INV-2026-0042", "grand_total": "52340.00"},
+                "fields": {"invoice_number": "INV-2026-0043", "grand_total": "52340.00"},
                 "field_types": {"invoice_number": "string", "grand_total": "currency"},
             },
         },
@@ -851,7 +851,7 @@ def test_ocr_document_pass_and_fail_including_damage_occlusion(tmp_path: Path) -
             "media_bytes": _TINY_PNG,
             "verifier_id": "document_fields_with_damage.v1",
             "ground_truth": {
-                "fields": {"vendor_name": "Acme Corp", "tax_id": None},
+                "fields": {"vendor_name": "Beta Corp", "tax_id": None},
                 "occluded_fields": ["tax_id"],
             },
         },
@@ -862,11 +862,11 @@ def test_ocr_document_pass_and_fail_including_damage_occlusion(tmp_path: Path) -
             {"invoice_number": "INV-2026-0042", "grand_total": "$52,340.00"}
         ),
         "[case:clean_fail]": json.dumps(
-            {"invoice_number": "INV-2026-0042", "grand_total": "99999.00"}
+            {"invoice_number": "INV-2026-0043", "grand_total": "99999.00"}
         ),
         "[case:damaged_pass]": json.dumps({"vendor_name": "Acme Corp", "tax_id": None}),
         "[case:damaged_fail]": json.dumps(
-            {"vendor_name": "Acme Corp", "tax_id": "FAKE-9999"}
+            {"vendor_name": "Beta Corp", "tax_id": "FAKE-9999"}
         ),
     }
 
@@ -930,9 +930,9 @@ def test_speech_asr_pass_and_fail_sends_input_audio_part(tmp_path: Path) -> None
             "media_bytes": _TINY_WAV,
             "verifier_id": "asr_error_rate.v1",
             "ground_truth": {
-                "reference": "my otp code is four eight two nine",
-                "spoken_form": "my otp code is four eight two nine",
-                "written_form": "my otp code is 4829",
+                "reference": "my verification pin is four eight two nine",
+                "spoken_form": "my verification pin is four eight two nine",
+                "written_form": "my verification pin is 4829",
                 "error_unit": "wer",
             },
         },
@@ -976,12 +976,12 @@ def test_multimodal_vqa_numeric_and_mcq_pass_and_fail(tmp_path: Path) -> None:
         },
         {
             "key": "02_num_fail",
-            "prompt": "[case:num_fail] What is the total Q3 ARR ($M)?",
+            "prompt": "[case:num_fail] What is the total Q4 ARR ($M)?",
             "media_kind": "image",
             "media_mime": "image/png",
             "media_bytes": _TINY_PNG,
             "verifier_id": "numeric_answer.v1",
-            "ground_truth": {"reference": 42.5},
+            "ground_truth": {"reference": 48.5},
         },
         {
             "key": "03_mcq_pass",
@@ -994,12 +994,12 @@ def test_multimodal_vqa_numeric_and_mcq_pass_and_fail(tmp_path: Path) -> None:
         },
         {
             "key": "04_mcq_fail",
-            "prompt": "[case:mcq_fail] Which region grew fastest?\nA) NA\nB) EMEA\nC) APAC\nD) LATAM",
+            "prompt": "[case:mcq_fail] Which region grew slowest?\nA) NA\nB) EMEA\nC) APAC\nD) LATAM",
             "media_kind": "image",
             "media_mime": "image/png",
             "media_bytes": _TINY_PNG,
             "verifier_id": "mcq_vqa.v1",
-            "ground_truth": {"reference": "C"},
+            "ground_truth": {"reference": "D"},
         },
     ]
     responses_by_tag = {
@@ -1052,7 +1052,7 @@ def test_procedural_sim_wordle_interactive_tool_loop_and_inv2(tmp_path: Path) ->
             "media_mime": "",
             "media_bytes": None,
             "verifier_id": "wordle_exact.v1",
-            "ground_truth": {"target_word": secret_word, "max_guesses": 2},
+            "ground_truth": {"target_word": "drift", "max_guesses": 2},
         },
     ]
 
@@ -1115,15 +1115,15 @@ def test_procedural_sim_card_arithmetic_pass_and_fail(tmp_path: Path) -> None:
         },
         {
             "key": "02_cards_fail",
-            "prompt": "[case:cards_fail] Combine cards [8, 2, 3, 1] to reach target 24.",
+            "prompt": "[case:cards_fail] Combine cards [9, 3, 2, 2] to reach target 24.",
             "media_kind": "",
             "media_mime": "",
             "media_bytes": None,
             "verifier_id": "card_arithmetic.v1",
             "ground_truth": {
-                "cards": [{"rank": 8}, {"rank": 2}, {"rank": 3}, {"rank": 1}],
+                "cards": [{"rank": 9}, {"rank": 3}, {"rank": 2}, {"rank": 2}],
                 "target": 24,
-                "solution": "(8 - 2) * (3 + 1)",
+                "solution": "(9 - 3) * (2 + 2)",
             },
         },
     ]
@@ -1167,6 +1167,13 @@ def test_procedural_sim_portsim_interactive_tool_loop_pass_and_fail(tmp_path: Pa
         "verifier_id": "portsim_berth.v1",
     }
 
+    gt_fail = {
+        **gt,
+        "task_id": f"{world_init['task_id']}-fail",
+        "world_init": {**world_init, "task_id": f"{world_init['task_id']}-fail"},
+        "verifier_payload": {**verifier_payload, "task_id": f"{world_init['task_id']}-fail"},
+    }
+
     scenarios = [
         {
             "key": "01_portsim_pass",
@@ -1184,7 +1191,7 @@ def test_procedural_sim_portsim_interactive_tool_loop_pass_and_fail(tmp_path: Pa
             "media_mime": "",
             "media_bytes": None,
             "verifier_id": "portsim_berth.v1",
-            "ground_truth": gt,
+            "ground_truth": gt_fail,
         },
     ]
 
@@ -1394,7 +1401,7 @@ def test_ocr_cer_and_layout_detection_verifiers(tmp_path: Path) -> None:
             "media_mime": "image/png",
             "media_bytes": _TINY_PNG,
             "verifier_id": "ocr_cer.v1",
-            "ground_truth": {"reference": "Invoice #2026-0042 Total $500.00"},
+            "ground_truth": {"reference": "Invoice #2026-0043 Total $750.00"},
         },
         {
             "key": "03_layout_pass",
@@ -1415,7 +1422,7 @@ def test_ocr_cer_and_layout_detection_verifiers(tmp_path: Path) -> None:
             "media_bytes": _TINY_PNG,
             "verifier_id": "layout_detection.v1",
             "ground_truth": {
-                "regions": [{"label": "table", "bbox": [10, 20, 300, 200]}],
+                "regions": [{"label": "table", "bbox": [20, 30, 320, 220]}],
             },
         },
     ]
@@ -2361,7 +2368,7 @@ def test_p2_2_per_field_mixed_pass_fail_damage_and_inv2_scan(tmp_path: Path) -> 
             "verifier_id": "document_fields.v1",
             "sub_goals": [],
             "ground_truth": {
-                "fields": {"gstin": secret_gstin, "grand_total": secret_total},
+                "fields": {"gstin": secret_gstin, "grand_total": "61250.00"},
                 "field_types": {"gstin": "string", "grand_total": "currency"},
             },
         },
@@ -2387,7 +2394,7 @@ def test_p2_2_per_field_mixed_pass_fail_damage_and_inv2_scan(tmp_path: Path) -> 
             "verifier_id": "document_fields_with_damage.v1",
             "sub_goals": [],
             "ground_truth": {
-                "fields": {"vendor_name": secret_vendor, "tax_id": None},
+                "fields": {"vendor_name": "Zenith Secret Freight LLP", "tax_id": None},
                 "occluded_fields": ["tax_id"],
             },
         },
@@ -2398,7 +2405,7 @@ def test_p2_2_per_field_mixed_pass_fail_damage_and_inv2_scan(tmp_path: Path) -> 
         "[case:mixed_undeclared]": json.dumps({"gstin": secret_gstin, "grand_total": "11111.00"}),
         "[case:damage_clean]": json.dumps({"vendor_name": secret_vendor, "tax_id": None}),
         "[case:damage_hallucinated]": json.dumps(
-            {"vendor_name": secret_vendor, "tax_id": "HALLUCINATED-TAX-ID"}
+            {"vendor_name": "Zenith Secret Freight LLP", "tax_id": "HALLUCINATED-TAX-ID"}
         ),
     }
 
@@ -2972,9 +2979,9 @@ def test_p1_7_wordle_interactive_enforces_hard_mode() -> None:
 
     # Target: "wound".
     # Turn 1: guess "sound" -> s=absent, o=correct, u=correct, n=correct, d=correct
-    # Turn 2: guess "crane" -> violates green locks (pos 2='o', etc.) -> REJECTED without consuming a guess!
+    # Turn 2: guess "crane" -> violates green locks (pos 2='o', etc.) -> REJECTED AND CONSUMES A TURN (matches game.py:693-705)!
     # Turn 3: guess "found" -> valid hard mode (keeps _ound) -> f=absent, o/u/n/d=correct
-    # Turn 4: guess "wound" -> solved in 3 valid guesses (not 4)!
+    # Turn 4: guess "wound" -> solved on guess 4 (including the consumed violation turn)!
     planned_guesses = ["sound", "crane", "found", "wound"]
     turn_idx = 0
 
@@ -3029,7 +3036,7 @@ def test_p1_7_wordle_interactive_enforces_hard_mode() -> None:
     assert state["solved"] is True
     assert state["hard_mode"] is True
     assert state["hard_mode_violations"] == 1
-    assert state["guesses_used"] == 3  # invalid hard-mode guess did NOT consume a turn
+    assert state["guesses_used"] == 4  # hard-mode violation consumes a guess (matches bench/runners/game.py)
     assert calls[1].ok is False
     assert "Hard-mode violation" in (calls[1].error or "")
 

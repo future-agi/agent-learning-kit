@@ -722,7 +722,7 @@ def process_speech_audio(
     if pre_codec_muts and has_telephony_codec:
         # 1. Environmental/room stages at source sample rate BEFORE telephony codec
         env_overrides: dict[str, Any] = dict(overrides or {})
-        env_overrides.update({"bandpass": None, "codec": None, "agc": None})
+        env_overrides.update({"bandpass": None, "butterworth_bandpass": None, "codec": None, "agc": None})
         env_pcm, env_sr, env_stanza = apply_synth_acoustic_chain(
             raw_arr,
             src_sr=int(src_sr),
@@ -827,7 +827,7 @@ def process_speech_audio(
         if st.get("stage") == "telephony_codec":
             lr = st.get("realised_loss_rate")
             if lr is None and isinstance(st.get("packet_loss"), Mapping):
-                lr = st["packet_loss"].get("loss_rate")
+                lr = st["packet_loss"].get("loss_realized", st["packet_loss"].get("loss_rate"))
             if lr is not None:
                 realised_loss_rates.append(float(lr))
     pre_rescale_clip_frac = clipped_fraction

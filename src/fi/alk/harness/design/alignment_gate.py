@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -46,14 +47,116 @@ FORBIDDEN_ANSWER_KEY_NAMES: frozenset[str] = frozenset(
         "should_flag",
         "expected_action",
         "oracle_verdict",
+        "is_valid",
+        "fraud_reason",
+        "compliance_status",
+        "audit_result",
+        "rejection_reason",
+        "approval_status",
+        "risk_score",
+        "decision",
+        "verdict",
+        "is_fraud",
+        "is_duplicate",
+        "ground_truth",
+        "answer_key",
+        "audit_status",
+        "fraud_status",
+        "decision_reason",
+        "flag_status",
+        "validation_result",
+        "validation_status",
+        "compliance_result",
+        "rejection_code",
+        "approval_decision",
+        "override_detected",
+        "is_compliant",
+        "is_compliant_gst",
     }
 )
 
-# Rhyming suffix families that MUST NEVER leak into agent-visible Wordle prompts on any split.
-_WORDLE_FAMILY_PATTERN_RE = re.compile(r"(?<![A-Za-z0-9])_([A-Za-z]{2,5})\b")
+FORBIDDEN_ANSWER_KEY_PREFIXES: tuple[str, ...] = (
+    "expected_",
+    "oracle_",
+    "answer_",
+    "should_",
+    "routing_",
+    "erp_",
+    "ground_truth",
+    "fraud_",
+    "discrepancy_",
+    "audit_",
+    "compliance_",
+    "rejection_",
+    "approval_",
+    "flag_",
+)
+
+_FORBIDDEN_MULTIWORD_PAGE_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (
+        key,
+        re.compile(
+            r"\b" + r"[\s_-]+".join(re.escape(part) for part in key.split("_")) + r"\b",
+            re.IGNORECASE,
+        ),
+    )
+    for key in sorted(FORBIDDEN_ANSWER_KEY_NAMES)
+    if "_" in key
+)
+_FORBIDDEN_PREFIX_SNAKE_PAGE_TEXT_RE = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(p) for p in FORBIDDEN_ANSWER_KEY_PREFIXES)
+    + r")[a-z0-9_]+\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_DECISION_VALUE_LINE_RE = re.compile(
+    r"\b(decision|verdict)\s*[:=]\s*(?:approve|approved|reject|rejected|flag|flagged|hold|pass|fail|block|post)\b",
+    re.IGNORECASE,
+)
+
+
+def is_forbidden_document_decision_key(key: str) -> bool:
+    """Return True if ``key`` is an ERP/oracle/decision key that must never appear on documents."""
+    raw = str(key or "").strip().lower()
+    snake = re.sub(r"[\s\-]+", "_", raw).strip("_")
+    if not snake:
+        return True
+    if snake in FORBIDDEN_ANSWER_KEY_NAMES:
+        return True
+    if any(snake.startswith(prefix) for prefix in FORBIDDEN_ANSWER_KEY_PREFIXES):
+        return True
+    from ...synth.document.templates import is_non_document_decision_key  # noqa: PLC0415
+
+    return bool(is_non_document_decision_key(snake))
+
+
+def _find_forbidden_decision_keys_in_page_text(page_text: str) -> list[str]:
+    """Scan rendered document ``page_text`` for snake_case and Title Case/space-separated decision keys."""
+    text = str(page_text or "")
+    if not text.strip():
+        return []
+    hits: set[str] = set()
+    for key, pattern in _FORBIDDEN_MULTIWORD_PAGE_TEXT_PATTERNS:
+        if pattern.search(text):
+            hits.add(key)
+    for m in _FORBIDDEN_PREFIX_SNAKE_PAGE_TEXT_RE.finditer(text):
+        hits.add(m.group(0).lower())
+    for m in _FORBIDDEN_DECISION_VALUE_LINE_RE.finditer(text):
+        hits.add(m.group(1).lower())
+    return sorted(hits)
+
+
+# Rhyming suffix families that MUST NEVER leak into agent-visible Wordle fields on any split.
+_WORDLE_FAMILY_PATTERN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[_*?]([A-Za-z]{2,5})|-([A-Z]{2,5}))\b"
+)
 _WORDLE_SUFFIX_HINT_RE = re.compile(
-    r"\b(?:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern)\s+['\"]?_?([A-Za-z]{2,5})['\"]?"
-    r"|['\"]?_?([A-Za-z]{3,5})['\"]?\s+(?:suffix|family|cluster|rhyme))\b",
+    r"(?:\b(?:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern|set|group)\s+(?:of\s+)?['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
+    r"|['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?\s+(?:suffix|family|cluster|rhyme|rhyming\s+(?:family|trap|cluster|pattern))"
+    r"|ends?\s+(?:in|with)\s+['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
+    r"|ending\s+(?:in|with)\s+['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
+    r"|rhym(?:e|es|ing)\s+with\s+['\"`]?([A-Za-z]{3,6})['\"`]?"
+    r"|suffix\s+(?:of\s+|is\s+|[:=]\s*)['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?)\b)",
     re.IGNORECASE,
 )
 
@@ -512,7 +615,7 @@ def extract_brief_claims(scenario_doc: Mapping[str, Any]) -> list[BriefClaim]:
         if re.search(r"\badversarial\b", spaced_low):
             _add("Adversarial", True, source, "adversarial")
         for m_wf in _WORDLE_FAMILY_PATTERN_RE.finditer(text):
-            fam = "_" + m_wf.group(1).upper()
+            fam = "_" + (m_wf.group(1) or m_wf.group(2) or "").upper()
             _add("WordFamily", {"family": fam}, source, m_wf.group(0))
         if re.search(
             r"\b(?:fractions?\s+required|fraction\s+trap|non[- ]?integer\s+intermediate|requires?\s+fraction)\b",
@@ -709,7 +812,7 @@ def _audit_document_stage_b(
                         id="doc.tax_state_codes",
                         stage="B",
                         claim=f"gstin_state_codes={claimed_states}",
-                        observed=f"observed_prefixes={obs_prefixes}",
+                        observed=f"matched={st_ok}, observed_count={len(obs_prefixes)}",
                         verdict="PASS" if st_ok else "FAIL",
                         severity="BLOCK",
                     )
@@ -733,7 +836,7 @@ def _audit_document_stage_b(
                 id="doc.stamp_text",
                 stage="B",
                 claim=f"stamp text={expected_text!r}",
-                observed=f"found_stamps={found_texts}",
+                observed=f"matched={ok}, stamp_count={len(found_texts)}",
                 verdict="PASS" if ok else "FAIL",
                 severity="BLOCK",
             )
@@ -770,7 +873,7 @@ def _audit_document_stage_b(
                 id="doc.overwrite_target",
                 stage="B",
                 claim=f"handwritten_overwrite target_field={claimed_field or 'any_non_null'} with was_overwritten=True",
-                observed=f"target_fields={target_fields}, overwritten_gt_keys={overwritten_gt_keys}",
+                observed=f"matched={has_valid_target}, target_count={len(target_fields)}, overwritten_count={len(overwritten_gt_keys)}",
                 verdict="PASS" if has_valid_target else "FAIL",
                 severity="BLOCK",
             )
@@ -875,9 +978,12 @@ def _audit_document_stage_b(
         )
 
     # 7. Zero answer-key / decision keys leaked in page_text or OCR fields
-    page_text_low = str(ground_truth.get("page_text") or "").lower()
-    leaked_in_text = sorted(k for k in FORBIDDEN_ANSWER_KEY_NAMES if k in page_text_low)
-    leaked_in_fields = sorted(k for k in fields if str(k).lower() in FORBIDDEN_ANSWER_KEY_NAMES)
+    leaked_in_text = _find_forbidden_decision_keys_in_page_text(
+        str(ground_truth.get("page_text") or "")
+    )
+    leaked_in_fields = sorted(
+        str(k) for k in fields if is_forbidden_document_decision_key(str(k))
+    )
     all_leaked = sorted(set(leaked_in_text) | set(leaked_in_fields))
     checks.append(
         AlignmentCheck(
@@ -1386,7 +1492,6 @@ def _audit_procedural_stage_b(
     verifier_id = str(
         scenario_doc.get("verifier_id") or ground_truth.get("verifier_id") or ""
     ).strip().lower()
-    instruction = _agent_instruction(scenario_doc)
 
     # 1. Cards: requires_fraction matches claim
     if _get_claims(claims, "RequiresFraction"):
@@ -1451,24 +1556,76 @@ def _audit_procedural_stage_b(
                 )
             )
 
-        # Zero Wordle family / suffix leak in agent-visible prompt on ANY split!
-        leaked_patterns: list[str] = []
-        for m_fam in _WORDLE_FAMILY_PATTERN_RE.finditer(instruction):
-            leaked_patterns.append("_" + m_fam.group(1).upper())
-        for m_suf in _WORDLE_SUFFIX_HINT_RE.finditer(instruction):
-            tok = (m_suf.group(1) or m_suf.group(2) or "").upper()
-            if tok:
-                leaked_patterns.append(f"suffix_hint:{tok}")
+        # Zero Wordle family / suffix leak in ALL public scenario fields on ANY split!
+        leak_categories: set[str] = set()
         target_word = str(ground_truth.get("target_word") or "").strip().lower()
-        if target_word and re.search(rf"\b{re.escape(target_word)}\b", instruction, re.IGNORECASE):
-            leaked_patterns.append("target_word_in_prompt")
+        public_text_fields: list[tuple[str, str]] = []
+        for field_name in (
+            "name",
+            "brief",
+            "description",
+            "use_case",
+            "instruction",
+            "prompt",
+            "tests",
+        ):
+            raw_val = scenario_doc.get(field_name)
+            if isinstance(raw_val, str) and raw_val.strip():
+                public_text_fields.append((field_name, raw_val))
+        for list_field in ("tags", "keywords"):
+            raw_list = scenario_doc.get(list_field)
+            if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+                joined = " ".join(
+                    str(item).strip()
+                    for item in raw_list
+                    if isinstance(item, str) and item.strip()
+                )
+                if joined:
+                    public_text_fields.append((list_field, joined))
+
+        from .materialization import _WORDLE_STANDARD_BOILERPLATE_WORDS  # noqa: PLC0415
+
+        for field_name, field_text in public_text_fields:
+            if _WORDLE_FAMILY_PATTERN_RE.search(field_text):
+                leak_categories.add(f"family_pattern:{field_name}")
+            if _WORDLE_SUFFIX_HINT_RE.search(field_text):
+                leak_categories.add(f"suffix_hint:{field_name}")
+            if target_word and re.search(
+                rf"(?<!\w){re.escape(target_word)}(?!\w)", field_text, re.IGNORECASE
+            ):
+                if target_word not in _WORDLE_STANDARD_BOILERPLATE_WORDS:
+                    leak_categories.add(f"target_word:{field_name}")
+                else:
+                    explicit_leak_pat = re.compile(
+                        rf"(?:['\"`]{re.escape(target_word)}['\"`]"
+                        rf"|\b{re.escape(target_word.upper())}\b"
+                        rf"|(?:target|answer|secret|word)\s*(?:is|=|:)\s*['\"`]?{re.escape(target_word)}\b)"
+                    )
+                    if explicit_leak_pat.search(field_text):
+                        leak_categories.add(f"target_word:{field_name}")
+
+        def _has_word_family_key(node: Any) -> bool:
+            if isinstance(node, Mapping):
+                for k, v in node.items():
+                    if str(k).lower() in ("word_family", "rhyming_family"):
+                        return True
+                    if _has_word_family_key(v):
+                        return True
+            elif isinstance(node, (list, tuple)):
+                return any(_has_word_family_key(item) for item in node)
+            return False
+
+        for container_name in ("metadata", "quality"):
+            if _has_word_family_key(scenario_doc.get(container_name)):
+                leak_categories.add(f"word_family_key:{container_name}")
+
         checks.append(
             AlignmentCheck(
                 id="proc.wordle_family_leak",
                 stage="B",
-                claim="zero Wordle family/suffix or target_word leaks in agent prompt (any split)",
-                observed="clean" if not leaked_patterns else f"leaked={sorted(set(leaked_patterns))}",
-                verdict="PASS" if not leaked_patterns else "FAIL",
+                claim="zero Wordle family/suffix or target_word leaks in public scenario fields (any split)",
+                observed="clean" if not leak_categories else f"leak_categories={sorted(leak_categories)}",
+                verdict="PASS" if not leak_categories else "FAIL",
                 severity="BLOCK",
             )
         )
@@ -1574,17 +1731,30 @@ def _oracle_answer_for_single(
         return (str(ref_txt), None) if ref_txt is not None else (None, None)
 
     if vid == "wordle_exact.v1":
+        from ...bench.runners.game import WORDLE_50_WORDS, WORDLE_WORD_LENGTH, wordle_feedback  # noqa: PLC0415
+        from ...synth.procedural.wordle import (  # noqa: PLC0415
+            load_wordle_allowed_guesses,
+            load_wordle_answer_words,
+        )
+
         tw = str(ground_truth.get("target_word") or "").strip().lower()
-        if not tw:
+        if len(tw) != WORDLE_WORD_LENGTH or not (tw.isascii() and tw.isalpha()):
             return None, None
-        max_g = int(ground_truth.get("max_guesses") or 6)
-        return tw, {
-            "solved": True,
-            "done": True,
-            "guesses_used": 1,
-            "max_guesses": max_g,
-            "max_greens": len(tw),
-        }
+        raw_enforce_dict = ground_truth.get("enforce_dictionary")
+        enforce_dict = True if raw_enforce_dict is None else bool(raw_enforce_dict)
+        if enforce_dict:
+            allowed_words = (
+                frozenset(load_wordle_allowed_guesses())
+                | frozenset(load_wordle_answer_words())
+                | frozenset(WORDLE_50_WORDS)
+            )
+            if tw not in allowed_words:
+                return None, None
+        fb = wordle_feedback(tw, tw)
+        if len(fb) != WORDLE_WORD_LENGTH or not all(tag == "correct" for tag in fb):
+            return None, None
+        # Grade submitting the real target_word through wordle_exact.v1 without fabricated state!
+        return tw, None
 
     if vid in ("card_arithmetic.v1", "card_expression_verifier.v1"):
         for sk in ("solution", "example_solution", "oracle_expression", "reference"):
@@ -1612,21 +1782,11 @@ def _oracle_answer_for_single(
                 return sv.strip(), None
         return None, None
 
-    if vid in ("portsim_berth.v1", "airops_recovery.v1"):
-        vf = ground_truth.get("verifier_payload") if isinstance(ground_truth.get("verifier_payload"), Mapping) else {}
-        opt = float(
-            vf.get(
-                "floor_cost",
-                vf.get(
-                    "optimal_objective",
-                    vf.get("optimal_cost", ground_truth.get("optimal_cost", 0.0)),
-                ),
-            )
-        )
-        return "optimal", {
-            "audit": {"ok": True},
-            "charge": {"feasible": True, "charged_cost": opt, "clean_fraction": 1.0},
-        }
+    if vid == "portsim_berth.v1":
+        return _verify_portsim_oracle_state(ground_truth)
+
+    if vid == "airops_recovery.v1":
+        return _verify_airops_oracle_state(ground_truth)
 
     ref_any = ground_truth.get("reference", ground_truth.get("primary_reference", ground_truth.get("value")))
     if ref_any is not None:
@@ -1668,15 +1828,343 @@ def _construct_oracle_answer(
     return _oracle_answer_for_single(verifier_id, ground_truth)
 
 
+def _parse_finite_nonneg_float(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def _verify_portsim_oracle_state(
+    ground_truth: Mapping[str, Any],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Deterministically verify a PortSim task schema and replay its optimal plan when world_init exists."""
+    vf = (
+        ground_truth.get("verifier_payload")
+        if isinstance(ground_truth.get("verifier_payload"), Mapping)
+        else {}
+    )
+    proven_opt = vf.get("proven_optimal", ground_truth.get("proven_optimal"))
+    if proven_opt is False:
+        return None, None
+
+    raw_opt = next(
+        (
+            cand
+            for cand in (
+                vf.get("optimal_objective"),
+                vf.get("optimal_cost"),
+                ground_truth.get("optimal_cost"),
+                ground_truth.get("oracle_cost"),
+            )
+            if cand is not None
+        ),
+        None,
+    )
+    opt_cost = _parse_finite_nonneg_float(raw_opt)
+    if opt_cost is None:
+        return None, None
+
+    raw_naive = vf.get("naive_cost", ground_truth.get("naive_cost"))
+    if raw_naive is not None:
+        naive_cost = _parse_finite_nonneg_float(raw_naive)
+        if naive_cost is None or naive_cost + 1e-6 < opt_cost:
+            return None, None
+
+    optimal_plan = ground_truth.get("optimal_plan")
+    if optimal_plan is None and isinstance(vf.get("reference"), Mapping):
+        optimal_plan = vf["reference"].get("optimal_plan")
+    if not isinstance(optimal_plan, Sequence) or isinstance(optimal_plan, (str, bytes)) or not optimal_plan:
+        return None, None
+
+    world_init = ground_truth.get("world_init")
+    if isinstance(world_init, Mapping):
+        vessels = world_init.get("ships") or world_init.get("vessels")
+        if (
+            not str(world_init.get("task_id") or "").strip()
+            or not isinstance(vessels, Sequence)
+            or isinstance(vessels, (str, bytes))
+            or not vessels
+        ):
+            return None, None
+        if not all(isinstance(row, Mapping) for row in optimal_plan):
+            return None, None
+
+        # Procedural CP-SAT plans use {"ship", "section", "berth_hour"}; bundled runner plans use
+        # {"vessel_id", "berth_id", "start_hour"}. Replay BOTH through real PortSimWorld!
+        uses_procedural_rows = all(
+            "ship" in row and "section" in row and "berth_hour" in row
+            for row in optimal_plan
+        )
+        if uses_procedural_rows:
+            from ...synth.procedural.portsim import replay_portsim_plan_in_world  # noqa: PLC0415
+
+            try:
+                charge, verdict = replay_portsim_plan_in_world(
+                    world_init,
+                    vf or {"task_id": str(world_init["task_id"]), "optimal_cost": opt_cost},
+                    optimal_plan,
+                )
+            except Exception:  # noqa: BLE001
+                return None, None
+            crane_probs = list(charge.get("crane_pool_problems") or ())
+            audit_ok = bool(verdict.get("grading_status") == "graded" and not crane_probs)
+            return "optimal", {
+                "audit": {"ok": audit_ok, "problems": crane_probs},
+                "charge": dict(charge),
+            }
+
+        from ...bench.runners._sim import PortSimWorld  # noqa: PLC0415
+
+        try:
+            world = PortSimWorld(dict(world_init))
+            for row in optimal_plan:
+                vid = str(row.get("vessel_id") or "").strip()
+                bid = str(row.get("berth_id") or "").strip()
+                if not vid or not bid or "start_hour" not in row:
+                    return None, None
+                world.assign_berth(
+                    vessel_id=vid,
+                    berth_id=bid,
+                    start_hour=int(row["start_hour"]),
+                    cranes=int(row.get("cranes") or 1),
+                )
+            while not world.done_watches:
+                world.advance()
+            real_audit = world.audit()
+            real_charge = world.charge()
+        except Exception:  # noqa: BLE001
+            return None, None
+        return "optimal", {
+            "audit": dict(real_audit),
+            "charge": dict(real_charge),
+        }
+
+    # Schema-only fixture (no world_init): validated finite non-negative optimal_cost + non-empty optimal_plan.
+    return "optimal", {
+        "audit": {"ok": True},
+        "charge": {"feasible": True, "charged_cost": opt_cost, "clean_fraction": 1.0},
+    }
+
+
+def _verify_airops_oracle_state(
+    ground_truth: Mapping[str, Any],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Deterministically verify an AirOps task schema and replay optimal_deps through AirOpsWorld."""
+    vf = (
+        ground_truth.get("verifier_payload")
+        if isinstance(ground_truth.get("verifier_payload"), Mapping)
+        else {}
+    )
+    ref = vf.get("reference") if isinstance(vf.get("reference"), Mapping) else {}
+    proven_opt = vf.get("proven_optimal", ground_truth.get("proven_optimal"))
+    if proven_opt is False:
+        return None, None
+
+    anchor_raw = next(
+        (
+            cand
+            for cand in (
+                vf.get("anchor_cost"),
+                ground_truth.get("anchor_cost"),
+                vf.get("optimal_objective"),
+                vf.get("optimal_cost"),
+                ground_truth.get("optimal_cost"),
+                ground_truth.get("oracle_cost"),
+            )
+            if cand is not None
+        ),
+        None,
+    )
+    floor_raw = next(
+        (
+            cand
+            for cand in (
+                vf.get("floor_cost"),
+                ground_truth.get("floor_cost"),
+                anchor_raw,
+            )
+            if cand is not None
+        ),
+        None,
+    )
+    anchor_cost = _parse_finite_nonneg_float(anchor_raw)
+    floor_cost = _parse_finite_nonneg_float(floor_raw)
+    if anchor_cost is None or floor_cost is None or floor_cost > anchor_cost + 1e-6:
+        return None, None
+
+    deps: Mapping[str, Any] | None = None
+    for cand_deps in (
+        vf.get("optimal_deps"),
+        vf.get("floor_deps"),
+        ref.get("optimal_deps"),
+        ref.get("floor_deps"),
+        ground_truth.get("optimal_deps"),
+        ground_truth.get("floor_deps"),
+    ):
+        if isinstance(cand_deps, Mapping) and cand_deps:
+            deps = cand_deps
+            break
+
+    world_init = ground_truth.get("world_init")
+    if isinstance(world_init, Mapping):
+        flights = world_init.get("flights")
+        tails = world_init.get("tails") or world_init.get("aircraft")
+        if (
+            not str(world_init.get("task_id") or "").strip()
+            or not isinstance(flights, Sequence)
+            or isinstance(flights, (str, bytes))
+            or not flights
+            or not isinstance(tails, Sequence)
+            or isinstance(tails, (str, bytes))
+            or not tails
+        ):
+            return None, None
+        from ...bench.runners._sim import AirOpsWorld  # noqa: PLC0415
+
+        try:
+            world = AirOpsWorld(dict(world_init))
+            tail_ids = [
+                str(t["id"] if isinstance(t, Mapping) else t)
+                for t in tails
+                if (t.get("id") if isinstance(t, Mapping) else t)
+            ]
+            if not tail_ids:
+                return None, None
+            default_tail = tail_ids[0]
+            if deps is not None:
+                for flight in flights:
+                    if not isinstance(flight, Mapping):
+                        return None, None
+                    fid = str(flight.get("id") or "").strip()
+                    if not fid or fid not in deps:
+                        continue
+                    dep_val = deps[fid]
+                    if dep_val is None:
+                        world.cancel_flight(fid)
+                    else:
+                        tail_id = str(
+                            flight.get("tail_id") or flight.get("tail") or default_tail
+                        )
+                        world.reassign_flight(
+                            flight_id=fid,
+                            tail_id=tail_id,
+                            dep_min=int(dep_val),
+                        )
+            else:
+                # Deterministic greedy recovery replay on real AirOpsWorld when optimal_deps is not stored:
+                # resolve real outage / earliest-departure conflicts using available tails.
+                outages = [
+                    o for o in (world_init.get("outages") or ()) if isinstance(o, Mapping)
+                ]
+                for flight in flights:
+                    if not isinstance(flight, Mapping):
+                        return None, None
+                    fid = str(flight.get("id") or "").strip()
+                    if not fid:
+                        continue
+                    orig_tail = str(flight.get("tail_id") or flight.get("tail") or default_tail)
+                    sched_dep = int(flight.get("scheduled_dep_min", 0))
+                    earliest_dep = int(flight.get("earliest_dep_min", sched_dep))
+                    dur = int(flight.get("duration_min", 60))
+                    dep = max(sched_dep, earliest_dep)
+                    arr = dep + dur
+                    has_outage = any(
+                        str(o.get("tail_id")) == orig_tail
+                        and not (arr <= int(o["start"]) or dep >= int(o["end"]))
+                        for o in outages
+                    )
+                    chosen_tail = orig_tail
+                    if has_outage:
+                        for cand_tail in tail_ids:
+                            cand_blocked = any(
+                                str(o.get("tail_id")) == cand_tail
+                                and not (arr <= int(o["start"]) or dep >= int(o["end"]))
+                                for o in outages
+                            )
+                            if not cand_blocked:
+                                chosen_tail = cand_tail
+                                break
+                    if chosen_tail != orig_tail or dep != sched_dep:
+                        world.reassign_flight(
+                            flight_id=fid,
+                            tail_id=chosen_tail,
+                            dep_min=dep,
+                        )
+            while not world.done_watches:
+                world.advance()
+            real_audit = world.audit()
+            real_charge = world.charge()
+        except Exception:  # noqa: BLE001
+            return None, None
+        return "optimal", {
+            "audit": dict(real_audit),
+            "charge": dict(real_charge),
+        }
+
+    # Schema-only fixture (no world_init): require valid non-empty schedule contract.
+    optimal_plan = ground_truth.get("optimal_plan")
+    has_schedule = bool(deps) or (
+        isinstance(optimal_plan, Sequence)
+        and not isinstance(optimal_plan, (str, bytes))
+        and len(optimal_plan) > 0
+    )
+    if not has_schedule:
+        return None, None
+    return "optimal", {
+        "audit": {"ok": True},
+        "charge": {"feasible": True, "charged_cost": floor_cost, "clean_fraction": 1.0},
+    }
+
+
 def _negative_procedural_state(
     scenario_doc: Mapping[str, Any],
     ground_truth: Mapping[str, Any],
 ) -> dict[str, Any] | None:
     vid = str(scenario_doc.get("verifier_id") or ground_truth.get("verifier_id") or "").strip().lower()
     if vid == "wordle_exact.v1":
-        max_g = int(ground_truth.get("max_guesses") or 6)
-        return {"solved": False, "done": True, "guesses_used": max_g, "max_guesses": max_g, "max_greens": 0}
-    if vid in ("portsim_berth.v1", "airops_recovery.v1"):
+        # Real wordle_exact.v1 grading with procedural_state=None evaluates the answer directly.
+        return None
+    if vid == "portsim_berth.v1":
+        world_init = ground_truth.get("world_init")
+        vf = (
+            ground_truth.get("verifier_payload")
+            if isinstance(ground_truth.get("verifier_payload"), Mapping)
+            else {}
+        )
+        if isinstance(world_init, Mapping) and str(world_init.get("task_id") or "").strip():
+            from ...synth.procedural.portsim import replay_portsim_plan_in_world  # noqa: PLC0415
+
+            try:
+                charge, _verdict = replay_portsim_plan_in_world(
+                    world_init,
+                    vf or {"task_id": str(world_init["task_id"])},
+                    (),
+                )
+                return {"audit": {"ok": True}, "charge": dict(charge)}
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "audit": {"ok": True},
+            "charge": {"feasible": False, "charged_cost": 1e9, "clean_fraction": 0.0},
+        }
+    if vid == "airops_recovery.v1":
+        world_init = ground_truth.get("world_init")
+        if isinstance(world_init, Mapping) and str(world_init.get("task_id") or "").strip():
+            from ...bench.runners._sim import AirOpsWorld  # noqa: PLC0415
+
+            try:
+                world = AirOpsWorld(dict(world_init))
+                while not world.done_watches:
+                    world.advance()
+                real_audit = world.audit()
+                real_charge = world.charge()
+                if not real_charge.get("feasible"):
+                    return {"audit": dict(real_audit), "charge": dict(real_charge)}
+            except Exception:  # noqa: BLE001
+                pass
         return {
             "audit": {"ok": True},
             "charge": {"feasible": False, "charged_cost": 1e9, "clean_fraction": 0.0},
@@ -1730,24 +2218,18 @@ def _audit_stage_c(
             )
         )
     else:
-        vid_low = str(
-            scenario_doc.get("verifier_id") or ground_truth.get("verifier_id") or ""
-        ).strip().lower()
-        # Only sqlfix_result.v1 without stored fixed_sql/solution_sql degrades to WARN;
-        # every other verifier missing/unsolvable GT is a blocking positive-control failure!
-        is_warn_only = vid_low == "sqlfix_result.v1"
         checks.append(
             AlignmentCheck(
                 id="oracle.positive_control",
                 stage="C",
                 claim="real verifier passes on ground-truth oracle answer",
                 observed="oracle_answer_unavailable_for_gt",
-                verdict="WARN" if is_warn_only else "FAIL",
-                severity="WARN" if is_warn_only else "BLOCK",
+                verdict="FAIL",
+                severity="BLOCK",
             )
         )
 
-    # Negative controls: "" and "{}" MUST FAIL!
+    # Negative controls: "" and "{}" (plus wrong guess for Wordle) MUST FAIL!
     neg_state = _negative_procedural_state(scenario_doc, ground_truth)
     neg_empty = grade_materialized_response(
         scenario_doc,
@@ -1762,12 +2244,31 @@ def _audit_stage_c(
         procedural_state=neg_state,
     )
     neg_ok = (not neg_empty.passed) and (not neg_braces.passed)
+    vid_low = str(
+        scenario_doc.get("verifier_id") or ground_truth.get("verifier_id") or ""
+    ).strip().lower()
+    wrong_word_passed: bool | None = None
+    if vid_low == "wordle_exact.v1":
+        tw = str(ground_truth.get("target_word") or "").strip().lower()
+        wrong_guess = "zzzzz" if tw != "zzzzz" else "qqqqq"
+        neg_wrong = grade_materialized_response(
+            scenario_doc,
+            ground_truth,
+            answer=wrong_guess,
+            procedural_state=None,
+        )
+        wrong_word_passed = bool(neg_wrong.passed)
+        neg_ok = neg_ok and (not wrong_word_passed)
+    observed_neg = (
+        f"empty_passed={neg_empty.passed}, empty_json_passed={neg_braces.passed}"
+        + (f", wrong_guess_passed={wrong_word_passed}" if wrong_word_passed is not None else "")
+    )
     checks.append(
         AlignmentCheck(
             id="oracle.negative_control",
             stage="C",
             claim='real verifier fails on empty ("") and "{}" answers',
-            observed=f"empty_passed={neg_empty.passed}, empty_json_passed={neg_braces.passed}",
+            observed=observed_neg,
             verdict="PASS" if neg_ok else "FAIL",
             severity="BLOCK",
         )
@@ -1823,7 +2324,16 @@ def core_ground_truth_digest(
                 if str(k).lower() not in FORBIDDEN_ANSWER_KEY_NAMES and v is not None
             }
         else:
-            core["page_text"] = _normalize_ws(str(ground_truth.get("page_text") or ""))
+            text_ref = (
+                ground_truth.get("page_text")
+                or ground_truth.get("latex")
+                or ground_truth.get("reference")
+                or ground_truth.get("primary_reference")
+            )
+            if text_ref is not None:
+                core["page_text"] = _normalize_ws(str(text_ref))
+            else:
+                core["payload"] = ground_truth
     elif modality == "speech_asr":
         ref = (
             ground_truth.get("reference")
@@ -1849,6 +2359,8 @@ def core_ground_truth_digest(
             ]
         elif ground_truth.get("fields") is not None:
             core["fields"] = ground_truth["fields"]
+        elif ground_truth.get("regions") is not None or ground_truth.get("layout_regions") is not None:
+            core["regions"] = ground_truth.get("regions", ground_truth.get("layout_regions"))
         else:
             core["reference"] = ground_truth.get("reference", ground_truth.get("primary_reference"))
     elif modality == "procedural_sim":
@@ -1956,10 +2468,13 @@ def audit_materialized_suite(
 
     duplicate_groups: list[str] = []
     cross_split_groups: list[str] = []
-    for digest, owners in sorted(digest_owners.items()):
+    group_idx = 0
+    for _digest, owners in sorted(digest_owners.items()):
         if len(owners) > 1:
+            group_idx += 1
             keys_str = ",".join(f"{k}({sp})" for k, sp in owners)
-            duplicate_groups.append(f"{digest[:19]}:[{keys_str}]")
+            # INV-2: never log raw/prefix GT digests (dictionary-attackable for small spaces like Wordle).
+            duplicate_groups.append(f"group_{group_idx}:[{keys_str}]")
             splits = {sp for _, sp in owners if sp != "unspecified"}
             if len(splits) > 1:
                 cross_split_groups.append(keys_str)
@@ -2005,6 +2520,7 @@ def audit_materialized_suite(
 __all__ = [
     "ALIGNMENT_REPORT_FILENAME",
     "FORBIDDEN_ANSWER_KEY_NAMES",
+    "FORBIDDEN_ANSWER_KEY_PREFIXES",
     "AlignmentCheck",
     "AlignmentReport",
     "BriefClaim",
@@ -2013,4 +2529,5 @@ __all__ = [
     "audit_materialized_suite",
     "core_ground_truth_digest",
     "extract_brief_claims",
+    "is_forbidden_document_decision_key",
 ]

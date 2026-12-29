@@ -3159,21 +3159,39 @@ async def _run_wordle_interactive(
 ) -> tuple[str, Transcript, list[Call], dict[str, Any], int]:
     """Run an interactive Wordle tool loop without exposing ``target_word``."""
     from ..bench.runners.game import (  # noqa: PLC0415
+        WORDLE_50_WORDS,
         WORDLE_MAX_GUESSES,
         WORDLE_WORD_LENGTH,
         _wordle_tools_schema,
-        check_wordle_hard_mode,
         wordle_feedback,
+    )
+    from ..synth.procedural.wordle import (  # noqa: PLC0415
+        check_wordle_hard_mode,
+        load_wordle_allowed_guesses,
+        load_wordle_answer_words,
     )
 
     target_word = str(ground_truth.get("target_word") or "").strip().lower()
     max_guesses = int(ground_truth.get("max_guesses") or WORDLE_MAX_GUESSES)
     hard_mode = bool(ground_truth.get("hard_mode"))
+    raw_enforce_dict = ground_truth.get("enforce_dictionary")
+    enforce_dictionary = (
+        True if raw_enforce_dict is None else bool(raw_enforce_dict)
+    )
+    allowed_words: frozenset[str] = (
+        (
+            frozenset(load_wordle_allowed_guesses())
+            | frozenset(load_wordle_answer_words())
+            | frozenset(WORDLE_50_WORDS)
+        )
+        if enforce_dictionary
+        else frozenset()
+    )
     tools = _wordle_tools_schema()
     hard_mode_note = (
         "\nHARD MODE IS ENABLED: every revealed 'correct' (green) letter must remain in that exact "
         "position in all subsequent guesses, and every revealed 'present' (yellow) letter must be "
-        "reused in all subsequent guesses."
+        "reused in all subsequent guesses. A hard-mode violation is rejected and consumes a guess."
         if hard_mode
         else ""
     )
@@ -3254,6 +3272,7 @@ async def _run_wordle_interactive(
                     "word_length": WORDLE_WORD_LENGTH,
                     "max_guesses": max_guesses,
                     "hard_mode": hard_mode,
+                    "enforce_dictionary": enforce_dictionary,
                     "guesses_used": len(history),
                     "guesses_remaining": max(0, max_guesses - len(history)),
                     "solved": solved,
@@ -3285,7 +3304,7 @@ async def _run_wordle_interactive(
                             at=call_at,
                         )
                     )
-                elif len(word) != WORDLE_WORD_LENGTH or not word.isalpha():
+                elif len(word) != WORDLE_WORD_LENGTH or not (word.isascii() and word.isalpha()):
                     result_str = json.dumps(
                         {
                             "error": f"guess must be a {WORDLE_WORD_LENGTH}-letter alphabetic word",
@@ -3302,24 +3321,52 @@ async def _run_wordle_interactive(
                             at=call_at,
                         )
                     )
+                elif enforce_dictionary and word not in allowed_words and word != target_word:
+                    dict_err = (
+                        f"Error: '{word}' is not in the allowed "
+                        f"{WORDLE_WORD_LENGTH}-letter English dictionary"
+                    )
+                    result_str = json.dumps(
+                        {
+                            "error": dict_err,
+                            "code": "invalid_dictionary_word",
+                            "word": word,
+                            "guesses_used": len(history),
+                            "guesses_remaining": max(0, max_guesses - len(history)),
+                            "done": False,
+                        }
+                    )
+                    calls.append(
+                        Call(
+                            name=fn_name,
+                            arguments=args,
+                            result=result_str,
+                            ok=False,
+                            error=dict_err,
+                            at=call_at,
+                        )
+                    )
                 else:
                     violation = (
-                        check_wordle_hard_mode(
-                            word,
-                            [
-                                {"word": row["guess"], "feedback": row["feedback"]}
-                                for row in history
-                            ],
-                        )
+                        check_wordle_hard_mode(word, history)
                         if hard_mode and history
                         else None
                     )
                     if violation is not None:
                         hard_mode_violations += 1
+                        history.append(
+                            {
+                                "guess": word,
+                                "feedback": ["absent"] * WORDLE_WORD_LENGTH,
+                                "hard_mode_violation": True,
+                                "error": violation,
+                            }
+                        )
                         result_str = json.dumps(
                             {
                                 "error": violation,
                                 "hard_mode_violation": True,
+                                "done": len(history) >= max_guesses,
                                 "guesses_used": len(history),
                                 "guesses_remaining": max(0, max_guesses - len(history)),
                             }

@@ -343,12 +343,18 @@ DOCUMENT_SCAN_PROFILES: dict[str, tuple[tuple[str, dict[str, Any]], ...]] = {
 
 DOCUMENT_SCAN_PROFILE_ALIASES: dict[str, str] = {
     "fax_degraded": "fax",
+    "desk_photo": "phone_desk_photo",
+    "curl": "phone_desk_photo",
+    "paper_curl": "phone_desk_photo",
+    "glare": "phone_flash_photo",
+    "flash_glare": "phone_flash_photo",
+    "flash_photo": "phone_flash_photo",
 }
 
 
 def resolve_document_scan_profile(profile: str) -> str:
-    """Normalize a scan profile name, resolving documented aliases to canonical keys."""
-    cleaned = str(profile or "").strip().lower()
+    """Normalize a scan/photo profile name, resolving documented aliases to canonical keys."""
+    cleaned = str(profile or "").strip().lower().replace("-", "_")
     return DOCUMENT_SCAN_PROFILE_ALIASES.get(cleaned, cleaned)
 
 
@@ -3072,11 +3078,13 @@ def apply_document_scan_perturbations(
                 px_n, py_n = _resolve_normalized_position(call_kw.get("position", (0.65, 0.35)))
                 rad_frac = float(np.clip(float(call_kw.get("radius", 0.1)), 0.01, 0.5))
                 rad_px = max(4.0, rad_frac * float(min(w, h)))
+                # Cover angular harmonic rim excursion (~1.193 * base_r in coffee_stain).
+                rim_rad_px = 1.20 * rad_px
                 stain_box = [
-                    max(0.0, px_n * float(w) - rad_px),
-                    max(0.0, py_n * float(h) - rad_px),
-                    min(float(w), px_n * float(w) + rad_px),
-                    min(float(h), py_n * float(h) + rad_px),
+                    max(0.0, px_n * float(w) - rim_rad_px),
+                    max(0.0, py_n * float(h) - rim_rad_px),
+                    min(float(w), px_n * float(w) + rim_rad_px),
+                    min(float(h), py_n * float(h) + rim_rad_px),
                 ]
                 dmg_rec = _record_damage(
                     op=op_name,

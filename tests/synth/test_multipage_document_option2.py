@@ -33,6 +33,15 @@ def _make_distinct_page_png(label_color: tuple[int, int, int], stripe_y: int) ->
     draw = ImageDraw.Draw(img)
     draw.rectangle((40, 40, 560, 120), fill=label_color)
     draw.rectangle((40, stripe_y, 560, stripe_y + 90), fill=(35, 45, 65))
+    # Draw crisp high-contrast ink strokes inside synthetic field regions and footer so
+    # production crop-legibility and fill-ratio gates validate genuine text contrast.
+    for x in range(56, 270, 14):
+        draw.rectangle((x, 58, x + 6, 82), fill=(252, 252, 252))
+    for x in range(56, 410, 14):
+        draw.rectangle((x, stripe_y + 18, x + 6, stripe_y + 42), fill=(252, 252, 252))
+    for x in range(56, 252, 14):
+        draw.rectangle((x, 568, x + 6, 592), fill=(20, 28, 40))
+    draw.rectangle((40, 700, 560, 720), fill=(40, 48, 60))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()

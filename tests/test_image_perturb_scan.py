@@ -567,6 +567,7 @@ def test_p1_2_handwritten_overwrite_anchors_real_field_when_target_missing() -> 
 def test_p1_2_coffee_stain_damage_bbox_uses_clipped_radius_fraction() -> None:
     raster = _doc_raster(h=400, w=300)
     # Caller mistakenly passes radius=45 (pixel-like); renderer clips to 0.5 -> rad_px = 0.5*300 = 150.
+    # Rim coverage factor is 1.20x -> rim_rad_px = 180.0 around (150, 200) -> [0, 20, 300, 380].
     res = ip.apply_document_scan_perturbations(
         raster,
         operators=[{"op": "coffee_stain", "position": (0.5, 0.5), "radius": 45}],
@@ -574,10 +575,30 @@ def test_p1_2_coffee_stain_damage_bbox_uses_clipped_radius_fraction() -> None:
     )
     dmg_box = res.damage_records[0]["damage_bbox"]
     assert dmg_box is not None
-    # Expected box around (150, 200) with radius 150 -> [0, 50, 300, 350] (NOT full page [0, 0, 300, 400]!).
-    assert dmg_box[1] == pytest.approx(50.0, abs=1.0)
-    assert dmg_box[3] == pytest.approx(350.0, abs=1.0)
+    # Expected box around (150, 200) with rim radius 180 -> [0, 20, 300, 380] (NOT full page [0, 0, 300, 400]!).
+    assert dmg_box[1] == pytest.approx(20.0, abs=1.0)
+    assert dmg_box[3] == pytest.approx(380.0, abs=1.0)
     assert res.operators_applied[0]["radius_fraction"] == pytest.approx(0.5)
+
+    # Normal radius=0.10 on 400x300 (rad_px=30) -> rim half-width ~1.20*30 = 36px -> width/height ~72px.
+    res_small = ip.apply_document_scan_perturbations(
+        raster,
+        operators=[{"op": "coffee_stain", "position": (0.5, 0.5), "radius": 0.10}],
+        seed=9,
+    )
+    small_box = res_small.damage_records[0]["damage_bbox"]
+    assert small_box is not None
+    assert (small_box[2] - small_box[0]) == pytest.approx(72.0, abs=1.0)
+    assert (small_box[3] - small_box[1]) == pytest.approx(72.0, abs=1.0)
+
+
+def test_p2_resolve_photo_profile_aliases() -> None:
+    assert ip.resolve_document_scan_profile("desk_photo") == "phone_desk_photo"
+    assert ip.resolve_document_scan_profile("curl") == "phone_desk_photo"
+    assert ip.resolve_document_scan_profile("paper-curl") == "phone_desk_photo"
+    assert ip.resolve_document_scan_profile("glare") == "phone_flash_photo"
+    assert ip.resolve_document_scan_profile("flash_glare") == "phone_flash_photo"
+    assert ip.resolve_document_scan_profile("fax_degraded") == "fax"
 
 
 def test_p1_2_torn_corner_capped_to_40_percent_of_dimensions() -> None:

@@ -239,11 +239,14 @@ def test_saas_ui_grounding_confirm_export_modal_and_disabled_lookalike(
     assert "mfa_required" not in res.prompt
     assert "primary_metric" not in res.prompt
 
-    # Metadata exposes grounding_targets, overlays_rendered, disabled_lookalikes, viewport dims
+    # INV-2 (P0-2): Public metadata omits grounding_targets & disabled_lookalikes bboxes;
+    # exact bboxes live strictly inside private ground_truth.
     assert res.metadata["viewport_width"] == 1440
     assert res.metadata["viewport_height"] == 900
     assert "modal" in res.metadata["overlays_rendered"]
-    targets = res.metadata["grounding_targets"]
+    assert "grounding_targets" not in res.metadata
+    assert "disabled_lookalikes" not in res.metadata
+    targets = res.ground_truth["grounding_targets"]
     confirm_targets = [t for t in targets if t["label"] == "Confirm Export"]
     assert len(confirm_targets) == 1
     assert confirm_targets[0]["clickable"] is True
@@ -251,8 +254,8 @@ def test_saas_ui_grounding_confirm_export_modal_and_disabled_lookalike(
     assert confirm_targets[0]["disabled"] is False
     assert confirm_targets[0]["center_hit"] is True
 
-    # Disabled lookalikes exist and are excluded from grounding_targets
-    disabled_lookalikes = res.metadata["disabled_lookalikes"]
+    # Disabled lookalikes exist in private ground_truth and are excluded from grounding_targets
+    disabled_lookalikes = res.ground_truth["disabled_targets"]
     assert len(disabled_lookalikes) >= 1
     disabled_ids = {d["gt_id"] for d in disabled_lookalikes}
     clickable_ids = {t["gt_id"] for t in targets}
@@ -297,13 +300,15 @@ def test_saas_ui_grounding_mobile_375x812_dropdown_toast_and_revoke_api_key(
     assert len(res.ground_truth["tasks"]) == 1
     assert "Return a single JSON object with exact keys:" not in res.prompt
 
-    targets = res.metadata["grounding_targets"]
+    assert "grounding_targets" not in res.metadata
+    assert "disabled_lookalikes" not in res.metadata
+    targets = res.ground_truth["grounding_targets"]
     revoke_hits = [t for t in targets if t["label"] == "Revoke API Key"]
     assert len(revoke_hits) == 1
     assert revoke_hits[0]["clickable"] is True
     assert revoke_hits[0]["occluded"] is False
     assert res.ground_truth["tasks"][0]["metadata"]["target_label"] == "Revoke API Key"
-    assert len(res.metadata["disabled_lookalikes"]) >= 1
+    assert len(res.ground_truth["disabled_targets"]) >= 1
     assert critique_vqa(res.ground_truth, prompt=res.prompt) == []
 
 
@@ -394,3 +399,86 @@ def test_critic_rejects_hidden_unprompted_tasks_and_fields_contract_on_grounding
     )
     g_issues = critique_vqa(gt_grounding, prompt=bad_grounding_prompt)
     assert "non_fields_task_has_fields_contract" in g_issues
+
+
+def test_p1_5_ui_target_label_renders_uniquely_without_duplicate_enabled_controls(
+    live_chromium: str,
+) -> None:
+    """P1-5: Existing skin action matching target_label is deduplicated so only ONE enabled control matches."""
+    # "Create Funnel" already exists in analytics skin profile.actions[1]; requesting it as target_label
+    # (both on toolbar and inside a modal) MUST yield strictly ONE enabled clickable control!
+    for overlays in ([], ["modal"]):
+        res = materialize_visual(
+            {
+                "domain": "ui",
+                "skin": "analytics",
+                "task_type": "grounding",
+                "overlays": overlays,
+                "target_label": "Create Funnel",
+            },
+            seed=303,
+            split="test",
+        )
+        assert res.quality["passed"] is True
+        assert "grounding_targets" not in res.metadata
+        assert "disabled_lookalikes" not in res.metadata
+        clickable = res.ground_truth["grounding_targets"]
+        hits = [
+            c
+            for c in clickable
+            if str(c.get("label") or "").strip().casefold() == "create funnel"
+        ]
+        assert len(hits) == 1, f"overlays={overlays} rendered duplicate enabled targets: {hits}"
+
+
+def test_p2_7_panels_guard_and_p2_10_modal_occlusion_html_escape(
+    live_chromium: str,
+) -> None:
+    """P2-7: panels>=4 never hijacks ui/custom_html into dashboard; P2-10: modal_occlusion escapes HTML."""
+    from fi.alk.synth.multimodal.factory import _apply_html_visual_mutations
+
+    # P2-7: domain="ui" with panels=6 stays UI, never hijacked to dashboard
+    res_ui = materialize_visual(
+        {
+            "domain": "ui",
+            "skin": "billing",
+            "task_type": "grounding",
+            "panels": 6,
+            "target_label": "Download Invoice",
+        },
+        seed=404,
+        split="train",
+    )
+    assert res_ui.metadata["domain"] == "ui"
+
+    # P2-7: custom_html with panels=6 stays custom_html, never hijacked to dashboard
+    res_html = materialize_visual(
+        {
+            "domain": "charts",
+            "panels": 6,
+            "custom_html": "<html><body><div data-gt='title'>Custom Report</div></body></html>",
+            "prompt": "Read the report title.",
+        },
+        seed=405,
+        split="train",
+    )
+    assert res_html.metadata.get("domain") != "dashboard"
+
+    # P2-10: Untrusted title/message strings in modal_occlusion are HTML-escaped
+    mutated_html, applied = _apply_html_visual_mutations(
+        "<html><head></head><body><p>Chart</p></body></html>",
+        mutations=[
+            {
+                "op": "modal_occlusion",
+                "title": '<img src=x onerror="alert(1)">',
+                "message": "<script>evil()</script>",
+            }
+        ],
+        is_chart=True,
+    )
+    assert len(applied) == 1
+    assert "<script>evil()</script>" not in mutated_html
+    assert '<img src=x onerror="alert(1)">' not in mutated_html
+    assert "&lt;script&gt;evil()&lt;/script&gt;" in mutated_html
+    assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in mutated_html
+

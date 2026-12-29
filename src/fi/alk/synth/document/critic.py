@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageFilter
 
+from ...image_perturb import resolve_document_scan_profile
 from .photo import PHOTO_PROFILES
 
 # Minimum expected field counts per document family (for full v2 realism checks).
@@ -166,7 +167,9 @@ def critique_document(
     h, w, _ = rgb.shape
     luma = _rgb_to_luma(rgb)
 
-    eff_profile = str(profile or gt.get("perturb_profile") or gt.get("profile") or "").strip().lower()
+    eff_profile = resolve_document_scan_profile(
+        str(profile or gt.get("perturb_profile") or gt.get("profile") or "")
+    )
     is_photo = bool(gt.get("is_photo_profile")) or (eff_profile in PHOTO_REALISM_PROFILES)
 
     # 1. Fill ratio: bounding box around ink (luma < 200) spans >=75% height non-final / >=45% final.

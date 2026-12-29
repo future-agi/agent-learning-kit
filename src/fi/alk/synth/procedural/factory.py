@@ -1083,7 +1083,6 @@ def materialize_task(
                     "adversarial": adversarial,
                     "difficulty_tier": tier,
                     "hard_mode": hard_mode,
-                    "word_family": word_family,
                     "explicit_target_supplied": explicit_supplied,
                 },
             },
@@ -1096,7 +1095,7 @@ def materialize_task(
             "max_guesses": WORDLE_MAX_GUESSES,
             "word_length": WORDLE_WORD_LENGTH,
         }
-        # INV-2: Never expose target_word or raw seed in public Wordle metadata.
+        # INV-2 / RC-13: Never expose target_word, word_family, or raw seed in public Wordle metadata.
         meta = {
             "domain": "wordle",
             "task_id": task_id,
@@ -1106,7 +1105,6 @@ def materialize_task(
             "adversarial": adversarial,
             "enforce_dictionary": enforce_dictionary,
             "greedy_failure_rate": hm_fail_rate,
-            "word_family": word_family,
         }
 
     elif domain == "sqlfix":
@@ -1187,7 +1185,6 @@ def materialize_task(
                     else (",".join(sqlfix_reasons) or "sqlfix_oracle_verification_failed")
                 ),
                 "metrics": {
-                    "bug_class": built["bug_class"],
                     "oracle_row_count": built["oracle_row_count"],
                     "buggy_baseline_score": built["buggy_baseline_score"],
                     "max_buggy_baseline_score": SQLFIX_MAX_BUGGY_BASELINE_SCORE,
@@ -1196,18 +1193,17 @@ def materialize_task(
         ]
         verifier_id = "sqlfix_result.v1"
         public_board_payload = {
-            "bug_class": built["bug_class"],
             "ddl_sql": built["ddl_sql"],
             "buggy_sql": built["buggy_sql"],
             "business_spec": built["business_spec"],
             "order_sensitive": built["order_sensitive"],
         }
+        # INV-2: Keep bug_class strictly in private ground_truth (never public metadata/metrics/board).
         meta = {
             "domain": "sqlfix",
             "task_id": task_id,
             "split": eff_split,
             "difficulty_tier": tier,
-            "bug_class": built["bug_class"],
             "order_sensitive": built["order_sensitive"],
         }
 

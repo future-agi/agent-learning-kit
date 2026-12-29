@@ -10,6 +10,7 @@ Parquet rows, and seals an ``asr_error_rate.v1`` ALK corpus bundle enforcing
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -69,6 +70,56 @@ from .tts_cloud import resolve_script_gated_lang, select_script_gated_voice
 
 SPEECH_FACTORY_VERSION = "1.0.0"
 DEFAULT_ASR_PROMPT = "Transcribe the spoken audio verbatim."
+
+
+def _default_dialogue_asr_prompt(target_speaker: str) -> str:
+    speaker_label = str(target_speaker or "caller").strip() or "caller"
+    return f"Transcribe only the {speaker_label}'s spoken turns verbatim."
+
+
+def _ensure_spoken_entities_prompt(
+    raw_prompt: str,
+    entity_keys: Sequence[str],
+    *,
+    target_speaker: str | None = None,
+    is_dialogue: bool = False,
+) -> str:
+    """Ensure a ``spoken_entities.v1`` prompt always declares the exact JSON schema contract.
+
+    Emits/appends ``{"transcript": "...", "entities": {<exact_sorted_keys>}}`` for BOTH
+    default and custom prompts so every required entity key is visible to the agent while
+    allowing ``asr_error_rate.v1`` to extract ``transcript`` cleanly.
+    """
+    keys = sorted({str(k).strip() for k in entity_keys if str(k).strip()})
+    base = str(raw_prompt or "").strip()
+    if not base:
+        if is_dialogue and target_speaker:
+            speaker_label = str(target_speaker).strip() or "caller"
+            base = (
+                f"Transcribe only the {speaker_label}'s spoken turns verbatim and extract "
+                f"the {speaker_label}'s spoken entities."
+            )
+        else:
+            base = "Transcribe the spoken audio verbatim and extract the spoken entities."
+    if not keys:
+        return base
+
+    has_transcript_key = re.search(r'"transcript"\s*:', base) is not None
+    has_entities_key = re.search(r'"entities"\s*:', base) is not None
+    missing_keys = [
+        k
+        for k in keys
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(k)}(?![A-Za-z0-9_])", base) is None
+    ]
+    if has_transcript_key and has_entities_key and not missing_keys:
+        return base
+
+    entities_schema = ", ".join(f'"{k}": "..."' for k in keys)
+    contract = (
+        "Return a single JSON object matching exact schema: "
+        f'{{"transcript": "...", "entities": {{{entities_schema}}}}}.'
+    )
+    return f"{base}\n\n{contract}"
 
 
 @dataclass(frozen=True)
@@ -398,7 +449,20 @@ def generate_speech_rows(
                 dlg_script.entities if verifier_id == "spoken_entities.v1" else dlg_res.ground_truth["spoken_form"]
             )
             row_kind = "fields" if verifier_id == "spoken_entities.v1" else "text"
-            prompt = str(extra.get("prompt") or DEFAULT_ASR_PROMPT).strip() or DEFAULT_ASR_PROMPT
+            raw_extra_prompt = str(extra.get("prompt") or "").strip()
+            if verifier_id == "spoken_entities.v1" and dlg_script.entities:
+                prompt = _ensure_spoken_entities_prompt(
+                    raw_extra_prompt,
+                    sorted(dlg_script.entities.keys()),
+                    target_speaker=dlg_script.target_speaker,
+                    is_dialogue=True,
+                )
+            elif raw_extra_prompt:
+                prompt = raw_extra_prompt
+            elif dlg_res.metadata.get("speaker_count", 1) > 1 or bool(dlg_script.crosstalk_text):
+                prompt = _default_dialogue_asr_prompt(dlg_script.target_speaker)
+            else:
+                prompt = DEFAULT_ASR_PROMPT
             labels = {
                 "domain": spec.domain,
                 "template_family": f"{spec.domain}_{split}_dialogue",
@@ -500,7 +564,12 @@ def generate_speech_rows(
                 eff_mutations = list(spec_mutations)
                 if clean.script.crosstalk_text:
                     ct_voice, ct_lang = select_script_gated_voice(
-                        backend, clean.script.crosstalk_text, lang=clean.script.language, split=_split, seed=attempt_seed + 777
+                        backend,
+                        clean.script.crosstalk_text,
+                        lang=clean.script.language,
+                        split=_split,
+                        seed=attempt_seed + 777,
+                        exclude_voices={clean.voice_id} if clean.voice_id else None,
                     )
                     ct_pcm, _ct_sr = _synthesize_with_optional_cache(
                         backend, cache, text=clean.script.crosstalk_text, voice=ct_voice, lang=ct_lang, seed=attempt_seed + 777
@@ -568,7 +637,12 @@ def generate_speech_rows(
                 eff_mutations = list(spec_mutations)
                 if clean.script.crosstalk_text:
                     ct_voice, ct_lang = select_script_gated_voice(
-                        backend, clean.script.crosstalk_text, lang=clean.script.language, split=_split, seed=attempt_seed + 777
+                        backend,
+                        clean.script.crosstalk_text,
+                        lang=clean.script.language,
+                        split=_split,
+                        seed=attempt_seed + 777,
+                        exclude_voices={clean.voice_id} if clean.voice_id else None,
                     )
                     ct_pcm, _ct_sr = _synthesize_with_optional_cache(
                         backend, cache, text=clean.script.crosstalk_text, voice=ct_voice, lang=ct_lang, seed=attempt_seed + 777
@@ -1010,13 +1084,21 @@ def materialize_dialogue(
     )
 
     raw_custom_prompt = str(data.get("prompt") or "").strip()
-    if raw_custom_prompt:
-        if verifier_id == "spoken_entities.v1" and entities:
-            from ..document.factory import _ensure_prompt_has_field_keys  # noqa: PLC0415
-
-            prompt = _ensure_prompt_has_field_keys(raw_custom_prompt, sorted(entities.keys()))
-        else:
-            prompt = raw_custom_prompt
+    is_multi_speaker_dialogue = (
+        int(dlg_res.metadata.get("speaker_count", 1)) > 1
+        or bool(crosstalk_text and crosstalk_text.strip())
+    )
+    if verifier_id == "spoken_entities.v1" and entities:
+        prompt = _ensure_spoken_entities_prompt(
+            raw_custom_prompt,
+            sorted(entities.keys()),
+            target_speaker=target_speaker,
+            is_dialogue=is_multi_speaker_dialogue,
+        )
+    elif raw_custom_prompt:
+        prompt = raw_custom_prompt
+    elif is_multi_speaker_dialogue:
+        prompt = _default_dialogue_asr_prompt(target_speaker)
     else:
         prompt = DEFAULT_ASR_PROMPT
 
@@ -1270,6 +1352,7 @@ def materialize_utterance(
                 lang=script.language,
                 split=eff_split,
                 seed=attempt_seed + 777,
+                exclude_voices={voice_id} if voice_id else None,
             )
             ct_pcm, _ct_sr = _synthesize_with_optional_cache(
                 backend,
@@ -1350,7 +1433,15 @@ def materialize_utterance(
             else [verifier_id]
         )
 
-        prompt = parsed.prompt if parsed.prompt else DEFAULT_ASR_PROMPT
+        raw_custom_prompt = str(parsed.prompt or "").strip()
+        if verifier_id == "spoken_entities.v1" and merged_entities:
+            prompt = _ensure_spoken_entities_prompt(
+                raw_custom_prompt,
+                sorted(merged_entities.keys()),
+                is_dialogue=False,
+            )
+        else:
+            prompt = raw_custom_prompt or DEFAULT_ASR_PROMPT
         ground_truth: dict[str, Any] = {
             "written_form": script.written_form,
             "spoken_form": script.spoken_form,

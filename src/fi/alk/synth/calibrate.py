@@ -249,8 +249,10 @@ def _compute_procedural_metrics(
     card_requires_fraction: list[float] = []
     card_counts: list[float] = []
     wordle_solve_rates: list[float] = []
-    ops_gaps: list[float] = []
-    ops_rel_gaps: list[float] = []
+    portsim_gaps: list[float] = []
+    portsim_rel_gaps: list[float] = []
+    airops_gaps: list[float] = []
+    airops_rel_gaps: list[float] = []
     sqlfix_buggy_baselines: list[float] = []
     sqlfix_count = 0
     domains_seen: set[str] = set()
@@ -435,14 +437,16 @@ def _compute_procedural_metrics(
                     )
                 )
             )
+            target_gaps = portsim_gaps if domain == "portsim" else airops_gaps
+            target_rel_gaps = portsim_rel_gaps if domain == "portsim" else airops_rel_gaps
             if naive_cost is not None and optimal_cost is not None:
                 gap = max(0.0, naive_cost - optimal_cost)
                 rel = gap / max(1.0, abs(naive_cost))
-                ops_gaps.append(gap)
-                ops_rel_gaps.append(rel)
+                target_gaps.append(gap)
+                target_rel_gaps.append(rel)
             elif explicit_gap is not None:
-                ops_gaps.append(max(0.0, explicit_gap))
-                ops_rel_gaps.append(
+                target_gaps.append(max(0.0, explicit_gap))
+                target_rel_gaps.append(
                     explicit_gap if 0.0 <= explicit_gap <= 1.0 else min(1.0, explicit_gap / 100.0)
                 )
 
@@ -500,16 +504,24 @@ def _compute_procedural_metrics(
             tier_votes.append(1)
             domain_saturated["wordle"] = False
 
-    if ops_rel_gaps:
-        mean_gap = _mean(ops_gaps)
-        mean_rel = _mean(ops_rel_gaps)
-        metrics["greedy_vs_optimal_gap"] = mean_rel
-        metrics["greedy_gap_abs"] = mean_gap
-        ops_domain_key = "airops" if "airops" in domains_seen and "portsim" not in domains_seen else "portsim"
-        if mean_rel < 0.05:
+    all_ops_gaps = [*portsim_gaps, *airops_gaps]
+    all_ops_rel_gaps = [*portsim_rel_gaps, *airops_rel_gaps]
+    if all_ops_rel_gaps:
+        metrics["greedy_vs_optimal_gap"] = _mean(all_ops_rel_gaps)
+        metrics["greedy_gap_abs"] = _mean(all_ops_gaps)
+    for ops_domain_key, dom_gaps, dom_rel_gaps in (
+        ("portsim", portsim_gaps, portsim_rel_gaps),
+        ("airops", airops_gaps, airops_rel_gaps),
+    ):
+        if not dom_rel_gaps:
+            continue
+        mean_dom_rel = _mean(dom_rel_gaps)
+        metrics[f"{ops_domain_key}_greedy_vs_optimal_gap"] = mean_dom_rel
+        metrics[f"{ops_domain_key}_greedy_gap_abs"] = _mean(dom_gaps)
+        if mean_dom_rel < 0.05:
             tier_votes.append(0)
             domain_saturated[ops_domain_key] = True
-        elif mean_rel >= 0.20:
+        elif mean_dom_rel >= 0.20:
             tier_votes.append(2)
             domain_saturated[ops_domain_key] = False
         else:

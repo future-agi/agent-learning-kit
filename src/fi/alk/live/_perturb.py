@@ -1865,6 +1865,14 @@ def apply_synth_acoustic_chain(
         use_plc = bool(cfg.get("plc", True))
         loss_rec: dict[str, Any] | None = None
         if loss_avg > 0.0:
+            def _realized_loss(rec: Mapping[str, Any] | None, default: float = 0.0) -> float:
+                if not isinstance(rec, Mapping):
+                    return default
+                val = rec.get("loss_realized")
+                if val is None:
+                    val = rec.get("loss_rate")
+                return float(val) if val is not None else default
+
             # Cap realised PLC loss at <= 3% for quiet-line scenarios (loss_avg <= 0.03)
             # so Gilbert-Elliott burst variance on short clips never causes 6-7% warble.
             quiet_line_cap = 0.03 if loss_avg <= 0.03 else 1.0
@@ -1879,8 +1887,8 @@ def apply_synth_acoustic_chain(
                     seed=seed + 89 + retry_idx * 131,
                     plc=use_plc,
                 )
-                cand_rate = float((cand_rec or {}).get("loss_rate", 0.0))
-                if best_rec is None or cand_rate < float(best_rec.get("loss_rate", 1.0)):
+                cand_rate = _realized_loss(cand_rec, 0.0)
+                if best_rec is None or cand_rate < _realized_loss(best_rec, 1.0):
                     best_out = cand_out
                     best_rec = cand_rec
                 if cand_rate <= quiet_line_cap:
@@ -1888,7 +1896,7 @@ def apply_synth_acoustic_chain(
             if (
                 best_rec is not None
                 and quiet_line_cap < 1.0
-                and float(best_rec.get("loss_rate", 0.0)) > quiet_line_cap
+                and _realized_loss(best_rec, 0.0) > quiet_line_cap
             ):
                 # Deterministic fallback: low-burst retry keeping realised loss <= 3%
                 cand_out, cand_rec = _codec.gilbert_elliott_loss(
@@ -1899,7 +1907,7 @@ def apply_synth_acoustic_chain(
                     seed=seed + 1999,
                     plc=use_plc,
                 )
-                if float((cand_rec or {}).get("loss_rate", 1.0)) <= float(best_rec.get("loss_rate", 1.0)):
+                if _realized_loss(cand_rec, 1.0) <= _realized_loss(best_rec, 1.0):
                     best_out, best_rec = cand_out, cand_rec
             out, loss_rec = best_out, best_rec
         stages.append(
@@ -1909,7 +1917,12 @@ def apply_synth_acoustic_chain(
                 "codec_sr": cur_sr,
                 "packet_loss": loss_rec,
                 "realised_loss_rate": (
-                    round(float(loss_rec.get("loss_rate", 0.0)), 6)
+                    round(
+                        float(
+                            loss_rec.get("loss_realized", loss_rec.get("loss_rate", 0.0))
+                        ),
+                        6,
+                    )
                     if isinstance(loss_rec, Mapping)
                     else 0.0
                 ),

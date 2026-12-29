@@ -653,6 +653,12 @@ def normalize_asr_text(
     out = unicodedata.normalize("NFKC", text)
     if family == "transcription":
         out = out.translate(_DEVANAGARI_DIGITS_TRANS)
+        # Normalize Indian lakh/crore/hazaar/sau phrases (Hindi, Hinglish, Devanagari, English,
+        # and mixed digit+word like "1 lakh fifty thousand" or "two point five lakh") and
+        # Indian comma-grouped numerals (e.g. "₹1,52,500") via shared _verdict_speech helper.
+        from ._verdict_speech import normalize_indian_numbers_for_asr  # noqa: PLC0415
+
+        out = normalize_indian_numbers_for_asr(out)
         if transliterate_devanagari:
             out = _transliterate_devanagari(out)
         # Strip grouped thousands-separator commas (Western 1,500 & Indian 1,25,000) ONLY.
@@ -1014,9 +1020,11 @@ def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
     raw_pred = str(record.answer or "")
     extracted_from_json = False
     if record.family != "language_id":
-        parsed_pred, _ = _parse_json_object(raw_pred)
-        if isinstance(parsed_pred, Mapping) and isinstance(parsed_pred.get("transcript"), str):
-            raw_pred = parsed_pred["transcript"]
+        from ._verdict_speech import extract_transcript_for_wer  # noqa: PLC0415
+
+        extracted = extract_transcript_for_wer(raw_pred)
+        if extracted != raw_pred:
+            raw_pred = extracted
             extracted_from_json = True
     longest_ref = max(raw_refs, key=len)
     overlong = is_overlong(raw_pred, longest_ref)
@@ -1589,7 +1597,7 @@ def _parse_json_object(raw: str) -> tuple[dict[str, Any] | None, str | None]:
     if text.startswith("{"):
         try:
             obj = _strict_json_loads(text)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             pass
         else:
             if isinstance(obj, dict):
@@ -1611,7 +1619,7 @@ def _parse_json_object(raw: str) -> tuple[dict[str, Any] | None, str | None]:
                 continue
             try:
                 obj = _strict_json_loads(block)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 continue
             if isinstance(obj, dict):
                 return obj, None
@@ -1622,7 +1630,7 @@ def _parse_json_object(raw: str) -> tuple[dict[str, Any] | None, str | None]:
 
     try:
         obj = _strict_json_loads(text)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None, "invalid_json"
     if isinstance(obj, dict):
         return obj, None
@@ -3102,7 +3110,11 @@ VERIFIER_REGISTRY: dict[str, Verifier] = {
 
 # Register modular Wave 1 verifiers after core helpers & VERIFIER_REGISTRY are defined
 # (avoids circular imports since these modules reuse core helpers from this module).
-from ._verdict_speech import spoken_entities_verifier  # noqa: E402
+from ._verdict_speech import (  # noqa: E402
+    extract_transcript_for_wer,
+    normalize_indian_numbers_for_asr,
+    spoken_entities_verifier,
+)
 from ._verdict_sqlfix import sqlfix_result_verifier  # noqa: E402
 from ._verdict_vqa import bbox_grounding_verifier, table_qa_verifier  # noqa: E402
 
@@ -3158,6 +3170,8 @@ __all__ = [
     "document_fields_verifier",
     "document_fields_with_damage_verifier",
     "error_unit_for",
+    "extract_transcript_for_wer",
+    "normalize_indian_numbers_for_asr",
     "exact_match",
     "grade_multi_task",
     "haversine_km",

@@ -514,6 +514,14 @@ def _apply_speaker_channel_clean(
         eff_loss = max(0.0, float(loss_avg))
         loss_rec: dict[str, Any] | None = None
         if eff_loss > 0.0:
+            def _realized_loss(rec: Mapping[str, Any] | None, default: float = 0.0) -> float:
+                if not isinstance(rec, Mapping):
+                    return default
+                val = rec.get("loss_realized")
+                if val is None:
+                    val = rec.get("loss_rate")
+                return float(val) if val is not None else default
+
             quiet_cap = 0.03 if eff_loss <= 0.03 else 1.0
             best_pcm = pcm_8k
             for retry_idx in range(8):
@@ -525,15 +533,30 @@ def _apply_speaker_channel_clean(
                     seed=seed + 29 + retry_idx * 131,
                     plc=True,
                 )
-                cand_rate = float((cand_rec or {}).get("loss_rate", 0.0))
-                if loss_rec is None or cand_rate < float(loss_rec.get("loss_rate", 1.0)):
+                cand_rate = _realized_loss(cand_rec, 0.0)
+                if loss_rec is None or cand_rate < _realized_loss(loss_rec, 1.0):
                     best_pcm = cand_pcm
                     loss_rec = cand_rec
                 if cand_rate <= quiet_cap:
                     break
+            if (
+                loss_rec is not None
+                and quiet_cap < 1.0
+                and _realized_loss(loss_rec, 0.0) > quiet_cap
+            ):
+                cand_pcm, cand_rec = _codec.gilbert_elliott_loss(
+                    pcm_8k,
+                    loss_avg=min(eff_loss, 0.008),
+                    burst_ms=40.0,
+                    sample_rate=8000,
+                    seed=seed + 1999,
+                    plc=True,
+                )
+                if _realized_loss(cand_rec, 1.0) <= _realized_loss(loss_rec, 1.0):
+                    best_pcm, loss_rec = cand_pcm, cand_rec
             pcm_8k = best_pcm
             if loss_rec is not None:
-                telemetry["realised_loss_rate"] = round(float(loss_rec.get("loss_rate", 0.0)), 6)
+                telemetry["realised_loss_rate"] = round(_realized_loss(loss_rec, 0.0), 6)
         out = _codec.resample_pcm(pcm_8k, 8000, cur_sr) if cur_sr != 8000 else pcm_8k
         # Align exact length after resample roundtrip
         if out.size < pcm.size:
@@ -656,21 +679,8 @@ def synthesize_dialogue(
                 lang=sample_lang,
                 split=split,
                 seed=int(seed) + 101 * (idx + 1),
+                exclude_voices=used_voices,
             )
-            if v_id in used_voices:
-                # Scan same-locale split roster, then complementary locale rosters for an unused voice
-                candidate_langs = [eff_l, "en-IN", "hi", "en"]
-                for cand_lang in candidate_langs:
-                    try:
-                        roster = tts_backend.voices(lang=cand_lang, split=split)
-                    except Exception:
-                        roster = []
-                    unused = [v for v in roster if v not in used_voices]
-                    if unused:
-                        v_id = unused[(int(seed) + idx) % len(unused)]
-                        if cand_lang != eff_l and not is_hinglish_dlg:
-                            eff_l = cand_lang
-                        break
         used_voices.add(v_id)
         speaker_voice_cache[spk] = v_id
         speaker_lang_cache[spk] = eff_l
@@ -778,8 +788,28 @@ def synthesize_dialogue(
         all_speech_f64 += stem.astype(np.float64)
     all_speech_stem = all_speech_f64.astype(np.float32)
 
-    # Step 4: Build additive noise stem: calibrate soundscape FIRST, then add crosstalk at its own SNR
+    # Step 4: Build additive noise stem: route environmental soundscape through the telephony
+    # 300-3400 Hz bandpass + 8 kHz G.711 codec when target_speaker is on telephony (matching
+    # acoustic.py & crosstalk_stem), calibrate it FIRST, then add crosstalk at its own SNR
     # without rescaling the combined stem afterwards (so crosstalk SNR stays exact).
+    target_chan = channels.get(target_speaker, "telephony")
+    target_is_telephony = target_chan in ("telephony", "telephony_8k", "call_center", "pstn")
+
+    def _bandlimit_for_telephony(sig: np.ndarray, expected_len: int | None = None) -> np.ndarray:
+        arr = np.asarray(sig, dtype=np.float32).reshape(-1)
+        if arr.size == 0 or not target_is_telephony:
+            return arr
+        arr = _codec.butterworth_bandpass(arr, sample_rate=sr, low_hz=300.0, high_hz=3400.0, order=4)
+        arr_8k = _codec.resample_pcm(arr, sr, 8000) if sr != 8000 else arr
+        arr_8k = _codec.g711_ulaw_roundtrip(arr_8k)
+        arr = _codec.resample_pcm(arr_8k, 8000, sr) if sr != 8000 else arr_8k
+        if expected_len is not None:
+            if arr.size < expected_len:
+                arr = np.pad(arr, (0, expected_len - arr.size))
+            elif arr.size > expected_len:
+                arr = arr[:expected_len]
+        return arr.astype(np.float32, copy=False)
+
     soundscape_noise = np.zeros(total_samples, dtype=np.float64)
     if eff_expected_snr_db is not None:
         _, sc_noise = _perturb.apply_soundscape_layer(
@@ -791,16 +821,20 @@ def synthesize_dialogue(
             seed=int(seed) + 919,
         )
         if float(np.max(np.abs(sc_noise))) > 1e-12:
-            sc_noise = calibrate_noise_to_voiced_snr(
-                clean_target_stem,
-                sc_noise.astype(np.float32),
-                sr,
-                target_snr_db=float(eff_expected_snr_db),
-            )
+            if target_is_telephony:
+                sc_noise = _bandlimit_for_telephony(sc_noise, expected_len=total_samples)
+            if float(np.max(np.abs(sc_noise))) > 1e-12:
+                sc_noise = calibrate_noise_to_voiced_snr(
+                    clean_target_stem,
+                    sc_noise.astype(np.float32),
+                    sr,
+                    target_snr_db=float(eff_expected_snr_db),
+                )
         soundscape_noise = sc_noise.astype(np.float64)
 
     crosstalk_stem = np.zeros(total_samples, dtype=np.float64)
     ct_target_snr: float | None = None
+    ct_voice_used: str | None = None
     if crosstalk_text and crosstalk_text.strip():
         ct_voice, ct_lang = select_script_gated_voice(
             tts_backend,
@@ -808,7 +842,10 @@ def synthesize_dialogue(
             lang=lang,
             split=split,
             seed=int(seed) + 777,
+            exclude_voices=used_voices,
         )
+        ct_voice_used = ct_voice
+        used_voices.add(ct_voice)
         ct_pcm, ct_sr = _synth_turn_audio(
             tts_backend,
             cache,
@@ -821,12 +858,8 @@ def synthesize_dialogue(
             ct_pcm = _codec.resample_pcm(ct_pcm, ct_sr, sr)
         if ct_pcm.size > 0:
             # Pass crosstalk through telephony bandpass + G.711 when target speaker is on telephony
-            target_chan = channels.get(target_speaker, "telephony")
-            if target_chan in ("telephony", "telephony_8k", "call_center", "pstn"):
-                ct_pcm = _codec.butterworth_bandpass(ct_pcm, sample_rate=sr, low_hz=300.0, high_hz=3400.0, order=4)
-                ct_8k = _codec.resample_pcm(ct_pcm, sr, 8000) if sr != 8000 else ct_pcm
-                ct_8k = _codec.g711_ulaw_roundtrip(ct_8k)
-                ct_pcm = _codec.resample_pcm(ct_8k, 8000, sr) if sr != 8000 else ct_8k
+            if target_is_telephony:
+                ct_pcm = _bandlimit_for_telephony(ct_pcm)
             if ct_pcm.size < total_samples:
                 ct_full = np.tile(ct_pcm, int(math.ceil(total_samples / float(ct_pcm.size))))[:total_samples]
             else:
@@ -920,20 +953,28 @@ def synthesize_dialogue(
         (float(t.get("realised_loss_rate", 0.0)) for t in channel_telemetry.values()),
         default=0.0,
     )
+    all_used_voice_ids = list(
+        dict.fromkeys([*turn_voices, *([ct_voice_used] if ct_voice_used else [])])
+    )
+    distinct_voice_ids = set(speaker_voice_cache.values())
+    if ct_voice_used:
+        distinct_voice_ids.add(ct_voice_used)
     meta: dict[str, Any] = {
         "speaker_channels": channels,
         "speaker_rir_presets": rir_map,
         "speaker_voices": dict(speaker_voice_cache),
         "speaker_languages": dict(speaker_lang_cache),
         "speaker_count": len(speakers_ordered),
-        "distinct_voice_count": len(set(speaker_voice_cache.values())),
+        "distinct_voice_count": len(distinct_voice_ids),
+        "crosstalk_voice_id": ct_voice_used,
         "tts_backend": tts_backend.name,
         "tts_voice_id": target_voice_id,
-        "tts_voice_ids": list(dict.fromkeys(turn_voices)),
+        "tts_voice_ids": all_used_voice_ids,
         "tts_model_id": synth_meta.get("model_id", ""),
         "tts_language": synth_meta.get("language", target_eff_lang),
         "agc_speakers": sorted(agc_set),
         "soundscape": soundscape,
+        "soundscape_telephony_bandlimited": bool(target_is_telephony and eff_expected_snr_db is not None),
         "expected_snr_db": eff_expected_snr_db,
         "measured_voiced_snr_db": round(measured_snr, 3),
         "soundscape_snr_db": (

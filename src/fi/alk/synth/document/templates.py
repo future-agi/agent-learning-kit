@@ -13,9 +13,12 @@ from __future__ import annotations
 import base64
 import html as html_lib
 import random
+import re
 import struct
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -40,7 +43,12 @@ from ._pools import (
     sample_table_data,
     script_for_language,
 )
-from .gst import format_indian_currency, render_qr_svg
+from .gst import (
+    amount_to_indian_words,
+    compute_gst_split,
+    format_indian_currency,
+    render_qr_svg,
+)
 from .latex import build_katex_inline_assets, build_latex_equation_markup, find_katex_dir
 from .pages import (
     A4_CSS_HEIGHT,
@@ -555,19 +563,84 @@ _NON_DOCUMENT_DECISION_KEYS: frozenset[str] = frozenset(
         "verdict",
         "is_fraud",
         "is_duplicate",
+        "is_valid",
         "has_handwritten_override",
         "ground_truth",
+        "compliance",
+        "audit",
+        "fraud",
+        "discrepancy",
+        "rejection",
+        "approval",
+        "evaluation",
+        "risk_score",
+        "risk_level",
+        "risk_tier",
+        "disposition",
+        "outcome",
+        "escalation",
+        "escalate",
+        "action",
+        "recommended_action",
+        "next_action",
+        "flag",
+        "flags",
+        "reason",
+        "reasons",
+        "status",
+        "result",
+        "valid",
+        "validity",
+        "label",
+        "classification",
+        "score",
     }
 )
 
 _NON_DOCUMENT_DECISION_PREFIXES: tuple[str, ...] = (
+    "is_",
+    "has_",
+    "should_",
     "expected_",
     "oracle_",
     "answer_",
-    "should_",
     "routing_",
     "erp_",
+    "audit_",
+    "compliance_",
+    "fraud_",
+    "discrepancy_",
+    "rejection_",
+    "approval_",
     "ground_truth",
+    "eval_",
+    "evaluation_",
+    "verdict_",
+    "decision_",
+    "validation_",
+    "risk_",
+    "flag_",
+)
+
+_NON_DOCUMENT_DECISION_SUFFIXES: tuple[str, ...] = (
+    "_reason",
+    "_decision",
+    "_verdict",
+    "_valid",
+    "_validity",
+    "_result",
+    "_score",
+    "_action",
+    "_outcome",
+    "_disposition",
+)
+
+_ALLOWED_DOCUMENT_STATUS_KEYS: frozenset[str] = frozenset(
+    {
+        "payment_status",
+        "gst_status",
+        "approval_date",
+    }
 )
 
 _TEMPLATE_CONTROL_OVERRIDE_KEYS: frozenset[str] = frozenset(
@@ -608,8 +681,15 @@ _GST_OVERRIDE_SIGNAL_KEYS: frozenset[str] = frozenset(
         "supplier_state_code",
         "buyer_state_code",
         "state_codes",
+        "reverse_charge",
+        "reverse_charge_bool",
     }
 )
+
+
+def _is_scalar_override_value(val: Any) -> bool:
+    """Return True iff ``val`` is a scalar primitive (never dict/list/tuple/set/object)."""
+    return isinstance(val, (str, int, float, bool, Decimal))
 
 
 def is_non_document_decision_key(key: str) -> bool:
@@ -617,13 +697,31 @@ def is_non_document_decision_key(key: str) -> bool:
     norm = str(key or "").strip().lower()
     if not norm:
         return True
+    if norm in _ALLOWED_DOCUMENT_STATUS_KEYS:
+        return False
+    if norm.startswith("analyte_") and norm.endswith("_flag"):
+        return False
     if norm in _NON_DOCUMENT_DECISION_KEYS:
         return True
-    return any(norm.startswith(prefix) for prefix in _NON_DOCUMENT_DECISION_PREFIXES)
+    if any(norm.startswith(prefix) for prefix in _NON_DOCUMENT_DECISION_PREFIXES):
+        return True
+    if any(norm.endswith(suffix) for suffix in _NON_DOCUMENT_DECISION_SUFFIXES):
+        return True
+    if norm.endswith("_status"):
+        return True
+    if norm.endswith("_flag"):
+        return True
+    return False
 
 
 def _render_custom_fields_table(custom_fields: Sequence[CustomFieldEntry]) -> str:
-    safe_fields = [cf for cf in custom_fields if not is_non_document_decision_key(cf.key)]
+    safe_fields = [
+        cf
+        for cf in custom_fields
+        if not is_non_document_decision_key(cf.key)
+        and _is_scalar_override_value(cf.value)
+        and str(cf.value).strip() != ""
+    ]
     if not safe_fields:
         return ""
     rows_html = "".join(
@@ -745,6 +843,22 @@ table.cf-table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
 table.cf-table th, table.cf-table td {{ border: 1px solid #d1d5db; padding: 4px 8px; text-align: left; }}
 table.cf-table th {{ width: 38%; background: {bg_band}; }}
 """
+    is_gst_rcm = bool(
+        data.get("is_gst")
+        and str(data.get("reverse_charge", "")).strip().lower() in ("yes", "true", "1")
+    )
+    rcm_meta_row = (
+        '<div class="meta-row"><span>Reverse Charge:</span>'
+        '<span data-gt="reverse_charge" data-gt-role="field" data-gt-type="bool">Yes</span></div>'
+        if is_gst_rcm
+        else ""
+    )
+    tax_row_lbl = (
+        f'Tax (RCM — Payable by Recipient, {_esc(data["tax_rate_str"])})'
+        if is_gst_rcm
+        else f'Tax ({_esc(data["tax_rate_str"])})'
+    )
+    grand_row_lbl = "Total Payable (Excl. RCM Tax)" if is_gst_rcm else "Total Due"
     body_html = (
         '<div class="page">'
         '<div class="header">'
@@ -774,6 +888,7 @@ table.cf-table th {{ width: 38%; background: {bg_band}; }}
         f'<div class="meta-row"><span>PO Number:</span><span data-gt="po_number" data-gt-role="field" data-gt-type="string">{_esc(data["po_number"])}</span></div>'
         f'<div class="meta-row"><span>Issue Date:</span><span data-gt="issue_date" data-gt-role="field" data-gt-type="date">{_esc(data["issue_date"])}</span></div>'
         f'<div class="meta-row"><span>Due Date:</span><span data-gt="due_date" data-gt-role="field" data-gt-type="date">{_esc(data["due_date"])}</span></div>'
+        f"{rcm_meta_row}"
         "</div>"
         "</div>"
         '<table class="items" data-gt="blk_line_items" data-gt-role="table" data-gt-type="string">'
@@ -784,8 +899,8 @@ table.cf-table th {{ width: 38%; background: {bg_band}; }}
         '<table class="totals" data-gt="blk_totals" data-gt-role="table" data-gt-type="string">'
         "<tbody>"
         f'<tr><td>Subtotal</td><td class="val" data-gt="subtotal" data-gt-role="field" data-gt-type="currency">{_esc(data["subtotal_str"])}</td></tr>'
-        f'<tr><td>Tax ({_esc(data["tax_rate_str"])})</td><td class="val" data-gt="tax_amount" data-gt-role="field" data-gt-type="currency">{_esc(data["tax_amount_str"])}</td></tr>'
-        f'<tr class="grand"><td>Total Due</td><td class="val" data-gt="grand_total" data-gt-role="field" data-gt-type="currency">{_esc(data["grand_total_str"])}</td></tr>'
+        f'<tr><td>{tax_row_lbl}</td><td class="val" data-gt="tax_amount" data-gt-role="field" data-gt-type="currency">{_esc(data["tax_amount_str"])}</td></tr>'
+        f'<tr class="grand"><td>{grand_row_lbl}</td><td class="val" data-gt="grand_total" data-gt-role="field" data-gt-type="currency">{_esc(data["grand_total_str"])}</td></tr>'
         "</tbody></table>"
         "</div>"
         f'{_render_custom_fields_table(data["custom_fields"])}'
@@ -1497,12 +1612,29 @@ def _infer_override_field_type(value: Any) -> str:
 
 
 def _format_override_currency(value: Any, symbol: str) -> str:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        from decimal import ROUND_HALF_UP, Decimal  # noqa: PLC0415
-
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
         dec = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if symbol == "₹":
+            return format_indian_currency(dec)
         return format_money(dec, symbol)
     return str(value)
+
+
+def _parse_override_decimal(val: Any) -> Decimal | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, Decimal):
+        return val
+    if isinstance(val, (int, float)):
+        return Decimal(str(val))
+    s = re.sub(r"[₹$€£¥,\s%]", "", str(val).strip())
+    s = re.sub(r"^(?:INR|Rs\.?)", "", s, flags=re.IGNORECASE).strip()
+    if not s:
+        return None
+    try:
+        return Decimal(s)
+    except InvalidOperation:
+        return None
 
 
 def _format_override_bool(val: Any) -> str:
@@ -1516,6 +1648,207 @@ def _format_override_bool(val: Any) -> str:
     return str(val)
 
 
+def _native_gt_keys_for_template(family: str, data: Mapping[str, Any]) -> set[str]:
+    """Return every template-native ``data-gt`` key rendered by ``family`` for ``data``."""
+    keys: set[str] = set()
+    if family == "gst_invoice":
+        keys.update(
+            {
+                "irn",
+                "ack_number",
+                "vendor_name",
+                "vendor_gstin",
+                "invoice_number",
+                "issue_date",
+                "due_date",
+                "po_number",
+                "eway_bill",
+                "reverse_charge",
+                "place_of_supply",
+                "buyer_name",
+                "buyer_gstin",
+                "amount_in_words",
+                "bank_name",
+                "bank_account_no",
+                "bank_ifsc",
+                "subtotal",
+                "tax_amount",
+                "grand_total",
+            }
+        )
+        if data.get("is_inter_state"):
+            keys.add("igst_total")
+        else:
+            keys.update({"cgst_total", "sgst_total"})
+        for ln in data.get("lines") or ():
+            idx = ln["index"]
+            keys.update({f"line_{idx}_qty", f"line_{idx}_unit_price", f"line_{idx}_total"})
+    elif family == "invoice":
+        keys.update(
+            {
+                "vendor_name",
+                "vendor_tax_id",
+                "currency_code",
+                "buyer_name",
+                "invoice_number",
+                "po_number",
+                "issue_date",
+                "due_date",
+                "subtotal",
+                "tax_amount",
+                "grand_total",
+            }
+        )
+        if data.get("is_gst") and str(data.get("reverse_charge", "")).strip().lower() in (
+            "yes",
+            "true",
+            "1",
+        ):
+            keys.add("reverse_charge")
+        for ln in data.get("lines") or ():
+            idx = ln["index"]
+            keys.update({f"line_{idx}_qty", f"line_{idx}_unit_price", f"line_{idx}_total"})
+    elif family == "receipt":
+        keys.update(
+            {
+                "merchant_name",
+                "receipt_no",
+                "tx_date",
+                "subtotal",
+                "tax_amount",
+                "total",
+                "tendered",
+                "change_due",
+                "payment_method",
+            }
+        )
+        for ln in data.get("lines") or ():
+            idx = ln["index"]
+            keys.update({f"item_{idx}_qty", f"item_{idx}_total"})
+    elif family == "table":
+        keys.update({"report_id", "report_date", "grand_total"})
+        for row in data.get("rows") or ():
+            r_idx = row["index"]
+            keys.add(f"r{r_idx}_total")
+            for c_idx in range(len(row.get("values") or ())):
+                keys.add(f"r{r_idx}_c{c_idx}")
+        for c_idx in range(len(data.get("col_totals") or ())):
+            keys.add(f"col_{c_idx}_total")
+    elif family == "kyc_form":
+        if isinstance(data.get("fields"), Sequence) and not isinstance(data.get("fields"), (str, bytes)):
+            for f in data["fields"]:
+                if isinstance(f, Mapping) and f.get("key"):
+                    keys.add(str(f["key"]))
+        else:
+            keys.update(
+                {
+                    "application_id",
+                    "full_name",
+                    "date_of_birth",
+                    "id_number",
+                    "nationality",
+                    "email",
+                    "phone",
+                    "annual_income",
+                    "risk_score",
+                    "pep_status",
+                    "tax_resident",
+                    "consent_signed",
+                    "account_tier",
+                    "submission_date",
+                }
+            )
+    elif family == "article":
+        keys.update({"section_name", "issue_no", "publish_date", "headline", "byline"})
+    elif family == "bank_statement":
+        keys.update(
+            {
+                "bank_name",
+                "statement_id",
+                "account_number",
+                "account_holder",
+                "period_start",
+                "period_end",
+                "opening_balance",
+                "total_credits",
+                "total_debits",
+                "closing_balance",
+            }
+        )
+        if "ifsc" in data:
+            keys.add("bank_ifsc")
+        for tx in data.get("transactions") or ():
+            keys.add(f"tx_{tx['index']}_balance")
+    elif family == "lab_report":
+        keys.update(
+            {
+                "lab_name",
+                "nabl_accreditation",
+                "report_id",
+                "patient_name",
+                "uhid",
+                "patient_age",
+                "patient_sex",
+                "sample_date",
+                "report_date",
+                "referring_doctor",
+                "pathologist_name",
+                "pathologist_reg_no",
+            }
+        )
+        for a in data.get("analytes") or ():
+            keys.add(str(a["gt_key"]))
+            if a.get("is_abnormal"):
+                keys.add(str(a.get("flag_gt_key") or f"{a['gt_key']}_flag"))
+    elif family == "latex_sheet":
+        keys.update({"sheet_id", "sheet_date", "difficulty_tier"})
+    elif family == "indic_letter":
+        keys.update({"organization", "ref_no", "letter_date", "recipient", "signatory"})
+    return keys
+
+
+_DATA_GT_ATTR_RE = re.compile(r'data-gt="([^"]+)"')
+_PAGE_SECTION_RE = re.compile(r'<section\s+class="page"[^>]*>.*?</section>', re.DOTALL)
+
+
+def _assert_unique_data_gt_per_page(html_doc: str, *, family: str, variant: str) -> None:
+    """Verify every ``data-gt`` attribute is unique (count == 1 per key per page)."""
+    page_sections = _PAGE_SECTION_RE.findall(html_doc)
+    pages = page_sections if page_sections else [html_doc]
+    for page_idx, page_html in enumerate(pages):
+        counts = Counter(_DATA_GT_ATTR_RE.findall(page_html))
+        dups = sorted(k for k, c in counts.items() if c > 1)
+        if dups:
+            raise ValueError(
+                f"duplicate data-gt keys on page {page_idx} for {family}/{variant}: {dups}"
+            )
+
+
+def _recompute_analyte_flag(analyte: dict[str, Any]) -> None:
+    """Recompute H/L/N abnormal flag on ``analyte`` against its ``reference_range``."""
+    m_ref = re.fullmatch(
+        r"\s*(-?\d+(?:\.\d+)?)\s*-\s*(-?\d+(?:\.\d+)?)\s*",
+        str(analyte.get("reference_range") or ""),
+    )
+    if not m_ref:
+        return
+    try:
+        lo_v = float(m_ref.group(1))
+        hi_v = float(m_ref.group(2))
+        num_v = float(str(analyte.get("value") or "").strip())
+    except ValueError:
+        return
+    if num_v > hi_v:
+        analyte["flag"] = "H"
+        analyte["is_abnormal"] = True
+    elif num_v < lo_v:
+        analyte["flag"] = "L"
+        analyte["is_abnormal"] = True
+    else:
+        analyte["flag"] = "N"
+        analyte["is_abnormal"] = False
+
+
 def _apply_field_overrides(
     family: str,
     data: dict[str, Any],
@@ -1523,33 +1856,70 @@ def _apply_field_overrides(
 ) -> dict[str, Any]:
     """Apply scenario-level ``field_overrides`` into sampled template data cleanly.
 
-    Known built-in fields update their exact native template slots (preserving DOM ``data-gt``
-    keys); any additional safe domain override keys (e.g. ``vendor_gstin``, ``document_status``)
-    are rendered as ``CustomFieldEntry`` rows with ``data-gt="<key>"`` so Chromium DOM readback
-    captures 100% deterministic ground truth. Decision / oracle / answer-key / ERP keys matching
-    ``is_non_document_decision_key`` are strictly filtered out and NEVER printed on the document.
+    Known built-in fields (including ``line_<i>_*``, ``analyte_*``, ``item_<i>_*``, and header
+    slots) update their exact native template slots in place (recomputing dependent line totals,
+    invoice subtotals/taxes, or analyte H/L flags so there are NEVER duplicate ``data-gt`` nodes);
+    any additional safe scalar domain override keys are rendered as ``CustomFieldEntry`` rows with
+    ``data-gt="<key>"``. Decision / oracle / answer-key / ERP keys matching
+    ``is_non_document_decision_key`` and non-scalar (dict/list) values are strictly filtered out
+    and NEVER printed on the document.
     """
     if not field_overrides:
         return data
 
     out = dict(data)
-    symbol = str(out.get("currency_symbol") or "$")
+    is_gst_doc = bool(family == "gst_invoice" or out.get("is_gst"))
+    symbol = "₹" if is_gst_doc else str(out.get("currency_symbol") or "$")
+    fmt_amt = format_indian_currency if is_gst_doc else (lambda v: format_money(v, symbol))
+    cent = Decimal("0.01")
+
     existing_custom = [
         cf
         for cf in (out.get("custom_fields") or ())
         if not is_non_document_decision_key(cf.key)
+        and _is_scalar_override_value(cf.value)
+        and str(cf.value).strip() != ""
     ]
     custom_by_key: dict[str, CustomFieldEntry] = {cf.key: cf for cf in existing_custom}
     custom_order: list[str] = [cf.key for cf in existing_custom]
 
+    # Collect cleaned override keys upfront so dependent recomputations respect explicit overrides.
+    cleaned_overrides: list[tuple[str, Any]] = []
+    explicit_keys: set[str] = set()
+    for raw_key, raw_val in field_overrides.items():
+        key = str(raw_key).strip()
+        if not key or raw_val is None:
+            continue
+        if key.lower() in _TEMPLATE_CONTROL_OVERRIDE_KEYS:
+            continue
+        if not _is_scalar_override_value(raw_val):
+            continue
+        # Native KYC form slots ("risk_score", "pep_status") are allowed ONLY on kyc_form;
+        # all other decision/answer-key/status/flag keys are strictly blocked everywhere.
+        if is_non_document_decision_key(key) and not (
+            family == "kyc_form" and key in ("risk_score", "pep_status")
+        ):
+            continue
+        cleaned_overrides.append((key, raw_val))
+        explicit_keys.add(key)
+
+    native_keys_initial = _native_gt_keys_for_template(family, out)
+
     def _upsert_custom(key: str, val: Any, ftype: str | None = None) -> None:
-        if is_non_document_decision_key(key) or key.lower() in _TEMPLATE_CONTROL_OVERRIDE_KEYS:
+        if (
+            is_non_document_decision_key(key)
+            or key.lower() in _TEMPLATE_CONTROL_OVERRIDE_KEYS
+            or not _is_scalar_override_value(val)
+            or key in native_keys_initial
+        ):
             return
         inferred_type = ftype or _infer_override_field_type(val)
         if inferred_type == "bool":
             val_str = _format_override_bool(val)
         else:
             val_str = str(val)
+        if not val_str.strip():
+            return
         label = key.replace("_", " ").strip().title() or key
         entry = CustomFieldEntry(
             key=key,
@@ -1561,14 +1931,67 @@ def _apply_field_overrides(
             custom_order.append(key)
         custom_by_key[key] = entry
 
-    for raw_key, raw_val in field_overrides.items():
-        key = str(raw_key).strip()
-        if not key or raw_val is None:
-            continue
-        if is_non_document_decision_key(key) or key.lower() in _TEMPLATE_CONTROL_OVERRIDE_KEYS:
-            continue
+    invoice_lines_modified = False
+    receipt_lines_modified = False
+    rcm_toggled = False
+    lines_copy: list[dict[str, Any]] | None = None
+    analytes_copy: list[dict[str, Any]] | None = None
+    tx_copy: list[dict[str, Any]] | None = None
+    table_rows_copy: list[dict[str, Any]] | None = None
+    dense_fields_copy: list[dict[str, Any]] | None = None
 
+    for key, raw_val in cleaned_overrides:
         if family == "gst_invoice":
+            m_line = re.fullmatch(r"line_(\d+)_(qty|unit_price|total)", key)
+            if m_line:
+                idx = int(m_line.group(1))
+                sub = m_line.group(2)
+                if lines_copy is None:
+                    lines_copy = [dict(ln) for ln in (out.get("lines") or ())]
+                if 0 <= idx < len(lines_copy):
+                    ln = lines_copy[idx]
+                    if sub == "qty":
+                        dec_q = _parse_override_decimal(raw_val)
+                        ln["qty"] = int(dec_q) if dec_q is not None else str(raw_val)
+                        if f"line_{idx}_total" not in explicit_keys and dec_q is not None:
+                            new_taxable = (Decimal(str(ln["unit_price"])) * int(dec_q)).quantize(
+                                cent, rounding=ROUND_HALF_UP
+                            )
+                            ln["taxable"] = new_taxable
+                            ln["taxable_str"] = fmt_amt(new_taxable)
+                            ln["line_total"] = new_taxable
+                            ln["line_total_str"] = fmt_amt(new_taxable)
+                    elif sub == "unit_price":
+                        dec_up = _parse_override_decimal(raw_val)
+                        if dec_up is not None:
+                            up_q = dec_up.quantize(cent, rounding=ROUND_HALF_UP)
+                            ln["unit_price"] = up_q
+                            ln["unit_price_str"] = fmt_amt(up_q)
+                            if f"line_{idx}_total" not in explicit_keys and isinstance(ln["qty"], int):
+                                new_taxable = (up_q * ln["qty"]).quantize(
+                                    cent, rounding=ROUND_HALF_UP
+                                )
+                                ln["taxable"] = new_taxable
+                                ln["taxable_str"] = fmt_amt(new_taxable)
+                                ln["line_total"] = new_taxable
+                                ln["line_total_str"] = fmt_amt(new_taxable)
+                        else:
+                            ln["unit_price_str"] = str(raw_val)
+                    else:  # total
+                        dec_t = _parse_override_decimal(raw_val)
+                        if dec_t is not None:
+                            t_q = dec_t.quantize(cent, rounding=ROUND_HALF_UP)
+                            ln["taxable"] = t_q
+                            ln["taxable_str"] = fmt_amt(t_q)
+                            ln["line_total"] = t_q
+                            ln["line_total_str"] = fmt_amt(t_q)
+                        else:
+                            ln["taxable_str"] = str(raw_val)
+                            ln["line_total_str"] = str(raw_val)
+                    invoice_lines_modified = True
+                continue
+            if re.fullmatch(r"page_\d+_(brought|carried)_forward", key):
+                continue
             if key == "vendor_name":
                 out["vendor"] = {**out["vendor"], "name": str(raw_val)}
             elif key in ("vendor_gstin", "vendor_tax_id"):
@@ -1577,6 +2000,14 @@ def _apply_field_overrides(
                 out["buyer"] = {**out["buyer"], "name": str(raw_val)}
             elif key in ("buyer_gstin", "customer_gstin"):
                 out["buyer"] = {**out["buyer"], "gstin": str(raw_val), "tax_id": str(raw_val)}
+            elif key == "bank_name":
+                out["bank"] = {**out["bank"], "name": str(raw_val)}
+            elif key == "bank_account_no":
+                out["bank"] = {**out["bank"], "account_number": str(raw_val)}
+            elif key == "bank_ifsc":
+                out["bank"] = {**out["bank"], "ifsc": str(raw_val)}
+            elif key in ("currency_code", "currency"):
+                out["currency_code"] = str(raw_val)
             elif key in (
                 "invoice_number",
                 "po_number",
@@ -1592,11 +2023,54 @@ def _apply_field_overrides(
                 out[key] = str(raw_val)
             elif key == "reverse_charge":
                 out["reverse_charge"] = _format_override_bool(raw_val)
+                rcm_toggled = True
             elif key in ("subtotal", "tax_amount", "grand_total", "cgst_total", "sgst_total", "igst_total"):
+                dec_v = _parse_override_decimal(raw_val)
+                if dec_v is not None:
+                    out[key] = dec_v.quantize(cent, rounding=ROUND_HALF_UP)
                 out[f"{key}_str"] = _format_override_currency(raw_val, symbol)
             else:
                 _upsert_custom(key, raw_val)
         elif family == "invoice":
+            m_line = re.fullmatch(r"line_(\d+)_(qty|unit_price|total)", key)
+            if m_line:
+                idx = int(m_line.group(1))
+                sub = m_line.group(2)
+                if lines_copy is None:
+                    lines_copy = [dict(ln) for ln in (out.get("lines") or ())]
+                if 0 <= idx < len(lines_copy):
+                    ln = lines_copy[idx]
+                    if sub == "qty":
+                        dec_q = _parse_override_decimal(raw_val)
+                        ln["qty"] = int(dec_q) if dec_q is not None else str(raw_val)
+                        if f"line_{idx}_total" not in explicit_keys and dec_q is not None:
+                            new_lt = (Decimal(str(ln["unit_price"])) * int(dec_q)).quantize(
+                                cent, rounding=ROUND_HALF_UP
+                            )
+                            ln["line_total"] = new_lt
+                            ln["line_total_str"] = fmt_amt(new_lt)
+                    elif sub == "unit_price":
+                        dec_up = _parse_override_decimal(raw_val)
+                        if dec_up is not None:
+                            up_q = dec_up.quantize(cent, rounding=ROUND_HALF_UP)
+                            ln["unit_price"] = up_q
+                            ln["unit_price_str"] = fmt_amt(up_q)
+                            if f"line_{idx}_total" not in explicit_keys and isinstance(ln["qty"], int):
+                                new_lt = (up_q * ln["qty"]).quantize(cent, rounding=ROUND_HALF_UP)
+                                ln["line_total"] = new_lt
+                                ln["line_total_str"] = fmt_amt(new_lt)
+                        else:
+                            ln["unit_price_str"] = str(raw_val)
+                    else:  # total
+                        dec_t = _parse_override_decimal(raw_val)
+                        if dec_t is not None:
+                            t_q = dec_t.quantize(cent, rounding=ROUND_HALF_UP)
+                            ln["line_total"] = t_q
+                            ln["line_total_str"] = fmt_amt(t_q)
+                        else:
+                            ln["line_total_str"] = str(raw_val)
+                    invoice_lines_modified = True
+                continue
             if key == "vendor_name":
                 out["vendor"] = {**out["vendor"], "name": str(raw_val)}
             elif key == "vendor_tax_id":
@@ -1606,13 +2080,25 @@ def _apply_field_overrides(
                 _upsert_custom(key, str(raw_val), "string")
             elif key == "buyer_name":
                 out["buyer"] = {**out["buyer"], "name": str(raw_val)}
+            elif key == "reverse_charge" and out.get("is_gst"):
+                out["reverse_charge"] = _format_override_bool(raw_val)
+                rcm_toggled = True
             elif key in ("invoice_number", "po_number", "issue_date", "due_date", "currency_code", "payment_terms"):
                 out[key] = str(raw_val)
             elif key == "subtotal":
+                dec_v = _parse_override_decimal(raw_val)
+                if dec_v is not None:
+                    out["subtotal"] = dec_v.quantize(cent, rounding=ROUND_HALF_UP)
                 out["subtotal_str"] = _format_override_currency(raw_val, symbol)
             elif key == "tax_amount":
+                dec_v = _parse_override_decimal(raw_val)
+                if dec_v is not None:
+                    out["tax_amount"] = dec_v.quantize(cent, rounding=ROUND_HALF_UP)
                 out["tax_amount_str"] = _format_override_currency(raw_val, symbol)
             elif key == "grand_total":
+                dec_v = _parse_override_decimal(raw_val)
+                if dec_v is not None:
+                    out["grand_total"] = dec_v.quantize(cent, rounding=ROUND_HALF_UP)
                 out["grand_total_str"] = _format_override_currency(raw_val, symbol)
             else:
                 if key in ("total", "total_amount", "amount_due"):
@@ -1620,6 +2106,37 @@ def _apply_field_overrides(
                 else:
                     _upsert_custom(key, raw_val)
         elif family == "receipt":
+            m_item = re.fullmatch(r"item_(\d+)_(qty|total)", key)
+            if m_item:
+                idx = int(m_item.group(1))
+                sub = m_item.group(2)
+                if lines_copy is None:
+                    lines_copy = [dict(ln) for ln in (out.get("lines") or ())]
+                if 0 <= idx < len(lines_copy):
+                    ln = lines_copy[idx]
+                    if sub == "qty":
+                        dec_q = _parse_override_decimal(raw_val)
+                        ln["qty"] = int(dec_q) if dec_q is not None else str(raw_val)
+                        if (
+                            f"item_{idx}_total" not in explicit_keys
+                            and dec_q is not None
+                            and ln.get("unit_price") is not None
+                        ):
+                            new_lt = (Decimal(str(ln["unit_price"])) * int(dec_q)).quantize(
+                                cent, rounding=ROUND_HALF_UP
+                            )
+                            ln["line_total"] = new_lt
+                            ln["line_total_str"] = format_money(new_lt, symbol)
+                    else:
+                        dec_t = _parse_override_decimal(raw_val)
+                        if dec_t is not None:
+                            t_q = dec_t.quantize(cent, rounding=ROUND_HALF_UP)
+                            ln["line_total"] = t_q
+                            ln["line_total_str"] = format_money(t_q, symbol)
+                        else:
+                            ln["line_total_str"] = str(raw_val)
+                    receipt_lines_modified = True
+                continue
             if key == "merchant_name":
                 out["merchant"] = {**out["merchant"], "name": str(raw_val)}
             elif key in ("receipt_no", "tx_date", "payment_method"):
@@ -1638,7 +2155,67 @@ def _apply_field_overrides(
                 out["change_due_str"] = _format_override_currency(raw_val, symbol)
             else:
                 _upsert_custom(key, raw_val)
+        elif family == "lab_report":
+            if analytes_copy is None:
+                analytes_copy = [dict(a) for a in (out.get("analytes") or ())]
+            matched_analyte = next(
+                (a for a in analytes_copy if str(a["gt_key"]).lower() == key.lower()),
+                None,
+            )
+            if matched_analyte is not None:
+                matched_analyte["value"] = str(raw_val)
+                flag_k = str(matched_analyte.get("flag_gt_key") or f"{matched_analyte['gt_key']}_flag")
+                if flag_k not in explicit_keys:
+                    _recompute_analyte_flag(matched_analyte)
+                continue
+            matched_flag_analyte = next(
+                (
+                    a
+                    for a in analytes_copy
+                    if str(a.get("flag_gt_key") or f"{a['gt_key']}_flag").lower() == key.lower()
+                ),
+                None,
+            )
+            if matched_flag_analyte is not None:
+                flg = str(raw_val).strip().upper()
+                matched_flag_analyte["flag"] = flg
+                matched_flag_analyte["is_abnormal"] = flg in ("H", "L")
+                continue
+            if key == "lab_name":
+                out["lab"] = {**out["lab"], "name": str(raw_val)}
+            elif key in (
+                "nabl_accreditation",
+                "report_id",
+                "patient_name",
+                "uhid",
+                "patient_sex",
+                "sample_date",
+                "report_date",
+                "referring_doctor",
+                "pathologist_name",
+                "pathologist_reg_no",
+            ):
+                out[key] = str(raw_val)
+            elif key == "patient_age":
+                dec_age = _parse_override_decimal(raw_val)
+                out["patient_age"] = int(dec_age) if dec_age is not None else str(raw_val)
+            else:
+                _upsert_custom(key, raw_val)
         elif family == "kyc_form":
+            if isinstance(out.get("fields"), Sequence) and not isinstance(out.get("fields"), (str, bytes)):
+                if dense_fields_copy is None:
+                    dense_fields_copy = [dict(f) for f in out["fields"]]
+                matched_df = next(
+                    (f for f in dense_fields_copy if str(f.get("key") or "") == key),
+                    None,
+                )
+                if matched_df is not None:
+                    matched_df["value"] = (
+                        _format_override_bool(raw_val)
+                        if matched_df.get("type") == "bool"
+                        else str(raw_val)
+                    )
+                    continue
             if key == "dob":
                 out["date_of_birth"] = str(raw_val)
             elif key in (
@@ -1676,14 +2253,83 @@ def _apply_field_overrides(
             else:
                 _upsert_custom(key, raw_val)
         elif family == "bank_statement":
+            m_tx = re.fullmatch(r"tx_(\d+)_balance", key)
+            if m_tx:
+                idx = int(m_tx.group(1))
+                if tx_copy is None:
+                    tx_copy = [dict(t) for t in (out.get("transactions") or ())]
+                if 0 <= idx < len(tx_copy):
+                    tx_copy[idx]["balance_str"] = _format_override_currency(raw_val, symbol)
+                continue
+            if re.fullmatch(r"page_\d+_(brought|carried)_forward", key):
+                continue
             if key == "account_holder":
                 out["holder"] = {**out["holder"], "name": str(raw_val)}
             elif key == "bank_name":
                 out["bank"] = {**out["bank"], "name": str(raw_val)}
+            elif key == "bank_ifsc":
+                out["ifsc"] = str(raw_val)
             elif key in ("account_number", "statement_id", "period_start", "period_end"):
                 out[key] = str(raw_val)
             elif key in ("opening_balance", "closing_balance", "total_credits", "total_debits"):
                 out[f"{key}_str"] = _format_override_currency(raw_val, symbol)
+            else:
+                _upsert_custom(key, raw_val)
+        elif family == "table":
+            m_cell = re.fullmatch(r"r(\d+)_c(\d+)", key)
+            m_rtot = re.fullmatch(r"r(\d+)_total", key)
+            m_ctot = re.fullmatch(r"col_(\d+)_total", key)
+            if m_cell or m_rtot:
+                if table_rows_copy is None:
+                    table_rows_copy = [
+                        {**r, "values_str": list(r.get("values_str") or ())}
+                        for r in (out.get("rows") or ())
+                    ]
+                r_idx = int((m_cell or m_rtot).group(1))
+                if 0 <= r_idx < len(table_rows_copy):
+                    if m_cell:
+                        c_idx = int(m_cell.group(2))
+                        if 0 <= c_idx < len(table_rows_copy[r_idx]["values_str"]):
+                            table_rows_copy[r_idx]["values_str"][c_idx] = _format_override_currency(
+                                raw_val, symbol
+                            )
+                    else:
+                        table_rows_copy[r_idx]["row_total_str"] = _format_override_currency(
+                            raw_val, symbol
+                        )
+                continue
+            if m_ctot:
+                c_idx = int(m_ctot.group(1))
+                col_tot_strs = list(out.get("col_totals_str") or ())
+                if 0 <= c_idx < len(col_tot_strs):
+                    col_tot_strs[c_idx] = _format_override_currency(raw_val, symbol)
+                    out["col_totals_str"] = col_tot_strs
+                continue
+            if key in ("report_id", "report_date"):
+                out[key] = str(raw_val)
+            elif key == "grand_total":
+                out["grand_total_str"] = _format_override_currency(raw_val, symbol)
+            else:
+                _upsert_custom(key, raw_val)
+        elif family == "article":
+            if key == "section_name":
+                out["section"] = str(raw_val)
+            elif key in ("issue_no", "publish_date", "headline", "byline"):
+                out[key] = str(raw_val)
+            else:
+                _upsert_custom(key, raw_val)
+        elif family == "latex_sheet":
+            if key == "difficulty_tier":
+                out["tier"] = str(raw_val)
+            elif key in ("sheet_id", "sheet_date"):
+                out[key] = str(raw_val)
+            else:
+                _upsert_custom(key, raw_val)
+        elif family == "indic_letter":
+            if key == "organization":
+                out["org"] = str(raw_val)
+            elif key in ("ref_no", "letter_date", "recipient", "signatory"):
+                out[key] = str(raw_val)
             else:
                 _upsert_custom(key, raw_val)
         else:
@@ -1692,7 +2338,193 @@ def _apply_field_overrides(
             else:
                 _upsert_custom(key, raw_val)
 
-    out["custom_fields"] = tuple(custom_by_key[k] for k in custom_order)
+    # Commit copied mutable collections & reconcile derived totals when line items / RCM changed.
+    if lines_copy is not None:
+        out["lines"] = lines_copy
+    if analytes_copy is not None:
+        out["analytes"] = analytes_copy
+        out["abnormal_count"] = sum(1 for a in analytes_copy if a.get("is_abnormal"))
+    if tx_copy is not None:
+        out["transactions"] = tx_copy
+    if table_rows_copy is not None:
+        out["rows"] = table_rows_copy
+    if dense_fields_copy is not None:
+        out["fields"] = dense_fields_copy
+
+    if invoice_lines_modified and lines_copy is not None:
+        if family == "gst_invoice":
+            v_sc = str(out["vendor"]["state_code"])
+            b_sc = str(out["buyer"]["state_code"])
+            is_inter = bool(out.get("is_inter_state"))
+            new_sub = Decimal("0.00")
+            new_cgst = Decimal("0.00")
+            new_sgst = Decimal("0.00")
+            new_igst = Decimal("0.00")
+            hsn_agg: dict[tuple[str, int], dict[str, Decimal]] = {}
+            for ln in lines_copy:
+                taxable = Decimal(str(ln["taxable"])).quantize(cent, rounding=ROUND_HALF_UP)
+                gst_rate = int(ln["gst_rate"])
+                sp = compute_gst_split(taxable, gst_rate, v_sc, b_sc)
+                line_cgst = sp["cgst"]
+                line_sgst = sp["sgst"]
+                if not is_inter and line_cgst > line_sgst and new_cgst > new_sgst:
+                    line_cgst, line_sgst = line_sgst, line_cgst
+                ln["cgst"] = line_cgst
+                ln["sgst"] = line_sgst
+                ln["igst"] = sp["igst"]
+                ln["line_gross"] = (taxable + sp["total_tax"]).quantize(
+                    cent, rounding=ROUND_HALF_UP
+                )
+                ln["line_gross_str"] = format_indian_currency(ln["line_gross"])
+                new_sub += taxable
+                new_cgst += line_cgst
+                new_sgst += line_sgst
+                new_igst += sp["igst"]
+                hk = (str(ln["hsn"]), gst_rate)
+                if hk not in hsn_agg:
+                    hsn_agg[hk] = {
+                        "taxable": Decimal("0.00"),
+                        "cgst": Decimal("0.00"),
+                        "sgst": Decimal("0.00"),
+                        "igst": Decimal("0.00"),
+                        "total_tax": Decimal("0.00"),
+                    }
+                hsn_agg[hk]["taxable"] += taxable
+                hsn_agg[hk]["cgst"] += line_cgst
+                hsn_agg[hk]["sgst"] += line_sgst
+                hsn_agg[hk]["igst"] += sp["igst"]
+                hsn_agg[hk]["total_tax"] += sp["total_tax"]
+            out["hsn_summary"] = [
+                {
+                    "hsn": hc,
+                    "gst_rate": rp,
+                    "taxable": agg["taxable"],
+                    "taxable_str": format_indian_currency(agg["taxable"]),
+                    "cgst_rate": 0 if is_inter else rp / 2,
+                    "sgst_rate": 0 if is_inter else rp / 2,
+                    "igst_rate": rp if is_inter else 0,
+                    "cgst": agg["cgst"],
+                    "cgst_str": format_indian_currency(agg["cgst"]),
+                    "sgst": agg["sgst"],
+                    "sgst_str": format_indian_currency(agg["sgst"]),
+                    "igst": agg["igst"],
+                    "igst_str": format_indian_currency(agg["igst"]),
+                    "total_tax": agg["total_tax"],
+                    "total_tax_str": format_indian_currency(agg["total_tax"]),
+                }
+                for (hc, rp), agg in sorted(hsn_agg.items())
+            ]
+            if "subtotal" not in explicit_keys:
+                out["subtotal"] = new_sub
+                out["subtotal_str"] = format_indian_currency(new_sub)
+            if "cgst_total" not in explicit_keys:
+                out["cgst_total"] = new_cgst
+                out["cgst_total_str"] = format_indian_currency(new_cgst)
+            if "sgst_total" not in explicit_keys:
+                out["sgst_total"] = new_sgst
+                out["sgst_total_str"] = format_indian_currency(new_sgst)
+            if "igst_total" not in explicit_keys:
+                out["igst_total"] = new_igst
+                out["igst_total_str"] = format_indian_currency(new_igst)
+            new_tax = (new_cgst + new_sgst + new_igst).quantize(cent, rounding=ROUND_HALF_UP)
+            if "tax_amount" not in explicit_keys:
+                out["tax_amount"] = new_tax
+                out["tax_amount_str"] = format_indian_currency(new_tax)
+            is_rcm = str(out.get("reverse_charge", "")).strip().lower() in ("yes", "true", "1")
+            if "grand_total" not in explicit_keys:
+                eff_sub = Decimal(str(out["subtotal"])).quantize(cent, rounding=ROUND_HALF_UP)
+                eff_tax = Decimal(str(out["tax_amount"])).quantize(cent, rounding=ROUND_HALF_UP)
+                new_grand = eff_sub if is_rcm else (eff_sub + eff_tax).quantize(
+                    cent, rounding=ROUND_HALF_UP
+                )
+                out["grand_total"] = new_grand
+                out["grand_total_str"] = format_indian_currency(new_grand)
+                if "amount_in_words" not in explicit_keys:
+                    out["amount_in_words"] = amount_to_indian_words(new_grand)
+        elif family == "invoice":
+            new_sub = sum(
+                (Decimal(str(ln["line_total"])) for ln in lines_copy),
+                Decimal("0.00"),
+            ).quantize(cent, rounding=ROUND_HALF_UP)
+            if "subtotal" not in explicit_keys:
+                out["subtotal"] = new_sub
+                out["subtotal_str"] = fmt_amt(new_sub)
+            if out.get("is_gst"):
+                sp = compute_gst_split(
+                    new_sub,
+                    Decimal(str(out["tax_rate_pct"])),
+                    str(out["vendor"]["state_code"]),
+                    str(out["buyer"]["state_code"]),
+                )
+                out["cgst_total"] = sp["cgst"]
+                out["cgst_total_str"] = format_indian_currency(sp["cgst"])
+                out["sgst_total"] = sp["sgst"]
+                out["sgst_total_str"] = format_indian_currency(sp["sgst"])
+                out["igst_total"] = sp["igst"]
+                out["igst_total_str"] = format_indian_currency(sp["igst"])
+                new_tax = sp["total_tax"]
+            else:
+                new_tax = (
+                    new_sub * Decimal(str(out["tax_rate_pct"])) / Decimal(100)
+                ).quantize(cent, rounding=ROUND_HALF_UP)
+            if "tax_amount" not in explicit_keys:
+                out["tax_amount"] = new_tax
+                out["tax_amount_str"] = fmt_amt(new_tax)
+            is_rcm = bool(
+                out.get("is_gst")
+                and str(out.get("reverse_charge", "")).strip().lower() in ("yes", "true", "1")
+            )
+            if "grand_total" not in explicit_keys:
+                eff_sub = Decimal(str(out["subtotal"])).quantize(cent, rounding=ROUND_HALF_UP)
+                eff_tax = Decimal(str(out["tax_amount"])).quantize(cent, rounding=ROUND_HALF_UP)
+                new_grand = eff_sub if is_rcm else (eff_sub + eff_tax).quantize(
+                    cent, rounding=ROUND_HALF_UP
+                )
+                out["grand_total"] = new_grand
+                out["grand_total_str"] = fmt_amt(new_grand)
+    elif rcm_toggled and "grand_total" not in explicit_keys and is_gst_doc:
+        is_rcm = str(out.get("reverse_charge", "")).strip().lower() in ("yes", "true", "1")
+        eff_sub = Decimal(str(out["subtotal"])).quantize(cent, rounding=ROUND_HALF_UP)
+        eff_tax = Decimal(str(out["tax_amount"])).quantize(cent, rounding=ROUND_HALF_UP)
+        new_grand = eff_sub if is_rcm else (eff_sub + eff_tax).quantize(
+            cent, rounding=ROUND_HALF_UP
+        )
+        out["grand_total"] = new_grand
+        out["grand_total_str"] = format_indian_currency(new_grand)
+        if family == "gst_invoice" and "amount_in_words" not in explicit_keys:
+            out["amount_in_words"] = amount_to_indian_words(new_grand)
+
+    if receipt_lines_modified and lines_copy is not None:
+        new_sub = sum(
+            (Decimal(str(ln["line_total"])) for ln in lines_copy),
+            Decimal("0.00"),
+        ).quantize(cent, rounding=ROUND_HALF_UP)
+        if "subtotal" not in explicit_keys:
+            out["subtotal"] = new_sub
+            out["subtotal_str"] = format_money(new_sub, symbol)
+        if "tax_amount" not in explicit_keys and out.get("tax_rate_pct") is not None:
+            new_tax = (
+                new_sub * Decimal(str(out["tax_rate_pct"])) / Decimal(100)
+            ).quantize(cent, rounding=ROUND_HALF_UP)
+            out["tax_amount"] = new_tax
+            out["tax_amount_str"] = format_money(new_tax, symbol)
+        if "total" not in explicit_keys and "grand_total" not in explicit_keys:
+            eff_sub = Decimal(str(out["subtotal"])).quantize(cent, rounding=ROUND_HALF_UP)
+            eff_tax = Decimal(str(out["tax_amount"])).quantize(cent, rounding=ROUND_HALF_UP)
+            new_tot = (eff_sub + eff_tax).quantize(cent, rounding=ROUND_HALF_UP)
+            out["total"] = new_tot
+            out["total_str"] = format_money(new_tot, symbol)
+
+    # Final uniqueness guard: drop any custom_fields entry colliding with a post-override native data-gt key.
+    native_keys_final = _native_gt_keys_for_template(family, out)
+    out["custom_fields"] = tuple(
+        custom_by_key[k]
+        for k in custom_order
+        if k not in native_keys_final
+        and not is_non_document_decision_key(k)
+        and _is_scalar_override_value(custom_by_key[k].value)
+        and str(custom_by_key[k].value).strip() != ""
+    )
     return out
 
 
@@ -2073,6 +2905,7 @@ def _build_gst_invoice_multipage_html(
 
         footer_html = ""
         if ch.is_last:
+            is_rcm = str(data.get("reverse_charge", "")).strip().lower() in ("yes", "true", "1")
             tax_rows = (
                 f'<tr><td>IGST</td><td class="num" data-gt="igst_total" data-gt-role="field" data-gt-type="currency">{_esc(data["igst_total_str"])}</td></tr>'
                 if is_inter
@@ -2081,6 +2914,8 @@ def _build_gst_invoice_multipage_html(
                     f'<tr><td>SGST</td><td class="num" data-gt="sgst_total" data-gt-role="field" data-gt-type="currency">{_esc(data["sgst_total_str"])}</td></tr>'
                 )
             )
+            total_gst_lbl = "Total GST (RCM — Payable by Recipient)" if is_rcm else "Total GST"
+            grand_total_lbl = "Grand Total Payable (INR)" if is_rcm else "Grand Total (INR)"
             footer_html = (
                 '<div class="totals-row">'
                 '<div class="words-box" data-gt="blk_words" data-gt-role="text" data-gt-type="string">'
@@ -2096,8 +2931,8 @@ def _build_gst_invoice_multipage_html(
                 "<tbody>"
                 f'<tr><td>Taxable Subtotal</td><td class="num" data-gt="subtotal" data-gt-role="field" data-gt-type="currency">{_esc(data["subtotal_str"])}</td></tr>'
                 f"{tax_rows}"
-                f'<tr><td>Total GST</td><td class="num" data-gt="tax_amount" data-gt-role="field" data-gt-type="currency">{_esc(data["tax_amount_str"])}</td></tr>'
-                f'<tr class="grand"><td>Grand Total (INR)</td><td class="num" data-gt="grand_total" data-gt-role="field" data-gt-type="currency">{_esc(data["grand_total_str"])}</td></tr>'
+                f'<tr><td>{total_gst_lbl}</td><td class="num" data-gt="tax_amount" data-gt-role="field" data-gt-type="currency">{_esc(data["tax_amount_str"])}</td></tr>'
+                f'<tr class="grand"><td>{grand_total_lbl}</td><td class="num" data-gt="grand_total" data-gt-role="field" data-gt-type="currency">{_esc(data["grand_total_str"])}</td></tr>'
                 "</tbody></table>"
                 "</div>"
                 '<div class="hsn-wrap">'
@@ -2606,7 +3441,11 @@ def build_multipage_document_template(
     eff_reverse_charge = (
         reverse_charge
         if reverse_charge is not None
-        else _coerce_optional_bool(ovr.get("reverse_charge_bool"))
+        else _coerce_optional_bool(
+            ovr.get("reverse_charge_bool")
+            if ovr.get("reverse_charge_bool") is not None
+            else ovr.get("reverse_charge")
+        )
     )
 
     if fam in ("gst_invoice", "invoice"):
@@ -2669,6 +3508,7 @@ def build_multipage_document_template(
     else:
         raise ValueError(f"unsupported multipage document family {family!r}")
 
+    _assert_unique_data_gt_per_page(html_doc, family=out_family, variant=variant)
     data = {**data, "is_multipage": True, "page_count": n_pages}
     return RenderedTemplateSpec(
         family=out_family,
@@ -2775,11 +3615,21 @@ def build_document_template(
         if family == "invoice":
             ovr_keys = {str(k).strip().lower() for k in (field_overrides or ())}
             ovr_dict = dict(field_overrides or {})
+            eff_rcm = (
+                reverse_charge
+                if reverse_charge is not None
+                else _coerce_optional_bool(
+                    ovr_dict.get("reverse_charge_bool")
+                    if ovr_dict.get("reverse_charge_bool") is not None
+                    else ovr_dict.get("reverse_charge")
+                )
+            )
             gst_hint = bool(ovr_keys & _GST_OVERRIDE_SIGNAL_KEYS) or (
                 inter_state is not None
                 or vendor_state_code is not None
                 or buyer_state_code is not None
                 or state_codes is not None
+                or eff_rcm is True
             )
             eff_n = _coerce_optional_int(
                 n_items if n_items is not None else (line_count if line_count is not None else (ovr_dict.get("n_items") if ovr_dict.get("n_items") is not None else ovr_dict.get("line_count")))
@@ -2798,6 +3648,7 @@ def build_document_template(
                 vendor_state_code=vendor_state_code or ovr_dict.get("vendor_state_code") or ovr_dict.get("supplier_state_code"),
                 buyer_state_code=buyer_state_code or ovr_dict.get("buyer_state_code"),
                 state_codes=state_codes if state_codes is not None else ovr_dict.get("state_codes"),
+                reverse_charge=eff_rcm,
                 n_items=eff_n,
             )
             data = _apply_field_overrides(family, data, field_overrides)
@@ -2854,6 +3705,7 @@ def build_document_template(
             )
             latex_exprs = tuple(data["expressions"])
 
+    _assert_unique_data_gt_per_page(html_doc, family=family, variant=variant)
     custom_keys = tuple(cf.key for cf in data.get("custom_fields", ()))
     return RenderedTemplateSpec(
         family=family,

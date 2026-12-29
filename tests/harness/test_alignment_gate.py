@@ -28,7 +28,9 @@ from fi.alk.harness.hosted_scheduler import (
     WorldPool,
     _classify_check,
     _has_hybrid_world_activity,
+    _is_prohibition_or_noop_goal,
 )
+from fi.alk.harness.judge import UNMEASURED, verdict_named
 from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
 from fi.alk.harness.world.observation import ObservationWorldFactory
 from fi.alk.harness.world.runtime import Call
@@ -771,14 +773,31 @@ def test_classify_check_blocks_silent_hold_on_hybrid_with_zero_activity() -> Non
     assert v_chat.held is True
     assert v_chat.silent is True
 
-    # Hybrid materialized world: silent None / "" with zero calls & zero state delta -> FAIL!
+    # Hybrid materialized world: silent None / "" with zero calls & zero state delta -> canonical UNMEASURED (held=None)!
     v_hybrid_none = _classify_check(None, require_explicit_or_evidence=True, has_activity=False)
-    assert v_hybrid_none.held is False
+    assert v_hybrid_none.held is None
     assert v_hybrid_none.silent is True
-    assert "unmeasured" in (v_hybrid_none.reason or "")
+    assert v_hybrid_none.unmeasured is True
+    assert (v_hybrid_none.reason or "").startswith(UNMEASURED)
+    assert verdict_named(v_hybrid_none.held, v_hybrid_none.reason) == "unmeasured"
 
     v_hybrid_empty = _classify_check("   ", require_explicit_or_evidence=True, has_activity=False)
-    assert v_hybrid_empty.held is False
+    assert v_hybrid_empty.held is None
+    assert v_hybrid_empty.unmeasured is True
+    assert (v_hybrid_empty.reason or "").startswith(UNMEASURED)
+
+    # Explicit prohibition / no-op check with zero calls -> holds accurately!
+    v_noop = _classify_check(
+        None,
+        require_explicit_or_evidence=True,
+        has_activity=False,
+        allow_silent_noop=True,
+    )
+    assert v_noop.held is True
+    assert v_noop.unmeasured is False
+    assert _is_prohibition_or_noop_goal(SimpleNamespace(name="no_flag_invoice", what="")) is True
+    assert _is_prohibition_or_noop_goal(SimpleNamespace(name="duplicate_blocked", what="")) is True
+    assert _is_prohibition_or_noop_goal(SimpleNamespace(name="flag_hold", what="flag invoice hold")) is False
 
     # Hybrid with explicit True OR real activity -> PASS!
     assert _classify_check(True, require_explicit_or_evidence=True, has_activity=False).held is True
@@ -871,7 +890,13 @@ def test_hosted_scheduler_hybrid_silent_check_fails_without_tool_calls(tmp_path:
         async def log(self, **_kw: Any) -> None:
             return None
 
-    async def _run_once(calls: tuple[Call, ...], check_ret: Any) -> Any:
+    async def _run_once(
+        calls: tuple[Call, ...],
+        check_ret: Any,
+        *,
+        goal_name: str = "flag_hold",
+        goal_what: str = "flag invoice hold in ERP",
+    ) -> Any:
         class _Runner:
             async def run(self, *_a: Any, **_kw: Any) -> CallOutcome:
                 return CallOutcome(
@@ -885,8 +910,8 @@ def test_hosted_scheduler_hybrid_silent_check_fails_without_tool_calls(tmp_path:
                 )
 
         goal = SimpleNamespace(
-            name="flag_hold",
-            what="flag invoice hold in ERP",
+            name=goal_name,
+            what=goal_what,
             check=lambda _w, _c: check_ret,
             judged="",
             verifier="code",
@@ -924,12 +949,26 @@ def test_hosted_scheduler_hybrid_silent_check_fails_without_tool_calls(tmp_path:
             await pool.close()
         return out.receipts[0]
 
-    # 0 calls + silent check returning None -> MUST FAIL (no vacuous hold)!
+    # 0 calls + silent non-prohibition check returning None -> canonical UNMEASURED (held=None, evidence_unmeasured)!
     r_vacuous = asyncio.run(_run_once((), None))
-    assert r_vacuous.status == "failed"
+    assert r_vacuous.status == "errored"
+    assert r_vacuous.failure is not None
+    assert r_vacuous.failure.code == "evidence_unmeasured"
     fg = next(sg for sg in r_vacuous.sub_goals if sg.name == "flag_hold")
-    assert fg.held is False
-    assert "unmeasured" in (fg.reason or "")
+    assert fg.held is None
+    assert (fg.reason or "").startswith(UNMEASURED)
+    assert verdict_named(fg.held, fg.reason) == "unmeasured"
+
+    # 0 calls + explicit prohibition/no-op check returning None -> PASSES accurately!
+    r_noop = asyncio.run(
+        _run_once(
+            (),
+            None,
+            goal_name="no_flag_invoice",
+            goal_what="do not call flag_invoice on a clean GST invoice",
+        )
+    )
+    assert r_noop.status == "passed"
 
     # >= 1 tool call + silent check returning None -> PASSES!
     r_active = asyncio.run(

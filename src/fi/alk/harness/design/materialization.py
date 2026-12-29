@@ -186,6 +186,15 @@ _FORBIDDEN_PUBLIC_GT_KEYS: frozenset[str] = frozenset(
         "optimal_solution",
         "optimal_certificate",
         "answer_key",
+        "grounding_targets",
+        "disabled_lookalikes",
+        "disabled_targets",
+        "occluded_targets",
+        "interactive_elements",
+        "target_label",
+        "word_family",
+        "rhyming_family",
+        "bug_class",
     }
 ) | _FORBIDDEN_PUBLIC_ORACLE_KEYS
 
@@ -212,6 +221,15 @@ _FORBIDDEN_TEST_ANSWER_KEYS: frozenset[str] = frozenset(
         "optimal_solution",
         "optimal_plan",
         "parameters",
+        "grounding_targets",
+        "disabled_lookalikes",
+        "disabled_targets",
+        "occluded_targets",
+        "interactive_elements",
+        "target_label",
+        "word_family",
+        "rhyming_family",
+        "bug_class",
     }
 )
 
@@ -233,6 +251,17 @@ _FORBIDDEN_TEST_QUALITY_METRIC_KEYS: frozenset[str] = frozenset(
         "written_form",
         "spoken_form",
         "ground_truth",
+        "word_family",
+        "rhyming_family",
+        "bug_class",
+        "greedy_failure_rate",
+        "greedy_hard_mode_failure_rate",
+        "grounding_targets",
+        "disabled_lookalikes",
+        "disabled_targets",
+        "occluded_targets",
+        "interactive_elements",
+        "target_label",
     }
 )
 
@@ -800,17 +829,67 @@ def _materialize_many(
     )
 
 
+def _normalize_and_validate_tool_specs(
+    raw_tools: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Normalize discovered tool dicts into strict `ToolDefinition`-valid JSON dicts."""
+    from ..releases import ToolDefinition  # noqa: PLC0415
+
+    normalized: list[dict[str, Any]] = []
+    for raw in raw_tools:
+        name = str(raw.get("name") or "").strip()
+        raw_desc = str(raw.get("description") or "").strip()
+        description = raw_desc if raw_desc else (f"Execute {name}" if name else "")
+        raw_params = raw.get("parameters")
+        if raw_params is None:
+            params: dict[str, Any] = {"type": "object", "properties": {}}
+        elif isinstance(raw_params, Mapping):
+            params = dict(raw_params)
+            if "type" not in params:
+                params["type"] = "object"
+            if params.get("type") == "object" and "properties" not in params:
+                params["properties"] = {}
+        else:
+            params = raw_params  # Let ToolDefinition.model_validate raise a clear ValidationError.
+
+        raw_mutates = raw.get("mutates_state")
+        if raw_mutates is None:
+            if "read_only" in raw and raw.get("read_only") is not None:
+                mutates_state = not bool(raw["read_only"])
+            elif "readonly" in raw and raw.get("readonly") is not None:
+                mutates_state = not bool(raw["readonly"])
+            else:
+                mutates_state = False
+        else:
+            mutates_state = bool(raw_mutates)
+
+        candidate: dict[str, Any] = {
+            "name": name,
+            "description": description,
+            "parameters": params,
+            "mutates_state": mutates_state,
+        }
+        if raw.get("returns") is not None:
+            candidate["returns"] = raw["returns"]
+
+        validated = ToolDefinition.model_validate(candidate)
+        normalized.append(validated.model_dump(mode="json", exclude_none=True))
+    return normalized
+
+
 def _discover_existing_tool_specs(
     workspace: Path,
     world_bindings: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return existing real tool definitions from tools.json, world_bindings, manifest.json, or contract.json."""
+    """Return normalized, `ToolDefinition`-valid tool definitions from workspace or bindings."""
     tools_path = workspace / TOOLS
     if tools_path.is_file():
         try:
             raw = json.loads(tools_path.read_text(encoding="utf-8"))
             if isinstance(raw, list) and raw:
-                return [dict(item) for item in raw if isinstance(item, Mapping)]
+                items = [dict(item) for item in raw if isinstance(item, Mapping)]
+                if items:
+                    return _normalize_and_validate_tool_specs(items)
         except (OSError, ValueError):
             pass
 
@@ -821,7 +900,7 @@ def _discover_existing_tool_specs(
                 if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)) and raw_tools:
                     items = [dict(t) for t in raw_tools if isinstance(t, Mapping)]
                     if items:
-                        return items
+                        return _normalize_and_validate_tool_specs(items)
 
     for meta_file, field_name in (("manifest.json", "tool_specs"), ("contract.json", "tools")):
         p = workspace / meta_file
@@ -833,7 +912,7 @@ def _discover_existing_tool_specs(
                     if isinstance(raw_tools, list) and raw_tools:
                         items = [dict(t) for t in raw_tools if isinstance(t, Mapping)]
                         if items:
-                            return items
+                            return _normalize_and_validate_tool_specs(items)
             except (OSError, ValueError):
                 pass
     return []
@@ -856,14 +935,16 @@ def ensure_materialization_world(
     discovered_tools = _discover_existing_tool_specs(workspace, world_bindings=world_bindings)
     tools_path = workspace / TOOLS
     if discovered_tools:
-        existing_empty = True
+        needs_write = True
         if tools_path.is_file():
             try:
-                existing_raw = json.loads(tools_path.read_text(encoding="utf-8"))
-                existing_empty = not (isinstance(existing_raw, list) and len(existing_raw) > 0)
-            except (OSError, ValueError):
-                existing_empty = True
-        if existing_empty:
+                from ..releases import load_tools  # noqa: PLC0415
+
+                existing_loaded = load_tools(workspace)
+                needs_write = len(existing_loaded) == 0
+            except Exception:  # noqa: BLE001
+                needs_write = True
+        if needs_write:
             _atomic_write_json(tools_path, discovered_tools)
     elif not tools_path.is_file():
         tools_path.write_text("[]\n", encoding="utf-8")
@@ -878,13 +959,14 @@ def ensure_materialization_world(
         if discovered_tools:
             from ..releases import world_tool_specs  # noqa: PLC0415
 
-            try:
-                world.tools = world_tool_specs(workspace)
-            except Exception:  # noqa: BLE001
-                world.tools = list(discovered_tools)
+            world.tools = world_tool_specs(workspace)
         else:
             world.tools = []
-        world.handlers = {}
+        world.handlers = {
+            t["name"]: (workspace / HANDLERS / f"{t['name']}.py").read_text(encoding="utf-8")
+            for t in discovered_tools
+            if (workspace / HANDLERS / f"{t['name']}.py").is_file()
+        }
         try:
             save(
                 world,
@@ -1081,7 +1163,7 @@ def _public_materialization_spec_for_split(
 def _sanitize_public_quality(
     raw_quality: Mapping[str, Any] | None, *, split: str
 ) -> dict[str, Any]:
-    """Strip solver/answer metrics from `quality` on held-out `test` scenarios (P2-1 / INV-2)."""
+    """Strip GT, answer, Wordle family, and solver metrics from public `quality` (INV-2 / RC-13)."""
     if not isinstance(raw_quality, Mapping):
         return {}
     eff_split = normalize_split(split, default="train")
@@ -1113,14 +1195,14 @@ def _sanitize_public_quality(
                                 continue
                             if eff_split == "test" and mk_l in _FORBIDDEN_TEST_QUALITY_METRIC_KEYS:
                                 continue
-                            clean_metrics[str(mk)] = mv
+                            clean_metrics[str(mk)] = _strip_forbidden_gt_recursive(mv)
                         clean_gate[str(gk)] = clean_metrics
                     else:
-                        clean_gate[str(gk)] = gv
+                        clean_gate[str(gk)] = _strip_forbidden_gt_recursive(gv)
                 clean_gates.append(clean_gate)
             cleaned[str(key)] = clean_gates
         else:
-            cleaned[str(key)] = value
+            cleaned[str(key)] = _strip_forbidden_gt_recursive(value)
     return cleaned
 
 
@@ -1144,9 +1226,10 @@ def _find_forbidden_keys(
 def _sanitize_public_metadata(
     raw_metadata: Mapping[str, Any] | None, *, split: str
 ) -> dict[str, Any]:
-    """Strip any GT-like fields from metadata before saving into public `scenario.json`."""
+    """Strip any GT/answer/bbox/Wordle-family/bug_class fields from public `scenario.json` metadata."""
     if not isinstance(raw_metadata, Mapping):
         return {}
+    eff_split = normalize_split(split, default="train")
     cleaned: dict[str, Any] = {}
     test_forbidden = _FORBIDDEN_TEST_ANSWER_KEYS | {
         "answer",
@@ -1156,13 +1239,22 @@ def _sanitize_public_metadata(
         "fields",
         "seed",
     }
+    safe_counts: dict[str, int] = {}
     for key, value in raw_metadata.items():
         key_l = str(key).lower()
+        if key_l == "grounding_targets" and isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            safe_counts["grounding_target_count"] = len(value)
+            continue
+        if key_l == "disabled_lookalikes" and isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            safe_counts["disabled_lookalike_count"] = len(value)
+            continue
         if key_l in _FORBIDDEN_PUBLIC_GT_KEYS or "ground_truth" in key_l:
             continue
-        if split == "test" and key_l in test_forbidden:
+        if eff_split == "test" and key_l in test_forbidden:
             continue
-        cleaned[str(key)] = value
+        cleaned[str(key)] = _strip_forbidden_gt_recursive(value)
+    for count_key, count_val in safe_counts.items():
+        cleaned.setdefault(count_key, count_val)
     return cleaned
 
 
@@ -2778,12 +2870,48 @@ def _is_exempt_system_default_prompt(normalized_prompt: str) -> bool:
     return False
 
 
-_WORDLE_FAMILY_HINT_RE = re.compile(r"(?<![A-Za-z0-9])_([A-Za-z]{2,5})\b")
+_WORDLE_FAMILY_HINT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[_*?]([A-Za-z]{2,5})|-([A-Z]{2,5}))\b"
+)
 _WORDLE_SUFFIX_PHRASE_RE = re.compile(
-    r"\b(?:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern)\s+['\"]?_?([A-Za-z]{2,5})['\"]?"
-    r"|['\"]?_?([A-Za-z]{3,5})['\"]?\s+(?:suffix|family|cluster|rhyme))\b",
+    r"(?:\b(?:rhym(?:e|ing)\s+(?:family|trap|cluster|pattern|set|group)\s+(?:of\s+)?['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
+    r"|['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?\s+(?:suffix|family|cluster|rhyme|rhyming\s+(?:family|trap|cluster|pattern))"
+    r"|ends?\s+(?:in|with)\s+['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
+    r"|ending\s+(?:in|with)\s+['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?"
+    r"|rhym(?:e|es|ing)\s+with\s+['\"`]?([A-Za-z]{3,6})['\"`]?"
+    r"|suffix\s+(?:of\s+|is\s+|[:=]\s*)['\"`]?[-_*?]?([A-Za-z]{2,5})['\"`]?)\b)",
     re.IGNORECASE,
 )
+
+
+def _iter_public_wordle_text_fields(
+    doc: Mapping[str, Any],
+) -> list[tuple[str, str]]:
+    """Collect all public text fields of a scenario doc for RC-13 Wordle leak scanning."""
+    fields: list[tuple[str, str]] = []
+    for field_label in (
+        "name",
+        "brief",
+        "description",
+        "use_case",
+        "instruction",
+        "prompt",
+        "tests",
+    ):
+        val = doc.get(field_label)
+        if isinstance(val, str) and val.strip():
+            fields.append((field_label, val))
+    for list_label in ("tags", "keywords"):
+        raw_list = doc.get(list_label)
+        if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+            joined = " ".join(
+                str(item).strip()
+                for item in raw_list
+                if isinstance(item, str) and item.strip()
+            )
+            if joined:
+                fields.append((list_label, joined))
+    return fields
 
 
 def _find_wordle_prose_leak(
@@ -3469,16 +3597,22 @@ def _write_single_materialized_scenario(
                 )
             ),
         )
-    if leaked_wordle_prompt := _find_wordle_prose_leak(prompt, ground_truth):
-        raise ValueError(
-            f"scenario {name!r}: RC-13 Wordle leak violation — 'prompt' leaks {leaked_wordle_prompt!r} "
-            "(Wordle family/suffix hints like _ATCH/_IGHT/_OUND and target words are forbidden on ALL splits)."
-        )
-    if cleaned_passes_when:
-        if leaked_wordle_pw := _find_wordle_prose_leak(cleaned_passes_when, ground_truth):
+    for field_label, prose_val in _iter_public_wordle_text_fields(
+        {
+            "name": name,
+            "brief": brief,
+            "description": brief,
+            "use_case": use_case,
+            "tags": tags,
+            "instruction": prompt,
+            "tests": effective_tests,
+        }
+    ):
+        if leaked_wordle := _find_wordle_prose_leak(prose_val, ground_truth):
             raise ValueError(
-                f"scenario {name!r}: RC-13 Wordle leak violation — 'passes_when' leaks "
-                f"{leaked_wordle_pw!r} (forbidden on ALL splits)."
+                f"scenario {name!r}: RC-13 Wordle leak violation — {field_label!r} leaks "
+                f"{leaked_wordle!r} (Wordle family/suffix hints like _ATCH/-ATCH/ends in ATCH/"
+                "rhymes with ... and target words are forbidden on ALL splits)."
             )
     if split == "test":
         if leaked_prompt_key := _find_leaked_prose_gt_key(prompt, ground_truth):
@@ -4085,13 +4219,13 @@ def _parse_scenario_request(
         spec_mut = dict(directive.get("spec") or {})
         dtype = str(directive.get("type") or "")
         if dtype == "document":
-            from ...synth.document.templates import is_non_document_decision_key  # noqa: PLC0415
+            from .alignment_gate import is_forbidden_document_decision_key  # noqa: PLC0415
 
             existing_ov = (
                 {
                     k: v
                     for k, v in spec_mut["field_overrides"].items()
-                    if not is_non_document_decision_key(str(k))
+                    if not is_forbidden_document_decision_key(str(k))
                 }
                 if isinstance(spec_mut.get("field_overrides"), Mapping)
                 else {}
@@ -4101,7 +4235,7 @@ def _parse_scenario_request(
             doc_only_facts = {
                 k: v
                 for k, v in scenario_facts.items()
-                if not is_non_document_decision_key(str(k))
+                if not is_forbidden_document_decision_key(str(k))
             }
             if doc_only_facts or existing_ov:
                 spec_mut["field_overrides"] = {**doc_only_facts, **existing_ov}
@@ -5059,18 +5193,15 @@ def verify_and_package_materialized_suite(
         except (UnicodeDecodeError, ValueError):
             gt_parsed_for_audit = None
         if isinstance(gt_parsed_for_audit, Mapping):
-            # RC-13: Wordle family/suffix hints (_ATCH, _IGHT, _OUND) and target_word are forbidden on ALL splits.
-            for field_label, prose_val in (
-                ("tests", sanitized_doc.get("tests")),
-                ("instruction", sanitized_doc.get("instruction")),
-            ):
-                if isinstance(prose_val, str) and prose_val.strip():
-                    if wordle_leak := _find_wordle_prose_leak(prose_val, gt_parsed_for_audit):
-                        raise ReleaseError(
-                            "design_inv2_violation",
-                            f"{key}: scenario {field_label!r} leaks Wordle {wordle_leak!r} "
-                            "(forbidden on all splits)",
-                        )
+            # RC-13: Wordle family/suffix hints (_ATCH, -ATCH, ends in ATCH, rhymes with ...)
+            # and target_word are forbidden across ALL public fields on ALL splits.
+            for field_label, prose_val in _iter_public_wordle_text_fields(sanitized_doc):
+                if wordle_leak := _find_wordle_prose_leak(prose_val, gt_parsed_for_audit):
+                    raise ReleaseError(
+                        "design_inv2_violation",
+                        f"{key}: scenario {field_label!r} leaks Wordle {wordle_leak!r} "
+                        "(forbidden on all splits)",
+                    )
             if split == "test":
                 for field_label, prose_val in (
                     ("tests", sanitized_doc.get("tests")),
@@ -5365,7 +5496,7 @@ def verify_materialized_scenario_sealed(
     checks_by_id = {chk.id: chk for chk in alignment_report.checks}
     pos_chk = checks_by_id.get("oracle.positive_control")
     neg_chk = checks_by_id.get("oracle.negative_control")
-    solvable = bool(pos_chk is not None and pos_chk.verdict in ("PASS", "WARN"))
+    solvable = bool(pos_chk is not None and pos_chk.verdict == "PASS")
     not_vacuous = bool(neg_chk is not None and neg_chk.verdict == "PASS")
     alignment_passed = not alignment_report.blocked
 

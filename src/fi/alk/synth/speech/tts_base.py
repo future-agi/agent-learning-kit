@@ -280,14 +280,19 @@ class TtsBackend(ABC):
         return True
 
     def cache_params(self) -> dict[str, Any]:
-        """Return synthesis parameters (model, sample_rate, speed) included in disk cache keys."""
+        """Return synthesis parameters (model, sample_rate, speed, volume, emotion) for disk cache keys."""
         model = getattr(self, "model", None) or getattr(self, "model_id", None) or ""
         sample_rate = getattr(self, "sample_rate", None)
         speed = getattr(self, "speed", None)
+        volume = getattr(self, "volume", None)
+        emotion = getattr(self, "emotion", None)
+        cleaned_emotion = str(emotion).strip().lower() if emotion is not None and str(emotion).strip() else None
         return {
             "model": str(model).strip() if model else "",
             "sample_rate": int(sample_rate) if sample_rate is not None else None,
             "speed": round(float(speed), 6) if speed is not None else None,
+            "volume": round(float(volume), 6) if volume is not None else None,
+            "emotion": cleaned_emotion,
         }
 
     @abstractmethod
@@ -415,8 +420,6 @@ def resolve_tts_backend(
         # Cartesia-first whenever CARTESIA_API_KEY / SIMULATOR_CARTESIA_API_KEY is configured,
         # including Indic/Hinglish locales and explicit ALK_SYNTH_TTS_PREFER=cartesia.
         order: list[str] = ["cartesia", "vertex", "gemini", "kokoro_onnx"]
-        if _is_indic_or_hinglish(lang) and not eff_prefer:
-            order = ["cartesia", "vertex", "gemini", "kokoro_onnx"]
 
         if eff_prefer and eff_prefer != "auto":
             if eff_prefer not in ("cartesia", "vertex", "gemini", "openai", "kokoro_onnx"):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as _html
 import io
 import json
 import re
@@ -897,13 +898,15 @@ def _apply_html_visual_mutations(
             title = str(params.get("title") or "Session Notice")
             body = str(params.get("message") or "Background refresh in progress. Review metrics carefully.")
             opacity = float(params.get("opacity", 0.88))
+            safe_title = _html.escape(title, quote=True)
+            safe_body = _html.escape(body, quote=True)
             body_overlays.append(
                 '<div class="alk-modal-occlusion" style="'
                 "position:fixed;right:20px;bottom:20px;width:280px;padding:14px 16px;"
                 f"background:rgba(15,23,42,{opacity:.2f});color:#f8fafc;border-radius:8px;"
                 'box-shadow:0 8px 24px rgba(0,0,0,0.35);font-family:sans-serif;font-size:12px;z-index:9999;">'
-                f'<div style="font-weight:700;margin-bottom:4px;">{title}</div>'
-                f"<div>{body}</div>"
+                f'<div style="font-weight:700;margin-bottom:4px;">{safe_title}</div>'
+                f"<div>{safe_body}</div>"
                 "</div>"
             )
             applied.append({"operator": op, "title": title, "opacity": opacity})
@@ -996,13 +999,19 @@ def materialize_visual(
     norm_layout_variant = str(
         parsed.layout_variant or parsed_extra.get("layout_variant") or ""
     ).strip().lower()
+    norm_domain = str(parsed.domain or "").strip().lower()
+    has_custom_html = bool(parsed.custom_html and str(parsed.custom_html).strip())
+    can_infer_dashboard_from_panels = (
+        not has_custom_html
+        and norm_domain not in ("ui", "saas_ui", "interface", "brief", "executive_brief")
+    )
     if (
-        str(parsed.domain or "").strip().lower() in _DASHBOARD_DOMAIN_ALIASES
+        norm_domain in _DASHBOARD_DOMAIN_ALIASES
         or norm_chart_type in _DASHBOARD_CHART_TYPE_ALIASES
         or norm_layout_variant in _DASHBOARD_LAYOUT_ALIASES
         or bool(parsed_extra.get("dashboard"))
         or bool(parsed_extra.get("is_dashboard"))
-        or panels_int >= 4
+        or (panels_int >= 4 and can_infer_dashboard_from_panels)
     ):
         is_dashboard_request = True
 
@@ -1648,9 +1657,7 @@ def materialize_visual(
                 "image_height": png_h,
                 "viewport_width": png_w or vp_w,
                 "viewport_height": png_h or vp_h,
-                "grounding_targets": grounding_info["clickable_targets"],
                 "overlays_rendered": overlays_rendered,
-                "disabled_lookalikes": grounding_info["disabled_targets"],
                 "target_label": screen.target_label,
                 "verifier_ids": sorted({str(t["verifier_id"]) for t in ui_tasks_payload}),
                 "seed": int(seed),

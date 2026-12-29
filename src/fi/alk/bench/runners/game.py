@@ -127,50 +127,15 @@ def check_wordle_hard_mode(
 ) -> str | None:
     """Validate ``guess`` against all greens and yellows revealed in ``prior_rows``.
 
-    Returns an explicit violation message if ``guess`` breaks Wordle hard mode,
-    or ``None`` if compliant.
+    Delegates to the canonical :func:`fi.alk.synth.procedural.wordle.check_wordle_hard_mode`
+    so length/alpha guards, green-position locks, and repeated-letter multiplicities stay
+    in strict lockstep across benchmark runners and materialized environments.
     """
-    word = str(guess or "").strip().lower()
-    greens: dict[int, str] = {}
-    min_counts: Counter[str] = Counter()
+    from ...synth.procedural.wordle import (  # noqa: PLC0415
+        check_wordle_hard_mode as _canonical_check_wordle_hard_mode,
+    )
 
-    for row in prior_rows:
-        if row.get("hard_mode_violation"):
-            continue
-        prev_word = str(row.get("word") or "").strip().lower()
-        prev_fb = row.get("feedback") or ()
-        if len(prev_word) != WORDLE_WORD_LENGTH or len(prev_fb) != WORDLE_WORD_LENGTH:
-            continue
-        row_needed: Counter[str] = Counter()
-        for idx, (ch, tag) in enumerate(zip(prev_word, prev_fb, strict=True)):
-            if tag == "correct":
-                greens[idx] = ch
-                row_needed[ch] += 1
-            elif tag == "present":
-                row_needed[ch] += 1
-        for ch, cnt in row_needed.items():
-            if cnt > min_counts[ch]:
-                min_counts[ch] = cnt
-
-    for pos in sorted(greens):
-        expected = greens[pos]
-        if word[pos] != expected:
-            return (
-                f"Hard-mode violation: position {pos + 1} must be '{expected}' "
-                f"(got '{word[pos]}')"
-            )
-
-    guess_counts = Counter(word)
-    for ch in sorted(min_counts):
-        needed = min_counts[ch]
-        if guess_counts[ch] < needed:
-            if needed == 1:
-                return f"Hard-mode violation: guess must reuse revealed letter '{ch}'"
-            return (
-                f"Hard-mode violation: guess must include at least {needed} "
-                f"occurrences of revealed letter '{ch}'"
-            )
-    return None
+    return _canonical_check_wordle_hard_mode(guess, prior_rows)
 
 
 def _validate_reward_shape(reward_shape: str) -> RewardShape:

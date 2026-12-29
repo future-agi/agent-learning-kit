@@ -1045,3 +1045,345 @@ def test_p1_8_critic_runs_on_all_profiles_and_rejects_stacked_fax_low_dpi() -> N
     assert "sgst_total" in res_a.ground_truth["fields"]
     assert "igst_total" not in res_a.ground_truth["fields"]
     assert res_a.pdf_bytes is not None and res_a.pdf_bytes == res_b.pdf_bytes
+
+
+# ---------------------------------------------------------------------------
+# 10. Part 2 Opus Audit Regression Tests (P0-1, P1-1, P1-2, P1-3, Doc P2s)
+# ---------------------------------------------------------------------------
+
+
+def test_part2_p0_1_all_decision_synonyms_and_nested_values_never_rendered() -> None:
+    """Part 2 P0-1: Decision/audit/compliance/fraud/discrepancy/rejection/approval synonyms & dicts/lists NEVER print."""
+    leak_overrides: dict[str, Any] = {
+        "is_valid": False,
+        "fraud_reason": "SYNTH_FRAUD_REASON",
+        "compliance_status": "NON_COMPLIANT_SECRET",
+        "audit_result": "AUDIT_FAIL_SECRET",
+        "discrepancy_reason": "QTY_MISMATCH_SECRET",
+        "rejection_reason": "DUPLICATE_INV_SECRET",
+        "approval_status": "REJECTED_SECRET",
+        "approved_amount": 0.0,
+        "risk_score": 99,
+        "has_anomaly": True,
+        "evaluation_outcome": "FAIL_OUTCOME",
+        "custom_flag": "FLAGGED_SECRET",
+        "nested_dict_override": {"secret": "NESTED_DICT_SECRET"},
+        "nested_list_override": ["NESTED_LIST_SECRET"],
+        # Allowed legitimate scalar document fields MUST still render:
+        "payment_status": "Unpaid",
+        "gst_status": "Active",
+        "cost_center": "CC-404",
+    }
+    for key in (
+        "is_valid",
+        "fraud_reason",
+        "compliance_status",
+        "audit_result",
+        "discrepancy_reason",
+        "rejection_reason",
+        "approval_status",
+        "approved_amount",
+        "risk_score",
+        "has_anomaly",
+        "evaluation_outcome",
+        "custom_flag",
+    ):
+        assert templates.is_non_document_decision_key(key) is True, f"expected blocked: {key}"
+
+    assert templates.is_non_document_decision_key("payment_status") is False
+    assert templates.is_non_document_decision_key("gst_status") is False
+    assert templates.is_non_document_decision_key("analyte_hb_flag") is False
+
+    tmpl = templates.build_document_template(
+        family="invoice",
+        split="test",
+        seed=7,
+        field_overrides=leak_overrides,
+    )
+    for forbidden_key in (
+        "is_valid",
+        "fraud_reason",
+        "compliance_status",
+        "audit_result",
+        "discrepancy_reason",
+        "rejection_reason",
+        "approval_status",
+        "approved_amount",
+        "risk_score",
+        "has_anomaly",
+        "evaluation_outcome",
+        "custom_flag",
+        "nested_dict_override",
+        "nested_list_override",
+    ):
+        assert f'data-gt="{forbidden_key}"' not in tmpl.html
+        assert forbidden_key not in tmpl.custom_field_keys
+
+    for secret_val in (
+        "SYNTH_FRAUD_REASON",
+        "NON_COMPLIANT_SECRET",
+        "AUDIT_FAIL_SECRET",
+        "QTY_MISMATCH_SECRET",
+        "DUPLICATE_INV_SECRET",
+        "REJECTED_SECRET",
+        "FAIL_OUTCOME",
+        "FLAGGED_SECRET",
+        "NESTED_DICT_SECRET",
+        "NESTED_LIST_SECRET",
+    ):
+        assert secret_val not in tmpl.html
+
+    # Allowed scalar fields rendered cleanly.
+    assert 'data-gt="payment_status"' in tmpl.html
+    assert 'data-gt="gst_status"' in tmpl.html
+    assert 'data-gt="cost_center"' in tmpl.html
+
+    # Direct _render_custom_fields_table defense-in-depth blocks decision keys, non-scalars, and empties.
+    raw = templates._render_custom_fields_table(
+        [
+            pools.CustomFieldEntry(key="compliance_status", label="CS", field_type="string", value="FAIL"),
+            pools.CustomFieldEntry(key="empty_note", label="Empty", field_type="string", value="   "),
+            pools.CustomFieldEntry(key="bad_dict", label="Dict", field_type="string", value={"a": 1}),  # type: ignore[arg-type]
+        ]
+    )
+    assert raw == ""
+
+
+def test_part2_p1_1_single_page_gst_validation_currency_totals_rcm_and_cgst_sgst() -> None:
+    """Part 2 P1-1 + P2s: Single-page GST runs validate_gst_invoice_gt across all task families,
+    rejects USD / unreconciled subtotal, checks CGST==SGST, and reconciles reverse_charge=True."""
+    # 1. Single-page GST invoice rejects USD currency override (fields AND page_ocr task families!).
+    for task_fam in ("fields", "page_ocr"):
+        res_usd = factory.materialize_document(
+            {
+                "family": "invoice",
+                "task_family": task_fam,
+                "inter_state": False,
+                "perturb_profile": "clean",
+                "field_overrides": {"currency_code": "USD"},
+                "max_retries": 0,
+            },
+            seed=51,
+            split="train",
+        )
+        assert res_usd.quality["passed"] is False, f"expected USD rejection for {task_fam}"
+        gst_gate = next(g for g in res_usd.quality["gate_results"] if g["gate"] == "gst_domain_valid")
+        assert gst_gate["passed"] is False
+        assert any("gst_non_inr_currency" in v for v in gst_gate["metrics"]["violations"])
+
+    # 2. Single-page GST invoice rejects unreconciled subtotal override vs grand_total.
+    res_unrec = factory.materialize_document(
+        {
+            "family": "invoice",
+            "task_family": "fields",
+            "inter_state": False,
+            "perturb_profile": "clean",
+            "field_overrides": {"subtotal": "999999.00"},
+            "max_retries": 0,
+        },
+        seed=52,
+        split="train",
+    )
+    assert res_unrec.quality["passed"] is False
+    gst_gate_u = next(g for g in res_unrec.quality["gate_results"] if g["gate"] == "gst_domain_valid")
+    assert gst_gate_u["passed"] is False
+    assert any("gst_grand_total_mismatch" in v for v in gst_gate_u["metrics"]["violations"])
+
+    # 3. reverse_charge=True flows to single-page sample_invoice_data AND multi-page GST with consistent totals.
+    sp_rcm = factory.materialize_document(
+        {
+            "family": "invoice",
+            "inter_state": False,
+            "reverse_charge": True,
+            "perturb_profile": "clean",
+            "max_retries": 0,
+        },
+        seed=53,
+        split="train",
+    )
+    assert sp_rcm.quality["passed"] is True, sp_rcm.quality["gate_results"]
+    assert sp_rcm.ground_truth["fields"]["reverse_charge"] == "Yes"
+    assert sp_rcm.ground_truth["fields"]["grand_total"] == sp_rcm.ground_truth["fields"]["subtotal"]
+
+    mp_rcm = templates.build_document_template(
+        family="invoice",
+        template_variant="invoice_gst_tally",
+        split="train",
+        seed=54,
+        reverse_charge=True,
+        inter_state=False,
+    )
+    assert mp_rcm.data["reverse_charge"] == "Yes"
+    assert mp_rcm.data["grand_total"] == mp_rcm.data["subtotal"]
+    assert factory.validate_gst_invoice_gt(
+        {
+            "currency_code": "INR",
+            "vendor_gstin": mp_rcm.data["vendor"]["gstin"],
+            "buyer_gstin": mp_rcm.data["buyer"]["gstin"],
+            "place_of_supply": mp_rcm.data["place_of_supply"],
+            "irn": mp_rcm.data["irn"],
+            "reverse_charge": "Yes",
+            "subtotal": mp_rcm.data["subtotal_str"],
+            "cgst_total": mp_rcm.data["cgst_total_str"],
+            "sgst_total": mp_rcm.data["sgst_total_str"],
+            "tax_amount": mp_rcm.data["tax_amount_str"],
+            "grand_total": mp_rcm.data["grand_total_str"],
+        }
+    ) == []
+
+    # 4. CGST != SGST (> 0.01 paisa) is rejected by validate_gst_invoice_gt.
+    asym_violations = factory.validate_gst_invoice_gt(
+        {
+            "currency_code": "INR",
+            "subtotal": "₹1,000.00",
+            "cgst_total": "₹100.00",
+            "sgst_total": "₹80.00",
+            "tax_amount": "₹180.00",
+            "grand_total": "₹1,180.00",
+        }
+    )
+    assert any("gst_cgst_sgst_asymmetric" in v for v in asym_violations)
+
+
+def test_part2_p1_2_template_native_overrides_unique_data_gt_and_recompute() -> None:
+    """Part 2 P1-2: Overriding template-native keys (line_0_qty, analyte_hb) updates in-place with count == 1."""
+    # 1. Single-page invoice line_0_qty updates in-place, reconciles line_0_total & totals, zero duplicate data-gt.
+    inv_tmpl = templates.build_document_template(
+        family="invoice",
+        split="train",
+        seed=71,
+        inter_state=False,
+        field_overrides={"line_0_qty": 12},
+    )
+    assert inv_tmpl.html.count('data-gt="line_0_qty"') == 1
+    assert inv_tmpl.data["lines"][0]["qty"] == 12
+    assert "line_0_qty" not in inv_tmpl.custom_field_keys
+    assert inv_tmpl.data["lines"][0]["line_total"] == (
+        inv_tmpl.data["lines"][0]["unit_price"] * 12
+    )
+    assert inv_tmpl.data["subtotal"] + inv_tmpl.data["tax_amount"] == inv_tmpl.data["grand_total"]
+
+    # 2. Multi-page GST invoice line_0_qty updates in-place with count == 1 and reconciled GST totals.
+    gst_tmpl = templates.build_document_template(
+        family="invoice",
+        template_variant="invoice_gst_tally",
+        split="train",
+        seed=72,
+        inter_state=False,
+        reverse_charge=False,
+        field_overrides={"line_0_qty": 9},
+    )
+    assert gst_tmpl.html.count('data-gt="line_0_qty"') == 1
+    assert gst_tmpl.data["lines"][0]["qty"] == 9
+    assert gst_tmpl.data["cgst_total"] + gst_tmpl.data["sgst_total"] == gst_tmpl.data["tax_amount"]
+    assert gst_tmpl.data["subtotal"] + gst_tmpl.data["tax_amount"] == gst_tmpl.data["grand_total"]
+
+    # 3. Lab report analyte_hb updates in-place with count == 1 and recomputes H/L abnormal flag!
+    lab_tmpl = templates.build_document_template(
+        family="lab_report",
+        split="train",
+        seed=73,
+        field_overrides={"analyte_hb": "21.5"},
+    )
+    assert lab_tmpl.html.count('data-gt="analyte_hb"') == 1
+    assert lab_tmpl.html.count('data-gt="analyte_hb_flag"') == 1
+    assert "analyte_hb" not in lab_tmpl.custom_field_keys
+    hb_row = next(a for a in lab_tmpl.data["analytes"] if a["gt_key"] == "analyte_hb")
+    assert hb_row["value"] == "21.5"
+    assert hb_row["flag"] == "H"
+    assert hb_row["is_abnormal"] is True
+
+
+def test_part2_p1_3_blank_no_ink_non_photo_render_rejected_by_critic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Part 2 P1-3: A broken render with dark page borders but blank/no-ink field boxes MUST FAIL document_critic."""
+    # Draw dark border rectangle spanning page height (so non_blank_render and fill_ratio pass),
+    # while leaving every field bbox pure flat white (missing font / white-on-white bug!).
+    img = Image.new("RGB", (600, 800), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((10, 10, 590, 790), outline=(20, 20, 20), width=4)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    blank_fields_png = buf.getvalue()
+
+    real_tmpl = templates.build_document_template(family="invoice", split="train", seed=19)
+    broken_rendered = render.RenderedDocument(
+        png_bytes=blank_fields_png,
+        image_width=600,
+        image_height=800,
+        viewport={"width": 600, "height": 800},
+        gt_elements=(
+            render.DomGtElement(
+                key="blk_invoice",
+                role="text",
+                field_type="string",
+                inner_text="Invoice INV-BLANK-01 Total $100.00",
+                text_content="Invoice INV-BLANK-01 Total $100.00",
+                bbox=(30.0, 30.0, 560.0, 260.0),
+                overflow=False,
+                visible=True,
+                font_family="Inter",
+            ),
+            render.DomGtElement(
+                key="invoice_number",
+                role="field",
+                field_type="string",
+                inner_text="INV-BLANK-01",
+                text_content="INV-BLANK-01",
+                bbox=(60.0, 80.0, 240.0, 110.0),
+                overflow=False,
+                visible=True,
+                font_family="Inter",
+            ),
+            render.DomGtElement(
+                key="grand_total",
+                role="field",
+                field_type="currency",
+                inner_text="$100.00",
+                text_content="$100.00",
+                bbox=(60.0, 160.0, 220.0, 190.0),
+                overflow=False,
+                visible=True,
+                font_family="Inter",
+            ),
+        ),
+        errors=(),
+        template_family="invoice",
+        template_variant=real_tmpl.variant,
+        font_paths=real_tmpl.font_paths,
+    )
+    monkeypatch.setattr(factory, "build_document_template", lambda **_kw: real_tmpl)
+    monkeypatch.setattr(factory, "render_document_html", lambda *_a, **_kw: broken_rendered)
+
+    res = factory.materialize_document(
+        {"family": "invoice", "perturb_profile": "clean", "max_retries": 0},
+        seed=19,
+        split="train",
+    )
+    assert res.quality["passed"] is False
+    critic_gate = next(g for g in res.quality["gate_results"] if g["gate"] == "document_critic")
+    assert critic_gate["passed"] is False
+    reasons = critic_gate["metrics"].get("reasons", ())
+    assert any("legibility_low_contrast" in r for r in reasons), reasons
+
+
+def test_part2_p2_direct_degrade_and_critic_resolve_photo_profile_aliases() -> None:
+    """Part 2 P2: Direct calls to degrade_document and critique_document resolve desk_photo/glare/curl aliases."""
+    rng = random.Random(61)
+    doc = _make_seeded_doc(rng)
+    for alias, canonical in (
+        ("desk_photo", "phone_desk_photo"),
+        ("curl", "phone_desk_photo"),
+        ("glare", "phone_flash_photo"),
+    ):
+        deg = degrade.degrade_document(doc, profile=alias, seed=61)
+        assert deg.profile == canonical
+        assert deg.is_photo_profile is True
+
+    # critique_document directly with profile="glare" / "desk_photo" enforces photo-realism checks on flat white image.
+    white_img = np.full((600, 480, 3), 255, dtype=np.uint8)
+    white_img[40:560, 40:440] = 250
+    for alias in ("desk_photo", "glare", "curl"):
+        reasons = critic.critique_document(white_img, {"fields": {}}, profile=alias)
+        assert any("photo_realism_" in r for r in reasons), f"alias={alias} missed photo realism: {reasons}"

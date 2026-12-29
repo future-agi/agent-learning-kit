@@ -949,6 +949,15 @@ class ReleaseProvenance(_Strict):
     alk_git_rev: str | None = None
     alk_build_id: str | None = None
 
+    @model_serializer(mode="wrap")
+    def _as_written(self, dump: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Omit optional RC-15 build provenance fields when unset or None so legacy digests stay identical."""
+        core = dump(self)
+        for optional_field in ("alk_git_rev", "alk_build_id"):
+            if optional_field not in self.model_fields_set or core.get(optional_field) is None:
+                core.pop(optional_field, None)
+        return core
+
 
 class EnvironmentReleaseV1(_Strict):
     schema_version: Literal["futureagi.environment-release.v1"]
@@ -1239,6 +1248,11 @@ def object_digest(model: BaseModel) -> str:
     if core.get("binding_proof", ...) is None:
         # A manifest that anchors no proof has the digest it had before the field existed.
         del core["binding_proof"]
+    provenance = core.get("provenance")
+    if isinstance(provenance, dict):
+        for optional_field in ("alk_git_rev", "alk_build_id"):
+            if provenance.get(optional_field) is None:
+                provenance.pop(optional_field, None)
     digest = hashlib.sha256(_canonical_json(core))
     for record in getattr(model, "files", None) or []:
         encoded = _canonical_json(record.model_dump(mode="json"))
@@ -1903,7 +1917,9 @@ def _prove_all(
     catalogue: Any = None,
 ) -> dict[str, Any]:
     from .catalogue import load_catalogue
+    from .design.alignment_gate import audit_materialized_suite
     from .design.materialization import (
+        PRIVATE_GROUND_TRUTH_DIR,
         is_materialized_scenario_dir,
         verify_materialized_scenario_sealed,
     )
@@ -1916,6 +1932,7 @@ def _prove_all(
     )
     results: dict[str, Any] = {}
     failures: list[str] = []
+    materialized_entries: list[tuple[str, str]] = []
     with tempfile.TemporaryDirectory(prefix="suite-proof-") as scratch:
         world_root = Path(scratch) / WORLD
         shutil.copytree(environment_root / WORLD, world_root)
@@ -1931,6 +1948,7 @@ def _prove_all(
                         results[entry.key] = verify_materialized_scenario_sealed(
                             root, entry.key, entry.path
                         )
+                        materialized_entries.append((entry.key, entry.path))
                     except ReleaseError as exc:
                         failures.append(f"{entry.key}: {exc.detail}")
                     continue
@@ -1966,6 +1984,38 @@ def _prove_all(
         on_progress("sqlite", len(loaded), len(loaded))
     if failures:
         raise ReleaseError("suite_scenario_unproved", "\n".join(failures))
+    if materialized_entries:
+        suite_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for sc_key, sc_rel_path in materialized_entries:
+            sc_doc = json.loads(
+                (root / sc_rel_path / "scenario.json").read_text(encoding="utf-8")
+            )
+            gt_doc = json.loads(
+                (root / PRIVATE_GROUND_TRUTH_DIR / f"{sc_key}.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            if isinstance(sc_doc, dict) and isinstance(gt_doc, dict):
+                suite_pairs.append((sc_doc, gt_doc))
+        if suite_pairs:
+            suite_alignment = audit_materialized_suite(suite_pairs)
+            if suite_alignment.blocked:
+                align_failures: list[str] = []
+                for sc_key in suite_alignment.blocking_scenarios:
+                    sc_rep = suite_alignment.scenarios[sc_key]
+                    failed_details = [
+                        f"{chk.id} ({chk.observed})"
+                        for chk in sc_rep.checks
+                        if chk.verdict == "FAIL" and chk.severity == "BLOCK"
+                    ]
+                    align_failures.append(f"{sc_key}: {'; '.join(failed_details)}")
+                for s_chk in suite_alignment.suite_checks:
+                    if s_chk.verdict == "FAIL" and s_chk.severity == "BLOCK":
+                        align_failures.append(f"{s_chk.id} ({s_chk.observed})")
+                raise ReleaseError(
+                    "suite_alignment_failed",
+                    f"{suite_alignment.summary} — " + " | ".join(align_failures[:12]),
+                )
     return results
 
 

@@ -2354,6 +2354,7 @@ def sample_invoice_data(
     vendor_state_code: str | int | None = None,
     buyer_state_code: str | int | None = None,
     state_codes: Sequence[str | int] | Mapping[str, Any] | None = None,
+    reverse_charge: bool | None = None,
     n_items: int | None = None,
 ) -> dict[str, Any]:
     """Generate a mathematically reconciled commercial (or Indian GST) invoice payload."""
@@ -2368,6 +2369,7 @@ def sample_invoice_data(
                 or vendor_state_code is not None
                 or buyer_state_code is not None
                 or state_codes is not None
+                or reverse_charge is True
             )
         )
     )
@@ -2426,6 +2428,7 @@ def sample_invoice_data(
         )
 
     if gst_mode:
+        is_rcm = bool(reverse_charge) if reverse_charge is not None else False
         gst_rate_pct = rng.choice(_POSITIVE_GST_SLAB_RATES_PCT)
         tax_rate_pct = Decimal(gst_rate_pct).quantize(_CENT, rounding=ROUND_HALF_UP)
         gst_split = compute_gst_split(
@@ -2435,7 +2438,13 @@ def sample_invoice_data(
         sgst_amt = gst_split["sgst"]
         igst_amt = gst_split["igst"]
         tax_amount = gst_split["total_tax"]
-        grand_total = (subtotal + tax_amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+        # Under GST Reverse Charge (RCM), tax is remitted directly by the recipient rather than
+        # collected by the supplier, so invoice payable grand_total equals taxable subtotal.
+        grand_total = (
+            subtotal.quantize(_CENT, rounding=ROUND_HALF_UP)
+            if is_rcm
+            else (subtotal + tax_amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+        )
         fy_start = issue_dt.year if issue_dt.month >= 4 else issue_dt.year - 1
         fy_str = f"{fy_start}-{str(fy_start + 1)[-2:]}"
         irn = generate_irn(
@@ -2444,6 +2453,7 @@ def sample_invoice_data(
         eway_bill = generate_eway_bill(rng)
         place_of_supply = f"{buyer['state']} ({buyer['state_code']})"
     else:
+        is_rcm = False
         tax_bps = rng.choice(TAX_RATES_BPS)
         tax_rate_pct = (Decimal(tax_bps) / Decimal(100)).quantize(_CENT, rounding=ROUND_HALF_UP)
         tax_amount = (subtotal * Decimal(tax_bps) / Decimal(10_000)).quantize(
@@ -2476,6 +2486,7 @@ def sample_invoice_data(
             "subtotal",
             "tax_amount",
             "grand_total",
+            *(("reverse_charge",) if (gst_mode and is_rcm) else ()),
             *(f"line_{ln['index']}_qty" for ln in lines),
             *(f"line_{ln['index']}_unit_price" for ln in lines),
             *(f"line_{ln['index']}_total" for ln in lines),
@@ -2516,7 +2527,7 @@ def sample_invoice_data(
                 "igst": ("currency", format_indian_currency(igst_amt)),
                 "igst_amount": ("currency", format_indian_currency(igst_amt)),
                 "igst_total": ("currency", format_indian_currency(igst_amt)),
-                "reverse_charge": ("bool", "No"),
+                "reverse_charge": ("bool", "Yes" if is_rcm else "No"),
             }
         )
 
@@ -2562,6 +2573,7 @@ def sample_invoice_data(
                 "irn": irn,
                 "eway_bill": eway_bill,
                 "place_of_supply": place_of_supply,
+                "reverse_charge": "Yes" if is_rcm else "No",
             }
         )
     return out_payload
@@ -3151,11 +3163,16 @@ def sample_gst_invoice_data(
         taxable = (rate * qty).quantize(_CENT, rounding=ROUND_HALF_UP)
         gst_rate = int(item["gst_rate"])
         split = compute_gst_split(taxable, gst_rate, supplier["state_code"], buyer["state_code"])
+        line_cgst = split["cgst"]
+        line_sgst = split["sgst"]
+        if not is_inter and line_cgst > line_sgst and total_cgst > total_sgst:
+            # Balance odd-paisa rounding across lines so cumulative |CGST - SGST| <= 0.01.
+            line_cgst, line_sgst = line_sgst, line_cgst
         line_gross = (taxable + split["total_tax"]).quantize(_CENT, rounding=ROUND_HALF_UP)
 
         subtotal += taxable
-        total_cgst += split["cgst"]
-        total_sgst += split["sgst"]
+        total_cgst += line_cgst
+        total_sgst += line_sgst
         total_igst += split["igst"]
 
         hsn_key = (str(item["code"]), gst_rate)
@@ -3168,8 +3185,8 @@ def sample_gst_invoice_data(
                 "total_tax": Decimal("0.00"),
             }
         hsn_agg[hsn_key]["taxable"] += taxable
-        hsn_agg[hsn_key]["cgst"] += split["cgst"]
-        hsn_agg[hsn_key]["sgst"] += split["sgst"]
+        hsn_agg[hsn_key]["cgst"] += line_cgst
+        hsn_agg[hsn_key]["sgst"] += line_sgst
         hsn_agg[hsn_key]["igst"] += split["igst"]
         hsn_agg[hsn_key]["total_tax"] += split["total_tax"]
 
@@ -3191,8 +3208,8 @@ def sample_gst_invoice_data(
                 "sgst_rate": 0 if is_inter else gst_rate / 2,
                 "igst_rate": gst_rate if is_inter else 0,
                 "gst_rate_label": format_gst_rate_label(gst_rate, is_inter_state=is_inter),
-                "cgst": split["cgst"],
-                "sgst": split["sgst"],
+                "cgst": line_cgst,
+                "sgst": line_sgst,
                 "igst": split["igst"],
                 "line_total": taxable,
                 "line_total_str": format_indian_currency(taxable),
@@ -3202,7 +3219,12 @@ def sample_gst_invoice_data(
         )
 
     tax_amount = (total_cgst + total_sgst + total_igst).quantize(_CENT, rounding=ROUND_HALF_UP)
-    grand_total = (subtotal + tax_amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+    # Under GST Reverse Charge (RCM), recipient remits GST directly; supplier invoice payable total is subtotal.
+    grand_total = (
+        subtotal.quantize(_CENT, rounding=ROUND_HALF_UP)
+        if is_rcm
+        else (subtotal + tax_amount).quantize(_CENT, rounding=ROUND_HALF_UP)
+    )
     eway_bill = generate_eway_bill(rng) if grand_total >= Decimal("50000.00") else "N/A"
     amount_words = amount_to_indian_words(grand_total)
 
@@ -3290,6 +3312,7 @@ def sample_gst_invoice_data(
 
     return {
         "skin": str(skin).strip().lower(),
+        "is_gst": True,
         "vendor": supplier,
         "buyer": buyer,
         "bank": {**bank, "account_number": bank_account_no},

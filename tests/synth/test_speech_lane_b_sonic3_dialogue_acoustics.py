@@ -490,3 +490,254 @@ def test_verdict_speech_lakh_crore_normalizer_and_json_transcript_extractor() ->
     dec = spoken_entities_verifier(rec)
     assert dec.status == Status.PASSED
     assert dec.score == pytest.approx(1.0)
+
+
+def test_p0_1_speech_prompts_emit_explicit_entity_contract_and_caller_only_asr(tmp_path: Path) -> None:
+    """P0-1: spoken_entities.v1 ALWAYS emits JSON schema contract; multi-speaker ASR names target_speaker."""
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+
+    # 1. Default dialogue with entities -> spoken_entities.v1 prompt declares {"transcript", "entities": {...}}
+    res_dlg_ent = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "tts_backend": "cartesia",
+        },
+        seed=42,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_dlg_ent.verifier_id == "spoken_entities.v1"
+    assert '"transcript"' in res_dlg_ent.prompt
+    assert '"entities"' in res_dlg_ent.prompt
+    for key in sorted(res_dlg_ent.ground_truth["entities"].keys()):
+        assert f'"{key}"' in res_dlg_ent.prompt
+
+    # 2. Custom prompt on spoken_entities.v1 utterance STILL appends the exact JSON entity contract
+    res_utt_ent = materialize_utterance(
+        {
+            "domain": "hinglish_support",
+            "hard_content_category": "spelled_gstin",
+            "tts_backend": "cartesia",
+            "prompt": "Listen carefully to the caller's tax details.",
+        },
+        seed=23,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_utt_ent.verifier_id == "spoken_entities.v1"
+    assert '"transcript"' in res_utt_ent.prompt
+    assert '"entities"' in res_utt_ent.prompt
+    for key in sorted(res_utt_ent.ground_truth["entities"].keys()):
+        assert f'"{key}"' in res_utt_ent.prompt
+
+    # 3. Default prompt on spoken_entities.v1 utterance ALSO emits the exact JSON entity contract
+    res_utt_default = materialize_utterance(
+        {
+            "domain": "hinglish_support",
+            "hard_content_category": "spelled_gstin",
+            "tts_backend": "cartesia",
+        },
+        seed=24,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_utt_default.verifier_id == "spoken_entities.v1"
+    assert '"transcript"' in res_utt_default.prompt
+    assert '"entities"' in res_utt_default.prompt
+    for key in sorted(res_utt_default.ground_truth["entities"].keys()):
+        assert f'"{key}"' in res_utt_default.prompt
+
+    # 4. Multi-speaker dialogue with entity_extraction=False -> asr_error_rate.v1 prompt names caller ONLY!
+    res_dlg_asr = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "entity_extraction": False,
+            "tts_backend": "cartesia",
+        },
+        seed=43,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_dlg_asr.verifier_id == "asr_error_rate.v1"
+    assert res_dlg_asr.prompt == "Transcribe only the caller's spoken turns verbatim."
+
+
+def test_p1_1_gilbert_elliott_loss_realized_cap_and_telemetry(tmp_path: Path) -> None:
+    """P1-1: Realised Gilbert-Elliott loss uses 'loss_realized' key, caps quiet lines <= 3%, and reports > 0."""
+    from fi.alk.live._perturb import apply_synth_acoustic_chain
+
+    sr = 16000
+    t = np.arange(sr * 6, dtype=np.float32) / float(sr)
+    tone = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    # Quiet-line telephony profile (loss_avg=0.015 <= 0.03): realised_loss_rate MUST stay <= 0.03 and be > 0 across seeds
+    saw_nonzero = False
+    for s in range(1, 25):
+        _, _, stanza = apply_synth_acoustic_chain(
+            tone,
+            src_sr=sr,
+            target_sr=sr,
+            profile="telephony_8k",
+            seed=s,
+        )
+        codec_stage = next(st for st in stanza["stages"] if st["stage"] == "telephony_codec")
+        realised = float(codec_stage["realised_loss_rate"])
+        raw_realised = float((codec_stage.get("packet_loss") or {}).get("loss_realized", 0.0))
+        assert realised == pytest.approx(raw_realised, abs=1e-6)
+        assert realised <= 0.03
+        if realised > 0.0:
+            saw_nonzero = True
+    assert saw_nonzero, "expected non-zero realised_loss_rate across 24 telephony seeds"
+
+
+def test_p1_2_and_p1_3_dialogue_soundscape_bandlimited_and_crosstalk_voice_distinct(tmp_path: Path) -> None:
+    """P1-2: Dialogue soundscape is band-limited through telephony codec; P1-3: crosstalk voice never collides."""
+    from fi.alk.synth.speech.dialogue import generate_dialogue_script, synthesize_dialogue
+
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+    dlg_script = generate_dialogue_script(
+        domain="hinglish_support",
+        split="test",
+        seed=77,
+        language="hinglish",
+        n_turns=6,
+        include_barge_in=True,
+        include_crosstalk=True,
+    )
+    assert dlg_script.crosstalk_text.strip() != ""
+
+    # Run across multiple test-split seeds where hi test split has only 2 voices (previously ~50% collision!)
+    for s in range(10, 20):
+        res = synthesize_dialogue(
+            dlg_script.turns,
+            backend,
+            target_speaker=dlg_script.target_speaker,
+            target_sr=16000,
+            expected_snr_db=12.0,
+            soundscape="office_hum",
+            crosstalk_text=dlg_script.crosstalk_text,
+            crosstalk_snr_db=10.0,
+            seed=s,
+            split="test",
+            lang="hinglish",
+            cache=None,
+            entities=dlg_script.entities,
+        )
+        caller_voice = res.metadata["speaker_voices"]["caller"]
+        agent_voice = res.metadata["speaker_voices"]["agent"]
+        ct_voice = res.metadata["crosstalk_voice_id"]
+        assert ct_voice is not None
+        assert ct_voice != caller_voice
+        assert ct_voice != agent_voice
+        assert res.metadata["distinct_voice_count"] == 3
+        assert res.metadata["soundscape_telephony_bandlimited"] is True
+
+        # Verify soundscape noise stem is strictly band-limited to telephony (minimal energy < 200 Hz or > 4000 Hz)
+        noise = res.noise_stem.astype(np.float64)
+        spec_mag = np.abs(np.fft.rfft(noise)) ** 2
+        freqs = np.fft.rfftfreq(noise.size, d=1.0 / 16000.0)
+        in_band = float(np.sum(spec_mag[(freqs >= 300.0) & (freqs <= 3400.0)]))
+        out_of_band = float(np.sum(spec_mag[(freqs < 200.0) | (freqs > 4200.0)]))
+        assert in_band > 20.0 * out_of_band
+
+
+def test_p1_4_and_p2_1_verdict_wires_speech_helpers_and_handles_recursion_error() -> None:
+    """P1-4 & P2-1: verdict.py uses _verdict_speech helpers, fixes hrs regex, handles Hindi numbers & RecursionError."""
+    from fi.alk.harness.corpora.verdict import asr_verifier, normalize_asr_text
+
+    # P1-4 regex fix: "hrs 1,00,000" must NOT corrupt into "h100000"
+    assert normalize_indian_numbers_for_asr("hrs 1,00,000") == "hrs 100000"
+    assert normalize_indian_numbers_for_asr("in lakhs and crores") == "in lakhs and crores"
+
+    # P1-4 wired into verdict.normalize_asr_text: Hindi words + compound digit+word phrases
+    assert normalize_asr_text("ek lakh baavan hazaar paanch sau") == "152500"
+    assert normalize_asr_text("dedh lakh") == "150000"
+    assert normalize_asr_text("dhai crore") == "25000000"
+    assert normalize_asr_text("1 lakh fifty thousand") == "150000"
+    assert normalize_asr_text("two point five lakh") == "250000"
+
+    # P1-4 wired into asr_verifier: alternate JSON keys ("verbatim_transcript", "spoken_text", "turns")
+    rec_alt = PredictionRecord(
+        task="asr_alt_json",
+        family="transcription",
+        language="hi_in",
+        script="Latn",
+        answer=json.dumps({"verbatim_transcript": "Mera amount dedh lakh hai", "entities": {"amount": "150000"}}),
+        kind="text",
+        reference="Mera amount 150000 hai",
+    )
+    dec_alt = asr_verifier(rec_alt)
+    assert dec_alt.status == Status.PASSED
+    assert dec_alt.score == pytest.approx(1.0)
+
+    # Empty "transcript": "" preserves raw_pred instead of silently collapsing to ""
+    raw_empty_tx = json.dumps({"transcript": "", "other": "val"})
+    assert extract_transcript_for_wer(raw_empty_tx) == raw_empty_tx
+
+    # P2-1: Deeply nested malicious JSON payload does NOT crash asr_verifier with RecursionError
+    nested_evil = "{" + ("[" * 2500) + ("]" * 2500) + "}"
+    rec_evil = PredictionRecord(
+        task="asr_nested_evil",
+        family="transcription",
+        language="en",
+        script="Latn",
+        answer=nested_evil,
+        kind="text",
+        reference="hello world",
+    )
+    dec_evil = asr_verifier(rec_evil)
+    assert dec_evil.status == Status.FAILED
+
+
+def test_p2_2_and_p2_14_cartesia_test_split_genders_devanagari_and_cache_params() -> None:
+    """P2-2: Cartesia en-in test split is 1F+1M & detects Devanagari on en-IN; P2-14: cache_params includes volume+emotion."""
+    import json as _json
+    from pathlib import Path as _Path
+
+    from fi.alk.synth.speech.tts_cloud import _CARTESIA_VOICES_BY_LANG, select_script_gated_voice
+
+    catalog_path = (
+        _Path(__file__).resolve().parents[2]
+        / "src"
+        / "fi"
+        / "alk"
+        / "harness"
+        / "run"
+        / "data"
+        / "voices_by_language_and_gender.json"
+    )
+    catalog = _json.loads(catalog_path.read_text(encoding="utf-8"))
+    female_ids = {v for gd in catalog.values() for v in gd.get("female", [])}
+    male_ids = {v for gd in catalog.values() for v in gd.get("male", [])}
+
+    backend = CartesiaTtsBackend(api_key="test-key", volume=1.2, emotion="calm")
+    en_in_test = backend.voices(lang="en-IN", split="test")
+    assert len(en_in_test) == 2
+    assert any(v in female_ids for v in en_in_test)
+    assert any(v in male_ids for v in en_in_test)
+
+    # Devanagari text with lang="en-IN" must route to "hi", never Cartesia "en"
+    _voice, eff_lang = select_script_gated_voice(
+        backend, "नमस्ते मेरा ऑर्डर चेक करें", lang="en-IN", split="test", seed=1
+    )
+    assert eff_lang == "hi"
+    assert backend.synthesis_metadata(_voice, eff_lang)["language"] == "hi"
+
+    # P2-14: volume and emotion included in cache_params() so changing them invalidates cached WAVs
+    b1 = CartesiaTtsBackend(api_key="k", volume=1.0, emotion="calm")
+    b2 = CartesiaTtsBackend(api_key="k", volume=1.5, emotion="calm")
+    b3 = CartesiaTtsBackend(api_key="k", volume=1.0, emotion="confident")
+    assert b1.cache_params()["volume"] == pytest.approx(1.0)
+    assert b1.cache_params()["emotion"] == "calm"
+    assert b1.cache_params() != b2.cache_params()
+    assert b1.cache_params() != b3.cache_params()
+    assert len(_CARTESIA_VOICES_BY_LANG["en-in"]) == 8
+

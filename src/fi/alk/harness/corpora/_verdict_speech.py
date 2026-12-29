@@ -292,7 +292,7 @@ def spoken_entities_verifier(
     if isinstance(raw_ref, str):
         try:
             raw_ref = _strict_json_loads(raw_ref)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return _verifier_error()
     # Allow passing a full speech ground_truth dict containing an "entities" mapping
     if isinstance(raw_ref, Mapping) and "entities" in raw_ref and isinstance(raw_ref["entities"], Mapping):
@@ -488,7 +488,10 @@ _INDIAN_SCALE_TRIGGER_WORDS: frozenset[str] = frozenset(
         "kharab",
     }
 )
-_INDIAN_GROUPED_NUM_RE = re.compile(r"(?:₹|rs\.?\s*|inr\s*)?\b\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?\b", re.IGNORECASE)
+_INDIAN_GROUPED_NUM_RE = re.compile(
+    r"(?:₹|\brs\.?\s*|\binr\s*)?\b\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?\b",
+    re.IGNORECASE,
+)
 _TRANSCRIPT_JSON_KEYS: tuple[str, ...] = (
     "transcript",
     "verbatim_transcript",
@@ -599,6 +602,11 @@ def normalize_indian_numbers_for_asr(text: str) -> str:
     i = 0
     while i < n:
         w = norm_tokens[i]
+        # Never convert bare Indian scale nouns (e.g. "in lakhs and crores") without a leading number/modifier.
+        if w in _INDIAN_SCALE_TRIGGER_WORDS:
+            out.append(raw_tokens[i])
+            i += 1
+            continue
         is_start = bool(w) and (w in _ALL_NUM_START_TOKENS or bool(_NUMBER_TOKEN_RE.match(w)))
         if not is_start:
             out.append(raw_tokens[i])

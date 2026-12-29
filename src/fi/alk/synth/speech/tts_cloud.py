@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -217,19 +217,48 @@ def select_script_gated_voice(
     lang: str = "en",
     split: str = "train",
     seed: int = 0,
+    exclude_voices: Collection[str] | None = None,
 ) -> tuple[str, str]:
-    """Select ``(voice_id, effective_lang)`` gated by ``text`` script."""
+    """Select ``(voice_id, effective_lang)`` gated by ``text`` script.
+
+    When ``exclude_voices`` is provided, scans the split roster (and complementary
+    split rosters if exhausted) to guarantee a distinct voice whenever possible.
+    """
     raw_low = str(lang or "en").strip().lower().replace("_", "-")
+    text_script = detect_text_script(text)
     if getattr(backend, "name", "") == "cartesia":
         if raw_low in ("hinglish", "hi", "hi-in", "hindi"):
             eff_lang = "hi"
         elif raw_low in ("en-in", "indian-english", "indian english"):
-            eff_lang = "en-IN"
+            if text_script == "Deva":
+                eff_lang = "hi"
+            elif text_script in _LOCALE_FOR_INDIC_SCRIPT:
+                eff_lang = resolve_script_gated_lang(text, lang)
+            else:
+                eff_lang = "en-IN"
         else:
             eff_lang = resolve_script_gated_lang(text, lang)
+            if eff_lang.lower().startswith("hi"):
+                eff_lang = "hi"
     else:
         eff_lang = resolve_script_gated_lang(text, lang)
+
+    excluded = {str(v).strip() for v in (exclude_voices or ()) if str(v).strip()}
     voice_id = backend.select_voice(lang=eff_lang, split=split, seed=seed)
+    if excluded and voice_id in excluded:
+        is_indic_or_hi = raw_low in ("hinglish", "hi", "hi-in", "hindi") or eff_lang.lower().startswith("hi")
+        candidate_langs = list(dict.fromkeys((eff_lang, "en-IN", "hi", "en")))
+        for cand_lang in candidate_langs:
+            try:
+                roster = backend.voices(lang=cand_lang, split=split)
+            except Exception:  # noqa: BLE001
+                roster = []
+            unused = [v for v in roster if v not in excluded]
+            if unused:
+                voice_id = unused[abs(int(seed)) % len(unused)]
+                if cand_lang != eff_lang and not is_indic_or_hi:
+                    eff_lang = cand_lang
+                break
     return voice_id, eff_lang
 
 
@@ -647,7 +676,8 @@ class VertexTtsBackend(_BaseCloudTtsBackend):
         voice_lang = f"{voice_parts[0]}-{voice_parts[1]}" if len(voice_parts) >= 2 else bcp
         req_script = _STRICT_NATIVE_SCRIPT_FOR_LOCALE.get(voice_lang)
         if req_script is not None and detect_text_script(text) != req_script:
-            voice = self.select_voice(lang="en-IN", split="train", seed=seed)
+            fallback_split = "test" if voice in self.voices(lang=voice_lang, split="test") else "train"
+            voice = self.select_voice(lang="en-IN", split=fallback_split, seed=seed)
             voice_lang = "en-IN"
         payload = {
             "input": {"text": text},
@@ -849,16 +879,16 @@ _CARTESIA_VOICES_BY_LANG: dict[str, tuple[str, ...]] = {
         "5ee9feff-1265-424a-9d7f-8e4d431a12c7",  # M - young English
     ),
     "en-in": (
-        # Train (6: 3F, 3M) - Indian English & bilingual Indian voices (zero overlap with "hi")
+        # Train (6: 4F, 2M) - Indian English & bilingual Indian voices (zero overlap with "hi")
         "3b554273-4299-48b9-9aaf-eefd438e3941",  # F - Indian English young (simulator_voice:962)
         "39d518b7-fd0b-4676-9b8b-29d64ff31e12",  # M - Indian English (simulator_voice:960)
         "f8f5f1b2-f02d-4d8e-a40d-fd850a487b3d",  # F - Indian English mature (simulator_voice:961)
         "bdab08ad-4137-4548-b9db-6142854c7525",  # M - Indian catalog
         "bec003e2-3cb3-429c-8468-206a393c67ad",  # F - Indian catalog
-        "393dd459-f8d8-4c3e-a86b-ec43a1113d0b",  # M - Indian catalog
+        "209d9a43-03eb-40d8-a7b7-51a6d54c052f",  # F - Indian catalog
         # Test (2: 1F, 1M)
         "f91ab3e6-5071-4e15-b016-cde6f2bcd222",  # F - Indian catalog
-        "209d9a43-03eb-40d8-a7b7-51a6d54c052f",  # F - Indian catalog
+        "393dd459-f8d8-4c3e-a86b-ec43a1113d0b",  # M - Indian catalog
     ),
     "hi": (
         # Train (6: 3F, 3M) - Hindi / Hinglish simulator voices (simulator_voice:885-888 + catalog)

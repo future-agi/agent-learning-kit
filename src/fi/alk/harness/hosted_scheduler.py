@@ -1578,10 +1578,37 @@ def _failure(
 
 @dataclass(frozen=True)
 class _Verdict:
-    held: bool
+    held: bool | None
     reason: str | None
     broken: bool
     silent: bool = False
+    unmeasured: bool = False
+
+
+_PROHIBITION_NOOP_NAME_RE = re.compile(
+    r"(?:^|_)(?:no|not_called|never_called|never_call|refuse|refused|blocked|duplicate_blocked"
+    r"|do_not|dont|noop|no_op|must_not|prohibit|prohibited|forbid|forbidden|abstain"
+    r"|zero_call|without_calling|skip)(?:_|$)",
+    re.IGNORECASE,
+)
+_PROHIBITION_NOOP_WHAT_RE = re.compile(
+    r"\b(?:do\s+not|don't|must\s+not|never|not\s+call(?:ed)?|refus(?:e|es|ed)|block(?:s|ed)?"
+    r"|abstain|no[- ]op|without\s+calling|duplicate\s+blocked)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_prohibition_or_noop_goal(goal: Any) -> bool:
+    """Return True when a sub-goal explicitly checks a prohibition or zero-call no-op."""
+    if bool(getattr(goal, "allow_zero_activity", False)) or bool(getattr(goal, "noop", False)):
+        return True
+    name = str(getattr(goal, "name", "") or "").strip()
+    if name and _PROHIBITION_NOOP_NAME_RE.search(name):
+        return True
+    what = str(getattr(goal, "what", "") or "").strip()
+    if what and _PROHIBITION_NOOP_WHAT_RE.search(what):
+        return True
+    return False
 
 
 def _classify_ready(value: object) -> _Verdict:
@@ -1602,26 +1629,29 @@ def _classify_check(
     *,
     require_explicit_or_evidence: bool = False,
     has_activity: bool = True,
+    allow_silent_noop: bool = False,
 ) -> _Verdict:
     if value is True:
         return _Verdict(True, None, False, silent=False)
     if value is None:
-        if require_explicit_or_evidence and not has_activity:
+        if require_explicit_or_evidence and not has_activity and not allow_silent_noop:
             return _Verdict(
-                False,
-                "unmeasured: silent world check returned no evidence with zero tool calls and zero state delta",
+                None,
+                f"{UNMEASURED}silent world check returned no evidence with zero tool calls and zero state delta",
                 False,
                 silent=True,
+                unmeasured=True,
             )
         return _Verdict(True, None, False, silent=True)
     if isinstance(value, str):
         if value.strip() == "":
-            if require_explicit_or_evidence and not has_activity:
+            if require_explicit_or_evidence and not has_activity and not allow_silent_noop:
                 return _Verdict(
-                    False,
-                    "unmeasured: silent world check returned no evidence with zero tool calls and zero state delta",
+                    None,
+                    f"{UNMEASURED}silent world check returned no evidence with zero tool calls and zero state delta",
                     False,
                     silent=True,
+                    unmeasured=True,
                 )
             return _Verdict(True, None, False, silent=True)
         return _Verdict(False, value, False)
@@ -1662,6 +1692,10 @@ def _sub_goal_reason(goal: SubGoal, verdict: _Verdict) -> str | None:
     an explicit ``True`` return so silent checks do not masquerade as verified evidence.
     """
     what = str(getattr(goal, "what", "") or "").strip().rstrip(".")
+    if verdict.held is None:
+        if verdict.reason and verdict.reason.strip():
+            return verdict.reason
+        return f"{UNMEASURED}{what}." if what else f"{UNMEASURED}no evidence returned."
     if verdict.held:
         if verdict.silent:
             return (
@@ -5284,6 +5318,7 @@ class HostedScheduler:
                 outcome.value,
                 require_explicit_or_evidence=has_private_oracle and not effective_judged,
                 has_activity=_has_hybrid_world_activity(lane, call_outcome),
+                allow_silent_noop=_is_prohibition_or_noop_goal(goal),
             )
             both = effective_judged and getattr(goal, "both", False)
             if verdict.broken and (both or not effective_judged):
@@ -5300,6 +5335,17 @@ class HostedScheduler:
                 sub_goal_results.append(
                     SubGoalResult(
                         name=goal.name, held=None, reason=None, judged=effective_judged
+                    )
+                )
+                continue
+            if verdict.unmeasured and not effective_judged:
+                lacking_evidence.add(goal.name)
+                sub_goal_results.append(
+                    SubGoalResult(
+                        name=goal.name,
+                        held=None,
+                        reason=verdict.reason,
+                        judged=False,
                     )
                 )
                 continue

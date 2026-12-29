@@ -15,7 +15,6 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 from PIL import Image
 
 from ...image_perturb import (
@@ -139,6 +138,7 @@ def validate_gst_invoice_gt(
     *,
     allow_invalid_gstin: bool = False,
     overwritten_fields: set[str] | frozenset[str] | None = None,
+    reverse_charge: bool | None = None,
 ) -> list[str]:
     """Deterministically validate Indian GST invoice ground truth (P1-4).
 
@@ -147,11 +147,12 @@ def validate_gst_invoice_gt(
       - INR currency only (rejects USD/EUR/GBP/$/€/£).
       - No placeholder GSTIN/IRN tokens (e.g. ``BUY-####``, ``IRN-####``).
       - Valid Mod-36 GSTIN checksums (unless ``allow_invalid_gstin=True``) & 64-hex IRN.
-      - Never CGST+SGST and IGST simultaneously positive; intra-state uses CGST+SGST (zero IGST),
-        inter-state uses IGST (zero CGST/SGST).
+      - Never CGST+SGST and IGST simultaneously positive; intra-state uses CGST+SGST (zero IGST)
+        with ``abs(cgst - sgst) <= 0.01``, inter-state uses IGST (zero CGST/SGST).
       - Valid Indian GST slab bounds (0%, 5%, 12%, 18%, 28%).
       - Exact arithmetic consistency (``cgst + sgst + igst == tax_amount`` and
-        ``subtotal + tax_amount == grand_total`` within ±0.02 rounding tolerance).
+        ``subtotal + tax_amount == grand_total`` for forward charge or ``subtotal == grand_total``
+        under Reverse Charge Mechanism, within ±0.02 rounding tolerance).
       - Zero leaked decision / oracle / answer-key / ERP fields.
     """
     violations: list[str] = []
@@ -189,12 +190,13 @@ def validate_gst_invoice_gt(
             violations.append(f"gst_non_inr_symbol:{mk}={mv!r}")
 
     # 3. GSTIN / IRN / e-Way Bill format & Mod-36 checksum checks.
-    v_gstin_raw = fields.get("vendor_gstin")
+    v_gstin_key = "vendor_gstin" if fields.get("vendor_gstin") is not None else "vendor_tax_id"
+    v_gstin_raw = fields.get(v_gstin_key)
     b_gstin_raw = fields.get("buyer_gstin")
     v_gstin = str(v_gstin_raw).strip().upper() if v_gstin_raw is not None else None
     b_gstin = str(b_gstin_raw).strip().upper() if b_gstin_raw is not None else None
 
-    for g_key, g_val in (("vendor_gstin", v_gstin), ("buyer_gstin", b_gstin)):
+    for g_key, g_val in ((v_gstin_key, v_gstin), ("buyer_gstin", b_gstin)):
         if not g_val or g_key in overwritten:
             continue
         if _PLACEHOLDER_GST_ID_RE.fullmatch(g_val):
@@ -217,7 +219,7 @@ def validate_gst_invoice_gt(
         if eway_str and eway_str.upper() != "N/A" and not validate_eway_bill(eway_str):
             violations.append(f"gst_invalid_eway_bill:{eway_str!r}")
 
-    # 4. Tax component exclusivity (NEVER CGST/SGST and IGST simultaneously > 0) & state alignment.
+    # 4. Tax component exclusivity (NEVER CGST/SGST and IGST simultaneously > 0), 50/50 split & state alignment.
     cgst_key = "cgst_total" if "cgst_total" in fields else "cgst_amount"
     sgst_key = "sgst_total" if "sgst_total" in fields else "sgst_amount"
     igst_key = "igst_total" if "igst_total" in fields else "igst_amount"
@@ -229,6 +231,10 @@ def validate_gst_invoice_gt(
     has_igst = igst_val is not None and igst_val > 0
     if has_cgst_sgst and has_igst:
         violations.append("gst_simultaneous_cgst_sgst_and_igst")
+    if cgst_val is not None and sgst_val is not None and abs(cgst_val - sgst_val) > Decimal("0.01"):
+        violations.append(
+            f"gst_cgst_sgst_asymmetric:cgst={cgst_val},sgst={sgst_val}"
+        )
 
     if (
         v_gstin
@@ -275,10 +281,21 @@ def validate_gst_invoice_gt(
                 f"gst_tax_components_mismatch:sum={comp_sum},tax_amount={tax_val}"
             )
 
+    rcm_raw = (
+        reverse_charge
+        if reverse_charge is not None
+        else (fields.get("reverse_charge") if "reverse_charge" not in overwritten else None)
+    )
+    is_rcm = (
+        rcm_raw
+        if isinstance(rcm_raw, bool)
+        else str(rcm_raw or "").strip().lower() in ("yes", "true", "1")
+    )
     if subtotal_val is not None and tax_val is not None and grand_val is not None:
-        if abs((subtotal_val + tax_val) - grand_val) > Decimal("0.02"):
+        expected_grand = subtotal_val if is_rcm else (subtotal_val + tax_val)
+        if abs(expected_grand - grand_val) > Decimal("0.02"):
             violations.append(
-                f"gst_grand_total_mismatch:subtotal={subtotal_val},tax={tax_val},grand_total={grand_val}"
+                f"gst_grand_total_mismatch:subtotal={subtotal_val},tax={tax_val},grand_total={grand_val},reverse_charge={is_rcm}"
             )
 
     # Explicit single-rate slab check (when present) and blended effective slab bounds [0%, 28%].
@@ -1023,41 +1040,6 @@ def _mutations_for_page(
     return routed
 
 
-def _rendered_field_crops_have_ink(
-    rendered: RenderedDocument,
-    surviving_field_keys: set[str] | None = None,
-) -> bool:
-    """Return True if pre-degradation rendered surviving field crops contain real text ink (not flat mock boxes)."""
-    field_els = [
-        el
-        for el in rendered.gt_elements
-        if el.role == "field"
-        and (surviving_field_keys is None or el.key in surviving_field_keys)
-    ]
-    if not field_els or not rendered.png_bytes:
-        return True
-    try:
-        with Image.open(io.BytesIO(rendered.png_bytes)) as im:
-            rgb = np.asarray(im.convert("RGB"), dtype=np.float64)
-    except Exception:
-        return True
-    luma = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
-    h, w = luma.shape
-    contrasts: list[float] = []
-    for el in field_els[:12]:
-        x0 = max(0, int(np.floor(min(el.bbox[0], el.bbox[2]))) - 2)
-        y0 = max(0, int(np.floor(min(el.bbox[1], el.bbox[3]))) - 2)
-        x1 = min(w, int(np.ceil(max(el.bbox[0], el.bbox[2]))) + 2)
-        y1 = min(h, int(np.ceil(max(el.bbox[1], el.bbox[3]))) + 2)
-        if x1 > x0 + 1 and y1 > y0 + 1:
-            patch = luma[y0:y1, x0:x1]
-            p2, p98 = np.percentile(patch, [2, 98])
-            contrasts.append(float(p98 - p2))
-    if not contrasts:
-        return True
-    return float(np.median(contrasts)) >= 25.0
-
-
 def _run_document_gates_detailed(
     rendered: RenderedDocument,
     degraded: DegradedDocument,
@@ -1147,10 +1129,9 @@ def _run_document_gates_detailed(
     }
     is_v2_tmpl = bool(template_spec is not None and template_spec.data.get("is_multipage"))
     is_v2_photo = degraded.profile in VALID_PHOTO_PROFILES
-    has_real_ink_crops = _rendered_field_crops_have_ink(rendered, set(field_bboxes.keys()))
-    # When a synthetic unit-test mock supplies standalone role="field" elements outside
+    # When a synthetic layout fixture supplies standalone role="field" elements outside
     # non-field blocks (so even pre-degradation rendered page_text omits them), skip
-    # page_text_consistency while keeping all legibility, geometry, and damage gates active.
+    # page_text_consistency while ALWAYS enforcing fill-ratio and crop-legibility gates.
     raw_rendered_page_text = extract_page_text_from_gt(rendered.gt_elements)
     rendered_fields_raw, _ = extract_fields_from_gt(rendered.gt_elements)
     rendered_text_covers_fields = bool(
@@ -1165,12 +1146,11 @@ def _run_document_gates_detailed(
         is_v2_photo
         or (
             not is_custom_html
-            and has_real_ink_crops
             and (template_spec is None or template_spec.family != "latex_sheet")
         )
     )
     enforce_text_consistency = bool(
-        is_v2_photo or (not is_custom_html and has_real_ink_crops and rendered_text_covers_fields)
+        is_v2_photo or (not is_custom_html and rendered_text_covers_fields)
     )
     critic_reasons = critique_document(
         degraded.png_bytes,
@@ -1179,7 +1159,7 @@ def _run_document_gates_detailed(
         is_final_page=True,
         enforce_field_density=bool(is_v2_tmpl and not is_multipage_page),
         enforce_fill_ratio=enforce_fill,
-        enforce_crop_legibility=bool(is_v2_photo or has_real_ink_crops),
+        enforce_crop_legibility=True,
         enforce_page_text_consistency=enforce_text_consistency,
     )
     if not isinstance(critic_reasons, (list, tuple)):
@@ -1894,8 +1874,13 @@ def materialize_document(
             pdf_bytes_payload = None
             page_dimensions_json = None
 
-        # P1-4: Deterministic GST domain validation gate for GST invoice variants (invoice_gst_*).
-        if eff_variant.startswith("invoice_gst_") and task_family == "fields":
+        # P1-4 / Part 2 P1-1: Deterministic GST domain validation gate for ALL GST invoices
+        # (both multi-page invoice_gst_* and single-page invoice in gst_mode=True) across ALL task families.
+        is_gst_doc = bool(
+            eff_variant.startswith("invoice_gst_")
+            or (tmpl_spec is not None and tmpl_spec.data.get("is_gst"))
+        )
+        if is_gst_doc:
             ov_keys = {
                 fk
                 for fk, fm in eff_field_metadata.items()
@@ -1903,12 +1888,35 @@ def materialize_document(
             }
             allow_bad_gstin = bool(
                 parsed.field_overrides
-                and any(k in parsed.field_overrides for k in ("vendor_gstin", "buyer_gstin"))
+                and any(
+                    k in parsed.field_overrides
+                    for k in ("vendor_gstin", "vendor_tax_id", "buyer_gstin")
+                )
             )
+            gst_check_fields = dict(fields_gt)
+            if tmpl_spec is not None:
+                if "currency_code" not in gst_check_fields and tmpl_spec.data.get("currency_code"):
+                    gst_check_fields["currency_code"] = tmpl_spec.data["currency_code"]
+            if parsed.field_overrides:
+                for ck in ("currency_code", "currency"):
+                    if ck in parsed.field_overrides and ck not in gst_check_fields:
+                        gst_check_fields[ck] = parsed.field_overrides[ck]
+            eff_rcm_val: bool | None = None
+            if (
+                "reverse_charge" not in gst_check_fields
+                and tmpl_spec is not None
+                and "reverse_charge" in tmpl_spec.data
+            ):
+                eff_rcm_val = str(tmpl_spec.data.get("reverse_charge") or "").strip().lower() in (
+                    "yes",
+                    "true",
+                    "1",
+                )
             gst_violations = validate_gst_invoice_gt(
-                fields_gt,
+                gst_check_fields,
                 allow_invalid_gstin=allow_bad_gstin,
                 overwritten_fields=ov_keys,
+                reverse_charge=eff_rcm_val,
             )
             gst_ok = not gst_violations
             gate_results.append(

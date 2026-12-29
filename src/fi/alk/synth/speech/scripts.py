@@ -413,11 +413,7 @@ def resolve_speech_language(
         or raw_dom in ("hindi", "hi", "hi_in")
     )
     if is_hinglish_domain:
-        if not cleaned_lang:
-            return "hinglish"
-        if cleaned_lang.lower() == "en" and not language_explicit:
-            return "hinglish"
-        if cleaned_lang.lower() == "en":
+        if not cleaned_lang or cleaned_lang.lower() == "en":
             return "hinglish"
     return cleaned_lang or "en"
 

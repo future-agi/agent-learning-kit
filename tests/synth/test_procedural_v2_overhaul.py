@@ -774,7 +774,11 @@ def test_sqlfix_factory_seal_inv2_isolation_and_materialize_task(tmp_path: Path)
     )
     assert mat.quality["passed"] is True
     assert mat.verifier_id == "sqlfix_result.v1"
-    assert mat.metadata["bug_class"] == "timezone_shift"
+    # P2-13 / INV-2: bug_class lives ONLY in private ground_truth, never public metadata or gate metrics
+    assert mat.ground_truth["bug_class"] == "timezone_shift"
+    assert "bug_class" not in mat.metadata
+    for g in mat.quality["gate_results"]:
+        assert "bug_class" not in (g.get("metrics") or {})
 
     # Also verify generate_sqlfix_tasks directly
     direct = generate_sqlfix_tasks(4, seed=10, difficulty="hard", seal_secret=_TEST_SEAL_SECRET)
@@ -1119,7 +1123,11 @@ def test_p1_7_wordle_materialize_hard_mode_prompt_adversarial_gate_and_inv2_meta
     assert hard_res.metadata["adversarial"] is True
     assert isinstance(hard_res.metadata["greedy_failure_rate"], float)
     assert hard_res.metadata["greedy_failure_rate"] >= ADVERSARIAL_MIN_FAILURE_RATE
-    assert hard_res.metadata["word_family"] in RHYMING_FAMILIES
+    # P0-3 / RC-13: word_family lives ONLY in private ground_truth, never public metadata or gate metrics
+    assert hard_res.ground_truth["word_family"] in RHYMING_FAMILIES
+    assert "word_family" not in hard_res.metadata
+    for g in hard_res.quality["gate_results"]:
+        assert "word_family" not in (g.get("metrics") or {})
     assert "target_word" not in hard_res.metadata
     assert "seed" not in hard_res.metadata
     assert hard_res.ground_truth["target_word"] not in json.dumps(hard_res.metadata).lower()
@@ -1187,7 +1195,10 @@ def test_p1_7_wordle_materialize_hard_mode_prompt_adversarial_gate_and_inv2_meta
     )
     assert accepted_hard.quality["passed"] is True
     assert accepted_hard.metadata["greedy_failure_rate"] >= 0.40
-    assert accepted_hard.metadata["word_family"] == "_OUND"
+    assert accepted_hard.ground_truth["word_family"] == "_OUND"
+    assert "word_family" not in accepted_hard.metadata
+    for g in accepted_hard.quality["gate_results"]:
+        assert "word_family" not in (g.get("metrics") or {})
 
 
 def test_rc14_sqlfix_non_spoiling_specs_strict_baseline_gate_and_date_window_between(
@@ -1275,4 +1286,39 @@ def test_rc14_sqlfix_non_spoiling_specs_strict_baseline_gate_and_date_window_bet
             task_seed=42,
             bug_class="date_window_off_by_one",
         )
+
+
+def test_p1_6_game_check_wordle_hard_mode_uses_canonical_implementation() -> None:
+    """P1-6: bench/runners/game.py delegates check_wordle_hard_mode to canonical synth/procedural/wordle.py."""
+    from fi.alk.bench.runners.game import check_wordle_hard_mode as game_check
+    from fi.alk.synth.procedural.wordle import check_wordle_hard_mode as canonical_check
+
+    # Short/non-alpha guesses must return a clear violation string instead of raising IndexError
+    prior = [{"guess": "eerie", "feedback": ["correct", "present", "absent", "absent", "absent"]}]
+    short_err = game_check("ea", prior)
+    assert short_err is not None and "5-letter" in short_err
+    assert short_err == canonical_check("ea", prior)
+
+    # Alias keys ("guess", "g", "y") and repeated-letter multiplicities match identically
+    alias_prior = [{"guess": "eerie", "feedback": ["g", "y", "absent", "absent", "absent"]}]
+    assert game_check("eagle", alias_prior) is None
+    assert game_check("earth", alias_prior) == canonical_check("earth", alias_prior)
+    assert game_check("earth", alias_prior) is not None
+
+
+def test_p1_7_calibrate_tracks_portsim_and_airops_in_separate_saturation_buckets() -> None:
+    """P1-7: Mixed portsim + airops suite reports independent domain_saturated entries for both."""
+    from fi.alk.synth.calibrate import calibrate_suite
+
+    mixed_ops_suite = [
+        {"domain": "portsim", "naive_cost": 100.0, "optimal_cost": 99.0},   # rel_gap = 0.01 < 0.05 (saturated)
+        {"domain": "airops", "naive_cost": 100.0, "optimal_cost": 60.0},    # rel_gap = 0.40 >= 0.20 (hard)
+    ]
+    report = calibrate_suite(mixed_ops_suite, modality="procedural_sim")
+    dom_sat = report.metrics["domain_saturated"]
+    assert dom_sat["portsim"] is True
+    assert dom_sat["airops"] is False
+    assert report.metrics["saturated_domains"] == ["portsim"]
+    assert report.saturated is True
+
 
