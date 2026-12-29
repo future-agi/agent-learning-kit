@@ -2645,7 +2645,7 @@ _NODE_SUPPORTED_LOCK_MANAGERS = {
 }
 _NODE_PARENT_LOCKS = (*_NODE_ALL_LOCKS, "pnpm-workspace.yaml")
 _NODE_BIN_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-_NODE_BIN_PREFIX = "./node_modules/.bin/"
+NODE_BIN_PREFIX = "./node_modules/.bin/"
 # Reject shells, interpreters, and package-manager/downloader wrappers early at plan time so
 # non-bin commands fail with runtime_node_command_required instead of rewriting to .bin/<name>.
 _NODE_BIN_DENYLIST = frozenset(
@@ -3795,7 +3795,7 @@ def _is_valid_node_bin(token: str) -> bool:
 
 def _node_local_bin_argv(command: Sequence[str]) -> list[str]:
     """Pin local package binaries to ./node_modules/.bin/<bin> so nothing resolves from system PATH."""
-    return [f"{_NODE_BIN_PREFIX}{command[0]}", *command[1:]]
+    return [f"{NODE_BIN_PREFIX}{command[0]}", *command[1:]]
 
 
 def _node_script_run_argv(
@@ -3826,8 +3826,8 @@ def _is_admitted_node_run_command(
     """Whether ``command`` is a rewritten script launcher, a workspace bin resolver, or a pinned ./node_modules/.bin binary."""
     if not command:
         return False
-    if command[0].startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(
-        command[0].removeprefix(_NODE_BIN_PREFIX)
+    if command[0].startswith(NODE_BIN_PREFIX) and _is_valid_node_bin(
+        command[0].removeprefix(NODE_BIN_PREFIX)
     ):
         return True
     ws_len = len(_NODE_WORKSPACE_BIN)
@@ -3865,19 +3865,6 @@ _NODE_DEPENDENCY_SECTIONS = (
     "optionalDependencies",
     "peerDependencies",
 )
-
-
-def node_declared_packages(*manifests: Mapping[str, Any]) -> set[str]:
-    """Return all package names declared in dependency sections across the given manifests."""
-    declared: set[str] = set()
-    for manifest in manifests:
-        for section in _NODE_DEPENDENCY_SECTIONS:
-            mapping = manifest.get(section)
-            if isinstance(mapping, dict):
-                declared.update(
-                    name for name in mapping if isinstance(name, str) and name
-                )
-    return declared
 
 
 def node_preload_packages(command: Sequence[str]) -> list[str]:
@@ -4048,8 +4035,8 @@ def _node_run_command(
             )
         return _node_local_bin_argv(rest)
 
-    if head.startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(
-        head.removeprefix(_NODE_BIN_PREFIX)
+    if head.startswith(NODE_BIN_PREFIX) and _is_valid_node_bin(
+        head.removeprefix(NODE_BIN_PREFIX)
     ):
         return list(command)
 
@@ -4753,10 +4740,10 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     elif (
         member != ws_root
         and run_command
-        and run_command[0].startswith(_NODE_BIN_PREFIX)
+        and run_command[0].startswith(NODE_BIN_PREFIX)
     ):
         member_depth = len(member.relative_to(ws_root).parts)
-        bin_name = run_command[0].removeprefix(_NODE_BIN_PREFIX)
+        bin_name = run_command[0].removeprefix(NODE_BIN_PREFIX)
         run_command = [
             *_NODE_WORKSPACE_BIN,
             "/".join([".."] * member_depth),
@@ -7245,7 +7232,7 @@ def _launcher_wrapped_script_index(parts: Sequence[str]) -> int | None:
     return None
 
 
-_SAFE_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 
 
 def _python_flag_cursor(tokens: Sequence[str], start: int = 1) -> int | None:
@@ -7287,7 +7274,7 @@ def _python_bound_script_index(
     cursor = 0
     if Path(parts[0]).name == "env":
         cursor = 1
-        while cursor < len(parts) and _SAFE_ENV_ASSIGN_RE.fullmatch(parts[cursor]):
+        while cursor < len(parts) and ENV_ASSIGN_RE.fullmatch(parts[cursor]):
             if parts[cursor].split("=", 1)[0] == "PYTHONPATH":
                 return None
             cursor += 1
