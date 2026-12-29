@@ -1477,7 +1477,8 @@ class Runtime(BaseModel):
         "manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
         "whatever version the source asks for, and supports node (including node --import tsx), "
         "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
-        "and pnpm exec tsx).",
+        "and pnpm exec tsx). Use the TypeScript runner the project installs: npx ts-node when "
+        "ts-node is the one it declares.",
     )
     version: str = Field(
         default="",
