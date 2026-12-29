@@ -199,6 +199,7 @@ def _child_of(parent: SessionSpec, worker: WorkerSpec) -> SessionSpec:
         permission_override=parent.permission_override,
         idle_timeout_seconds=parent.idle_timeout_seconds,
         read_root=worker.read_root or parent.read_root,
+        read_hint_roots=parent.read_hint_roots,
     )
 
 
@@ -1086,7 +1087,13 @@ class ClaudeBackend:
             # is consulted, so a stage could rewrite an artifact by hand and skip the tool whose
             # whole job is to validate that change.
             options.permission_mode = "default"
-            options.hooks = gate_hooks(own, per_worker, spec.read_root, roots)
+            options.hooks = gate_hooks(
+                own,
+                per_worker,
+                spec.read_root,
+                roots,
+                read_hint_roots=spec.read_hint_roots,
+            )
             options.can_use_tool = spec.permission_override or permission_gate(
                 spec.ask, allowed, own
             )

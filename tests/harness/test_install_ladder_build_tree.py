@@ -639,7 +639,34 @@ def test_build_process_tree_sets_uv_dynamic_versioning_bypass_for_workspace_memb
     assert not (build_dir / ".git").exists()
     assert len(captured_envs) == 1
     assert captured_envs[0]["UV_DYNAMIC_VERSIONING_BYPASS"] == "0.0.0"
+    assert captured_envs[0]["UV_PYTHON_DOWNLOADS"] == "never"
     assert "SETUPTOOLS_SCM_PRETEND_VERSION" not in captured_envs[0]
+
+
+def test_build_process_tree_forces_uv_python_downloads_never(tmp_path: Path) -> None:
+    """Bug #36: build_process_tree always forces UV_PYTHON_DOWNLOADS=never even if build_environment
+    asks for automatic downloads, preventing egress-blocked CPython download attempts."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    proc = SourceProcess(
+        name="agent",
+        user=ProcessUser.SVC_AGENT,
+        working_directory=".",
+        build_commands=[["uv", "sync", "--no-cache"]],
+        build_environment={"UV_PYTHON_DOWNLOADS": "automatic"},
+        run_command=["python", "app.py"],
+    )
+    captured_envs: list[dict[str, str]] = []
+    build_process_tree(
+        proc,
+        source_root=source,
+        build_root=tmp_path / "build",
+        run=lambda cmd, **kw: captured_envs.append(dict(kw["env"])) or _completed(cmd, returncode=0),
+    )
+    assert len(captured_envs) == 1
+    assert captured_envs[0]["UV_PYTHON_DOWNLOADS"] == "never"
 
 
 def test_build_process_tree_ignores_examples_and_survives_malformed_workspace_toml(

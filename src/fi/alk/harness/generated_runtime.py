@@ -545,36 +545,40 @@ def _native_python_minor(
     declared: str,
     project: SpecifierSet,
     supported: Callable[[str], bool],
-) -> str:
-    """Normalize exact native patch pins to their shipped minor and substitute
-    unprovisioned minors with a preinstalled native Python when admitted."""
+) -> str | None:
+    """Return an admitted preinstalled minor in ``_NATIVE_PYTHONS`` for a bare minor/patch
+    declaration, or ``None`` when the declaration cannot be satisfied by a shipped native minor.
+
+    Explicit native declarations (e.g. ``3.11``/``3.12``) are honored iff admitted by both
+    ``requires-python`` and ``[tool.uv].environments`` (refused otherwise, never silently
+    rewritten or turned into contradictory selectors like ``==3.12.*,==3.15.*``). Unshipped
+    declarations (e.g. ``3.10``/``3.15``) substitute a shipped native minor only when the
+    declaration is compatible with ``requires-python`` and a shipped minor satisfies both
+    ``requires-python`` and ``[tool.uv].environments``.
+    """
     from packaging.version import Version
 
     if not re.fullmatch(r"3\.\d+(?:\.\d+)?", declared):
-        return declared
+        return None
     minor = ".".join(declared.split(".")[:2])
-    if minor in _NATIVE_PYTHONS:
-        if (
-            declared.count(".") >= 2
-            and Version(declared) in project
-            and supported(minor)
-        ):
-            return minor
-        return declared
-    minor_allowed = (
+    declared_admitted = (
         Version(declared) in project
         if declared.count(".") >= 2
-        else _minor_in_specifier(declared, project)
+        else _minor_in_specifier(minor, project)
     )
-    if not minor_allowed:
-        return declared
+    if minor in _NATIVE_PYTHONS:
+        if declared_admitted and supported(minor):
+            return minor
+        return None
+    if not declared_admitted:
+        return None
     return next(
         (
             v
             for v in _NATIVE_PYTHONS
             if _minor_in_specifier(v, project) and supported(v)
         ),
-        declared,
+        None,
     )
 
 
@@ -619,16 +623,19 @@ def _python_language_version(
     environments, supported = _uv_environment_filter(document)
     try:
         project = SpecifierSet(requires)
-        if interpreter_selector:
-            declared = _native_python_minor(declared, project, supported)
-        if re.fullmatch(r"3\.\d+", declared) and supported(declared):
-            if interpreter_selector:
-                return str(SpecifierSet(f"=={declared}.*,{requires}".rstrip(",")))
+        if interpreter_selector and re.fullmatch(r"3\.\d+(?:\.\d+)?", declared):
+            selected_minor = _native_python_minor(declared, project, supported)
+            if selected_minor is not None:
+                return str(
+                    SpecifierSet(f"=={selected_minor}.*,{requires}".rstrip(","))
+                )
+        elif re.fullmatch(r"3\.\d+", declared) and supported(declared):
             # Image tags select a moving patch; installation validates Requires-Python.
             return declared
-        if declared and not any(marker in declared for marker in "<>=!~,*"):
+        elif declared and not any(marker in declared for marker in "<>=!~,*"):
             if (
-                re.fullmatch(r"3\.\d+(?:\.\d+)?", declared)
+                not interpreter_selector
+                and re.fullmatch(r"3\.\d+(?:\.\d+)?", declared)
                 and Version(declared) in project
                 and supported(declared)
             ):

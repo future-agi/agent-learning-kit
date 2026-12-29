@@ -2977,6 +2977,10 @@ def build_process_tree(
     env.update(runtime_environment)
     for vcs_key, vcs_value in _vcs_versioning_bypass_env(build_dir).items():
         env.setdefault(vcs_key, vcs_value)
+    # Hosted sandboxes ship Python 3.11-3.14 and block egress to github.com/astral-sh; forcing
+    # UV_PYTHON_DOWNLOADS=never ensures uv fails fast with a missing-interpreter diagnostic instead
+    # of stalling on blocked CPython downloads that get misclassified as egress failures.
+    env["UV_PYTHON_DOWNLOADS"] = "never"
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     for step in process.build_commands:
