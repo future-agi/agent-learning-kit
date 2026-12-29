@@ -952,7 +952,7 @@ class ReinjectSystemPrompt:
     pass
 """
 
-_STAND_IN_PYDANTIC_AI = """
+_STAND_IN_PYDANTIC_AI_AGENT = """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -1081,6 +1081,10 @@ class LegacyAgent(AbstractAgent):
         return _run_common(self, user_prompt, message_history, None, deps, None)
 """
 
+_STAND_IN_PYDANTIC_AI_INIT = (
+    "from pydantic_ai.agent import AbstractAgent, Agent, LegacyAgent, UserError\n"
+)
+
 
 def _write_stand_in_pydantic_ai(root):
     pkg = root / "pydantic_ai"
@@ -1089,10 +1093,8 @@ def _write_stand_in_pydantic_ai(root):
     (pkg / "capabilities.py").write_text(
         _STAND_IN_PYDANTIC_AI_CAPABILITIES, encoding="utf-8"
     )
-    (pkg / "__init__.py").write_text(_STAND_IN_PYDANTIC_AI, encoding="utf-8")
-    (pkg / "agent.py").write_text(
-        "from pydantic_ai import AbstractAgent, Agent\n", encoding="utf-8"
-    )
+    (pkg / "agent.py").write_text(_STAND_IN_PYDANTIC_AI_AGENT, encoding="utf-8")
+    (pkg / "__init__.py").write_text(_STAND_IN_PYDANTIC_AI_INIT, encoding="utf-8")
 
 
 def _clear_modules(monkeypatch, *prefixes):
@@ -1689,8 +1691,8 @@ def test_http_adapter_serves_pydantic_ai_and_openai_agents_end_to_end(tmp_path):
         {
             "pydantic_ai/messages.py": _STAND_IN_PYDANTIC_AI_MESSAGES,
             "pydantic_ai/capabilities.py": _STAND_IN_PYDANTIC_AI_CAPABILITIES,
-            "pydantic_ai/__init__.py": _STAND_IN_PYDANTIC_AI,
-            "pydantic_ai/agent.py": "from pydantic_ai import AbstractAgent, Agent\n",
+            "pydantic_ai/agent.py": _STAND_IN_PYDANTIC_AI_AGENT,
+            "pydantic_ai/__init__.py": _STAND_IN_PYDANTIC_AI_INIT,
             "pyd_http_mod.py": "from pydantic_ai import Agent\nhelper_agent = Agent()\n",
         },
         "pyd_http_mod:helper_agent",

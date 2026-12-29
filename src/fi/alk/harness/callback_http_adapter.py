@@ -519,6 +519,8 @@ def _pydantic_ai_history(agent: Any, said: list[dict[str, str]]) -> dict[str, An
                 "message_history": history,
                 "capabilities": [reinject()],
             }
+    # Pydantic AI < 1.86 (before pydantic_ai.capabilities.ReinjectSystemPrompt) exposes
+    # static system_prompt values only on the private _system_prompts attribute.
     prompts = [
         messages.SystemPromptPart(content=prompt)
         for prompt in getattr(agent, "_system_prompts", ())
