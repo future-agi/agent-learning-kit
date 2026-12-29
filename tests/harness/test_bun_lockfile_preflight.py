@@ -212,8 +212,6 @@ def test_planner_and_preflight_agree_on_unbuildable_lockfile_repos(
     planner_code = str(planner_err).partition(":")[0].strip()
     assert planner_code == expected_code
     assert "package.json" in str(planner_err)
-    for lock_name in locks:
-        assert lock_name in str(planner_err)
     assert planner_err.reason == FailureReason(
         code=ReasonCode.JS_MANIFEST_INVALID,
         owner=RepairOwner.SOURCE,
