@@ -144,8 +144,19 @@ _JSONRPC_ERROR_KEYS = frozenset({"jsonrpc", "id", "error"})
 _JSONRPC_ERROR_FIELD_KEYS = frozenset({"code", "message", "data"})
 
 
-def _jsonrpc_error_object_detail(obj: Any) -> str | None:
-    """Return a concise description when ``obj`` is a strict JSON-RPC 2.0 Section 5 error object."""
+class JsonRpcErrorEnvelopeError(RuntimeError):
+    """Raised when a command outputs only JSON-RPC 2.0 error envelope(s)."""
+
+    def __init__(self, code: int, detail: str) -> None:
+        self.code = code
+        super().__init__(
+            "submitted command returned a JSON-RPC 2.0 error envelope instead of a "
+            f"chat response ({detail})"
+        )
+
+
+def _jsonrpc_error_object_detail(obj: Any) -> tuple[int, str] | None:
+    """Return ``(code, detail)`` when ``obj`` is a strict JSON-RPC 2.0 Section 5 error object."""
     if not isinstance(obj, dict) or obj.keys() != _JSONRPC_ERROR_KEYS:
         return None
     if obj["jsonrpc"] != "2.0":
@@ -166,15 +177,15 @@ def _jsonrpc_error_object_detail(obj: Any) -> str | None:
     data = error.get("data")
     if isinstance(data, str) and data.strip():
         detail += f": {data.strip()[:200]}"
-    return detail
+    return code, detail
 
 
-def _jsonrpc_error_value_detail(parsed: Any) -> str | None:
+def _jsonrpc_error_value_detail(parsed: Any) -> tuple[int, str] | None:
     single = _jsonrpc_error_object_detail(parsed)
     if single is not None:
         return single
     if isinstance(parsed, list) and parsed:
-        first_detail: str | None = None
+        first_detail: tuple[int, str] | None = None
         for elem in parsed:
             elem_detail = _jsonrpc_error_object_detail(elem)
             if elem_detail is None:
@@ -185,8 +196,8 @@ def _jsonrpc_error_value_detail(parsed: Any) -> str | None:
     return None
 
 
-def _jsonrpc_error_envelope_detail(text: str) -> str | None:
-    """Return a detail string when the entire reply consists strictly of JSON-RPC 2.0 error
+def _jsonrpc_error_envelope_detail(text: str) -> tuple[int, str] | None:
+    """Return ``(code, detail)`` when the entire reply consists strictly of JSON-RPC 2.0 error
     envelope object(s) (single object, JSON-RPC batch array, or NDJSON lines)."""
     stripped = text.strip()
     if not stripped or not stripped.startswith(("{", "[")) or len(stripped) > 100_000:
@@ -197,7 +208,7 @@ def _jsonrpc_error_envelope_detail(text: str) -> str | None:
         lines = [line.strip() for line in stripped.splitlines() if line.strip()]
         if len(lines) < 2:
             return None
-        first_detail: str | None = None
+        first_detail: tuple[int, str] | None = None
         for line in lines:
             if not line.startswith(("{", "[")):
                 return None
@@ -224,9 +235,8 @@ def _response_text(stdout: str, stderr: str) -> str:
             )
         rpc_error = _jsonrpc_error_envelope_detail(reply)
         if rpc_error is not None:
-            raise RuntimeError(
-                f"submitted command returned a JSON-RPC 2.0 error envelope instead of a chat response ({rpc_error})"
-            )
+            code, detail = rpc_error
+            raise JsonRpcErrorEnvelopeError(code, detail)
         return reply[-20_000:]
     detail = _ANSI.sub("", stderr).strip()
     if detail:
