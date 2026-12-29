@@ -7829,7 +7829,9 @@ def _ts_runner_for_deps(
     return "npx tsx"
 
 
-def _rewrite_node_ts_command(start_command: str, install_family: str) -> str:
+def _rewrite_node_ts_command(
+    start_command: str, install_family: str, deps: dict[str, Any] | None = None
+) -> str:
     stripped = start_command.strip()
     if not stripped:
         return start_command
@@ -7840,7 +7842,7 @@ def _rewrite_node_ts_command(start_command: str, install_family: str) -> str:
     while idx < len(parts) and parts[idx].startswith("--"):
         idx += 1
     if idx < len(parts) and parts[idx].lower().endswith((".ts", ".tsx")):
-        ts_runner = "bun run" if install_family == "bun" else "npx tsx"
+        ts_runner = _ts_runner_for_deps(install_family, deps)
         rest = " ".join(parts[idx:])
         return f"{ts_runner} {rest}"
     return start_command
@@ -9194,7 +9196,7 @@ def _analyze_runtime(
         ):
             runtime_version = override["runtime_version"].strip()
 
-    start_command = _rewrite_node_ts_command(start_command, install_family)
+    start_command = _rewrite_node_ts_command(start_command, install_family, pkg_deps)
 
     return {
         "mode": mode,

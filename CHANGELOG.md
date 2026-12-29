@@ -21,6 +21,16 @@ All notable release changes for Agent Learning Kit are tracked here.
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward
   functions; one warning per batch for each kind of cut-off. Grading is unchanged.
+- Node tool-trace ESM hook and TypeScript runner repair (`fi.alk.harness.process_runtime`,
+  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.runtime_repair`, `fi.alk.harness.static_env_runtime`):
+  the Node ESM tool-trace loader now lives in `tool_trace_node_esm.mjs` and shares `familyForSpecifier` with
+  `tool_trace_node.cjs` via `tool_trace_node_family.cjs` (staged together into each world directory) so Node
+  stack traces no longer inline a multi-KB `data:text/javascript;base64,...` URL, and `_output_tail` compacts
+  large inline base64 `data:` URLs before truncation. Native Node launches through `ts-node` default
+  `TS_NODE_LOG_ERROR=1` (keeping full type-aware compilation and decorator metadata while logging type errors
+  instead of crashing), static TS runner detection prefers declared `ts-node` over uninstalled `tsx`, and
+  runtime repair refuses switching a command to an undeclared Node preload or TypeScript runner while still
+  allowing runners the repository itself uses or receives through a dependency.
 - A one-shot command's reply no longer includes a tracing SDK's start-up banner
   (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
   Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only

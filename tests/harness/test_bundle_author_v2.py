@@ -18065,20 +18065,57 @@ def test_adk_bundle_preserves_repaired_selectors_on_matching_path_and_replaces_s
 
 
 @pytest.mark.parametrize(
-    "bad_command",
+    ("command", "run_command"),
     [
-        ["node", "--import", "tsx", "src/index.ts"],
-        ["node", "--import=tsx", "src/index.ts"],
-        ["node", "--loader", "tsx", "src/index.ts"],
-        ["npx", "tsx", "src/index.ts"],
-        ["tsx", "src/index.ts"],
-        ["./node_modules/.bin/tsx", "src/index.ts"],
+        (
+            ["npx", "tsx", "src/agent.ts"],
+            ["./node_modules/.bin/tsx", "src/agent.ts"],
+        ),
+        (["tsx", "src/agent.ts"], ["./node_modules/.bin/tsx", "src/agent.ts"]),
+        (
+            ["node", "--import", "tsx", "src/agent.ts"],
+            ["node", "--import", "tsx", "src/agent.ts"],
+        ),
     ],
 )
-def test_native_node_plan_rejects_undeclared_ts_runner_when_deps_declared(
-    tmp_path: Path, bad_command: list[str]
+def test_native_node_plan_runs_a_runner_a_dependency_brings(
+    tmp_path: Path, command: list[str], run_command: list[str]
 ) -> None:
-    """When package.json declares dependencies without tsx, planning a tsx command fails fast."""
+    """npm links the runner of a dependency too, so package.json need not name it."""
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "agent.ts").write_text("console.log('ready');\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "graph-agent",
+                "dependencies": {"@langchain/langgraph-cli": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    process = _plan_source_process(
+        tmp_path, **_node_plan_kwargs(tmp_path, run_override=command)
+    )
+    assert process.run_command == run_command
+    assert "TS_NODE_LOG_ERROR" not in process.environment
+
+
+@pytest.mark.parametrize(
+    ("command", "scripts"),
+    [
+        (["npm", "start"], {"start": "ts-node src/index.ts"}),
+        (["npm", "run", "serve"], {"serve": "nodemon --exec 'ts-node src/index.ts'"}),
+        (["npm", "start"], {"prestart": "ts-node src/seed.ts", "start": "node dist/index.js"}),
+        (["npx", "ts-node", "src/index.ts"], {}),
+        (["node", "-r", "ts-node/register", "src/index.ts"], {}),
+    ],
+)
+def test_native_node_plan_lets_ts_node_start_past_type_errors(
+    tmp_path: Path, command: list[str], scripts: dict[str, str]
+) -> None:
+    """ts-node still type-checks and compiles with the types it reads; an error is logged, not thrown."""
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
     (tmp_path / "src").mkdir()
@@ -18087,69 +18124,67 @@ def test_native_node_plan_rejects_undeclared_ts_runner_when_deps_declared(
         json.dumps(
             {
                 "name": "express-ts-agent",
-                "scripts": {"start": "ts-node src/index.ts"},
+                "scripts": scripts,
                 "dependencies": {"express": "^4.21.0"},
                 "devDependencies": {"ts-node": "^10.9.2", "typescript": "^5.7.0"},
             }
         ),
         encoding="utf-8",
     )
-    with pytest.raises(BundleAuthorError, match="runtime_node_runner_not_declared") as exc:
-        _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path, run_override=bad_command))
-    assert "ts-node" in str(exc.value)
-
-
-def test_native_node_plan_sets_ts_node_transpile_only_for_ts_node_repos(
-    tmp_path: Path,
-) -> None:
-    """ts-node repos default to TS_NODE_TRANSPILE_ONLY=1 so missing @types/* do not crash startup."""
-    from fi.alk.harness.bundle_author_v2 import _plan_source_process
-
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "index.ts").write_text("console.log('ready');\n", encoding="utf-8")
-    (tmp_path / "package.json").write_text(
-        json.dumps(
-            {
-                "name": "express-ts-agent",
-                "scripts": {"start": "ts-node src/index.ts"},
-                "dependencies": {"express": "^4.21.0"},
-                "devDependencies": {"ts-node": "^10.9.2", "typescript": "^5.7.0"},
-            }
-        ),
-        encoding="utf-8",
+    process = _plan_source_process(
+        tmp_path, **_node_plan_kwargs(tmp_path, run_override=command)
     )
-    proc = _plan_source_process(
-        tmp_path, **_node_plan_kwargs(tmp_path, run_override=["npm", "start"])
-    )
-    assert proc.environment.get("TS_NODE_TRANSPILE_ONLY") == "1"
+    assert process.environment["TS_NODE_LOG_ERROR"] == "1"
+    assert "TS_NODE_TRANSPILE_ONLY" not in process.environment
 
-    # Explicit override is respected.
-    explicit = _plan_source_process(
+    declared = _plan_source_process(
         tmp_path,
         **_node_plan_kwargs(
-            tmp_path,
-            run_override=["npm", "start"],
-            environment={"TS_NODE_TRANSPILE_ONLY": "0"},
+            tmp_path, run_override=command, environment={"TS_NODE_LOG_ERROR": "false"}
         ),
     )
-    assert explicit.environment.get("TS_NODE_TRANSPILE_ONLY") == "0"
+    assert declared.environment["TS_NODE_LOG_ERROR"] == "false"
 
-    # Plain Node repos without ts-node (or with ts-node only in devDependencies when
-    # running plain node / tsx) do not get TS_NODE_TRANSPILE_ONLY.
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    (plain / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
-    (plain / "package.json").write_text(
+
+def test_native_node_plan_leaves_ts_node_alone_when_it_does_not_start_the_agent(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (tmp_path / "ts-node-demo.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text(
         json.dumps(
             {
                 "name": "plain",
-                "dependencies": {"express": "^4.21.0"},
+                "scripts": {"start": "node server.js", "lint": "ts-node lint.ts"},
                 "devDependencies": {"ts-node": "^10.9.2"},
             }
         ),
         encoding="utf-8",
     )
-    plain_proc = _plan_source_process(
-        plain, **_node_plan_kwargs(plain, run_override=["node", "server.js"])
-    )
-    assert "TS_NODE_TRANSPILE_ONLY" not in plain_proc.environment
+    for command in (["node", "server.js"], ["node", "ts-node-demo.js"], ["npm", "start"]):
+        process = _plan_source_process(
+            tmp_path, **_node_plan_kwargs(tmp_path, run_override=command)
+        )
+        assert "TS_NODE_LOG_ERROR" not in process.environment
+
+
+@pytest.mark.parametrize(
+    ("command", "packages"),
+    [
+        (["node", "--import", "tsx", "src/index.ts"], ["tsx"]),
+        (["node", "--import=tsx/esm", "src/index.ts"], ["tsx"]),
+        (["node", "--import=", "src/index.ts"], []),
+        (["node", "--title", "tsx", "-r", "@acme/trace/register", "a.js"], ["@acme/trace"]),
+        (["node", "--require", "./boot.cjs", "--import", "node:fs", "a.js"], []),
+        (["node", "server.js", "--import", "tsx"], []),
+        (["tsx", "--import", "dotenv/config", "src/index.ts"], []),
+    ],
+)
+def test_node_preload_packages_reads_only_bare_preloads(
+    command: list[str], packages: list[str]
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import node_preload_packages
+
+    assert node_preload_packages(command) == packages

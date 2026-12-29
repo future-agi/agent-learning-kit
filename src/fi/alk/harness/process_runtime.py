@@ -851,7 +851,11 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
 _NODE_TOOL_HOOK = "tool_trace_node.cjs"
 _NODE_TOOL_TRACE_HOOK = _NODE_TOOL_HOOK
-_NODE_TOOL_TRACE_ESM_HOOK = "tool_trace_node_esm.mjs"
+_NODE_TOOL_TRACE_FILES = (
+    _NODE_TOOL_TRACE_HOOK,
+    "tool_trace_node_family.cjs",
+    "tool_trace_node_esm.mjs",
+)
 
 
 def _hook_auth_token_path(world_dir: Path) -> Path:
@@ -4753,8 +4757,8 @@ def spawn_source_process(
             )
         if node_tool_trace_due:
             # The Node in-process tool-call capture preload, named in NODE_OPTIONS below,
-            # plus its companion ESM loader module registered by file:// URL.
-            for hook_name in (_NODE_TOOL_TRACE_HOOK, _NODE_TOOL_TRACE_ESM_HOOK):
+            # and the modules it loads from its own folder.
+            for hook_name in _NODE_TOOL_TRACE_FILES:
                 user_files.place_file(
                     world_dir / hook_name,
                     Path(__file__).with_name(hook_name).read_bytes(),

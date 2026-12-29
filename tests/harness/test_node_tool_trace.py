@@ -460,7 +460,7 @@ def test_python_mark_bootstrap_propagates_token_to_real_node_only(tmp_path: Path
         "simulation_mark_bootstrap.py",
         "simulation_worker_events.py",
         "simulation_measure.py",
-        "tool_trace_node.cjs",
+        *pr._NODE_TOOL_TRACE_FILES,
     ):
         (world_dir / name).write_bytes((harness_dir / name).read_bytes())
 
@@ -573,13 +573,11 @@ def test_process_runtime_stages_node_tool_trace_hook_and_node_options(
     )
 
     hook_file = world_dir / "tool_trace_node.cjs"
-    esm_hook_file = world_dir / "tool_trace_node_esm.mjs"
-    assert hook_file.is_file()
-    assert stat.S_IMODE(hook_file.stat().st_mode) == 0o444
-    assert hook_file.read_bytes() == _HOOK.read_bytes()
-    assert esm_hook_file.is_file()
-    assert stat.S_IMODE(esm_hook_file.stat().st_mode) == 0o444
-    assert esm_hook_file.read_bytes() == Path(pr.__file__).with_name("tool_trace_node_esm.mjs").read_bytes()
+    for name in ("tool_trace_node.cjs", "tool_trace_node_family.cjs", "tool_trace_node_esm.mjs"):
+        placed = world_dir / name
+        assert placed.is_file()
+        assert stat.S_IMODE(placed.stat().st_mode) == 0o444
+        assert placed.read_bytes() == _HOOK.with_name(name).read_bytes()
     assert not (world_dir / "sitecustomize.py").exists()
     env = captured["env"]
     assert f'--require="{hook_file.resolve()}"' in env.get("NODE_OPTIONS", "")
@@ -913,3 +911,53 @@ def test_output_tail_compacts_large_inline_base64_data_urls() -> None:
     assert "Cannot find package 'tsx'" in tail
     assert huge_b64 not in tail
     assert "data:text/javascript;base64,<omitted 2800 base64 chars>:32:26)" in tail
+
+
+@pytest.mark.parametrize("esm", [False, True])
+def test_one_family_table_decides_capture_for_require_and_import(
+    tmp_path: Path, esm: bool
+) -> None:
+    """A package added to the shared family table is captured however the agent loads it."""
+    _write_mock_node_packages(tmp_path, esm=esm)
+    core = tmp_path / "node_modules" / "@langchain" / "core"
+    shutil.copytree(core, tmp_path / "node_modules" / "acme-tools")
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    for name in pr._NODE_TOOL_TRACE_FILES:
+        shutil.copyfile(_HOOK.with_name(name), hooks / name)
+    family = hooks / "tool_trace_node_family.cjs"
+    family.write_text(
+        family.read_text(encoding="utf-8")
+        + "const known = exports.familyForSpecifier;\n"
+        "exports.familyForSpecifier = (spec) => (spec === 'acme-tools/tools' ? 'langchain' : known(spec));\n",
+        encoding="utf-8",
+    )
+    trace_path = tmp_path / "world" / "agent-tool-calls.jsonl"
+    trace_path.parent.mkdir()
+    call_file = tmp_path / "simulation_call_execution_id"
+    call_file.write_text("call-exec-family\n", encoding="utf-8")
+    token = secrets.token_hex(32)
+    script = tmp_path / ("agent.mjs" if esm else "agent.cjs")
+    load = (
+        "import { tool } from 'acme-tools/tools';\n"
+        if esm
+        else "const { tool } = require('acme-tools/tools');\n"
+    )
+    script.write_text(
+        load + "const t = tool(async (a) => ({ found: a.q }), { name: 'acme_search' });\n"
+        "t.invoke({ q: 'docs' }).catch(() => process.exit(1));\n",
+        encoding="utf-8",
+    )
+
+    _run_node(
+        script,
+        cwd=tmp_path,
+        trace_path=trace_path,
+        hook_token=token,
+        call_file=call_file,
+        extra_env={"NODE_OPTIONS": f'--require="{hooks / _HOOK.name}"'},
+    )
+
+    runtime = _make_fake_runtime(trace_path, token, call_execution_id="call-exec-family")
+    calls, _ = call_runner._read_file_tool_calls(runtime, strict=True)
+    assert [(call.name, call.arguments) for call in calls] == [("acme_search", {"q": "docs"})]
