@@ -2572,6 +2572,18 @@ def early_readiness_refusal(
     )
     if decision.action is not RepairAction.REJECT:
         return None
+    if refusal_of(exc) is not None and kit_adapt.applicable(
+        kit_adapt.AdaptContext(
+            job=job,
+            source=source,
+            authoring=authoring,
+            exc=exc,
+            diagnostics=tuple(diagnostics),
+            validate=validate_once,
+            headroom=lambda: None,
+        )
+    ):
+        return None
     if exc.failure is not None:
         return exc.failure
     refusal = refusal_of(exc)

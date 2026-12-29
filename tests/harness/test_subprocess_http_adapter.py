@@ -190,8 +190,64 @@ def test_stdin_text_mode_pipes_raw_utterance(tmp_path: Path, monkeypatch) -> Non
         status, body = _post_invoke(server, "raw plain text input")
         assert status == 200
         payload = json.loads(body["content"])
-        assert payload["stdin"] == "raw plain text input"
+        assert payload["stdin"] == "raw plain text input\n"
         assert payload["env_msg"] == "raw plain text input"
+
+        status2, body2 = _post_invoke(server, "already terminated\n")
+        assert status2 == 200
+        payload2 = json.loads(body2["content"])
+        assert payload2["stdin"] == "already terminated\n"
+        assert payload2["env_msg"] == "already terminated\n"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_stdin_text_mode_drives_node_readline_promises_cli(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import shutil
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node binary not available")
+    cli_script = tmp_path / "readline_cli.mjs"
+    cli_script.write_text(
+        "import readline from 'node:readline/promises';\n"
+        "const rl = readline.createInterface({ input: process.stdin, output: process.stdout });\n"
+        "async function promptUser(query) {\n"
+        "  try {\n"
+        "    return await rl.question(query);\n"
+        "  } catch (error) {\n"
+        "    if (error?.code === 'ERR_USE_AFTER_CLOSE') return null;\n"
+        "    throw error;\n"
+        "  }\n"
+        "}\n"
+        "async function main() {\n"
+        "  try {\n"
+        "    while (true) {\n"
+        "      const msg = await promptUser('Enter your message: ');\n"
+        "      if (msg === null) break;\n"
+        "      await new Promise((r) => setTimeout(r, 10));\n"
+        "      console.log('Agent: answered ' + msg);\n"
+        "    }\n"
+        "  } finally {\n"
+        "    rl.close();\n"
+        "  }\n"
+        "}\n"
+        "main();\n",
+        encoding="utf-8",
+    )
+    server, thread = _start_adapter(
+        monkeypatch,
+        command=[node, str(cli_script)],
+        input_spec={"mode": "stdin_text"},
+    )
+    try:
+        status, body = _post_invoke(server, "what is the status of order 1042?")
+        assert status == 200
+        assert "Agent: answered what is the status of order 1042?" in body["content"]
     finally:
         server.shutdown()
         server.server_close()
@@ -393,3 +449,26 @@ def test_a_banner_printed_twice_and_nothing_else_fails_the_turn(
 
     assert (status, body["content"]) == (500, "")
     assert "only an OpenTelemetry tracing startup banner" in body["error"]
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "Yes",
+        "OK",
+        "42",
+        "Done.",
+        "Your email address:",
+        "Next ›",
+        "Question:",
+        "Agent:",
+        "$",
+    ],
+)
+def test_subprocess_adapter_returns_clarifying_questions_and_short_replies(
+    tmp_path: Path, monkeypatch, stdout: str
+) -> None:
+    status, body = _reply_to_stdout(tmp_path, monkeypatch, stdout)
+
+    assert status == 200
+    assert body["content"] == stdout.strip()

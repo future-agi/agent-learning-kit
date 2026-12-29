@@ -624,6 +624,7 @@ def reason_of(exc: BaseException) -> FailureReason | None:
 # Reasons that are a verdict on the submitted source, which no repair of a generated plan changes.
 SOURCE_REFUSALS: frozenset[ReasonCode] = frozenset(
     {
+        ReasonCode.SOURCE_SCHEMA_UNSUPPORTED,
         ReasonCode.JS_MANIFEST_INVALID,
     }
 )
