@@ -2021,6 +2021,130 @@ def test_pydantic_ai_non_overriding_and_delegating_subclasses_keep_framework_wra
         assert turn2["content"] == "turn=2:follow up"
 
 
+@pytest.mark.parametrize(
+    ("entrypoint", "expected_t1", "expected_t2"),
+    [
+        ("pyd_bind_sub:kwargs_super", "deps=default:turn=1:hello", "deps=default:turn=2:next"),
+        ("pyd_bind_sub:kwargs_super.run", "deps=default:turn=1:hello", "deps=default:turn=2:next"),
+        ("pyd_bind_sub:varargs_super", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:varargs_super.run", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:sync_def_coro", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:sync_def_coro.run", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:wrapped_coro", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:wrapped_coro.run", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:sync_super_agent.run_sync", "sync:turn=1:hello", "sync:turn=2:next"),
+        ("pyd_bind_sub:plain_question", "plain:hello", "plain:next"),
+        ("pyd_bind_sub:plain_question.run", "plain:hello", "plain:next"),
+        ("pyd_bind_sub:str_kwargs", "str-hist=0:hello", "str-hist=2:next"),
+        ("pyd_bind_sub:str_kwargs.run", "str-hist=0:hello", "str-hist=2:next"),
+    ],
+)
+def test_pydantic_ai_bind_check_preserves_history_across_subclass_override_shapes(
+    tmp_path, monkeypatch, entrypoint, expected_t1, expected_t2
+):
+    _write_stand_in_pydantic_ai(tmp_path)
+    (tmp_path / "pyd_bind_sub.py").write_text(
+        "import asyncio\n"
+        "import functools\n"
+        "from dataclasses import dataclass\n"
+        "from pydantic_ai import Agent\n"
+        "\n"
+        "@dataclass\n"
+        "class DefaultDeps:\n"
+        "    tag: str = 'default'\n"
+        "\n"
+        "class KwargsSuperAgent(Agent):\n"
+        "    def __init__(self):\n"
+        "        super().__init__(\n"
+        "            deps_type=DefaultDeps,\n"
+        "            output_factory=lambda prompt, hist, deps: (\n"
+        "                f'deps={deps.tag if deps else None}:turn={sum(1 for m in hist for p in m.parts if hasattr(p, \"content\") and type(p).__name__ == \"UserPromptPart\") + 1}:{prompt}'\n"
+        "            ),\n"
+        "        )\n"
+        "    async def run(self, user_prompt, **kwargs):\n"
+        "        return await super().run(user_prompt, **kwargs)\n"
+        "\n"
+        "class VarargsSuperAgent(Agent):\n"
+        "    async def run(self, *args, **kwargs):\n"
+        "        return await super().run(*args, **kwargs)\n"
+        "\n"
+        "class SyncDefReturningCoroAgent(Agent):\n"
+        "    def run(self, user_prompt, **kwargs):\n"
+        "        return super().run(user_prompt, **kwargs)\n"
+        "\n"
+        "def _keep_wraps(fn):\n"
+        "    @functools.wraps(fn)\n"
+        "    def wrapper(self, user_prompt, **kwargs):\n"
+        "        return fn(self, user_prompt, **kwargs)\n"
+        "    return wrapper\n"
+        "\n"
+        "class WrappedCoroAgent(Agent):\n"
+        "    @_keep_wraps\n"
+        "    def run(self, user_prompt, **kwargs):\n"
+        "        return super().run(user_prompt, **kwargs)\n"
+        "\n"
+        "class SyncBaseAgent(Agent):\n"
+        "    def run_sync(self, user_prompt, **kwargs):\n"
+        "        res = asyncio.run(self.run(user_prompt, **kwargs))\n"
+        "        res.output = f'sync:{res.output}'\n"
+        "        return res\n"
+        "\n"
+        "class SyncSuperOverrideAgent(SyncBaseAgent):\n"
+        "    def run_sync(self, user_prompt, **kw):\n"
+        "        return super().run_sync(user_prompt, **kw)\n"
+        "\n"
+        "class PlainQuestionAgent(Agent):\n"
+        "    def run(self, question):\n"
+        "        return f'plain:{question}'\n"
+        "\n"
+        "class StrWithKwargsAgent(Agent):\n"
+        "    def run(self, question, **kwargs):\n"
+        "        hist = kwargs.get('message_history') or []\n"
+        "        return f'str-hist={len(hist)}:{question}'\n"
+        "\n"
+        "kwargs_super = KwargsSuperAgent()\n"
+        "varargs_super = VarargsSuperAgent()\n"
+        "sync_def_coro = SyncDefReturningCoroAgent()\n"
+        "wrapped_coro = WrappedCoroAgent()\n"
+        "sync_super_agent = SyncSuperOverrideAgent()\n"
+        "plain_question = PlainQuestionAgent()\n"
+        "str_kwargs = StrWithKwargsAgent()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_modules("pydantic_ai", "pyd_bind_sub"):
+        module = _load_fresh_adapter_module(
+            monkeypatch,
+            entrypoint,
+            module_name=f"cb_pai_bind_{entrypoint.replace(':', '_').replace('.', '_')}",
+        )
+        cb = module._load_callback()
+        turn1 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert turn1["content"] == expected_t1
+        turn2 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": turn1["content"]},
+                    {"role": "user", "content": "next"},
+                ],
+                "new_message": {"role": "user", "content": "next"},
+            },
+        )
+        assert turn2["content"] == expected_t2
+
+
 # --- A record that names its speaker is read by the shared rule, whatever its kind. ---
 
 

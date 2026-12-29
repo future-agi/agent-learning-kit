@@ -664,49 +664,27 @@ def _is_pydantic_ai_framework_method(obj: Any, method_name: str) -> bool:
     return False
 
 
-def _is_framework_pydantic_ai_run(agent: Any) -> bool:
-    """Whether ``agent.run`` is Pydantic AI's own run method or a compatible async override."""
-    if _is_pydantic_ai_framework_method(agent, "run"):
-        return True
-    run_fn = getattr(agent, "run", None)
-    if not callable(run_fn) or not inspect.iscoroutinefunction(run_fn):
+def _pydantic_ai_method_accepts_history(method: Any) -> bool:
+    """Whether ``method`` accepts a positional prompt and keyword ``message_history``."""
+    if not callable(method):
         return False
     try:
-        params = list(inspect.signature(run_fn).parameters.values())
+        inspect.signature(method).bind("x", message_history=[])
     except (TypeError, ValueError):
         return False
-    if "message_history" not in {p.name for p in params}:
-        return False
-    accepts_positional = any(
-        p.kind
-        in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.VAR_POSITIONAL,
-        )
-        for p in params
-    )
-    if not accepts_positional:
-        return False
-    first_positional_seen = False
-    for p in params:
-        if p.kind in (
-            inspect.Parameter.VAR_POSITIONAL,
-            inspect.Parameter.VAR_KEYWORD,
-        ):
-            continue
-        if not first_positional_seen and p.kind in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        ):
-            first_positional_seen = True
-            continue
-        if p.default is inspect.Parameter.empty and p.name != "message_history":
-            return False
     return True
 
 
-def _pydantic_ai_history(agent: Any, said: list[dict[str, str]]) -> dict[str, Any]:
+def _is_framework_pydantic_ai_run(agent: Any, method_name: str = "run") -> bool:
+    """Whether ``agent.<method_name>`` is Pydantic AI's own method or binds ``("x", message_history=[])``."""
+    if _is_pydantic_ai_framework_method(agent, method_name):
+        return True
+    return _pydantic_ai_method_accepts_history(getattr(agent, method_name, None))
+
+
+def _pydantic_ai_history(
+    agent: Any, said: list[dict[str, str]], target: Any = None
+) -> dict[str, Any]:
     """The run arguments that continue what was said.
 
     Pydantic AI leaves the agent's ``system_prompt`` out of a run that is given a history, so it
@@ -724,7 +702,12 @@ def _pydantic_ai_history(agent: Any, said: list[dict[str, str]]) -> dict[str, An
         else messages.ModelResponse(parts=[messages.TextPart(content=turn["content"])])
         for turn in said
     ]
-    if "capabilities" in inspect.signature(agent.run).parameters:
+    run_method = agent.run if target is None else target
+    try:
+        has_capabilities = "capabilities" in inspect.signature(run_method).parameters
+    except (TypeError, ValueError):
+        has_capabilities = False
+    if has_capabilities:
         try:
             reinject = importlib.import_module(
                 "pydantic_ai.capabilities"
@@ -747,10 +730,11 @@ def _pydantic_ai_history(agent: Any, said: list[dict[str, str]]) -> dict[str, An
     return {"message_history": history}
 
 
-def _wrap_pydantic_ai_agent(agent: Any) -> Any:
+def _wrap_pydantic_ai_agent(agent: Any, method_name: str = "run") -> Any:
     """Serve a Pydantic AI ``Agent``: each turn runs it on the conversation so far."""
+    target = getattr(agent, method_name)
     try:
-        run_params = inspect.signature(agent.run).parameters
+        run_params = inspect.signature(target).parameters
     except (TypeError, ValueError):
         run_params = {}
     accepts_conversation_id = "conversation_id" in run_params
@@ -759,11 +743,13 @@ def _wrap_pydantic_ai_agent(agent: Any) -> Any:
     )
     threads = _ThreadStates()
 
-    async def _run_pydantic_ai_agent(payload: dict[str, Any]) -> dict[str, Any]:
+    def _prepare(
+        payload: dict[str, Any],
+    ) -> tuple[str, list[dict[str, str]], str, dict[str, Any], Any]:
         utterance, said, thread_id = _split_turn(payload)
         state = threads.after(thread_id, said)
         if state is None:
-            kwargs = _pydantic_ai_history(agent, said)
+            kwargs = _pydantic_ai_history(agent, said, target=target)
             deps = _default_schema_instance(getattr(agent, "deps_type", None))
         else:
             kwargs = {"message_history": list(state[0])}
@@ -772,13 +758,43 @@ def _wrap_pydantic_ai_agent(agent: Any) -> Any:
             kwargs["deps"] = deps
         if thread_id and accepts_conversation_id:
             kwargs["conversation_id"] = thread_id
-        result = await agent.run(utterance, **kwargs)
+        return utterance, said, thread_id, kwargs, deps
+
+    def _finish(
+        result: Any,
+        utterance: str,
+        said: list[dict[str, str]],
+        thread_id: str,
+        deps: Any,
+    ) -> dict[str, Any]:
         body = _json_body(result)
         all_messages = getattr(result, "all_messages", None)
         if callable(all_messages):
             state = (list(all_messages()), deps)
             threads.save(thread_id, said, utterance, body["content"], state)
         return body
+
+    if method_name == "run_sync" and not inspect.iscoroutinefunction(target):
+
+        def _run_pydantic_ai_sync(payload: dict[str, Any]) -> Any:
+            utterance, said, thread_id, kwargs, deps = _prepare(payload)
+            result = target(utterance, **kwargs)
+            if inspect.isawaitable(result):
+
+                async def _await_result() -> dict[str, Any]:
+                    return _finish(await result, utterance, said, thread_id, deps)
+
+                return _await_result()
+            return _finish(result, utterance, said, thread_id, deps)
+
+        return _run_pydantic_ai_sync
+
+    async def _run_pydantic_ai_agent(payload: dict[str, Any]) -> dict[str, Any]:
+        utterance, said, thread_id, kwargs, deps = _prepare(payload)
+        result = target(utterance, **kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        return _finish(result, utterance, said, thread_id, deps)
 
     return _run_pydantic_ai_agent
 
@@ -835,19 +851,21 @@ def _adapt_entrypoint(obj: Any) -> Any:
         owner = getattr(obj, "__self__", None)
         method_name = getattr(obj, "__name__", None)
         if method_name == "run" and _is_pydantic_ai_agent(owner):
-            if _is_framework_pydantic_ai_run(owner):
-                return _wrap_pydantic_ai_agent(owner)
+            if _is_framework_pydantic_ai_run(owner, "run"):
+                return _wrap_pydantic_ai_agent(owner, method_name="run")
             return obj
         if method_name == "run_sync" and _is_pydantic_ai_agent(owner):
             if _is_pydantic_ai_framework_method(
                 owner, "run_sync"
-            ) and _is_framework_pydantic_ai_run(owner):
-                return _wrap_pydantic_ai_agent(owner)
+            ) and _is_framework_pydantic_ai_run(owner, "run"):
+                return _wrap_pydantic_ai_agent(owner, method_name="run")
+            if _pydantic_ai_method_accepts_history(obj):
+                return _wrap_pydantic_ai_agent(owner, method_name="run_sync")
             return obj
         return obj
     if _is_pydantic_ai_agent(obj):
-        if _is_framework_pydantic_ai_run(obj):
-            return _wrap_pydantic_ai_agent(obj)
+        if _is_framework_pydantic_ai_run(obj, "run"):
+            return _wrap_pydantic_ai_agent(obj, method_name="run")
         run_method = getattr(obj, "run", None)
         if callable(run_method):
             return run_method
