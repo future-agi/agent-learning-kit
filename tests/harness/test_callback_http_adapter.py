@@ -953,6 +953,113 @@ def test_introspection_matches_user_prompt_without_breaking_payload_or_required_
     ) == ("Check order", None)
 
 
+def test_can_fill_with_introspection_matches_call_with_introspection_parity(
+    adapter_module,
+):
+    class AgentInput:
+        pass
+
+    class UninspectableCallable:
+        __signature__ = None
+
+        def __call__(self, value):
+            return value
+
+    def no_args():
+        return "ok"
+
+    def one_pos(a):
+        return a
+
+    def two_req_pos(a, b):
+        return (a, b)
+
+    def one_req_one_opt(a, b=1):
+        return (a, b)
+
+    def var_pos(*args):
+        return args
+
+    def var_kw(**kwargs):
+        return kwargs
+
+    def opt_and_var_kw(a=1, **kwargs):
+        return (a, kwargs)
+
+    def kw_only_req(*, req):
+        return req
+
+    def kw_only_opt(*, opt=1):
+        return opt
+
+    def kw_only_req_and_var_kw(*, req, **kwargs):
+        return (req, kwargs)
+
+    def prompt_and_extra_req(prompt, extra_req):
+        return (prompt, extra_req)
+
+    def prompt_and_opt(prompt, opt=1):
+        return (prompt, opt)
+
+    def posonly_req_then_prompt(a, /, prompt):
+        return (a, prompt)
+
+    def posonly_prompt(prompt, /):
+        return prompt
+
+    def opt_user_prompt_and_history(user_prompt=None, history=None):
+        return (user_prompt, history)
+
+    def req_request_and_opt_user_prompt(request, user_prompt=None):
+        return (request, user_prompt)
+
+    def agent_input_only(inp: AgentInput):
+        return inp
+
+    def agent_input_and_extra_req(inp: AgentInput, extra_req):
+        return (inp, extra_req)
+
+    def kwonly_agent_input(*, agent_input):
+        return agent_input
+
+    payload = {
+        "thread_id": "t-parity",
+        "messages": [{"role": "user", "content": "Check order"}],
+        "new_message": {"role": "user", "content": "Check order"},
+    }
+    cases = [
+        ("no_args", no_args, True),
+        ("one_pos", one_pos, True),
+        ("two_req_pos", two_req_pos, False),
+        ("one_req_one_opt", one_req_one_opt, True),
+        ("var_pos", var_pos, True),
+        ("var_kw", var_kw, True),
+        ("opt_and_var_kw", opt_and_var_kw, True),
+        ("kw_only_req", kw_only_req, False),
+        ("kw_only_opt", kw_only_opt, True),
+        ("kw_only_req_and_var_kw", kw_only_req_and_var_kw, False),
+        ("prompt_and_extra_req", prompt_and_extra_req, False),
+        ("prompt_and_opt", prompt_and_opt, True),
+        ("posonly_req_then_prompt", posonly_req_then_prompt, False),
+        ("posonly_prompt", posonly_prompt, True),
+        ("opt_user_prompt_and_history", opt_user_prompt_and_history, True),
+        ("req_request_and_opt_user_prompt", req_request_and_opt_user_prompt, True),
+        ("agent_input_only", agent_input_only, True),
+        ("agent_input_and_extra_req", agent_input_and_extra_req, False),
+        ("kwonly_agent_input", kwonly_agent_input, False),
+        ("builtin_str", str, True),
+        ("uninspectable", UninspectableCallable(), True),
+    ]
+    for label, fn, expected in cases:
+        can_fill = adapter_module._can_fill_with_introspection(fn)
+        assert can_fill is expected, label
+        if can_fill:
+            adapter_module._call_with_introspection(fn, payload)
+        else:
+            with pytest.raises(TypeError):
+                adapter_module._call_with_introspection(fn, payload)
+
+
 def test_json_body_reads_final_output_and_structured_result_outputs(adapter_module):
     from dataclasses import dataclass
 

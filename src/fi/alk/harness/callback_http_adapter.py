@@ -160,15 +160,19 @@ async def _await_hayhooks_result(result: Any) -> Any:
     return result
 
 
+def _hayhooks_method_name(method: Any, method_name: str | None = None) -> str:
+    """Resolve the Hayhooks run-method name, preferring an explicit lookup name."""
+    if method_name in _HAYHOOKS_RUN_METHODS:
+        return method_name
+    raw = getattr(method, "__name__", None)
+    return raw if isinstance(raw, str) else ""
+
+
 def _call_hayhooks_method(
     method: Any, payload: dict[str, Any], method_name: str | None = None
 ) -> Any:
     """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
-    name = (
-        method_name
-        if method_name in _HAYHOOKS_RUN_METHODS
-        else getattr(method, "__name__", "")
-    )
+    name = _hayhooks_method_name(method, method_name)
     try:
         params = inspect.signature(method).parameters
     except (TypeError, ValueError):
@@ -186,11 +190,7 @@ def _call_hayhooks_method(
 
 def _can_fill_hayhooks_method(method: Any, method_name: str | None = None) -> bool:
     """Whether the adapter can satisfy every required parameter of a candidate wrapper method."""
-    name = (
-        method_name
-        if method_name in _HAYHOOKS_RUN_METHODS
-        else getattr(method, "__name__", None)
-    )
+    name = _hayhooks_method_name(method, method_name)
     try:
         params = inspect.signature(method).parameters
     except (TypeError, ValueError):
@@ -209,11 +209,7 @@ def _can_fill_hayhooks_method(method: Any, method_name: str | None = None) -> bo
 
 def _adapt_hayhooks_method(method: Any, method_name: str | None = None) -> Any:
     """A bound Hayhooks run method as a one-payload callable; anything else unchanged."""
-    name = (
-        method_name
-        if method_name in _HAYHOOKS_RUN_METHODS
-        else getattr(method, "__name__", None)
-    )
+    name = _hayhooks_method_name(method, method_name)
     if (
         name not in _HAYHOOKS_RUN_METHODS
         or _hayhooks_base(type(getattr(method, "__self__", None))) is None
@@ -1496,73 +1492,28 @@ def _match_introspection_params(
     return bound, matched
 
 
-def _can_fill_with_introspection(callback: Any) -> bool:
-    """Whether ``_call_with_introspection`` can satisfy every required parameter of ``callback``."""
-    try:
-        params = list(inspect.signature(callback).parameters.values())
-    except (TypeError, ValueError):
-        return True
-    if not params:
-        return True
-    if _wants_agent_input(callback, params):
-        positional = [
-            p
-            for p in params
-            if p.kind
-            in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.VAR_POSITIONAL,
-            )
-        ]
-        required = [p for p in params if _is_required_param(p)]
-        return bool(positional) and (
-            not required or (len(required) == 1 and required[0] is positional[0])
-        )
-    bound, matched = _match_introspection_params(params)
-    if matched:
-        return all(p.name in bound for p in params if _is_required_param(p))
-    positional = [
-        p
-        for p in params
-        if p.kind
-        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    required_positional = [
-        p for p in positional if p.default is inspect.Parameter.empty
-    ]
-    required_kw_only = [
-        p
-        for p in params
-        if p.kind is inspect.Parameter.KEYWORD_ONLY
-        and p.default is inspect.Parameter.empty
-    ]
-    if required_kw_only:
-        return False
-    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
-    has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
-    if not required_positional and has_var_kw:
-        return True
-    if positional or has_var_pos:
-        return len(required_positional) <= 1
-    return not required_positional
+_PROBE_PAYLOAD: dict[str, Any] = {
+    "thread_id": "",
+    "messages": [{"role": "user", "content": ""}],
+    "new_message": {"role": "user", "content": ""},
+}
 
 
-def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
+def _plan_introspection_call(
+    sig: inspect.Signature,
+    callback: Any,
+    payload: dict[str, Any],
+    *,
+    probe: bool = False,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Build ``(pos_args, kw_args)`` for calling ``callback`` with ``payload``."""
     utterance, messages, thread_id = _utterance_and_messages(payload)
-    try:
-        sig = inspect.signature(callback)
-    except (TypeError, ValueError):
-        return callback(
-            _build_agent_input(payload) if AgentInput is not None else utterance
-        )
-
     params = list(sig.parameters.values())
     if not params:
-        return callback()
+        return [], {}
 
     if _wants_agent_input(callback, params):
-        return callback(_build_agent_input(payload))
+        return [None if probe else _build_agent_input(payload)], {}
 
     has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
     has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
@@ -1585,7 +1536,7 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
                     pos_args.append(bound_kwargs[p.name])
                 else:
                     kw_args[p.name] = bound_kwargs[p.name]
-        return callback(*pos_args, **kw_args)
+        return pos_args, kw_args
 
     positional = [
         p
@@ -1597,18 +1548,46 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
         p for p in positional if p.default is inspect.Parameter.empty
     ]
     if not required_positional and has_var_kw:
-        return callback(
-            prompt=utterance,
-            message=utterance,
-            query=utterance,
-            task=utterance,
-            input=utterance,
-            messages=messages,
-            thread_id=thread_id,
-        )
+        return [], {
+            "prompt": utterance,
+            "message": utterance,
+            "query": utterance,
+            "task": utterance,
+            "input": utterance,
+            "messages": messages,
+            "thread_id": thread_id,
+        }
     if positional or has_var_pos:
-        return callback(utterance)
-    return callback()
+        return [utterance], {}
+    return [], {}
+
+
+def _can_fill_with_introspection(callback: Any) -> bool:
+    """Whether ``_call_with_introspection`` can bind every required parameter of ``callback``."""
+    try:
+        sig = inspect.signature(callback)
+    except (TypeError, ValueError):
+        return True
+    pos_args, kw_args = _plan_introspection_call(
+        sig, callback, _PROBE_PAYLOAD, probe=True
+    )
+    try:
+        sig.bind(*pos_args, **kw_args)
+    except TypeError:
+        return False
+    return True
+
+
+def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
+    try:
+        sig = inspect.signature(callback)
+    except (TypeError, ValueError):
+        utterance, _, _ = _utterance_and_messages(payload)
+        return callback(
+            _build_agent_input(payload) if AgentInput is not None else utterance
+        )
+    pos_args, kw_args = _plan_introspection_call(sig, callback, payload)
+    return callback(*pos_args, **kw_args)
 
 
 async def _drain_async_gen(gen: Any) -> Any:
