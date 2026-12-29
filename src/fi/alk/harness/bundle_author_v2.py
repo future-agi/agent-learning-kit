@@ -184,6 +184,7 @@ from .failure_reasons import (
     ReasonCode,
     normalize_unsupported_language,
     portable_candidates,
+    refusal_of,
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
 from .source_schema import live
@@ -2523,55 +2524,260 @@ _NODE_PIN_RE = re.compile(
 )
 _BUN_PIN_RE = re.compile(r"^bun@[0-9]+\.[0-9]+\.[0-9]+$")
 _BUN_LOCK_FILES = ("bun.lock", "bun.lockb")
-_SOURCE_MANIFEST_CODES = (
-    "runtime_bun_package_manager_missing",
-    "runtime_bun_package_manager_unpinned",
-    "runtime_bun_lock_required",
-    "runtime_node_lock_required",
-    "runtime_node_package_manager_unpinned",
-    "runtime_node_package_manager_mismatch",
+_JS_MANIFEST_REFUSAL_CODES = frozenset(
+    {
+        "runtime_bun_package_manager_missing",
+        "runtime_bun_package_manager_unpinned",
+        "runtime_bun_lock_required",
+        "runtime_node_lock_required",
+        "runtime_node_package_manager_unpinned",
+        "runtime_node_package_manager_mismatch",
+    }
 )
 
 
-def _find_bun_package_manager(source: Path, member: Path) -> tuple[Path, Any] | None:
-    """Walk from ``member`` up to ``source`` for the first ``package.json`` declaring ``packageManager``."""
+@dataclass(frozen=True)
+class _NodePackageManifest:
+    ws_root: Path
+    ws_manifest_path: Path
+    member_manifest_path: Path
+    ws_manifest: dict[str, Any]
+    member_manifest: dict[str, Any]
+    ws_pnpm_doc: dict[str, Any] | None
+    is_workspace: bool
+    pinned: bool
+    pinned_manager: str
+    lock_name: str | None
+    lock_manager: str
+    lock_path: Path | None
+    yarn_berry: bool
+
+
+@dataclass(frozen=True)
+class _BunPackageManifest:
+    package_root: Path
+    version: str
+    locks: tuple[Path, ...]
+
+
+def _error_code(exc: BaseException) -> str:
+    return str(exc).partition(":")[0].strip()
+
+
+def _nearest_package_dir(source: Path, member: Path) -> Path | None:
+    """Walk from ``member`` up to ``source`` for the nearest directory holding ``package.json``."""
     cur = member
     while cur.is_relative_to(source):
-        pkg_path = cur / "package.json"
-        if pkg_path.is_file() and not pkg_path.is_symlink():
-            try:
-                manifest = json.loads(pkg_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError, UnicodeError):
-                return None
-            if isinstance(manifest, dict) and "packageManager" in manifest:
-                return cur, manifest.get("packageManager")
+        if (cur / "package.json").is_file():
+            return cur
         if cur == source:
             break
         cur = cur.parent
     return None
 
 
-def _has_valid_pinned_bun(source: Path, member: Path) -> bool:
-    """Whether ``member..source`` satisfies the native Bun lane's exact packageManager and lockfile rules."""
-    found = _find_bun_package_manager(source, member)
-    if found is None:
-        return False
-    package_root, raw_manager = found
-    if not isinstance(raw_manager, str) or not _BUN_PIN_RE.fullmatch(raw_manager):
-        return False
-    locks = [name for name in _BUN_LOCK_FILES if (package_root / name).is_file()]
-    return len(locks) == 1
+def _validate_js_manifest_lane(
+    source: Path,
+    member: Path,
+    lane: str,
+    *,
+    expected_bun_version: str = "",
+) -> _NodePackageManifest | _BunPackageManifest:
+    """Validate packageManager and lockfile rules for one native JS lane (``"node"`` or ``"bun"``)."""
+    source, member = source.resolve(), member.resolve()
+    if lane == "bun":
+        if not member.is_relative_to(source):
+            raise BundleAuthorError("runtime_bun_workdir_outside_source")
+        package_root = member
+        manifest: dict[str, Any] = {}
+        while True:
+            path = package_root / "package.json"
+            if path.is_file():
+                if path.is_symlink():
+                    raise BundleAuthorError("runtime_bun_manifest_unsafe")
+                try:
+                    manifest = json.loads(path.read_text())
+                except (ValueError, UnicodeError) as exc:
+                    raise BundleAuthorError("runtime_bun_manifest_invalid") from exc
+                if not isinstance(manifest, dict):
+                    raise BundleAuthorError("runtime_bun_manifest_invalid")
+                if "packageManager" in manifest:
+                    break
+            if package_root == source:
+                raise BundleAuthorError("runtime_bun_package_manager_missing")
+            package_root = package_root.parent
+        manager = manifest.get("packageManager")
+        if not isinstance(manager, str) or not _BUN_PIN_RE.fullmatch(manager):
+            raise BundleAuthorError("runtime_bun_package_manager_unpinned")
+        version = manager.removeprefix("bun@")
+        if expected_bun_version and expected_bun_version != version:
+            raise BundleAuthorError("runtime_bun_version_mismatch")
+        locks = tuple(
+            package_root / name
+            for name in _BUN_LOCK_FILES
+            if (package_root / name).is_file()
+        )
+        if len(locks) != 1:
+            raise BundleAuthorError(
+                "runtime_bun_lock_required: expected exactly one source lockfile"
+            )
+        for path in (package_root / "package.json", *locks):
+            if path.is_symlink() or not path.resolve().is_relative_to(source):
+                raise BundleAuthorError("runtime_bun_manifest_unsafe")
+        return _BunPackageManifest(
+            package_root=package_root,
+            version=version,
+            locks=locks,
+        )
+
+    if not member.is_relative_to(source):
+        raise BundleAuthorError("runtime_node_workdir_outside_source")
+    member_manifest_path = member / "package.json"
+    if not member_manifest_path.is_file():
+        raise BundleAuthorError(
+            "runtime_node_package_manager_missing: no package.json in the launch folder"
+        )
+    member_manifest = _node_manifest(member_manifest_path)
+
+    ws_root, ws_manifest, ws_pnpm_doc, is_workspace = _node_workspace_root(
+        source, member, member_manifest
+    )
+    ws_manifest_path = ws_root / "package.json"
+
+    # Validate packageManager format first when declared so non-Node pins (e.g. bun@1.3.14) still
+    # surface package_manager_unpinned before lockfile checks.
+    pinned = False
+    pinned_manager = ""
+    pinned_major = 0
+    if "packageManager" in ws_manifest:
+        raw_manager = ws_manifest.get("packageManager")
+        manager_str = raw_manager if isinstance(raw_manager, str) else ""
+        pin_match = _NODE_PIN_RE.fullmatch(manager_str)
+        if not pin_match:
+            raise BundleAuthorError("runtime_node_package_manager_unpinned")
+        pinned = True
+        pinned_manager, pinned_major = pin_match.group(1), int(pin_match.group(2))
+    if (
+        member != ws_root
+        and "packageManager" in member_manifest
+        and member_manifest.get("packageManager") != ws_manifest.get("packageManager")
+    ):
+        raise BundleAuthorError(
+            "runtime_node_package_manager_mismatch: member packageManager does not match workspace root"
+        )
+
+    node_locks = [name for name in _NODE_ALL_LOCKS if (ws_root / name).is_file()]
+    if len(node_locks) > 1 or (
+        len(node_locks) == 1 and node_locks[0] not in _NODE_SUPPORTED_LOCK_MANAGERS
+    ):
+        raise BundleAuthorError(
+            "runtime_node_lock_required: expected exactly one lockfile "
+            "(package-lock.json, pnpm-lock.yaml, or yarn.lock)"
+        )
+
+    pnpm_ws = ws_root / "pnpm-workspace.yaml"
+    lock_name: str | None = node_locks[0] if node_locks else None
+    if lock_name is not None:
+        lock_manager = _NODE_SUPPORTED_LOCK_MANAGERS[lock_name]
+        lock_path: Path | None = ws_root / lock_name
+    else:
+        if any((ws_root / name).is_symlink() for name in _NODE_ALL_LOCKS):
+            raise BundleAuthorError("runtime_node_manifest_unsafe")
+        if any((ws_root / name).exists() for name in _NODE_ALL_LOCKS):
+            raise BundleAuthorError(
+                "runtime_node_lock_required: expected exactly one lockfile "
+                "(package-lock.json, pnpm-lock.yaml, or yarn.lock)"
+            )
+        if pinned and pinned_manager != "npm":
+            raise BundleAuthorError(
+                f"runtime_node_lock_required: packageManager pins {pinned_manager}, "
+                "which requires a lockfile"
+            )
+        if pnpm_ws.exists() or pnpm_ws.is_symlink():
+            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+        lock_manager = "npm"
+        lock_path = None
+
+    yarn_berry = False
+    if pinned:
+        if pinned_manager != lock_manager:
+            raise BundleAuthorError(
+                f"runtime_node_lock_required: packageManager pins {pinned_manager}, "
+                f"which does not match {lock_name}"
+            )
+        yarn_berry = pinned_manager == "yarn" and pinned_major >= 2
+    elif lock_manager == "yarn" and lock_path is not None:
+        if lock_path.is_symlink() or not lock_path.resolve().is_relative_to(source):
+            raise BundleAuthorError("runtime_node_manifest_unsafe")
+        if _yarn_lock_is_berry(lock_path):
+            raise BundleAuthorError(
+                "runtime_node_package_manager_unpinned: Yarn 2+ lockfile requires an exact packageManager pin"
+            )
+        yarn_berry = False
+
+    return _NodePackageManifest(
+        ws_root=ws_root,
+        ws_manifest_path=ws_manifest_path,
+        member_manifest_path=member_manifest_path,
+        ws_manifest=ws_manifest,
+        member_manifest=member_manifest,
+        ws_pnpm_doc=ws_pnpm_doc,
+        is_workspace=is_workspace,
+        pinned=pinned,
+        pinned_manager=pinned_manager,
+        lock_name=lock_name,
+        lock_manager=lock_manager,
+        lock_path=lock_path,
+        yarn_berry=yarn_berry,
+    )
+
+
+def _check_js_manifest(
+    source: Path,
+    member: Path,
+    lane: str,
+    *,
+    expected_bun_version: str = "",
+) -> _NodePackageManifest | _BunPackageManifest:
+    """Validate packageManager and lockfile rules for ``lane``, shared by planner and preflight.
+
+    Attaches ``ReasonCode.JS_MANIFEST_INVALID`` (``RepairOwner.SOURCE``) only when the failure
+    is a packageManager/lockfile defect that neither the Bun nor the Node lane accepts.
+    """
+    source_root, member_root = source.resolve(), member.resolve()
+    try:
+        return _validate_js_manifest_lane(
+            source_root,
+            member_root,
+            lane,
+            expected_bun_version=expected_bun_version,
+        )
+    except BundleAuthorError as primary:
+        code = _error_code(primary)
+        if code not in _JS_MANIFEST_REFUSAL_CODES:
+            raise
+        pkg_dir = _nearest_package_dir(source_root, member_root)
+        if pkg_dir is None:
+            raise
+        other_lane = "node" if lane == "bun" else "bun"
+        other_member = pkg_dir if other_lane == "node" else member_root
+        try:
+            _validate_js_manifest_lane(source_root, other_member, other_lane)
+        except BundleAuthorError:
+            raise BundleAuthorError(
+                str(primary),
+                reason=FailureReason(
+                    code=ReasonCode.JS_MANIFEST_INVALID,
+                    owner=RepairOwner.SOURCE,
+                ),
+            ) from None
+        raise
 
 
 def native_js_lockfile_refusal(
     source: Path, contract: Any, *, subfolder: str = ""
 ) -> Any | None:
-    """Return a non-retryable agent failure when a native JS contract cannot be built due to source lockfiles.
-
-    Inspects only native Node/Bun contracts (never Python, Compose, or Dockerfile runtimes) and
-    refuses only source-owned lockfile/packageManager defects that no contract edit can fix, so
-    valid pinned Bun, locked/unlocked Node, and mis-detected repairable repos pass untouched.
-    """
+    """Return a non-retryable agent failure when a native JS contract fails both Node and Bun manifest rules."""
     from .job import FailureDomain, HarnessFailure, HarnessStage
 
     if not source.is_dir():
@@ -2591,10 +2797,10 @@ def native_js_lockfile_refusal(
 
     language = str(getattr(runtime, "language", "") or "").strip().lower()
     command = [str(part) for part in (getattr(runtime, "command", None) or ())]
-    is_bun = language == "bun" or (
-        not language and bool(command) and command[0] == "bun"
-    )
     is_node = _is_node(language, command)
+    is_bun = not is_node and (
+        language == "bun" or (not language and bool(command) and command[0] == "bun")
+    )
     if not (is_bun or is_node):
         return None
 
@@ -2609,9 +2815,9 @@ def native_js_lockfile_refusal(
 
     raw_workdir = str(getattr(runtime, "workdir", "") or "").strip()
     if raw_workdir and raw_workdir not in {".", "/"}:
-        member = (agent_root / raw_workdir).resolve()
-        if not member.is_relative_to(source_root) or not member.is_dir():
-            member = (source_root / raw_workdir).resolve()
+        member = (source_root / raw_workdir).resolve()
+        if not member.is_relative_to(agent_root) or not member.is_dir():
+            member = (agent_root / raw_workdir).resolve()
             if not member.is_relative_to(source_root) or not member.is_dir():
                 return None
     else:
@@ -2625,104 +2831,19 @@ def native_js_lockfile_refusal(
         ):
             return None
 
-    ws_root = member
-    member_pkg = member / "package.json"
-    if member_pkg.is_file():
-        try:
-            member_manifest = _node_manifest(member_pkg)
-            ws_root, _, _, _ = _node_workspace_root(
-                source_root, member, member_manifest
-            )
-        except BundleAuthorError:
+    lane = "node" if is_node else "bun"
+    try:
+        _check_js_manifest(source_root, member, lane)
+    except BundleAuthorError as exc:
+        if refusal_of(exc) is None:
             return None
-    elif is_bun:
-        cur = member
-        found_pkg_dir: Path | None = None
-        while cur.is_relative_to(source_root):
-            if (cur / "package.json").is_file():
-                found_pkg_dir = cur
-                break
-            if cur == source_root:
-                break
-            cur = cur.parent
-        if found_pkg_dir is None:
-            return None
-        ws_root = found_pkg_dir
-    else:
-        return None
-
-    bun_locks = [name for name in _BUN_LOCK_FILES if (ws_root / name).is_file()]
-    node_locks = [
-        name for name in _NODE_SUPPORTED_LOCK_MANAGERS if (ws_root / name).is_file()
-    ]
-    all_locks = [name for name in _NODE_ALL_LOCKS if (ws_root / name).is_file()]
-
-    # A valid pinned Bun repository (exact bun@x.y.z + one bun lockfile) is buildable on the
-    # native Bun lane (or repairable to it if the contract initially picked Node).
-    if _has_valid_pinned_bun(source_root, member):
-        return None
-
-    if bun_locks and not node_locks:
-        found_pm = _find_bun_package_manager(source_root, member)
-        if found_pm is None:
-            return HarnessFailure(
-                domain=FailureDomain.AGENT,
-                stage=HarnessStage.UNDERSTANDING_AGENT,
-                code="runtime_bun_package_manager_missing",
-                message=(
-                    "Repository uses a Bun lockfile ("
-                    + ", ".join(bun_locks)
-                    + ") without an exact packageManager pin in package.json "
-                    '(e.g. "packageManager": "bun@1.3.14") and has no Node lockfile '
-                    "(package-lock.json, pnpm-lock.yaml, or yarn.lock). Add an exact "
-                    "bun@x.y.z packageManager pin or commit a single Node lockfile."
-                ),
-                retryable=False,
-            )
-        _, raw_manager = found_pm
-        if not isinstance(raw_manager, str) or not _BUN_PIN_RE.fullmatch(raw_manager):
-            return HarnessFailure(
-                domain=FailureDomain.AGENT,
-                stage=HarnessStage.UNDERSTANDING_AGENT,
-                code="runtime_bun_package_manager_unpinned",
-                message=(
-                    f"Repository uses a Bun lockfile ({', '.join(bun_locks)}) with an "
-                    f"unpinned packageManager ({raw_manager!r}) and no Node lockfile. "
-                    "Pin packageManager to an exact bun@x.y.z version in package.json "
-                    "or commit a single Node lockfile."
-                ),
-                retryable=False,
-            )
-        if len(bun_locks) != 1:
-            return HarnessFailure(
-                domain=FailureDomain.AGENT,
-                stage=HarnessStage.UNDERSTANDING_AGENT,
-                code="runtime_bun_lock_required",
-                message=(
-                    "Repository has multiple Bun lockfiles ("
-                    + ", ".join(bun_locks)
-                    + "); keep exactly one of bun.lock or bun.lockb."
-                ),
-                retryable=False,
-            )
-
-    if len(all_locks) > 1 or (
-        len(all_locks) == 1 and all_locks[0] not in _NODE_SUPPORTED_LOCK_MANAGERS
-    ):
         return HarnessFailure(
             domain=FailureDomain.AGENT,
             stage=HarnessStage.UNDERSTANDING_AGENT,
-            code="runtime_node_lock_required",
-            message=(
-                "Repository has conflicting or unsupported JavaScript lockfiles ("
-                + ", ".join(all_locks)
-                + "); commit exactly one supported lockfile "
-                "(package-lock.json, pnpm-lock.yaml, or yarn.lock) or pin Bun with "
-                "exact packageManager bun@x.y.z and one bun.lock/bun.lockb."
-            ),
+            code=_error_code(exc),
+            message=str(exc),
             retryable=False,
         )
-
     return None
 
 
@@ -2744,95 +2865,6 @@ def refuse_saved_native_js_lockfile(
         return None
     write_failure_file(failure, folder)
     return failure.code
-
-
-def source_manifest_failure_code(
-    detail: str,
-    *,
-    source: Path | None = None,
-    authoring: Path | None = None,
-) -> str | None:
-    """Return the source-owned JS manifest error code when ``detail`` cannot be fixed by contract repair."""
-    text = detail.strip()
-    while True:
-        stripped = text
-        for prefix in ("RuntimeValidationError:", "BundleAuthorError:"):
-            if stripped.startswith(prefix):
-                stripped = stripped.removeprefix(prefix).strip()
-        if stripped == text:
-            break
-        text = stripped
-
-    matched_code: str | None = None
-    for code in _SOURCE_MANIFEST_CODES:
-        if text == code or text.startswith(f"{code}:"):
-            matched_code = code
-            break
-    if matched_code is None:
-        return None
-
-    # Switching a mistaken pnpm/yarn command to npm on an unlocked repo is repairable.
-    if matched_code == "runtime_node_lock_required" and text.startswith(
-        "runtime_node_lock_required: command uses "
-    ):
-        return None
-
-    if source is not None and source.is_dir():
-        source_root = source.resolve()
-        member = source_root
-        if authoring is not None and (authoring / "contract.json").is_file():
-            try:
-                raw_contract = json.loads(
-                    (authoring / "contract.json").read_text(encoding="utf-8")
-                )
-            except (OSError, ValueError):
-                raw_contract = None
-            if isinstance(raw_contract, dict):
-                raw_runtime = raw_contract.get("runtime")
-                raw_workdir = (
-                    str(raw_runtime.get("workdir") or "").strip()
-                    if isinstance(raw_runtime, dict)
-                    else ""
-                )
-                if raw_workdir and raw_workdir not in {".", "/"}:
-                    candidate = (source_root / raw_workdir).resolve()
-                    if candidate.is_relative_to(source_root) and candidate.is_dir():
-                        member = candidate
-
-        if matched_code in {
-            "runtime_bun_package_manager_missing",
-            "runtime_bun_package_manager_unpinned",
-            "runtime_bun_lock_required",
-        }:
-            # A Node/unlocked repo mis-detected as Bun has no bun.lock/bun.lockb (and no bun@ pin)
-            # and stays repairable by switching the contract to Node.
-            has_bun_lock = False
-            cur = member
-            while cur.is_relative_to(source_root):
-                if any((cur / name).is_file() for name in _BUN_LOCK_FILES):
-                    has_bun_lock = True
-                    break
-                if cur == source_root:
-                    break
-                cur = cur.parent
-            found_pm = _find_bun_package_manager(source_root, member)
-            has_bun_pm = bool(
-                found_pm is not None
-                and isinstance(found_pm[1], str)
-                and found_pm[1].startswith("bun@")
-            )
-            if not has_bun_lock and not has_bun_pm:
-                return None
-
-        if matched_code in {
-            "runtime_node_lock_required",
-            "runtime_node_package_manager_unpinned",
-        }:
-            # A valid pinned Bun repo mis-detected as Node stays repairable by switching to Bun.
-            if _has_valid_pinned_bun(source_root, member):
-                return None
-
-    return matched_code
 # The only Node options v1 runs, from Node 22.11 `node --help` (V8's for the three `joined` ones), by how
 # each takes its value: `flag` none, `value` the next argument or `=`, `joined` only `=`, `preload` a module
 # loaded before the entry script. A relative or absolute preload is a file in the package that sealing
@@ -4092,90 +4124,21 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     ):
         raise BundleAuthorError("runtime_node_python_options_invalid")
     source, member = source.resolve(), kwargs["root"].resolve()
-    if not member.is_relative_to(source):
-        raise BundleAuthorError("runtime_node_workdir_outside_source")
-    member_manifest_path = member / "package.json"
-    if not member_manifest_path.is_file():
-        raise BundleAuthorError(
-            "runtime_node_package_manager_missing: no package.json in the launch folder"
-        )
-    member_manifest = _node_manifest(member_manifest_path)
-
-    ws_root, ws_manifest, ws_pnpm_doc, is_workspace = _node_workspace_root(
-        source, member, member_manifest
-    )
-    ws_manifest_path = ws_root / "package.json"
-
-    # Validate packageManager format first when declared so non-Node pins (e.g. bun@1.3.14) still
-    # surface package_manager_unpinned before lockfile checks.
-    pinned = False
-    pinned_manager = ""
-    pinned_major = 0
-    if "packageManager" in ws_manifest:
-        raw_manager = ws_manifest.get("packageManager")
-        manager_str = raw_manager if isinstance(raw_manager, str) else ""
-        pin_match = _NODE_PIN_RE.fullmatch(manager_str)
-        if not pin_match:
-            raise BundleAuthorError("runtime_node_package_manager_unpinned")
-        pinned = True
-        pinned_manager, pinned_major = pin_match.group(1), int(pin_match.group(2))
-    if (
-        member != ws_root
-        and "packageManager" in member_manifest
-        and member_manifest.get("packageManager") != ws_manifest.get("packageManager")
-    ):
-        raise BundleAuthorError(
-            "runtime_node_package_manager_mismatch: member packageManager does not match workspace root"
-        )
-
-    locks = [name for name in _NODE_ALL_LOCKS if (ws_root / name).is_file()]
-    if len(locks) > 1 or (
-        len(locks) == 1 and locks[0] not in _NODE_SUPPORTED_LOCK_MANAGERS
-    ):
-        raise BundleAuthorError(
-            "runtime_node_lock_required: expected exactly one lockfile "
-            "(package-lock.json, pnpm-lock.yaml, or yarn.lock)"
-        )
-
+    manifest_info = _check_js_manifest(source, member, "node")
+    assert isinstance(manifest_info, _NodePackageManifest)
+    member_manifest_path = manifest_info.member_manifest_path
+    member_manifest = manifest_info.member_manifest
+    ws_root = manifest_info.ws_root
+    ws_manifest_path = manifest_info.ws_manifest_path
+    ws_manifest = manifest_info.ws_manifest
+    ws_pnpm_doc = manifest_info.ws_pnpm_doc
+    is_workspace = manifest_info.is_workspace
+    pinned = manifest_info.pinned
+    lock_name = manifest_info.lock_name
+    lock_manager = manifest_info.lock_manager
+    lock_path = manifest_info.lock_path
+    yarn_berry = manifest_info.yarn_berry
     pnpm_ws = ws_root / "pnpm-workspace.yaml"
-    lock_name: str | None = locks[0] if locks else None
-    if lock_name is not None:
-        lock_manager = _NODE_SUPPORTED_LOCK_MANAGERS[lock_name]
-        lock_path: Path | None = ws_root / lock_name
-    else:
-        if any((ws_root / name).is_symlink() for name in _NODE_ALL_LOCKS):
-            raise BundleAuthorError("runtime_node_manifest_unsafe")
-        if any((ws_root / name).exists() for name in _NODE_ALL_LOCKS):
-            raise BundleAuthorError(
-                "runtime_node_lock_required: expected exactly one lockfile "
-                "(package-lock.json, pnpm-lock.yaml, or yarn.lock)"
-            )
-        if pinned and pinned_manager != "npm":
-            raise BundleAuthorError(
-                f"runtime_node_lock_required: packageManager pins {pinned_manager}, "
-                "which requires a lockfile"
-            )
-        if pnpm_ws.exists() or pnpm_ws.is_symlink():
-            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
-        lock_manager = "npm"
-        lock_path = None
-
-    yarn_berry = False
-    if pinned:
-        if pinned_manager != lock_manager:
-            raise BundleAuthorError(
-                f"runtime_node_lock_required: packageManager pins {pinned_manager}, "
-                f"which does not match {lock_name}"
-            )
-        yarn_berry = pinned_manager == "yarn" and pinned_major >= 2
-    elif lock_manager == "yarn" and lock_path is not None:
-        if lock_path.is_symlink() or not lock_path.resolve().is_relative_to(source):
-            raise BundleAuthorError("runtime_node_manifest_unsafe")
-        if _yarn_lock_is_berry(lock_path):
-            raise BundleAuthorError(
-                "runtime_node_package_manager_unpinned: Yarn 2+ lockfile requires an exact packageManager pin"
-            )
-        yarn_berry = False
 
     # Validate pnpm-workspace.yaml and ensure workspace declaration matches the active package manager.
     if pnpm_ws.exists() or pnpm_ws.is_symlink():
@@ -4394,46 +4357,15 @@ def _plan_source_process(
     ):
         raise BundleAuthorError("runtime_bun_python_options_invalid")
     source, root = source.resolve(), root.resolve()
-    if not root.is_relative_to(source):
-        raise BundleAuthorError("runtime_bun_workdir_outside_source")
-    package_root = root
-    manifest = {}
-    while True:
-        path = package_root / "package.json"
-        if path.is_file():
-            if path.is_symlink():
-                raise BundleAuthorError("runtime_bun_manifest_unsafe")
-            try:
-                manifest = json.loads(path.read_text())
-            except (ValueError, UnicodeError) as exc:
-                raise BundleAuthorError("runtime_bun_manifest_invalid") from exc
-            if not isinstance(manifest, dict):
-                raise BundleAuthorError("runtime_bun_manifest_invalid")
-            if "packageManager" in manifest:
-                break
-        if package_root == source:
-            raise BundleAuthorError("runtime_bun_package_manager_missing")
-        package_root = package_root.parent
-    manager = manifest.get("packageManager")
-    if not isinstance(manager, str) or not re.fullmatch(
-        r"bun@[0-9]+\.[0-9]+\.[0-9]+", manager
-    ):
-        raise BundleAuthorError("runtime_bun_package_manager_unpinned")
-    version = manager.removeprefix("bun@")
-    if kwargs.get("version") and kwargs["version"] != version:
-        raise BundleAuthorError("runtime_bun_version_mismatch")
-    locks = [
-        package_root / name
-        for name in ("bun.lock", "bun.lockb")
-        if (package_root / name).is_file()
-    ]
-    if len(locks) != 1:
-        raise BundleAuthorError(
-            "runtime_bun_lock_required: expected exactly one source lockfile"
-        )
-    for path in [package_root / "package.json", *locks]:
-        if path.is_symlink() or not path.resolve().is_relative_to(source):
-            raise BundleAuthorError("runtime_bun_manifest_unsafe")
+    bun_info = _check_js_manifest(
+        source,
+        root,
+        "bun",
+        expected_bun_version=str(kwargs.get("version") or ""),
+    )
+    assert isinstance(bun_info, _BunPackageManifest)
+    package_root = bun_info.package_root
+    version = bun_info.version
     child = root.relative_to(package_root).as_posix()
     run = (
         command

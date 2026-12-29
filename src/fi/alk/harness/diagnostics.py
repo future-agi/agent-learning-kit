@@ -234,10 +234,6 @@ _POLICIES = MappingProxyType(
             domain=FailureDomain.AGENT,
             owner=RepairOwner.SOURCE,
         ),
-        "source_manifest_invalid": DiagnosticPolicy(
-            domain=FailureDomain.AGENT,
-            owner=RepairOwner.SOURCE,
-        ),
         "generated_runtime_plan_invalid": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,
@@ -305,6 +301,10 @@ _POLICIES = MappingProxyType(
         "unsupported_source_construct": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.UNSUPPORTED,
+        ),
+        "invalid_source_construct": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.SOURCE,
         ),
         "unsupported_chat_ingress": DiagnosticPolicy(
             domain=FailureDomain.AGENT,

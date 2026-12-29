@@ -52,6 +52,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   to `{{PORT_<control>}}` across Python and JS/TS/Deno env-read forms (reusing `env_read_patterns_for`
   and `strip_comments_preserving_lines`) and clear `fixed_port=None` for parallel `W >= 2` execution.
 
+- Refuse unbuildable native JavaScript lockfile and `packageManager` layouts early without repair loops
+  (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`, `fi.alk.harness.diagnostics`,
+  `fi.alk.harness.authoring_runtime_validation`, `fi.alk.harness.authoring_entrypoint`,
+  `fi.alk.harness.hosted_chat_entrypoint`, `fi.alk.harness.cli`): shared the Bun and Node `packageManager`/lockfile
+  validation between the planner and preflight, attaching `ReasonCode.JS_MANIFEST_INVALID` (`RepairOwner.SOURCE`,
+  `user_actionable`) only when neither the Bun nor the Node lane accepts the package, while keeping repairable
+  mismatches (npm read as Bun, pinned Bun read as Node, unlocked repo with `pnpm` command) repairable.
+
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with
   modality `chat` whatever modality the reading submits, so a build no longer authors voice scenarios for it.
