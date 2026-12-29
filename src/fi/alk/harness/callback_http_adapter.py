@@ -1108,16 +1108,77 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
+def _compiled_langgraph_target(obj: Any) -> Any:
+    try:
+        from langchain_core.runnables.base import RunnableBindingBase
+        from langgraph.pregel import Pregel
+    except ImportError:
+        return None
+    if callable(obj) and getattr(obj, "__name__", None) in ("ainvoke", "invoke"):
+        obj = getattr(obj, "__self__", None)
+    cursor = obj
+    while isinstance(cursor, RunnableBindingBase):
+        cursor = cursor.bound
+    return obj if isinstance(cursor, Pregel) else None
+
+
+def _cached_entrypoint_object() -> Any:
+    target = os.environ.get("ALK_CALLBACK_ENTRYPOINT", "")
+    module_name, separator, attribute = target.partition(":")
+    if not separator or not module_name or not attribute:
+        return None
+    obj: Any = sys.modules.get(module_name)
+    if obj is None:
+        return None
+    parts = [part for part in attribute.split(".") if part]
+    if not parts:
+        return None
+    for part in parts:
+        if not hasattr(obj, part):
+            return None
+        obj = getattr(obj, part)
+    return obj
+
+
 def main() -> None:
     global CALLBACK, LOOP
+    langgraph_source = sys.argv.pop(1) if len(sys.argv) > 1 else None
     port = int(os.environ.get("PORT", "8080"))
     loop = asyncio.new_event_loop()
     # Set before the callback import so it sees a current loop on the main thread.
     asyncio.set_event_loop(loop)
     try:
         LOOP = loop
-        CALLBACK = _load_callback()
-        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        graph: Any = None
+        callback: Any = None
+        try:
+            callback = _load_callback()
+        except RuntimeError as exc:
+            target = os.environ.get("ALK_CALLBACK_ENTRYPOINT", "")
+            if (
+                langgraph_source is None
+                or str(exc) != f"callback entrypoint is not callable: {target!r}"
+            ):
+                raise
+            graph = _compiled_langgraph_target(_cached_entrypoint_object())
+            if graph is None:
+                raise
+        else:
+            if langgraph_source is not None:
+                graph = _compiled_langgraph_target(callback)
+        if graph is not None:
+            ns: dict[str, Any] = {
+                "__name__": "_alk_langgraph_handover",
+                "_PRELOADED_GRAPH": graph,
+            }
+            exec(compile(langgraph_source, "langgraph_http_adapter.py", "exec"), ns)
+            ns["_LOOP"] = loop
+            ns["_LOOP_THREAD"] = threading.current_thread()
+            handler: type[BaseHTTPRequestHandler] = ns["Handler"]
+        else:
+            CALLBACK = callback
+            handler = Handler
+        server = ThreadingHTTPServer(("0.0.0.0", port), handler)
         listener = threading.Thread(target=server.serve_forever, daemon=True)
         listener.start()
         try:

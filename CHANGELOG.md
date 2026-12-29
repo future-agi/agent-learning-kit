@@ -19,9 +19,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   longer reads every table at each episode open (`fi.alk.harness.world.stores.postgres`).
 - Route explicit `module:graph` compiled LangGraph entrypoints to the LangGraph HTTP adapter and attach a
   default `InMemoryStore` when a compiled graph has `store is None` (`fi.alk.harness.bundle_author_v2`,
-  `fi.alk.harness.langgraph_http_adapter`): an explicit callable entrypoint naming a graph declared in
-  `langgraph.json` routes to `langgraph_http_adapter` at plan time, and any other explicit chat callable
-  entrypoint hands over to `langgraph_http_adapter` at load time when the loaded object is a compiled
+  `fi.alk.harness.callback_http_adapter`, `fi.alk.harness.langgraph_http_adapter`): an explicit callable
+  entrypoint naming a graph declared in `langgraph.json` routes to `langgraph_http_adapter` at plan time,
+  and any other explicit chat callable entrypoint hands over from `callback_http_adapter.main()` to
+  `langgraph_http_adapter` on the same event loop after loading when the loaded object is a compiled
   LangGraph `Pregel` (including bindings and bound `ainvoke`/`invoke` methods). Checkpointer graphs remain
   refused at load, explicit stores are preserved, the default `InMemoryStore` lives for the whole process,
   and plain callables, classes, and non-LangGraph runnables stay on `callback_http_adapter`.

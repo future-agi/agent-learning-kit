@@ -2133,3 +2133,129 @@ def test_explicit_langchain_non_pregel_runnable_stays_on_callback_adapter(
 
     assert result.returncode != 0
     assert "callback entrypoint is not callable: 'lcel_mod:chain'" in result.stderr
+
+
+def test_explicit_callable_sees_same_event_loop_at_import_and_turn(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("aiohttp")
+
+    class Echo(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args) -> None:
+            return
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    try:
+        repo = tmp_path / "repo"
+        repo.mkdir(parents=True)
+        (repo / "loop_agent.py").write_text(
+            "import asyncio\n"
+            "import aiohttp\n"
+            "try:\n"
+            "    IMPORT_LOOP = asyncio.get_event_loop()\n"
+            "except RuntimeError:\n"
+            "    IMPORT_LOOP = asyncio.new_event_loop()\n"
+            "    asyncio.set_event_loop(IMPORT_LOOP)\n"
+            "SESSION = aiohttp.ClientSession(loop=IMPORT_LOOP)\n"
+            "async def reply(message: str) -> str:\n"
+            "    same = asyncio.get_running_loop() is IMPORT_LOOP\n"
+            f"    async with SESSION.get('http://127.0.0.1:{upstream.server_address[1]}/') as resp:\n"
+            "        body = await resp.text()\n"
+            "    return f'{body} same={same}'\n",
+            encoding="utf-8",
+        )
+
+        control = _plan_explicit_callable(repo, "loop_agent:reply")
+        with _serve_planned_adapter(repo, control) as base:
+            assert _post_invoke(base, "hi") == "ok same=True"
+            with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+                assert resp.status == 200
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_explicit_module_graph_handover_runs_on_same_import_event_loop(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("langgraph.graph")
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "loop_graph.py").write_text(
+        "import asyncio\n"
+        "from langgraph.graph import END, START, MessagesState, StateGraph\n"
+        "try:\n"
+        "    IMPORT_LOOP = asyncio.get_event_loop()\n"
+        "except RuntimeError:\n"
+        "    IMPORT_LOOP = asyncio.new_event_loop()\n"
+        "    asyncio.set_event_loop(IMPORT_LOOP)\n"
+        "async def call_model(state: MessagesState):\n"
+        "    same = asyncio.get_running_loop() is IMPORT_LOOP\n"
+        "    return {'messages': [{'role': 'assistant', 'content': f'same={same}'}]}\n"
+        "builder = StateGraph(MessagesState)\n"
+        "builder.add_node('call_model', call_model)\n"
+        "builder.add_edge(START, 'call_model')\n"
+        "builder.add_edge('call_model', END)\n"
+        "graph = builder.compile()\n",
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, "loop_graph:graph")
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "hi") == "same=True"
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+            assert resp.status == 200
+
+
+def test_explicit_callable_failing_import_runs_only_once(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    marker = repo / "imports.log"
+    (repo / "boom_mod.py").write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(marker)!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('imported\\n')\n"
+        "raise RuntimeError('import boom')\n",
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, "boom_mod:reply")
+    cmd, env = _planned_command_and_env(control, _free_port())
+    result = subprocess.run(
+        cmd,
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert result.returncode != 0
+    assert "import boom" in result.stderr
+    assert marker.read_text(encoding="utf-8").splitlines() == ["imported"]
+
+
+def test_explicit_callable_does_not_add_src_to_sys_path(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "shadow_mod.py").write_text(
+        "def reply(message: str) -> str:\n    return 'root'\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "shadow_mod.py").write_text(
+        "def reply(message: str) -> str:\n    return 'src'\n",
+        encoding="utf-8",
+    )
+
+    control = _plan_explicit_callable(repo, "shadow_mod:reply")
+    with _serve_planned_adapter(repo, control) as base:
+        assert _post_invoke(base, "hi") == "root"
