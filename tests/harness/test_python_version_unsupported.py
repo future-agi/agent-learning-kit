@@ -2152,3 +2152,84 @@ def test_hosted_truncated_escape_hatch_walk_fails_open_as_repairable(
             needs_secrets=False,
         )
     assert plan_exc.value.reason is None
+
+
+@pytest.mark.parametrize(
+    ("poetry_python", "expected_admits"),
+    [
+        ("^3.15", False),
+        (">=3.15", False),
+        ("~3.10", False),
+        ("~3.10.4", False),
+        ("^3.10,<3.11", False),
+        ("3.15.*", False),
+        ("3.15", False),
+        ("^3.12", True),
+        ("^3.10", True),
+        ("~3.12", True),
+        (">=3.11,<3.14", True),
+        ("3.12.*", True),
+        ("3.12", True),
+        ("*", None),
+        ("^3.10 || ^3.12", None),
+        ({"version": "^3.15"}, None),
+    ],
+)
+def test_poetry_python_constraint_admissibility_matrix(
+    poetry_python: object,
+    expected_admits: bool | None,
+) -> None:
+    doc = {"tool": {"poetry": {"name": "sib", "dependencies": {"python": poetry_python}}}}
+    assert _pyproject_admits_native_python(doc) is expected_admits
+
+
+@pytest.mark.parametrize(
+    ("sibling_python", "expect_repairable"),
+    [
+        ("^3.15", False),
+        ("~3.10", False),
+        ("^3.12", True),
+        (">=3.11,<3.14", True),
+        ("^3.10 || ^3.15", True),
+    ],
+)
+def test_hosted_poetry_sibling_escape_hatch_respects_poetry_python_constraint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sibling_python: str,
+    expect_repairable: bool,
+) -> None:
+    _set_hosted_env(monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.15.*"\n',
+        encoding="utf-8",
+    )
+    (repo / ".python-version").write_text("3.15\n", encoding="utf-8")
+
+    sibling = repo / "worker"
+    sibling.mkdir()
+    (sibling / "pyproject.toml").write_text(
+        '[tool.poetry]\nname = "worker"\nversion = "0.1.0"\n'
+        f'[tool.poetry.dependencies]\npython = "{sibling_python}"\n',
+        encoding="utf-8",
+    )
+    (sibling / "poetry.lock").write_text("# lock\n", encoding="utf-8")
+
+    assert repo_admits_shipped_python(repo, repo) is expect_repairable
+    with pytest.raises(BundleAuthorError) as plan_exc:
+        _plan_python(
+            repo,
+            name="agent",
+            root=repo,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    if expect_repairable:
+        assert plan_exc.value.reason is None
+    else:
+        assert plan_exc.value.reason is not None
+        assert plan_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
