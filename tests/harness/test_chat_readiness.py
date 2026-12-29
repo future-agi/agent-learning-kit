@@ -3441,3 +3441,86 @@ def test_chat_workflow_sends_scenario_request_variables_and_surfaces_tool_error(
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def test_bug26_probe_chat_ingress_rejects_raw_jsonrpc_error_and_allows_prose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #26: probe_chat_ingress must fail loud on HTTP 200 raw JSON-RPC 2.0 error envelopes."""
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.contract import RuntimeInterface
+
+    acp_error = (
+        '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,'
+        '"message":"Invalid request","data":"first ACP message must be an initialize request"}}'
+    )
+
+    class _FakeWrapper:
+        def __init__(self, reply_text: str) -> None:
+            self._reply_text = reply_text
+
+        async def call(self, _agent_input):
+            return SimpleNamespace(
+                content=self._reply_text,
+                tool_calls=[],
+                metadata={"external_agent": {"success": True, "status_code": 200}},
+            )
+
+    interface = RuntimeInterface(kind="command")
+    monkeypatch.setattr(
+        chat_readiness, "create_chat_wrapper", lambda *_a, **_kw: _FakeWrapper(acp_error)
+    )
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            chat_readiness.probe_chat_ingress(
+                interface=interface,
+                endpoint="http://127.0.0.1:8080",
+                authoring=tmp_path,
+                candidate_hash="cand-1",
+                bundle_digest="bundle-1",
+                secret_values={},
+                redaction_values={},
+            )
+        )
+    assert exc_info.value.diagnostics[0].code == "chat_ingress_failed"
+    assert "JSON-RPC 2.0 protocol error" in str(exc_info.value)
+
+    # Prose quoting JSON-RPC passes ingress cleanly.
+    prose = f"Here is a JSON-RPC example:\n{acp_error}"
+    monkeypatch.setattr(
+        chat_readiness, "create_chat_wrapper", lambda *_a, **_kw: _FakeWrapper(prose)
+    )
+    asyncio.run(
+        chat_readiness.probe_chat_ingress(
+            interface=interface,
+            endpoint="http://127.0.0.1:8080",
+            authoring=tmp_path,
+            candidate_hash="cand-1",
+            bundle_digest="bundle-1",
+            secret_values={},
+            redaction_values={},
+        )
+    )
+
+    # Workflow transcript detector catches all-JSON-RPC-error transcripts and allows mixed/prose transcripts.
+    bad_transcript = json.dumps(
+        {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": acp_error},
+                {"role": "user", "content": "Retry?"},
+                {"role": "assistant", "content": acp_error},
+            ]
+        }
+    )
+    assert chat_readiness._jsonrpc_protocol_workflow_error(bad_transcript) is not None
+    good_transcript = json.dumps(
+        {
+            "messages": [
+                {"role": "user", "content": "Show JSON-RPC error"},
+                {"role": "assistant", "content": prose},
+            ]
+        }
+    )
+    assert chat_readiness._jsonrpc_protocol_workflow_error(good_transcript) is None

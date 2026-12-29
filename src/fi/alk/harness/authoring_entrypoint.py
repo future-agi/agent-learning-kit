@@ -716,6 +716,28 @@ def _saved_world_outgrew_world_ir(output: Path) -> bool:
     return False
 
 
+def _starting_contract(
+    job: HarnessJob, output: Path, seed: Path | None
+) -> Any | None:
+    """Load the contract a build starts from: existing ``output/contract.json``, else matching seed."""
+    from .contract import AgentContract
+    from .seed_contract import differs, read_seed
+    from .understand import load
+
+    if (output / "contract.json").exists() or seed is None:
+        try:
+            return load(output)
+        except (OSError, ValueError):
+            return None
+    try:
+        body, problem, _ = read_seed(seed)
+        if problem is not None or body is None or differs(body, job):
+            return None
+        return AgentContract.model_validate(body)
+    except (OSError, ValueError):
+        return None
+
+
 def _starting_environment_failure(
     job: HarnessJob, output: Path, seed: Path | None
 ) -> HarnessFailure | None:
@@ -724,20 +746,26 @@ def _starting_environment_failure(
     seed; else the platform's seed, when it matches this job (one that doesn't is read again, and
     the new reading is checked once saved). A contract that can't be read is left to the steps
     that read it."""
-    from .browser_environment import environment_failure, saved_contract_failure
-    from .contract import AgentContract
-    from .seed_contract import differs, read_seed
+    from .browser_environment import environment_failure
 
-    if (output / "contract.json").exists() or seed is None:
-        return saved_contract_failure(output, job.metadata)
-    try:
-        body, problem, _ = read_seed(seed)
-        if problem is not None or body is None or differs(body, job):
-            return None
-        contract = AgentContract.model_validate(body)
-    except (OSError, ValueError):
+    contract = _starting_contract(job, output, seed)
+    return None if contract is None else environment_failure(contract, job.metadata)
+
+
+def _starting_source_manifest_failure(
+    job: HarnessJob, output: Path, seed: Path | None, source: Path
+) -> HarnessFailure | None:
+    """Refuse a starting contract whose native JS source lockfiles cannot be built."""
+    if job.source.kind in (SourceKind.PROVIDER, SourceKind.WEBSITE):
         return None
-    return environment_failure(contract, job.metadata)
+    from .bundle_author_v2 import native_js_lockfile_refusal
+
+    contract = _starting_contract(job, output, seed)
+    if contract is None:
+        return None
+    return native_js_lockfile_refusal(
+        source, contract, subfolder=job.source.subfolder or ""
+    )
 
 
 def _refresh_source_facts(job: HarnessJob, source: Path, output: Path) -> list[str]:
@@ -1646,13 +1674,23 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
             )
     # Before anything is installed: the contract this build starts from may need what the job
     # doesn't give. A reading made in this build is checked once it is saved.
+    starting_seed = (
+        args.seed_contract
+        if args.seed_contract is not None and await_harness
+        else None
+    )
     starting = _starting_environment_failure(
         job,
         args.output.resolve(),
-        args.seed_contract
-        if args.seed_contract is not None and await_harness
-        else None,
+        starting_seed,
     )
+    if starting is None:
+        starting = _starting_source_manifest_failure(
+            job,
+            args.output.resolve(),
+            starting_seed,
+            args.source.resolve(),
+        )
     if starting is not None:
         write_failure_file(starting, args.output.resolve())
         print(f"{starting.code}: {starting.message}", file=sys.stderr, flush=True)

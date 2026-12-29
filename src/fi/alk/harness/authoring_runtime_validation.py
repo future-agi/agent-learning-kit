@@ -1159,9 +1159,9 @@ def _cua_certification_repair_phase(
             return "environment"
         if code in _SCENARIO_REPAIRABLE_CUA_CERT_CODES:
             continue
-        if (
-            code == "cua_certification_failed:reset_idempotency"
-            and "world state digest did not change" in detail.lower()
+        if code == "cua_certification_failed:reset_idempotency" and (
+            "world state digest did not change" in detail.lower()
+            or "expects_no_mutation cap exceeded" in detail.lower()
         ):
             continue
         return "environment"

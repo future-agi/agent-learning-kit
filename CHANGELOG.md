@@ -17,6 +17,20 @@ All notable release changes for Agent Learning Kit are tracked here.
   cut-off warnings are said once per run for each kind, not once per batch; `alk_truncated` still marks every
   batch's rows. On a Postgres world, `records()` reads the one table asked for, so serving the clock line no
   longer reads every table at each episode open (`fi.alk.harness.world.stores.postgres`).
+- Hand over explicit `module:graph` compiled LangGraph entrypoints from the callback adapter to the LangGraph
+  HTTP adapter at load time and attach a default `InMemoryStore` when a compiled graph has `store is None`
+  (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.callback_http_adapter`,
+  `fi.alk.harness.langgraph_http_adapter`): every explicit chat callable entrypoint receives
+  `ALK_LANGGRAPH_TIMEOUT_SECONDS` matching the agent's chat deadline (default or `chat_call_timeout_seconds`)
+  and passes the LangGraph adapter source to `callback_http_adapter.main()`, which inspects the loaded object
+  once on the same event loop and hands over to `langgraph_http_adapter` only when `langgraph.graph.state` is
+  already in `sys.modules` and the loaded object is a compiled `CompiledStateGraph` taking a `messages` state
+  (including bindings and bound `ainvoke`/`invoke` methods). Implicit `langgraph.json` graphs with no explicit
+  entrypoint keep their existing plan-time route, plain callables never import LangGraph or LangChain,
+  checkpointer graphs remain refused at load, explicit stores are preserved, the default `InMemoryStore` lives
+  for the whole process, and LangGraph functional-API (`@entrypoint`) workflows, non-messages state graphs,
+  plain callables, classes, lambdas, partials, decorated callables, imported functions, rebound attributes,
+  and non-LangGraph runnables stay on `callback_http_adapter`.
 - A Node agent's simulation traces reach the simulation project (`fi.alk.harness.simulation_mark_node`,
   `fi.alk.harness.simulation_mark_bootstrap`, TH-16369). The Node trace hook also covers the undici `Agent`, which
   `@traceai/fi-core` 1.4.2 sends through, and undici's own `fetch`. A Node process that the command adapter starts
@@ -139,6 +153,20 @@ All notable release changes for Agent Learning Kit are tracked here.
   and raise `runtime_node_http_interface_required` before Python callback discovery at bundle compile
   time. Bun, unlocked packages with dependencies or workspaces, nested npm binaries, mixed Python+Node
   repositories, and existing runtime repair recovery paths are unchanged.
+
+- Refuse unbuildable native JavaScript lockfile and `packageManager` layouts early without repair loops
+  (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.agent_type_check`, `fi.alk.harness.failure_reasons`,
+  `fi.alk.harness.failure_file`, `fi.alk.harness.browser_environment`, `fi.alk.harness.authoring_entrypoint`,
+  `fi.alk.harness.hosted_chat_entrypoint`, `fi.alk.harness.cli`): shared the Bun and Node
+  `packageManager`/lockfile validation between the planner and preflight, emitting
+  `ReasonCode.JS_MANIFEST_INVALID` (`"js_manifest_invalid"`, `RepairOwner.SOURCE`, `user_actionable`)
+  consistently across validation and preflight lanes with the raw error code, relative manifest and
+  lockfile names, and concrete fix guidance only when planning the control agent, neither the Bun nor the
+  Node lane accepts the package, and the repository has no Compose file (standard names via
+  `_contained_compose_files`, including dot-folders, or any YAML mapping with a top-level `services`
+  mapping), Python file or manifest (`is_python_manifest`), or other `package.json` outside skipped
+  directories (keeping ancestors of the checked package unskipped), while keeping multi-service Compose
+  setups, multi-package/polyglot repos, and repairable JS mismatches repairable.
 
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with

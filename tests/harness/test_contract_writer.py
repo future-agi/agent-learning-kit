@@ -2711,6 +2711,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         "writes the build's failure file when the agent needs an environment the job lacks",
     ),
+    ("fi.alk.harness.cli", "_auto_stages", "refuse_saved_native_js_lockfile"): (
+        1,
+        "writes the build's failure file when a native JS source manifest cannot be built",
+    ),
     ("fi.alk.harness.cli", "_auto_stages", "run_website_capture_pipeline"): (
         1,
         "runs the URL-to-Gym capture/classify/compile stages, saving contract.json through write_contract",

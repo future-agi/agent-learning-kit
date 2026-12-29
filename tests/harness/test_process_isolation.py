@@ -1563,3 +1563,110 @@ def test_per_world_accounts_read_shared_build_trees_and_stay_isolated(per_user):
         os.umask(previous_umask)
         shutil.rmtree(run_dir, ignore_errors=True)
 
+
+def test_bug25_runtime_isolation_oserror_preserves_redacted_detail_and_splits_domain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #25: spawn_source_process preserves redacted OSError detail and splits harness vs customer defects."""
+    import errno
+
+    from fi.alk.harness import runtime_files, user_files
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.job import FailureDomain
+
+    build_dir = tmp_path / "build" / "agent"
+    build_dir.mkdir(parents=True)
+    (build_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    world_dir = tmp_path / "worlds" / "w0" / "agent"
+    process = SourceProcess(
+        name="agent",
+        user=ProcessUser.SVC_AGENT,
+        run_command=["python", "app.py"],
+        working_directory=".",
+    )
+    port_plan = pr.PortPlan(
+        ordinals={},
+        job_shared=frozenset(),
+        fixed_ports={},
+        effective_instances=1,
+        degraded_reason=None,
+    )
+
+    # 1. Harness/filesystem PermissionError -> spawn_failed + INFRASTRUCTURE + redacted detail.
+    def _fail_perm(*_a, **_kw):
+        raise PermissionError(
+            errno.EACCES,
+            "Permission denied (https://user:hunter2@host.example/repo)",
+            str(world_dir / "runtime"),
+        )
+
+    monkeypatch.setattr(user_files, "copy_tree", _fail_perm)
+    with pytest.raises(pr.ProcessRuntimeError) as perm_err:
+        pr.spawn_source_process(
+            process,
+            build_dir=build_dir,
+            world_dir=world_dir,
+            port_plan=port_plan,
+            world_index=0,
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            user_resolver=lambda _n: None,
+            require_declared_user=False,
+        )
+    assert perm_err.value.code == "spawn_failed"
+    assert perm_err.value.domain is FailureDomain.INFRASTRUCTURE
+    assert any(
+        d.code == "runtime_spawn_infrastructure_failed"
+        for d in perm_err.value.diagnostics
+    )
+    assert "PermissionError" in str(perm_err.value)
+    assert "hunter2" not in str(perm_err.value)
+
+    # 2. Customer build-tree non-regular file (FIFO/socket) -> spawn_failed + AGENT.
+    def _fail_fifo(*_a, **_kw):
+        raise OSError(errno.EPERM, "not a folder, file or link", "bad.fifo")
+
+    monkeypatch.setattr(user_files, "copy_tree", _fail_fifo)
+    with pytest.raises(pr.ProcessRuntimeError) as fifo_err:
+        pr.spawn_source_process(
+            process,
+            build_dir=build_dir,
+            world_dir=world_dir,
+            port_plan=port_plan,
+            world_index=0,
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            user_resolver=lambda _n: None,
+            require_declared_user=False,
+        )
+    assert fifo_err.value.code == "spawn_failed"
+    assert fifo_err.value.domain is None
+    assert fifo_err.value.diagnostics == ()
+    assert "not a folder, file or link" in str(fifo_err.value)
+
+    # 3. Harness OSError in prepare_runtime_environment -> spawn_failed + INFRASTRUCTURE.
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        runtime_files,
+        "prepare_runtime_environment",
+        lambda _dir: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")),
+    )
+    with pytest.raises(pr.ProcessRuntimeError) as cache_err:
+        pr.spawn_source_process(
+            process,
+            build_dir=build_dir,
+            world_dir=world_dir,
+            port_plan=port_plan,
+            world_index=0,
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            user_resolver=lambda _n: None,
+            require_declared_user=False,
+        )
+    assert cache_err.value.code == "spawn_failed"
+    assert cache_err.value.domain is FailureDomain.INFRASTRUCTURE
+    assert "No space left on device" in str(cache_err.value)
+

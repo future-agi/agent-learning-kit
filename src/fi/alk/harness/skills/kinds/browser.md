@@ -185,7 +185,7 @@ exposes backend site handlers in `tools.json` / `handlers/*.py` (listed under
    - For purely visual/UI-only transitions without a backend handler, `cua_certification` also
      replays `browser_navigate`, `browser_type`, `browser_click`, `browser_press_key`, and
      `browser_wait` steps via `SurfaceExecutor.run_agent_action`.
-   - Never submit `solution: []` on a simulated site.
+   - Never submit `solution: []` on a simulated site unless `surface_task.expects_no_mutation: true` (strictly capped at `max(1, N // 3)` and `< 50%` of CUA scenarios, with at least 1 mutating action scenario — e.g. at most 1 of 3 scenarios). Never set `expects_no_mutation: true` on read-only/search tasks to silence `zero_action_baseline`; turn those into real state-changing browser workflows instead.
 3. **Write concrete, row-level `surface_task.verifier_specs` (never empty, never table-only):**
    - Every `"db"` spec **must** declare `table`, non-empty `where`, and non-empty `expected`
      (table-only `min_changes` fails `row_level_db_truth` and is rejected at submit).
