@@ -2542,3 +2542,174 @@ def test_a_served_hayhooks_wrapper_answers_over_http(
             assert json.loads(response.read())["content"] == expected
     finally:
         next(served, None)
+
+
+_HAYHOOKS_FILLABLE_WRAPPERS = """
+from hayhooks import BasePipelineWrapper
+
+
+class BaseWrapper(BasePipelineWrapper):
+    setups = 0
+
+    def setup(self):
+        self.setups += 1
+
+
+class RunAndUnfillableApiWrapper(BaseWrapper):
+    def run(self, message):
+        return f"run:setup={self.setups}:{message}"
+
+    def run_api(self, urls, question):
+        return f"api:{urls}:{question}"
+
+
+class RunAndUnfillableQueryApiWrapper(BaseWrapper):
+    def run(self, message):
+        return f"run:setup={self.setups}:{message}"
+
+    def run_api(self, urls, query):
+        return f"api:{urls}:{query}"
+
+
+class AsyncRunAndUnfillableAsyncApiWrapper(BaseWrapper):
+    async def run(self, message):
+        return f"async-run:setup={self.setups}:{message}"
+
+    async def run_api_async(self, urls, question):
+        return f"async-api:{urls}:{question}"
+
+
+class UnfillableApiAndChatWrapper(BaseWrapper):
+    def run_api(self, urls, question):
+        return f"api:{urls}:{question}"
+
+    def run_chat_completion(self, model, messages, body):
+        joined = "|".join(m["content"] for m in messages)
+        return f"chat:setup={self.setups}:{joined}"
+
+
+class FillableApiAndUnfillableChatWrapper(BaseWrapper):
+    def run_api(self, query):
+        return f"api:setup={self.setups}:{query}"
+
+    def run_chat_completion(self, model, messages, body, tenant_id):
+        return f"chat:{tenant_id}:{messages[-1]['content']}"
+
+
+class FillableApiAndChatWrapper(BaseWrapper):
+    def run_api(self, query):
+        return f"api:setup={self.setups}:{query}"
+
+    def run_chat_completion(self, model, messages, body):
+        assert body["model"] == model and body["messages"] == messages
+        joined = "|".join(m["content"] for m in messages)
+        return f"chat:setup={self.setups}:{joined}"
+
+
+class ApiOnlyFillableWrapper(BaseWrapper):
+    def run_api(self, query):
+        return f"api-only:setup={self.setups}:{query}"
+
+
+class ApiOnlyUnfillableWrapper(BaseWrapper):
+    def run_api(self, urls, question):
+        return f"api:{urls}:{question}"
+"""
+
+
+def _hayhooks_fillable_turn(
+    tmp_path,
+    monkeypatch,
+    entrypoint,
+    text="weather in Paris",
+    history=None,
+    method_order=None,
+):
+    import asyncio
+
+    (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
+    (tmp_path / "hh_fill_mod.py").write_text(
+        _HAYHOOKS_FILLABLE_WRAPPERS, encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name in ("hayhooks", "hh_fill_mod"):
+        monkeypatch.setitem(sys.modules, name, None)
+        del sys.modules[name]
+    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", f"hh_fill_mod:{entrypoint}")
+    spec = importlib.util.spec_from_file_location("cb_hayhooks_fill", ADAPTER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if method_order is not None:
+        monkeypatch.setattr(module, "_HAYHOOKS_RUN_METHODS", method_order)
+    module.CALLBACK = module._load_callback()
+    message = {"role": "user", "content": text}
+    messages = [*(history or []), message]
+    payload = {"thread_id": "t1", "messages": messages, "new_message": message}
+
+    async def turn():
+        module.LOOP = asyncio.get_running_loop()
+        return await asyncio.to_thread(module._invoke, payload)
+
+    return asyncio.run(turn())["content"]
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "expected"),
+    [
+        ("RunAndUnfillableApiWrapper", "run:setup=1:weather in Paris"),
+        ("RunAndUnfillableQueryApiWrapper", "run:setup=1:weather in Paris"),
+        ("AsyncRunAndUnfillableAsyncApiWrapper", "async-run:setup=1:weather in Paris"),
+        ("UnfillableApiAndChatWrapper", "chat:setup=1:weather in Paris"),
+        ("FillableApiAndUnfillableChatWrapper", "api:setup=1:weather in Paris"),
+        ("ApiOnlyFillableWrapper", "api-only:setup=1:weather in Paris"),
+        ("FillableApiAndChatWrapper.run_api", "api:setup=1:weather in Paris"),
+    ],
+)
+def test_hayhooks_wrapper_prefers_fillable_run_method(
+    tmp_path, monkeypatch, entrypoint, expected
+):
+    assert _hayhooks_fillable_turn(tmp_path, monkeypatch, entrypoint) == expected
+
+
+def test_hayhooks_wrapper_respects_chat_first_priority_when_both_are_fillable(
+    tmp_path, monkeypatch
+):
+    chat_first = (
+        "run_chat_completion",
+        "run_chat_completion_async",
+        "run_api",
+        "run_api_async",
+    )
+    history = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "reply"},
+    ]
+    assert (
+        _hayhooks_fillable_turn(
+            tmp_path,
+            monkeypatch,
+            "FillableApiAndChatWrapper",
+            text="second",
+            history=history,
+            method_order=chat_first,
+        )
+        == "chat:setup=1:first|reply|second"
+    )
+    assert (
+        _hayhooks_fillable_turn(
+            tmp_path,
+            monkeypatch,
+            "FillableApiAndUnfillableChatWrapper",
+            text="second",
+            history=history,
+            method_order=chat_first,
+        )
+        == "api:setup=1:second"
+    )
+
+
+def test_hayhooks_wrapper_with_only_unfillable_run_api_still_selects_run_api(
+    tmp_path, monkeypatch
+):
+    with pytest.raises(TypeError):
+        _hayhooks_fillable_turn(tmp_path, monkeypatch, "ApiOnlyUnfillableWrapper")

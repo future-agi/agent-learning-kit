@@ -177,6 +177,26 @@ def _call_hayhooks_method(method: Any, payload: dict[str, Any]) -> Any:
     )
 
 
+def _can_fill_hayhooks_method(method: Any) -> bool:
+    """Whether the adapter can satisfy every required parameter of a candidate wrapper method."""
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return True
+    if (
+        getattr(method, "__name__", None) in _HAYHOOKS_RUN_METHODS
+        and "chat_completion" in method.__name__
+        and "messages" in params
+    ):
+        provided = ("model", "messages", "body")
+        return all(
+            p.name in provided and p.kind is not inspect.Parameter.POSITIONAL_ONLY
+            for p in params.values()
+            if _is_required_param(p)
+        )
+    return _can_fill_with_introspection(method)
+
+
 def _adapt_hayhooks_method(method: Any) -> Any:
     """A bound Hayhooks run method as a one-payload callable; anything else unchanged."""
     if (
@@ -879,23 +899,34 @@ def _load_callback() -> Any:
                 obj = _instantiate_class(obj, target)
             else:
                 instance = _instantiate_class(obj, target)
-                bound = None
-                for method_name in (
-                    *_hayhooks_run_methods(obj),
-                    "run",
-                    "arun",
-                    "ainvoke",
-                    "invoke",
-                    "chat",
-                    "respond",
-                    "execute",
-                    "process",
-                    "handle",
-                ):
-                    candidate = getattr(instance, method_name, None)
-                    if callable(candidate):
-                        bound = candidate
-                        break
+                hayhooks_methods = _hayhooks_run_methods(obj)
+                candidates = [
+                    candidate
+                    for method_name in (
+                        *hayhooks_methods,
+                        "run",
+                        "arun",
+                        "ainvoke",
+                        "invoke",
+                        "chat",
+                        "respond",
+                        "execute",
+                        "process",
+                        "handle",
+                    )
+                    if callable(candidate := getattr(instance, method_name, None))
+                ]
+                if hayhooks_methods:
+                    bound = next(
+                        (
+                            candidate
+                            for candidate in candidates
+                            if _can_fill_hayhooks_method(candidate)
+                        ),
+                        candidates[0] if candidates else None,
+                    )
+                else:
+                    bound = candidates[0] if candidates else None
                 if bound is None:
                     methods = sorted(
                         m
@@ -1420,6 +1451,58 @@ def _match_introspection_params(
                 matched = True
                 break
     return bound, matched
+
+
+def _can_fill_with_introspection(callback: Any) -> bool:
+    """Whether ``_call_with_introspection`` can satisfy every required parameter of ``callback``."""
+    try:
+        params = list(inspect.signature(callback).parameters.values())
+    except (TypeError, ValueError):
+        return True
+    if not params:
+        return True
+    if _wants_agent_input(callback, params):
+        positional = [
+            p
+            for p in params
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+        ]
+        required = [p for p in params if _is_required_param(p)]
+        return bool(positional) and (
+            not required or (len(required) == 1 and required[0] is positional[0])
+        )
+    bound, matched = _match_introspection_params(params)
+    if matched:
+        return all(p.name in bound for p in params if _is_required_param(p))
+    positional = [
+        p
+        for p in params
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    required_positional = [
+        p for p in positional if p.default is inspect.Parameter.empty
+    ]
+    required_kw_only = [
+        p
+        for p in params
+        if p.kind is inspect.Parameter.KEYWORD_ONLY
+        and p.default is inspect.Parameter.empty
+    ]
+    if required_kw_only:
+        return False
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+    if not required_positional and has_var_kw:
+        return True
+    if positional or has_var_pos:
+        return len(required_positional) <= 1
+    return not required_positional
 
 
 def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
