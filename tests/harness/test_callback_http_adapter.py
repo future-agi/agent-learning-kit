@@ -2837,3 +2837,40 @@ def test_hayhooks_wrapper_with_only_unfillable_run_api_still_selects_run_api(
 ):
     with pytest.raises(TypeError):
         _hayhooks_fillable_turn(tmp_path, monkeypatch, "ApiOnlyUnfillableWrapper")
+
+
+def test_class_entrypoint_lookup_is_lazy_and_skips_raising_later_properties(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "lazy_cls_fixture.py").write_text(
+        "class LazyRunAgent:\n"
+        "    def run(self, message):\n"
+        "        return f'lazy-run:{message}'\n"
+        "\n"
+        "    @property\n"
+        "    def chat(self):\n"
+        "        raise RuntimeError('chat property must not be evaluated')\n"
+        "\n"
+        "    @property\n"
+        "    def process(self):\n"
+        "        raise RuntimeError('process property must not be evaluated')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_modules("lazy_cls_fixture"):
+        module = _load_fresh_adapter_module(
+            monkeypatch,
+            "lazy_cls_fixture:LazyRunAgent",
+            module_name="cb_lazy_cls_fixture",
+        )
+        cb = module._load_callback()
+        turn = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert turn["content"] == "lazy-run:hello"

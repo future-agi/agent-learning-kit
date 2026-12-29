@@ -918,33 +918,38 @@ def _load_callback() -> Any:
             else:
                 instance = _instantiate_class(obj, target)
                 hayhooks_methods = _hayhooks_run_methods(obj)
-                candidates = [
-                    candidate
-                    for method_name in (
-                        *hayhooks_methods,
-                        "run",
-                        "arun",
-                        "ainvoke",
-                        "invoke",
-                        "chat",
-                        "respond",
-                        "execute",
-                        "process",
-                        "handle",
-                    )
-                    if callable(candidate := getattr(instance, method_name, None))
-                ]
+                method_names = (
+                    *hayhooks_methods,
+                    "run",
+                    "arun",
+                    "ainvoke",
+                    "invoke",
+                    "chat",
+                    "respond",
+                    "execute",
+                    "process",
+                    "handle",
+                )
+                bound: Any = None
                 if hayhooks_methods:
-                    bound = next(
-                        (
-                            candidate
-                            for candidate in candidates
-                            if _can_fill_hayhooks_method(candidate)
-                        ),
-                        candidates[0] if candidates else None,
-                    )
+                    first_callable: Any = None
+                    for method_name in method_names:
+                        candidate = getattr(instance, method_name, None)
+                        if not callable(candidate):
+                            continue
+                        if first_callable is None:
+                            first_callable = candidate
+                        if _can_fill_hayhooks_method(candidate):
+                            bound = candidate
+                            break
+                    if bound is None:
+                        bound = first_callable
                 else:
-                    bound = candidates[0] if candidates else None
+                    for method_name in method_names:
+                        candidate = getattr(instance, method_name, None)
+                        if callable(candidate):
+                            bound = candidate
+                            break
                 if bound is None:
                     methods = sorted(
                         m
