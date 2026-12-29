@@ -2038,9 +2038,8 @@ def _extract_mcp_jsonrpc_response(raw_result: Any, request_id: Any = None) -> di
     ]
     if unidentified:
         return unidentified[-1]
-    if responses and all("error" in one for one in responses):
-        return responses[-1]
-    return None
+    errors = [one for one in responses if "error" in one]
+    return errors[-1] if errors else None
 
 
 def _unwrap_mcp_tool_call(
