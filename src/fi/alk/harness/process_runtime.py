@@ -58,6 +58,10 @@ from urllib.parse import quote as urlquote, unquote as urlunquote, urlsplit
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
 
 from .bundle import CapabilityProtocol
+from .generated_runtime import (
+    is_hosted_sandbox_execution,
+    repo_admits_shipped_python,
+)
 from .bundle_v2 import (
     REMOTE_CUA_PACKAGING,
     BaselineStrategy,
@@ -2219,6 +2223,13 @@ _MISSING_INTERPRETER_OUTPUT_PATTERNS = (
     ),
 )
 
+_HOSTED_BLOCKED_CPYTHON_DOWNLOAD_PATTERNS = (
+    re.compile(
+        r"\bpython-build-standalone\b|\bfailed to download\b.{0,160}\b(?:cpython-\d+\.\d+(?:\.\d+)?|managed python)\b",
+        re.IGNORECASE,
+    ),
+)
+
 
 def _default_build_step_timeout_seconds() -> float:
     raw = (os.environ.get(_BUILD_STEP_TIMEOUT_ENV) or "").strip()
@@ -2239,10 +2250,18 @@ def _is_disk_full_failure(text: str | None) -> bool:
     return any(pattern.search(text) for pattern in _DISK_FULL_PATTERNS)
 
 
-def _is_missing_interpreter_build_output(text: str | None) -> bool:
+def _is_missing_interpreter_build_output(
+    text: str | None, *, hosted: bool = False
+) -> bool:
     if not text:
         return False
-    return any(pattern.search(text) for pattern in _MISSING_INTERPRETER_OUTPUT_PATTERNS)
+    if any(pattern.search(text) for pattern in _MISSING_INTERPRETER_OUTPUT_PATTERNS):
+        return True
+    if hosted and any(
+        pattern.search(text) for pattern in _HOSTED_BLOCKED_CPYTHON_DOWNLOAD_PATTERNS
+    ):
+        return True
+    return False
 _PACKAGE_INSTALL_EXECUTABLES = frozenset(
     {
         "npm",
@@ -2473,14 +2492,26 @@ def _build_step_evidence(
     return evidence
 
 
+def _is_hosted_sandbox_build(*, require_declared_user: bool = False) -> bool:
+    """Return True when building inside the hosted sandbox (where egress blocks CPython downloads)."""
+    return is_hosted_sandbox_execution(require_declared_user=require_declared_user)
+
+
 def _classify_build_step_failure(
-    build_dir: Path, working_directory: str, build_log: str
+    build_dir: Path,
+    working_directory: str,
+    build_log: str,
+    *,
+    missing_interpreter: bool = False,
+    source_root: Path | None = None,
+    hosted: bool = False,
 ) -> FailureReason | None:
     """Classify deterministic source build failures from build output and project metadata."""
     npm_reason = classify_npm_lockfile(build_log)
     if npm_reason is not None:
         return npm_reason
 
+    rel_dir = working_directory.strip().strip("/")
     pyproject_path = build_dir / "pyproject.toml"
     requires_python: str | None = None
     pyproject_evidence: tuple[DiagnosticLocation, ...] = ()
@@ -2500,16 +2531,53 @@ def _classify_build_step_failure(
             raw_requires = project_table.get("requires-python")
             if isinstance(raw_requires, str) and raw_requires.strip():
                 requires_python = raw_requires.strip()
-        rel_dir = working_directory.strip().strip("/")
         rel_pyproject = (
             "pyproject.toml"
             if rel_dir in ("", ".")
             else f"{rel_dir}/pyproject.toml"
         )
-        line_no = find_pyproject_line(pyproject_path, "requires-python")
+        token = "requires-python" if requires_python or not hosted else "environments"
+        line_no = find_pyproject_line(pyproject_path, token)
         if is_portable_relative_path(rel_pyproject) and line_no is not None:
             pyproject_evidence = (
                 DiagnosticLocation(source_path=rel_pyproject, line=line_no),
+            )
+
+    if hosted:
+        escape_repo = source_root if source_root is not None else build_dir
+        escape_agent: str | None = working_directory if source_root is not None else None
+        admits_shipped = repo_admits_shipped_python(escape_repo, escape_agent)
+        if missing_interpreter:
+            if admits_shipped is False:
+                return FailureReason(
+                    code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                    owner=RepairOwner.SOURCE,
+                    evidence=pyproject_evidence,
+                    evaluated_python_refusal=True,
+                )
+            if admits_shipped is True:
+                return None
+            py_reason = classify_python_version(
+                build_log=build_log,
+                evidence=pyproject_evidence,
+            )
+            if py_reason is not None:
+                return replace(py_reason, evaluated_python_refusal=True)
+            cpython_match = re.search(
+                r"\bcpython-(\d+\.\d+)(?:\.\d+)?\b",
+                build_log,
+                re.IGNORECASE,
+            )
+            if cpython_match is not None:
+                cpython_reason = classify_python_version(cpython_match.group(1))
+                if cpython_reason is not None:
+                    return replace(cpython_reason, evaluated_python_refusal=True)
+            return None
+        if admits_shipped is False:
+            return FailureReason(
+                code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                owner=RepairOwner.SOURCE,
+                evidence=pyproject_evidence,
             )
 
     py_reason = classify_python_version(
@@ -2977,6 +3045,15 @@ def build_process_tree(
     env.update(runtime_environment)
     for vcs_key, vcs_value in _vcs_versioning_bypass_env(build_dir).items():
         env.setdefault(vcs_key, vcs_value)
+    hosted_build = _is_hosted_sandbox_build(
+        require_declared_user=require_declared_user
+    )
+    ambient_uv_downloads = (os.environ.get("UV_PYTHON_DOWNLOADS") or "").strip()
+    if hosted_build and ambient_uv_downloads:
+        env.setdefault("UV_PYTHON_DOWNLOADS", ambient_uv_downloads)
+    elif hosted_build:
+        # Hosted sandbox egress blocks CPython downloads; fail immediately on unshipped minors instead of retrying.
+        env.setdefault("UV_PYTHON_DOWNLOADS", "never")
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     for step in process.build_commands:
@@ -3072,9 +3149,17 @@ def build_process_tree(
                 retain_log=retain_process_log,
                 secret_purposes=secret_purposes,
             )
-            if network_attempt < max(
-                0, build_step_network_retries
-            ) and _is_transient_build_network_failure(result):
+            if (
+                network_attempt < max(0, build_step_network_retries)
+                and not (
+                    hosted_build
+                    and _is_missing_interpreter_build_output(
+                        f"{result.stderr or ''}\n{result.stdout or ''}",
+                        hosted=True,
+                    )
+                )
+                and _is_transient_build_network_failure(result)
+            ):
                 delay = min(8.0, 2.0**network_attempt)
                 logger.warning(
                     "transient package-network failure building %s; retrying %r in %.1fs "
@@ -3155,9 +3240,14 @@ def build_process_tree(
                     process=process.name,
                     domain=FailureDomain.ENVIRONMENT,
                 )
-            if _is_missing_interpreter_build_output(raw_build_log):
+            if _is_missing_interpreter_build_output(raw_build_log, hosted=hosted_build):
                 build_reason = _classify_build_step_failure(
-                    build_dir, process.working_directory, raw_build_log
+                    build_dir,
+                    process.working_directory,
+                    raw_build_log,
+                    missing_interpreter=True,
+                    source_root=resolved_source_root,
+                    hosted=hosted_build,
                 )
                 raise ProcessRuntimeError(
                     "build",
@@ -3210,7 +3300,11 @@ def build_process_tree(
                 if tier_succeeded:
                     continue
             build_reason = _classify_build_step_failure(
-                build_dir, process.working_directory, raw_build_log
+                build_dir,
+                process.working_directory,
+                raw_build_log,
+                source_root=resolved_source_root,
+                hosted=hosted_build,
             )
             raise ProcessRuntimeError(
                 "build",
