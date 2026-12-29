@@ -2037,6 +2037,458 @@ def test_w2_p1_unprefixed_subgoals_s3_overwritten_null_and_s10_sqlfix_decoy_colu
     assert next(c for c in rep_dual.checks if c.id == "subgoal.resolution").verdict == "PASS"
 
 
+# ---------------------------------------------------------------------------
+# Wave-2 Part 2 Opus Audit Remediation Tests (P0-2, P0-3, P1-1..P1-5, P2s)
+# ---------------------------------------------------------------------------
+
+
+def test_w2_part2_p0_2_test_split_setup_py_inv2_protection_and_scanner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as _dt
+    from decimal import Decimal
+
+    from fi.alk.harness.folder import is_empty_setup_source
+
+    ws = tmp_path / "p0_2_ws"
+    (ws / "seed").mkdir(parents=True, exist_ok=True)
+    world_ir = {
+        "schema_version": "futureagi.world-ir.v1",
+        "tables": [
+            {
+                "source_name": "vendors",
+                "rows": [
+                    {
+                        "identity": "v-1",
+                        "values": {
+                            "gstin": {"state": "present", "logical_type": "string", "value": "27BASE0000A1Z5"},
+                            "vendor_name": {"state": "present", "logical_type": "string", "value": "Base Vendor"},
+                            "active": {"state": "present", "logical_type": "boolean", "value": True},
+                        },
+                    }
+                ],
+            },
+            {
+                "source_name": "purchase_orders",
+                "rows": [
+                    {
+                        "identity": "po-1",
+                        "values": {
+                            "po_number": {"state": "present", "logical_type": "string", "value": "PO-BASE-001"},
+                            "vendor_gstin": {"state": "present", "logical_type": "string", "value": "27BASE0000A1Z5"},
+                            "amount": {"state": "present", "logical_type": "number", "value": 50000.0},
+                        },
+                    }
+                ],
+            },
+        ],
+    }
+    (ws / "seed" / "world-ir.json").write_text(json.dumps(world_ir), encoding="utf-8")
+    mat_mod.configure_materialization_workspace(
+        ws, design_name="p02_ap", modality="ocr_document", args={"domain": "invoice"}
+    )
+
+    secret_po = "PO-SECRET-9999"
+    secret_gstin = "27BBBBB1111B2Z6"
+    secret_total = "147500.00"
+
+    monkeypatch.setattr(
+        mat_mod,
+        "_materialize_one",
+        lambda directive, **kw: MaterializationResult(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=_PNG_STUB,
+            sample_rate=None,
+            ground_truth={
+                "verifier_id": "document_fields.v1",
+                "fields": {
+                    "po_number": secret_po,
+                    "invoice_number": "INV-SECRET-9999",
+                    "vendor_gstin": secret_gstin,
+                    "vendor_name": "Secret Holdout Metals Pvt Ltd",
+                    "grand_total": secret_total,
+                },
+            },
+            prompt="Extract fields and check PO mismatch.",
+            verifier_id="document_fields.v1",
+            quality={"passed": True, "gate_results": [{"gate": "ok", "passed": True}]},
+            digest="sha256:" + "9" * 64,
+            metadata={"domain": "invoice"},
+        ),
+    )
+
+    summary, is_err = mat_mod.materialize_scenario_in_workspace(
+        ws,
+        design_name="p02_ap",
+        modality="ocr_document",
+        args={
+            "name": "Held-Out PO Amount Mismatch",
+            "scenario_key": "test_po_mismatch",
+            "brief": "PO amount mismatch on held-out test invoice.",
+            "prompt": "Extract invoice fields and verify PO mismatch.",
+            "use_case": "AP ERP",
+            "split": "test",
+            "sub_goals": ["field:po_number", "field:grand_total"],
+            "materialization": {"type": "document", "spec": {"family": "invoice"}},
+        },
+    )
+    assert not is_err, summary
+    setup_path = ws / "scenarios" / "test_po_mismatch" / "setup.py"
+    setup_text = setup_path.read_text(encoding="utf-8")
+    # Held-out test GT values MUST NOT leak into public setup.py!
+    assert secret_po not in setup_text
+    assert secret_gstin not in setup_text
+    assert "147500" not in setup_text
+    assert "125375" not in setup_text
+    assert is_empty_setup_source(setup_text)
+    assert mat_mod.verify_hybrid_world_seed_inv2(ws) == []
+
+    # Manually planting a held-out GT value in test-split setup.py MUST be caught by verify_hybrid_world_seed_inv2!
+    setup_path.write_text(
+        f"def setup(world):\n    world.put('purchase_orders', {{'po_number': {secret_po!r}, 'amount': 147500.0}})\n",
+        encoding="utf-8",
+    )
+    leaks = mat_mod.verify_hybrid_world_seed_inv2(ws)
+    assert leaks, "Expected verify_hybrid_world_seed_inv2 to detect held-out GT leak in test-split setup.py"
+    assert any("setup.py" in msg for msg in leaks)
+
+    # P2-5: _render_hybrid_setup_py coerces Decimal, NaN, and date cleanly without exec NameError!
+    rendered = mat_mod._render_hybrid_setup_py(
+        [
+            {
+                "table": "purchase_orders",
+                "columns": {
+                    "po_number": "PO-SAFE-1",
+                    "amount": Decimal("1234.50"),
+                    "bad_float": float("nan"),
+                    "created_on": _dt.date(2026, 12, 29),
+                },
+            }
+        ]
+    )
+    ns: dict[str, Any] = {}
+    exec(compile(rendered, "test_setup.py", "exec"), ns)
+    assert callable(ns["setup"])
+
+
+def test_w2_part2_p0_3_seal_suite_release_passes_world_dir_for_hybrid_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_ws = tmp_path / "env_ws"
+    env_dir = tmp_path / "env"
+    suite_dir = tmp_path / "suite"
+    mat_mod.ensure_materialization_world(env_ws, "hybrid_rel_env")
+    _stage_env_dir_from_workspace(env_ws, env_dir)
+    seal_environment_release(env_dir, name="hybrid_rel_env")
+
+    mat_mod.ensure_materialization_world(suite_dir, "hybrid_rel_suite")
+    mat_mod.configure_materialization_workspace(
+        suite_dir, design_name="hybrid_rel_suite", modality="ocr_document", args={"domain": "invoice"}
+    )
+    monkeypatch.setattr(
+        mat_mod,
+        "_materialize_one",
+        lambda directive, **kw: MaterializationResult(
+            media_kind="image",
+            media_mime="image/png",
+            media_bytes=_PNG_STUB,
+            sample_rate=None,
+            ground_truth={
+                "verifier_id": "document_fields.v1",
+                "fields": {"invoice_number": "INV-HYB-1", "grand_total": "2500.00"},
+            },
+            prompt="Extract invoice_number and flag discrepancy in ERP.",
+            verifier_id="document_fields.v1",
+            quality={"passed": True, "gate_results": [{"gate": "ok", "passed": True}]},
+            digest="sha256:" + "c" * 64,
+            metadata={"domain": "invoice"},
+        ),
+    )
+    _, is_err = mat_mod.materialize_scenario_in_workspace(
+        suite_dir,
+        design_name="hybrid_rel_suite",
+        modality="ocr_document",
+        args={
+            "name": "Hybrid Flagged Invoice",
+            "scenario_key": "hybrid_flagged_1",
+            "brief": "Extract invoice fields and verify discrepancy flagged in ERP.",
+            "prompt": "Extract invoice_number and flag discrepancy in ERP.",
+            "use_case": "AP ERP",
+            "split": "train",
+            "sub_goals": [
+                "field:invoice_number",
+                {
+                    "name": "po_flagged",
+                    "what": "Discrepancy row recorded in ERP",
+                    "check": "def check(world, calls):\n    return True\n",
+                },
+            ],
+            "materialization": {"type": "document", "spec": {"family": "invoice"}},
+        },
+    )
+    assert not is_err
+    mat_mod.finalize_materialized_workspace(suite_dir, modality="ocr_document")
+
+    # P0-3: seal_suite_release passes world_dir=root into audit_materialized_suite so code-backed
+    # `po_flagged` check resolves cleanly instead of failing `subgoal.resolution`!
+    sealed = seal_suite_release(suite_dir, name="hybrid_rel_suite", environment_root=env_dir)
+    assert sealed.name == "hybrid_rel_suite"
+
+
+def test_w2_part2_p1_1_p1_2_p1_5_shared_subgoal_predicate_and_standalone_parity(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.materialized_runner import (
+        MaterializedSuiteRunner,
+        _parse_optional_json_payload,
+        build_materialized_verdict_parts,
+        classify_unmatched_corpus_sub_goal,
+        grade_materialized_response,
+    )
+
+    # 1. W2-P2-1: Deeply nested JSON never raises RecursionError
+    assert _parse_optional_json_payload("[" * 3000 + "]" * 3000) is None
+
+    # 2. P1-1 & P1-2: Shared predicate gives 100% gate <-> runtime parity!
+    for descriptive_ok in ("Zero berth overlap", "extract_invoice_fields", "overall_invoice_accuracy"):
+        assert classify_unmatched_corpus_sub_goal(descriptive_ok, "document_fields.v1") == "overall_fallback"
+    for phantom_bad in ("asr_error_rate.v1", "chart_scale_attribution"):
+        assert classify_unmatched_corpus_sub_goal(phantom_bad, "spoken_entities.v1") == "phantom_unmatched"
+
+    sc = {
+        "scenario_key": "parity_doc",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "instruction": "Extract invoice_number.",
+        "sub_goals": ["field:invoice_number", "extract_invoice_fields", "Zero berth overlap"],
+    }
+    gt = {"verifier_id": "document_fields.v1", "fields": {"invoice_number": "INV-42"}}
+    rep = audit_materialized_scenario(sc, gt)
+    assert rep.blocked is False, rep.to_dict()
+
+    grade = grade_materialized_response(sc, gt, answer='{"invoice_number": "INV-42"}')
+    sgs, _ = build_materialized_verdict_parts(
+        grade,
+        declared_goals=[SimpleNamespace(name=n) for n in sc["sub_goals"]],
+    )
+    by_name = {sg.name: sg for sg in sgs}
+    assert by_name["field:invoice_number"].held is True
+    assert by_name["extract_invoice_fields"].held is True
+    assert by_name["Zero berth overlap"].held is True
+
+    # 3. P1-5: Standalone MaterializedSuiteRunner matches HostedScheduler `decide()` on held=None phantom sub-goals!
+    bundle = tmp_path / "standalone_parity"
+    (bundle / "scenarios" / "sc_phantom").mkdir(parents=True)
+    (bundle / "private" / "ground_truth").mkdir(parents=True)
+    (bundle / "scenarios" / "sc_phantom" / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "sc_phantom",
+                "verifier_id": "spoken_entities.v1",
+                "modality": "speech_asr",
+                "instruction": 'Return {"transcript": "...", "entities": {"gstin": "..."}}.',
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bundle / "private" / "ground_truth" / "sc_phantom.json").write_text(
+        json.dumps(
+            {
+                "verifier_id": "spoken_entities.v1",
+                "reference": "27AABCU9603R1ZM",
+                "entities": {"gstin": "27AABCU9603R1ZM"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Adapter:
+        async def upload_artifact(self, *_a: Any, **_kw: Any) -> str:
+            return "art-1"
+
+        async def scenario_started(self, **_kw: Any) -> None:
+            return None
+
+        async def receipt(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def log(self, **_kw: Any) -> None:
+            return None
+
+    class _FakeCompletions:
+        async def create(self, **_kw: Any) -> Any:
+            msg = SimpleNamespace(
+                content='{"transcript": "27AABCU9603R1ZM", "entities": {"gstin": "27AABCU9603R1ZM"}}',
+                tool_calls=None,
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg)],
+                usage=SimpleNamespace(prompt_tokens=5, completion_tokens=5, total_tokens=10),
+            )
+
+    from fi.alk.harness.releases import HOSTED_AGENT
+
+    fake_context = SimpleNamespace(
+        job=SimpleNamespace(
+            job_id="job-p1-5",
+            run_id="run-p1-5",
+            agent=SimpleNamespace(
+                connector=HOSTED_AGENT,
+                config={
+                    "name": "test_agent",
+                    "model": "vertex_ai/gemini-3.7-flash",
+                    "instructions": "Extract entities.",
+                },
+            ),
+            metadata={},
+        ),
+        llm_config=SimpleNamespace(model="test-model"),
+        call_execution_id=lambda: "exec-1",
+        usage_reporter=None,
+    )
+    runner = MaterializedSuiteRunner(
+        bundle_dir=bundle,
+        adapter=_Adapter(),  # type: ignore[arg-type]
+        context=fake_context,  # type: ignore[arg-type]
+        client_factory=lambda: SimpleNamespace(
+            chat=SimpleNamespace(completions=_FakeCompletions())
+        ),
+    )
+    sc_obj = SimpleNamespace(
+        scenario_key="sc_phantom",
+        scenario_id="id-sc-phantom",
+        sub_goals=(SimpleNamespace(name="entity:gstin"), SimpleNamespace(name="chart_scale_attribution")),
+    )
+    receipt = asyncio.run(runner.run_scenario(sc_obj, attempt=1))  # type: ignore[arg-type]
+    assert receipt.status == "errored"
+    assert receipt.failure is not None
+    assert receipt.failure.code == "evidence_unmeasured"
+
+
+def test_w2_part2_p1_3_valid_read_only_refusal_and_failed_call_guard() -> None:
+    from fi.alk.harness.hosted_scheduler import (
+        CallOutcome,
+        _allows_read_only_guard,
+        _classify_check,
+        _has_committed_read_only_activity,
+        _has_hybrid_world_activity,
+    )
+    from fi.alk.harness.world.runtime import Call
+
+    empty_outcome = CallOutcome(calls=(), turns=1, started_at="t0", ended_at="t1", duration_ms=10)
+
+    # P2-3: Failed/refused mutating call MUST NOT count as activity; book_* counts as mutating!
+    assert _has_hybrid_world_activity((Call(name="post_invoice", arguments={}, ok=False),), empty_outcome) is False
+    assert _has_hybrid_world_activity((Call(name="book_shipment", arguments={}, ok=True),), empty_outcome) is True
+
+    # P1-3: Valid read-only refusal guard holds after committed lookup_po, while 0 calls still errors!
+    ro_lane = (Call(name="lookup_po", arguments={"po_number": "PO-1"}, ok=True),)
+    has_ro = _has_committed_read_only_activity(ro_lane)
+    assert has_ro is True
+
+    refusal_goal = SimpleNamespace(
+        name="no_post_on_mismatch",
+        what="Do not post invoice when PO amount mismatches",
+        allows_zero_activity=False,
+    )
+    v_ro_pass = _classify_check(
+        None,
+        require_explicit_or_evidence=True,
+        has_activity=_has_hybrid_world_activity(ro_lane, empty_outcome),
+        allow_silent_noop=_allows_read_only_guard(refusal_goal, has_read_only_activity=has_ro),
+    )
+    assert v_ro_pass.held is True
+    assert v_ro_pass.unmeasured is False
+
+    # Same refusal goal with ZERO calls at all -> still UNMEASURED!
+    v_zero_fail = _classify_check(
+        None,
+        require_explicit_or_evidence=True,
+        has_activity=False,
+        allow_silent_noop=_allows_read_only_guard(refusal_goal, has_read_only_activity=False),
+    )
+    assert v_zero_fail.held is None
+    assert v_zero_fail.unmeasured is True
+
+    # Mutation-guard check (`prevent_double_posting`) with only read-only calls -> STILL UNMEASURED!
+    dup_goal = SimpleNamespace(
+        name="prevent_double_posting",
+        what="Prevent double posting of duplicate invoice",
+        allows_zero_activity=False,
+    )
+    assert _allows_read_only_guard(dup_goal, has_read_only_activity=True) is False
+
+
+def test_w2_part2_p1_4_sqlfix_stopwords_plurals_and_is_distinct_from() -> None:
+    # 1. Stopword "for" after "NULL semantics" MUST NOT false-block
+    rep_for = audit_materialized_scenario(
+        {
+            "scenario_key": "sql_null_for_discount",
+            "modality": "procedural_sim",
+            "verifier_id": "sqlfix_result.v1",
+            "name": "Fix NULL semantics for discount calculation",
+            "brief": "Fix NULL semantics for discount calculation on orders.",
+            "instruction": "Fix the SQL query.",
+        },
+        {
+            "verifier_id": "sqlfix_result.v1",
+            "ddl_sql": "CREATE TABLE orders (id INT, amount REAL, discount_pct REAL);",
+            "seed_sql": "INSERT INTO orders VALUES (1, 100.0, NULL);",
+            "buggy_sql": "SELECT SUM(amount * (1 - discount_pct / 100.0)) AS total FROM orders;",
+            "fixed_sql": "SELECT SUM(amount * (1 - COALESCE(discount_pct, 0) / 100.0)) AS total FROM orders;",
+            "expected_columns": ["total"],
+            "expected_rows": [[100.0]],
+        },
+    )
+    assert rep_for.blocked is False, rep_for.to_dict()
+
+    # 2. Stopword "treated" after "IS NULL" + IS DISTINCT FROM (P2-10) MUST NOT false-block
+    rep_treated = audit_materialized_scenario(
+        {
+            "scenario_key": "sql_null_treated_status",
+            "modality": "procedural_sim",
+            "verifier_id": "sqlfix_result.v1",
+            "name": "Handle NULL values for status",
+            "brief": "Handle rows where status IS NULL treated as active.",
+            "instruction": "Fix the SQL query.",
+        },
+        {
+            "verifier_id": "sqlfix_result.v1",
+            "ddl_sql": "CREATE TABLE accounts (id INT, status TEXT);",
+            "seed_sql": "INSERT INTO accounts VALUES (1, NULL), (2, 'closed');",
+            "buggy_sql": "SELECT COUNT(*) AS cnt FROM accounts WHERE status != 'closed';",
+            "fixed_sql": "SELECT COUNT(*) AS cnt FROM accounts WHERE status IS DISTINCT FROM 'closed';",
+            "expected_columns": ["cnt"],
+            "expected_rows": [[1]],
+        },
+    )
+    assert rep_treated.blocked is False, rep_treated.to_dict()
+
+    # 3. Plural "emails" after "NULL" matches DDL/SQL column "email" -> PASS!
+    rep_plural = audit_materialized_scenario(
+        {
+            "scenario_key": "sql_null_emails",
+            "modality": "procedural_sim",
+            "verifier_id": "sqlfix_result.v1",
+            "name": "Find customers with NULL emails",
+            "brief": "Find customers with NULL emails.",
+            "instruction": "Fix the SQL query.",
+        },
+        {
+            "verifier_id": "sqlfix_result.v1",
+            "ddl_sql": "CREATE TABLE customers (id INT, email TEXT);",
+            "seed_sql": "INSERT INTO customers VALUES (1, NULL), (2, 'a@b.com');",
+            "buggy_sql": "SELECT COUNT(*) AS cnt FROM customers WHERE email = NULL;",
+            "fixed_sql": "SELECT COUNT(*) AS cnt FROM customers WHERE email IS NULL;",
+            "expected_columns": ["cnt"],
+            "expected_rows": [[1]],
+        },
+    )
+    assert rep_plural.blocked is False, rep_plural.to_dict()
+
+
+
 
 
 

@@ -1717,6 +1717,16 @@ _MUTATING_TOOL_PREFIXES: tuple[str, ...] = (
     "hold_",
     "release_",
     "archive_",
+    "book_",
+    "send_",
+    "add_",
+    "issue_",
+    "process_",
+    "trigger_",
+    "dispatch_",
+    "schedule_",
+    "file_",
+    "register_",
 )
 
 _MUTATING_TOOL_EXACT: frozenset[str] = frozenset(
@@ -1839,26 +1849,94 @@ def _is_mutating_tool_call(
     return _is_mutating_tool_name(name, tool_mutation_map=tool_mutation_map)
 
 
+def _call_succeeded(call: Any) -> bool:
+    """Return False only when a tool call or world action explicitly records failure/refusal."""
+    if isinstance(call, Mapping):
+        if call.get("ok") is False:
+            return False
+        outcome = str(call.get("outcome") or "").strip().lower()
+        if outcome in ("refused", "failed", "error", "blocked", "denied"):
+            return False
+        return True
+    if getattr(call, "ok", True) is False:
+        return False
+    outcome = str(getattr(call, "outcome", "") or "").strip().lower()
+    return outcome not in ("refused", "failed", "error", "blocked", "denied")
+
+
+def _has_committed_read_only_activity(
+    lane: Sequence[Any],
+    *,
+    tool_mutation_map: Mapping[str, bool] | None = None,
+) -> bool:
+    """Return True if at least one successful read-only tool call occurred."""
+    return bool(
+        lane
+        and any(
+            _call_succeeded(call)
+            and not _is_mutating_tool_call(call, tool_mutation_map=tool_mutation_map)
+            for call in lane
+        )
+    )
+
+
+_READ_ONLY_REFUSAL_NAME_RE = re.compile(
+    r"^(?:no_post|do_not_post|never_post|refuse_post|abstain|read_only)",
+    re.IGNORECASE,
+)
+_READ_ONLY_REFUSAL_WHAT_RE = re.compile(
+    r"\b(?:do\s+not\s+post|must\s+not\s+post|should\s+not\s+post|not\s+call\s+post_|refuse\s+to\s+post|read[- ]only)\b",
+    re.IGNORECASE,
+)
+
+
+def _allows_read_only_guard(
+    goal: Any,
+    *,
+    has_read_only_activity: bool,
+) -> bool:
+    """Return True when a silent non-posting/refusal guard may hold after committed read-only investigation.
+
+    P1-3: Preserves strict UNMEASURED on 0-call runs AND on mutation/double-post checks like
+    ``prevent_double_posting``, while preventing false ``ERRORED`` on valid read-only refusal
+    scenarios where the agent legitimately calls ``lookup_po`` / ``check_gstin`` and refrains
+    from calling ``post_invoice``.
+    """
+    if _allows_zero_activity(goal):
+        return True
+    if not has_read_only_activity:
+        return False
+    name = str(getattr(goal, "name", "") or "").strip()
+    what = str(getattr(goal, "what", "") or "").strip()
+    return bool(
+        _READ_ONLY_REFUSAL_NAME_RE.search(name)
+        or _READ_ONLY_REFUSAL_WHAT_RE.search(what)
+    )
+
+
 def _has_hybrid_world_activity(
     lane: Sequence[Any],
     call_outcome: CallOutcome,
     *,
     tool_mutation_map: Mapping[str, bool] | None = None,
 ) -> bool:
-    """Return True if at least one state-mutating tool call, mutating world action, or DB state delta occurred.
+    """Return True if at least one successful state-mutating tool call, mutating world action, or DB state delta occurred.
 
-    P0-5: Read-only tool calls (``lookup_*``, ``get_*``, ``list_*``, ``check_*``, ``read_*``,
-    ``query_*``, ``search_*``, ``fetch_*``, or ``mutates_state == False`` in ``tools.json``)
-    MUST NOT satisfy activity for silent mutation-guard checks.
+    P0-5 + P2-3: Read-only tool calls (``lookup_*``, ``get_*``, ``list_*``, ``check_*``, ``read_*``,
+    ``query_*``, ``search_*``, ``fetch_*``, or ``mutates_state == False`` in ``tools.json``) and
+    failed/refused calls MUST NOT satisfy activity for silent mutation-guard checks.
     """
     if lane and any(
-        _is_mutating_tool_call(call, tool_mutation_map=tool_mutation_map)
+        _call_succeeded(call)
+        and _is_mutating_tool_call(call, tool_mutation_map=tool_mutation_map)
         for call in lane
     ):
         return True
     world_actions = getattr(call_outcome, "world_actions", ())
     if world_actions:
         for action in world_actions:
+            if not _call_succeeded(action):
+                continue
             if isinstance(action, Mapping):
                 action_name = str(
                     action.get("name") or action.get("tool") or action.get("action") or ""
@@ -1867,7 +1945,7 @@ def _has_hybrid_world_activity(
                     if _is_mutating_tool_call(action, tool_mutation_map=tool_mutation_map):
                         return True
                     continue
-            return True
+                return True
     world_diff = getattr(call_outcome, "world_diff", None)
     if isinstance(world_diff, Mapping):
         changes = world_diff.get("changes")
@@ -3443,6 +3521,8 @@ class HostedScheduler:
         self._bundle_dir: Path | None = (
             Path(resolved_bundle_dir) if resolved_bundle_dir is not None else None
         )
+        # P2-4: Cache tools.json mutation flags once per bundle instead of sync disk I/O per sub-goal.
+        self._tool_mutation_map: dict[str, bool] = _load_tool_mutation_map(self._bundle_dir)
         self._world_factory = world_factory
         self._call_runner = call_runner
         self._outbound = outbound
@@ -5511,15 +5591,23 @@ class HostedScheduler:
                     )
                 )
                 continue
+            tool_mut_map = getattr(self, "_tool_mutation_map", None)
+            if tool_mut_map is None:
+                tool_mut_map = _load_tool_mutation_map(self._bundle_dir)
             verdict = _classify_check(
                 outcome.value,
                 require_explicit_or_evidence=has_private_oracle and not effective_judged,
                 has_activity=_has_hybrid_world_activity(
                     lane,
                     call_outcome,
-                    tool_mutation_map=_load_tool_mutation_map(self._bundle_dir),
+                    tool_mutation_map=tool_mut_map,
                 ),
-                allow_silent_noop=_allows_zero_activity(goal),
+                allow_silent_noop=_allows_read_only_guard(
+                    goal,
+                    has_read_only_activity=_has_committed_read_only_activity(
+                        lane, tool_mutation_map=tool_mut_map
+                    ),
+                ),
             )
             both = effective_judged and getattr(goal, "both", False)
             if verdict.broken and (both or not effective_judged):

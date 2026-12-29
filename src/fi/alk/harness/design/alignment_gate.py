@@ -26,8 +26,8 @@ from ..folder import is_empty_setup_source
 from ..materialized_runner import (
     MaterializedGrade,
     _match_check_for_goal,
+    classify_unmatched_corpus_sub_goal,
     grade_materialized_response,
-    is_overall_summary_sub_goal,
 )
 
 ALIGNMENT_REPORT_FILENAME = "alignment_report.json"
@@ -1826,6 +1826,8 @@ _SQL_GENERIC_BRIEF_WORDS: frozenset[str] = frozenset(
         "values",
         "semantics",
         "handling",
+        "handled",
+        "treated",
         "behavior",
         "behaviour",
         "check",
@@ -1835,6 +1837,10 @@ _SQL_GENERIC_BRIEF_WORDS: frozenset[str] = frozenset(
         "fix",
         "bug",
         "bugs",
+        "issue",
+        "issues",
+        "error",
+        "errors",
         "trap",
         "traps",
         "row",
@@ -1867,8 +1873,80 @@ _SQL_GENERIC_BRIEF_WORDS: frozenset[str] = frozenset(
         "data",
         "records",
         "items",
+        # Common English stopwords / connectors after "NULL" (P1-4)
+        "for",
+        "with",
+        "from",
+        "into",
+        "onto",
+        "over",
+        "under",
+        "when",
+        "where",
+        "which",
+        "while",
+        "that",
+        "this",
+        "these",
+        "those",
+        "are",
+        "was",
+        "were",
+        "been",
+        "being",
+        "not",
+        "all",
+        "any",
+        "and",
+        "the",
+        "per",
+        "each",
+        "every",
+        "only",
+        "also",
+        "then",
+        "than",
+        "active",
+        "inactive",
+        "missing",
+        "empty",
+        "zero",
+        "default",
+        "defaults",
+        "properly",
+        "correctly",
+        "calculation",
+        "calculations",
     }
 )
+
+
+def _sql_column_variants(token: str) -> tuple[str, ...]:
+    """Return singular/plural variants for SQL column matching (e.g. ``emails`` <-> ``email``)."""
+    tok = token.strip().lower()
+    if not tok:
+        return ()
+    variants: list[str] = [tok]
+    if len(tok) > 4 and tok.endswith("ies"):
+        variants.append(tok[:-3] + "y")
+    elif len(tok) > 4 and tok.endswith("es"):
+        variants.append(tok[:-2])
+        variants.append(tok[:-1])
+    elif len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        variants.append(tok[:-1])
+    if not tok.endswith("s"):
+        variants.append(tok + "s")
+    return tuple(dict.fromkeys(variants))
+
+
+def _matches_ddl_col(token: str, ddl_cols: set[str]) -> bool:
+    for var in _sql_column_variants(token):
+        if var in ddl_cols:
+            return True
+        for col in ddl_cols:
+            if col == var or col.startswith(f"{var}_") or col.endswith(f"_{var}"):
+                return True
+    return False
 
 
 def _extract_ddl_columns(ddl_sql: str) -> set[str]:
@@ -1933,14 +2011,34 @@ def _extract_sqlfix_claimed_columns(
         ):
             _add_col(stem)
 
-    # 2. Explicit "NULL <concept>" / "NULL-semantics <concept>" / "column `<col>`" / backticked identifiers
+    # 2. Explicit backticked / quoted column identifiers (always checked)
     for pat in (
-        r"\bnull(?:[\s_-]+semantics?)?\s+([a-z][a-z0-9_]{2,})\b",
         r"\b(?:column|field)\s+[`'\"]([a-z][a-z0-9_]{2,})[`'\"]",
         r"`([a-z][a-z0-9_]{2,})`",
     ):
         for m in re.finditer(pat, combined, flags=re.IGNORECASE):
             _add_col(m.group(1))
+
+    # 3. "NULL <concept>" / "NULL-semantics <concept>" (P1-4: filter stopwords + fold plurals against DDL)
+    for m in re.finditer(
+        r"\bnull(?:[\s_-]+semantics?)?\s+([a-z][a-z0-9_]{2,})\b",
+        combined,
+        flags=re.IGNORECASE,
+    ):
+        cand = m.group(1).strip().lower()
+        if cand in _SQL_GENERIC_BRIEF_WORDS or cand in _SQL_DDL_SKIP_KEYWORDS:
+            continue
+        if ddl_cols and not _matches_ddl_col(cand, ddl_cols):
+            continue
+        # Normalize plural capture (e.g. "emails") to matching DDL column when available
+        if ddl_cols:
+            matched_var = next(
+                (v for v in _sql_column_variants(cand) if v in ddl_cols),
+                cand,
+            )
+            _add_col(matched_var)
+        else:
+            _add_col(cand)
 
     return claimed
 
@@ -1951,9 +2049,6 @@ _HYBRID_ERP_TOOL_KEYWORDS: tuple[str, ...] = (
     "post_invoice",
     "flag_discrepancy",
     "purchase_order",
-    "invoice",
-    "vendor",
-    "gstin",
     "erp",
 )
 
@@ -2041,6 +2136,33 @@ def _audit_hybrid_world_seeding_stage_b(
             po_in_base_world = False
 
     seeded_ok = (not setup_is_empty) or po_in_base_world
+    split = str(scenario_doc.get("split") or "train").strip().lower()
+    occluded_set = {
+        str(k)
+        for k in (ground_truth.get("occluded_fields") or ())
+        if isinstance(k, str)
+    }
+    po_is_graded_field = "po_number" in fields and "po_number" not in occluded_set
+    # P0-2: On `split == "test"`, public `setup.py` MUST NOT leak a graded `po_number`.
+    # Warn rather than deadlocking against INV-2 if `po_number` is graded and absent from base world-ir.
+    if not seeded_ok and split == "test" and po_is_graded_field:
+        return [
+            AlignmentCheck(
+                id="hybrid.world_seeding",
+                stage="B",
+                claim="hybrid document scenario seeds its invoice PO/world state without leaking test-split graded GT",
+                observed="setup_empty=True, po_in_base_world=False, test_split_graded_po=True",
+                verdict="WARN",
+                severity="WARN",
+            )
+        ]
+    # P2-6: On non-empty setup.py (train split), also verify setup.py seeds the scenario PO or purchase_orders.
+    setup_seeds_po = (
+        not setup_is_empty
+        and (po_number in setup_source or "purchase_orders" in setup_source)
+    )
+    if not po_in_base_world and not setup_is_empty and not setup_seeds_po:
+        seeded_ok = False
     return [
         AlignmentCheck(
             id="hybrid.world_seeding",
@@ -2241,7 +2363,10 @@ def _audit_procedural_stage_b(
             missing_cols = [
                 col
                 for col in claimed_cols
-                if not re.search(rf"\b{re.escape(col)}[a-z0-9_]*\b", sql_corpus)
+                if not any(
+                    re.search(rf"\b{re.escape(var)}[a-z0-9_]*\b", sql_corpus)
+                    for var in _sql_column_variants(col)
+                )
             ]
             checks.append(
                 AlignmentCheck(
@@ -2260,7 +2385,11 @@ def _audit_procedural_stage_b(
         )
         if re.search(r"\bnull(?:[\s_-]+semantics?|[\s_-]+values?|[\s_-]+handling)\b", brief_title, re.IGNORECASE):
             has_null_concept = bool(
-                re.search(r"\b(?:null|coalesce|ifnull|nullif|not\s+in)\b", sql_corpus, re.IGNORECASE)
+                re.search(
+                    r"\b(?:null|coalesce|ifnull|nullif|not\s+in|is\s+(?:not\s+)?distinct\s+from)\b",
+                    sql_corpus,
+                    re.IGNORECASE,
+                )
             )
             checks.append(
                 AlignmentCheck(
@@ -2995,11 +3124,9 @@ def _declared_resolvable_sub_goals(
         low = name.lower()
         if low.startswith(("state:", "calls:")):
             continue
-        if is_overall_summary_sub_goal(name, verifier_id):
-            continue
-        # Free-form human prose labels containing whitespace (e.g. "Zero berth overlap") are
-        # descriptive tags, not machine-resolvable verifier check IDs.
-        if " " in name and not low.startswith(("field:", "entity:", "check:")):
+        # P1-1 / P1-2: Share the EXACT same classification predicate with materialized_runner
+        # so Stage C and runtime NEVER diverge on descriptive or whitespace-named sub-goals!
+        if classify_unmatched_corpus_sub_goal(name, verifier_id) == "overall_fallback":
             continue
         if checks_dir is not None and (checks_dir / f"{name}.py").is_file():
             continue

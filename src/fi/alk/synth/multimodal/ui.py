@@ -1207,7 +1207,7 @@ def _saas_kit_css(
       margin: 0; padding: 0;
       width: 100%; height: 100%;
       background: {theme.page_bg}; color: {theme.text};
-      font-family: {theme.font_family}; font-size: {"13px" if is_mobile else "13px"}; line-height: 1.35;
+      font-family: {theme.font_family}; font-size: 13px; line-height: 1.35;
       overflow: hidden;
     }}
     .app-frame {{
@@ -1239,7 +1239,7 @@ def _saas_kit_css(
     .nav-item.active {{ background: rgba(255,255,255,0.16); font-weight: 700; }}
     .main {{
       flex: 1; min-width: 0; padding: {pad};
-      display: flex; flex-direction: column; gap: {"12px" if is_mobile else "12px"}; overflow: hidden; position: relative;
+      display: flex; flex-direction: column; gap: 12px; overflow: hidden; position: relative;
     }}
     .header-row {{
       display: flex; justify-content: space-between; align-items: {"flex-start" if is_mobile else "center"}; gap: 8px;

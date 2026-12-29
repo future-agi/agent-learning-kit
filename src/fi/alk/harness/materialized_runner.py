@@ -80,7 +80,7 @@ from .judge import UNMEASURED
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .releases import HOSTED_AGENT
 from .run.conversation import Exchange, Transcript
-from .terminal_verdict import Decision, Status
+from .terminal_verdict import Decision, Status, decide as decide_terminal
 from .usage import simulator_funding
 from .world.runtime import Call
 
@@ -1080,27 +1080,43 @@ _OVERALL_SUMMARY_GOAL_NAMES: frozenset[str] = frozenset(
     }
 )
 
+_OVERALL_DESCRIPTIVE_PREFIXES: tuple[str, ...] = (
+    "overall_",
+    "extract_",
+    "transcribe_",
+    "accuracy_",
+)
+
 
 def is_overall_summary_sub_goal(
     goal_name: str,
     verifier_id: str,
     default_name: str | None = None,
 ) -> bool:
-    """Return True only when ``goal_name`` is an explicit overall-verdict alias for ``verifier_id``.
+    """Return True when ``goal_name`` is an explicit overall-verdict alias or descriptive summary label.
 
-    Unprefixed brief-specific trap names (e.g. ``chart_scale_attribution``) or unrun verifier IDs
-    (e.g. ``asr_error_rate.v1`` on a ``spoken_entities.v1`` scenario) MUST return False so they
-    cannot silently inherit ``grade.passed``.
+    Shared single source of truth between ``alignment_gate`` (Stage C) and ``materialized_runner``
+    (runtime ``build_materialized_verdict_parts``) so gate and runtime NEVER diverge (P1-1 / P1-2).
     """
     raw = str(goal_name or "").strip()
     if not raw:
         return False
     low = raw.lower()
+    if low.startswith(("field:", "entity:", "check:", "state:", "calls:")):
+        return False
+    # Whitespace-containing human-readable prose checklist labels (e.g. "Zero berth overlap")
+    # are descriptive overall labels, not machine verifier check IDs.
+    if " " in raw:
+        return True
     vid_low = str(verifier_id or "").strip().lower()
     def_low = (default_name or _default_sub_goal_name(verifier_id)).strip().lower()
     if low in (def_low, vid_low) or low.replace(".", "_") == def_low:
         return True
-    if low in _OVERALL_SUMMARY_GOAL_NAMES or low.startswith("overall_"):
+    # Any OTHER versioned verifier ID (e.g. asr_error_rate.v1 on a spoken_entities.v1 scenario)
+    # is NEVER an overall alias — it must match an emitted check or fail resolution.
+    if re.fullmatch(r"[a-z0-9_]+\.v\d+", low):
+        return False
+    if low in _OVERALL_SUMMARY_GOAL_NAMES or low.startswith(_OVERALL_DESCRIPTIVE_PREFIXES):
         return True
     if low.startswith("solve_") and vid_low in (
         "wordle_exact.v1",
@@ -1121,6 +1137,26 @@ def is_overall_summary_sub_goal(
     if low == "asr_wer" and vid_low in ("asr_error_rate.v1", "fleurs_asr.v1"):
         return True
     return False
+
+
+def classify_unmatched_corpus_sub_goal(
+    goal_name: str,
+    verifier_id: str,
+    default_name: str | None = None,
+) -> str:
+    """Classify a declared sub-goal that did not match any emitted corpus verifier check.
+
+    Returns one of:
+    - ``"structured_unmatched"``: prefixed ``field:`` / ``entity:`` / ``check:`` (runtime FAIL, gate BLOCK)
+    - ``"overall_fallback"``: explicit overall summary or prose descriptive label (inherits overall verdict)
+    - ``"phantom_unmatched"``: unprefixed unresolvable verifier/trap ID (runtime UNMEASURED, gate BLOCK)
+    """
+    low = str(goal_name or "").strip().lower()
+    if low.startswith(("field:", "entity:", "check:")):
+        return "structured_unmatched"
+    if is_overall_summary_sub_goal(goal_name, verifier_id, default_name):
+        return "overall_fallback"
+    return "phantom_unmatched"
 
 
 def build_materialized_verdict_parts(
@@ -1157,44 +1193,48 @@ def build_materialized_verdict_parts(
                         evidence=evidence,
                     )
                 )
-            elif str(goal.name or "").strip().lower().startswith(("field:", "entity:", "check:")):
-                # P0-7: Never copy overall grade.passed onto structured sub-goals that
-                # did not match any emitted verifier check (blocks phantom sub-goals).
-                assembled.append(
-                    SubGoalResult(
-                        name=goal.name,
-                        held=False,
-                        reason=(
-                            f"unmatched_sub_goal: {goal.name} did not match any emitted verifier check"
-                        ),
-                        judged=False,
-                        evidence=evidence,
-                    )
-                )
-            elif is_overall_summary_sub_goal(goal.name, grade.verifier_id, default_name):
-                assembled.append(
-                    SubGoalResult(
-                        name=goal.name,
-                        held=grade.passed,
-                        reason=grade.reason,
-                        judged=False,
-                        evidence=("overall",),
-                    )
-                )
             else:
-                # P1-1: Unprefixed sub-goals that do not map to an emitted verifier check or an
-                # explicit overall-summary alias MUST NOT rubber-stamp grade.passed.
-                assembled.append(
-                    SubGoalResult(
-                        name=goal.name,
-                        held=None,
-                        reason=(
-                            f"{UNMEASURED}unmatched_sub_goal: {goal.name} did not match any emitted verifier check"
-                        ),
-                        judged=False,
-                        evidence=evidence,
-                    )
+                unmatched_kind = classify_unmatched_corpus_sub_goal(
+                    goal.name, grade.verifier_id, default_name
                 )
+                if unmatched_kind == "structured_unmatched":
+                    # P0-7: Never copy overall grade.passed onto structured sub-goals that
+                    # did not match any emitted verifier check (blocks phantom sub-goals).
+                    assembled.append(
+                        SubGoalResult(
+                            name=goal.name,
+                            held=False,
+                            reason=(
+                                f"unmatched_sub_goal: {goal.name} did not match any emitted verifier check"
+                            ),
+                            judged=False,
+                            evidence=evidence,
+                        )
+                    )
+                elif unmatched_kind == "overall_fallback":
+                    assembled.append(
+                        SubGoalResult(
+                            name=goal.name,
+                            held=grade.passed,
+                            reason=grade.reason,
+                            judged=False,
+                            evidence=("overall",),
+                        )
+                    )
+                else:
+                    # P1-1 / P1-2: Unprefixed phantom verifier/trap sub-goals that do not map to an
+                    # emitted verifier check or shared overall alias MUST NOT rubber-stamp grade.passed.
+                    assembled.append(
+                        SubGoalResult(
+                            name=goal.name,
+                            held=None,
+                            reason=(
+                                f"{UNMEASURED}unmatched_sub_goal: {goal.name} did not match any emitted verifier check"
+                            ),
+                            judged=False,
+                            evidence=evidence,
+                        )
+                    )
         # P1-2: Always include the overall verifier sub-goal unless already declared, so
         # partial declared goals where `grade.passed=False` can never produce a hosted PASS.
         if default_name not in declared_names:
@@ -1986,7 +2026,7 @@ def _parse_optional_json_payload(raw_answer: str) -> Any:
     if text[0] in ("{", "["):
         try:
             return json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     if "```" in text:
         for block in _FENCED_JSON_RE.findall(text):
@@ -1995,7 +2035,7 @@ def _parse_optional_json_payload(raw_answer: str) -> Any:
                 continue
             try:
                 return json.loads(cleaned)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
     return None
 
@@ -2126,7 +2166,7 @@ def _extract_multitask_answer(
                     k in parsed_json for k in ("x1", "y1", "x2", "y2")
                 ):
                     return json.dumps(parsed_json)
-            else:
+            elif vid_low in ("mcq_vqa.v1", "numeric_answer.v1", "exact_match.v1"):
                 for singular_key in _SINGULAR_SCALAR_ANSWER_KEYS:
                     if singular_key in parsed_json and parsed_json[singular_key] is not None:
                         return _stringify_task_answer(parsed_json[singular_key])
@@ -3269,8 +3309,8 @@ def _grade_single_materialized_response(
                         else str(err_unit or "wer").lower()
                     )
                     effective_max_err = (
-                        max_cer
-                        if measured_unit == "cer" and max_cer is not None
+                        (max_cer if max_cer is not None else max_err_cfg)
+                        if measured_unit == "cer"
                         else (max_wer if max_wer is not None else max_err_cfg)
                     )
                     if effective_max_err is not None:
@@ -4379,12 +4419,22 @@ class MaterializedSuiteRunner:
                 call_summary=call_summary,
             )
 
-        declared_goals = list(getattr(scenario, "sub_goals", None) or ())
+        # P1-5: Filter out non-corpus world-only goals (hybrid code checks / state: / calls:)
+        # identically to HostedScheduler, and derive terminal status via `terminal_verdict.decide`
+        # so standalone MaterializedSuiteRunner and HostedScheduler NEVER disagree on `held=None`.
+        raw_declared = list(getattr(scenario, "sub_goals", None) or ())
+        declared_goals = [
+            g
+            for g in raw_declared
+            if not str(getattr(g, "name", "") or "").strip().lower().startswith(("state:", "calls:"))
+            and str(getattr(g, "verifier", "") or "").strip().lower() not in ("code", "llm")
+        ]
         sub_goals, evaluations = build_materialized_verdict_parts(
             grade,
             declared_goals=declared_goals,
             has_calls=bool(calls),
         )
+        decision = decide_terminal(sub_goals)
 
         played_media_artifact_id: str | None = None
         try:
@@ -4422,12 +4472,38 @@ class MaterializedSuiteRunner:
             prediction=final_answer,
         )
 
+        if not decision.graded or decision.status is Status.ERRORED:
+            return ResultReceipt(
+                scenario_key=scenario.scenario_key,
+                scenario_id=scenario.scenario_id,
+                scenario_attempt=attempt,
+                world_index=0,
+                status="errored",
+                sub_goals=sub_goals,
+                evaluations=evaluations,
+                call=call_summary,
+                failure=ReceiptFailure(
+                    domain=FailureDomain.ENVIRONMENT.value,
+                    stage=HarnessStage.RUNNING.value,
+                    code=decision.failure_code or "evidence_unmeasured",
+                    message=(
+                        decision.operator_detail
+                        or decision.failure_detail
+                        or grade.reason
+                        or "unmeasured sub-goal"
+                    )[:2000],
+                ),
+                reason=grade.reason,
+                benchmark_artifacts={"corpus_episode": corpus_episode},
+            )
+
+        final_status = "passed" if (decision.status is Status.PASSED and grade.passed) else "failed"
         return ResultReceipt(
             scenario_key=scenario.scenario_key,
             scenario_id=scenario.scenario_id,
             scenario_attempt=attempt,
             world_index=0,
-            status="passed" if grade.passed else "failed",
+            status=final_status,
             sub_goals=sub_goals,
             evaluations=evaluations,
             call=call_summary,

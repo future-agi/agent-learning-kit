@@ -703,4 +703,44 @@ def test_wave2_p1_s6_dashboard_qa_brief_alignment_and_seed_diversity(
     assert critique_vqa(full_gt) == []
 
 
+def test_wave2_p1_3_materialize_visual_dashboard_wires_brief_and_spec(
+    live_chromium: str,
+) -> None:
+    """W2-P1-3: Production materialize_visual passes brief & spec into generate_dashboard_qa."""
+    cases = [
+        (
+            "Inspect the dual-axis revenue vs operating margin secondary scale attribution.",
+            {"dual_axis_peak_bar", "dual_axis_secondary_readoff"},
+        ),
+        (
+            "Analyze the Quarterly EBITDA waterfall bridge step delta and closing variance.",
+            {"waterfall_bridge_step", "cross_panel_waterfall_table"},
+        ),
+        (
+            "Look up regional cohort retention inside the heatmap matrix panel.",
+            {"heatmap_cell_lookup"},
+        ),
+    ]
+    for prompt_text, expected_types in cases:
+        res = materialize_visual(
+            {
+                "domain": "dashboard",
+                "panels": 6,
+                "max_questions": 1,
+                "prompt": prompt_text,
+            },
+            seed=505,
+            split="train",
+        )
+        assert res.quality["passed"] is True
+        tasks = res.ground_truth["tasks"]
+        assert len(tasks) == 1
+        assert tasks[0]["qa_type"] in expected_types, (
+            f"materialize_visual for {prompt_text!r} selected {tasks[0]['qa_type']!r}, "
+            f"expected one of {expected_types}"
+        )
+        assert critique_vqa(res.ground_truth, prompt=res.prompt) == []
+
+
+
 

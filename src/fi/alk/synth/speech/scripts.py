@@ -782,12 +782,20 @@ _CROSSTALK_ALIAS_SUBSTRINGS: tuple[str, ...] = (
 )
 
 
+_NEGATED_CROSSTALK_RE = re.compile(
+    r"(?:^|_)(?:no|non|without|disable|disabled|zero|suppress|suppressed|exclude|excluded)_"
+    r"|_(?:free|none|off|disabled)(?:$|_)"
+)
+
+
 def is_crosstalk_alias(value: Any) -> bool:
     """Return True when ``value`` names a crosstalk / competing-speaker category or mutation."""
     if not isinstance(value, str):
         return False
     cleaned = re.sub(r"[\s\-]+", "_", value.strip().lower()).strip("_")
     if not cleaned:
+        return False
+    if _NEGATED_CROSSTALK_RE.search(cleaned):
         return False
     if HARD_CONTENT_ALIASES.get(cleaned) == "crosstalk_trap":
         return True
@@ -796,12 +804,20 @@ def is_crosstalk_alias(value: Any) -> bool:
 
 def resolve_hard_content_category(category: str, *, seed: int = 0) -> str:
     """Resolve short aliases (``gstin``, ``pan``, ``ifsc``, ``lakh_crore``, ``otp``, crosstalk) or ``auto``."""
-    cleaned = re.sub(r"[\s\-]+", "_", str(category or "").strip().lower()).strip("_")
+    raw = str(category or "").strip()
+    if "," in raw:
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        resolved_parts = [resolve_hard_content_category(p, seed=seed) for p in parts]
+        for rp in resolved_parts:
+            if rp in HARD_CONTENT_CATEGORIES and rp != "crosstalk_trap":
+                return rp
+        return resolved_parts[0] if resolved_parts else ""
+    cleaned = re.sub(r"[\s\-]+", "_", raw.lower()).strip("_")
     if cleaned == "auto":
         return HARD_CONTENT_CATEGORIES[int(seed) % len(HARD_CONTENT_CATEGORIES)]
     if cleaned in HARD_CONTENT_ALIASES:
         return HARD_CONTENT_ALIASES[cleaned]
-    if any(tok in cleaned for tok in _CROSSTALK_ALIAS_SUBSTRINGS):
+    if is_crosstalk_alias(cleaned):
         return "crosstalk_trap"
     return cleaned
 

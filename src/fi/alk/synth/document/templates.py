@@ -3204,17 +3204,40 @@ def _calibrate_invoice_scale_for_overwrite(
         new_tax = (new_cgst + new_sgst + new_igst).quantize(cent, rounding=ROUND_HALF_UP)
         is_rcm = str(out.get("reverse_charge", "")).strip().lower() in ("yes", "true", "1")
         new_grand = new_sub if is_rcm else (new_sub + new_tax).quantize(cent, rounding=ROUND_HALF_UP)
-        # Ensure printed grand_total stays strictly different from target_grand.
+        # Ensure printed grand_total stays strictly different from target_grand without recursing
+        # with stale summary totals when target_grand is small (< ~₹25).
         if abs(new_grand - target_grand) < Decimal("1.00") and lines_copy:
-            lines_copy[0]["unit_price"] = (lines_copy[0]["unit_price"] + Decimal("50.00")).quantize(
-                cent, rounding=ROUND_HALF_UP
-            )
-            return _calibrate_invoice_scale_for_overwrite(
-                {**out, "lines": lines_copy, "grand_total": new_grand, "tax_amount": new_tax},
-                target_grand,
-                family=family,
-                rng=rng,
-            )
+            ln0 = lines_copy[0]
+            qty0 = max(1, int(ln0.get("qty") or 1))
+            rate0 = int(ln0["gst_rate"])
+            hk0 = (str(ln0["hsn"]), rate0)
+            old_taxable0 = ln0["taxable"]
+            old_cgst0 = ln0["cgst"]
+            old_sgst0 = ln0["sgst"]
+            old_igst0 = ln0["igst"]
+            bumped_up = (ln0["unit_price"] + Decimal("50.00")).quantize(cent, rounding=ROUND_HALF_UP)
+            new_taxable0 = (bumped_up * qty0).quantize(cent, rounding=ROUND_HALF_UP)
+            sp0 = compute_gst_split(new_taxable0, rate0, v_sc, b_sc)
+            ln0["unit_price"] = bumped_up
+            ln0["unit_price_str"] = format_indian_currency(bumped_up)
+            ln0["taxable"] = new_taxable0
+            ln0["taxable_str"] = format_indian_currency(new_taxable0)
+            ln0["cgst"] = sp0["cgst"]
+            ln0["sgst"] = sp0["sgst"]
+            ln0["igst"] = sp0["igst"]
+            ln0["line_gross"] = (new_taxable0 + sp0["total_tax"]).quantize(cent, rounding=ROUND_HALF_UP)
+            ln0["line_gross_str"] = format_indian_currency(ln0["line_gross"])
+            new_sub = (new_sub - old_taxable0 + new_taxable0).quantize(cent, rounding=ROUND_HALF_UP)
+            new_cgst = (new_cgst - old_cgst0 + sp0["cgst"]).quantize(cent, rounding=ROUND_HALF_UP)
+            new_sgst = (new_sgst - old_sgst0 + sp0["sgst"]).quantize(cent, rounding=ROUND_HALF_UP)
+            new_igst = (new_igst - old_igst0 + sp0["igst"]).quantize(cent, rounding=ROUND_HALF_UP)
+            hsn_agg[hk0]["taxable"] += new_taxable0 - old_taxable0
+            hsn_agg[hk0]["cgst"] += sp0["cgst"] - old_cgst0
+            hsn_agg[hk0]["sgst"] += sp0["sgst"] - old_sgst0
+            hsn_agg[hk0]["igst"] += sp0["igst"] - old_igst0
+            hsn_agg[hk0]["total_tax"] += sp0["total_tax"] - (old_cgst0 + old_sgst0 + old_igst0)
+            new_tax = (new_cgst + new_sgst + new_igst).quantize(cent, rounding=ROUND_HALF_UP)
+            new_grand = new_sub if is_rcm else (new_sub + new_tax).quantize(cent, rounding=ROUND_HALF_UP)
         out["lines"] = lines_copy
         out["subtotal"] = new_sub
         out["subtotal_str"] = format_indian_currency(new_sub)

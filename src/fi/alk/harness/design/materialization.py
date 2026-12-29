@@ -17,7 +17,10 @@ Connects the standard design pipeline (`Design -> Scenario -> Seal -> Run`) to
 
 from __future__ import annotations
 
+import ast
+import datetime as _dt
 import hashlib
+from decimal import Decimal
 import hmac
 import importlib
 import inspect
@@ -41,6 +44,7 @@ from ..folder import (
     EMPTY_SETUP,
     SCENARIOS,
     check_file,
+    is_empty_setup_source,
     plain_name,
     read_all,
     write_index,
@@ -1994,8 +1998,8 @@ def _synthesize_auto_hybrid_seed_rows(
         col_types = dict(meta.get("column_types") or {})
         rec: dict[str, Any] = {}
         for k, v in sample.items():
-            # Avoid colliding with auto-increment integer primary keys when inserting fresh rows
-            if k.lower() == "id" and isinstance(v, int):
+            # P2-5: Avoid colliding with PKs or UNIQUE columns copied verbatim from sample rows.
+            if k.lower() in ("id", "email", "pan", "gstin", "vendor_gstin", "po_number", "invoice_number", "invoice_no"):
                 continue
             rec[k] = v
         return cols, rec, col_types
@@ -2089,6 +2093,24 @@ def _synthesize_auto_hybrid_seed_rows(
     return planned
 
 
+def _coerce_setup_primitive(val: Any) -> Any:
+    """Coerce values to safe Python literals before repr() in generated setup.py (P2-5)."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, Decimal):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, (_dt.datetime, _dt.date)):
+        return val.isoformat()
+    if isinstance(val, Mapping):
+        return {str(k): _coerce_setup_primitive(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_coerce_setup_primitive(v) for v in val]
+    return str(val)
+
+
 def _render_hybrid_setup_py(planned_rows: Sequence[Mapping[str, Any]]) -> str:
     """Render deterministic ``setup.py`` code seeding planned rows via the standard ALK World API."""
     if not planned_rows:
@@ -2099,7 +2121,9 @@ def _render_hybrid_setup_py(planned_rows: Sequence[Mapping[str, Any]]) -> str:
         cols = row.get("columns")
         if not table or not isinstance(cols, Mapping) or not cols:
             continue
-        entries.append((table, {str(k): cols[k] for k in sorted(cols)}))
+        entries.append(
+            (table, {str(k): _coerce_setup_primitive(cols[k]) for k in sorted(cols)})
+        )
     if not entries:
         return EMPTY_SETUP
     rows_literal = repr(entries)
@@ -2996,12 +3020,80 @@ def _load_scenario_hybrid_context(
     return gt_parsed, world_bindings, canonical_facts, field_schema
 
 
+def _extract_setup_py_literals(setup_source: str) -> list[Any]:
+    """Extract constant string/numeric literals from a scenario ``setup.py`` via AST (with regex fallback)."""
+    literals: list[Any] = []
+    try:
+        tree = ast.parse(setup_source)
+    except SyntaxError:
+        for m in re.finditer(r"""'([^']{2,})'|"([^"]{2,})"|\b(\d+(?:\.\d+)?)\b""", setup_source):
+            tok = m.group(1) or m.group(2) or m.group(3)
+            if tok is not None:
+                literals.append(tok)
+        return literals
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, int, float)):
+            if isinstance(node.value, bool):
+                continue
+            literals.append(node.value)
+    return literals
+
+
+def check_hybrid_setup_py_test_leak(
+    *,
+    setup_source: str,
+    ground_truth: Mapping[str, Any] | None,
+    split: str,
+    scenario_key: str = "",
+    field_schema: Mapping[str, Any] | None = None,
+    sub_goals: Sequence[Any] | None = None,
+) -> list[str]:
+    """P0-2: Fail-closed INV-2 check ensuring ``test``-split public ``setup.py`` never leaks held-out GT."""
+    if normalize_split(split, default="train") != "test" or is_empty_setup_source(setup_source):
+        return []
+    graded_keys, graded_gt = _collect_graded_gt_fields(
+        ground_truth, field_schema=field_schema, sub_goals=sub_goals
+    )
+    del graded_keys
+    if not graded_gt:
+        return []
+
+    recorded_discs = (
+        ground_truth.get("injected_discrepancies")
+        if isinstance(ground_truth, Mapping)
+        else None
+    ) or ()
+    allowed_disc_values: list[Any] = []
+    if isinstance(recorded_discs, Sequence) and not isinstance(recorded_discs, (str, bytes)):
+        for disc in recorded_discs:
+            if isinstance(disc, Mapping) and "seed_value" in disc:
+                sv = disc["seed_value"]
+                mv = disc.get("media_value")
+                if not _value_contains_gt(sv, mv):
+                    allowed_disc_values.append(sv)
+
+    prefix = f"{scenario_key}: " if scenario_key else ""
+    violations: list[str] = []
+    seen_leaked_keys: set[str] = set()
+    for lit in _extract_setup_py_literals(setup_source):
+        if any(_values_equivalent(lit, av) for av in allowed_disc_values):
+            continue
+        leaked_key = _find_leaked_graded_gt_key(lit, graded_gt)
+        if leaked_key is not None and leaked_key not in seen_leaked_keys:
+            seen_leaked_keys.add(leaked_key)
+            violations.append(
+                f"{prefix}INV-2 holdout contamination: test-split setup.py leaks held-out "
+                f"ground-truth value for {leaked_key!r}"
+            )
+    return violations
+
+
 def verify_hybrid_world_seed_inv2(
     root: Path,
     *,
     extra_seed_paths: Sequence[Path] = (),
 ) -> list[str]:
-    """Verify no ``test``-split graded GT answers leak into per-scenario or combined hybrid seed SQL."""
+    """Verify no ``test``-split graded GT answers leak into hybrid seed SQL or public ``setup.py``."""
     root = Path(root)
     scenarios_dir = root / SCENARIOS
     if not scenarios_dir.is_dir() or scenarios_dir.is_symlink():
@@ -3039,6 +3131,22 @@ def verify_hybrid_world_seed_inv2(
         gt_parsed, world_bindings, canonical_facts, field_schema = _load_scenario_hybrid_context(
             root, scenario_dir, key, doc, mat_config
         )
+        per_setup = scenario_dir / "setup.py"
+        if per_setup.is_symlink():
+            violations.append(
+                f"{key}: INV-2 violation: setup.py must not be a symlink"
+            )
+        elif per_setup.is_file():
+            violations.extend(
+                check_hybrid_setup_py_test_leak(
+                    setup_source=per_setup.read_text(encoding="utf-8"),
+                    ground_truth=gt_parsed,
+                    split="test",
+                    scenario_key=key,
+                    field_schema=field_schema,
+                    sub_goals=doc.get("sub_goals"),
+                )
+            )
         per_seed = scenario_dir / HYBRID_WORLD_SEED_FILE
         if per_seed.is_symlink():
             violations.append(
@@ -3912,11 +4020,12 @@ def _write_single_materialized_scenario(
                 + "; ".join(consistency["mismatches"])
             )
     elif str(directive.get("type") or "").strip().lower() == "document":
-        # P0-4: When no explicit world_bindings are configured on a hybrid workspace containing
-        # ERP DB tables (purchase_orders / vendors / posted_invoices), automatically synthesize
-        # intent-aware scenario seed rows so setup.py populates the matching PO/vendor/posting!
+        # P0-4 + P0-2 (INV-2): When no explicit world_bindings are configured on a hybrid workspace
+        # containing ERP DB tables (purchase_orders / vendors / posted_invoices), automatically
+        # synthesize intent-aware scenario seed rows on `train` split (and on `test` split ONLY
+        # when zero held-out graded GT values leak into public `setup.py`!).
         auto_facts = _extract_scenario_facts_from_gt(ground_truth, scenario_facts)
-        planned_setup_rows = _synthesize_auto_hybrid_seed_rows(
+        candidate_rows = _synthesize_auto_hybrid_seed_rows(
             workspace,
             canonical_facts=auto_facts,
             scenario_key=key,
@@ -3926,6 +4035,42 @@ def _write_single_materialized_scenario(
             use_case=use_case,
             passes_when=passes_when,
         )
+        if candidate_rows and split == "test":
+            spec_inner_auto = directive.get("spec") if isinstance(directive.get("spec"), Mapping) else {}
+            ws_cfg_auto = _load_materialization_config(workspace)
+            eff_schema_auto = (
+                spec_inner_auto.get("field_schema")
+                if isinstance(spec_inner_auto.get("field_schema"), Mapping) and spec_inner_auto["field_schema"]
+                else (
+                    ws_cfg_auto.get("field_schema")
+                    if isinstance(ws_cfg_auto.get("field_schema"), Mapping) and ws_cfg_auto["field_schema"]
+                    else None
+                )
+            )
+            _, graded_gt_auto = _collect_graded_gt_fields(
+                ground_truth, field_schema=eff_schema_auto, sub_goals=raw_sub_goals
+            )
+            safe_rows: list[dict[str, Any]] = []
+            for row in candidate_rows:
+                cols = row.get("columns") if isinstance(row.get("columns"), Mapping) else {}
+                leaks_any = any(
+                    _find_leaked_graded_gt_key(val, graded_gt_auto) is not None
+                    for val in cols.values()
+                )
+                if not leaks_any:
+                    raw_gt_total = _parse_numeric_amount(graded_gt_auto.get("grand_total"))
+                    if raw_gt_total is not None and any(
+                        isinstance(val, (int, float))
+                        and not isinstance(val, bool)
+                        and abs(float(val) - round(raw_gt_total * 0.85, 2)) <= 0.02
+                        for val in cols.values()
+                    ):
+                        leaks_any = True
+                if not leaks_any:
+                    safe_rows.append(row)
+            planned_setup_rows = safe_rows
+        else:
+            planned_setup_rows = candidate_rows
 
     # R2-P0-1: Inject a 128-bit cryptographic nonce keyed by the private workspace seal secret
     # into private `ground_truth` before hashing so low-entropy spaces (e.g. 5-letter Wordle words)
@@ -4058,7 +4203,32 @@ def _write_single_materialized_scenario(
 
     # Write setup.py (real deterministic world seeding for hybrid scenarios, EMPTY_SETUP otherwise),
     # ready.py, and any deterministic Python check files.
+    # P0-2: Defense-in-depth INV-2 check on test-split setup.py before writing!
     setup_source = _render_hybrid_setup_py(planned_setup_rows) if planned_setup_rows else EMPTY_SETUP
+    if split == "test" and not is_empty_setup_source(setup_source):
+        setup_spec_inner = directive.get("spec") if isinstance(directive.get("spec"), Mapping) else {}
+        setup_ws_cfg = _load_materialization_config(workspace)
+        setup_eff_schema = (
+            setup_spec_inner.get("field_schema")
+            if isinstance(setup_spec_inner.get("field_schema"), Mapping) and setup_spec_inner["field_schema"]
+            else (
+                setup_ws_cfg.get("field_schema")
+                if isinstance(setup_ws_cfg.get("field_schema"), Mapping) and setup_ws_cfg["field_schema"]
+                else None
+            )
+        )
+        setup_leaks = check_hybrid_setup_py_test_leak(
+            setup_source=setup_source,
+            ground_truth=ground_truth,
+            split=split,
+            scenario_key=key,
+            field_schema=setup_eff_schema,
+            sub_goals=raw_sub_goals,
+        )
+        if setup_leaks:
+            if has_hybrid_bindings:
+                raise ValueError("; ".join(setup_leaks))
+            setup_source = EMPTY_SETUP
     (scenario_dir / "setup.py").write_text(setup_source, encoding="utf-8")
     (scenario_dir / "ready.py").write_text(EMPTY_READY, encoding="utf-8")
     catalogue = load_catalogue(workspace)
@@ -5971,6 +6141,23 @@ def verify_materialized_scenario_sealed(
         gt_parsed, world_bindings, canonical_facts, field_schema = _load_scenario_hybrid_context(
             suite_root, scenario_dir, entry_key, doc, mat_config
         )
+        per_setup = scenario_dir / "setup.py"
+        if per_setup.is_symlink():
+            raise ReleaseError(
+                "suite_inv2_violation",
+                f"{entry_key}: setup.py must not be a symlink",
+            )
+        if per_setup.is_file():
+            setup_leaks = check_hybrid_setup_py_test_leak(
+                setup_source=per_setup.read_text(encoding="utf-8"),
+                ground_truth=gt_parsed,
+                split="test",
+                scenario_key=entry_key,
+                field_schema=field_schema,
+                sub_goals=doc.get("sub_goals"),
+            )
+            if setup_leaks:
+                raise ReleaseError("suite_inv2_violation", "; ".join(setup_leaks[:8]))
         per_seed = scenario_dir / HYBRID_WORLD_SEED_FILE
         if per_seed.is_symlink():
             raise ReleaseError(

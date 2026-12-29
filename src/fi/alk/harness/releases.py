@@ -1998,7 +1998,7 @@ def _prove_all(
             if isinstance(sc_doc, dict) and isinstance(gt_doc, dict):
                 suite_pairs.append((sc_doc, gt_doc))
         if suite_pairs:
-            suite_alignment = audit_materialized_suite(suite_pairs)
+            suite_alignment = audit_materialized_suite(suite_pairs, world_dir=root)
             if suite_alignment.blocked:
                 align_failures: list[str] = []
                 for sc_key in suite_alignment.blocking_scenarios:

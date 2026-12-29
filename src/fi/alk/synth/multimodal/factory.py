@@ -551,11 +551,14 @@ def _generate_dashboard_rows(
                 viewport_width=vp_w,
                 viewport_height=vp_h,
             )
+            dash_brief = str(extra.get("brief") or extra.get("prompt") or "").strip() or None
             qas = generate_dashboard_qa(
                 dash,
                 seed=seed ^ 0x3A4B5C6D,
                 qa_types=qa_types_filter,
                 max_questions=questions_per_dashboard,
+                brief=dash_brief,
+                spec=spec,
             )
             rendered_dash, err = render_dashboard(dash, seed=seed & 0xFFFFFFFF)
             if rendered_dash is None:
@@ -1063,11 +1066,14 @@ def materialize_visual(
             dash_max_q = 3
         else:
             dash_max_q = 1
+        dash_brief = str(dash_extra.get("brief") or parsed.prompt or "").strip() or None
         qas = generate_dashboard_qa(
             dash,
             seed=int(seed) ^ 0x3A4B5C6D,
             qa_types=parsed.qa_types,
             max_questions=dash_max_q,
+            brief=dash_brief,
+            spec=synth_spec,
         )
         rendered_dash, dash_err = render_dashboard(
             dash,

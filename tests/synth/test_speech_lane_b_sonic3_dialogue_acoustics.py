@@ -1365,5 +1365,70 @@ def test_wave2_p2_both_legs_telephony_and_acoustic_profile_diversity(tmp_path: P
     assert len(rot_snrs) >= 4, f"expected diverse seeded SNRs, got {rot_snrs}"
 
 
+def test_wave2_p1_4_and_p2_2_single_utterance_crosstalk_aliases_and_negation_guard(
+    tmp_path: Path,
+) -> None:
+    """W2-P1-4: crosstalk aliases work in single-utterance materialize_utterance & generate_speech_rows;
+    W2-P2-2: negated crosstalk names never resolve to crosstalk_trap."""
+    from fi.alk.synth.spec import SynthSpec
+    from fi.alk.synth.speech.factory import generate_speech_rows
+    from fi.alk.synth.speech.scripts import is_crosstalk_alias, resolve_hard_content_category
+
+    # W2-P2-2: Negated strings must NOT match crosstalk aliases
+    for neg in (
+        "no_crosstalk",
+        "crosstalk_free",
+        "without_background_speaker",
+        "non_crosstalk",
+        "disable_competing_speaker",
+    ):
+        assert is_crosstalk_alias(neg) is False, f"Negated {neg!r} falsely matched crosstalk"
+        assert resolve_hard_content_category(neg) != "crosstalk_trap"
+    # Positive aliases still match, and comma-separated categories preserve primary category
+    assert is_crosstalk_alias("conflicting_crosstalk") is True
+    assert is_crosstalk_alias("competing_speaker") is True
+    assert resolve_hard_content_category("pan,conflicting_crosstalk") == "spelled_pan"
+
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+
+    # W2-P1-4a: materialize_utterance with conflicting_crosstalk succeeds without ValueError
+    res_single = materialize_utterance(
+        {
+            "domain": "hinglish_support",
+            "tts_backend": "cartesia",
+            "acoustic_profile": "telephony_8k",
+            "mutations": [{"op": "conflicting_crosstalk", "snr_db": 10.0}],
+        },
+        seed=811,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_single.media_bytes
+    assert any(
+        m.get("operator") == "call_center_crosstalk"
+        for m in res_single.ground_truth["mutations_applied"]
+    )
+
+    # W2-P1-4b: single-utterance generate_speech_rows with conflicting_crosstalk succeeds cleanly
+    spec = SynthSpec(
+        modality="speech_asr",
+        domain="hinglish_support",
+        count=1,
+        seed=812,
+        languages=["hinglish"],
+        tts_backend="cartesia",
+        perturb_profile="telephony_8k",
+        extra={"mutations": [{"op": "conflicting_crosstalk", "snr_db": 10.0}]},
+    )
+    rows, stats = generate_speech_rows(
+        spec,
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert stats.accepted == 1 and len(rows) == 1
+
+
+
 
 

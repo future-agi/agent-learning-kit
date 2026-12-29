@@ -1691,3 +1691,44 @@ def test_p1_torn_corner_populates_occluded_fields_and_invoice_overwrite_coherenc
         assert "grand_total" in res_inv.ground_truth["verifier_config"]["critical_fields"]
 
 
+def test_wave2_p2_calibrate_invoice_scale_small_target_no_stale_totals() -> None:
+    """Bonus P2: _calibrate_invoice_scale_for_overwrite never returns stale totals for target < ₹25."""
+    import random
+    from decimal import Decimal
+
+    from fi.alk.synth.document.templates import (
+        _calibrate_invoice_scale_for_overwrite,
+        amount_to_indian_words,
+        sample_gst_invoice_data,
+    )
+
+    rng = random.Random(109)
+    base = sample_gst_invoice_data(rng, n_lines=3)
+    # Test both tiny target (< ₹25) AND exact-collision target where abs(new_grand - target) < 1.00
+    for target in (Decimal("15.00"), Decimal("5.00")):
+        calibrated = _calibrate_invoice_scale_for_overwrite(
+            base,
+            target,
+            family="gst_invoice",
+            rng=random.Random(109),
+        )
+        sub = sum(ln["taxable"] for ln in calibrated["lines"])
+        cgst = sum(ln["cgst"] for ln in calibrated["lines"])
+        sgst = sum(ln["sgst"] for ln in calibrated["lines"])
+        igst = sum(ln["igst"] for ln in calibrated["lines"])
+        tax = cgst + sgst + igst
+        assert calibrated["subtotal"] == sub
+        assert calibrated["cgst_total"] == cgst
+        assert calibrated["sgst_total"] == sgst
+        assert calibrated["igst_total"] == igst
+        assert calibrated["tax_amount"] == tax
+        is_rcm = str(calibrated.get("reverse_charge", "")).strip().lower() in ("yes", "true", "1")
+        expected_grand = sub if is_rcm else (sub + tax)
+        assert calibrated["grand_total"] == expected_grand
+        assert calibrated["amount_in_words"] == amount_to_indian_words(expected_grand)
+        assert abs(calibrated["grand_total"] - target) >= Decimal("1.00")
+        assert sum(h["taxable"] for h in calibrated["hsn_summary"]) == sub
+        assert sum(h["total_tax"] for h in calibrated["hsn_summary"]) == tax
+
+
+

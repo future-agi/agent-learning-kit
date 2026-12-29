@@ -961,8 +961,9 @@ def test_p0_1_mcq_numeric_and_table_qa_accept_singular_json_wrappers() -> None:
 
 
 def test_p0_2_bbox_grounding_coordinate_frames_and_anti_weakening_guards() -> None:
-    """P0-2: Live S7 0-1000 rescaling, explicit normalized tags, box_2d, and disabled-lookalike rejection."""
-    from fi.alk.harness.corpora._verdict_vqa import bbox_grounding_verifier
+    """P0-2 / W2-P1-1 / W2-P1-2 / W2-P2-1 / W2-P2-7: Strict pixel primary, explicit tags,
+    paired (x,y)+bbox validation, DPR/box_2d edge cases, and RecursionError guard."""
+    from fi.alk.harness.corpora._verdict_vqa import bbox_grounding_verifier, table_qa_verifier
 
     def _grade(ans: str, ref: list[float], *, w: int = 1440, h: int = 900) -> Any:
         return bbox_grounding_verifier(
@@ -979,37 +980,52 @@ def test_p0_2_bbox_grounding_coordinate_frames_and_anti_weakening_guards() -> No
             )
         )
 
-    # 1. Live S7 #2 (correct target in 0-1000 frame on 1440x900) -> PASS with IoU ~0.96
-    d_s7_2 = _grade(
-        json.dumps({"x": 206, "y": 530, "bbox": [161, 511, 250, 548], "label": "Create Cluster"}),
-        [232, 460, 360, 492],
-    )
-    assert d_s7_2.status is Status.PASSED
-    assert d_s7_2.score is not None and d_s7_2.score > 0.9
-    assert d_s7_2.provenance["details"]["coord_space"] == "normalized_1000_inferred"
-
-    # 2. Live S7 #3 (correct modal target in 0-1000 frame on 1440x900) -> PASS with IoU ~0.95
-    d_s7_3 = _grade(
-        json.dumps({"x": 592, "y": 339, "bbox": [545, 322, 638, 356], "label": "Deploy Release"}),
-        [785, 289, 919, 321],
-    )
-    assert d_s7_3.status is Status.PASSED
-    assert d_s7_3.score is not None and d_s7_3.score > 0.9
-
-    # 3. Live S7 #1 & #4 (genuine trap failures: clicked disabled look-alike in 0-1000) -> STILL FAIL!
-    d_s7_1 = _grade(
+    # 1. W2-P1-1: Untagged 0-1000 & yx wrong-element pixel boxes MUST FAIL on desktop & mobile!
+    # Desktop 1440x900 wrong button that would falsely rescale via 0-1000
+    assert _grade(
+        json.dumps({"x": 600, "y": 520, "bbox": [500, 500, 700, 540]}),
+        [720, 450, 1008, 486],
+        w=1440,
+        h=900,
+    ).status is Status.FAILED
+    # Mobile 375x812 wrong bottom-right button (all coords <= 1000) MUST FAIL!
+    assert _grade(
+        json.dumps({"x": 275, "y": 520, "bbox": [200, 500, 350, 540]}),
+        [75, 406, 131.25, 438.48],
+        w=375,
+        h=812,
+    ).status is Status.FAILED
+    # Transposed tall wrong box [500, 500, 540, 700] MUST FAIL!
+    assert _grade(
+        json.dumps({"bbox": [500, 500, 540, 700]}),
+        [720, 450, 1008, 486],
+        w=1440,
+        h=900,
+    ).status is Status.FAILED
+    # Live S7 #1 & #4 disabled look-alikes MUST FAIL
+    assert _grade(
         json.dumps({"x": 409, "y": 528, "bbox": [359, 511, 459, 546]}),
         [239, 455, 445, 483],
-    )
-    assert d_s7_1.status is Status.FAILED and d_s7_1.score == pytest.approx(0.0)
-
-    d_s7_4 = _grade(
+    ).status is Status.FAILED
+    assert _grade(
         json.dumps({"x": 375, "y": 530, "bbox": [325, 512, 424, 548], "label": "Assign Reviewer"}),
         [239, 455, 445, 483],
-    )
-    assert d_s7_4.status is Status.FAILED and d_s7_4.score == pytest.approx(0.0)
+    ).status is Status.FAILED
 
-    # 4. Explicit normalized tags: coord_space=normalized_1000, normalized=true, [0,1] floats, Gemini box_2d
+    # 2. Explicit normalized tags & unambiguous [0, 1] floats PASS cleanly
+    d_explicit_1000 = _grade(
+        json.dumps(
+            {
+                "x": 206,
+                "y": 530,
+                "bbox": [161, 511, 250, 548],
+                "coord_space": "normalized_1000",
+            }
+        ),
+        [232, 460, 360, 492],
+    )
+    assert d_explicit_1000.status is Status.PASSED
+    assert d_explicit_1000.score is not None and d_explicit_1000.score > 0.9
     assert _grade(
         json.dumps({"x": 206, "y": 530, "coord_space": "normalized_1000"}),
         [232, 460, 360, 492],
@@ -1027,32 +1043,69 @@ def test_p0_2_bbox_grounding_coordinate_frames_and_anti_weakening_guards() -> No
         [785, 289, 919, 321],
     ).status is Status.PASSED
 
-    # 5. Anti-weakening guards:
-    # (a) Explicit coord_space="pixels" refuses 0-1000 rescaling fallback
+    # 3. W2-P1-2: Combined {"x", "y", "bbox"} raw pixel grading validates companion click point
+    target = [720, 450, 1008, 486]
+    # (a) Accurate click + exact bbox -> PASS, score=1.0
+    d_exact = _grade(json.dumps({"x": 864, "y": 468, "bbox": [720, 450, 1008, 486]}), target)
+    assert d_exact.status is Status.PASSED and d_exact.score == pytest.approx(1.0)
+    assert d_exact.provenance["details"]["point_inside"] is True
+    # (b) Accurate center click + slightly loose localized bbox (IoU=0.324) -> PASS, monotonic score < 1.0
+    d_loose = _grade(json.dumps({"x": 864, "y": 468, "bbox": [700, 440, 1100, 520]}), target)
+    assert d_loose.status is Status.PASSED
+    assert d_loose.score is not None and 0.5 <= d_loose.score < 1.0
+    # (c) Contradictory wrong click (100, 100) + exact bbox -> MUST FAIL!
+    d_contra = _grade(json.dumps({"x": 100, "y": 100, "bbox": [720, 450, 1008, 486]}), target)
+    assert d_contra.status is Status.FAILED and d_contra.score == pytest.approx(0.0)
+    assert d_contra.provenance["details"]["reason"] == "point_outside_target"
+    # (d) Accurate click + full-screen cheat bbox [0, 0, 1440, 900] -> MUST FAIL!
+    d_cheat = _grade(json.dumps({"x": 864, "y": 468, "bbox": [0, 0, 1440, 900]}), target)
+    assert d_cheat.status is Status.FAILED
+
+    # 4. W2-P2-7: DPR "scale": 1 is NOT misread as normalized_01, and point + box_2d grades point cleanly
+    assert _grade(
+        json.dumps({"scale": 1, "bbox": [720, 450, 1008, 486]}),
+        target,
+    ).status is Status.PASSED
+    assert _grade(
+        json.dumps({"point": [864, 468], "box_2d": [200, 100, 250, 200]}),
+        target,
+    ).status is Status.PASSED
+
+    # 5. Anti-weakening & out-of-range guards
     assert _grade(
         json.dumps({"bbox": [161, 511, 250, 548], "coord_space": "pixels"}),
         [232, 460, 360, 492],
     ).status is Status.FAILED
-    # (b) Out-of-range normalized declaration fails closed
     assert _grade(
         json.dumps({"bbox": [161, 511, 1200, 548], "coord_space": "normalized_1000"}),
         [232, 460, 360, 492],
     ).status is Status.FAILED
-    # (c) Untagged bare point at a wrong pixel position (400, 520) does NOT falsely rescale onto [500, 450, 650, 490]
     assert _grade(
         json.dumps({"x": 400, "y": 520}),
         [500, 450, 650, 490],
     ).status is Status.FAILED
-    # (d) Wrong pixel-sized button [160, 510, 290, 542] fails strict 0-1000 IoU >= 0.70 guard
-    assert _grade(
-        json.dumps({"bbox": [160, 510, 290, 542]}),
-        [232, 460, 360, 492],
-    ).status is Status.FAILED
 
-    # 6. INV-2 safety: no GT coordinates leaked in provenance
-    for dec in (d_s7_2, d_s7_1):
+    # 6. W2-P2-1: Deeply nested JSON fails gracefully without RecursionError
+    deep_json = '{"a":' * 1500 + "1" + "}" * 1500
+    d_deep_bg = _grade(deep_json, target)
+    assert d_deep_bg.status is Status.FAILED and d_deep_bg.score == pytest.approx(0.0)
+    d_deep_tbl = table_qa_verifier(
+        PredictionRecord(
+            task="t_deep",
+            family="table_qa",
+            language="en",
+            script="Latn",
+            answer=deep_json,
+            kind="table",
+            reference=[{"row": "EMEA", "col": "Revenue", "value": 10.0}],
+        )
+    )
+    assert d_deep_tbl.status is Status.FAILED and d_deep_tbl.score == pytest.approx(0.0)
+
+    # 7. INV-2 safety: no GT coordinates leaked in provenance
+    for dec in (d_explicit_1000, d_contra, d_exact):
         blob = json.dumps(dec.provenance)
-        for secret in ("232", "460", "360", "492", "239", "455", "445", "483"):
+        for secret in ("232", "460", "360", "492", "720", "450", "1008", "486"):
             assert secret not in blob
 
 

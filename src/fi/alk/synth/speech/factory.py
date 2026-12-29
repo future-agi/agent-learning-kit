@@ -629,6 +629,26 @@ def _extract_spec_mutations(extra: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [MutationOp.model_validate(item).to_op_dict() for item in items]
 
 
+def _normalize_single_utterance_mutations(
+    mutation_dicts: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Normalize crosstalk alias mutation ops to ``call_center_crosstalk`` for acoustic chain."""
+    out: list[dict[str, Any]] = []
+    seen_crosstalk = False
+    for m in mutation_dicts:
+        op_name = str(m.get("op") or m.get("operator") or "").strip().lower()
+        if op_name == "call_center_crosstalk" or is_crosstalk_alias(op_name):
+            if seen_crosstalk:
+                continue
+            seen_crosstalk = True
+            norm_m = {k: v for k, v in m.items() if k not in ("op", "operator")}
+            norm_m["op"] = "call_center_crosstalk"
+            out.append(norm_m)
+        else:
+            out.append(dict(m))
+    return out
+
+
 def _generate_clean_clip(
     spec: SynthSpec,
     *,
@@ -640,12 +660,22 @@ def _generate_clean_clip(
     lang = _select_language(spec, seed)
     extra = spec.extra if isinstance(spec.extra, Mapping) else {}
     hard_cat = extra.get("hard_content_category")
+    spec_muts = _extract_spec_mutations(extra)
+    wants_ct, _ct_snr = _spec_requests_crosstalk(extra, spec_muts)
     if isinstance(hard_cat, str) and hard_cat.strip():
         cat = resolve_hard_content_category(hard_cat, seed=seed)
         if cat not in HARD_CONTENT_CATEGORIES:
             cat = HARD_CONTENT_CATEGORIES[int(seed) % len(HARD_CONTENT_CATEGORIES)]
         script = generate_hard_spoken_script(
             category=cat,
+            split=split,
+            seed=seed,
+            language=lang,
+            domain=spec.domain,
+        )
+    elif wants_ct:
+        script = generate_hard_spoken_script(
+            category="crosstalk_trap",
             split=split,
             seed=seed,
             language=lang,
@@ -766,8 +796,13 @@ def generate_speech_rows(
     split_map = plan_doc_splits(doc_ids, spec.splits, seed=spec.seed)
     uses_babble = (
         SYNTH_ACOUSTIC_PROFILES[profile].get("babble_snr_db") is not None
-        or any(str(m.get("op") or "").lower() == "call_center_crosstalk" for m in spec_mutations)
+        or any(
+            str(m.get("op") or "").lower() == "call_center_crosstalk"
+            or is_crosstalk_alias(str(m.get("op") or ""))
+            for m in spec_mutations
+        )
     )
+    single_mutations = _normalize_single_utterance_mutations(spec_mutations)
 
     stats = QualityStats()
     rows: list[SynthRow] = []
@@ -976,7 +1011,7 @@ def generate_speech_rows(
                 if clean.error_reason is not None:
                     return _RowCandidate(row=None, gate=QualityGateResult.reject(clean.error_reason))
                 eff_peers = list(_peers)
-                eff_mutations = list(spec_mutations)
+                eff_mutations = list(single_mutations)
                 if clean.script.crosstalk_text:
                     ct_voice, ct_lang = select_script_gated_voice(
                         backend,
@@ -994,6 +1029,10 @@ def generate_speech_rows(
                         eff_mutations.append(
                             {"op": "call_center_crosstalk", "snr_db": float(clean.script.crosstalk_snr_db or 9.0)}
                         )
+                elif not eff_peers and any(m.get("op") == "call_center_crosstalk" for m in eff_mutations) and clean.pcm.size > 0:
+                    eff_peers.append(
+                        pitch_shift(clean.pcm, sample_rate=int(clean.sample_rate), semitones=2.5, seed=attempt_seed + 61)
+                    )
                 processed, gate = process_speech_audio(
                     clean.pcm,
                     src_sr=clean.sample_rate,
@@ -1049,7 +1088,7 @@ def generate_speech_rows(
                 if clean.error_reason is not None:
                     return _RowCandidate(row=None, gate=QualityGateResult.reject(clean.error_reason))
                 eff_peers: list[np.ndarray] = []
-                eff_mutations = list(spec_mutations)
+                eff_mutations = list(single_mutations)
                 if clean.script.crosstalk_text:
                     ct_voice, ct_lang = select_script_gated_voice(
                         backend,
@@ -1748,6 +1787,8 @@ def materialize_utterance(
     eff_policy = render_policy_for_profile(profile)
     target_sr = int(parsed.target_sample_rate) if parsed.target_sample_rate is not None else eff_policy.audio_sample_rate
     mutation_dicts = [m.to_op_dict() for m in parsed.mutations]
+    wants_crosstalk, ct_snr_hint = _spec_requests_crosstalk(raw_data, mutation_dicts)
+    normalized_mutations = _normalize_single_utterance_mutations(mutation_dicts)
     is_authored = bool((parsed.text and parsed.text.strip()) or (parsed.written_form and parsed.written_form.strip()))
     attempts = 1 if is_authored else max(1, int(parsed.max_retries) + 1)
 
@@ -1763,7 +1804,7 @@ def materialize_utterance(
                 language=eff_lang_input,
                 domain=parsed.domain,
             )
-        elif not is_authored and bool(raw_data.get("include_crosstalk", False)):
+        elif not is_authored and wants_crosstalk:
             script = generate_hard_spoken_script(
                 category="crosstalk_trap",
                 split=eff_split,
@@ -1857,11 +1898,21 @@ def materialize_utterance(
 
         raw_pcm = np.asarray(pcm, dtype=np.float32).reshape(-1)
         eff_bg_clips: list[np.ndarray] = list(background_clips)
-        eff_mutations = list(mutation_dicts)
-        if script.crosstalk_text:
+        eff_mutations = list(normalized_mutations)
+        eff_ct_text = script.crosstalk_text
+        eff_ct_snr = ct_snr_hint if ct_snr_hint is not None else script.crosstalk_snr_db
+        if wants_crosstalk and not eff_ct_text:
+            eff_ct_text, gen_ct_snr = build_conflicting_crosstalk(
+                entities=script.entities,
+                seed=attempt_seed,
+                language=script.language,
+            )
+            if eff_ct_snr is None:
+                eff_ct_snr = gen_ct_snr
+        if eff_ct_text:
             ct_voice, ct_lang = select_script_gated_voice(
                 backend,
-                script.crosstalk_text,
+                eff_ct_text,
                 lang=script.language,
                 split=eff_split,
                 seed=attempt_seed + 777,
@@ -1870,7 +1921,7 @@ def materialize_utterance(
             ct_pcm, _ct_sr = _synthesize_with_optional_cache(
                 backend,
                 cache,
-                text=script.crosstalk_text,
+                text=eff_ct_text,
                 voice=ct_voice,
                 lang=ct_lang,
                 seed=attempt_seed + 777,
@@ -1878,11 +1929,15 @@ def materialize_utterance(
             eff_bg_clips = [np.asarray(ct_pcm, dtype=np.float32).reshape(-1), *eff_bg_clips]
             if not any(str(m.get("op") or "").lower() == "call_center_crosstalk" for m in eff_mutations):
                 eff_mutations.append(
-                    {"op": "call_center_crosstalk", "snr_db": max(10.0, float(script.crosstalk_snr_db or 10.0))}
+                    {"op": "call_center_crosstalk", "snr_db": max(10.0, float(eff_ct_snr or 10.0))}
                 )
 
-        # Ensure babble profiles work on single-utterance materialization even when no peer pool is supplied.
-        if not eff_bg_clips and SYNTH_ACOUSTIC_PROFILES[profile].get("babble_snr_db") is not None and raw_pcm.size > 0:
+        # Ensure babble/crosstalk profiles work on single-utterance materialization even when no peer pool is supplied.
+        needs_bg = (
+            SYNTH_ACOUSTIC_PROFILES[profile].get("babble_snr_db") is not None
+            or any(str(m.get("op") or "").lower() == "call_center_crosstalk" for m in eff_mutations)
+        )
+        if not eff_bg_clips and needs_bg and raw_pcm.size > 0:
             eff_bg_clips.append(
                 pitch_shift(raw_pcm, sample_rate=int(sr), semitones=2.5, seed=attempt_seed + 61)
             )
