@@ -443,6 +443,106 @@ def test_holds_no_business_state_stays_false_for_real_stateful_contracts(
     assert not holds_no_business_state(contract)
 
 
+@pytest.mark.parametrize(
+    ("contract_data", "expected"),
+    [
+        pytest.param(
+            {
+                "agent": "in-memory-with-schema",
+                "modality": "chat",
+                "conversational": True,
+                "tools": [],
+                "real_use_cases": ["Maintain multi-turn session state"],
+                "data_store": {"kind": "in_memory"},
+                "data_schema": {"session": {"messages": "list"}},
+            },
+            True,
+            id="in-memory-with-data-schema-no-seam",
+        ),
+        pytest.param(
+            {
+                "agent": "filesystem-configured-schema-and-base",
+                "modality": "chat",
+                "conversational": True,
+                "tools": [],
+                "real_use_cases": ["Persist chat history in local JSON files"],
+                "data_store": {
+                    "kind": "filesystem",
+                    "configured_by": "hardcoded in app.py (state.json)",
+                },
+                "data_schema": {"files": {"state": "json dict"}},
+                "base_environment": {"files": {"state": {}, "history": []}},
+            },
+            True,
+            id="filesystem-with-configured-by-schema-and-base-env",
+        ),
+        pytest.param(
+            {
+                "agent": "in-memory-with-loader-and-schema",
+                "modality": "chat",
+                "conversational": True,
+                "tools": [],
+                "real_use_cases": ["Inspect seeded in-memory records"],
+                "data_store": {"kind": "in_memory", "loaded_by": "app.state:load"},
+                "data_schema": {"orders": {"id": "text"}},
+            },
+            False,
+            id="in-memory-with-loader-seam",
+        ),
+        pytest.param(
+            {
+                "agent": "filesystem-with-schema-from",
+                "modality": "chat",
+                "conversational": True,
+                "tools": [],
+                "real_use_cases": ["Inspect seeded records"],
+                "data_store": {
+                    "kind": "filesystem",
+                    "configured_by": "DATA_DIR",
+                    "schema_from": "schema.sql",
+                },
+                "data_schema": {"orders": {"id": "text"}},
+                "base_environment": {"orders": []},
+            },
+            False,
+            id="filesystem-with-schema-from-seam",
+        ),
+        pytest.param(
+            {
+                "agent": "none-store-with-schema",
+                "modality": "chat",
+                "conversational": True,
+                "tools": [],
+                "real_use_cases": ["Discuss supplied account context"],
+                "data_store": {"kind": "none"},
+                "data_schema": {"dynamic_variables": {"customer": "text"}},
+            },
+            False,
+            id="none-store-with-data-schema",
+        ),
+    ],
+)
+def test_non_relational_stores_with_schema_or_base_environment_pin_intended_statefulness(
+    tmp_path: Path, contract_data: dict, expected: bool
+) -> None:
+    """Private non-relational stores without a loader/schema seam intentionally ignore
+    descriptive data_schema/base_environment notes (skipping early readiness review and
+    saving an empty world without a baseline), while any loader/schema seam or kind=none
+    stays stateful."""
+    contract = AgentContract.model_validate(contract_data)
+    assert holds_no_business_state(contract) is expected
+
+    if expected:
+        call, world = _open_chat_world(tmp_path, contract, deferred_runtime=True)
+        try:
+            saved = call("save_world", {})
+            assert not saved.get("is_error"), saved
+            assert world_saved(tmp_path)
+            assert world.state() == {}
+        finally:
+            world.close()
+
+
 @pytest.mark.parametrize("engine", ["supabase", "dynamodb"])
 @pytest.mark.parametrize("deferred_runtime", [True, False])
 def test_service_dependency_with_empty_used_by_cannot_save_unseeded_empty_world(
