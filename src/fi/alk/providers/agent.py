@@ -972,6 +972,16 @@ def _worker_units(
         else:
             top_level.append(unit_id)
 
+    transitions_to_main = any(
+        str(target or "").strip() == MAIN_UNIT_ID
+        for worker in workers
+        for target in (worker.get("transitions") or ())
+    )
+    dev_emit_main = (
+        bool(coord_instructions or coord_tools)
+        or transitions_to_main
+        or not had_root_prompt
+    )
     agent_root_name = str(contract.get("agent") or "").strip()
     root_aliases = {MAIN_UNIT_ID}
     if agent_root_name:
@@ -979,17 +989,12 @@ def _worker_units(
 
     worker_edges: dict[str, list[str]] = {}
     in_degree: dict[str, int] = {uid: 0 for uid in worker_ids}
-    transitions_to_main = False
     for worker in workers:
         unit_id = id_map[str(worker["id"]).strip()]
         peer_targets: list[str] = []
         for raw_target in worker.get("transitions") or ():
             resolved = _resolve_unit(raw_target, id_map, name_to_id)
-            if resolved == MAIN_UNIT_ID or (
-                resolved is None and str(raw_target or "").strip() in root_aliases
-            ):
-                transitions_to_main = True
-            elif resolved and resolved != unit_id:
+            if resolved and resolved not in (unit_id, MAIN_UNIT_ID):
                 peer_targets.append(resolved)
         combined = list(
             dict.fromkeys([*children_by_parent.get(unit_id, ()), *peer_targets])
@@ -1000,41 +1005,33 @@ def _worker_units(
                 in_degree[target] += 1
 
     sources = [uid for uid in worker_ids if in_degree[uid] == 0]
-    if len(worker_ids) <= 1:
-        sole_spanning_source = worker_ids[0] if worker_ids else None
-        has_spanning_root = True
-    elif len(sources) == 1:
-        sole_spanning_source = (
-            sources[0]
-            if len(_reachable(sources[0], worker_edges)) == len(worker_ids)
-            else None
-        )
-        has_spanning_root = sole_spanning_source is not None
-    elif len(sources) > 1:
-        sole_spanning_source = None
-        has_spanning_root = False
-    else:
-        sole_spanning_source = None
-        has_spanning_root = any(
-            len(_reachable(uid, worker_edges)) == len(worker_ids) for uid in worker_ids
-        )
-
-    had_any_prompt = had_root_prompt or any(worker_instructions_by_id.values())
     has_worker_edges = any(worker_edges.values())
-    emit_main = (
-        bool(coord_instructions or coord_tools)
-        or transitions_to_main
-        or not has_spanning_root
-        or not (had_any_prompt or has_worker_edges)
+    has_spanning_root = (
+        len(worker_ids) <= 1
+        or (len(sources) == 1 and len(_reachable(sources[0], worker_edges)) == len(worker_ids))
+        or (
+            not sources
+            and any(
+                len(_reachable(uid, worker_edges)) == len(worker_ids)
+                for uid in worker_ids
+            )
+        )
     )
+    synthesized_router = (
+        (not dev_emit_main)
+        and has_worker_edges
+        and len(sources) > 1
+        and not has_spanning_root
+    )
+    emit_main = dev_emit_main or synthesized_router
 
     declared = bool(parent_of)
     units: list[dict[str, Any]] = []
     if emit_main:
         main_transitions = (
-            top_level
-            if (coord_instructions or coord_tools)
-            else _router_entry_targets(top_level, worker_edges, in_degree)
+            _router_entry_targets(top_level, worker_edges, in_degree)
+            if synthesized_router
+            else top_level
         )
         units.append(
             {
@@ -1045,13 +1042,7 @@ def _worker_units(
                 "transitions": main_transitions,
             }
         )
-    ordered_workers = workers
-    if not emit_main and sole_spanning_source is not None and len(workers) > 1:
-        ordered_workers = [
-            *(w for w in workers if id_map[str(w["id"]).strip()] == sole_spanning_source),
-            *(w for w in workers if id_map[str(w["id"]).strip()] != sole_spanning_source),
-        ]
-    for worker in ordered_workers:
+    for worker in workers:
         unit_id = id_map[str(worker["id"]).strip()]
         w_instructions = worker_instructions_by_id[unit_id]
         explicit: list[str | None] = []

@@ -1005,11 +1005,11 @@ def test_bug31_error_path_and_safe_agent_build_detail_closed_allowlist() -> None
 
 
 # ---------------------------------------------------------------------------
-# TH-16851: Deterministic LangGraph supervisor / router graph topologies
+# Deterministic router graph topologies and dev behaviour/setup_hash parity
 # ---------------------------------------------------------------------------
 
 
-def _langgraph_four_node_source(tmp_path: Path) -> Path:
+def _four_node_router_source(tmp_path: Path) -> Path:
     (tmp_path / "graph.py").write_text(
         'BILLING_PROMPT = (\n'
         '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
@@ -1033,29 +1033,21 @@ def _nine_tools() -> list[dict]:
     ]
 
 
-@pytest.mark.parametrize("include_root_prompt_from", [True, False])
-def test_langgraph_explicit_promptless_supervisor_preserves_four_nodes(
-    tmp_path: Path, include_root_prompt_from: bool
-) -> None:
-    """TH-16851: START -> supervisor -> {billing, incident} -> compliance with an explicit
-    promptless/toolless deterministic supervisor worker keeps all 4 nodes without a duplicate main."""
+def test_explicit_promptless_router_worker_preserves_four_nodes(tmp_path: Path) -> None:
+    """An explicit promptless/toolless router worker spanning all downstream workers keeps
+    all 4 nodes with no duplicate main unit when the root prompt is covered."""
     from fi.alk.harness.tools import _copy_prompt
 
-    _langgraph_four_node_source(tmp_path)
-    prompt_from = (
-        [
-            {"path": "graph.py", "start_line": 1, "end_line": 5, "label": "billing"},
-            {"path": "graph.py", "start_line": 6, "end_line": 6, "label": "incident"},
-            {"path": "graph.py", "start_line": 7, "end_line": 7, "label": "compliance"},
-        ]
-        if include_root_prompt_from
-        else []
-    )
+    _four_node_router_source(tmp_path)
     contract = AgentContract.model_validate(
         {
             "agent": "ops_graph",
             "tools": _nine_tools(),
-            "system_prompt_from": prompt_from,
+            "system_prompt_from": [
+                {"path": "graph.py", "start_line": 1, "end_line": 5, "label": "billing"},
+                {"path": "graph.py", "start_line": 6, "end_line": 6, "label": "incident"},
+                {"path": "graph.py", "start_line": 7, "end_line": 7, "label": "compliance"},
+            ],
             "workers": [
                 {
                     "id": "supervisor",
@@ -1115,57 +1107,12 @@ def test_langgraph_explicit_promptless_supervisor_preserves_four_nodes(
     assert agent["setup_hash"] == compute_setup_hash(agent)
 
 
-def test_langgraph_supervisor_listed_last_is_ordered_first() -> None:
-    """When a deterministic spanning supervisor node is listed after its downstream workers,
-    it is emitted first in behaviour so downstream consumers never treat a specialist as entry."""
-    contract = _contract(
-        tools=_nine_tools(),
-        workers=[
-            {
-                "id": "billing",
-                "tools": ["billing_tool_1", "billing_tool_2", "billing_tool_3"],
-                "instructions": "Handle billing.",
-                "transitions": ["compliance"],
-            },
-            {
-                "id": "incident",
-                "tools": ["incident_tool_1", "incident_tool_2", "incident_tool_3"],
-                "instructions": "Handle incidents.",
-                "transitions": ["compliance"],
-            },
-            {
-                "id": "compliance",
-                "tools": ["compliance_tool_1", "compliance_tool_2", "compliance_tool_3"],
-                "instructions": "Audit compliance.",
-            },
-            {
-                "id": "supervisor",
-                "tools": [],
-                "transitions": ["billing", "incident"],
-            },
-        ],
-    )
-    agent = build_authored_agent(contract)
-
-    assert agent["gaps"] == []
-    assert [u["id"] for u in agent["behaviour"]] == [
-        "supervisor",
-        "billing",
-        "incident",
-        "compliance",
-    ]
-    assert agent["behaviour"][0]["transitions"] == ["billing", "incident"]
-
-
-def test_langgraph_omitted_supervisor_preserves_root_router_to_entry_workers(
-    tmp_path: Path,
-) -> None:
-    """TH-16851: When reading only emits [billing, incident, compliance] owning all 9 tools and
-    covering all system_prompt_from spans, _worker_units preserves the root router unit (`main`)
-    transitioning only to the entry workers {billing, incident}, never dropping to 3 nodes."""
+def test_omitted_router_preserves_root_router_to_entry_workers(tmp_path: Path) -> None:
+    """When workers form a multi-source DAG with covered root prompt and no explicit router,
+    _worker_units synthesizes main transitioning only to the entry workers."""
     from fi.alk.harness.tools import _copy_prompt
 
-    _langgraph_four_node_source(tmp_path)
+    _four_node_router_source(tmp_path)
     contract = AgentContract.model_validate(
         {
             "agent": "ops_graph",
@@ -1219,47 +1166,299 @@ def test_langgraph_omitted_supervisor_preserves_root_router_to_entry_workers(
     assert agent["setup_hash"] == compute_setup_hash(agent)
 
 
-def test_peer_workers_without_transitions_covering_root_prompt_keep_main_and_gap(
-    tmp_path: Path,
-) -> None:
-    """Multiple disconnected workers with no transitions must not drop main even when they
-    cover all system_prompt_from spans and tools."""
-    from fi.alk.harness.tools import _copy_prompt
+def test_handoff_back_to_main_with_covered_root_matches_dev_behaviour_and_hash() -> None:
+    """Workers transitioning back to main keep dev's main -> top_level and setup_hash."""
+    contract = _contract(
+        tools=[{"name": "t1"}, {"name": "t2"}],
+        system_prompt_from=[
+            {"path": "app.py", "start_line": 1, "end_line": 1, "text": "You triage incoming requests."},
+            {"path": "app.py", "start_line": 2, "end_line": 2, "text": "You process customer refunds."},
+        ],
+        workers=[
+            {
+                "id": "triage",
+                "tools": ["t1"],
+                "instructions": "You triage incoming requests.",
+                "prompt_from": [{"path": "app.py", "start_line": 1, "end_line": 1}],
+                "transitions": ["refund"],
+            },
+            {
+                "id": "refund",
+                "tools": ["t2"],
+                "instructions": "You process customer refunds.",
+                "prompt_from": [{"path": "app.py", "start_line": 2, "end_line": 2}],
+                "transitions": ["main"],
+            },
+        ],
+    )
+    agent = build_authored_agent(contract)
 
-    (tmp_path / "agents.py").write_text(
-        'A = "Billing specialist."\nB = "Incident specialist."\nC = "Compliance specialist."\n',
-        encoding="utf-8",
-    )
-    contract = AgentContract.model_validate(
+    assert agent["gaps"] == []
+    assert agent["behaviour"] == [
         {
-            "agent": "peers",
-            "tools": [{"name": "t1"}, {"name": "t2"}, {"name": "t3"}],
-            "system_prompt_from": [
-                {"path": "agents.py", "start_line": 1, "end_line": 1},
-                {"path": "agents.py", "start_line": 2, "end_line": 2},
-                {"path": "agents.py", "start_line": 3, "end_line": 3},
-            ],
-            "workers": [
-                {"id": "billing", "tools": ["t1"], "prompt_from": [{"path": "agents.py", "start_line": 1, "end_line": 1}]},
-                {"id": "incident", "tools": ["t2"], "prompt_from": [{"path": "agents.py", "start_line": 2, "end_line": 2}]},
-                {"id": "compliance", "tools": ["t3"], "prompt_from": [{"path": "agents.py", "start_line": 3, "end_line": 3}]},
-            ],
-        }
+            "id": "main",
+            "shape": "flow_node",
+            "instructions": None,
+            "tools": [],
+            "transitions": ["triage", "refund"],
+        },
+        {
+            "id": "triage",
+            "shape": "flow_node",
+            "instructions": "You triage incoming requests.",
+            "tools": ["t1"],
+            "transitions": ["refund"],
+        },
+        {
+            "id": "refund",
+            "shape": "flow_node",
+            "instructions": "You process customer refunds.",
+            "tools": ["t2"],
+            "transitions": ["main"],
+        },
+    ]
+    assert (
+        agent["setup_hash"]
+        == "sh1:badcc42825a0e5623c7da185593af57a93f3caf7d1baee6467b7d002c862e615"
     )
-    assert _copy_prompt(contract, tmp_path, as_text=[]) == []
-    agent = build_authored_agent(contract.model_dump(mode="json"))
+
+
+@pytest.mark.parametrize(
+    ("contract_kwargs", "expected_behaviour", "expected_gaps", "expected_hash"),
+    [
+        pytest.param(
+            {
+                "tools": [{"name": "search"}, {"name": "verify"}],
+                "workers": [
+                    {"id": "a", "tools": ["search"], "instructions": "Step A.", "transitions": ["b"]},
+                    {"id": "b", "instructions": "Step B.", "transitions": ["c"]},
+                    {"id": "c", "tools": ["verify"], "instructions": "Step C."},
+                ],
+            },
+            [
+                {"id": "main", "shape": "flow_node", "instructions": None, "tools": [], "transitions": ["a", "b", "c"]},
+                {"id": "a", "shape": "flow_node", "instructions": "Step A.", "tools": ["search"], "transitions": ["b"]},
+                {"id": "b", "shape": "flow_node", "instructions": "Step B.", "tools": [], "transitions": ["c"]},
+                {"id": "c", "shape": "flow_node", "instructions": "Step C.", "tools": ["verify"], "transitions": []},
+            ],
+            [],
+            "sh1:e79fd5ccc97e9af9a78e3de9b1f89b0908a4b94c218b908d1c9a712a9d2c288b",
+            id="chain",
+        ),
+        pytest.param(
+            {
+                "tools": [{"name": "t1"}, {"name": "t2"}],
+                "workers": [
+                    {"id": "a", "tools": ["t1"], "instructions": "Agent A.", "transitions": ["b"]},
+                    {"id": "b", "tools": ["t2"], "instructions": "Agent B.", "transitions": ["a"]},
+                ],
+            },
+            [
+                {"id": "main", "shape": "flow_node", "instructions": None, "tools": [], "transitions": ["a", "b"]},
+                {"id": "a", "shape": "flow_node", "instructions": "Agent A.", "tools": ["t1"], "transitions": ["b"]},
+                {"id": "b", "shape": "flow_node", "instructions": "Agent B.", "tools": ["t2"], "transitions": ["a"]},
+            ],
+            [],
+            "sh1:7463ae693bfe41cc30951f2fda4e49e5674753cfae88ae3c743cea9724ec17df",
+            id="mesh",
+        ),
+        pytest.param(
+            {
+                "tools": [{"name": "t1"}],
+                "workers": [
+                    {"id": "solo", "tools": ["t1"], "instructions": "Solo agent."},
+                ],
+            },
+            [
+                {"id": "main", "shape": "flow_node", "instructions": None, "tools": [], "transitions": ["solo"]},
+                {"id": "solo", "shape": "flow_node", "instructions": "Solo agent.", "tools": ["t1"], "transitions": []},
+            ],
+            ["flow_not_described"],
+            "sh1:db00dd3a4ce4c206f0ed31d667a2c8d159430a27935b8e7ae296ff67c4baefe6",
+            id="single-worker",
+        ),
+        pytest.param(
+            {
+                "tools": [{"name": "t1"}, {"name": "t2"}],
+                "workers": [
+                    {"id": "lead", "tools": ["t1"], "instructions": "Lead agent."},
+                    {"id": "helper", "parent": "lead", "tools": ["t2"], "instructions": "Helper agent."},
+                ],
+            },
+            [
+                {"id": "main", "shape": "flow_node", "instructions": None, "tools": [], "transitions": ["lead"]},
+                {"id": "lead", "shape": "flow_node", "instructions": "Lead agent.", "tools": ["t1"], "transitions": ["helper"]},
+                {"id": "helper", "shape": "flow_node", "instructions": "Helper agent.", "tools": ["t2"], "transitions": []},
+            ],
+            [],
+            "sh1:fee60d9269b458eb0d99184ba9c564c6009ffe82e185672b11ba16c0e07e0954",
+            id="parent-tree",
+        ),
+        pytest.param(
+            {
+                "workers": [
+                    {"id": "a", "instructions": "Agent A.", "transitions": ["b"]},
+                    {"id": "b", "instructions": "Agent B.", "transitions": ["a"]},
+                    {"id": "c", "instructions": "Agent C.", "transitions": ["d"]},
+                    {"id": "d", "instructions": "Agent D.", "transitions": ["c"]},
+                ],
+            },
+            [
+                {"id": "main", "shape": "flow_node", "instructions": None, "tools": [], "transitions": ["a", "b", "c", "d"]},
+                {"id": "a", "shape": "flow_node", "instructions": "Agent A.", "tools": [], "transitions": ["b"]},
+                {"id": "b", "shape": "flow_node", "instructions": "Agent B.", "tools": [], "transitions": ["a"]},
+                {"id": "c", "shape": "flow_node", "instructions": "Agent C.", "tools": [], "transitions": ["d"]},
+                {"id": "d", "shape": "flow_node", "instructions": "Agent D.", "tools": [], "transitions": ["c"]},
+            ],
+            [],
+            "sh1:97e4328df9ce6aa0597fa17cd67678b74b643be786a2fb5173754427490fef21",
+            id="disconnected-cycles",
+        ),
+    ],
+)
+def test_workers_without_root_prompt_keep_dev_main_behaviour_and_hash(
+    contract_kwargs: dict,
+    expected_behaviour: list[dict],
+    expected_gaps: list[str],
+    expected_hash: str,
+) -> None:
+    """Contracts with workers and no root prompt keep dev's prompt-less main -> top_level
+    and exact setup_hash across chain, mesh, single worker, parent tree, and cycle shapes."""
+    agent = build_authored_agent(_contract(**contract_kwargs))
+
+    assert agent["gaps"] == expected_gaps
+    assert agent["behaviour"] == expected_behaviour
+    assert agent["setup_hash"] == expected_hash
+
+
+def test_peers_without_transitions_and_covered_root_match_dev_behaviour_and_hash() -> None:
+    """Peers with no transitions and a covered root prompt emit no main, matching dev."""
+    contract = _contract(
+        tools=[{"name": "t1"}, {"name": "t2"}, {"name": "t3"}],
+        system_prompt_from=[
+            {"path": "app.py", "start_line": 1, "end_line": 1, "text": "Billing specialist prompt text."},
+            {"path": "app.py", "start_line": 2, "end_line": 2, "text": "Incident specialist prompt text."},
+            {"path": "app.py", "start_line": 3, "end_line": 3, "text": "Compliance specialist prompt text."},
+        ],
+        workers=[
+            {
+                "id": "billing",
+                "tools": ["t1"],
+                "instructions": "Billing specialist prompt text.",
+                "prompt_from": [{"path": "app.py", "start_line": 1, "end_line": 1}],
+            },
+            {
+                "id": "incident",
+                "tools": ["t2"],
+                "instructions": "Incident specialist prompt text.",
+                "prompt_from": [{"path": "app.py", "start_line": 2, "end_line": 2}],
+            },
+            {
+                "id": "compliance",
+                "tools": ["t3"],
+                "instructions": "Compliance specialist prompt text.",
+                "prompt_from": [{"path": "app.py", "start_line": 3, "end_line": 3}],
+            },
+        ],
+    )
+    agent = build_authored_agent(contract)
 
     assert agent["gaps"] == ["flow_not_described"]
-    assert [u["id"] for u in agent["behaviour"]] == ["main", "billing", "incident", "compliance"]
-    assert agent["behaviour"][0]["transitions"] == ["billing", "incident", "compliance"]
+    assert agent["behaviour"] == [
+        {
+            "id": "billing",
+            "shape": "flow_node",
+            "instructions": "Billing specialist prompt text.",
+            "tools": ["t1"],
+            "transitions": [],
+        },
+        {
+            "id": "incident",
+            "shape": "flow_node",
+            "instructions": "Incident specialist prompt text.",
+            "tools": ["t2"],
+            "transitions": [],
+        },
+        {
+            "id": "compliance",
+            "shape": "flow_node",
+            "instructions": "Compliance specialist prompt text.",
+            "tools": ["t3"],
+            "transitions": [],
+        },
+    ]
+    assert (
+        agent["setup_hash"]
+        == "sh1:9293ae7e3bd114c837a978876ad999ddae7ada4f65cb4fdf6c2bc5b25bf12ee3"
+    )
 
 
-@pytest.mark.parametrize("include_root_prompt_from", [True, False])
-def test_sequential_pipeline_workers_do_not_emit_synthetic_main(
-    tmp_path: Path, include_root_prompt_from: bool
-) -> None:
-    """A true sequential chain A -> B -> C has a single spanning entry node A, so no synthetic
-    main node is emitted."""
+def test_chain_with_first_node_listed_last_preserves_dev_order_and_hash() -> None:
+    """A chain whose entry node is not listed first keeps input order and exact dev hash."""
+    contract = _contract(
+        tools=[{"name": "t1"}, {"name": "t2"}, {"name": "t3"}],
+        system_prompt_from=[
+            {"path": "app.py", "start_line": 1, "end_line": 1, "text": "Step A prompt instructions."},
+            {"path": "app.py", "start_line": 2, "end_line": 2, "text": "Step B prompt instructions."},
+            {"path": "app.py", "start_line": 3, "end_line": 3, "text": "Step C prompt instructions."},
+        ],
+        workers=[
+            {
+                "id": "b",
+                "tools": ["t2"],
+                "instructions": "Step B prompt instructions.",
+                "prompt_from": [{"path": "app.py", "start_line": 2, "end_line": 2}],
+                "transitions": ["c"],
+            },
+            {
+                "id": "c",
+                "tools": ["t3"],
+                "instructions": "Step C prompt instructions.",
+                "prompt_from": [{"path": "app.py", "start_line": 3, "end_line": 3}],
+            },
+            {
+                "id": "a",
+                "tools": ["t1"],
+                "instructions": "Step A prompt instructions.",
+                "prompt_from": [{"path": "app.py", "start_line": 1, "end_line": 1}],
+                "transitions": ["b"],
+            },
+        ],
+    )
+    agent = build_authored_agent(contract)
+
+    assert agent["gaps"] == []
+    assert agent["behaviour"] == [
+        {
+            "id": "b",
+            "shape": "flow_node",
+            "instructions": "Step B prompt instructions.",
+            "tools": ["t2"],
+            "transitions": ["c"],
+        },
+        {
+            "id": "c",
+            "shape": "flow_node",
+            "instructions": "Step C prompt instructions.",
+            "tools": ["t3"],
+            "transitions": [],
+        },
+        {
+            "id": "a",
+            "shape": "flow_node",
+            "instructions": "Step A prompt instructions.",
+            "tools": ["t1"],
+            "transitions": ["b"],
+        },
+    ]
+    assert (
+        agent["setup_hash"]
+        == "sh1:7c4a172e0ddf5a0bc666660deeb4453e558744994ae266fa7e8dd54444cd6285"
+    )
+
+
+def test_sequential_pipeline_with_covered_root_emits_no_synthetic_main(tmp_path: Path) -> None:
+    """A sequential chain with a covered root prompt has a single spanning root and emits no main."""
     from fi.alk.harness.tools import _copy_prompt
 
     (tmp_path / "chain.py").write_text(
@@ -1270,15 +1469,11 @@ def test_sequential_pipeline_workers_do_not_emit_synthetic_main(
         {
             "agent": "pipeline",
             "tools": [{"name": "search"}, {"name": "verify"}],
-            "system_prompt_from": (
-                [
-                    {"path": "chain.py", "start_line": 1, "end_line": 1},
-                    {"path": "chain.py", "start_line": 2, "end_line": 2},
-                    {"path": "chain.py", "start_line": 3, "end_line": 3},
-                ]
-                if include_root_prompt_from
-                else []
-            ),
+            "system_prompt_from": [
+                {"path": "chain.py", "start_line": 1, "end_line": 1},
+                {"path": "chain.py", "start_line": 2, "end_line": 2},
+                {"path": "chain.py", "start_line": 3, "end_line": 3},
+            ],
             "workers": [
                 {
                     "id": "researcher",
@@ -1307,24 +1502,6 @@ def test_sequential_pipeline_workers_do_not_emit_synthetic_main(
     assert agent["behaviour"][0]["transitions"] == ["writer"]
     assert agent["behaviour"][1]["transitions"] == ["reviewer"]
     assert agent["behaviour"][2]["transitions"] == []
-
-
-def test_disconnected_worker_cycles_emit_main_reaching_every_component() -> None:
-    """Two disconnected worker cycles have no single spanning root, so main is emitted with
-    one entry per cycle component."""
-    contract = _contract(
-        workers=[
-            {"id": "a", "instructions": "Agent A.", "transitions": ["b"]},
-            {"id": "b", "instructions": "Agent B.", "transitions": ["a"]},
-            {"id": "c", "instructions": "Agent C.", "transitions": ["d"]},
-            {"id": "d", "instructions": "Agent D.", "transitions": ["c"]},
-        ]
-    )
-    agent = build_authored_agent(contract)
-
-    assert agent["gaps"] == []
-    assert [u["id"] for u in agent["behaviour"]] == ["main", "a", "b", "c", "d"]
-    assert agent["behaviour"][0]["transitions"] == ["a", "c"]
 
 
 # ---------------------------------------------------------------------------
