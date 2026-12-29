@@ -762,16 +762,29 @@ def _adapt_entrypoint(obj: Any) -> Any:
     return obj
 
 
-def _load_callback() -> Any:
-    target = os.environ["ALK_CALLBACK_ENTRYPOINT"]
+class _CallbackNotCallableError(RuntimeError):
+    """Raised when the resolved callback entrypoint object is not callable."""
+
+
+def _parse_callback_entrypoint(target: str) -> tuple[str, list[str]] | None:
+    """Split ``module:attr.path`` into ``(module_name, parts)``, or None when malformed."""
     module_name, separator, attribute = target.partition(":")
     if not separator or not module_name or not attribute:
+        return None
+    parts = [part for part in attribute.split(".") if part]
+    if not parts:
+        return None
+    return module_name, parts
+
+
+def _load_callback() -> Any:
+    target = os.environ["ALK_CALLBACK_ENTRYPOINT"]
+    parsed = _parse_callback_entrypoint(target)
+    if parsed is None:
         raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
+    module_name, parts = parsed
     try:
         obj: Any = importlib.import_module(module_name)
-        parts = [part for part in attribute.split(".") if part]
-        if not parts:
-            raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
         parent: Any = None
         for part in parts:
             parent = obj
@@ -827,7 +840,9 @@ def _load_callback() -> Any:
             "command instead of kind='callable'"
         ) from None
     if not callable(obj):
-        raise RuntimeError(f"callback entrypoint is not callable: {target!r}")
+        raise _CallbackNotCallableError(
+            f"callback entrypoint is not callable: {target!r}"
+        )
     return _adapt_hayhooks_method(obj)
 
 
@@ -1528,16 +1543,94 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
+def _accepts_messages_state(compiled: Any) -> bool:
+    """Whether a compiled ``StateGraph`` accepts a ``messages`` state input."""
+    builder = getattr(compiled, "builder", None)
+    if builder is not None:
+        schemas = getattr(builder, "schemas", None)
+        input_schema = getattr(builder, "input_schema", None)
+        if input_schema is None:
+            input_schema = getattr(builder, "input", None)
+        if isinstance(schemas, Mapping):
+            try:
+                fields = schemas.get(input_schema)
+            except TypeError:
+                fields = None
+            if fields is not None:
+                return isinstance(fields, Mapping) and "messages" in fields
+    input_channels = getattr(compiled, "input_channels", None)
+    if isinstance(input_channels, (list, tuple, set, frozenset)):
+        return "messages" in input_channels
+    channels = getattr(compiled, "channels", None)
+    return isinstance(channels, Mapping) and "messages" in channels
+
+
+def _compiled_langgraph_target(obj: Any) -> Any:
+    if "langgraph.graph.state" not in sys.modules:
+        return None
+    if callable(obj) and getattr(obj, "__name__", None) in ("ainvoke", "invoke"):
+        obj = getattr(obj, "__self__", None)
+    cursor = obj
+    while _is_loaded_instance(
+        cursor, "langchain_core.runnables.base", "RunnableBindingBase"
+    ):
+        cursor = cursor.bound
+    if not _is_loaded_instance(cursor, "langgraph.graph.state", "CompiledStateGraph"):
+        return None
+    return obj if _accepts_messages_state(cursor) else None
+
+
+def _cached_entrypoint_object() -> Any:
+    parsed = _parse_callback_entrypoint(os.environ.get("ALK_CALLBACK_ENTRYPOINT", ""))
+    if parsed is None:
+        return None
+    module_name, parts = parsed
+    obj: Any = sys.modules.get(module_name)
+    if obj is None:
+        return None
+    for part in parts:
+        try:
+            obj = getattr(obj, part)
+        except AttributeError:
+            return None
+    return obj
+
+
 def main() -> None:
     global CALLBACK, LOOP
+    langgraph_source = sys.argv.pop(1) if len(sys.argv) > 1 else None
     port = int(os.environ.get("PORT", "8080"))
     loop = asyncio.new_event_loop()
     # Set before the callback import so it sees a current loop on the main thread.
     asyncio.set_event_loop(loop)
     try:
         LOOP = loop
-        CALLBACK = _load_callback()
-        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        graph: Any = None
+        callback: Any = None
+        try:
+            callback = _load_callback()
+        except _CallbackNotCallableError:
+            if langgraph_source is None:
+                raise
+            graph = _compiled_langgraph_target(_cached_entrypoint_object())
+            if graph is None:
+                raise
+        else:
+            if langgraph_source is not None:
+                graph = _compiled_langgraph_target(callback)
+        if graph is not None:
+            ns: dict[str, Any] = {
+                "__name__": "_alk_langgraph_handover",
+                "_PRELOADED_GRAPH": graph,
+            }
+            exec(compile(langgraph_source, "langgraph_http_adapter.py", "exec"), ns)
+            ns["_LOOP"] = loop
+            ns["_LOOP_THREAD"] = threading.current_thread()
+            handler: type[BaseHTTPRequestHandler] = ns["Handler"]
+        else:
+            CALLBACK = callback
+            handler = Handler
+        server = ThreadingHTTPServer(("0.0.0.0", port), handler)
         listener = threading.Thread(target=server.serve_forever, daemon=True)
         listener.start()
         try:

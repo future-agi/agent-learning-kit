@@ -2004,6 +2004,21 @@ async def _auto_stages(
                     )
                     _report_failure_file(destination)
                     return EXIT_REFUSED
+                if job.source.kind not in (SourceKind.PROVIDER, SourceKind.WEBSITE):
+                    from .bundle_author_v2 import refuse_saved_native_js_lockfile
+
+                    manifest_refusal = refuse_saved_native_js_lockfile(
+                        destination, source, subfolder=job.source.subfolder or ""
+                    )
+                    if manifest_refusal is not None:
+                        emit(
+                            "harness.stage.failed",
+                            label,
+                            status=EXIT_REFUSED,
+                            code=manifest_refusal,
+                        )
+                        _report_failure_file(destination)
+                        return EXIT_REFUSED
                 if (
                     job.source.kind is not SourceKind.PROVIDER
                     and (destination / "contract.json").is_file()
