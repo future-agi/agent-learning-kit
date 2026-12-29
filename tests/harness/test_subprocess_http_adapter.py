@@ -472,3 +472,77 @@ def test_subprocess_adapter_returns_clarifying_questions_and_short_replies(
 
     assert status == 200
     assert body["content"] == stdout.strip()
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        # Exact Bug #26 ACP stdio JSON-RPC -32600 payload
+        '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request","data":"first ACP message must be an initialize request"}}',
+        # npm start banner followed by JSON-RPC error
+        '> claude-agent-acp@0.1.0 start\n> node dist/index.js\n{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}',
+        # JSON-RPC 2.0 batch error array
+        '[{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}]',
+        # NDJSON error-only stream
+        '{"jsonrpc":"2.0","method":"notifications/progress","params":{}}\n{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}',
+    ],
+    ids=["acp-32600", "npm-banner-plus-jsonrpc", "batch-array", "ndjson-error"],
+)
+def test_bug26_subprocess_adapter_rejects_raw_jsonrpc_error_envelopes(
+    tmp_path: Path, monkeypatch, stdout: str
+) -> None:
+    status, body = _reply_to_stdout(tmp_path, monkeypatch, stdout)
+
+    assert status == 500
+    assert body["content"] == ""
+    assert "JSON-RPC 2.0 error envelope" in body["error"]
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        # Coding assistant explaining JSON-RPC in prose must NEVER be rejected
+        'Here is an example JSON-RPC error:\n{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}',
+        # Valid JSON-RPC result payload (not an error)
+        '{"jsonrpc":"2.0","id":1,"result":{"text":"hello"}}',
+        # Non-JSON-RPC JSON object
+        '{"status":"ok","error":{"code":400,"message":"bad input"}}',
+    ],
+    ids=["prose-quoting-jsonrpc", "jsonrpc-result", "non-jsonrpc-json"],
+)
+def test_bug26_subprocess_adapter_allows_non_protocol_error_outputs(
+    tmp_path: Path, monkeypatch, stdout: str
+) -> None:
+    status, body = _reply_to_stdout(tmp_path, monkeypatch, stdout)
+
+    assert status == 200
+    assert body["content"] == stdout.strip()
+
+
+def test_bug26_jsonrpc_detector_parity_between_adapter_and_chat_readiness(
+    monkeypatch,
+) -> None:
+    from fi.alk.harness import chat_readiness
+
+    monkeypatch.setenv("ALK_SUBPROCESS_COMMAND", json.dumps(["true"]))
+    monkeypatch.delenv("ALK_SUBPROCESS_INPUT", raising=False)
+    ns: dict = {"__name__": "compiled_command_bridge"}
+    exec(_subprocess_adapter_source(), ns)
+    adapter_detect = ns["_jsonrpc_error_detail"]
+
+    corpus = [
+        '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request","data":"first ACP message must be an initialize request"}}',
+        '> pkg@1.0.0 start\n> node index.js\n{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}',
+        '\x1b[31m{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}\x1b[0m',
+        '{"jsonrpc":"2.0","id":1,"error":{"code":true,"message":"boolean code is not an int"}}',
+        '[{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params"}}]',
+        '[{"jsonrpc":"2.0","id":1,"result":{"ok":true}},{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"Invalid request"}}]',
+        '{"jsonrpc":"2.0","method":"log","params":{}}\n{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}',
+        '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"Invalid request"}}',
+        '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}',
+        'Here is a JSON-RPC example: {"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}',
+        'plain text answer',
+        '',
+    ]
+    for sample in corpus:
+        assert adapter_detect(sample) == chat_readiness._jsonrpc_error_detail(sample)

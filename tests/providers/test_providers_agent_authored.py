@@ -964,3 +964,41 @@ def test_tool_binding_extension_is_included_with_source_omitted_without_and_cove
     tampered["extension"]["tool_binding"]["tools"][0]["binding"] = "bound"
     with pytest.raises(ValueError, match="setup_hash_mismatch"):
         Agent.model_validate(tampered)
+
+
+def test_bug31_error_path_and_safe_agent_build_detail_closed_allowlist() -> None:
+    """Bug #31: _error_path surfaces closed validator tokens when loc==(), and allowlist blocks customer keys."""
+    from pydantic import ValidationError
+
+    from fi.alk.providers.agent import Agent, _error_path, safe_agent_build_detail
+
+    # Closed allowlist accepts declared Agent schema paths & validator tokens.
+    assert safe_agent_build_detail("subfolder_mismatch") == "subfolder_mismatch"
+    assert safe_agent_build_detail("modality") == "modality"
+    assert safe_agent_build_detail("unit_id_repeated") == "unit_id_repeated"
+    assert safe_agent_build_detail("unit_tool_unknown") == "unit_tool_unknown"
+    assert safe_agent_build_detail("behaviour/0/id") == "behaviour/0/id"
+    assert safe_agent_build_detail("tools/1/kind") == "tools/1/kind"
+    assert safe_agent_build_detail("instrumentation") == "instrumentation"
+
+    # Closed allowlist rejects undeclared/customer keys and Unicode digits.
+    assert safe_agent_build_detail("tools/0/private_detail") == ""
+    assert safe_agent_build_detail("extension/contract/sk-secret") == ""
+    assert safe_agent_build_detail("tools/\u0660/name") == ""
+    assert safe_agent_build_detail("arbitrary prose with spaces") == ""
+
+    # _error_path extracts closed @model_validator tokens when Pydantic loc is empty.
+    valid = build_authored_agent(_contract())
+    dup = copy.deepcopy(valid)
+    dup["behaviour"].append(copy.deepcopy(dup["behaviour"][0]))
+    dup["setup_hash"] = compute_setup_hash(dup)
+    with pytest.raises(ValidationError) as verr:
+        Agent.model_validate(dup)
+    assert _error_path(verr.value) == "unit_id_repeated"
+
+    bad_tool = copy.deepcopy(valid)
+    bad_tool["behaviour"][0]["tools"] = ["nonexistent_tool"]
+    bad_tool["setup_hash"] = compute_setup_hash(bad_tool)
+    with pytest.raises(ValidationError) as terr:
+        Agent.model_validate(bad_tool)
+    assert _error_path(terr.value) == "unit_tool_unknown"

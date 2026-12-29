@@ -282,6 +282,7 @@ SECTION_2F_DOMAIN: dict[str, FailureDomain] = {
     "resource_capacity_unavailable": FailureDomain.INFRASTRUCTURE,
     "policy_unsupported_sdk": FailureDomain.AGENT,
     "policy_endpoint_missing": FailureDomain.ENVIRONMENT,
+    "runtime_isolation_failed": FailureDomain.INFRASTRUCTURE,
 }
 
 
@@ -4631,7 +4632,9 @@ def expand_surface_placeholders(
 
 
 def _format_os_error(exc: OSError, *, step: str) -> str:
-    """Format an ``OSError`` with step, error class, symbolic errno, and strerror without host paths."""
+    """Format an ``OSError`` with step, error class, symbolic errno, and redacted strerror without host paths."""
+    from .outbound import redact_outbound_text
+
     err_name = type(exc).__name__
     err_code = errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno is not None else ""
     reason = (exc.strerror or "").strip() if isinstance(exc.strerror, str) else ""
@@ -4642,7 +4645,7 @@ def _format_os_error(exc: OSError, *, step: str) -> str:
             reason = ""
     if not reason and exc.filename is None and exc.filename2 is None:
         reason = str(exc).strip()
-    reason = reason[:200] or err_name
+    reason = redact_outbound_text(reason)[:200] or err_name
     code_part = f"[{err_code}]" if err_code else ""
     return f"step={step}, {err_name}{code_part}: {reason}"
 
@@ -12871,10 +12874,15 @@ class ProcessRuntimeProvider:
             )
         bundle_digest = bundle.digest
         requested = instances
+        open_for_users = (
+            isolation_mode() is IsolationMode.PER_USER or os.geteuid() == 0
+        )
         if isolation_mode() is IsolationMode.PER_USER:
             _require_template_world_databases(bundle)
             _open_for_declared_users(work_directory, instances)
             _open_seed_files_for_declared_users(bundle, bundle_dir)
+        elif open_for_users:
+            _open_for_declared_users(work_directory, instances)
         # C2 §1 rule 4's crisp trichotomy, keyed on WHICH branch runs. FIRST BUILD and DIGEST
         # REBUILD both take the first-call branch (plan + scan run, stage-5 catches ARMED);
         # RECONCILE takes the else branch (carry the first plan forward, catches NOT armed).
@@ -12894,7 +12902,7 @@ class ProcessRuntimeProvider:
                 # the secrets unlink — this is a re-sealed bundle, not a new job identity, so the
                 # in-memory secret map must survive it).
                 self._teardown_processes_and_directories(work_directory)
-                if isolation_mode() is IsolationMode.PER_USER:
+                if open_for_users:
                     # The teardown removed the directories opened above.
                     _open_for_declared_users(work_directory, instances)
             if not self._secrets_loaded:

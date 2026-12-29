@@ -649,6 +649,17 @@ class SurfaceTask(BaseModel):
         return list(dict.fromkeys(value))
 
 
+def max_no_mutation_scenarios(total_cua: int) -> int:
+    """Maximum CUA scenarios in a suite of size ``total_cua`` allowed to set ``expects_no_mutation=True``.
+
+    Must stay strictly below 50% (``no_mut * 2 < total_cua``), keep at least 1 mutating action
+    scenario (``total_cua - no_mut >= 1``), and respect ``max(1, total_cua // 3)``.
+    """
+    if total_cua <= 2:
+        return 0
+    return min(max(1, total_cua // 3), (total_cua - 1) // 2)
+
+
 def no_mutation_cap_violation(scenarios: Sequence[Any]) -> str | None:
     """Single source of truth for the CUA ``expects_no_mutation`` suite cap.
 
@@ -669,7 +680,7 @@ def no_mutation_cap_violation(scenarios: Sequence[Any]) -> str | None:
         if not bool(getattr(s.surface_task, "expects_no_mutation", False))
     ]
     cap = max(1, len(cua) // 3)
-    if len(action) < 1 or len(no_mut) > cap or len(no_mut) * 2 >= len(cua):
+    if len(no_mut) > max_no_mutation_scenarios(len(cua)):
         return (
             f"expects_no_mutation cap exceeded: {len(no_mut)}/{len(cua)} "
             f"no-mutation scenario(s) (action={len(action)}, max_no_mutation={cap}, "

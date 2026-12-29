@@ -375,3 +375,124 @@ def test_scenarios_wrapping_agent_process_runtime_error_preserves_agent_domain(t
     assert body["code"] == "spawn_failed"
     assert body["process"] == "agent"
     assert body["phase"] == "scenarios"
+
+
+def test_bug25_runtime_isolation_failed_records_harness_without_affecting_other_infra_errors(
+    tmp_path,
+):
+    """Bug #25 + P1-3: runtime_isolation_failed maps to harness, while existing world/source errors keep domain."""
+    from fi.alk.harness.job import FailureDomain
+
+    # 1. Harness-side runtime isolation OSError -> domain="harness", code="runtime_isolation_failed".
+    iso_cause = ProcessRuntimeError(
+        "spawn",
+        "runtime_isolation_failed",
+        "could not isolate runtime files: PermissionError: [Errno 13] Permission denied: '/work/worlds/w0/runtime'",
+        process="agent",
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+    try:
+        raise RuntimeValidationError("runtime", str(iso_cause)) from iso_cause
+    except RuntimeValidationError as exc:
+        iso_body = _written(tmp_path, "runtime", exc)
+    assert iso_body["domain"] == "harness"
+    assert iso_body["code"] == "runtime_isolation_failed"
+    assert "PermissionError" in iso_body["message"]
+    assert "Errno 13" in iso_body["message"]
+
+    # 1b. Same runtime_isolation_failed during scenario reset (phase="scenarios") MUST ALSO record "harness".
+    try:
+        raise RuntimeValidationError("scenarios", "reset failed") from iso_cause
+    except RuntimeValidationError as exc:
+        iso_scenarios_body = _written(tmp_path, "scenarios", exc)
+    assert iso_scenarios_body["domain"] == "harness"
+    assert iso_scenarios_body["code"] == "runtime_isolation_failed"
+    assert iso_scenarios_body["phase"] == "scenarios"
+
+    # 1c. Spawn isolation failure carrying runtime_spawn_infrastructure_failed diagnostic MUST ALSO record "harness".
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    spawn_infra_diag = HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="process_runtime",
+        code="runtime_spawn_infrastructure_failed",
+        message="could not isolate runtime files (step=copy_tree, PermissionError[EACCES]: Permission denied)",
+    )
+    spawn_infra_cause = ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        "could not isolate runtime files (step=copy_tree, PermissionError[EACCES]: Permission denied)",
+        process="agent",
+        domain=FailureDomain.INFRASTRUCTURE,
+        diagnostics=(spawn_infra_diag,),
+    )
+    try:
+        raise RuntimeValidationError(
+            "runtime", str(spawn_infra_cause), diagnostics=(spawn_infra_diag,)
+        ) from spawn_infra_cause
+    except RuntimeValidationError as exc:
+        spawn_infra_body = _written(tmp_path, "runtime", exc)
+    assert spawn_infra_body["domain"] == "harness"
+    assert spawn_infra_body["code"] == "spawn_failed"
+
+    # 2. Negative guard (P1-3): managed-engine spawn_failed with domain=INFRASTRUCTURE MUST stay "world".
+    world_cause = ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        "postgres exited 1",
+        process="world-db",
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+    try:
+        raise RuntimeValidationError("runtime", str(world_cause)) from world_cause
+    except RuntimeValidationError as exc:
+        world_body = _written(tmp_path, "runtime", exc)
+    assert world_body["domain"] == "world"
+
+    # 3. Negative guard (P1-3): customer source depends_on_timeout with domain=INFRASTRUCTURE MUST stay "agent".
+    dep_cause = ProcessRuntimeError(
+        "depends_on",
+        "depends_on_timeout",
+        "world-api never became ready",
+        process="world-api",
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+    try:
+        raise RuntimeValidationError("runtime", str(dep_cause)) from dep_cause
+    except RuntimeValidationError as exc:
+        dep_body = _written(tmp_path, "runtime", exc)
+    assert dep_body["domain"] == "agent"
+
+
+def test_bug28_cua_certification_soft_problems_record_harness_domain_and_code(tmp_path):
+    """Bug #28: cua_certification_failed soft_problems never record domain='agent', code=null, and ignore __context__."""
+    from fi.alk.harness.authoring_runtime_validation import RepairProblem
+
+    soft_exc = RuntimeValidationError(
+        "environment",
+        "cua_certification_failed:reset_idempotency: expects_no_mutation cap exceeded: 2/3",
+        severity="soft",
+        soft_problems=(
+            RepairProblem(
+                code="cua_certification_failed:reset_idempotency",
+                detail="expects_no_mutation cap exceeded: 2/3",
+                severity="soft",
+            ),
+        ),
+    )
+    body = _written(tmp_path, "environment", soft_exc)
+    assert body["domain"] == "harness"
+    assert body["code"] == "cua_certification_failed:reset_idempotency"
+
+    # An unrelated hard error raised inside an `except` block (__context__ only, not __cause__)
+    # must NOT inherit the CUA soft problem's harness domain or code.
+    try:
+        try:
+            raise soft_exc
+        except RuntimeValidationError:
+            raise RuntimeValidationError("runtime", "unrelated hard failure")
+    except RuntimeValidationError as unrelated:
+        unrelated_body = _written(tmp_path, "runtime", unrelated)
+    assert unrelated_body["domain"] == "agent"
+    assert unrelated_body["code"] is None
