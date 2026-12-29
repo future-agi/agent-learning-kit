@@ -91,6 +91,7 @@ class ReasonCode(_StrEnum):
     BUILD_CACHE_UNAVAILABLE = "build_cache_unavailable"
     REPAIR_EXHAUSTED = "repair_exhausted"
     TOOL_NOT_BOUND = "tool_not_bound"
+    JS_MANIFEST_INVALID = "js_manifest_invalid"
 
 
 REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
@@ -111,6 +112,7 @@ REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
         ReasonCode.BUILD_CACHE_UNAVAILABLE: "platform_internal",
         ReasonCode.REPAIR_EXHAUSTED: "platform_internal",
         ReasonCode.TOOL_NOT_BOUND: "user_actionable",
+        ReasonCode.JS_MANIFEST_INVALID: "user_actionable",
     }
 )
 
@@ -132,6 +134,7 @@ REASON_OWNERS: Mapping[ReasonCode, RepairOwner] = MappingProxyType(
         ReasonCode.BUILD_CACHE_UNAVAILABLE: RepairOwner.INFRASTRUCTURE,
         ReasonCode.REPAIR_EXHAUSTED: RepairOwner.AUTHORING,
         ReasonCode.TOOL_NOT_BOUND: RepairOwner.SOURCE,
+        ReasonCode.JS_MANIFEST_INVALID: RepairOwner.SOURCE,
     }
 )
 
@@ -622,6 +625,7 @@ def reason_of(exc: BaseException) -> FailureReason | None:
 SOURCE_REFUSALS: frozenset[ReasonCode] = frozenset(
     {
         ReasonCode.SOURCE_SCHEMA_UNSUPPORTED,
+        ReasonCode.JS_MANIFEST_INVALID,
     }
 )
 

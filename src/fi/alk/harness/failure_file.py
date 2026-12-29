@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from .job import FailureDomain, HarnessFailure, HarnessStage
 
@@ -60,6 +62,32 @@ def write_failure_file(failure: HarnessFailure, output: Path) -> Path:
     finally:
         os.unlink(temporary.name)
     return path
+
+
+def load_saved_contract_failure(
+    folder: Path,
+    check: Callable[[Any], HarnessFailure | None],
+) -> HarnessFailure | None:
+    """Run ``check`` on the contract saved in ``folder``, returning its refusal or None."""
+    from .understand import load
+
+    try:
+        contract = load(folder)
+    except (OSError, ValueError):
+        return None
+    return None if contract is None else check(contract)
+
+
+def refuse_saved_contract_with(
+    folder: Path,
+    check: Callable[[Any], HarnessFailure | None],
+) -> str | None:
+    """Run ``check`` on the contract saved in ``folder``, writing ``failure.json`` if refused."""
+    failure = load_saved_contract_failure(folder, check)
+    if failure is None:
+        return None
+    write_failure_file(failure, folder)
+    return failure.code
 
 
 def write_retryable_timeout_failure(

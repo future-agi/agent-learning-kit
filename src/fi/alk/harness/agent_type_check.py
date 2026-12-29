@@ -529,7 +529,7 @@ def _packages_used(path: Path) -> set[str] | None:
     return found
 
 
-def _is_python_manifest(path: Path) -> bool:
+def is_python_manifest(path: Path) -> bool:
     name = path.name.lower()
     return name == "pyproject.toml" or (
         name.startswith("requirements") and name.endswith(".txt")
@@ -716,7 +716,7 @@ def _may_name_a_tool(path: Path, size: int, left: list[int]) -> bool:
     ``_UNREAD_SEARCH_TOTAL``, one that can't be read, or a path that isn't a regular file. So may
     a ``package.json``: the packages it lists aren't among these names.
     """
-    if path.name == "package.json" or _is_python_manifest(path):
+    if path.name == "package.json" or is_python_manifest(path):
         return True
     if size > _LARGEST_UNREAD_SEARCHED or size > left[0]:
         return True
@@ -780,7 +780,7 @@ def browser_scan(
 def _is_read(path: Path) -> bool:
     return (
         path.name == "package.json"
-        or _is_python_manifest(path)
+        or is_python_manifest(path)
         or path.suffix == ".py"
         or path.suffix in _SCRIPT_SUFFIXES
     )
@@ -907,7 +907,7 @@ def _tools_in(
                     cut["package_unreadable"] += 1
                 else:
                     found |= packages
-            elif _is_python_manifest(path):
+            elif is_python_manifest(path):
                 packages = _python_manifest_packages(path)
                 if packages is None:
                     cut["package_unreadable"] += 1

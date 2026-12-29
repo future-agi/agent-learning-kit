@@ -1373,21 +1373,17 @@ def saved_contract_failure(folder: Path, metadata: Mapping[str, Any] | None) -> 
     """The refusal of the contract saved in ``folder``, when its agent needs an environment the job
     doesn't give. None when there is none to refuse, no contract yet, or one that can't be read:
     that is for the steps that read it."""
-    from .understand import load
+    from .failure_file import load_saved_contract_failure
 
-    try:
-        contract = load(folder)
-    except (OSError, ValueError):
-        return None
-    return None if contract is None else environment_failure(contract, metadata)
+    return load_saved_contract_failure(
+        folder, lambda contract: environment_failure(contract, metadata)
+    )
 
 
 def refuse_saved_contract(folder: Path, metadata: Mapping[str, Any] | None) -> str | None:
     """``saved_contract_failure``, written to ``folder`` for the build; the refusal's code, or None."""
-    from .failure_file import write_failure_file
+    from .failure_file import refuse_saved_contract_with
 
-    failure = saved_contract_failure(folder, metadata)
-    if failure is None:
-        return None
-    write_failure_file(failure, folder)
-    return failure.code
+    return refuse_saved_contract_with(
+        folder, lambda contract: environment_failure(contract, metadata)
+    )
