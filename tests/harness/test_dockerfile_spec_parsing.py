@@ -306,6 +306,70 @@ def test_multistage_from_stage_inherits_workdir_and_env_without_mutating_base(
     assert reset_spec.env == {}
 
 
+def test_multistage_inherited_bare_shell_or_interpreter_drops_command_only(
+    tmp_path: Path,
+) -> None:
+    for case_name, cmd_line in (
+        ("exec_bash", 'CMD ["bash"]'),
+        ("exec_bin_bash", 'CMD ["/bin/bash"]'),
+        ("exec_node", 'CMD ["node"]'),
+        ("exec_python", 'CMD ["python"]'),
+        ("exec_usr_python3", 'CMD ["/usr/bin/python3"]'),
+        ("shell_bash", "CMD bash"),
+        ("shell_python", "CMD python"),
+        ("exec_sh_c_bash", 'CMD ["/bin/sh", "-c", "bash"]'),
+    ):
+        case_dir = tmp_path / case_name
+        (case_dir / "api").mkdir(parents=True)
+        _write_dockerfile(
+            case_dir,
+            (
+                "FROM python:3.11 AS base\n"
+                "WORKDIR /api\n"
+                "ENV MODE=prod\n"
+                f"{cmd_line}\n"
+                "FROM base\n"
+                "COPY . .\n"
+            ),
+        )
+        spec = _parse_dockerfile_spec(case_dir)
+        assert spec.command is None, case_name
+        assert spec.workdir == "api"
+        assert spec.env == {"MODE": "prod"}
+
+    # Inherited non-bare command (exec or shell form) is still preserved.
+    keep_exec = tmp_path / "keep_exec"
+    (keep_exec / "api").mkdir(parents=True)
+    _write_dockerfile(
+        keep_exec,
+        (
+            "FROM python:3.11 AS base\n"
+            "WORKDIR /api\n"
+            "ENV MODE=prod\n"
+            'CMD ["python", "server.py"]\n'
+            "FROM base\n"
+        ),
+    )
+    keep_exec_spec = _parse_dockerfile_spec(keep_exec)
+    assert keep_exec_spec.command == ["uv", "run", "--no-sync", "python", "server.py"]
+    assert keep_exec_spec.workdir == "api"
+    assert keep_exec_spec.env == {"MODE": "prod"}
+
+    keep_shell = tmp_path / "keep_shell"
+    keep_shell.mkdir()
+    _write_dockerfile(
+        keep_shell,
+        "FROM python:3.11 AS base\nCMD python server.py\nFROM base\n",
+    )
+    assert _parse_dockerfile_spec(keep_shell).command == ["sh", "-c", "python server.py"]
+
+    # Single-stage CMD ["bash"] stays unchanged.
+    single_bash = tmp_path / "single_bash"
+    single_bash.mkdir()
+    _write_dockerfile(single_bash, 'FROM python:3.11\nCMD ["bash"]\n')
+    assert _parse_dockerfile_spec(single_bash).command == ["bash"]
+
+
 def _harness_job(job_id: str) -> object:
     from fi.alk.harness.job import HarnessJob
 

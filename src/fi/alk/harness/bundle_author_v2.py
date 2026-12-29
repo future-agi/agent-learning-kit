@@ -5171,6 +5171,60 @@ def _resolve_dockerfile_workdir(
     return candidate
 
 
+_DOCKERFILE_BARE_SHELLS_AND_INTERPRETERS = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "ash",
+        "zsh",
+        "ksh",
+        "csh",
+        "tcsh",
+        "fish",
+        "node",
+        "nodejs",
+        "bun",
+        "deno",
+        "python",
+        "python3",
+        "pypy",
+        "pypy3",
+        "ruby",
+        "perl",
+        "php",
+    }
+)
+_DOCKERFILE_PYTHON_BIN_RE = re.compile(r"^python\d*(?:\.\d+)*$")
+_DOCKERFILE_SH_WRAPPERS = frozenset({"sh", "bash", "dash", "ash", "zsh"})
+
+
+def _is_bare_shell_or_interpreter_name(token: str) -> bool:
+    name = PurePosixPath(token).name.casefold()
+    return name in _DOCKERFILE_BARE_SHELLS_AND_INTERPRETERS or bool(
+        _DOCKERFILE_PYTHON_BIN_RE.fullmatch(name)
+    )
+
+
+def _is_bare_shell_or_interpreter_command(argv: Sequence[str]) -> bool:
+    """Whether ``argv`` launches only an interactive shell or interpreter with no arguments."""
+    if not argv:
+        return False
+    if len(argv) == 1:
+        return _is_bare_shell_or_interpreter_name(argv[0])
+    if (
+        len(argv) == 3
+        and PurePosixPath(argv[0]).name.casefold() in _DOCKERFILE_SH_WRAPPERS
+        and argv[1] == "-c"
+    ):
+        try:
+            inner = shlex.split(argv[2])
+        except ValueError:
+            inner = argv[2].split()
+        return len(inner) == 1 and _is_bare_shell_or_interpreter_name(inner[0])
+    return False
+
+
 def _parse_dockerfile_from(rest: str) -> tuple[str, str | None]:
     """Return ``(base_name, stage_alias)`` (both casefolded) from a Dockerfile ``FROM`` clause."""
     tokens = rest.split()
@@ -5223,6 +5277,7 @@ def _parse_dockerfile_spec(
     current_stage: str | None = None
     entrypoint: tuple[bool, list[str], str] | None = None
     cmd: tuple[bool, list[str], str] | None = None
+    command_inherited = False
     env: dict[str, str] = {}
     workdir_path: Path = root_resolved
     workdir_set = False
@@ -5256,9 +5311,11 @@ def _parse_dockerfile_spec(
                     workdir_valid,
                 ) = inherited
                 env = dict(inherited_env)
+                command_inherited = True
             else:
                 entrypoint = None
                 cmd = None
+                command_inherited = False
                 env = {}
                 workdir_path = root_resolved
                 workdir_set = False
@@ -5267,8 +5324,10 @@ def _parse_dockerfile_spec(
         elif instr == "ENTRYPOINT":
             entrypoint = _parse_dockerfile_command_arg(rest, dockerfile)
             cmd = None
+            command_inherited = False
         elif instr == "CMD":
             cmd = _parse_dockerfile_command_arg(rest, dockerfile)
+            command_inherited = False
         elif instr == "ENV":
             _parse_dockerfile_env(rest, env)
         elif instr == "WORKDIR":
@@ -5306,6 +5365,13 @@ def _parse_dockerfile_spec(
         cmd_exec, cmd_argv, _ = cmd
         argv = list(cmd_argv)
         is_shell_wrapper = not cmd_exec
+
+    if (
+        command_inherited
+        and argv is not None
+        and _is_bare_shell_or_interpreter_command(argv)
+    ):
+        argv = None
 
     if argv is not None and not is_shell_wrapper:
         argv = _starting_entry(argv, root, entry)
