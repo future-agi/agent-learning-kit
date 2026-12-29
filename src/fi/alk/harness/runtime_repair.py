@@ -2902,16 +2902,28 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
     )
 
 
+def _is_node_runtime(runtime: Runtime | None) -> bool:
+    if runtime is None:
+        return False
+    from .bundle_author_v2 import _is_node
+
+    return _is_node(runtime.language, runtime.command)
+
+
 def _validate_ingress_callable(
     root: Path, runtime: Runtime, evidence_files: list[Path]
 ) -> None:
     from .bundle_author_v2 import (
         BundleAuthorError,
         _discover_callback_entrypoint,
+        _is_langgraphjs_config,
         _langgraph_entrypoint,
         verify_callable_entrypoint,
     )
+    from .framework_servers import NODE_CALLABLE_REFUSAL
 
+    if _is_node_runtime(runtime):
+        raise ValueError(NODE_CALLABLE_REFUSAL)
     if runtime.command or runtime.interface is None:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     if runtime.source_subfolder and runtime.workdir:
@@ -2945,6 +2957,8 @@ def _validate_ingress_callable(
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required") from exc
     if graph is not None and (callable_folder / "langgraph.json").resolve() in evidence:
         return
+    if _is_langgraphjs_config(callable_folder):
+        raise ValueError(NODE_CALLABLE_REFUSAL)
     raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
 
 
@@ -3140,6 +3154,10 @@ def _validate_ingress_repair(
     ):
         raise ValueError("runtime_repair_framework_server_interface_immutable")
     if after is not None and after.kind == "callable":
+        if _is_node_runtime(runtime):
+            from .framework_servers import NODE_CALLABLE_REFUSAL
+
+            raise ValueError(NODE_CALLABLE_REFUSAL)
         if (
             before is None
             or before.kind != "callable"
@@ -3846,6 +3864,7 @@ def validate_runtime_plan_patch(
         adk_cli_chat_problem,
         adk_server_evidenced,
         langgraph_config_problem,
+        langgraphjs_cli_command_problem,
     )
 
     # A `langgraph dev` server reads only a LangGraph JSON config: any other file is never the fix.
@@ -3855,6 +3874,10 @@ def validate_runtime_plan_patch(
     if contract.modality == "chat" and patch.runtime.command:
         if adk_problem := adk_cli_chat_problem(list(patch.runtime.command)):
             raise ValueError(adk_problem)
+        if lgjs_problem := langgraphjs_cli_command_problem(
+            root, patch.runtime.model_dump()
+        ):
+            raise ValueError(lgjs_problem)
     if not set(patch.diagnostic_codes) or not set(patch.diagnostic_codes).issubset(
         allowed_diagnostic_codes
     ):
@@ -4572,8 +4595,43 @@ def validate_runtime_plan_patch(
     if placeholder_problem := unfillable_placeholder_problem(candidate.runtime):
         raise ValueError(placeholder_problem)
     if candidate.modality == "chat":
+        from .bundle_author_v2 import (
+            _NODE_LANGUAGES,
+            BundleAuthorError,
+            _callable_graph_without_callback,
+            _discover_callback_entrypoint,
+            _is_langgraphjs_config,
+        )
+        from .framework_servers import NODE_CALLABLE_REFUSAL
         from .tools import _build_writes_the_interface
 
+        if (
+            candidate.runtime is not None
+            and candidate.runtime.interface is not None
+            and candidate.runtime.interface.kind == "callable"
+        ):
+            _, callable_folder = _chat_ingress_scope(root, candidate.runtime)
+            declared_node = (
+                candidate.runtime.language or ""
+            ).strip().lower() in _NODE_LANGUAGES
+            if declared_node or (
+                _is_node_runtime(candidate.runtime)
+                and _callable_graph_without_callback(
+                    root, callable_folder, candidate.runtime.model_dump()
+                )
+                is None
+            ):
+                raise ValueError(NODE_CALLABLE_REFUSAL)
+            explicit_ep = (candidate.runtime.interface.entrypoint or "").strip()
+            if not explicit_ep:
+                try:
+                    discovered_callback = _discover_callback_entrypoint(callable_folder)
+                except BundleAuthorError:
+                    discovered_callback = "ambiguous"
+                if discovered_callback is None and _is_langgraphjs_config(
+                    callable_folder
+                ):
+                    raise ValueError(NODE_CALLABLE_REFUSAL)
         problem = generated_chat_interface_problem(candidate.runtime)
         if problem and not _build_writes_the_interface(
             candidate.runtime, root, recorded
