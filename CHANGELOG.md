@@ -86,6 +86,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   `environment_factory` reads `agent_brief` from the probe episode's listing and puts it before the generic
   tool-use lines. With `tools=`, pass `agent_brief=` too ("" for none); a row with its own `system` message is
   left as it is.
+- Reject strict JSON-RPC 2.0 error envelopes returned on stdout by one-shot commands
+  (`fi.alk.harness.subprocess_http_adapter`, TH-16777): `_response_text` now raises `RuntimeError`
+  (HTTP `500`) when a subprocess exits `0` with stdout consisting strictly of JSON-RPC 2.0 Section 5
+  error object(s) (`{"jsonrpc": "2.0", "id": ..., "error": {"code": ..., "message": ...}}`),
+  preventing unsupported stdio JSON-RPC / ACP servers from false-passing chat readiness. Normal
+  prose, plain JSON replies, custom JSON payloads with extra reply keys, and JSON-RPC `result`
+  responses are unchanged. Environments built before this change keep the previous adapter copy
+  until rebuilt.
 - Prevent empty-world `save_world` deadlocks and world-check rewrite loops (`fi.alk.harness.contract`,
   `fi.alk.harness.world.tools`, `fi.alk.harness.source_data_invariants`, `fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.prove`): `holds_no_business_state` now shares `NON_RELATIONAL_STORES` and ignores unreferenced
