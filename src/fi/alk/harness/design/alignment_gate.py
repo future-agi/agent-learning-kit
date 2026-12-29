@@ -510,8 +510,8 @@ def extract_brief_claims(scenario_doc: Mapping[str, Any]) -> list[BriefClaim]:
     }
     _tax_comparative_re = re.compile(
         r"\b(?:"
-        r"intra(?:[- ]?state)?\s*(?:vs\.?|versus|or|/|&)\s*inter(?:[- ]?state)?"
-        r"|inter(?:[- ]?state)?\s*(?:vs\.?|versus|or|/|&)\s*intra(?:[- ]?state)?"
+        r"intra(?:[- ]?state|-)?\s*(?:vs\.?|versus|or|/|&)\s*inter(?:[- ]?state|-)?"
+        r"|inter(?:[- ]?state|-)?\s*(?:vs\.?|versus|or|/|&)\s*intra(?:[- ]?state|-)?"
         r"|(?:cgst(?:\s*[+/&]\s*sgst)?|sgst)\s*(?:vs\.?|versus|or|/)\s*igst"
         r"|igst\s*(?:vs\.?|versus|or|/)\s*(?:cgst|sgst)"
         r")\b",
@@ -559,7 +559,7 @@ def extract_brief_claims(scenario_doc: Mapping[str, Any]) -> list[BriefClaim]:
             next(g for g in m.groups() if g is not None)
             for m in _STATE_CODE_RE.finditer(text)
         ]
-        if not _tax_comparative_re.search(spaced_low):
+        if not (_tax_comparative_re.search(low) or _tax_comparative_re.search(spaced_low)):
             matches_intra = bool(
                 re.search(r"\bintra[- ]?state\b", spaced_low)
                 or (
@@ -725,11 +725,17 @@ def extract_brief_claims(scenario_doc: Mapping[str, Any]) -> list[BriefClaim]:
         if len(top_regimes) == 1:
             winning_regime = next(iter(top_regimes))
             merged_states: list[str] = []
-            for _prio, reg, st_list, _src, _raw in tax_regime_candidates:
-                if reg == winning_regime:
+            for prio, reg, st_list, _src, _raw in tax_regime_candidates:
+                if reg == winning_regime and prio == best_priority:
                     for st in st_list:
                         if st not in merged_states:
                             merged_states.append(st)
+            if not merged_states:
+                for _prio, reg, st_list, _src, _raw in tax_regime_candidates:
+                    if reg == winning_regime:
+                        for st in st_list:
+                            if st not in merged_states:
+                                merged_states.append(st)
             win_src = tax_regime_candidates[0][3]
             win_raw = tax_regime_candidates[0][4]
             _add(

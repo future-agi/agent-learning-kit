@@ -1253,5 +1253,15 @@ def test_s1_tax_regime_comparative_use_case_does_not_emit_contradictory_claims()
     assert tax_checks[0].verdict == "PASS"
     assert rep.blocked is False
 
+    # Also ensure slash & hanging-hyphen comparative titles ("Intra/Inter-State", "Intra- vs Inter-State") don't emit false inter
+    from fi.alk.harness.design.alignment_gate import extract_brief_claims
+
+    for comp_title in ("Intra/Inter-State GST Reconciliation", "Intra- vs Inter-State GST"):
+        claims = extract_brief_claims(
+            {"use_case": comp_title, "brief": "Extract fields from invoice"}
+        )
+        assert [c for c in claims if c.kind == "TaxRegime"] == []
+
+
 
 
