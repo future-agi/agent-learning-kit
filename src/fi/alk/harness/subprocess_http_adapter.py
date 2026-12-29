@@ -140,6 +140,69 @@ _TRACING_BANNER = re.compile(
 )
 
 
+def _jsonrpc_error_object_detail(obj: Any) -> str | None:
+    """Return a concise description when ``obj`` is a strict JSON-RPC 2.0 error envelope."""
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("jsonrpc") != "2.0" or "result" in obj:
+        return None
+    error = obj.get("error")
+    if not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    message = error.get("message")
+    if isinstance(code, bool) or not isinstance(code, int) or not isinstance(message, str):
+        return None
+    detail = f"code={code}, message={message[:200]}"
+    data = error.get("data")
+    if isinstance(data, str) and data.strip():
+        detail += f": {data.strip()[:200]}"
+    return detail
+
+
+def _jsonrpc_error_envelope_detail(text: str) -> str | None:
+    """Return a detail string when the entire reply consists strictly of JSON-RPC 2.0 error
+    envelope object(s) (single object, JSON-RPC batch array, or NDJSON lines)."""
+    stripped = text.strip()
+    if not stripped or not stripped.startswith(("{", "[")) or len(stripped) > 100_000:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+        if len(lines) < 2:
+            return None
+        first_detail: str | None = None
+        for line in lines:
+            if not line.startswith(("{", "[")):
+                return None
+            try:
+                item = json.loads(line)
+            except ValueError:
+                return None
+            line_detail = _jsonrpc_error_object_detail(item)
+            if line_detail is None:
+                if isinstance(item, list) and item:
+                    batch_details = [_jsonrpc_error_object_detail(elem) for elem in item]
+                    if all(batch_details):
+                        line_detail = batch_details[0]
+                    else:
+                        return None
+                else:
+                    return None
+            if first_detail is None:
+                first_detail = line_detail
+        return first_detail
+    single = _jsonrpc_error_object_detail(parsed)
+    if single is not None:
+        return single
+    if isinstance(parsed, list) and parsed:
+        batch_details = [_jsonrpc_error_object_detail(elem) for elem in parsed]
+        if all(batch_details):
+            return batch_details[0]
+    return None
+
+
 def _response_text(stdout: str, stderr: str) -> str:
     cleaned = _ANSI.sub("", stdout).strip()
     if cleaned:
@@ -147,6 +210,11 @@ def _response_text(stdout: str, stderr: str) -> str:
         if not reply:
             raise RuntimeError(
                 "submitted command produced only an OpenTelemetry tracing startup banner and no chat response"
+            )
+        rpc_error = _jsonrpc_error_envelope_detail(reply)
+        if rpc_error is not None:
+            raise RuntimeError(
+                f"submitted command returned a JSON-RPC 2.0 error envelope instead of a chat response ({rpc_error})"
             )
         return reply[-20_000:]
     detail = _ANSI.sub("", stderr).strip()
