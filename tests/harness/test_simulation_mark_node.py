@@ -60,7 +60,7 @@ def test_a_node_child_of_a_hooked_python_process_exports_with_our_key(
 
     world = tmp_path / "world"
     world.mkdir()
-    for name in ("simulation_mark_bootstrap.py", _HOOK.name, "tool_trace_node.cjs"):
+    for name in ("simulation_mark_bootstrap.py", _HOOK.name, *pr._NODE_TOOL_TRACE_FILES):
         shutil.copyfile(_HOOK.with_name(name), world / name)
     (world / "sitecustomize.py").write_text(
         pr._SIMULATION_MARK_SITECUSTOMIZE, encoding="utf-8"
@@ -154,7 +154,7 @@ def test_python_hook_captures_project_root_at_start_and_checks_child_cwd(
 
     world = tmp_path / "world"
     world.mkdir()
-    for name in ("simulation_mark_bootstrap.py", _HOOK.name, "tool_trace_node.cjs"):
+    for name in ("simulation_mark_bootstrap.py", _HOOK.name, *pr._NODE_TOOL_TRACE_FILES):
         shutil.copyfile(_HOOK.with_name(name), world / name)
     (world / "sitecustomize.py").write_text(
         pr._SIMULATION_MARK_SITECUSTOMIZE, encoding="utf-8"

@@ -1071,6 +1071,93 @@ def test_runtime_patch_allows_hoisted_runner_launched_by_source_or_installed_bin
 
 
 @pytest.mark.parametrize(
+    "dockerfile_body",
+    [
+        'ENTRYPOINT ["/sbin/tini", "--"]\nCMD ["tsx", "src/agent.ts"]\n',
+        'ENTRYPOINT ["/sbin/tini", "-g", "-e", "143", "--"]\nCMD tsx src/agent.ts\n',
+        'ENTRYPOINT ["/usr/bin/dumb-init", "--"]\nCMD ["node", "--import", "tsx", "src/agent.ts"]\n',
+        'ENTRYPOINT ["dumb-init", "--rewrite", "15:2", "--"]\nCMD ["tsx", "src/agent.ts"]\n',
+        'CMD ["dumb-init", "tsx", "src/agent.ts"]\n',
+        'ENTRYPOINT ["docker-entrypoint.sh"]\nCMD ["tsx", "src/agent.ts"]\n',
+        'ENTRYPOINT ["./docker-entrypoint.sh", "--"]\nCMD ["node", "--import", "tsx", "src/agent.ts"]\n',
+    ],
+)
+@pytest.mark.parametrize(
+    "repaired_command",
+    [
+        ["tsx", "src/agent.ts"],
+        ["./node_modules/.bin/tsx", "src/agent.ts"],
+        ["node", "--import", "tsx", "src/agent.ts"],
+    ],
+)
+def test_runtime_patch_allows_hoisted_runner_behind_dockerfile_entrypoint_wrapper(
+    tmp_path: Path, dockerfile_body: str, repaired_command: list[str]
+) -> None:
+    """Final-stage tini, dumb-init, and docker-entrypoint.sh wrappers still authorize their runner."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "agent.ts").write_text(
+        "console.log('ready');\n", encoding="utf-8"
+    )
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "wrapped-agent",
+                "dependencies": {"@langchain/langgraph-cli": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "Dockerfile").write_text(
+        "FROM node:22\n" + dockerfile_body, encoding="utf-8"
+    )
+    http_iface = RuntimeInterface(kind="http", port=3000, path="/chat")
+    contract = AgentContract(
+        agent="wrapped-agent",
+        runtime=Runtime(
+            language="node", command=["node", "dist/agent.js"], interface=http_iface
+        ),
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=Runtime(
+            language="node", command=repaired_command, interface=http_iface
+        ),
+        evidence_paths=("package.json", "Dockerfile", "src/agent.ts"),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Use the runner launched by the final Dockerfile stage.",
+    )
+    validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+    )
+
+
+@pytest.mark.parametrize(
+    "dockerfile_text",
+    [
+        (
+            "FROM node:22 AS build\n"
+            "CMD tsx src/agent.ts\n"
+            "FROM node:22-slim\n"
+            'CMD ["node", "dist/agent.js"]\n'
+        ),
+        (
+            "FROM node:22 AS build\n"
+            'ENTRYPOINT ["/sbin/tini", "--"]\n'
+            'CMD ["tsx", "src/agent.ts"]\n'
+            "FROM node:22-slim\n"
+            'CMD ["node", "dist/agent.js"]\n'
+        ),
+        (
+            "FROM node:22\n"
+            'ENTRYPOINT ["/sbin/tini", "-e", "tsx"]\n'
+            'CMD ["node", "dist/agent.js"]\n'
+        ),
+    ],
+)
+@pytest.mark.parametrize(
     "bad_command",
     [
         ["tsx", "src/agent.ts"],
@@ -1079,7 +1166,7 @@ def test_runtime_patch_allows_hoisted_runner_launched_by_source_or_installed_bin
     ],
 )
 def test_runtime_patch_ignores_earlier_dockerfile_build_stage_runner(
-    tmp_path: Path, bad_command: list[str]
+    tmp_path: Path, dockerfile_text: str, bad_command: list[str]
 ) -> None:
     """Only the final Dockerfile stage's launch command can authorize a runner."""
     (tmp_path / "src").mkdir()
@@ -1095,13 +1182,7 @@ def test_runtime_patch_ignores_earlier_dockerfile_build_stage_runner(
         ),
         encoding="utf-8",
     )
-    (tmp_path / "Dockerfile").write_text(
-        "FROM node:22 AS build\n"
-        "CMD tsx src/agent.ts\n"
-        "FROM node:22-slim\n"
-        'CMD ["node", "dist/agent.js"]\n',
-        encoding="utf-8",
-    )
+    (tmp_path / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
     http_iface = RuntimeInterface(kind="http", port=3000, path="/chat")
     contract = AgentContract(
         agent="multi-stage-agent",
@@ -1134,6 +1215,9 @@ def test_runtime_patch_ignores_earlier_dockerfile_build_stage_runner(
         ["tsx", "src/agent.ts"],
         ["./node_modules/.bin/tsx", "src/agent.ts"],
         ["node", "--import", "tsx", "src/agent.ts"],
+        ["/sbin/tini", "--", "tsx", "src/agent.ts"],
+        ["dumb-init", "--", "node", "--import", "tsx", "src/agent.ts"],
+        ["docker-entrypoint.sh", "tsx", "src/agent.ts"],
     ],
 )
 def test_node_runner_guard_treats_npx_tsx_and_tsx_identically(

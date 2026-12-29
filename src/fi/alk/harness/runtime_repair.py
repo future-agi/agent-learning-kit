@@ -94,6 +94,11 @@ _NODE_RUNNER_WRAPPER_SUBCOMMANDS = {
     "yarn": {"dlx", "exec"},
 }
 _NODE_COMMAND_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_NODE_ENTRYPOINT_WRAPPERS = frozenset({"tini", "dumb-init", "docker-entrypoint.sh"})
+_NODE_ENTRYPOINT_WRAPPER_VALUE_OPTIONS = {
+    "tini": frozenset({"-e", "-p"}),
+    "dumb-init": frozenset({"-r", "--rewrite"}),
+}
 _SAFE_RUNNER_FLAGS = frozenset({"--no-sync", "--frozen", "--offline", "--quiet", "-q"})
 UNSUPPORTED_CHAT_INGRESS_CODE = "unsupported_chat_ingress"
 DEFAULT_RUNTIME_REPAIR_ATTEMPT_TIMEOUT_SECONDS = 900.0
@@ -3817,6 +3822,24 @@ def _node_command_packages(command: Sequence[str]) -> list[str]:
             tokens = tokens[1:]
         elif head in {"env", "cross-env", "exec", "corepack"}:
             tokens = tokens[1:]
+        elif head in _NODE_ENTRYPOINT_WRAPPERS:
+            value_options = _NODE_ENTRYPOINT_WRAPPER_VALUE_OPTIONS.get(
+                head, frozenset()
+            )
+            index = 1
+            while index < len(tokens):
+                token = tokens[index]
+                if token == "--":
+                    index += 1
+                    break
+                if token in value_options:
+                    index += 2
+                    continue
+                if token.startswith("-"):
+                    index += 1
+                    continue
+                break
+            tokens = tokens[index:]
         else:
             break
     if not tokens:
