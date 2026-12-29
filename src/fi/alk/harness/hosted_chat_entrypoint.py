@@ -3683,14 +3683,55 @@ class HostedChatRuntime:
             after_contract(self.workspace, self.source, job)
 
     def _environment_refused(self) -> bool:
-        """Refuse a saved contract whose agent needs an environment the job doesn't give, before
-        its world is built. True once refused: the failure is written for the build."""
+        """Refuse a saved contract whose agent needs an environment the job doesn't give or whose
+        native JS source manifest cannot be built, before its world is built. True once refused:
+        the failure is written for the build."""
         from .browser_environment import refuse_saved_contract
 
         # Only the metadata is read, never the whole job: a job this process can't validate must
         # not pass for one with nothing to check.
         metadata = self.job.get("metadata") if isinstance(self.job, dict) else None
-        return refuse_saved_contract(self.workspace, metadata if isinstance(metadata, dict) else {}) is not None
+        if (
+            refuse_saved_contract(
+                self.workspace, metadata if isinstance(metadata, dict) else {}
+            )
+            is not None
+        ):
+            return True
+        source_info = self.job.get("source") if isinstance(self.job, dict) else None
+        source_kind = (
+            str(source_info.get("kind") or "").strip().lower()
+            if isinstance(source_info, dict)
+            else ""
+        )
+        source = getattr(self, "source", None)
+        if (
+            source_kind in {"provider", "website"}
+            or not isinstance(source, Path)
+            or not source.is_dir()
+        ):
+            return False
+        from .bundle_author_v2 import native_js_lockfile_refusal
+        from .understand import load
+
+        try:
+            contract = load(self.workspace)
+        except (OSError, ValueError):
+            return False
+        if contract is None:
+            return False
+        subfolder = (
+            str(source_info.get("subfolder") or "")
+            if isinstance(source_info, dict)
+            else ""
+        )
+        failure = native_js_lockfile_refusal(
+            source, contract, subfolder=subfolder
+        )
+        if failure is None:
+            return False
+        write_failure_file(failure, self.workspace)
+        return True
 
     def _take_seed(self) -> None:
         """Use the reading the platform handed this build, at the first opening only, and leave

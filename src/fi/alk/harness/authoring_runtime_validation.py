@@ -737,7 +737,10 @@ def _invariants_violated(detail: str) -> tuple:
     )
 
 
-def _fallback_diagnostic(error, *, authoring: Path | None = None):
+def _fallback_diagnostic(
+    error, *, authoring: Path | None = None, source: Path | None = None
+):
+    from .bundle_author_v2 import source_manifest_failure_code
     from .diagnostics import HarnessDiagnostic
     from .job import HarnessStage
     from .provider_import import PROVIDER_HTTP_STATUS
@@ -813,6 +816,12 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
         is None
     ):
         code = "generated_storage_declaration_missing"
+        stage = HarnessStage.BUILDING_ENVIRONMENT
+    elif (
+        source_manifest_failure_code(detail, source=source, authoring=authoring)
+        is not None
+    ):
+        code = "source_manifest_invalid"
         stage = HarnessStage.BUILDING_ENVIRONMENT
     elif error.phase == "runtime" or _looks_like_runtime_plan_failure(normalized):
         code = "generated_runtime_plan_invalid"
@@ -2542,7 +2551,9 @@ def early_readiness_refusal(
 
     if _is_soft_only_error(exc) or exc.input_request is not None:
         return None
-    diagnostics = exc.diagnostics or (_fallback_diagnostic(exc, authoring=authoring),)
+    diagnostics = exc.diagnostics or (
+        _fallback_diagnostic(exc, authoring=authoring, source=source),
+    )
     phase = (
         RepairPhase.SCENARIOS
         if exc.phase == "scenarios"
@@ -2563,6 +2574,22 @@ def early_readiness_refusal(
         return None
     if exc.failure is not None:
         return exc.failure
+    if any(item.code == "source_manifest_invalid" for item in diagnostics):
+        from .bundle_author_v2 import source_manifest_failure_code
+
+        manifest_code = source_manifest_failure_code(
+            strip_egress_blocked_note(str(exc)),
+            source=source,
+            authoring=authoring,
+        )
+        return HarnessFailure(
+            domain=FailureDomain.AGENT,
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            code=manifest_code or "source_manifest_invalid",
+            message=str(exc),
+            retryable=False,
+            cause=exc.cause,
+        )
     code = (
         exc.reason.code.value
         if exc.reason is not None
@@ -5735,7 +5762,7 @@ async def _validate_and_repair(
                             "install ladder recovered but promotion did not seal the tier",
                         )
                 diagnostics = exc.diagnostics or (
-                    _fallback_diagnostic(exc, authoring=authoring),
+                    _fallback_diagnostic(exc, authoring=authoring, source=source),
                 )
                 # The repair history deliberately fingerprints diagnostics without persisting
                 # their potentially high-cardinality text. Keep the redacted evidence visible in
@@ -5864,6 +5891,25 @@ async def _validate_and_repair(
                 if decision.action is RepairAction.REJECT:
                     if (sealed := seal_soft_outcome(exc)) is not None:
                         return sealed
+                    if exc.failure is None and any(
+                        item.code == "source_manifest_invalid" for item in diagnostics
+                    ):
+                        from .bundle_author_v2 import source_manifest_failure_code
+                        from .job import FailureDomain, HarnessFailure, HarnessStage
+
+                        manifest_code = source_manifest_failure_code(
+                            strip_egress_blocked_note(str(exc)),
+                            source=source,
+                            authoring=authoring,
+                        )
+                        exc.failure = HarnessFailure(
+                            domain=FailureDomain.AGENT,
+                            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                            code=manifest_code or "source_manifest_invalid",
+                            message=str(exc),
+                            retryable=False,
+                            cause=exc.cause,
+                        )
                     if (
                         exc.reason is None
                         and exc.cause is None

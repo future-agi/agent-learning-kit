@@ -2521,6 +2521,298 @@ _NODE_LAUNCHER_HEADS = frozenset({"node", "npm", "pnpm", "yarn", "npx"})
 _NODE_PIN_RE = re.compile(
     r"^(npm|pnpm|yarn)@([0-9]+)\.[0-9]+\.[0-9]+(?:\+sha(?:1|224|256|384|512)\.[0-9a-f]+)?$"
 )
+_BUN_PIN_RE = re.compile(r"^bun@[0-9]+\.[0-9]+\.[0-9]+$")
+_BUN_LOCK_FILES = ("bun.lock", "bun.lockb")
+_SOURCE_MANIFEST_CODES = (
+    "runtime_bun_package_manager_missing",
+    "runtime_bun_package_manager_unpinned",
+    "runtime_bun_lock_required",
+    "runtime_node_lock_required",
+    "runtime_node_package_manager_unpinned",
+    "runtime_node_package_manager_mismatch",
+)
+
+
+def _find_bun_package_manager(source: Path, member: Path) -> tuple[Path, Any] | None:
+    """Walk from ``member`` up to ``source`` for the first ``package.json`` declaring ``packageManager``."""
+    cur = member
+    while cur.is_relative_to(source):
+        pkg_path = cur / "package.json"
+        if pkg_path.is_file() and not pkg_path.is_symlink():
+            try:
+                manifest = json.loads(pkg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                return None
+            if isinstance(manifest, dict) and "packageManager" in manifest:
+                return cur, manifest.get("packageManager")
+        if cur == source:
+            break
+        cur = cur.parent
+    return None
+
+
+def _has_valid_pinned_bun(source: Path, member: Path) -> bool:
+    """Whether ``member..source`` satisfies the native Bun lane's exact packageManager and lockfile rules."""
+    found = _find_bun_package_manager(source, member)
+    if found is None:
+        return False
+    package_root, raw_manager = found
+    if not isinstance(raw_manager, str) or not _BUN_PIN_RE.fullmatch(raw_manager):
+        return False
+    locks = [name for name in _BUN_LOCK_FILES if (package_root / name).is_file()]
+    return len(locks) == 1
+
+
+def native_js_lockfile_refusal(
+    source: Path, contract: Any, *, subfolder: str = ""
+) -> Any | None:
+    """Return a non-retryable agent failure when a native JS contract cannot be built due to source lockfiles.
+
+    Inspects only native Node/Bun contracts (never Python, Compose, or Dockerfile runtimes) and
+    refuses only source-owned lockfile/packageManager defects that no contract edit can fix, so
+    valid pinned Bun, locked/unlocked Node, and mis-detected repairable repos pass untouched.
+    """
+    from .job import FailureDomain, HarnessFailure, HarnessStage
+
+    if not source.is_dir():
+        return None
+    runtime = getattr(contract, "runtime", None)
+    if runtime is None:
+        return None
+    execution = str(getattr(runtime, "execution", "") or "auto").strip().lower()
+    if (
+        execution == "compose"
+        or getattr(runtime, "compose_file", "")
+        or getattr(runtime, "service", "")
+        or getattr(runtime, "compose_image_services", None)
+        or getattr(runtime, "dockerfile", "")
+    ):
+        return None
+
+    language = str(getattr(runtime, "language", "") or "").strip().lower()
+    command = [str(part) for part in (getattr(runtime, "command", None) or ())]
+    is_bun = language == "bun" or (
+        not language and bool(command) and command[0] == "bun"
+    )
+    is_node = _is_node(language, command)
+    if not (is_bun or is_node):
+        return None
+
+    source_root = source.resolve()
+    agent_root = source_root
+    cleaned_subfolder = (subfolder or "").strip()
+    if cleaned_subfolder and cleaned_subfolder not in {".", "/"}:
+        candidate = (source_root / cleaned_subfolder).resolve()
+        if not candidate.is_relative_to(source_root) or not candidate.is_dir():
+            return None
+        agent_root = candidate
+
+    raw_workdir = str(getattr(runtime, "workdir", "") or "").strip()
+    if raw_workdir and raw_workdir not in {".", "/"}:
+        member = (agent_root / raw_workdir).resolve()
+        if not member.is_relative_to(source_root) or not member.is_dir():
+            member = (source_root / raw_workdir).resolve()
+            if not member.is_relative_to(source_root) or not member.is_dir():
+                return None
+    else:
+        member = agent_root
+
+    if execution == "auto":
+        if any(
+            (folder / name).is_file()
+            for folder in {source_root, agent_root, member}
+            for name in COMPOSE_FILE_NAMES
+        ):
+            return None
+
+    ws_root = member
+    member_pkg = member / "package.json"
+    if member_pkg.is_file():
+        try:
+            member_manifest = _node_manifest(member_pkg)
+            ws_root, _, _, _ = _node_workspace_root(
+                source_root, member, member_manifest
+            )
+        except BundleAuthorError:
+            return None
+    elif is_bun:
+        cur = member
+        found_pkg_dir: Path | None = None
+        while cur.is_relative_to(source_root):
+            if (cur / "package.json").is_file():
+                found_pkg_dir = cur
+                break
+            if cur == source_root:
+                break
+            cur = cur.parent
+        if found_pkg_dir is None:
+            return None
+        ws_root = found_pkg_dir
+    else:
+        return None
+
+    bun_locks = [name for name in _BUN_LOCK_FILES if (ws_root / name).is_file()]
+    node_locks = [
+        name for name in _NODE_SUPPORTED_LOCK_MANAGERS if (ws_root / name).is_file()
+    ]
+    all_locks = [name for name in _NODE_ALL_LOCKS if (ws_root / name).is_file()]
+
+    # A valid pinned Bun repository (exact bun@x.y.z + one bun lockfile) is buildable on the
+    # native Bun lane (or repairable to it if the contract initially picked Node).
+    if _has_valid_pinned_bun(source_root, member):
+        return None
+
+    if bun_locks and not node_locks:
+        found_pm = _find_bun_package_manager(source_root, member)
+        if found_pm is None:
+            return HarnessFailure(
+                domain=FailureDomain.AGENT,
+                stage=HarnessStage.UNDERSTANDING_AGENT,
+                code="runtime_bun_package_manager_missing",
+                message=(
+                    "Repository uses a Bun lockfile ("
+                    + ", ".join(bun_locks)
+                    + ") without an exact packageManager pin in package.json "
+                    '(e.g. "packageManager": "bun@1.3.14") and has no Node lockfile '
+                    "(package-lock.json, pnpm-lock.yaml, or yarn.lock). Add an exact "
+                    "bun@x.y.z packageManager pin or commit a single Node lockfile."
+                ),
+                retryable=False,
+            )
+        _, raw_manager = found_pm
+        if not isinstance(raw_manager, str) or not _BUN_PIN_RE.fullmatch(raw_manager):
+            return HarnessFailure(
+                domain=FailureDomain.AGENT,
+                stage=HarnessStage.UNDERSTANDING_AGENT,
+                code="runtime_bun_package_manager_unpinned",
+                message=(
+                    f"Repository uses a Bun lockfile ({', '.join(bun_locks)}) with an "
+                    f"unpinned packageManager ({raw_manager!r}) and no Node lockfile. "
+                    "Pin packageManager to an exact bun@x.y.z version in package.json "
+                    "or commit a single Node lockfile."
+                ),
+                retryable=False,
+            )
+        if len(bun_locks) != 1:
+            return HarnessFailure(
+                domain=FailureDomain.AGENT,
+                stage=HarnessStage.UNDERSTANDING_AGENT,
+                code="runtime_bun_lock_required",
+                message=(
+                    "Repository has multiple Bun lockfiles ("
+                    + ", ".join(bun_locks)
+                    + "); keep exactly one of bun.lock or bun.lockb."
+                ),
+                retryable=False,
+            )
+
+    if len(all_locks) > 1 or (
+        len(all_locks) == 1 and all_locks[0] not in _NODE_SUPPORTED_LOCK_MANAGERS
+    ):
+        return HarnessFailure(
+            domain=FailureDomain.AGENT,
+            stage=HarnessStage.UNDERSTANDING_AGENT,
+            code="runtime_node_lock_required",
+            message=(
+                "Repository has conflicting or unsupported JavaScript lockfiles ("
+                + ", ".join(all_locks)
+                + "); commit exactly one supported lockfile "
+                "(package-lock.json, pnpm-lock.yaml, or yarn.lock) or pin Bun with "
+                "exact packageManager bun@x.y.z and one bun.lock/bun.lockb."
+            ),
+            retryable=False,
+        )
+
+    return None
+
+
+def source_manifest_failure_code(
+    detail: str,
+    *,
+    source: Path | None = None,
+    authoring: Path | None = None,
+) -> str | None:
+    """Return the source-owned JS manifest error code when ``detail`` cannot be fixed by contract repair."""
+    text = detail.strip()
+    while True:
+        stripped = text
+        for prefix in ("RuntimeValidationError:", "BundleAuthorError:"):
+            if stripped.startswith(prefix):
+                stripped = stripped.removeprefix(prefix).strip()
+        if stripped == text:
+            break
+        text = stripped
+
+    matched_code: str | None = None
+    for code in _SOURCE_MANIFEST_CODES:
+        if text == code or text.startswith(f"{code}:"):
+            matched_code = code
+            break
+    if matched_code is None:
+        return None
+
+    # Switching a mistaken pnpm/yarn command to npm on an unlocked repo is repairable.
+    if matched_code == "runtime_node_lock_required" and text.startswith(
+        "runtime_node_lock_required: command uses "
+    ):
+        return None
+
+    if source is not None and source.is_dir():
+        source_root = source.resolve()
+        member = source_root
+        if authoring is not None and (authoring / "contract.json").is_file():
+            try:
+                raw_contract = json.loads(
+                    (authoring / "contract.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                raw_contract = None
+            if isinstance(raw_contract, dict):
+                raw_runtime = raw_contract.get("runtime")
+                raw_workdir = (
+                    str(raw_runtime.get("workdir") or "").strip()
+                    if isinstance(raw_runtime, dict)
+                    else ""
+                )
+                if raw_workdir and raw_workdir not in {".", "/"}:
+                    candidate = (source_root / raw_workdir).resolve()
+                    if candidate.is_relative_to(source_root) and candidate.is_dir():
+                        member = candidate
+
+        if matched_code in {
+            "runtime_bun_package_manager_missing",
+            "runtime_bun_package_manager_unpinned",
+            "runtime_bun_lock_required",
+        }:
+            # A Node/unlocked repo mis-detected as Bun has no bun.lock/bun.lockb (and no bun@ pin)
+            # and stays repairable by switching the contract to Node.
+            has_bun_lock = False
+            cur = member
+            while cur.is_relative_to(source_root):
+                if any((cur / name).is_file() for name in _BUN_LOCK_FILES):
+                    has_bun_lock = True
+                    break
+                if cur == source_root:
+                    break
+                cur = cur.parent
+            found_pm = _find_bun_package_manager(source_root, member)
+            has_bun_pm = bool(
+                found_pm is not None
+                and isinstance(found_pm[1], str)
+                and found_pm[1].startswith("bun@")
+            )
+            if not has_bun_lock and not has_bun_pm:
+                return None
+
+        if matched_code in {
+            "runtime_node_lock_required",
+            "runtime_node_package_manager_unpinned",
+        }:
+            # A valid pinned Bun repo mis-detected as Node stays repairable by switching to Bun.
+            if _has_valid_pinned_bun(source_root, member):
+                return None
+
+    return matched_code
 # The only Node options v1 runs, from Node 22.11 `node --help` (V8's for the three `joined` ones), by how
 # each takes its value: `flag` none, `value` the next argument or `=`, `joined` only `=`, `preload` a module
 # loaded before the entry script. A relative or absolute preload is a file in the package that sealing

@@ -2021,6 +2021,25 @@ async def _auto_stages(
                     except (OSError, ValueError):
                         saved_contract = None
                     if saved_contract is not None:
+                        if job.source.kind is not SourceKind.WEBSITE:
+                            from .bundle_author_v2 import native_js_lockfile_refusal
+                            from .failure_file import write_failure_file
+
+                            manifest_failure = native_js_lockfile_refusal(
+                                source,
+                                saved_contract,
+                                subfolder=job.source.subfolder or "",
+                            )
+                            if manifest_failure is not None:
+                                write_failure_file(manifest_failure, destination)
+                                emit(
+                                    "harness.stage.failed",
+                                    label,
+                                    status=EXIT_REFUSED,
+                                    code=manifest_failure.code,
+                                )
+                                _report_failure_file(destination)
+                                return EXIT_REFUSED
                         voice_error = check_unsupported_voice_transport(
                             source, saved_contract, job
                         )
