@@ -48,7 +48,7 @@ from .actors import ActorList, load_actors, without_actors
 from .job import actors_on, current_actors_switch
 from .catalogue import Catalogue
 from .checks import OUTCOME_HELPERS, Outcome, reference_of, run_check
-from .contract import AgentContract
+from .contract import EMBEDDED_STORE_MARKERS, AgentContract
 from .controls import (
     JUDGED_CONTROL_TEXT,
     JUDGED_ONLY_TEXT,
@@ -2553,15 +2553,10 @@ def _schema_texts(value: Any) -> list[str]:
     return []
 
 
-# The store kinds the bundle reads as one the agent embeds (`_generic_postgres_seed_artifacts`), spelled as it
-# compares them: in lower case, with "_" for each "-" and space.
-_EMBEDDED_STORES = ("none", "in_process", "in_memory", "memory", "sqlite", "filesystem", "file_store", "local_state")
-
-
 def _captures_live_schema(root: Path, source_root: Path, contract: dict[str, Any] | None) -> bool:
     """Whether the bundle adopts a live schema captured from the agent's source when that source holds no schema of
     its own, as `_generic_postgres_seed_artifacts` does: a capture can be made, as `live.detect` finds how the source
-    makes its database, and either the store is not one the agent embeds (`_EMBEDDED_STORES`), or neither
+    makes its database, and either the store is not one the agent embeds (`EMBEDDED_STORE_MARKERS`), or neither
     `world.sqlite` nor an uploaded bundle's sealed schema gives the schema instead. Read broadly: a contract that
     declares no tools, or a run that may keep a schema of its own, is not set apart, which only withholds more."""
     from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA, _store_kind
@@ -2570,7 +2565,7 @@ def _captures_live_schema(root: Path, source_root: Path, contract: dict[str, Any
     if not live.detect(source_root, contract):
         return False
     kind = _store_kind(contract).strip().lower().replace("-", "_").replace(" ", "_")
-    if not any(marker in kind for marker in _EMBEDDED_STORES):
+    if not any(marker in kind for marker in EMBEDDED_STORE_MARKERS):
         return True
     return not (root / "world.sqlite").is_file() and not (root / PROVIDED_SOURCE_SCHEMA).is_file()
 

@@ -618,6 +618,20 @@ def reason_of(exc: BaseException) -> FailureReason | None:
     return None
 
 
+# Reasons that are a verdict on the submitted source, which no repair of a generated plan changes.
+SOURCE_REFUSALS: frozenset[ReasonCode] = frozenset(
+    {
+        ReasonCode.SOURCE_SCHEMA_UNSUPPORTED,
+    }
+)
+
+
+def refusal_of(exc: BaseException) -> FailureReason | None:
+    """Return ``reason_of(exc)`` when its code is one of ``SOURCE_REFUSALS``, else ``None``."""
+    reason = reason_of(exc)
+    return reason if reason is not None and reason.code in SOURCE_REFUSALS else None
+
+
 def _coerce_evidence_location(
     item: DiagnosticLocation | tuple[str, int] | str,
 ) -> DiagnosticLocation | None:
@@ -981,6 +995,7 @@ __all__ = [
     "REASON_BUCKETS",
     "REASON_OWNERS",
     "ReasonCode",
+    "SOURCE_REFUSALS",
     "ToolBinding",
     "build_failure_cause_payload",
     "classify_env_missing",
@@ -996,6 +1011,7 @@ __all__ = [
     "normalize_unsupported_language",
     "portable_candidates",
     "reason_of",
+    "refusal_of",
     "sanitize_tool_binding",
     "sanitize_tool_bindings",
 ]

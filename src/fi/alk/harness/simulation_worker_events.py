@@ -91,6 +91,9 @@ _TOOL_RESULT_KEYS = (
     "claude_agent.tool.output",
     "pydantic_ai.tool.result",
 )
+_TOOL_STATUS_KEYS = ("gen_ai.tool.status", "tool.status")
+# One text block of a tool result: MCP's `TextContent`; Bedrock and Strands send only its `text`.
+_TEXT_BLOCK_KEYS = frozenset(("type", "text", "annotations", "_meta"))
 # traceAI's CrewAI instrumentor puts a tool's arguments in an object that also names the tool, writes the result as
 # JSON, and puts one of these where it withheld a value.
 CREWAI_SCOPE = "traceai_crewai"
@@ -231,11 +234,109 @@ def _scope(span) -> dict:
     return {"scope": name[:256]} if isinstance(name, str) and name else {}
 
 
+def _serialize_payload(value) -> str:
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    return text.replace("\x00", "")
+
+
+def content_text(content):
+    """The text of a tool result sent as text blocks (`call_runner` reads MCP answers with it too), one block a line;
+    None when it is no such list, or a block holds anything but text, so no part of an answer is dropped."""
+    if not isinstance(content, list) or not content:
+        return None
+    for block in content:
+        if (
+            not isinstance(block, dict)
+            or not isinstance(block.get("text"), str)
+            or block.get("type", "text") != "text"
+            or not _TEXT_BLOCK_KEYS.issuperset(block)
+        ):
+            return None
+    return "\n".join(block["text"] for block in content)
+
+
+def _unwrap_content_blocks(value) -> str:
+    """A span event's tool result as the tool's own text or JSON (`[{"text": ...}]`, `[{"json": ...}]`); any other
+    value as it came."""
+    blocks = value
+    if isinstance(value, str):
+        try:
+            blocks = json.loads(value)
+        except (ValueError, RecursionError):
+            return _serialize_payload(value)
+    text = content_text(blocks)
+    if text is not None:
+        return _serialize_payload(text)
+    if (
+        isinstance(blocks, list)
+        and len(blocks) == 1
+        and isinstance(blocks[0], dict)
+        and set(blocks[0]) == {"json"}
+    ):
+        return _serialize_payload(blocks[0]["json"])
+    return _serialize_payload(value)
+
+
+def _extract_genai_message_payload(raw, is_arguments):
+    """A tool call's arguments or result out of an OTel GenAI `gen_ai.{input,output}.messages` JSON payload."""
+    kind, field = (
+        ("tool_call", "arguments")
+        if is_arguments
+        else ("tool_call_response", "response")
+    )
+    try:
+        messages = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    for message in messages if isinstance(messages, list) else ():
+        parts = message.get("parts") if isinstance(message, dict) else None
+        for part in parts if isinstance(parts, list) else ():
+            if isinstance(part, dict) and part.get("type") == kind and field in part:
+                return (
+                    _serialize_payload(part[field])
+                    if is_arguments
+                    else _unwrap_content_blocks(part[field])
+                )
+    return None
+
+
+def _event_payload(span, is_arguments: bool) -> str:
+    """Read tool arguments or results from OTel GenAI span events (or message attributes) when tool attributes are absent."""
+    events = getattr(span, "events", None) or ()
+    msg_key = "gen_ai.input.messages" if is_arguments else "gen_ai.output.messages"
+    for event in events:
+        name = getattr(event, "name", None)
+        attrs = getattr(event, "attributes", None) or {}
+        if is_arguments and name == "gen_ai.tool.message":
+            content = _first(attrs, ("content",))
+            if content is not None:
+                return content
+        elif not is_arguments and name == "gen_ai.choice":
+            message = _first(attrs, ("message",))
+            if message is not None:
+                return _unwrap_content_blocks(message)
+        elif name == "gen_ai.client.inference.operation.details":
+            raw = _first(attrs, (msg_key,))
+            if raw is not None:
+                extracted = _extract_genai_message_payload(raw, is_arguments)
+                if extracted is not None:
+                    return extracted
+    raw_attr = _first(getattr(span, "attributes", None) or {}, (msg_key,))
+    if raw_attr is not None:
+        extracted = _extract_genai_message_payload(raw_attr, is_arguments)
+        if extracted is not None:
+            return extracted
+    return ""
+
+
 def _payload(record, key, span, keys, flag) -> None:
     """Put a tool span's arguments or result in the record, as the tool itself was given or gave them."""
-    value = _first(span.attributes or {}, keys) or ""
+    is_arguments = keys is _TOOL_ARGUMENT_KEYS
+    value = _first(span.attributes or {}, keys) or _event_payload(span, is_arguments)
     if _scope(span).get("scope") == CREWAI_SCOPE:
-        value = _crewai_payload(value, keys is _TOOL_ARGUMENT_KEYS)
+        value = _crewai_payload(value, is_arguments)
         if crewai_withheld(value):
             # Not whole: what was withheld is not held against what another tracer recorded of this call.
             record[flag] = True
@@ -979,7 +1080,10 @@ class _ToolSpans:
         parent_span_id, relationship = self._delegation(span_id)
         record = {
             "name": name[:256],
-            "is_error": getattr(status, "name", "") == "ERROR",
+            "is_error": (
+                getattr(status, "name", "") == "ERROR"
+                or (_first(attributes, _TOOL_STATUS_KEYS) or "").lower() == "error"
+            ),
             "at": (span.start_time or 0) / 1e9,
             "ended_at": (span.end_time or 0) / 1e9,
             "source": "otel",
