@@ -2472,15 +2472,22 @@ def _build_step_evidence(
 
 
 def _classify_build_step_failure(
-    build_dir: Path, working_directory: str, build_log: str
+    build_dir: Path,
+    working_directory: str,
+    build_log: str,
+    *,
+    missing_interpreter: bool = False,
 ) -> FailureReason | None:
     """Classify deterministic source build failures from build output and project metadata."""
     npm_reason = classify_npm_lockfile(build_log)
     if npm_reason is not None:
         return npm_reason
 
+    from .generated_runtime import _pyproject_admits_native_python
+
     pyproject_path = build_dir / "pyproject.toml"
     requires_python: str | None = None
+    admits_native: bool | None = None
     pyproject_evidence: tuple[DiagnosticLocation, ...] = ()
     if pyproject_path.is_file():
         from ._toml import tomllib
@@ -2493,22 +2500,53 @@ def _classify_build_step_failure(
             )
         except (OSError, ValueError):
             doc = {}
-        project_table = doc.get("project") if isinstance(doc, dict) else None
-        if isinstance(project_table, dict):
-            raw_requires = project_table.get("requires-python")
-            if isinstance(raw_requires, str) and raw_requires.strip():
-                requires_python = raw_requires.strip()
+        if isinstance(doc, dict):
+            project_table = doc.get("project")
+            if isinstance(project_table, dict):
+                raw_requires = project_table.get("requires-python")
+                if isinstance(raw_requires, str) and raw_requires.strip():
+                    requires_python = raw_requires.strip()
+            admits_native = _pyproject_admits_native_python(doc)
         rel_dir = working_directory.strip().strip("/")
         rel_pyproject = (
             "pyproject.toml"
             if rel_dir in ("", ".")
             else f"{rel_dir}/pyproject.toml"
         )
-        line_no = find_pyproject_line(pyproject_path, "requires-python")
+        token = "requires-python" if requires_python else "environments"
+        line_no = find_pyproject_line(pyproject_path, token)
         if is_portable_relative_path(rel_pyproject) and line_no is not None:
             pyproject_evidence = (
                 DiagnosticLocation(source_path=rel_pyproject, line=line_no),
             )
+
+    if admits_native is False:
+        return FailureReason(
+            code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+            owner=RepairOwner.SOURCE,
+            evidence=pyproject_evidence,
+        )
+
+    if missing_interpreter:
+        # When pyproject.toml admits at least one shipped Python, a missing-interpreter
+        # error comes from runtime.version / --python or a stale .python-version and must
+        # stay authoring-repairable rather than failing as source-owned.
+        if admits_native is True:
+            return None
+        py_reason = classify_python_version(
+            build_log=build_log,
+            evidence=pyproject_evidence,
+        )
+        if py_reason is not None:
+            return py_reason
+        cpython_match = re.search(
+            r"\bcpython-(\d+\.\d+)(?:\.\d+)?\b",
+            build_log,
+            re.IGNORECASE,
+        )
+        if cpython_match is not None:
+            return classify_python_version(cpython_match.group(1))
+        return None
 
     py_reason = classify_python_version(
         requires_python,
@@ -3161,16 +3199,11 @@ def build_process_tree(
                 )
             if _is_missing_interpreter_build_output(raw_build_log):
                 build_reason = _classify_build_step_failure(
-                    build_dir, process.working_directory, raw_build_log
+                    build_dir,
+                    process.working_directory,
+                    raw_build_log,
+                    missing_interpreter=True,
                 )
-                if build_reason is None:
-                    cpython_match = re.search(
-                        r"\bcpython-(\d+\.\d+)(?:\.\d+)?\b",
-                        raw_build_log,
-                        re.IGNORECASE,
-                    )
-                    if cpython_match is not None:
-                        build_reason = classify_python_version(cpython_match.group(1))
                 raise ProcessRuntimeError(
                     "build",
                     "runtime_unsupported",

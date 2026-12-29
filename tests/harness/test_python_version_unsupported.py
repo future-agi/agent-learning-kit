@@ -12,7 +12,9 @@ import pytest
 from fi.alk.harness import process_runtime as pr
 from fi.alk.harness.authoring_runtime_validation import (
     RuntimeValidationError,
+    _classify_validation_reason,
     _fallback_diagnostic,
+    early_readiness_refusal,
     validate_and_repair,
 )
 from fi.alk.harness.bundle_author_v2 import BundleAuthorError, _plan_python
@@ -81,6 +83,8 @@ def _source_process(
         ("3.15", "==3.15.*"),
         ("3.15.3", "==3.15.*"),
         ("3.15", ">=3.15"),
+        (">=3.15", ">=3.15"),
+        ("3.10", "==3.10.*"),
         ("3.10", ">=3.10,<3.11"),
         ("3.10.12", "==3.10.*"),
     ],
@@ -88,7 +92,8 @@ def _source_process(
 def test_native_python_language_version_refuses_unprovisioned_minor_pins(
     tmp_path: Path, declared: str, requires: str
 ) -> None:
-    (tmp_path / ".python-version").write_text(f"{declared}\n", encoding="utf-8")
+    if not any(ch in declared for ch in "<>=!~,*"):
+        (tmp_path / ".python-version").write_text(f"{declared}\n", encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text(
         f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n',
         encoding="utf-8",
@@ -112,7 +117,185 @@ def test_native_python_language_version_refuses_unprovisioned_minor_pins(
         )
         == "3.12"
     )
-    assert _python_language_version(tmp_path, declared, interpreter_selector=False) == declared
+    if not any(ch in declared for ch in "<>=!~,*"):
+        assert (
+            _python_language_version(tmp_path, declared, interpreter_selector=False)
+            == declared
+        )
+
+
+@pytest.mark.parametrize(
+    ("declared", "requires", "uv_environments"),
+    [
+        ("3.10", ">=3.10", ["python_version == '3.10'"]),
+        ("3.15", ">=3.10", ["python_version >= '3.15'"]),
+        ("3.12", ">=3.11,<3.13", ["python_version >= '3.14'"]),
+    ],
+)
+def test_repo_uv_environments_excluding_all_shipped_pythons_refuses_as_source(
+    tmp_path: Path, declared: str, requires: str, uv_environments: list[str]
+) -> None:
+    env_toml = ", ".join(f'"{item}"' for item in uv_environments)
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n'
+        f"[tool.uv]\nenvironments = [{env_toml}]\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        GeneratedRuntimeError, match="generated_runtime_python_version_unsupported"
+    ) as exc_info:
+        _python_language_version(tmp_path, declared, interpreter_selector=True)
+
+    reason = exc_info.value.reason
+    assert reason is not None
+    assert reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+    assert reason.owner is RepairOwner.SOURCE
+    assert reason.evidence and reason.evidence[0].source_path == "pyproject.toml"
+
+
+@pytest.mark.parametrize(
+    ("runtime_version", "dot_python_version", "requires", "uv_environments"),
+    [
+        ("3.10", None, ">=3.11", None),
+        ("", "3.10", ">=3.11", None),
+        ("<3.11", None, ">=3.11", None),
+        ("3.10.12", None, ">=3.11", None),
+        ("3.10", None, ">=3.14", None),
+        ("3.11", "3.14", ">=3.11,<3.15", ["python_version >= '3.14'"]),
+    ],
+    ids=[
+        "runtime_version_310_on_ge311",
+        "stale_dot_python_version_310_on_ge311",
+        "runtime_version_lt311_on_ge311",
+        "runtime_version_310_patch_on_ge311",
+        "runtime_version_310_on_ge314",
+        "runtime_version_311_on_uv_env_ge314",
+    ],
+)
+def test_compatible_repo_with_conflicting_runtime_version_or_stale_pin_stays_repairable(
+    tmp_path: Path,
+    runtime_version: str,
+    dot_python_version: str | None,
+    requires: str,
+    uv_environments: list[str] | None,
+) -> None:
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    pyproject = (
+        f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n'
+    )
+    if uv_environments is not None:
+        env_toml = ", ".join(f'"{item}"' for item in uv_environments)
+        pyproject += f"[tool.uv]\nenvironments = [{env_toml}]\n"
+    (source / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    if dot_python_version is not None:
+        (source / ".python-version").write_text(
+            f"{dot_python_version}\n", encoding="utf-8"
+        )
+
+    with pytest.raises(
+        BundleAuthorError, match="generated_runtime_python_version_unsupported"
+    ) as exc_info:
+        _plan_python(
+            source,
+            name="agent",
+            root=source,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+            version=runtime_version,
+        )
+
+    assert exc_info.value.reason is None
+
+    val_exc = RuntimeValidationError(
+        "runtime",
+        f"BundleAuthorError: {exc_info.value}",
+        reason=exc_info.value.reason,
+    )
+    diag = _fallback_diagnostic(val_exc, authoring=authoring)
+    assert diag.code == "generated_runtime_plan_invalid"
+    assert diag.owner is RepairOwner.AUTHORING
+
+    for input_requests_enabled in (False, True):
+        decision = RepairController(
+            input_policy=InputPolicy.from_job(
+                _job(input_requests_enabled=input_requests_enabled)
+            )
+        ).decide(
+            CandidateObservation(
+                candidate_hash="sha256:cand-repairable",
+                phase=RepairPhase.RUNTIME,
+                diagnostics=(diag,),
+            ),
+            error=val_exc,
+            source=source,
+        )
+        assert decision.action is RepairAction.PATCH_ENVIRONMENT
+        assert (
+            early_readiness_refusal(
+                val_exc,
+                job=_job(input_requests_enabled=input_requests_enabled),
+                source=source,
+                authoring=authoring,
+            )
+            is None
+        )
+
+    # End-to-end validate_and_repair patches runtime.version and succeeds.
+    current_version = runtime_version
+    validate_calls = 0
+    repair_calls = 0
+
+    async def _validate(*_args: Any) -> Any:
+        nonlocal validate_calls
+        validate_calls += 1
+        try:
+            _plan_python(
+                source,
+                name="agent",
+                root=source,
+                entry="agent.py",
+                control=True,
+                needs_secrets=False,
+                version=current_version,
+            )
+            return 1
+        except BundleAuthorError as err:
+            raise RuntimeValidationError(
+                "runtime", f"BundleAuthorError: {err}", reason=err.reason
+            ) from err
+
+    async def _repair(*_args: Any) -> int:
+        nonlocal current_version, repair_calls
+        repair_calls += 1
+        current_version = "3.14"
+        (authoring / "contract.json").write_text(
+            '{"runtime":{"version":"3.14"}}\n', encoding="utf-8"
+        )
+        return 0
+
+    controller = RepairController()
+    asyncio.run(
+        validate_and_repair(
+            _job(input_requests_enabled=False),
+            source,
+            authoring,
+            validate=_validate,
+            repair=_repair,
+            controller=controller,
+        )
+    )
+    assert validate_calls == 2
+    assert repair_calls == 1
+    assert [d.action for d in controller.history.decisions] == [
+        RepairAction.PATCH_ENVIRONMENT,
+        RepairAction.CERTIFY,
+    ]
 
 
 def test_plan_python_refuses_dot_python_version_315_with_requires_python_315(
@@ -256,6 +439,75 @@ def test_blocked_mirrored_cpython_download_without_pyproject_classifies_as_unsup
     assert exc_info.value.reason is not None
     assert exc_info.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
     assert exc_info.value.reason.owner is RepairOwner.SOURCE
+
+
+@pytest.mark.parametrize(
+    ("requires", "stderr"),
+    [
+        (
+            ">=3.11",
+            "error: No interpreter found for Python 3.10 in managed installations or search path\n",
+        ),
+        (
+            ">=3.12",
+            "error: No interpreter found for Python ==3.11.*,>=3.12 in managed installations or search path\n",
+        ),
+        (
+            ">=3.11",
+            "error: Failed to download https://github.com/astral-sh/python-build-standalone/"
+            "releases/download/20260401/cpython-3.10.15+20260401-x86_64-unknown-linux-gnu.tar.gz\n"
+            "  Caused by: client error (Connect): connection refused (ECONNREFUSED)\n",
+        ),
+    ],
+    ids=[
+        "no_interpreter_310_on_ge311",
+        "no_interpreter_311_on_ge312",
+        "blocked_pbs_310_on_ge311",
+    ],
+)
+def test_build_missing_interpreter_on_compatible_repo_stays_repairable(
+    tmp_path: Path, requires: str, stderr: str
+) -> None:
+    svc = tmp_path / "source" / "svc"
+    svc.mkdir(parents=True)
+    (svc / "pyproject.toml").write_text(
+        f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n',
+        encoding="utf-8",
+    )
+
+    attempts = 0
+
+    def fake_run(step, *, cwd, env, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        return subprocess.CompletedProcess(step, 2, stdout="", stderr=stderr)
+
+    with pytest.raises(pr.ProcessRuntimeError) as exc_info:
+        pr.build_process_tree(
+            _source_process(build_commands=[["uv", "sync", "--python", "3.10"]]),
+            source_root=tmp_path / "source",
+            build_root=tmp_path / "build",
+            run=fake_run,
+            build_step_network_retries=2,
+            sleep=lambda _delay: None,
+        )
+
+    assert attempts == 1
+    assert exc_info.value.code == "runtime_unsupported"
+    assert exc_info.value.domain is FailureDomain.ENVIRONMENT
+    assert exc_info.value.reason is None
+
+    val_exc = RuntimeValidationError(
+        "runtime",
+        f"ProcessRuntimeError: {exc_info.value}",
+        reason=exc_info.value.reason,
+    )
+    assert (
+        _classify_validation_reason(val_exc, source=tmp_path / "source") is None
+    )
+    diag = _fallback_diagnostic(val_exc)
+    assert diag.code == "generated_runtime_plan_invalid"
+    assert diag.owner is RepairOwner.AUTHORING
 
 
 @pytest.mark.parametrize(

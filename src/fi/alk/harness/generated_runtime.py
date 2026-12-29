@@ -541,6 +541,43 @@ def _uv_environment_filter(
     return environments, supported
 
 
+def _pyproject_admits_native_python(document: dict[str, Any]) -> bool | None:
+    """Return whether ``pyproject.toml`` Python constraints admit any shipped interpreter.
+
+    Returns ``False`` when ``project.requires-python`` and/or Python-only
+    ``[tool.uv].environments`` exclude every minor in ``_NATIVE_PYTHONS``, ``True``
+    when those project constraints are present and admit at least one shipped minor,
+    or ``None`` when no constraining Python metadata is declared or ``requires-python``
+    cannot be parsed.
+    """
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+    project_table = document.get("project")
+    requires = (
+        str(project_table.get("requires-python", "") or "").strip()
+        if isinstance(project_table, dict)
+        else ""
+    )
+    environments, supported = _uv_environment_filter(document)
+    if not any(supported(candidate) for candidate in _NATIVE_PYTHONS):
+        return False
+    if requires:
+        try:
+            project = SpecifierSet(requires)
+        except InvalidSpecifier:
+            return None
+        return any(
+            _minor_in_specifier(candidate, project) and supported(candidate)
+            for candidate in _NATIVE_PYTHONS
+        )
+    if environments and not all(
+        supported(candidate)
+        for candidate in ("3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15")
+    ):
+        return True
+    return None
+
+
 def _native_python_minor(
     declared: str,
     project: SpecifierSet,
@@ -663,19 +700,23 @@ def _python_language_version(
         pin = pin_path.read_text(encoding="utf-8", errors="replace").strip()
         if re.fullmatch(r"3\.\d+(?:\.\d+)?", pin):
             source_pin = f"; source .python-version: {pin}"
-    evidence: tuple[DiagnosticLocation, ...] = ()
-    pyproject_path = root / "pyproject.toml"
-    if requires and pyproject_path.is_file():
-        line = find_pyproject_line(pyproject_path, "requires-python") or 1
-        evidence = (DiagnosticLocation(source_path="pyproject.toml", line=line),)
-    raise GeneratedRuntimeError(
-        f"generated_runtime_python_version_unsupported: {configured.strip() or requires}"
-        f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments}{source_pin})",
-        reason=FailureReason(
+    reason: FailureReason | None = None
+    if _pyproject_admits_native_python(document) is False:
+        evidence: tuple[DiagnosticLocation, ...] = ()
+        pyproject_path = root / "pyproject.toml"
+        if pyproject_path.is_file() and (requires or environments):
+            token = "requires-python" if requires else "environments"
+            line = find_pyproject_line(pyproject_path, token) or 1
+            evidence = (DiagnosticLocation(source_path="pyproject.toml", line=line),)
+        reason = FailureReason(
             code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
             owner=RepairOwner.SOURCE,
             evidence=evidence,
-        ),
+        )
+    raise GeneratedRuntimeError(
+        f"generated_runtime_python_version_unsupported: {configured.strip() or requires}"
+        f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments}{source_pin})",
+        reason=reason,
     )
 
 

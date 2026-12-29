@@ -4535,9 +4535,41 @@ def _classify_validation_reason(
         npm_reason = classify_npm_lockfile(combined)
         if npm_reason is not None:
             return npm_reason
-        py_reason = classify_python_version(build_log=combined)
-        if py_reason is not None:
-            return py_reason
+        # Plan-time (`generated_runtime_python_version_unsupported`) and build-time
+        # (`build/runtime_unsupported`) missing-interpreter paths already evaluate
+        # pyproject.toml and deliberately leave reason=None when the repository admits
+        # at least one shipped Python; do not re-attach a source-owned reason from logs.
+        already_evaluated_python = (
+            "generated_runtime_python_version_unsupported:" in str(exc)
+            or "build/runtime_unsupported" in str(exc)
+        )
+        if not already_evaluated_python:
+            from .generated_runtime import (
+                _pyproject_admits_native_python,
+                _pyproject_document,
+            )
+            from .process_runtime import _is_missing_interpreter_build_output
+
+            repo_admits_shipped = False
+            if source.is_dir() and _is_missing_interpreter_build_output(combined):
+                job_source = getattr(job, "source", None)
+                subfolder = getattr(job_source, "subfolder", None)
+                agent_root = (
+                    (source / subfolder).resolve()
+                    if isinstance(subfolder, str) and subfolder.strip()
+                    else source.resolve()
+                )
+                if agent_root.is_relative_to(source.resolve()):
+                    repo_admits_shipped = (
+                        _pyproject_admits_native_python(
+                            _pyproject_document(agent_root / "pyproject.toml")
+                        )
+                        is True
+                    )
+            if not repo_admits_shipped:
+                py_reason = classify_python_version(build_log=combined)
+                if py_reason is not None:
+                    return py_reason
 
     if has_env_missing_signal(combined) and source.is_dir():
         try:
