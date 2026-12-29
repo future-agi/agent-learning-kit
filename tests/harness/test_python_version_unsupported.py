@@ -218,6 +218,119 @@ def test_blocked_python_build_standalone_download_classifies_as_unsupported_with
     assert exc_info.value.reason.owner is RepairOwner.SOURCE
 
 
+def test_blocked_mirrored_cpython_download_without_pyproject_classifies_as_unsupported(
+    tmp_path: Path,
+) -> None:
+    svc = tmp_path / "source" / "svc"
+    svc.mkdir(parents=True)
+
+    attempts = 0
+
+    def fake_run(step, *, cwd, env, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        return subprocess.CompletedProcess(
+            step,
+            2,
+            stdout="",
+            stderr=(
+                "error: Failed to download https://mirror.example.com/pythons/"
+                "cpython-3.15.3+20260401-x86_64-unknown-linux-gnu.tar.gz\n"
+                "  Caused by: client error (Connect): connection refused (ECONNREFUSED)\n"
+            ),
+        )
+
+    with pytest.raises(pr.ProcessRuntimeError) as exc_info:
+        pr.build_process_tree(
+            _source_process(build_commands=[["uv", "sync", "--python", "3.15"]]),
+            source_root=tmp_path / "source",
+            build_root=tmp_path / "build",
+            run=fake_run,
+            build_step_network_retries=2,
+            sleep=lambda _delay: None,
+        )
+
+    assert attempts == 1
+    assert exc_info.value.code == "runtime_unsupported"
+    assert exc_info.value.domain is FailureDomain.ENVIRONMENT
+    assert exc_info.value.reason is not None
+    assert exc_info.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+    assert exc_info.value.reason.owner is RepairOwner.SOURCE
+
+
+@pytest.mark.parametrize(
+    ("pkg_spec", "transient_cause"),
+    [
+        ("python-dotenv==1.0.1", "client error (Connect): connection reset by peer"),
+        ("python-multipart==0.0.20", "Request failed after 3 retries"),
+        ("python-dateutil==2.9.0.post0", "operation timed out"),
+        ("opencv-python==4.10.0.84", "connection timed out"),
+        ("google-api-python-client==2.154.0", "temporary failure in name resolution"),
+    ],
+)
+def test_pypi_packages_named_with_python_keep_transient_retries_and_build_failed(
+    tmp_path: Path, pkg_spec: str, transient_cause: str
+) -> None:
+    svc = tmp_path / "source" / "svc"
+    svc.mkdir(parents=True)
+    (svc / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+
+    # Transient failure on attempt 1 clears on attempt 2 -> must retry and succeed.
+    attempts = 0
+    transient_stderr = (
+        f"error: Failed to download `{pkg_spec}`\n  Caused by: {transient_cause}\n"
+    )
+
+    def fake_transient(step, *, cwd, env, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return subprocess.CompletedProcess(
+                step, 2, stdout="", stderr=transient_stderr
+            )
+        return subprocess.CompletedProcess(step, 0, stdout="ok", stderr="")
+
+    pr.build_process_tree(
+        _source_process(build_commands=[["uv", "sync", "--python", "python3.12"]]),
+        source_root=tmp_path / "source",
+        build_root=tmp_path / "build-retry",
+        run=fake_transient,
+        build_step_network_retries=2,
+        sleep=lambda _delay: None,
+    )
+    assert attempts == 2
+
+    # Persistent egress refusal on python-named PyPI package stays build_failed (never runtime_unsupported).
+    egress_attempts = 0
+    egress_stderr = (
+        f"error: Failed to download `{pkg_spec}`\n"
+        "  Caused by: client error (Connect): connection refused (ECONNREFUSED)\n"
+    )
+
+    def fake_egress(step, *, cwd, env, **kwargs):
+        nonlocal egress_attempts
+        egress_attempts += 1
+        return subprocess.CompletedProcess(step, 2, stdout="", stderr=egress_stderr)
+
+    with pytest.raises(pr.ProcessRuntimeError) as exc_info:
+        pr.build_process_tree(
+            _source_process(build_commands=[["uv", "sync", "--python", "python3.12"]]),
+            source_root=tmp_path / "source",
+            build_root=tmp_path / "build-egress",
+            run=fake_egress,
+            build_step_network_retries=2,
+            sleep=lambda _delay: None,
+        )
+
+    assert egress_attempts == 3
+    assert exc_info.value.code == "build_failed"
+    assert exc_info.value.domain is FailureDomain.ENVIRONMENT
+    assert exc_info.value.reason is None
+
+
 def test_python_version_unsupported_stops_validate_and_repair_immediately_or_asks_override(
     tmp_path: Path,
 ) -> None:

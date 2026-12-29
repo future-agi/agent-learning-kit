@@ -2212,7 +2212,7 @@ _MISSING_INTERPRETER_OUTPUT_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bpython-build-standalone\b|\bfailed to download\b.{0,80}\b(?:cpython|python)\b",
+        r"\bpython-build-standalone\b|\bfailed to download\b.{0,160}\b(?:cpython-\d+\.\d+(?:\.\d+)?|managed python)\b",
         re.IGNORECASE,
     ),
 )
