@@ -160,34 +160,36 @@ async def _await_hayhooks_result(result: Any) -> Any:
     return result
 
 
-def _call_hayhooks_method(method: Any, payload: dict[str, Any]) -> Any:
+def _call_hayhooks_method(
+    method: Any, payload: dict[str, Any], method_name: str | None = None
+) -> Any:
     """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
+    name = method_name if method_name is not None else getattr(method, "__name__", "")
     try:
         params = inspect.signature(method).parameters
     except (TypeError, ValueError):
         return _call_with_introspection(method, payload)
-    if "chat_completion" not in method.__name__ or "messages" not in params:
+    if "chat_completion" not in name or "messages" not in params:
         return _call_with_introspection(method, payload)
     _, messages, _ = _utterance_and_messages(payload)
     arguments: dict[str, Any] = {"model": _HAYHOOKS_MODEL, "messages": messages}
     arguments["body"] = {**arguments, "stream": False}
     takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
     return method(
-        **{name: arguments[name] for name in arguments if takes_any or name in params}
+        **{arg: arguments[arg] for arg in arguments if takes_any or arg in params}
     )
 
 
-def _can_fill_hayhooks_method(method: Any) -> bool:
+def _can_fill_hayhooks_method(method: Any, method_name: str | None = None) -> bool:
     """Whether the adapter can satisfy every required parameter of a candidate wrapper method."""
+    name = method_name if method_name is not None else getattr(method, "__name__", None)
     try:
         params = inspect.signature(method).parameters
     except (TypeError, ValueError):
         return True
-    if (
-        getattr(method, "__name__", None) in _HAYHOOKS_RUN_METHODS
-        and "chat_completion" in method.__name__
-        and "messages" in params
-    ):
+    if name in _HAYHOOKS_RUN_METHODS and "chat_completion" in name:
+        if "messages" not in params:
+            return False
         provided = ("model", "messages", "body")
         return all(
             p.name in provided and p.kind is not inspect.Parameter.POSITIONAL_ONLY
@@ -197,16 +199,19 @@ def _can_fill_hayhooks_method(method: Any) -> bool:
     return _can_fill_with_introspection(method)
 
 
-def _adapt_hayhooks_method(method: Any) -> Any:
+def _adapt_hayhooks_method(method: Any, method_name: str | None = None) -> Any:
     """A bound Hayhooks run method as a one-payload callable; anything else unchanged."""
+    name = method_name if method_name is not None else getattr(method, "__name__", None)
     if (
-        getattr(method, "__name__", None) not in _HAYHOOKS_RUN_METHODS
+        name not in _HAYHOOKS_RUN_METHODS
         or _hayhooks_base(type(getattr(method, "__self__", None))) is None
     ):
         return method
 
     def _invoke_hayhooks_method(payload: dict[str, Any]) -> Any:
-        return _read_hayhooks_result(_call_hayhooks_method(method, payload))
+        return _read_hayhooks_result(
+            _call_hayhooks_method(method, payload, method_name=name)
+        )
 
     return _invoke_hayhooks_method
 
@@ -896,6 +901,7 @@ def _load_callback() -> Any:
     if parsed is None:
         raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
     module_name, parts = parsed
+    bound_name: str | None = parts[-1]
     try:
         obj: Any = importlib.import_module(module_name)
         parent: Any = None
@@ -909,6 +915,7 @@ def _load_callback() -> Any:
                 instance = _instantiate_class(parent, target)
                 obj = getattr(instance, parts[-1])
         elif inspect.isclass(obj):
+            bound_name = None
             if any(
                 "__call__" in cls.__dict__
                 for cls in obj.__mro__
@@ -933,22 +940,27 @@ def _load_callback() -> Any:
                 bound: Any = None
                 if hayhooks_methods:
                     first_callable: Any = None
+                    first_name: str | None = None
                     for method_name in method_names:
                         candidate = getattr(instance, method_name, None)
                         if not callable(candidate):
                             continue
                         if first_callable is None:
                             first_callable = candidate
-                        if _can_fill_hayhooks_method(candidate):
+                            first_name = method_name
+                        if _can_fill_hayhooks_method(candidate, method_name):
                             bound = candidate
+                            bound_name = method_name
                             break
                     if bound is None:
                         bound = first_callable
+                        bound_name = first_name
                 else:
                     for method_name in method_names:
                         candidate = getattr(instance, method_name, None)
                         if callable(candidate):
                             bound = candidate
+                            bound_name = method_name
                             break
                 if bound is None:
                     methods = sorted(
@@ -972,7 +984,7 @@ def _load_callback() -> Any:
         raise _CallbackNotCallableError(
             f"callback entrypoint is not callable: {target!r}"
         )
-    return _adapt_hayhooks_method(obj)
+    return _adapt_hayhooks_method(obj, method_name=bound_name)
 
 
 # Set by main(): the callback is loaded after the loop exists, and every coroutine runs

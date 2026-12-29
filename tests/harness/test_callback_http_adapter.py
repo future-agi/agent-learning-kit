@@ -2874,3 +2874,67 @@ def test_class_entrypoint_lookup_is_lazy_and_skips_raising_later_properties(
             },
         )
         assert turn["content"] == "lazy-run:hello"
+
+
+def test_hayhooks_decorated_run_chat_completion_without_wraps_falls_back_to_run_api(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
+    (tmp_path / "hh_decorated_fixture.py").write_text(
+        "from hayhooks import BasePipelineWrapper\n"
+        "\n"
+        "def _decorate_no_wraps(fn):\n"
+        "    def wrapper(self, *args, **kwargs):\n"
+        "        return fn(self, *args, **kwargs)\n"
+        "    return wrapper\n"
+        "\n"
+        "def _decorate_extra_no_wraps(fn):\n"
+        "    def wrapper(self, model, messages, body, tenant_id):\n"
+        "        return fn(self, model, messages, body, tenant_id)\n"
+        "    return wrapper\n"
+        "\n"
+        "class DecoratedChatAndApiWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_no_wraps\n"
+        "    def run_chat_completion(self, model, messages, body):\n"
+        "        return f'chat:{messages[-1][\"content\"]}'\n"
+        "\n"
+        "    def run_api(self, question: str) -> str:\n"
+        "        return f'api:{question}'\n"
+        "\n"
+        "class DecoratedExtraChatAndApiWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_extra_no_wraps\n"
+        "    def run_chat_completion(self, model, messages, body, tenant_id):\n"
+        "        return f'chat:{tenant_id}'\n"
+        "\n"
+        "    def run_api(self, question: str) -> str:\n"
+        "        return f'api-extra:{question}'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_modules("hayhooks", "hh_decorated_fixture"):
+        for cls_name, expected in (
+            ("DecoratedChatAndApiWrapper", "api:weather"),
+            ("DecoratedExtraChatAndApiWrapper", "api-extra:weather"),
+        ):
+            module = _load_fresh_adapter_module(
+                monkeypatch,
+                f"hh_decorated_fixture:{cls_name}",
+                module_name=f"cb_hh_dec_{cls_name}",
+            )
+            cb = module._load_callback()
+            turn = _run_adapter_turn(
+                module,
+                cb,
+                {
+                    "thread_id": "t1",
+                    "messages": [{"role": "user", "content": "weather"}],
+                    "new_message": {"role": "user", "content": "weather"},
+                },
+            )
+            assert turn["content"] == expected
