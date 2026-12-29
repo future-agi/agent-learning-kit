@@ -133,6 +133,47 @@ if (!globalThis[INSTALLED_KEY]) {
 
   const IS_PKG_MANAGER_LAUNCHER = detectPkgManagerLauncher();
 
+  const LOCAL_TS_BIN_TARGETS = {
+    tsx: /\/node_modules\/tsx\/dist\/cli\.(?:m?js|cjs)$/,
+    "ts-node": /\/node_modules\/ts-node\/dist\/bin(?:-[a-z-]+)?\.js$/,
+  };
+  const NODE_ENV_SHEBANG_RE = /^#![ \t]*\/usr\/bin\/env[ \t]+node[ \t]*$/;
+  const NODE_ABS_SHEBANG_RE = /^#![ \t]*(\/[^\s]+\/node)[ \t]*$/;
+  const PNPM_SHIM_EXEC_RE = /^exec\s+(?:"\$basedir\/node"|node)\s+"\$basedir\/([^"$;`&|\r\n]+)"\s+"\$@"$/;
+  const PNPM_SHIM_EXPORT_NODE_PATH_RE = /^export\s+NODE_PATH="([A-Za-z0-9._/@:+~=-]|\$basedir|\$NODE_PATH)+"$/;
+  const PNPM_SHIM_FIXED_LINES = new Set([
+    "#!/bin/sh",
+    'basedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")',
+    "case `uname` in",
+    '*CYGWIN*) basedir=`cygpath -w "$basedir"`;;',
+    '*CYGWIN*|*MINGW*|*MSYS*) basedir=`cygpath -w "$basedir"`;;',
+    "*CYGWIN*|*MINGW*|*MSYS*)",
+    "if command -v cygpath > /dev/null 2>&1; then",
+    'basedir=`cygpath -w "$basedir"`',
+    'basedir=$(cygpath -w "$basedir")',
+    "fi",
+    ";;",
+    "esac",
+    'if [ -z "$NODE_PATH" ]; then',
+    "else",
+    'if [ -x "$basedir/node" ]; then',
+    "ret=$?",
+    "exit $ret",
+  ]);
+
+  function detectLocalTsRunnerLauncher() {
+    const argv1 = process.argv && process.argv[1];
+    if (typeof argv1 !== "string" || !argv1) return false;
+    const resolved = safeRealpath(argv1);
+    if (!resolved) return false;
+    const normalized = resolved.replace(/\\/g, "/");
+    return LOCAL_TS_BIN_TARGETS.tsx.test(normalized);
+  }
+
+  // tsx spawns a child node process to execute the target TS script, whereas ts-node executes
+  // in-process; only tsx acts as a supervisor launcher here.
+  const IS_LOCAL_TS_RUNNER = detectLocalTsRunnerLauncher();
+
   // --- Python-exact canonical JSON & HMAC-SHA256 signing --------------------------------
 
   function compareCodePoints(a, b) {
@@ -522,57 +563,204 @@ if (!globalThis[INSTALLED_KEY]) {
     const tokens = parseNodeOptionsTokens(nodeOptions);
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
+      if (tok === "--") return false;
+      if (
+        tok === "--import" ||
+        tok.startsWith("--import=") ||
+        tok === "--loader" ||
+        tok.startsWith("--loader=") ||
+        tok === "--experimental-loader" ||
+        tok.startsWith("--experimental-loader=")
+      ) {
+        return false;
+      }
+      let isRequire = false;
       let cand = "";
       if (tok.startsWith("--require=")) {
+        isRequire = true;
         cand = tok.slice("--require=".length);
-      } else if ((tok === "--require" || tok === "-r") && i + 1 < tokens.length) {
-        cand = tokens[i + 1];
+      } else if (tok === "--require" || tok === "-r") {
+        isRequire = true;
+        if (i + 1 >= tokens.length) return false;
+        cand = tokens[++i];
+      } else if (tok.startsWith("-r") && tok.length > 2) {
+        isRequire = true;
+        cand = tok.slice(2);
       }
-      if (cand) {
-        const resolved = safeRealpath(cand);
+      if (isRequire) {
+        const resolved = cand ? safeRealpath(cand) : null;
         if (resolved && resolved === selfFile) return true;
+        return false;
       }
     }
     return false;
   }
 
-  function resolveExecutablePath(file, envPath) {
+  function normalizeSpawnCwd(cwd) {
+    if (!cwd) return null;
+    if (typeof cwd === "string") return cwd;
+    if (typeof cwd === "object" && typeof cwd.href === "string") {
+      try {
+        return nodeUrl.fileURLToPath(cwd);
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function resolveExecutablePath(file, envPath, spawnCwd, extraForbiddenDir) {
     if (typeof file !== "string" || !file) return null;
     const cwdReal = safeRealpath(process.cwd()) || STARTUP_CWD_REAL;
+    const baseDir = normalizeSpawnCwd(spawnCwd) || process.cwd();
+    const spawnCwdReal = spawnCwd ? safeRealpath(baseDir) || path.resolve(baseDir) : null;
+    const extraReal = extraForbiddenDir
+      ? safeRealpath(extraForbiddenDir) || path.resolve(extraForbiddenDir)
+      : null;
+    const isForbidden = (target) =>
+      isInsideDir(target, cwdReal) ||
+      isInsideDir(target, STARTUP_CWD_REAL) ||
+      Boolean(spawnCwdReal && isInsideDir(target, spawnCwdReal)) ||
+      Boolean(extraReal && isInsideDir(target, extraReal));
+
     if (file.includes("/") || file.includes(path.sep)) {
-      const abs = path.isAbsolute(file) ? file : path.resolve(file);
-      if (isInsideDir(abs, cwdReal) || isInsideDir(abs, STARTUP_CWD_REAL)) return null;
+      const abs = path.isAbsolute(file) ? path.normalize(file) : path.resolve(baseDir, file);
+      if (isForbidden(abs)) return null;
+      try {
+        accessSync(abs, fs.constants.X_OK);
+        if (!fs.statSync(abs).isFile()) return null;
+      } catch (_) {
+        return null;
+      }
       const resolved = safeRealpath(abs);
-      if (!resolved) return null;
-      if (isInsideDir(resolved, cwdReal) || isInsideDir(resolved, STARTUP_CWD_REAL)) return null;
+      if (!resolved || isForbidden(resolved)) return null;
       return resolved;
     }
-    const dirs = String(envPath || process.env.PATH || "").split(path.delimiter);
+    const rawPath = envPath !== undefined ? envPath : process.env.PATH;
+    const dirs = String(rawPath || "").split(path.delimiter);
     for (let i = 0; i < dirs.length; i++) {
       const dir = dirs[i];
       if (!dir) continue;
-      const candidate = path.join(dir, file);
+      const candidate = path.resolve(baseDir, dir, file);
       try {
         accessSync(candidate, fs.constants.X_OK);
+        if (!fs.statSync(candidate).isFile()) continue;
       } catch (_) {
         continue;
       }
-      if (isInsideDir(path.resolve(candidate), cwdReal)) return null;
+      if (isForbidden(candidate)) return null;
       const resolved = safeRealpath(candidate);
-      if (!resolved) return null;
-      if (isInsideDir(resolved, cwdReal) || isInsideDir(resolved, STARTUP_CWD_REAL)) return null;
+      if (!resolved || isForbidden(resolved)) return null;
       return resolved;
     }
     return null;
+  }
+
+  function isVerifiedLocalTsBin(file, envPath, spawnCwd) {
+    if (typeof file !== "string" || !file) return false;
+    const baseDir = normalizeSpawnCwd(spawnCwd) || process.cwd();
+    let abs = null;
+    if (file.includes("/") || file.includes(path.sep)) {
+      abs = path.isAbsolute(file) ? path.normalize(file) : path.resolve(baseDir, file);
+    } else {
+      const rawPath = envPath !== undefined ? envPath : process.env.PATH;
+      const dirs = String(rawPath || "").split(path.delimiter);
+      for (let i = 0; i < dirs.length; i++) {
+        if (!dirs[i]) continue;
+        const cand = path.resolve(baseDir, dirs[i], file);
+        try {
+          accessSync(cand, fs.constants.X_OK);
+          if (!fs.statSync(cand).isFile()) continue;
+          abs = cand;
+          break;
+        } catch (_) {
+          continue;
+        }
+      }
+    }
+    if (!abs) return false;
+    const base = path.basename(abs);
+    const targetRe = Object.prototype.hasOwnProperty.call(LOCAL_TS_BIN_TARGETS, base)
+      ? LOCAL_TS_BIN_TARGETS[base]
+      : null;
+    if (!targetRe) return false;
+    const binDir = path.dirname(abs);
+    if (path.basename(binDir) !== ".bin") return false;
+    const nmDir = path.dirname(binDir);
+    if (path.basename(nmDir) !== "node_modules") return false;
+    const pkgRoot = path.dirname(nmDir);
+    try {
+      accessSync(abs, fs.constants.X_OK);
+      const st = fs.statSync(abs);
+      if (!st.isFile()) return false;
+    } catch (_) {
+      return false;
+    }
+    const resolved = safeRealpath(abs);
+    if (!resolved) return false;
+    const normalized = resolved.replace(/\\/g, "/");
+    if (targetRe.test(normalized)) {
+      try {
+        const chunk = readFileSync(resolved, "utf8").slice(0, 256);
+        const nl = chunk.indexOf("\n");
+        if (nl === -1 && fs.statSync(resolved).size > 256) return false;
+        const head = (nl === -1 ? chunk : chunk.slice(0, nl)).replace(/\r$/, "");
+        if (NODE_ENV_SHEBANG_RE.test(head)) {
+          return resolveExecutablePath("node", envPath, spawnCwd, pkgRoot) === SELF_EXEC;
+        }
+        const absMatch = NODE_ABS_SHEBANG_RE.exec(head);
+        if (absMatch) {
+          return resolveExecutablePath(absMatch[1], envPath, spawnCwd, pkgRoot) === SELF_EXEC;
+        }
+        return false;
+      } catch (_) {
+        return false;
+      }
+    }
+    try {
+      if (fs.lstatSync(abs).isSymbolicLink()) return false;
+      if (fs.existsSync(path.join(binDir, "node"))) return false;
+      const st = fs.statSync(abs);
+      if (st.size > 8192) return false;
+      const raw = readFileSync(abs, "utf8");
+      if (!raw.startsWith("#!/bin/sh\n") && !raw.startsWith("#!/bin/sh\r\n")) return false;
+      const execTargets = [];
+      const lines = raw.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        if (PNPM_SHIM_FIXED_LINES.has(line)) continue;
+        if (PNPM_SHIM_EXPORT_NODE_PATH_RE.test(line)) continue;
+        const m = PNPM_SHIM_EXEC_RE.exec(line);
+        if (m) {
+          execTargets.push(m[1]);
+          continue;
+        }
+        return false;
+      }
+      if (execTargets.length === 0) return false;
+      for (let i = 0; i < execTargets.length; i++) {
+        const targetReal = safeRealpath(path.join(binDir, execTargets[i]));
+        if (!targetReal || !targetRe.test(targetReal.replace(/\\/g, "/"))) return false;
+      }
+      return resolveExecutablePath("node", envPath, spawnCwd, pkgRoot) === SELF_EXEC;
+    } catch (_) {
+      return false;
+    }
   }
 
   function isAllowedChildExecutable(file, options, childEnv, isFork) {
     if (!HOOK_AUTH_TOKEN) return false;
     const nodeOpts = childEnv && childEnv.NODE_OPTIONS;
     if (!nodeOptionsHasSelf(nodeOpts, SELF_FILE)) return false;
+    const spawnCwd = options && options.cwd;
+    const childPath =
+      childEnv && Object.prototype.hasOwnProperty.call(childEnv, "PATH")
+        ? childEnv.PATH
+        : undefined;
     if (isFork) {
       if (options && typeof options.execPath === "string" && options.execPath) {
-        const resolvedForkExec = resolveExecutablePath(options.execPath, childEnv && childEnv.PATH);
+        const resolvedForkExec = resolveExecutablePath(options.execPath, childPath, spawnCwd);
         if (!resolvedForkExec) return false;
         if (resolvedForkExec === SELF_EXEC) return true;
         const forkBase = path.basename(options.execPath).toLowerCase();
@@ -581,19 +769,26 @@ if (!globalThis[INSTALLED_KEY]) {
       }
       return true;
     }
+    if (IS_LOCAL_TS_RUNNER) {
+      if (options && options.shell) return false;
+      const resolved = resolveExecutablePath(file, childPath, spawnCwd);
+      return Boolean(resolved && resolved === SELF_EXEC);
+    }
     if (!IS_PKG_MANAGER_LAUNCHER) {
       return false;
     }
     const useShell = Boolean(options && options.shell);
     if (useShell) {
       if (typeof options.shell === "string") {
-        const resolvedShell = resolveExecutablePath(options.shell, childEnv.PATH);
+        const resolvedShell = resolveExecutablePath(options.shell, childPath, spawnCwd);
         return Boolean(resolvedShell && SYSTEM_SHELLS.has(resolvedShell));
       }
       return true;
     }
-    const resolved = resolveExecutablePath(file, childEnv && childEnv.PATH);
-    if (!resolved) return false;
+    const resolved = resolveExecutablePath(file, childPath, spawnCwd);
+    if (!resolved) {
+      return isVerifiedLocalTsBin(file, childPath, spawnCwd);
+    }
     if (resolved === SELF_EXEC) return true;
     const base = path.basename(file).toLowerCase();
     const resolvedBase = path.basename(resolved).toLowerCase();
@@ -670,7 +865,7 @@ if (!globalThis[INSTALLED_KEY]) {
     wrapChildProcessMethod("fork", true);
   }
 
-  if (!TRACE_PATH || !HOOK_AUTH_TOKEN || IS_PKG_MANAGER_LAUNCHER) {
+  if (!TRACE_PATH || !HOOK_AUTH_TOKEN || IS_PKG_MANAGER_LAUNCHER || IS_LOCAL_TS_RUNNER) {
     return;
   }
 
