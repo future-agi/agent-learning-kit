@@ -743,6 +743,10 @@ _REFUSAL_DIAGNOSTICS = {
     RepairOwner.UNSUPPORTED: "unsupported_source_construct",
     RepairOwner.SOURCE: "invalid_source_construct",
 }
+_PYTHON_VERSION_EVALUATED_MARKERS = (
+    "generated_runtime_python_version_unsupported:",
+    "build/runtime_unsupported",
+)
 
 
 def _fallback_diagnostic(error, *, authoring: Path | None = None):
@@ -828,6 +832,7 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
     elif (
         (resolved_reason := reason_of(error)) is not None
         and resolved_reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+        and any(marker in detail for marker in _PYTHON_VERSION_EVALUATED_MARKERS)
     ):
         code = "python_version_unsupported"
         stage = HarnessStage.BUILDING_ENVIRONMENT
@@ -4537,16 +4542,16 @@ def _classify_validation_reason(
             return npm_reason
         # Plan-time (`generated_runtime_python_version_unsupported`) and build-time
         # (`build/runtime_unsupported`) missing-interpreter paths already evaluate
-        # pyproject.toml and deliberately leave reason=None when the repository admits
-        # at least one shipped Python; do not re-attach a source-owned reason from logs.
-        already_evaluated_python = (
-            "generated_runtime_python_version_unsupported:" in str(exc)
-            or "build/runtime_unsupported" in str(exc)
+        # pyproject.toml and repository escape hatches and deliberately leave reason=None
+        # when the repository stays repairable; do not re-attach a source-owned reason from logs.
+        already_evaluated_python = any(
+            marker in str(exc) for marker in _PYTHON_VERSION_EVALUATED_MARKERS
         )
         if not already_evaluated_python:
             from .generated_runtime import (
                 _pyproject_admits_native_python,
                 _pyproject_document,
+                _source_has_python_escape_hatch,
             )
             from .process_runtime import _is_missing_interpreter_build_output
 
@@ -4565,6 +4570,7 @@ def _classify_validation_reason(
                             _pyproject_document(agent_root / "pyproject.toml")
                         )
                         is True
+                        or _source_has_python_escape_hatch(source.resolve(), agent_root)
                     )
             if not repo_admits_shipped:
                 py_reason = classify_python_version(build_log=combined)

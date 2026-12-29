@@ -5,17 +5,22 @@ All notable release changes for Agent Learning Kit are tracked here.
 ## Unreleased
 
 - Reject unprovisioned Python minors at plan time without repair loops
-  (`fi.alk.harness.generated_runtime`, `fi.alk.harness.process_runtime`, `fi.alk.harness.diagnostics`,
+  (`fi.alk.harness.generated_runtime`, `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`,
+  `fi.alk.harness.process_runtime`, `fi.alk.harness.diagnostics`,
   `fi.alk.harness.authoring_runtime_validation`, TH-16758): native hosted plans now refuse exact minor or
   patch pins outside the shipped interpreters at plan time, attach source-owned `python_version_unsupported`
   only when the repository's own `requires-python` or `[tool.uv].environments` excludes every shipped
-  interpreter (routing to a user override prompt when input requests are enabled, or zero-loop rejection when
-  disabled), and leave conflicts caused only by `runtime.version` or a stale `.python-version` on a compatible
-  repository authoring-owned (`generated_runtime_plan_invalid`) so repair can fix `runtime.version`. Build
-  steps also set `UV_PYTHON_DOWNLOADS=never` by default in `build_process_tree` (honoring explicit
-  `build_environment` overrides) and classify blocked managed-CPython download failures without retrying them
-  as transient package errors. Shipped minors, compatible version floors, Docker image tags, and package
-  downloads whose names contain `python` keep their existing behavior.
+  interpreter (comparing exact patch pins such as `==3.12.3` by minor version) and the repository has no
+  Compose file or other Python package admitting a shipped interpreter, and map `python_version_unsupported`
+  in `_fallback_diagnostic` only for evaluated plan-time (`generated_runtime_python_version_unsupported:`)
+  and build-time (`build/runtime_unsupported`) missing-interpreter errors. Ordinary `pip` install failures
+  that print ignored older package versions, monorepo/Compose repositories with a runnable alternative, and
+  conflicts caused only by `runtime.version` or a stale `.python-version` on a compatible repository stay
+  authoring-owned (`generated_runtime_plan_invalid`) and repairable. Hosted sandbox builds default
+  `UV_PYTHON_DOWNLOADS=never` (leaving local runs unchanged and honoring explicit host or `build_environment`
+  overrides) and classify blocked managed-CPython download failures without retrying them as transient package
+  errors. Shipped minors, compatible version floors, Docker image tags, and package downloads whose names
+  contain `python` keep their existing behavior.
 - Tool calls of a Python agent that the harness starts for each turn are read again
   (`fi.alk.harness.simulation_mark_bootstrap`) when it is started with `uv run ... python` or by a relative path such
   as `.venv/bin/python`, as uv, pip and Poetry projects are: the startup hook now hands its signing token to that

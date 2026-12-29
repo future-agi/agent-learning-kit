@@ -2141,6 +2141,7 @@ def _plan_python(
                 version,
                 interpreter_selector=True,
                 override=python_version_override,
+                source_root=source,
             )
             if not any(marker in python for marker in "<>=!~,*"):
                 python = f"python{python}"

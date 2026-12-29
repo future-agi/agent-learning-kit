@@ -813,7 +813,6 @@ def _specifier_supports_any_native(
     """Return True if any minor in ``native_pythons`` satisfies ``specifier_text``, False if none,
     or None if ``specifier_text`` is not a parseable version/specifier."""
     from packaging.specifiers import InvalidSpecifier, SpecifierSet
-    from packaging.version import Version
 
     cleaned = specifier_text.strip()
     if not cleaned:
@@ -827,10 +826,9 @@ def _specifier_supports_any_native(
         return None
     if not str(spec):
         return None
-    for minor in native_pythons:
-        if Version(f"{minor}.0") in spec or Version(f"{minor}.9999") in spec:
-            return True
-    return False
+    from .generated_runtime import _minor_in_specifier
+
+    return any(_minor_in_specifier(minor, spec) for minor in native_pythons)
 
 
 def classify_python_version(

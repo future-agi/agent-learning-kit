@@ -248,6 +248,7 @@ def detect_generated_runtime(
             component,
             str(getattr(runtime, "version", "") or ""),
             override=py_override,
+            source_root=root,
         )
         command = explicit_command or _python_command(
             component, input_policy=input_policy
@@ -506,9 +507,103 @@ _NATIVE_PYTHONS = ("3.12", "3.13", "3.11", "3.14")
 
 def _minor_in_specifier(minor: str, specifier: SpecifierSet) -> bool:
     """Return True if any patch release of ``minor`` satisfies ``specifier``."""
-    from packaging.version import Version
+    from packaging.version import InvalidVersion, Version
 
-    return Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier
+    if Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier:
+        return True
+    parts = minor.split(".")
+    if len(parts) < 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return False
+    target = (int(parts[0]), int(parts[1]))
+    for clause in specifier:
+        raw = clause.version.strip()
+        if clause.operator == "===":
+            if (
+                re.fullmatch(r"\d+\.\d+(?:\.\d+)?", raw)
+                and (raw == minor or raw.startswith(f"{minor}."))
+                and raw in specifier
+            ):
+                return True
+            continue
+        cleaned = raw.rstrip("*")
+        if cleaned.endswith("."):
+            cleaned = cleaned[:-1]
+        try:
+            ver = Version(cleaned)
+        except InvalidVersion:
+            continue
+        if (ver.major, ver.minor) != target:
+            continue
+        candidates = [
+            ver,
+            Version(f"{minor}.{ver.micro}"),
+            Version(f"{minor}.{ver.micro + 1}"),
+        ]
+        if ver.micro > 0:
+            candidates.append(Version(f"{minor}.{ver.micro - 1}"))
+        if any(candidate in specifier for candidate in candidates):
+            return True
+    return False
+
+
+def _source_has_python_escape_hatch(
+    source_root: Path,
+    current_root: Path,
+    *,
+    max_depth: int = 4,
+    max_dirs: int = 500,
+) -> bool:
+    """Return True when the repository has a Compose file or another Python package
+    (outside ``current_root``) that admits at least one shipped Python minor.
+    """
+    from collections import deque
+
+    from .static_env_runtime import _is_compose_file
+
+    try:
+        repo_root = source_root.resolve()
+        active_root = current_root.resolve()
+    except OSError:
+        return False
+    if not repo_root.is_dir():
+        return False
+
+    queue: deque[tuple[Path, int]] = deque([(repo_root, 0)])
+    visited = 0
+    while queue and visited < max_dirs:
+        folder, depth = queue.popleft()
+        visited += 1
+        try:
+            with os.scandir(folder) as listing:
+                for entry in listing:
+                    try:
+                        if entry.is_file(follow_symlinks=False) and _is_compose_file(
+                            Path(entry.name)
+                        ):
+                            return True
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+        if folder != active_root:
+            pyproject = folder / "pyproject.toml"
+            if pyproject.is_file() and not pyproject.is_symlink():
+                doc = _pyproject_document(pyproject)
+                if _pyproject_admits_native_python(doc) is not False:
+                    return True
+            elif any(
+                not marker.is_symlink()
+                for marker in _python_markers(folder)
+                if marker.name != "pyproject.toml"
+            ):
+                return True
+
+        if depth < max_depth:
+            for child in sorted(_unignored_folders(folder)):
+                queue.append((child, depth + 1))
+
+    return False
 
 
 def _uv_environment_filter(
@@ -621,6 +716,7 @@ def _python_language_version(
     *,
     interpreter_selector: bool = False,
     override: str | None = None,
+    source_root: Path | None = None,
 ) -> str:
     """Choose an image version or a native interpreter constraint.
 
@@ -701,7 +797,12 @@ def _python_language_version(
         if re.fullmatch(r"3\.\d+(?:\.\d+)?", pin):
             source_pin = f"; source .python-version: {pin}"
     reason: FailureReason | None = None
-    if _pyproject_admits_native_python(document) is False:
+    if (
+        _pyproject_admits_native_python(document) is False
+        and not _source_has_python_escape_hatch(
+            source_root if source_root is not None else root, root
+        )
+    ):
         evidence: tuple[DiagnosticLocation, ...] = ()
         pyproject_path = root / "pyproject.toml"
         if pyproject_path.is_file() and (requires or environments):

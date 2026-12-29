@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import pwd
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -20,10 +22,16 @@ from fi.alk.harness.authoring_runtime_validation import (
 from fi.alk.harness.bundle_author_v2 import BundleAuthorError, _plan_python
 from fi.alk.harness.bundle_v2 import SourceProcess
 from fi.alk.harness.diagnostics import RepairOwner, diagnostic_policy
-from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+from fi.alk.harness.failure_reasons import (
+    FailureReason,
+    ReasonCode,
+    classify_python_version,
+)
 from fi.alk.harness.generated_runtime import (
     _NATIVE_PYTHONS,
     GeneratedRuntimeError,
+    _minor_in_specifier,
+    _pyproject_admits_native_python,
     _python_language_version,
 )
 from fi.alk.harness.input_requests import InputPolicy, InputType
@@ -325,8 +333,9 @@ def test_plan_python_refuses_dot_python_version_315_with_requires_python_315(
     assert exc_info.value.reason.owner is RepairOwner.SOURCE
 
 
-def test_build_process_tree_sets_uv_python_downloads_never_by_default(
+def test_build_process_tree_uv_python_downloads_hosted_only_and_respects_overrides(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / "source" / "svc").mkdir(parents=True)
     seen_envs: list[dict[str, str]] = []
@@ -335,24 +344,101 @@ def test_build_process_tree_sets_uv_python_downloads_never_by_default(
         seen_envs.append(dict(env))
         return subprocess.CompletedProcess(step, 0, stdout="", stderr="")
 
+    for key in (
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+        "ALK_HOSTED_TEMPLATE_NAME",
+        "UV_PYTHON_DOWNLOADS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Local run with no override leaves UV_PYTHON_DOWNLOADS unset so local uv can download Python.
     pr.build_process_tree(
         _source_process(build_commands=[["uv", "sync"]]),
         source_root=tmp_path / "source",
-        build_root=tmp_path / "build-default",
+        build_root=tmp_path / "build-local",
+        run=fake_run,
+    )
+    assert "UV_PYTHON_DOWNLOADS" not in seen_envs[-1]
+
+    # Local run honors an explicit host UV_PYTHON_DOWNLOADS value.
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "automatic")
+    pr.build_process_tree(
+        _source_process(build_commands=[["uv", "sync"]]),
+        source_root=tmp_path / "source",
+        build_root=tmp_path / "build-local-env",
+        run=fake_run,
+    )
+    assert seen_envs[-1]["UV_PYTHON_DOWNLOADS"] == "automatic"
+    monkeypatch.delenv("UV_PYTHON_DOWNLOADS", raising=False)
+
+    # Hosted sandbox via ALK_HOSTED_EXECUTION=1 defaults to UV_PYTHON_DOWNLOADS=never.
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    pr.build_process_tree(
+        _source_process(build_commands=[["uv", "sync"]]),
+        source_root=tmp_path / "source",
+        build_root=tmp_path / "build-hosted-flag",
         run=fake_run,
     )
     assert seen_envs[-1]["UV_PYTHON_DOWNLOADS"] == "never"
 
+    # Hosted sandbox still honors an explicit host UV_PYTHON_DOWNLOADS value.
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "automatic")
     pr.build_process_tree(
-        _source_process(
-            build_commands=[["uv", "sync"]],
-            build_environment={"UV_PYTHON_DOWNLOADS": "automatic"},
-        ),
+        _source_process(build_commands=[["uv", "sync"]]),
         source_root=tmp_path / "source",
-        build_root=tmp_path / "build-override",
+        build_root=tmp_path / "build-hosted-host-override",
         run=fake_run,
     )
     assert seen_envs[-1]["UV_PYTHON_DOWNLOADS"] == "automatic"
+
+    # Process build_environment takes precedence over both ambient env and hosted default.
+    pr.build_process_tree(
+        _source_process(
+            build_commands=[["uv", "sync"]],
+            build_environment={"UV_PYTHON_DOWNLOADS": "manual"},
+        ),
+        source_root=tmp_path / "source",
+        build_root=tmp_path / "build-hosted-proc-override",
+        run=fake_run,
+    )
+    assert seen_envs[-1]["UV_PYTHON_DOWNLOADS"] == "manual"
+    monkeypatch.delenv("UV_PYTHON_DOWNLOADS", raising=False)
+    monkeypatch.delenv("ALK_HOSTED_EXECUTION", raising=False)
+
+    # Hosted image marker (ALK_HOSTED_TEMPLATE_NAME) also defaults to never, unless ALK_HOSTED_EXECUTION=0.
+    monkeypatch.setenv("ALK_HOSTED_TEMPLATE_NAME", "alk-hosted")
+    pr.build_process_tree(
+        _source_process(build_commands=[["uv", "sync"]]),
+        source_root=tmp_path / "source",
+        build_root=tmp_path / "build-hosted-template",
+        run=fake_run,
+    )
+    assert seen_envs[-1]["UV_PYTHON_DOWNLOADS"] == "never"
+
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "0")
+    pr.build_process_tree(
+        _source_process(build_commands=[["uv", "sync"]]),
+        source_root=tmp_path / "source",
+        build_root=tmp_path / "build-local-parity-override",
+        run=fake_run,
+    )
+    assert "UV_PYTHON_DOWNLOADS" not in seen_envs[-1]
+    monkeypatch.delenv("ALK_HOSTED_EXECUTION", raising=False)
+    monkeypatch.delenv("ALK_HOSTED_TEMPLATE_NAME", raising=False)
+
+    # require_declared_user=True (per-user hosted isolation) defaults to never.
+    current_pw = pwd.getpwuid(os.getuid())
+    pr.build_process_tree(
+        _source_process(build_commands=[["uv", "sync"]]),
+        source_root=tmp_path / "source",
+        build_root=tmp_path / "build-hosted-per-user",
+        run=fake_run,
+        user_resolver=lambda _name: current_pw,
+        require_declared_user=True,
+        chown=lambda *_args, **_kwargs: None,
+    )
+    assert seen_envs[-1]["UV_PYTHON_DOWNLOADS"] == "never"
 
 
 def test_blocked_python_build_standalone_download_classifies_as_unsupported_without_retries(
@@ -663,3 +749,383 @@ def test_python_version_unsupported_stops_validate_and_repair_immediately_or_ask
     assert [d.action for d in controller.history.decisions] == [RepairAction.REJECT]
     assert exc_info.value.reason is not None
     assert exc_info.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+
+def test_ordinary_pip_ignored_versions_failure_stays_repairable_and_preserves_ask(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (source / "requirements.txt").write_text("numlike==0.58.1\n", encoding="utf-8")
+
+    pip_stderr = (
+        "ERROR: Ignored the following versions that require a different python version: "
+        "0.52.0 Requires-Python >=3.6,<3.9; 0.55.2 Requires-Python >=3.7,<3.11; "
+        "0.58.1 Requires-Python >=3.8,<3.12\n"
+        "ERROR: Could not find a version that satisfies the requirement numlike==0.58.1\n"
+        "ERROR: No matching distribution found for numlike==0.58.1\n"
+    )
+
+    with pytest.raises(pr.ProcessRuntimeError) as build_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[[".venv/bin/python", "-m", "pip", "install", "-r", "requirements.txt"]],
+            ),
+            source_root=source,
+            build_root=tmp_path / "build",
+            run=lambda step, *, cwd, env, **k: subprocess.CompletedProcess(
+                step, 1, stdout="", stderr=pip_stderr
+            ),
+        )
+
+    assert build_exc.value.code == "build_failed"
+    val_exc = RuntimeValidationError(
+        "runtime",
+        f"ProcessRuntimeError: {build_exc.value}",
+        reason=build_exc.value.reason,
+    )
+    diag = _fallback_diagnostic(val_exc, authoring=authoring)
+    assert diag.code == "generated_runtime_plan_invalid"
+    assert diag.owner is RepairOwner.AUTHORING
+
+    # With input requests enabled, RepairController still preserves ASK as before.
+    ask_decision = RepairController(
+        input_policy=InputPolicy.from_job(_job(input_requests_enabled=True))
+    ).decide(
+        CandidateObservation(
+            candidate_hash="sha256:pip-fail",
+            phase=RepairPhase.RUNTIME,
+            diagnostics=(diag,),
+        ),
+        error=val_exc,
+        source=source,
+    )
+    assert ask_decision.action is RepairAction.ASK
+
+    # Without input requests, validate_and_repair patches the plan instead of rejecting at 0 repairs.
+    repaired = False
+    validate_calls = 0
+    repair_calls = 0
+
+    async def _validate(*_args: Any) -> Any:
+        nonlocal validate_calls
+        validate_calls += 1
+        if not repaired:
+            raise val_exc
+        return 1
+
+    async def _repair(*_args: Any) -> int:
+        nonlocal repaired, repair_calls
+        repair_calls += 1
+        repaired = True
+        (authoring / "contract.json").write_text(
+            '{"runtime":{"version":"3.11"}}\n', encoding="utf-8"
+        )
+        return 0
+
+    controller = RepairController()
+    asyncio.run(
+        validate_and_repair(
+            _job(input_requests_enabled=False),
+            source,
+            authoring,
+            validate=_validate,
+            repair=_repair,
+            controller=controller,
+        )
+    )
+    assert validate_calls == 2
+    assert repair_calls == 1
+    assert [d.action for d in controller.history.decisions] == [
+        RepairAction.PATCH_ENVIRONMENT,
+        RepairAction.CERTIFY,
+    ]
+
+
+def test_monorepo_with_other_compatible_package_stays_repairable(
+    tmp_path: Path,
+) -> None:
+    # Plan-time: legacy/ pins ==3.10.* + .python-version 3.10, while agent/ admits >=3.12.
+    source = tmp_path / "monorepo"
+    (source / "legacy").mkdir(parents=True)
+    (source / "agent").mkdir(parents=True)
+    (source / "legacy" / "agent.py").write_text("print('old')\n", encoding="utf-8")
+    (source / "legacy" / "pyproject.toml").write_text(
+        '[project]\nname = "legacy"\nversion = "0.1.0"\nrequires-python = "==3.10.*"\n',
+        encoding="utf-8",
+    )
+    (source / "legacy" / ".python-version").write_text("3.10\n", encoding="utf-8")
+    (source / "agent" / "agent.py").write_text("print('new')\n", encoding="utf-8")
+    (source / "agent" / "pyproject.toml").write_text(
+        '[project]\nname = "agent"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        BundleAuthorError, match="generated_runtime_python_version_unsupported"
+    ) as plan_exc:
+        _plan_python(
+            source,
+            name="agent",
+            root=source / "legacy",
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert plan_exc.value.reason is None
+    plan_val = RuntimeValidationError(
+        "runtime", f"BundleAuthorError: {plan_exc.value}", reason=plan_exc.value.reason
+    )
+    assert _fallback_diagnostic(plan_val).code == "generated_runtime_plan_invalid"
+    assert _classify_validation_reason(plan_val, source=source) is None
+
+    # Build-time: root pins ==3.10.*, agent/ admits >=3.12 (or requirements.txt).
+    root_mono = tmp_path / "root_mono"
+    (root_mono / "agent").mkdir(parents=True)
+    (root_mono / "pyproject.toml").write_text(
+        '[project]\nname = "root"\nversion = "0.1.0"\nrequires-python = "==3.10.*"\n',
+        encoding="utf-8",
+    )
+    (root_mono / "agent" / "requirements.txt").write_text("httpx\n", encoding="utf-8")
+
+    with pytest.raises(pr.ProcessRuntimeError) as build_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["uv", "sync", "--python", "python3.10"]],
+            ),
+            source_root=root_mono,
+            build_root=tmp_path / "build-mono",
+            run=lambda step, *, cwd, env, **k: subprocess.CompletedProcess(
+                step,
+                2,
+                stdout="",
+                stderr="error: No interpreter found for Python 3.10 in managed installations or search path\n",
+            ),
+        )
+    assert build_exc.value.code == "runtime_unsupported"
+    assert build_exc.value.reason is None
+
+    # Negative controls: another unshipped-only package or an ignored dir (.venv / node_modules)
+    # must NOT keep a genuinely unsupported repository repairable.
+    unshipped_only = tmp_path / "all_unshipped"
+    (unshipped_only / "legacy").mkdir(parents=True)
+    (unshipped_only / "old").mkdir(parents=True)
+    (unshipped_only / ".venv").mkdir(parents=True)
+    (unshipped_only / "node_modules" / "pkg").mkdir(parents=True)
+    (unshipped_only / "legacy" / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (unshipped_only / "legacy" / "pyproject.toml").write_text(
+        '[project]\nname = "legacy"\nversion = "0.1.0"\nrequires-python = "==3.10.*"\n',
+        encoding="utf-8",
+    )
+    (unshipped_only / "legacy" / ".python-version").write_text("3.10\n", encoding="utf-8")
+    (unshipped_only / "old" / "pyproject.toml").write_text(
+        '[project]\nname = "old"\nversion = "0.1.0"\nrequires-python = "==3.9.*"\n',
+        encoding="utf-8",
+    )
+    (unshipped_only / ".venv" / "pyproject.toml").write_text(
+        '[project]\nname = "venv-pkg"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    (unshipped_only / "node_modules" / "pkg" / "pyproject.toml").write_text(
+        '[project]\nname = "nm-pkg"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError) as refuse_exc:
+        _plan_python(
+            unshipped_only,
+            name="agent",
+            root=unshipped_only / "legacy",
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert refuse_exc.value.reason is not None
+    assert refuse_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+
+@pytest.mark.parametrize(
+    "compose_relpath",
+    ["docker-compose.yml", "deploy/compose.yaml"],
+    ids=["root_compose", "nested_deploy_compose"],
+)
+def test_compose_repo_with_unshipped_python_stays_repairable(
+    tmp_path: Path, compose_relpath: str
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.10.*"\n',
+        encoding="utf-8",
+    )
+    (source / ".python-version").write_text("3.10\n", encoding="utf-8")
+    (source / "Dockerfile").write_text("FROM python:3.10-slim\n", encoding="utf-8")
+    compose_path = source / compose_relpath
+    compose_path.parent.mkdir(parents=True, exist_ok=True)
+    compose_path.write_text(
+        "services:\n  agent:\n    build: .\n    ports: ['8000:8000']\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(BundleAuthorError) as plan_exc:
+        _plan_python(
+            source,
+            name="agent",
+            root=source,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert plan_exc.value.reason is None
+
+    with pytest.raises(pr.ProcessRuntimeError) as build_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["uv", "sync", "--python", "python3.10"]],
+            ),
+            source_root=source,
+            build_root=tmp_path / "build",
+            run=lambda step, *, cwd, env, **k: subprocess.CompletedProcess(
+                step,
+                2,
+                stdout="",
+                stderr="error: No interpreter found for Python 3.10 in managed installations or search path\n",
+            ),
+        )
+    assert build_exc.value.code == "runtime_unsupported"
+    assert build_exc.value.reason is None
+
+
+def test_dockerfile_only_or_example_compose_does_not_bypass_unshipped_refusal(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.10.*"\n',
+        encoding="utf-8",
+    )
+    (source / ".python-version").write_text("3.10\n", encoding="utf-8")
+    (source / "Dockerfile").write_text("FROM python:3.10-slim\n", encoding="utf-8")
+    (source / "docker-compose.example.yml").write_text("services: {}\n", encoding="utf-8")
+
+    with pytest.raises(BundleAuthorError) as plan_exc:
+        _plan_python(
+            source,
+            name="agent",
+            root=source,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert plan_exc.value.reason is not None
+    assert plan_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+
+def test_exact_patch_pin_in_requires_python_admits_shipped_minor_and_rejects_unshipped(
+    tmp_path: Path,
+) -> None:
+    from packaging.specifiers import SpecifierSet
+
+    for shipped_spec, expected_minor in (
+        ("==3.12.3", "3.12"),
+        ("==3.11.9", "3.11"),
+        ("==3.13.1", "3.13"),
+        ("==3.14.0", "3.14"),
+        ("===3.12.3", "3.12"),
+        (">=3.11,==3.12.3", "3.12"),
+        (">=3.12.1,<3.12.9", "3.12"),
+    ):
+        assert _minor_in_specifier(expected_minor, SpecifierSet(shipped_spec)) is True
+        assert (
+            _pyproject_admits_native_python(
+                {"project": {"requires-python": shipped_spec}}
+            )
+            is True
+        )
+        assert classify_python_version(shipped_spec) is None
+
+    for unshipped_spec in (
+        "==3.10.12",
+        "==3.15.1",
+        "===3.10.12",
+        ">=3.13,==3.12.3",
+        "==3.12.3,!=3.12.3",
+        ">3.12.3,<3.12.4",
+    ):
+        assert (
+            _pyproject_admits_native_python(
+                {"project": {"requires-python": unshipped_spec}}
+            )
+            is False
+        )
+        unshipped_reason = classify_python_version(unshipped_spec)
+        assert unshipped_reason is not None
+        assert unshipped_reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+    # ==3.12.3 with stale .python-version 3.10 or unrelated build error stays repairable.
+    shipped_dir = tmp_path / "shipped_patch"
+    shipped_dir.mkdir()
+    (shipped_dir / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (shipped_dir / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.12.3"\n',
+        encoding="utf-8",
+    )
+    (shipped_dir / ".python-version").write_text("3.10\n", encoding="utf-8")
+
+    with pytest.raises(BundleAuthorError) as stale_exc:
+        _plan_python(
+            shipped_dir,
+            name="agent",
+            root=shipped_dir,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert stale_exc.value.reason is None
+
+    with pytest.raises(pr.ProcessRuntimeError) as extra_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["uv", "sync", "--python", "python3.12", "--extra", "legacyonly"]],
+            ),
+            source_root=shipped_dir,
+            build_root=tmp_path / "build-extra",
+            run=lambda step, *, cwd, env, **k: subprocess.CompletedProcess(
+                step,
+                1,
+                stdout="",
+                stderr="error: Failed to build `psycopg2==2.9.9`\n  pg_config executable not found.\n",
+            ),
+        )
+    assert extra_exc.value.reason is None
+
+    # ==3.10.12 with .python-version 3.10 still refuses immediately as source-owned.
+    unshipped_dir = tmp_path / "unshipped_patch"
+    unshipped_dir.mkdir()
+    (unshipped_dir / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (unshipped_dir / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.10.12"\n',
+        encoding="utf-8",
+    )
+    (unshipped_dir / ".python-version").write_text("3.10\n", encoding="utf-8")
+
+    with pytest.raises(BundleAuthorError) as unshipped_exc:
+        _plan_python(
+            unshipped_dir,
+            name="agent",
+            root=unshipped_dir,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert unshipped_exc.value.reason is not None
+    assert unshipped_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
