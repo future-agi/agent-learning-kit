@@ -325,7 +325,13 @@ def _compile_needles(
             continue
         checked_answers += 1
         lowered = cleaned.casefold()
-        normalized_value = normalise(cleaned)
+        normalized_raw = normalise(cleaned)
+        # Punctuation/LaTeX delimiters can shrink a >=12-char math expression like
+        # "\( (1, 2) \)" down to a 3-char normalized token ("1 2"). Never run
+        # substring matching on normalized values shorter than min_answer_length.
+        normalized_value = (
+            normalized_raw if len(normalized_raw) >= min_answer_length else ""
+        )
         hex_lower = (
             cleaned.encode("utf-8").hex()
             if len(cleaned) >= _MIN_HEX_NEEDLE_LEN

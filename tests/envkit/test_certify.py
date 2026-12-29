@@ -3351,3 +3351,63 @@ def test_certified_releases_include_platform_register_contract_files(
                     )
 
 
+def test_public_upstream_allows_coincidental_math_overlap_in_train_while_blocking_keys_and_withheld(
+    tmp_path: Path,
+) -> None:
+    """PUBLIC_UPSTREAM skips unrelated cross-split train answer collisions while keeping WITHHELD and key checks strict."""
+    overlap_tasks = _DEFAULT_TASKS_SOURCE.format(train=1, test=1).replace(
+        'prompt=f"Please send parcel {target} to {address}.",',
+        'prompt=("Find All natural numbers for parcel " + target + " to " + address if split == "train" else f"Send parcel {target} to {address}."),',
+    ).replace(
+        '"secret_marker": f"HELD-SECRET-{split.upper()}-{index:04d}",',
+        '"secret_marker": ("All natural numbers" if split == "test" else "TRAIN-MARKER-0001"),',
+    )
+
+    # 1. WITHHELD package with the same overlap MUST fail C5.
+    withheld_pkg = _build_python_wheel_package(
+        tmp_path / "withheld_pkg",
+        name="@acme/withheld-overlap",
+        tasks_source=overlap_tasks,
+        train=1,
+        test=1,
+        answer_exposure="withheld",
+    )
+    res_withheld = certify_package(withheld_pkg, output_dir=tmp_path / "out_withheld")
+    assert res_withheld.exit_code == EXIT_REJECTED
+    c5_withheld = next(c for c in res_withheld.checks if c.id is CheckId.C5)
+    assert c5_withheld.status is CheckStatus.FAILED
+    assert c5_withheld.code == "withheld_leak"
+
+    # 2. PUBLIC_UPSTREAM package with the same coincidental train phrase passes 8/8.
+    public_pkg = _build_python_wheel_package(
+        tmp_path / "public_pkg",
+        name="@acme/public-overlap",
+        tasks_source=overlap_tasks,
+        train=1,
+        test=1,
+        answer_exposure="public_upstream",
+    )
+    res_public = certify_package(public_pkg, output_dir=tmp_path / "out_public")
+    assert res_public.exit_code == EXIT_CERTIFIED, res_public
+
+    # 3. PUBLIC_UPSTREAM MUST STILL reject a held-out task key leaked into train.
+    key_leak_tasks = overlap_tasks.replace(
+        '"Find All natural numbers for parcel "',
+        '"Compare with test-000 for parcel "',
+    )
+    key_leak_pkg = _build_python_wheel_package(
+        tmp_path / "public_key_leak",
+        name="@acme/public-key-leak",
+        tasks_source=key_leak_tasks,
+        train=1,
+        test=1,
+        answer_exposure="public_upstream",
+    )
+    res_key_leak = certify_package(key_leak_pkg, output_dir=tmp_path / "out_key_leak")
+    assert res_key_leak.exit_code == EXIT_REJECTED
+    c5_key = next(c for c in res_key_leak.checks if c.id is CheckId.C5)
+    assert c5_key.status is CheckStatus.FAILED
+    assert c5_key.code == "withheld_leak"
+
+
+

@@ -135,6 +135,7 @@ from .licenses import (
 )
 from .manifest import (
     MANIFEST_FILENAME,
+    AnswerExposure,
     EnvPackageManifest,
     ManifestError,
     PackageKind,
@@ -2187,6 +2188,17 @@ def _run_python_wheel_c5(
         )
 
     # 2. Check cross-split leakage: held-out keys/answers in train prompts and train data.
+    # For public_upstream benchmarks (e.g. olympiad math datasets with 1,000+ test answers),
+    # coincidental mathematical terms like "Even integers" or "\(\frac{1+\sqrt{5}}{2}\)"
+    # legitimately appear inside unrelated train problem statements. Always enforce held-out
+    # task keys, withheld file absence, environment/tool answer absence, per-task private
+    # isolation, and withheld grader code literals/shingles; scope only unrelated cross-split
+    # answer substring matching on train surfaces to WITHHELD packages.
+    cross_split_held_out_answers = (
+        ()
+        if staged.manifest.answer_exposure is AnswerExposure.PUBLIC_UPSTREAM
+        else held_out_long_private
+    )
     train_texts: dict[str, str] = {}
     for task in all_tasks:
         if task.split != TRAIN:
@@ -2195,11 +2207,11 @@ def _run_python_wheel_c5(
         train_texts[f"train[{task.id}].data"] = json.dumps(
             dict(task.data), sort_keys=True, ensure_ascii=False
         )
-    if train_texts and (held_out_keys or held_out_long_private):
+    if train_texts and (held_out_keys or cross_split_held_out_answers):
         cross_scan = scan_texts_for_leaks(
             train_texts,
             held_out_keys=held_out_keys,
-            held_out_answers=held_out_long_private,
+            held_out_answers=cross_split_held_out_answers,
             min_answer_length=MIN_LEAK_ANSWER_LENGTH,
         )
         if cross_scan.hits:
@@ -2276,7 +2288,9 @@ def _run_python_wheel_c5(
                 obs_needles = list(private_needles_for_data)
             else:
                 obs_needles = list(
-                    dict.fromkeys([*private_needles_for_data, *held_out_long_private])
+                    dict.fromkeys(
+                        [*private_needles_for_data, *cross_split_held_out_answers]
+                    )
                 )
             obs_scan = scan_texts_for_leaks(
                 outcome.first_observation_texts,
@@ -2849,6 +2863,7 @@ def _check_withheld_absent(
     public_suite_dir: Path | None,
     held_out_keys: Sequence[str],
     held_out_answers: Sequence[str],
+    public_suite_held_out_answers: Sequence[str] | None = None,
 ) -> CheckResult:
     """Check C4: no withheld file path or held-out key/answer in env archive or public suite."""
     withheld_paths = {decision.path for decision in staged.selection.withheld_files}
@@ -2893,10 +2908,15 @@ def _check_withheld_absent(
                     "withheld_file_present",
                     f"Withheld file {rel!r} present in public suite",
                 )
+        pub_answers = (
+            held_out_answers
+            if public_suite_held_out_answers is None
+            else public_suite_held_out_answers
+        )
         pub_scan = scan_directory_for_leaks(
             public_suite_dir,
             held_out_keys=held_out_keys,
-            held_out_answers=held_out_answers,
+            held_out_answers=pub_answers,
             min_answer_length=MIN_LEAK_ANSWER_LENGTH,
         )
         if pub_scan.hits:
@@ -3348,6 +3368,11 @@ def _certify_python_wheel(
         per_task_tools = {
             item.task.id: item.active_tools for item in outcomes if item.active_tools
         }
+        cross_split_answers: Sequence[str] = (
+            ()
+            if manifest.answer_exposure is AnswerExposure.PUBLIC_UPSTREAM
+            else held_out_answers
+        )
         try:
             preview = build_python_wheel_preview(
                 [strip_task_private(item) for item in all_tasks],
@@ -3357,13 +3382,13 @@ def _certify_python_wheel(
                 category=manifest.domain.value,
                 answer_exposure=manifest.answer_exposure,
                 extra_held_out_keys=held_out_keys,
-                extra_held_out_answers=held_out_answers,
+                extra_held_out_answers=cross_split_answers,
                 min_answer_length=MIN_LEAK_ANSWER_LENGTH,
             )
             preview = validate_preview(
                 preview,
                 held_out_keys=held_out_keys,
-                held_out_answers=held_out_answers,
+                held_out_answers=cross_split_answers,
                 min_answer_length=MIN_LEAK_ANSWER_LENGTH,
             )
             c8 = CheckResult(
@@ -3403,6 +3428,7 @@ def _certify_python_wheel(
             public_suite_dir=sealed_first.public_suite_dir,
             held_out_keys=held_out_keys,
             held_out_answers=held_out_answers,
+            public_suite_held_out_answers=cross_split_answers,
         )
 
         # Second independent pass: re-materialize tasks from a fresh verifier child and

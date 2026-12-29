@@ -57,6 +57,113 @@ MAX_FILES: Final[int] = 20_000
 MAX_REDIRECTS: Final[int] = 5
 DEFAULT_TIMEOUT_SECONDS: Final[float] = 30.0
 MIRROR_ENV_VAR: Final[str] = "ENV_HUB_REGISTRY_MIRROR"
+_PARQUET_RANGE_THRESHOLD_BYTES: Final[int] = 16 * 1024 * 1024
+_PARQUET_RANGE_TAIL_BYTES: Final[int] = 256 * 1024
+_PARQUET_RANGE_CHUNK_BYTES: Final[int] = 4 * 1024 * 1024
+_CONTENT_RANGE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^bytes\s+(\d+)-(\d+)/(\d+|\*)\Z", re.IGNORECASE
+)
+
+
+class _RangeNotSupportedError(Exception):
+    """Raised when an upstream server does not serve HTTP 206 Partial Content."""
+
+
+class _HttpRangeFile(io.RawIOBase):
+    """Seekable, read-only file backed by SSRF-validated HTTP Range requests."""
+
+    def __init__(
+        self,
+        *,
+        size: int,
+        fetch_range: Callable[[int, int], bytes],
+        tail_prefetch: int = _PARQUET_RANGE_TAIL_BYTES,
+        chunk_size: int = _PARQUET_RANGE_CHUNK_BYTES,
+    ) -> None:
+        self._size = size
+        self._pos = 0
+        self._fetch_range = fetch_range
+        self._tail_prefetch = max(65536, tail_prefetch)
+        self._chunk_size = max(65536, chunk_size)
+        self._tail_start: int | None = None
+        self._tail_bytes: bytes = b""
+        self._buf_start: int = 0
+        self._buf_bytes: bytes = b""
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            target = offset
+        elif whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            target = self._size + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        if target < 0:
+            raise ValueError("Cannot seek before start of stream")
+        self._pos = min(target, self._size)
+        return self._pos
+
+    def _read_exact_slice(self, start: int, length: int) -> bytes:
+        end_excl = min(start + length, self._size)
+        if start >= end_excl:
+            return b""
+        # Serve from cached tail if fully contained (Parquet footer / metadata reads).
+        if (
+            self._tail_start is not None
+            and start >= self._tail_start
+            and end_excl <= self._size
+        ):
+            rel = start - self._tail_start
+            return self._tail_bytes[rel : rel + (end_excl - start)]
+        # Serve from sliding forward read-ahead buffer if fully contained.
+        if (
+            self._buf_bytes
+            and start >= self._buf_start
+            and end_excl <= self._buf_start + len(self._buf_bytes)
+        ):
+            rel = start - self._buf_start
+            return self._buf_bytes[rel : rel + (end_excl - start)]
+        # Prefetch tail window on first seek near EOF (Parquet magic + footer).
+        tail_window_start = max(0, self._size - self._tail_prefetch)
+        if self._tail_start is None and start >= tail_window_start:
+            self._tail_bytes = self._fetch_range(tail_window_start, self._size - 1)
+            self._tail_start = tail_window_start
+            rel = start - self._tail_start
+            return self._tail_bytes[rel : rel + (end_excl - start)]
+        # For large direct reads (e.g. a whole Parquet column chunk or large footer),
+        # fetch the exact requested span without inflating the transfer budget.
+        need = end_excl - start
+        if need >= self._chunk_size:
+            return self._fetch_range(start, end_excl - 1)
+        # Otherwise populate the bounded forward read-ahead chunk cache.
+        fetch_end = min(self._size - 1, start + self._chunk_size - 1)
+        data = self._fetch_range(start, fetch_end)
+        self._buf_start = start
+        self._buf_bytes = data
+        return data[:need]
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        if self._pos >= self._size:
+            return 0
+        view = memoryview(b).cast("B")
+        want = min(len(view), self._size - self._pos)
+        if want <= 0:
+            return 0
+        data = self._read_exact_slice(self._pos, want)
+        got = len(data)
+        view[:got] = data
+        self._pos += got
+        return got
 
 _HF_EXACT_HOSTS: Final[frozenset[str]] = frozenset(
     {
@@ -919,6 +1026,27 @@ class HttpFetcher:
         results.sort(key=lambda pair: pair[0])
         return tuple(results)
 
+    def _resolve_file_url(self, ref: UpstreamRef, path: str) -> tuple[str, str]:
+        """Validate ``path`` and build the pinned HTTPS file URL for ``ref``."""
+        clean_path = validate_safe_relpath(path)
+        if not ref.subpath:
+            upstream_path = clean_path
+        elif clean_path == ref.subpath or (
+            clean_path == PurePosixPath(ref.subpath).name
+            and "." in PurePosixPath(ref.subpath).name
+        ):
+            upstream_path = ref.subpath
+        else:
+            upstream_path = f"{ref.subpath}/{clean_path}"
+        quoted_path = _quote_posix_path(upstream_path)
+        if ref.source_kind is SourceKind.HF_DATASET:
+            url = f"https://huggingface.co/datasets/{ref.repo}/resolve/{ref.revision}/{quoted_path}"
+        elif ref.source_kind is SourceKind.HF_SPACE:
+            url = f"https://huggingface.co/spaces/{ref.repo}/resolve/{ref.revision}/{quoted_path}"
+        else:
+            url = f"https://raw.githubusercontent.com/{ref.repo}/{ref.revision}/{quoted_path}"
+        return clean_path, url
+
     def read_bytes(
         self,
         ref: UpstreamRef,
@@ -929,21 +1057,7 @@ class HttpFetcher:
         allow_shard_cap: bool = False,
     ) -> bytes:
         """Download one file from a pinned ``UpstreamRef`` with size and SHA-256 verification."""
-        clean_path = validate_safe_relpath(path)
-        if not ref.subpath:
-            upstream_path = clean_path
-        elif clean_path == ref.subpath or clean_path == PurePosixPath(ref.subpath).name and "." in PurePosixPath(ref.subpath).name:
-            upstream_path = ref.subpath
-        else:
-            upstream_path = f"{ref.subpath}/{clean_path}"
-        quoted_path = _quote_posix_path(upstream_path)
-
-        if ref.source_kind is SourceKind.HF_DATASET:
-            url = f"https://huggingface.co/datasets/{ref.repo}/resolve/{ref.revision}/{quoted_path}"
-        elif ref.source_kind is SourceKind.HF_SPACE:
-            url = f"https://huggingface.co/spaces/{ref.repo}/resolve/{ref.revision}/{quoted_path}"
-        else:
-            url = f"https://raw.githubusercontent.com/{ref.repo}/{ref.revision}/{quoted_path}"
+        clean_path, url = self._resolve_file_url(ref, path)
 
         data, _headers = self._get_bytes_with_headers(
             url,
@@ -979,20 +1093,7 @@ class HttpFetcher:
         remaining: int | None,
     ) -> Iterator[Mapping[str, Any]]:
         """Stream JSONL rows over SSRF-validated HTTP, stopping immediately at ``remaining``."""
-        clean_path = validate_safe_relpath(rel_path)
-        if not ref.subpath:
-            upstream_path = clean_path
-        elif clean_path == ref.subpath or clean_path == PurePosixPath(ref.subpath).name and "." in PurePosixPath(ref.subpath).name:
-            upstream_path = ref.subpath
-        else:
-            upstream_path = f"{ref.subpath}/{clean_path}"
-        quoted_path = _quote_posix_path(upstream_path)
-        if ref.source_kind is SourceKind.HF_DATASET:
-            url = f"https://huggingface.co/datasets/{ref.repo}/resolve/{ref.revision}/{quoted_path}"
-        elif ref.source_kind is SourceKind.HF_SPACE:
-            url = f"https://huggingface.co/spaces/{ref.repo}/resolve/{ref.revision}/{quoted_path}"
-        else:
-            url = f"https://raw.githubusercontent.com/{ref.repo}/{ref.revision}/{quoted_path}"
+        _clean_path, url = self._resolve_file_url(ref, rel_path)
 
         current_url, initial_host = validate_fetch_url(
             url,
@@ -1163,6 +1264,245 @@ class HttpFetcher:
                     exit_code=2,
                 ) from None
 
+    def _fetch_range_bytes(
+        self,
+        url: str,
+        *,
+        source_kind: SourceKind,
+        start: int,
+        end: int,
+        expected_total_size: int | None = None,
+    ) -> bytes:
+        """Fetch an exact byte range ``[start, end]`` over SSRF-validated HTTP 206."""
+        if start < 0 or end < start:
+            raise UpstreamImportError(
+                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                f"Invalid byte range [{start}, {end}].",
+                "Verify the upstream Parquet file metadata.",
+                exit_code=2,
+            )
+        span = end - start + 1
+        if self._total_bytes_read + span > self.max_total_bytes:
+            raise UpstreamImportError(
+                ImportErrorCode.SIZE_LIMIT,
+                f"Cumulative download size would exceed MAX_TOTAL_BYTES ({self.max_total_bytes} bytes).",
+                "Reduce the imported subset using '#subpath' or stay within size caps.",
+                exit_code=2,
+            )
+
+        current_url, initial_host = validate_fetch_url(
+            url,
+            extra_allowed_hosts=self._extra_allowed_hosts,
+            dns_resolver=self._dns_resolver,
+            secrets_to_redact=self._secrets(),
+            environ=self._environ,
+        )
+        active_token = resolve_upstream_token(
+            source_kind,
+            token=self._explicit_token,
+            environ=self._environ,
+            hostname=initial_host,
+        )
+        redirects = 0
+        while True:
+            current_url, current_host = validate_fetch_url(
+                current_url,
+                extra_allowed_hosts=self._extra_allowed_hosts,
+                dns_resolver=self._dns_resolver,
+                secrets_to_redact=self._secrets(active_token),
+                environ=self._environ,
+            )
+            headers: dict[str, str] = {
+                "Accept": "*/*",
+                "Range": f"bytes={start}-{end}",
+            }
+            if active_token and current_host == initial_host:
+                headers["Authorization"] = f"Bearer {active_token}"
+            req_headers = with_alk_user_agent(headers)
+            try:
+                with self._client.stream(
+                    "GET", current_url, headers=req_headers, follow_redirects=False
+                ) as response:
+                    if response.status_code in _REDIRECT_STATUSES:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise UpstreamImportError(
+                                ImportErrorCode.FETCH_DENIED,
+                                self._redact(
+                                    f"Redirect response ({response.status_code}) missing Location header.",
+                                    active_token=active_token,
+                                ),
+                                "Retry later or verify the upstream URL.",
+                                exit_code=2,
+                            )
+                        redirects += 1
+                        if redirects > self.max_redirects:
+                            raise UpstreamImportError(
+                                ImportErrorCode.FETCH_DENIED,
+                                f"Too many redirects (exceeded limit of {self.max_redirects}).",
+                                "Refusing redirect chain exceeding maximum hop count.",
+                                exit_code=2,
+                            )
+                        current_url = urljoin(current_url, location.strip())
+                        continue
+                    if response.status_code in (401, 403):
+                        raise UpstreamImportError(
+                            ImportErrorCode.TOKEN_REQUIRED,
+                            self._redact(
+                                f"Upstream authentication required (HTTP {response.status_code}) for {current_host}.",
+                                active_token=active_token,
+                            ),
+                            "Export HF_TOKEN, GITHUB_TOKEN, or ALK_UPSTREAM_TOKEN and retry.",
+                            exit_code=2,
+                        )
+                    if response.status_code in (404, 410):
+                        raise UpstreamImportError(
+                            ImportErrorCode.UPSTREAM_GONE,
+                            self._redact(
+                                f"Upstream resource not found (HTTP {response.status_code}) on {current_host}.",
+                                active_token=active_token,
+                            ),
+                            "Verify repo and commit SHA.",
+                            exit_code=2,
+                        )
+                    if response.status_code == 200 or response.status_code == 416:
+                        raise _RangeNotSupportedError(
+                            f"Upstream returned HTTP {response.status_code} for Range request"
+                        )
+                    if response.status_code != 206:
+                        raise UpstreamImportError(
+                            ImportErrorCode.FETCH_DENIED,
+                            self._redact(
+                                f"Upstream range fetch failed with HTTP {response.status_code} on {current_host}.",
+                                active_token=active_token,
+                            ),
+                            "Check upstream availability and retry.",
+                            exit_code=2,
+                        )
+                    content_range = response.headers.get("content-range", "").strip()
+                    if content_range:
+                        match = _CONTENT_RANGE_RE.fullmatch(content_range)
+                        if match is None:
+                            raise _RangeNotSupportedError(
+                                f"Unexpected Content-Range header: {content_range!r}"
+                            )
+                        cr_start = int(match.group(1))
+                        cr_end = int(match.group(2))
+                        cr_total = match.group(3)
+                        if cr_start != start or cr_end != end:
+                            raise _RangeNotSupportedError(
+                                f"Server returned range {cr_start}-{cr_end} instead of {start}-{end}"
+                            )
+                        if (
+                            expected_total_size is not None
+                            and cr_total != "*"
+                            and int(cr_total) != expected_total_size
+                        ):
+                            raise UpstreamImportError(
+                                ImportErrorCode.INTEGRITY_MISMATCH,
+                                f"Upstream Parquet size changed ({cr_total} != {expected_total_size}).",
+                                "Refusing inconsistent upstream file size during range streaming.",
+                                exit_code=2,
+                            )
+                    chunks: list[bytes] = []
+                    got = 0
+                    for chunk in response.iter_bytes(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        got += len(chunk)
+                        if got > span:
+                            raise UpstreamImportError(
+                                ImportErrorCode.SIZE_LIMIT,
+                                f"Range response exceeded requested span ({span} bytes).",
+                                "Refusing oversized partial response.",
+                                exit_code=2,
+                            )
+                        if self._total_bytes_read + len(chunk) > self.max_total_bytes:
+                            raise UpstreamImportError(
+                                ImportErrorCode.SIZE_LIMIT,
+                                f"Cumulative download size exceeded MAX_TOTAL_BYTES ({self.max_total_bytes} bytes).",
+                                "Reduce the imported subset using '#subpath' or stay within size caps.",
+                                exit_code=2,
+                            )
+                        self._total_bytes_read += len(chunk)
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                    if len(data) != span:
+                        raise UpstreamImportError(
+                            ImportErrorCode.FETCH_DENIED,
+                            f"Truncated range response ({len(data)} != {span} bytes).",
+                            "Retry upstream import.",
+                            exit_code=2,
+                        )
+                    return data
+            except (UpstreamImportError, _RangeNotSupportedError):
+                raise
+            except (httpx.HTTPError, OSError) as exc:
+                safe_msg = self._redact(
+                    f"Upstream HTTP range request failed: {exc}",
+                    active_token=active_token,
+                )
+                logger.warning("Upstream range fetch error: %s", safe_msg)
+                raise UpstreamImportError(
+                    ImportErrorCode.FETCH_DENIED,
+                    safe_msg,
+                    "Verify network connectivity and upstream host availability.",
+                    exit_code=2,
+                ) from None
+
+    def _stream_parquet_rows(
+        self,
+        ref: UpstreamRef,
+        rel_path: str,
+        *,
+        file_size: int,
+        remaining: int | None,
+    ) -> Iterator[Mapping[str, Any]]:
+        """Stream Parquet rows over HTTP 206 Range requests, reading only needed row groups/pages."""
+        try:
+            import pyarrow.parquet as pq
+        except ImportError as exc:
+            raise UpstreamImportError(
+                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                "pyarrow is required to read Parquet upstream splits.",
+                "Install pyarrow (e.g. 'pip install agent-learning-kit[corpora]') and retry.",
+                exit_code=2,
+            ) from exc
+
+        _clean_path, url = self._resolve_file_url(ref, rel_path)
+        range_file = _HttpRangeFile(
+            size=file_size,
+            fetch_range=lambda start, end: self._fetch_range_bytes(
+                url,
+                source_kind=ref.source_kind,
+                start=start,
+                end=end,
+                expected_total_size=file_size,
+            ),
+        )
+        batch_size = min(remaining, 512) if remaining is not None else 512
+        yielded = 0
+        try:
+            parquet_file = pq.ParquetFile(range_file, pre_buffer=False)
+            for batch in parquet_file.iter_batches(
+                batch_size=batch_size, use_threads=False
+            ):
+                for row in batch.to_pylist():
+                    if isinstance(row, Mapping):
+                        yield row
+                        yielded += 1
+                        if remaining is not None and yielded >= remaining:
+                            return
+        except (UpstreamImportError, _RangeNotSupportedError):
+            raise
+        except Exception as exc:
+            raise UpstreamImportError(
+                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                self._redact(f"Invalid Parquet split file {rel_path!r}: {exc}"),
+                "Verify the upstream Parquet split format.",
+                exit_code=2,
+            ) from None
+
     def _select_split_files(
         self,
         files: Sequence[tuple[str, int]],
@@ -1204,6 +1544,7 @@ class HttpFetcher:
             return
 
         files = self.list_files(ref)
+        file_sizes = dict(files)
         split_files = self._select_split_files(files, split)
         if not split_files:
             raise UpstreamImportError(
@@ -1228,6 +1569,40 @@ class HttpFetcher:
                         return
                 continue
             is_parquet = lower.endswith(".parquet")
+            if is_parquet:
+                file_size = file_sizes.get(rel_path, 0)
+                should_stream_parquet = file_size > 0 and (
+                    file_size > self.max_file_bytes
+                    or self._total_bytes_read + file_size > self.max_total_bytes
+                    or (
+                        limit is not None
+                        and file_size > _PARQUET_RANGE_THRESHOLD_BYTES
+                    )
+                )
+                if should_stream_parquet:
+                    remaining = (limit - yielded) if limit is not None else None
+                    try:
+                        for row in self._stream_parquet_rows(
+                            ref,
+                            rel_path,
+                            file_size=file_size,
+                            remaining=remaining,
+                        ):
+                            yield row
+                            yielded += 1
+                            if limit is not None and yielded >= limit:
+                                return
+                        continue
+                    except _RangeNotSupportedError:
+                        # Server does not support HTTP 206 Range requests; fall back to
+                        # full-file download only if it fits within the cumulative cap.
+                        if self._total_bytes_read + file_size > self.max_total_bytes:
+                            raise UpstreamImportError(
+                                ImportErrorCode.SIZE_LIMIT,
+                                f"Cumulative download size would exceed MAX_TOTAL_BYTES ({self.max_total_bytes} bytes) and upstream does not support HTTP Range streaming.",
+                                "Reduce the imported subset using '#subpath' or stay within size caps.",
+                                exit_code=2,
+                            ) from None
             raw = self.read_bytes(
                 ref,
                 rel_path,

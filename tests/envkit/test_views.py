@@ -1156,3 +1156,24 @@ def test_build_python_wheel_preview_from_extension_tasks_and_blocks_private_leak
     )
     assert double_scan.hits
     assert double_scan.hits[0].kind is LeakKind.HELD_OUT_KEY
+
+
+def test_short_normalized_math_needle_does_not_false_positive() -> None:
+    """LaTeX wrappers >=12 chars whose normalized token is <12 chars must not match unrelated text."""
+    # "\( (1, 2) \)" is 12 chars raw, but normalise() reduces it to "1 2" (3 chars).
+    unrelated = scan_texts_for_leaks(
+        {"train-0000": "Find all pairs of integers 1, 2 on the number line."},
+        held_out_answers=[r"\( (1, 2) \)"],
+        min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+    )
+    assert unrelated.hits == ()
+
+    # Exact plaintext leak of the full raw string is STILL caught.
+    exact = scan_texts_for_leaks(
+        {"train-0000": r"The exact answer is \( (1, 2) \)."},
+        held_out_answers=[r"\( (1, 2) \)"],
+        min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+    )
+    assert len(exact.hits) == 1
+    assert exact.hits[0].kind is LeakKind.HELD_OUT_ANSWER
+
