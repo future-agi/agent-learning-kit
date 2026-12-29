@@ -1222,3 +1222,36 @@ def test_r3_p2_speech_single_speaker_and_crosstalk_and_schema_only_json_and_word
     assert "0.65" not in adv_chk.observed
 
 
+def test_s1_tax_regime_comparative_use_case_does_not_emit_contradictory_claims() -> None:
+    """S1 live fix: 'Intra vs Inter-State GST' in parent use_case must not contradict an intra-state scenario."""
+    sc = {
+        "scenario_key": "zoho-books-intra-state-cgst-and-sgst-tax-split",
+        "name": "Zoho Books Intra-State CGST and SGST Tax Split",
+        "use_case": "Tax-Split Verification & Intra vs Inter-State GST",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "brief": "Extract CGST and SGST split from an intra-state Maharashtra (27) Zoho Books tax invoice.",
+        "instruction": "Extract all invoice fields.",
+    }
+    gt = {
+        "verifier_id": "document_fields.v1",
+        "page_text": "TAX INVOICE\nCurrency: INR\nCGST: 900.00\nSGST: 900.00",
+        "fields": {
+            "invoice_number": "ZB-2026-001",
+            "vendor_gstin": "27AABCU9603R1ZM",
+            "buyer_gstin": "27CCDDE1234F1Z2",
+            "subtotal": "10000.00",
+            "cgst_total": "900.00",
+            "sgst_total": "900.00",
+            "grand_total": "11800.00",
+        },
+    }
+    rep = audit_materialized_scenario(sc, gt)
+    tax_checks = [c for c in rep.checks if c.id == "doc.tax_regime"]
+    assert len(tax_checks) == 1
+    assert tax_checks[0].claim == "tax_regime=intra"
+    assert tax_checks[0].verdict == "PASS"
+    assert rep.blocked is False
+
+
+

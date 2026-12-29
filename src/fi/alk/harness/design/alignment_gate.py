@@ -498,6 +498,25 @@ def extract_brief_claims(scenario_doc: Mapping[str, Any]) -> list[BriefClaim]:
     entity_source = ""
     overlay_set: set[str] = set()
     overlay_source = ""
+    tax_regime_candidates: list[tuple[int, str, list[str], str, str]] = []
+    _tax_source_priority = {
+        "brief": 0,
+        "description": 0,
+        "instruction": 0,
+        "prompt": 0,
+        "name": 1,
+        "scenario_key": 1,
+        "use_case": 2,
+    }
+    _tax_comparative_re = re.compile(
+        r"\b(?:"
+        r"intra(?:[- ]?state)?\s*(?:vs\.?|versus|or|/|&)\s*inter(?:[- ]?state)?"
+        r"|inter(?:[- ]?state)?\s*(?:vs\.?|versus|or|/|&)\s*intra(?:[- ]?state)?"
+        r"|(?:cgst(?:\s*[+/&]\s*sgst)?|sgst)\s*(?:vs\.?|versus|or|/)\s*igst"
+        r"|igst\s*(?:vs\.?|versus|or|/)\s*(?:cgst|sgst)"
+        r")\b",
+        re.IGNORECASE,
+    )
 
     for source, text in blobs:
         low = text.lower()
@@ -534,20 +553,35 @@ def extract_brief_claims(scenario_doc: Mapping[str, Any]) -> list[BriefClaim]:
                     _add("LineItems", {"min": n_items, "max": n_items}, source, m_le.group(0))
 
         # 3. TaxRegime (intra | inter) + state codes
+        # Skip comparative phrasing ("Intra vs Inter-State", "CGST/SGST vs IGST") and
+        # resolve at most ONE regime per scenario using field priority (brief/name > use_case).
         states = [
             next(g for g in m.groups() if g is not None)
             for m in _STATE_CODE_RE.finditer(text)
         ]
-        if re.search(r"\bintra[- ]?state\b", spaced_low) or (
-            re.search(r"\bcgst\b", spaced_low)
-            and re.search(r"\bsgst\b", spaced_low)
-            and not re.search(r"\b(?:no|zero)\s+cgst\b", spaced_low)
-        ):
-            _add("TaxRegime", {"regime": "intra", "states": states}, source, "intra-state")
-        elif re.search(r"\binter[- ]?state\b", spaced_low) or re.search(
-            r"\b(?:consolidated\s+igst|igst\s+only|zero\s+cgst)\b", spaced_low
-        ):
-            _add("TaxRegime", {"regime": "inter", "states": states}, source, "inter-state")
+        if not _tax_comparative_re.search(spaced_low):
+            matches_intra = bool(
+                re.search(r"\bintra[- ]?state\b", spaced_low)
+                or (
+                    re.search(r"\bcgst\b", spaced_low)
+                    and re.search(r"\bsgst\b", spaced_low)
+                    and not re.search(r"\b(?:no|zero)\s+cgst\b", spaced_low)
+                )
+            )
+            matches_inter = bool(
+                re.search(r"\binter[- ]?state\b", spaced_low)
+                or re.search(
+                    r"\b(?:consolidated\s+igst|igst\s+only|zero\s+cgst)\b", spaced_low
+                )
+            )
+            if matches_intra and not matches_inter:
+                tax_regime_candidates.append(
+                    (_tax_source_priority.get(source, 1), "intra", states, source, "intra-state")
+                )
+            elif matches_inter and not matches_intra:
+                tax_regime_candidates.append(
+                    (_tax_source_priority.get(source, 1), "inter", states, source, "inter-state")
+                )
 
         # 4. Stamp(text)
         for pat in (_STAMP_RE, _STAMP_PREFIX_RE):
@@ -683,6 +717,27 @@ def extract_brief_claims(scenario_doc: Mapping[str, Any]) -> list[BriefClaim]:
             r"\b(?:sql|date|window|settlement|query|timestamp)\b", spaced_low
         ):
             _add("BugClass", {"sql_constructs": ["BETWEEN"]}, source, "BETWEEN")
+
+    if tax_regime_candidates:
+        tax_regime_candidates.sort(key=lambda item: item[0])
+        best_priority = tax_regime_candidates[0][0]
+        top_regimes = {item[1] for item in tax_regime_candidates if item[0] == best_priority}
+        if len(top_regimes) == 1:
+            winning_regime = next(iter(top_regimes))
+            merged_states: list[str] = []
+            for _prio, reg, st_list, _src, _raw in tax_regime_candidates:
+                if reg == winning_regime:
+                    for st in st_list:
+                        if st not in merged_states:
+                            merged_states.append(st)
+            win_src = tax_regime_candidates[0][3]
+            win_raw = tax_regime_candidates[0][4]
+            _add(
+                "TaxRegime",
+                {"regime": winning_regime, "states": merged_states},
+                win_src,
+                win_raw,
+            )
 
     if entity_set:
         _add("Entities", {"entities": sorted(entity_set)}, entity_source or "brief", ",".join(sorted(entity_set)))
