@@ -25,6 +25,13 @@ All notable release changes for Agent Learning Kit are tracked here.
   (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
   Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only
   the banner still fails.
+- Proxied MCP `tools/call` rows and OpenTelemetry GenAI event-based tool spans now record the tool's own name,
+  arguments, and result (`fi.alk.harness.call_runner`, `fi.alk.harness.simulation_worker_events`,
+  `fi.alk.harness.tool_trace_proxy`, `fi.alk.harness.world_door`): `collect_tool_trace_calls` unwraps proxied
+  JSON-RPC 2.0 `tools/call` answers (JSON or SSE) on the read side while keeping `refused` from the door's `outcome`
+  so MCP tool errors set only `ok=False` and `error`; `simulation_worker_events` falls back to OTel GenAI span events
+  (`gen_ai.tool.message`, `gen_ai.choice`, `gen_ai.client.inference.operation.details`) without altering existing
+  `gen_ai.tool.call.result` attributes.
 - An HTTP chat agent that streams an error event and no reply, as a Google ADK server does when its model call
   fails, now fails with `agent streamed an error instead of a reply: <the agent's error>` at the application
   stage. Before, the error was dropped and the call failed with `response_path segment not found`. A reply or a
@@ -33,10 +40,22 @@ All notable release changes for Agent Learning Kit are tracked here.
 - A held-out evaluation can name its training run (`fi.alk.trainer`, `fi.alk.rl_cli`, TH-16453):
   `start_evaluation(..., training_run=None)` and `alk rl eval-start --training-run <name>` send the labelled
   run's name, so the result shows on that run; left out, the request is unchanged.
+- End `stdin_text` command input with a trailing newline (`fi.alk.harness.subprocess_http_adapter`):
+  `InputMode.STDIN_TEXT` now appends `\n` when the utterance does not already end with one (without
+  altering `ALK_USER_MESSAGE`), so line-oriented CLI readers such as Node `node:readline/promises`
+  `question()` resolve the turn instead of hitting EOF before a line delimiter. Environments built
+  before this change keep the previous adapter copy until rebuilt.
 - Preserve `python -m <module>` start commands during upload scan (`fi.alk.harness.scan_entry`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
   `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`
   launches a packaged module, keeping the runnable server entry instead of falling back to another file.
+- Unwrap single-dict tool handler arguments using the sealed contract's declared argument names
+  (`fi.alk.harness.process_runtime`, `fi.alk.harness.in_process_door_bootstrap`,
+  `fi.alk.harness.livekit_tool_trace_bootstrap`): when spawning a process with world-door or Python
+  tool-trace bindings, the runtime passes each tool's declared argument names from `contract.json` in
+  `ALK_TOOL_DECLARED_ARGS`. Both bootstraps unwrap a single mapping parameter only when the contract
+  declares the inner keys rather than that parameter name, leaving tools that declare a dict argument and
+  other frameworks unchanged, while keeping `claude_agent_sdk` route-mode unwrapping intact.
 - Pre-spawn runtime isolation and cache `OSError`s (`fi.alk.harness.process_runtime`,
   `fi.alk.harness.diagnostics`, `fi.alk.harness.authoring_runtime_validation`, `fi.alk.harness.user_files`):
   `spawn_source_process` now logs and reports the failing step, error class, symbolic `errno`, and `strerror`
@@ -53,6 +72,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   `environment_factory` reads `agent_brief` from the probe episode's listing and puts it before the generic
   tool-use lines. With `tools=`, pass `agent_brief=` too ("" for none); a row with its own `system` message is
   left as it is.
+- Prevent empty-world `save_world` deadlocks and world-check rewrite loops (`fi.alk.harness.contract`,
+  `fi.alk.harness.world.tools`, `fi.alk.harness.source_data_invariants`, `fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.prove`): `holds_no_business_state` now shares `NON_RELATIONAL_STORES` and ignores unreferenced
+  dependencies only when `data_store.kind` is explicitly non-relational while treating descriptive notes on
+  `in_process`, `in_memory`, and `filesystem` stores without a loader/schema seam as holding no harness-managed
+  baseline; `add_world_check`, `check_world`, and `save_world` share `_is_data_free` so non-data-free empty
+  worlds refuse on missing data/handlers rather than demanding checks against `{}`, and per-check-name rewrite
+  and blind-save stuck guards stop repeated unchanged-world loops.
 - Wire read `*_PORT` env aliases to per-world port placeholders (`fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.scenario_tools`, `fi.alk.harness.input_requests`): non-LiveKit control `*_PORT`
   variables equal to the contract port without a remote or malformed `*_HOST`/`*_URL` peer now resolve
@@ -62,6 +89,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with
   modality `chat` whatever modality the reading submits, so a build no longer authors voice scenarios for it.
+- Route source-owned schema refusals directly to terminal rejection and live schema adaptation
+  (`fi.alk.harness.authoring_runtime_validation`, `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`,
+  `fi.alk.harness.kit_adapt`, `fi.alk.harness.diagnostics`): `SOURCE_SCHEMA_UNSUPPORTED` failures now map through
+  `refusal_of` to `unsupported_source_construct` (`RepairOwner.UNSUPPORTED`) so `LiveSchemaAdapter` runs on attempt 1
+  instead of looping runtime repairs, while `generic_pipeline_source_schema_required` stays repairable when an
+  unselected Compose file mounts a schema. `early_readiness_refusal` defers only when an enabled `kit_adapt` adapter
+  actually applies to the error, gated on `refusal_of`.
 - Opt-in continuous weighted training reward (`fi.alk.harness.reward_weighting`, `fi.alk.harness.catalogue`,
   `fi.alk.harness.ors_routes`, `fi.alk.trainer`, `fi.alk.trainer_adapters.rewards`, TH-15423):
   - Added optional `weight` (1 to 5, default 1) and `role` (`progress`, `guard`, or empty) fields on `SubGoal`,

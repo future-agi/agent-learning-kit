@@ -307,6 +307,10 @@ _POLICIES = MappingProxyType(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.UNSUPPORTED,
         ),
+        "invalid_source_construct": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.SOURCE,
+        ),
         "unsupported_chat_ingress": DiagnosticPolicy(
             domain=FailureDomain.AGENT,
             owner=RepairOwner.UNSUPPORTED,
