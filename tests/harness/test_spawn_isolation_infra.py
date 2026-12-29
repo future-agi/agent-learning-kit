@@ -149,7 +149,7 @@ def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_dom
     secret_host_path = "/private/var/run/secret-tenant-token/runtime/app.py"
 
     def fail_copy(*_args, **_kwargs):
-        raise OSError(errno.ENOSPC, "No space left on device", secret_host_path)
+        raise OSError(errno.EIO, "Input/output error", secret_host_path)
 
     monkeypatch.setattr(user_files, "copy_tree", fail_copy)
 
@@ -184,10 +184,203 @@ def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_dom
     msg = str(err)
     assert "could not isolate runtime files" in msg
     assert "step=copy_tree" in msg
-    assert "ENOSPC" in msg
-    assert "No space left on device" in msg
+    assert "EIO" in msg
+    assert "Input/output error" in msg
     assert secret_host_path not in msg
     assert any("isolate runtime files" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_prefix", "expected_step", "exc_factory"),
+    [
+        (
+            "isolation",
+            "could not isolate runtime files: platform disk space limit (ENOSPC): ",
+            "step=copy_tree",
+            lambda secret: OSError(errno.ENOSPC, "No space left on device", secret),
+        ),
+        (
+            "isolation",
+            "could not isolate runtime files: platform disk space limit (ENOSPC): ",
+            "step=copy_tree",
+            lambda _secret: OSError("No space left on device"),
+        ),
+        (
+            "cache",
+            "could not prepare runtime caches: platform disk space limit (ENOSPC): ",
+            "step=prepare_runtime_environment",
+            lambda secret: OSError(errno.ENOSPC, "No space left on device", secret),
+        ),
+    ],
+    ids=[
+        "isolation-enospc-errno",
+        "isolation-disk-full-text",
+        "cache-enospc-errno",
+    ],
+)
+def test_spawn_source_process_classifies_enospc_as_repairable_environment(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+    target: str,
+    expected_prefix: str,
+    expected_step: str,
+    exc_factory,
+) -> None:
+    build_dir = tmp_path / "build"
+    world_dir = tmp_path / "world"
+    build_dir.mkdir()
+    world_dir.mkdir()
+    (build_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+
+    secret_host_path = "/private/var/run/secret-tenant-token/runtime/app.py"
+    if target == "isolation":
+        monkeypatch.setattr(
+            user_files,
+            "copy_tree",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                exc_factory(secret_host_path)
+            ),
+        )
+    else:
+        from fi.alk.harness import runtime_files
+
+        monkeypatch.setattr(
+            runtime_files,
+            "prepare_runtime_environment",
+            lambda _runtime_dir: (_ for _ in ()).throw(exc_factory(secret_host_path)),
+        )
+
+    with caplog.at_level(logging.WARNING, logger=pr.__name__):
+        with pytest.raises(ProcessRuntimeError) as exc_info:
+            pr.spawn_source_process(
+                _agent_process(),
+                build_dir=build_dir,
+                world_dir=world_dir,
+                world_index=0,
+                port_plan=_port_plan(),
+                configuration_addresses={},
+                secret_values={},
+                secret_purposes={},
+                runner=_fake_runner,
+                user_resolver=lambda _name: None,
+            )
+
+    err = exc_info.value
+    assert err.stage == "spawn"
+    assert err.code == "spawn_failed"
+    assert err.domain is FailureDomain.ENVIRONMENT
+    assert err.diagnostics == ()
+    msg = str(err)
+    assert expected_prefix in msg
+    assert expected_step in msg
+    assert "No space left on device" in msg
+    assert secret_host_path not in msg
+    assert any(
+        ("isolate runtime files" if target == "isolation" else "prepare runtime caches")
+        in rec.message
+        for rec in caplog.records
+    )
+
+    job, source, authoring, secrets_file = _setup_validation_stubs(
+        tmp_path, monkeypatch, err
+    )
+    with pytest.raises(authoring_runtime_validation.RuntimeValidationError) as val_info:
+        asyncio.run(
+            authoring_runtime_validation.validate_once(
+                job,
+                source,
+                authoring,
+                secrets_path=secrets_file,
+                readiness_only=True,
+                local_runtime=False,
+            )
+        )
+
+    val_err = val_info.value
+    assert val_err.phase == "runtime"
+    assert val_err.diagnostics == ()
+    assert val_err.failure is None
+    assert val_err.reason is None
+    controller = RepairController()
+    fallback = authoring_runtime_validation._fallback_diagnostic(
+        val_err, authoring=authoring
+    )
+    decision = controller.decide(
+        CandidateObservation(
+            candidate_hash="sha256:test",
+            phase=RepairPhase.RUNTIME,
+            diagnostics=(fallback,),
+        ),
+        error=val_err,
+    )
+    assert decision.action is RepairAction.PATCH_ENVIRONMENT
+    assert (
+        authoring_runtime_validation.early_readiness_refusal(
+            val_err, job=job, source=source, authoring=authoring
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_step"),
+    [
+        ("isolation", "step=copy_tree"),
+        ("cache", "step=prepare_runtime_environment"),
+    ],
+    ids=["isolation-edquot", "cache-edquot"],
+)
+def test_spawn_source_process_edquot_matches_build_time_infrastructure_domain(
+    tmp_path: Path, monkeypatch, target: str, expected_step: str
+) -> None:
+    build_dir = tmp_path / "build"
+    world_dir = tmp_path / "world"
+    build_dir.mkdir()
+    world_dir.mkdir()
+    (build_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+
+    secret_host_path = "/private/var/run/secret-tenant-token/runtime/app.py"
+
+    def fail_quota(*_args, **_kwargs):
+        raise OSError(errno.EDQUOT, "Disk quota exceeded", secret_host_path)
+
+    if target == "isolation":
+        monkeypatch.setattr(user_files, "copy_tree", fail_quota)
+    else:
+        from fi.alk.harness import runtime_files
+
+        monkeypatch.setattr(runtime_files, "prepare_runtime_environment", fail_quota)
+
+    with pytest.raises(ProcessRuntimeError) as exc_info:
+        pr.spawn_source_process(
+            _agent_process(),
+            build_dir=build_dir,
+            world_dir=world_dir,
+            world_index=0,
+            port_plan=_port_plan(),
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            runner=_fake_runner,
+            user_resolver=lambda _name: None,
+        )
+
+    err = exc_info.value
+    assert err.stage == "spawn"
+    assert err.code == "spawn_failed"
+    assert err.domain is FailureDomain.INFRASTRUCTURE
+    assert len(err.diagnostics) == 1
+    diag = err.diagnostics[0]
+    assert diag.code == "runtime_spawn_infrastructure_failed"
+    assert diag.domain is FailureDomain.INFRASTRUCTURE
+    assert diag.owner is RepairOwner.INFRASTRUCTURE
+    assert diag.retryable is True
+    assert expected_step in str(err)
+    assert "EDQUOT" in str(err)
+    assert "platform disk space limit" not in str(err)
+    assert secret_host_path not in str(err)
+    assert secret_host_path not in diag.redacted_message
 
 
 def test_spawn_source_process_preserves_sanitized_oserror_and_infrastructure_domain_on_cache_failure(
@@ -420,7 +613,7 @@ def test_validation_retries_transient_spawn_infra_error_without_runtime_repair(
 ) -> None:
     msg = (
         "could not isolate runtime files "
-        "(step=copy_tree, OSError[ENOSPC]: No space left on device)"
+        "(step=copy_tree, OSError[EIO]: Input/output error)"
     )
     diag = HarnessDiagnostic.create(
         stage=HarnessStage.BUILDING_ENVIRONMENT,
@@ -428,6 +621,14 @@ def test_validation_retries_transient_spawn_infra_error_without_runtime_repair(
         code="runtime_spawn_infrastructure_failed",
         message=msg,
         location=DiagnosticLocation(process="agent"),
+    )
+    assert (
+        authoring_runtime_validation._find_spawn_infrastructure_diagnostic((diag,))
+        is diag
+    )
+    assert (
+        authoring_runtime_validation._find_spawn_infrastructure_diagnostic(())
+        is None
     )
     spawn_exc = ProcessRuntimeError(
         "spawn",
@@ -491,7 +692,7 @@ def test_validation_retries_transient_spawn_infra_error_without_runtime_repair(
         is None
     )
 
-    # End-to-end validate_and_repair: passing disk error recovers on retry with 0 repairs.
+    # End-to-end validate_and_repair: transient filesystem error recovers on retry with 0 repairs.
     attempts = 0
     repairs: list[tuple[str, str]] = []
 
@@ -523,7 +724,7 @@ def test_validation_retries_transient_spawn_infra_error_without_runtime_repair(
     assert attempts == 3
     assert repairs == []
 
-    # Persistent disk error rejects after 2 retries with 0 repairs and no authoring REPAIR_EXHAUSTED.
+    # Persistent filesystem error rejects after 2 retries with 0 repairs and no authoring REPAIR_EXHAUSTED.
     persistent_attempts = 0
 
     async def persistent_validate(_job, _source, _authoring):

@@ -5010,6 +5010,14 @@ def spawn_source_process(
                 detail,
                 exc_info=True,
             )
+            if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+                raise ProcessRuntimeError(
+                    "spawn",
+                    "spawn_failed",
+                    f"could not isolate runtime files: platform disk space limit (ENOSPC): {detail}",
+                    process=process.name,
+                    domain=FailureDomain.ENVIRONMENT,
+                ) from exc
             message = f"could not isolate runtime files ({detail})"
             if step == "copy_tree" and user_files.is_non_regular_file_error(exc):
                 raise ProcessRuntimeError(
@@ -5070,6 +5078,14 @@ def spawn_source_process(
             detail,
             exc_info=True,
         )
+        if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+            raise ProcessRuntimeError(
+                "spawn",
+                "spawn_failed",
+                f"could not prepare runtime caches: platform disk space limit (ENOSPC): {detail}",
+                process=process.name,
+                domain=FailureDomain.ENVIRONMENT,
+            ) from exc
         message = f"could not prepare runtime caches ({detail})"
         raise ProcessRuntimeError(
             "spawn",

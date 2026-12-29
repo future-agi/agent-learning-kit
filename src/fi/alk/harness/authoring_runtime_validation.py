@@ -2533,7 +2533,9 @@ def _readiness_probe_opening_message(contract) -> str:
     return "Hello"
 
 
-def _spawn_infrastructure_diagnostic(diagnostics: tuple[Any, ...]) -> Any | None:
+def _find_spawn_infrastructure_diagnostic(
+    diagnostics: tuple[Any, ...],
+) -> Any | None:
     return next(
         (
             item
@@ -2760,7 +2762,9 @@ async def _probe_runtime_readiness(
             reset_failure = getattr(exc, "failure", None)
             reset_detail = f"Readiness reset failed: {exc}"
             if (
-                spawn_infra_diag := _spawn_infrastructure_diagnostic(exc_diagnostics)
+                spawn_infra_diag := _find_spawn_infrastructure_diagnostic(
+                    exc_diagnostics
+                )
             ) is not None:
                 reset_phase = "infrastructure"
                 if reset_failure is None:
@@ -4416,7 +4420,9 @@ async def validate_once(
                 # Generated data cannot repair the infrastructure trust store.
                 phase = "infrastructure"
             if (
-                spawn_infra_diag := _spawn_infrastructure_diagnostic(exc_diagnostics)
+                spawn_infra_diag := _find_spawn_infrastructure_diagnostic(
+                    exc_diagnostics
+                )
             ) is not None:
                 phase = "infrastructure"
                 if exc_failure is None:
