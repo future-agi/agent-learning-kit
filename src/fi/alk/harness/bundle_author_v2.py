@@ -45,11 +45,15 @@ from .catalogue import CATALOGUE
 from .scenario_tools import normalize_ip_or_host
 from .input_requests import env_read_patterns_for, strip_comments_preserving_lines
 from .source_model import LogicalType
-from .contained_walk import (
-    CONTAINED_WALK_SKIP_DIRS,
+from .compose_discovery import (
+    COMPOSE_WALK_MAX_DIRS as _JS_MANIFEST_WALK_MAX_DIRS,
+    COMPOSE_WALK_SKIP_DIRS as _COMPOSE_WALK_SKIP_DIRS,
+    COMPOSE_YAML_MAX_TOTAL_BYTES as _JS_MANIFEST_YAML_MAX_TOTAL_BYTES,
     WalkTruncated,
-    iter_contained_files,
-    walk_contained_files,
+    ancestor_dirs_within as _ancestor_dirs_within,
+    contained_compose_files as _contained_compose_files,
+    has_compose_file,
+    iter_contained_files as _iter_contained_files,
 )
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import (
@@ -1145,23 +1149,6 @@ def _compose_source_schema_paths(
     return discovered
 
 
-def _contained_compose_files(
-    source: Path,
-    *,
-    limit: int = 1024,
-    keep_dirs: Iterable[Path] = (),
-    max_dirs: int | None = None,
-) -> list[str]:
-    """Return sorted relative POSIX paths to non-symlink Compose files inside ``source``."""
-    return walk_contained_files(
-        source,
-        match=lambda path: path.name in COMPOSE_FILE_NAMES,
-        keep_dirs=keep_dirs,
-        limit=limit,
-        max_dirs=max_dirs,
-    )
-
-
 def _unselected_compose_schema_paths(
     source: Path, contract: dict[str, Any]
 ) -> list[Path]:
@@ -2127,6 +2114,7 @@ def _plan_python(
                 version,
                 interpreter_selector=True,
                 override=python_version_override,
+                source_root=source,
             )
             if not any(marker in python for marker in "<>=!~,*"):
                 python = f"python{python}"
@@ -2809,7 +2797,7 @@ def _validate_js_manifest_lane(
     )
 
 
-_JS_MANIFEST_WALK_SKIP_DIRS = CONTAINED_WALK_SKIP_DIRS | frozenset(
+_JS_MANIFEST_WALK_SKIP_DIRS = _COMPOSE_WALK_SKIP_DIRS | frozenset(
     {"out", "target", "coverage"}
 )
 _OTHER_RUNNABLE_MANIFEST_NAMES = frozenset(
@@ -2822,8 +2810,6 @@ _OTHER_RUNNABLE_MANIFEST_NAMES = frozenset(
         "langgraph.json",
     }
 )
-_JS_MANIFEST_WALK_MAX_DIRS = 4096
-_JS_MANIFEST_YAML_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 
 
 def _is_other_runnable_manifest(path: Path) -> bool:
@@ -2832,63 +2818,6 @@ def _is_other_runnable_manifest(path: Path) -> bool:
         or is_python_manifest(path)
         or path.name.lower().endswith(".py")
     )
-
-
-def _is_yaml_file(path: Path) -> bool:
-    return path.suffix.lower() in {".yml", ".yaml"} and path.name != "pnpm-lock.yaml"
-
-
-def _is_compose_yaml_file(
-    path: Path, remaining_bytes: list[int] | None = None
-) -> bool:
-    """Return True when ``path`` is a YAML mapping with a top-level ``services`` mapping.
-
-    Ignores unreadable, non-UTF8, non-mapping, syntactically invalid, and oversized files.
-    Raises ``WalkTruncated`` only when the cumulative YAML scan budget is exhausted.
-    """
-    if not _is_yaml_file(path):
-        return False
-    try:
-        with path.open("rb") as handle:
-            raw = handle.read(COMPOSE_MAX_BYTES + 1)
-    except OSError:
-        return False
-    if len(raw) > COMPOSE_MAX_BYTES:
-        return False
-    if remaining_bytes is not None:
-        remaining_bytes[0] -= len(raw)
-        if remaining_bytes[0] < 0:
-            raise WalkTruncated
-    if b"services" not in raw:
-        return False
-    try:
-        text = raw.decode("utf-8").lstrip("\ufeff")
-        doc = bounded_yaml_load(text)
-    except (UnicodeError, ValueError, RecursionError, yaml.YAMLError):
-        return False
-    return isinstance(doc, Mapping) and isinstance(doc.get("services"), Mapping)
-
-
-def _ancestor_dirs_within(root: Path, targets: Iterable[Path]) -> frozenset[Path]:
-    """Return all target directories and their ancestors strictly inside ``root``."""
-    kept: set[Path] = set()
-    for target in targets:
-        cur = target
-        while cur != root and cur.is_relative_to(root):
-            kept.add(cur)
-            cur = cur.parent
-    return frozenset(kept)
-
-
-def _in_unkept_hidden_dir(
-    candidate: Path, root: Path, keep_dirs: frozenset[Path]
-) -> bool:
-    cur = candidate.parent
-    while cur != root and cur.is_relative_to(root):
-        if cur.name.startswith(".") and cur not in keep_dirs:
-            return True
-        cur = cur.parent
-    return False
 
 
 def _workspace_member_spec(
@@ -2971,34 +2900,27 @@ def _has_other_runnable_target(
         return True
     checked_resolved = frozenset(path.resolve() for path in checked_pkg_dirs)
     keep_dirs = _ancestor_dirs_within(resolved_root, checked_resolved)
+    if has_compose_file(
+        source_root,
+        keep_dirs=keep_dirs,
+        yaml_skip_dirs=_JS_MANIFEST_WALK_SKIP_DIRS,
+        max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
+        max_yaml_bytes=_JS_MANIFEST_YAML_MAX_TOTAL_BYTES,
+        max_file_bytes=COMPOSE_MAX_BYTES,
+    ):
+        return True
     try:
-        if _contained_compose_files(
-            source_root,
-            limit=1,
-            keep_dirs=keep_dirs,
-            max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
-        ):
-            return True
-        yaml_budget = [_JS_MANIFEST_YAML_MAX_TOTAL_BYTES]
-        for candidate, _ in iter_contained_files(
+        for candidate, _ in _iter_contained_files(
             source_root,
             match=lambda path: (
-                path.name == "package.json"
-                or _is_other_runnable_manifest(path)
-                or _is_yaml_file(path)
+                path.name == "package.json" or _is_other_runnable_manifest(path)
             ),
             skip_dirs=_JS_MANIFEST_WALK_SKIP_DIRS,
             keep_dirs=keep_dirs,
-            skip_hidden=False,
+            skip_hidden=True,
             allow_file_symlinks=True,
             max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
         ):
-            if _is_yaml_file(candidate):
-                if _is_compose_yaml_file(candidate, yaml_budget):
-                    return True
-                continue
-            if _in_unkept_hidden_dir(candidate, resolved_root, keep_dirs):
-                continue
             if candidate.name == "package.json":
                 if candidate.parent.resolve() not in checked_resolved:
                     return True

@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from .. import features
 from ..adaptation.scratch_postgres import scratch_cluster
 from ..bundle_sql import BundleSqlRefused, bundle_statements, run_bundle_sql
-from ..contained_walk import CONTAINED_WALK_SKIP_DIRS, walk_contained_files
+from ..compose_discovery import COMPOSE_WALK_SKIP_DIRS, walk_contained_files
 from ..container_image.ddl_introspect import (
     is_down_migration_file,
     strip_inline_down_migrations,
@@ -373,7 +373,7 @@ def _detect_django(source: Path, base: Path) -> MigrationPlan | None:
         dirnames[:] = [
             d
             for d in sorted(dirnames)
-            if d not in CONTAINED_WALK_SKIP_DIRS and not (current / d).is_symlink()
+            if d not in COMPOSE_WALK_SKIP_DIRS and not (current / d).is_symlink()
         ]
         if (
             current.name == "migrations"
@@ -606,7 +606,7 @@ def _detect_typeorm(source: Path, base: Path) -> MigrationPlan | None:
         dirnames[:] = [
             d
             for d in sorted(dirnames)
-            if d not in CONTAINED_WALK_SKIP_DIRS and not (current / d).is_symlink()
+            if d not in COMPOSE_WALK_SKIP_DIRS and not (current / d).is_symlink()
         ]
         for filename in sorted(filenames):
             if filename in ("data-source.js", "data-source.ts"):
