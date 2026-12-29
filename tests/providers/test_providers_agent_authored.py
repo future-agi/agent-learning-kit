@@ -1568,12 +1568,12 @@ _EXPECTED_BILLING_PROMPT = (
     ],
 )
 def test_mixed_python_concat_prompt_is_cleaned_and_idempotent(raw: str) -> None:
-    from fi.alk.providers.agent import _clean_prompt_text
+    from fi.alk.providers.agent import clean_prompt_text
 
-    cleaned = _clean_prompt_text(raw, from_source=True)
+    cleaned = clean_prompt_text(raw, from_source=True)
     assert cleaned == _EXPECTED_BILLING_PROMPT
     assert "\\n" not in cleaned
-    assert _clean_prompt_text(cleaned, from_source=True) == cleaned
+    assert clean_prompt_text(cleaned, from_source=True) == cleaned
 
     # Also verify through build_authored_agent on a source-backed worker unit.
     agent = build_authored_agent(
@@ -1664,7 +1664,7 @@ def test_mixed_python_concat_prompt_is_cleaned_and_idempotent(raw: str) -> None:
             id="call-refuses-unresolved-fstring-arg",
         ),
         pytest.param(
-            '    "Line one.\\n"\n    "Line two."',
+            'PROMPT = (\n    "Line one.\\n"\n    "Line two."\n)',
             "Line one.\nLine two.",
             id="multiline-implicit-string-concat",
         ),
@@ -1686,9 +1686,9 @@ def test_mixed_python_concat_prompt_is_cleaned_and_idempotent(raw: str) -> None:
     ],
 )
 def test_dynamic_concat_variants_clean_predictably(raw: str, expected: str) -> None:
-    from fi.alk.providers.agent import _clean_prompt_text
+    from fi.alk.providers.agent import clean_prompt_text
 
-    assert _clean_prompt_text(raw, from_source=True) == expected
+    assert clean_prompt_text(raw, from_source=True) == expected
 
 
 def test_dynamic_prompt_cleaning_applies_only_to_worker_prompt_from() -> None:
@@ -1719,14 +1719,6 @@ def test_dynamic_prompt_cleaning_applies_only_to_worker_prompt_from() -> None:
             "sh1:84f168d69d6e17107b8a8f077a7f6e4632443dca67a900e3fdc65daf2c25717e",
             "sh1:484fdbb1e4404096f45209d8146d79a5763f00daad9953ba989dce1ecc95ab84",
             "sh1:28841c9a9955c54d37ac7dbafa4cce82da95cf64767774177cb06e1d8b5454ac",
-        ),
-        (
-            '"Be polite."\n"Never share account data."',
-            '"Be polite."\n"Never share account data."',
-            "Be polite.Never share account data.",
-            "sh1:a9144f007a43b591e0f6555aff37b9da95660cd0ce2985119ccc2829811cdbcf",
-            "sh1:c7cb0dbcc92f039e1f7882119029fc74c1529aacd950cc8e5a2f08b07e0fe97e",
-            "sh1:8c7b459b6e6c84fed9fb0e9b587d26d4785ed0cc83d21d8ff4f6d7e27cb1166b",
         ),
     ]
     for raw, dev_text, cleaned_text, hash_no_src, hash_with_src, hash_worker_no_src in cases:
@@ -1767,11 +1759,54 @@ def test_dynamic_prompt_cleaning_applies_only_to_worker_prompt_from() -> None:
         )
         assert worker_from_source["behaviour"][1]["instructions"] == cleaned_text
 
+    # Bare adjacent quoted lines ("A"\n"B") are separate statements, not one string, so they
+    # stay untouched in every position including worker instructions backed by prompt_from.
+    quoted_lines = '"Be polite."\n"Never share account data."'
+    assert build_authored_agent(_contract(system_prompt_excerpt=quoted_lines))["setup_hash"] == (
+        "sh1:a9144f007a43b591e0f6555aff37b9da95660cd0ce2985119ccc2829811cdbcf"
+    )
+    assert (
+        build_authored_agent(
+            _contract(
+                system_prompt_excerpt=quoted_lines,
+                system_prompt_from=[{"path": "app.py", "start_line": 1, "end_line": 3}],
+            )
+        )["setup_hash"]
+        == "sh1:c7cb0dbcc92f039e1f7882119029fc74c1529aacd950cc8e5a2f08b07e0fe97e"
+    )
+    assert (
+        build_authored_agent(
+            _contract(
+                tools=[{"name": "t1"}],
+                workers=[{"id": "helper", "tools": ["t1"], "instructions": quoted_lines}],
+            )
+        )["setup_hash"]
+        == "sh1:8c7b459b6e6c84fed9fb0e9b587d26d4785ed0cc83d21d8ff4f6d7e27cb1166b"
+    )
+    quoted_with_src = build_authored_agent(
+        _contract(
+            tools=[{"name": "t1"}],
+            workers=[
+                {
+                    "id": "helper",
+                    "tools": ["t1"],
+                    "instructions": quoted_lines,
+                    "prompt_from": [{"path": "app.py", "start_line": 1, "end_line": 3}],
+                }
+            ],
+        )
+    )
+    assert quoted_with_src["behaviour"][1]["instructions"] == quoted_lines
+    assert (
+        quoted_with_src["setup_hash"]
+        == "sh1:b96c1c2773ed6f8953989f12aac20627c6884eef7250ecde557798fe7eed6863"
+    )
+
 
 def test_long_plus_chains_evaluate_iteratively_without_recursion_error() -> None:
     import ast
 
-    from fi.alk.providers.agent import _clean_prompt_text, string_value
+    from fi.alk.providers.agent import clean_prompt_text, string_value
 
     # Left-nested 2000-term chain parsed directly from Python AST.
     left_node: ast.AST = ast.Constant(value="a")
@@ -1797,10 +1832,10 @@ def test_long_plus_chains_evaluate_iteratively_without_recursion_error() -> None
     mixed_result = string_value(mixed_right, allow_dynamic=True)
     assert mixed_result == "Start\n[Dynamic: _load_skill(refund-policy)]\n" + "x" * 1999 + "z"
 
-    # Also verify a long parsed snippet via _clean_prompt_text(from_source=True).
+    # Also verify a long parsed snippet via clean_prompt_text(from_source=True).
     parsed_chain = "PROMPT = " + " + ".join(['"a"'] * 500) + ' + _load_skill("p")'
     assert (
-        _clean_prompt_text(parsed_chain, from_source=True)
+        clean_prompt_text(parsed_chain, from_source=True)
         == "a" * 500 + " [Dynamic: _load_skill(p)]"
     )
 
@@ -1815,6 +1850,10 @@ def test_long_plus_chains_evaluate_iteratively_without_recursion_error() -> None
         pytest.param(
             '+ "Always verify account status."\n+ "Never exceed 90-day credit limits."',
             id="markdown-plus-bullet-quoted-list",
+        ),
+        pytest.param(
+            '"A"\n"B"',
+            id="bare-adjacent-quoted-lines",
         ),
         pytest.param(
             '"First quoted paragraph."\n\n"Second quoted paragraph."',
@@ -1838,6 +1877,6 @@ def test_long_plus_chains_evaluate_iteratively_without_recursion_error() -> None
 def test_normal_prose_markdown_and_non_string_expressions_are_not_corrupted(
     prose: str,
 ) -> None:
-    from fi.alk.providers.agent import _clean_prompt_text
+    from fi.alk.providers.agent import clean_prompt_text
 
-    assert _clean_prompt_text(prose, from_source=True) == prose
+    assert clean_prompt_text(prose, from_source=True) == prose

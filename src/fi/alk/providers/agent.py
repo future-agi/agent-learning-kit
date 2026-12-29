@@ -611,7 +611,7 @@ def _prompt_text(raw: Any, is_text: bool) -> str | None:
     its front is part of it), and otherwise with the lines' own wrapper taken off."""
     if is_text:
         return raw.strip() or None if isinstance(raw, str) else None
-    return _clean_prompt_text(raw)
+    return clean_prompt_text(raw)
 
 
 def _extract_stmt_value(tree: ast.Module) -> ast.AST | None:
@@ -630,7 +630,7 @@ def _extract_stmt_value(tree: ast.Module) -> ast.AST | None:
 def _parse_multiline_prompt_expr(stripped: str) -> ast.AST | None:
     """Parse multiline unparenthesized Python string concatenation snippets (for example lines
     copied from inside ``(...)`` without their enclosing parentheses), while refusing leading
-    ``+`` bullet lines and blank-line-separated quoted prose paragraphs."""
+    ``+`` bullet lines and bare adjacent quoted string lines without an assignment or operator."""
     if "\n" not in stripped:
         return None
     assign = _ASSIGN_PREFIX.match(stripped)
@@ -651,13 +651,12 @@ def _parse_multiline_prompt_expr(stripped: str) -> ast.AST | None:
         assign is None
         and isinstance(inner, ast.Constant)
         and isinstance(inner.value, str)
-        and re.search(r"\n[ \t]*\n", candidate)
     ):
         return None
     return expr
 
 
-def _clean_prompt_text(raw: Any, *, from_source: bool = False) -> str | None:
+def clean_prompt_text(raw: Any, *, from_source: bool = False) -> str | None:
     """Strip Python string-assignment wrapper syntax (e.g. ``SYSTEM_PROMPT = \"\"\"...\"\"\"``)
     or a YAML ``key: value`` wrapper when copied directly from source lines, leaving plain
     prose untouched."""
@@ -869,7 +868,7 @@ def _worker_units(
     worker_norms: list[str] = []
     for worker in workers:
         unit_id = id_map[str(worker["id"]).strip()]
-        w_instructions = _clean_prompt_text(
+        w_instructions = clean_prompt_text(
             worker.get("instructions"), from_source=bool(worker.get("prompt_from"))
         )
         if not w_instructions and unit_id in worker_prompt_parts:

@@ -1558,6 +1558,101 @@ def test_copy_prompt_extracts_clean_text_for_worker_prompt_from(tmp_path) -> Non
     assert contract.workers[4].instructions == expected_alt
 
 
+def test_copy_prompt_keeps_plain_literal_worker_prompt_as_written_with_dev_hash(
+    tmp_path,
+) -> None:
+    """Plain-literal worker prompt_from copies stay as written so saved worker.instructions
+    and setup_hash match dev exactly, while dynamic expressions are saved cleaned."""
+    (tmp_path / "prompts.py").write_text(
+        'F = "Hi"\n'
+        'MULTI = """\n    You help.\n    Be brief.\n"""\n'
+        'PLUS = "You are a bot. " + "Be brief."\n'
+        'FSTR = f"Today is {today}."\n'
+        'DYN = "You are a bot. " + load_rules("refund")\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "note.md").write_text("# Billing\nBe brief.\n", encoding="utf-8", newline="")
+
+    plain_cases = [
+        (
+            "prompts.py",
+            1,
+            1,
+            'F = "Hi"',
+            "Hi",
+            "sh1:4274069e007363d1f24f57865636f28efb91aa45433976ada795697cfb0cf32f",
+        ),
+        (
+            "prompts.py",
+            2,
+            5,
+            'MULTI = """\n    You help.\n    Be brief.\n"""',
+            "You help.\nBe brief.",
+            "sh1:a44d7bea76679f8bb6ef5c018eb90b0b2743d93c0d7a64e9a44d37b3aebee946",
+        ),
+        (
+            "prompts.py",
+            6,
+            6,
+            'PLUS = "You are a bot. " + "Be brief."',
+            "You are a bot. Be brief.",
+            "sh1:96a0768481f6ea0cd80c5d7161ceb429d821c4d9b7192fad552fe30fe47a287f",
+        ),
+        (
+            "prompts.py",
+            7,
+            7,
+            'FSTR = f"Today is {today}."',
+            "Today is {today}.",
+            "sh1:ad32bf16608306ec2adec99c4435f3ec9478ab2b803c78db445fde05a4afc2db",
+        ),
+        (
+            "note.md",
+            1,
+            2,
+            "# Billing\nBe brief.",
+            "# Billing\nBe brief.",
+            "sh1:260716cb13a7760a77e2cc82fd18958e090264d3752ed7ae466c2c3eb3c38235",
+        ),
+    ]
+    for path, start_line, end_line, expected_saved, expected_unit, expected_hash in plain_cases:
+        contract = AgentContract(
+            agent="ops",
+            workers=[
+                DeclaredWorker(
+                    id="w",
+                    prompt_from=[
+                        PromptSource(path=path, start_line=start_line, end_line=end_line)
+                    ],
+                )
+            ],
+        )
+        assert _copy_prompt(contract, tmp_path, as_text=[]) == []
+        assert contract.workers[0].instructions == expected_saved
+        agent = build_authored_agent(contract.model_dump(mode="json"))
+        assert agent["behaviour"][1]["instructions"] == expected_unit
+        assert agent["setup_hash"] == expected_hash
+
+    dynamic_contract = AgentContract(
+        agent="ops",
+        workers=[
+            DeclaredWorker(
+                id="w",
+                prompt_from=[PromptSource(path="prompts.py", start_line=8, end_line=8)],
+            )
+        ],
+    )
+    assert _copy_prompt(dynamic_contract, tmp_path, as_text=[]) == []
+    assert dynamic_contract.workers[0].instructions == (
+        "You are a bot. [Dynamic: load_rules(refund)]"
+    )
+    dynamic_agent = build_authored_agent(dynamic_contract.model_dump(mode="json"))
+    assert dynamic_agent["behaviour"][1]["instructions"] == (
+        "You are a bot. [Dynamic: load_rules(refund)]"
+    )
+
+
 def test_copy_prompt_resolves_static_module_constant_in_plus_chain(tmp_path) -> None:
     source = (
         'BASE = "You are a billing specialist.\\n"\n'

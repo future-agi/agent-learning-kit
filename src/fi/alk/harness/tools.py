@@ -1816,6 +1816,16 @@ def _apply_rule_bindings(
                     source.rule = mapping[source.rule]
 
 
+def _worker_part_needs_resolved_text(raw: str, plain: str) -> bool:
+    """Whether ``plain`` resolves something beyond what strict prompt cleaning already extracts."""
+    if raw == plain:
+        return False
+    from ..providers.agent import clean_prompt_text
+
+    normalized_plain = textwrap.dedent(plain).strip() or None
+    return clean_prompt_text(raw) != normalized_plain
+
+
 def _copy_prompt(
     contract: AgentContract,
     source_root: Path,
@@ -1885,7 +1895,13 @@ def _copy_prompt(
                 and _redact(list(w_parts)) == list(w_parts)
             ):
                 w_plain = [text for text in w_texts if text is not None]
-                if _redact(list(w_plain)) == list(w_plain):
+                if (
+                    any(
+                        _worker_part_needs_resolved_text(raw, plain)
+                        for raw, plain in zip(w_parts, w_plain)
+                    )
+                    and _redact(list(w_plain)) == list(w_plain)
+                ):
                     worker.instructions = "\n\n".join(w_plain)
             copied_sources.extend(worker.prompt_from)
 
