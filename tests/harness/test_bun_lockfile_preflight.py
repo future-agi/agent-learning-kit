@@ -1364,6 +1364,12 @@ def test_contained_walk_shared_helper_extensions_start_symlinks_and_budget(
         walk_contained_files(root, max_dirs=1)
 
 
+def test_compose_walk_skip_dirs_includes_vendor_dir_names() -> None:
+    from fi.alk.harness.container_image.ddl_introspect import VENDOR_DIR_NAMES
+
+    assert VENDOR_DIR_NAMES <= COMPOSE_WALK_SKIP_DIRS
+
+
 def test_compose_yaml_scan_skips_parse_without_services_and_keeps_real_compose(
     tmp_path: Path, monkeypatch
 ) -> None:
