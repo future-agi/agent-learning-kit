@@ -168,43 +168,60 @@ def _hayhooks_method_name(method: Any, method_name: str | None = None) -> str:
     return raw if isinstance(raw, str) else ""
 
 
+def _plan_hayhooks_call(
+    sig: inspect.Signature,
+    method: Any,
+    payload: dict[str, Any],
+    method_name: str | None = None,
+    *,
+    probe: bool = False,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Build ``(pos_args, kw_args)`` for calling a Hayhooks run method with ``payload``."""
+    name = _hayhooks_method_name(method, method_name)
+    params = sig.parameters
+    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if (
+        name in _HAYHOOKS_RUN_METHODS
+        and "chat_completion" in name
+        and ("messages" in params or takes_any)
+    ):
+        _, messages, _ = _utterance_and_messages(payload)
+        arguments: dict[str, Any] = {"model": _HAYHOOKS_MODEL, "messages": messages}
+        arguments["body"] = {**arguments, "stream": False}
+        return [], {
+            arg: arguments[arg]
+            for arg in arguments
+            if takes_any or arg in params
+        }
+    return _plan_introspection_call(sig, method, payload, probe=probe)
+
+
 def _call_hayhooks_method(
     method: Any, payload: dict[str, Any], method_name: str | None = None
 ) -> Any:
     """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
-    name = _hayhooks_method_name(method, method_name)
     try:
-        params = inspect.signature(method).parameters
+        sig = inspect.signature(method)
     except (TypeError, ValueError):
         return _call_with_introspection(method, payload)
-    if "chat_completion" not in name or "messages" not in params:
-        return _call_with_introspection(method, payload)
-    _, messages, _ = _utterance_and_messages(payload)
-    arguments: dict[str, Any] = {"model": _HAYHOOKS_MODEL, "messages": messages}
-    arguments["body"] = {**arguments, "stream": False}
-    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-    return method(
-        **{arg: arguments[arg] for arg in arguments if takes_any or arg in params}
-    )
+    pos_args, kw_args = _plan_hayhooks_call(sig, method, payload, method_name)
+    return method(*pos_args, **kw_args)
 
 
 def _can_fill_hayhooks_method(method: Any, method_name: str | None = None) -> bool:
     """Whether the adapter can satisfy every required parameter of a candidate wrapper method."""
-    name = _hayhooks_method_name(method, method_name)
     try:
-        params = inspect.signature(method).parameters
+        sig = inspect.signature(method)
     except (TypeError, ValueError):
         return True
-    if name in _HAYHOOKS_RUN_METHODS and "chat_completion" in name:
-        if "messages" not in params:
-            return False
-        provided = ("model", "messages", "body")
-        return all(
-            p.name in provided and p.kind is not inspect.Parameter.POSITIONAL_ONLY
-            for p in params.values()
-            if _is_required_param(p)
-        )
-    return _can_fill_with_introspection(method)
+    pos_args, kw_args = _plan_hayhooks_call(
+        sig, method, _PROBE_PAYLOAD, method_name, probe=True
+    )
+    try:
+        sig.bind(*pos_args, **kw_args)
+    except TypeError:
+        return False
+    return True
 
 
 def _adapt_hayhooks_method(method: Any, method_name: str | None = None) -> Any:
@@ -1479,7 +1496,11 @@ def _match_introspection_params(
             if has_other_required:
                 continue
             param = param_map[name]
-            if _is_required_param(param) or param.default is None:
+            if (
+                _is_required_param(param)
+                or param.default is None
+                or (isinstance(param.default, str) and param.default == "")
+            ):
                 bound[name] = "utterance"
                 matched = True
             break
