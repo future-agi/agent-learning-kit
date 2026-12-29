@@ -625,7 +625,6 @@ def reason_of(exc: BaseException) -> FailureReason | None:
 SOURCE_REFUSALS: frozenset[ReasonCode] = frozenset(
     {
         ReasonCode.JS_MANIFEST_INVALID,
-        ReasonCode.SOURCE_SCHEMA_UNSUPPORTED,
     }
 )
 
