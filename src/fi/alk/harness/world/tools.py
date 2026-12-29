@@ -1722,6 +1722,10 @@ def _infer_site_handler_mutates(code: str) -> bool:
     )
 
 
+_MAX_WORLD_CHECK_REWRITES = 4
+_BLIND_SAVE_STUCK_THRESHOLD = 3
+
+
 def _requires_simulated_site(contract: AgentContract) -> bool:
     """Whether this contract requires a simulated site built inside the world before saving."""
     if "browser" not in (contract.environment_needs or ()):
@@ -3263,6 +3267,9 @@ def world_tools(
     tried: dict[str, int] = {}
     # The same heuristic refusal three times is advice the builder cannot act on, not a fault.
     unmovable: dict[str, int] = {}
+    # Counted against the world as it stands, so a change to its data or handlers starts afresh.
+    check_rewrites: dict[tuple[str, str], int] = {}
+    blind_save_refusals: dict[str, int] = {}
     sequences: list[dict[str, Any]] = (
         list(read_manifest(destination).get("sequences") or [])
         if existing
@@ -3294,6 +3301,34 @@ def world_tools(
         provider or a native runtime keeps all of the state, or there is no such
         database."""
         return "" if external_runtime or native_runtime else _baseline_store(contract)
+
+    def _needed_baseline() -> str:
+        """The database this world has to seed: `_baseline_database`, unless the contract
+        names the agent's own loader for it."""
+        return "" if _seeds_itself(contract) else _baseline_database()
+
+    def _runtime_only() -> bool:
+        """Whether the submitted runtime serves all there is: every tool, or, for an agent
+        without tools, the data its own loader builds."""
+        runtime_tools = _runtime_owned()
+        if not contract.tools:
+            return deferred_runtime and _seeds_itself(contract)
+        return set(contract.tool_names()).issubset(runtime_tools)
+
+    def _is_empty() -> bool:
+        return not world.state() and not world.handlers
+
+    def _is_data_free() -> bool:
+        """Whether this world is empty because the agent has nothing for it to hold."""
+        return (
+            holds_no_business_state(contract)
+            or external_runtime
+            or native_runtime
+            or _runtime_only()
+        ) and _is_empty()
+
+    def _world_fingerprint() -> str:
+        return _digest({"state": world.state(), "handlers": world.handlers})
 
     gaps = (
         json.loads((destination / TEMPLATE_GAPS).read_text(encoding="utf-8"))
@@ -4355,22 +4390,8 @@ def world_tools(
     async def add_world_check(args: dict[str, Any]) -> dict[str, Any]:
         if native_runtime:
             return _err(NATIVE_RUNTIME_HELP)
-        runtime_tools = _runtime_owned()
-        runtime_only = bool(contract.tools) and set(contract.tool_names()).issubset(
-            runtime_tools
-        )
-        if (
-            (
-                holds_no_business_state(contract)
-                or external_runtime
-                or native_runtime
-                or runtime_only
-            )
-            and not world.state()
-            and not world.handlers
-            # A database the agent keeps its records in needs this world's baseline.
-            and not (_baseline_database() and not _seeds_itself(contract))
-        ):
+        # A database the agent keeps its records in needs this world's baseline.
+        if _is_data_free() and not _needed_baseline():
             return _ok(
                 "World-data checks are not applicable: this conversational agent has no "
                 "business state or custom tools. Do not invent data or empty-world checks. "
@@ -4379,12 +4400,22 @@ def world_tools(
             )
         name = str(args["name"])
         source = str(args["code"])
+        rewrite = (_world_fingerprint(), name) if name in world_checks else None
+        if rewrite and check_rewrites.get(rewrite, 0) >= _MAX_WORLD_CHECK_REWRITES:
+            return _err(
+                "Refused: add_world_check has been retried repeatedly without changing "
+                "the world's data or handlers. Stop rewriting or probing checks; change "
+                "the world's schema/seed data or handlers first, or stop and report what "
+                "is blocking you."
+            )
         outcome = run_world_check(source, world, name=name)
         if outcome.broken:
             return _err(
                 f"{name} is not a working check: {outcome.said}\n\n"
                 f"{_shapes(world)}\n\n{WORLD_CHECK_HELP}"
             )
+        if rewrite:
+            check_rewrites[rewrite] = check_rewrites.get(rewrite, 0) + 1
         world_checks[name] = source
         _keep_draft()
         held = "holds" if outcome.held else f"fails right now: {outcome.said}"
@@ -4409,7 +4440,8 @@ def world_tools(
             )
         _runtime_owned()
         report = _probed()
-        failing, cannot_fail, survived = _verified()
+        data_free = _is_data_free() and not _needed_baseline()
+        failing, cannot_fail, survived = ([], [], {}) if data_free else _verified()
         remaining = tuple(sorted([
             *(f"{one.kind}:{one.name}:{one.detail}" for one in report.failures),
             *(f"check:{name}" for name in failing),
@@ -4426,7 +4458,7 @@ def world_tools(
                 "say what you are stuck on."
             )
         own = ""
-        if world_checks:
+        if world_checks and not data_free:
             own = f"\n{len(world_checks) - len(failing)}/{len(world_checks)} of your own world checks hold"
             if failing:
                 own += "\n  failing: " + ", ".join(failing)
@@ -4445,9 +4477,7 @@ def world_tools(
         else:
             own = (
                 "\nWorld-data checks are not applicable to this empty world: the agent holds no business data."
-                if holds_no_business_state(contract)
-                and not world.state()
-                and not world.handlers
+                if data_free
                 else "\nNo world checks of your own yet. Add them with add_world_check."
             )
         listed = ""
@@ -5657,10 +5687,7 @@ def world_tools(
         from ..actors import ensure_caller
 
         ensure_caller(destination)
-        runtime_tools = _runtime_owned()
-        runtime_only = bool(contract.tools) and set(contract.tool_names()).issubset(
-            runtime_tools
-        )
+        runtime_only = _runtime_only()
         strayed = _tables_the_source_lacks(world.state(), source_root, contract, world)
         if strayed and _still_refusing(unmovable, "schema", strayed):
             return _err(
@@ -5680,20 +5707,15 @@ def world_tools(
             )
         if refusal := json_refusal():
             return refusal
-        data_free = (
-            (
-                holds_no_business_state(contract)
-                or external_runtime
-                or native_runtime
-                or runtime_only
-            )
-            and not world.state()
-            and not world.handlers
-        )
+        data_free = _is_data_free()
         # An empty world for a database the agent keeps its records in saves no baseline
         # and no checks, and nothing says so until a later stage needs the data. It is
         # refused, unless the contract names the agent's own loader for that database.
-        unseeded = _baseline_database() if data_free else ""
+        unseeded = (
+            _baseline_database()
+            if data_free or (not contract.tools and _is_empty())
+            else ""
+        )
         if unseeded and not _seeds_itself(contract):
             schema_from = str(getattr(contract.data_store, "schema_from", "") or "")
             return _err(
@@ -5743,6 +5765,19 @@ def world_tools(
                 + "\nPreserve useful source records, but replace predictable credentials and add "
                 "realistic varied baseline records through seed."
             )
+        # Every mutation leaves an empty world as it was, so no check of it can ever fail:
+        # ask for what the world is missing, not for checks.
+        if (
+            not data_free
+            and _is_empty()
+            and gaps.get("unchecked") != _digest(world.state())
+        ):
+            return _err(
+                "Not saved. This world holds no collections or handlers yet, so world checks "
+                "cannot verify anything against it. Create the schema with create_schema and "
+                "seed baseline records with seed (or adopt the agent's tools and state) "
+                "before adding world checks and saving."
+            )
         # The world has to prove itself, and the proof has to be capable of failing. Both halves
         # matter: checks nobody wrote verify nothing, and checks that pass a world with no data
         # and no working tools verify nothing either.
@@ -5756,7 +5791,12 @@ def world_tools(
                 "add_world_check: what has to be true for this world to be worth testing "
                 "against, as code.\n\n" + WORLD_CHECK_HELP
             )
-        failing, cannot_fail, _survived = _verified()
+        if data_free:
+            # Checks a draft or an earlier save left behind have nothing to inspect here.
+            world_checks.clear()
+            failing, cannot_fail, _survived = [], [], {}
+        else:
+            failing, cannot_fail, _survived = _verified()
         if failing:
             return _err(
                 "Not saved. These of your own world checks do not hold: "
@@ -5764,13 +5804,26 @@ def world_tools(
                 + ".\nFix the world, or the check if the check is what is wrong."
             )
         if cannot_fail:
+            fingerprint = _world_fingerprint()
+            blind_save_refusals[fingerprint] = (
+                blind_save_refusals.get(fingerprint, 0) + 1
+            )
+            stuck = ""
+            if blind_save_refusals[fingerprint] >= _BLIND_SAVE_STUCK_THRESHOLD:
+                stuck = (
+                    "\n\nThis is the third or later save_world refusal where checks stayed "
+                    "green through all world mutations while the world's data and handlers "
+                    "did not change. Stop rewriting checks to bypass mutation testing; "
+                    "change the world's data or handlers first, or stop and report what "
+                    "is blocking you."
+                )
             return _err(
                 "Not saved. These checks stayed green through all world mutations (empty "
                 "data, silenced tools, missing collections, and unexpected records): "
                 + ", ".join(cannot_fail)
                 + ".\nA check has to inspect something that could actually be wrong. Make each "
                 "of them read the part of the world it claims to be about, and fail when it is "
-                "missing."
+                "missing." + stuck
             )
         # The environment is not only the world. Every scenario is a delta on what is built
         # here, so a catalogue nobody wrote means every scenario invents its own wording and
