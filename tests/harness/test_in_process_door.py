@@ -3167,3 +3167,46 @@ def test_with_in_process_door_populates_declared_tool_args_env():
         "get_cart": [],
     }
 
+    # Resealing through _with_source_tool_trace + _with_door_bindings preserves both trace-only and door args.
+    from fi.alk.harness.bundle_author_v2 import (
+        _with_door_bindings,
+        _with_source_tool_trace,
+    )
+
+    tools = [
+        {"name": "add_to_cart", "args": ["product_id", "quantity"]},
+        {"name": "get_cart", "args": []},
+        {"name": "trace_only_tool", "args": ["query"]},
+    ]
+    traced = _with_source_tool_trace(
+        updated.processes,
+        control_service="agent",
+        bindings=[
+            {
+                "name": "trace_only_tool",
+                "module": "shopping.extra",
+                "callable": "trace_only_tool",
+            }
+        ],
+        tools=tools,
+    )
+    resealed = _with_door_bindings(
+        traced,
+        control_service="agent",
+        tool_entrypoints=[
+            {
+                "tool": "add_to_cart",
+                "mode": "construct",
+                "module": "shopping.executor",
+                "callable": "Executor._add_to_cart",
+            }
+        ],
+        language="python",
+        tools=tools,
+    )
+    resealed_agent = next(p for p in resealed if p.name == "agent")
+    assert json.loads(resealed_agent.environment["ALK_TOOL_DECLARED_ARGS"]) == {
+        "add_to_cart": ["product_id", "quantity"],
+        "trace_only_tool": ["query"],
+    }
+

@@ -10777,24 +10777,43 @@ def _with_door_bindings(
     ):
         return list(processes)
     bound = in_process_door_bindings(tool_entrypoints, language)
-    declared_args = _declared_tool_args_for_bindings(tools, bound)
     read_tools = declared_read_tools(tool_entrypoints)
     updated = []
     for process in processes:
         if isinstance(process, SourceProcess) and process.name == control_service:
+            drop_keys = (
+                {"ALK_WORLD_DOOR_BINDINGS", "ALK_TOOL_DECLARED_ARGS"}
+                if tools is not None
+                else {"ALK_WORLD_DOOR_BINDINGS"}
+            )
             environment = {
                 key: value
                 for key, value in process.environment.items()
-                if key not in {"ALK_WORLD_DOOR_BINDINGS", "ALK_TOOL_DECLARED_ARGS"}
+                if key not in drop_keys
             }
             if bound:
                 environment["ALK_WORLD_DOOR_BINDINGS"] = json.dumps(
                     bound, sort_keys=True
                 )
-            if declared_args:
-                environment["ALK_TOOL_DECLARED_ARGS"] = json.dumps(
-                    declared_args, sort_keys=True
+            if tools is not None:
+                trace_bindings: list[Mapping[str, Any]] = []
+                raw_trace = process.environment.get("ALK_TOOL_TRACE_BINDINGS", "")
+                if raw_trace:
+                    try:
+                        parsed = json.loads(raw_trace)
+                        if isinstance(parsed, list):
+                            trace_bindings = [
+                                item for item in parsed if isinstance(item, Mapping)
+                            ]
+                    except ValueError:
+                        pass
+                declared_args = _declared_tool_args_for_bindings(
+                    tools, [*trace_bindings, *bound]
                 )
+                if declared_args:
+                    environment["ALK_TOOL_DECLARED_ARGS"] = json.dumps(
+                        declared_args, sort_keys=True
+                    )
             run = run_bound_script_as_module(
                 process.run_command, bound, process.environment
             )
@@ -12152,6 +12171,7 @@ def _carry_contract(
                 processes,
                 control_service=manifest.runtime.control_service or "",
                 bindings=bindings,
+                tools=body.get("tools"),
             )
         )
         if bindings:
@@ -12167,6 +12187,7 @@ def _carry_contract(
         else str(
             (runtime if isinstance(runtime, dict) else {}).get("language") or "python"
         ),
+        tools=body.get("tools"),
     )
     return True, processes, metadata
 
