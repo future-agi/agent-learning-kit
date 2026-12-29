@@ -224,10 +224,17 @@ def _build_synth_row(
     family = str(extra.get("family") or "transcription").strip() or "transcription"
     prompt = str(extra.get("prompt") or DEFAULT_ASR_PROMPT).strip() or DEFAULT_ASR_PROMPT
     stanza_mutations = processed.stanza.get("mutations") if isinstance(processed.stanza, Mapping) else ()
-    has_crosstalk = bool(
-        (script.crosstalk_text or "").strip()
-        or (isinstance(stanza_mutations, Sequence) and "call_center_crosstalk" in stanza_mutations)
+    has_crosstalk_mut = isinstance(stanza_mutations, Sequence) and not isinstance(
+        stanza_mutations, (str, bytes)
+    ) and any(
+        (
+            isinstance(m, Mapping)
+            and str(m.get("operator") or m.get("op") or "").strip().lower() == "call_center_crosstalk"
+        )
+        or (isinstance(m, str) and m.strip().lower() == "call_center_crosstalk")
+        for m in stanza_mutations
     )
+    has_crosstalk = bool((script.crosstalk_text or "").strip() or has_crosstalk_mut)
     if has_crosstalk:
         prompt = _ensure_crosstalk_focus_prompt(prompt)
     corpus_lang = _normalize_corpus_language(script.language)
@@ -1558,6 +1565,7 @@ def materialize_utterance(
                 "acoustic_profile": profile,
                 "acoustic_stanza": processed.stanza,
                 "duration_s": round(processed.duration_s, 4),
+                "has_crosstalk": has_crosstalk_trap,
                 "overlap_ratio": 0.0,
                 "silence_ratio": round(float(processed.metrics.get("silence_ratio", 0.0)), 4),
                 "speaker_count": 1,

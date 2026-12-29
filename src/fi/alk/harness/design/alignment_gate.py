@@ -1414,6 +1414,18 @@ def _audit_speech_stage_b(
         target_speaker = str(
             ground_truth.get("target_speaker") or meta.get("target_speaker") or ""
         ).strip().lower()
+        def _has_crosstalk_mutation(entries: Any) -> bool:
+            if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+                return False
+            for entry in entries:
+                if isinstance(entry, Mapping):
+                    op_name = str(entry.get("operator") or entry.get("op") or "").strip().lower()
+                    if op_name == "call_center_crosstalk":
+                        return True
+                elif isinstance(entry, str) and entry.strip().lower() == "call_center_crosstalk":
+                    return True
+            return False
+
         stanza_mutations = (
             meta.get("acoustic_stanza", {}).get("mutations")
             if isinstance(meta.get("acoustic_stanza"), Mapping)
@@ -1426,11 +1438,8 @@ def _audit_speech_stage_b(
             or meta.get("crosstalk")
             or meta.get("has_crosstalk")
             or meta.get("crosstalk_voice_id")
-            or (
-                isinstance(stanza_mutations, Sequence)
-                and not isinstance(stanza_mutations, (str, bytes))
-                and "call_center_crosstalk" in stanza_mutations
-            )
+            or _has_crosstalk_mutation(stanza_mutations)
+            or _has_crosstalk_mutation(ground_truth.get("mutations_applied"))
         )
         is_multi_speaker_or_crosstalk = (
             obs_speakers >= 2 or min_speakers >= 2 or has_crosstalk

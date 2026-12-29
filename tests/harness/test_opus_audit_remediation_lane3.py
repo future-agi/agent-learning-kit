@@ -1157,18 +1157,39 @@ def test_r3_p2_speech_single_speaker_and_crosstalk_and_schema_only_json_and_word
     )
     assert "speech.target_speaker_prompt_contract" not in mono.blocking_check_ids
 
-    # R3-P2-3: 1-speaker clip with call_center_crosstalk in acoustic_stanza MUST trigger target_speaker_prompt_contract
+    # R3-P2-3 / R4-P2-1: 1-speaker clip with real dict call_center_crosstalk in acoustic_stanza OR mutations_applied
     ct_mono = audit_materialized_scenario(
         {
             "scenario_key": "ct_mono_speech",
             "modality": "speech_asr",
             "verifier_id": "asr_error_rate.v1",
             "instruction": "Transcribe the spoken audio verbatim.",
-            "metadata": {"speaker_count": 1, "acoustic_stanza": {"mutations": ["call_center_crosstalk"]}},
+            "metadata": {
+                "speaker_count": 1,
+                "acoustic_stanza": {
+                    "mutations": [{"operator": "call_center_crosstalk", "snr_db": 10.0, "seed": 1009}]
+                },
+            },
         },
         {"verifier_id": "asr_error_rate.v1", "reference": "Hello world"},
     )
     assert "speech.target_speaker_prompt_contract" in ct_mono.blocking_check_ids
+
+    ct_gt_mut = audit_materialized_scenario(
+        {
+            "scenario_key": "ct_gt_mut_speech",
+            "modality": "speech_asr",
+            "verifier_id": "asr_error_rate.v1",
+            "instruction": "Transcribe the spoken audio verbatim.",
+            "metadata": {"speaker_count": 1},
+        },
+        {
+            "verifier_id": "asr_error_rate.v1",
+            "reference": "Hello world",
+            "mutations_applied": [{"operator": "call_center_crosstalk", "snr_db": 10.0}],
+        },
+    )
+    assert "speech.target_speaker_prompt_contract" in ct_gt_mut.blocking_check_ids
 
     # R3-P2-5: Schema-only JSON entity prompt {"transcript": "...", "entities": {"gstin": "..."}} passes!
     schema_only = audit_materialized_scenario(

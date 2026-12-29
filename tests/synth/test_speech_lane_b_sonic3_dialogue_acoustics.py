@@ -936,5 +936,46 @@ def test_r3_p1_1_generate_speech_rows_single_utterance_crosstalk_trap_prompt(tmp
     assert "crosstalk" in row.prompt.lower()
     assert json.loads(row.metadata_json).get("has_crosstalk") is True
 
+    # Also test R4-P1-1: explicit call_center_crosstalk mutation (empty script.crosstalk_text) -> dict in stanza["mutations"]
+    spec_mut = SynthSpec(
+        modality="speech_asr",
+        domain="hinglish_support",
+        count=1,
+        seed=62,
+        perturb_profile="telephony_8k",
+        languages=("hinglish",),
+        extra={
+            "mode": "single",
+            "hard_content_category": "spelled_gstin",
+            "entity_extraction": False,
+            "tts_backend": "cartesia",
+            "mutations": [{"op": "call_center_crosstalk", "snr_db": 10.0}],
+        },
+    )
+    rows_mut, _ = generate_speech_rows(spec_mut, tts_backend=backend, cache_dir=tmp_path / "cache")
+    assert len(rows_mut) == 1
+    meta_mut = json.loads(rows_mut[0].metadata_json)
+    assert any(
+        isinstance(m, dict) and m.get("operator") == "call_center_crosstalk"
+        for m in (meta_mut.get("acoustic_stanza") or {}).get("mutations", [])
+    )
+    assert meta_mut.get("has_crosstalk") is True
+    assert "foreground" in rows_mut[0].prompt.lower()
+
+    # And materialize_utterance emits metadata["has_crosstalk"] = True for crosstalk_trap!
+    res_utt = materialize_utterance(
+        {
+            "domain": "hinglish_support",
+            "hard_content_category": "crosstalk_trap",
+            "entity_extraction": False,
+            "tts_backend": "cartesia",
+        },
+        seed=63,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_utt.metadata.get("has_crosstalk") is True
+
 
 
