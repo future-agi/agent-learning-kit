@@ -24,7 +24,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 import yaml
@@ -145,7 +145,7 @@ from .runtime_selection import (
     bounded_yaml_load,
     select_runtime,
 )
-from .agent_type_check import EXIT_REFUSED
+from .agent_type_check import EXIT_REFUSED, _is_python_manifest
 from .source_folder import (
     SubfolderNotFound,
     agent_folder,
@@ -1142,27 +1142,51 @@ _COMPOSE_WALK_SKIP_DIRS = VENDOR_DIR_NAMES | frozenset(
 )
 
 
-def _contained_compose_files(source: Path, *, limit: int = 1024) -> list[str]:
-    """Return sorted relative POSIX paths to non-symlink Compose files inside ``source``."""
+class _WalkTruncated(Exception):
+    """Raised when ``_iter_contained_files`` exceeds its directory budget."""
+
+
+def _iter_contained_files(
+    source: Path,
+    *,
+    match: Callable[[Path], bool] | None = None,
+    skip_dirs: frozenset[str] = _COMPOSE_WALK_SKIP_DIRS,
+    skip_hidden: bool = False,
+    allow_file_symlinks: bool = False,
+    max_dirs: int | None = None,
+) -> Iterator[tuple[Path, str]]:
+    """Yield ``(candidate, rel_posix)`` for matching regular files contained inside ``source``.
+
+    Skips directory symlinks, ``skip_dirs`` (and optionally dot-directories), and any file whose
+    resolved path escapes ``source`` (or any file symlink unless ``allow_file_symlinks`` is True).
+    Raises ``_WalkTruncated`` when ``max_dirs`` is exceeded.
+    """
     if not source.is_dir() or source.is_symlink():
-        return []
+        return
     try:
         resolved_root = source.resolve()
     except OSError:
-        return []
-    found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+        return
+    visited_dirs = 0
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        visited_dirs += 1
+        if max_dirs is not None and visited_dirs > max_dirs:
+            raise _WalkTruncated
         current = Path(dirpath)
         dirnames[:] = [
             name
             for name in sorted(dirnames)
-            if name not in _COMPOSE_WALK_SKIP_DIRS and not (current / name).is_symlink()
+            if name not in skip_dirs
+            and (not skip_hidden or not name.startswith("."))
+            and not (current / name).is_symlink()
         ]
         for filename in sorted(filenames):
-            if filename not in COMPOSE_FILE_NAMES:
-                continue
             candidate = current / filename
-            if candidate.is_symlink() or not candidate.is_file():
+            if match is not None and not match(candidate):
+                continue
+            if (
+                not allow_file_symlinks and candidate.is_symlink()
+            ) or not candidate.is_file():
                 continue
             try:
                 resolved = candidate.resolve()
@@ -1170,9 +1194,19 @@ def _contained_compose_files(source: Path, *, limit: int = 1024) -> list[str]:
                 continue
             if not resolved.is_relative_to(resolved_root):
                 continue
-            found.append(candidate.relative_to(source).as_posix())
-            if len(found) >= limit:
-                return sorted(found)
+            yield candidate, candidate.relative_to(resolved_root).as_posix()
+
+
+def _contained_compose_files(source: Path, *, limit: int = 1024) -> list[str]:
+    """Return sorted relative POSIX paths to non-symlink Compose files inside ``source``."""
+    found: list[str] = []
+    for _, rel in _iter_contained_files(
+        source,
+        match=lambda path: path.name in COMPOSE_FILE_NAMES,
+    ):
+        found.append(rel)
+        if len(found) >= limit:
+            return sorted(found)
     return sorted(found)
 
 
@@ -2587,13 +2621,13 @@ _NODE_WORKSPACE_BIN = (
     'exec "$r/node_modules/.bin/$b" "$@"',
     "alk-node-bin",
 )
+_BUN_LOCK_FILES = ("bun.lock", "bun.lockb")
 _NODE_ALL_LOCKS = (
     "package-lock.json",
     "pnpm-lock.yaml",
     "yarn.lock",
     "npm-shrinkwrap.json",
-    "bun.lock",
-    "bun.lockb",
+    *_BUN_LOCK_FILES,
 )
 _NODE_SUPPORTED_LOCK_MANAGERS = {
     "package-lock.json": "npm",
@@ -2625,7 +2659,6 @@ _NODE_PIN_RE = re.compile(
     r"^(npm|pnpm|yarn)@([0-9]+)\.[0-9]+\.[0-9]+(?:\+sha(?:1|224|256|384|512)\.[0-9a-f]+)?$"
 )
 _BUN_PIN_RE = re.compile(r"^bun@[0-9]+\.[0-9]+\.[0-9]+$")
-_BUN_LOCK_FILES = ("bun.lock", "bun.lockb")
 _JS_MANIFEST_REFUSAL_CODES = frozenset(
     {
         "runtime_bun_package_manager_missing",
@@ -2843,19 +2876,59 @@ _OTHER_RUNNABLE_MANIFEST_NAMES = frozenset(
 _JS_MANIFEST_WALK_MAX_DIRS = 4096
 
 
-def _is_other_runnable_manifest(filename: str) -> bool:
-    if filename in _OTHER_RUNNABLE_MANIFEST_NAMES:
+def _is_other_runnable_manifest(path: Path) -> bool:
+    if path.name in _OTHER_RUNNABLE_MANIFEST_NAMES or _is_python_manifest(path):
         return True
-    lowered = filename.lower()
-    return lowered.startswith("requirements") and lowered.endswith(".txt")
+    lowered = path.name.lower()
+    return lowered.endswith(".py") or (
+        "compose" in lowered and lowered.endswith((".yml", ".yaml"))
+    )
+
+
+def _workspace_member_spec(
+    ws_root: Path,
+    member: Path,
+    ws_manifest: dict[str, Any],
+    ws_pnpm_doc: Mapping[str, Any] | None,
+    *,
+    lock_manager: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the active workspace spec when ``member`` belongs to ``ws_root``, else None.
+
+    When ``lock_manager`` is provided, enforces that pnpm uses ``pnpm-workspace.yaml``
+    (``packages``) and npm/yarn use ``package.json`` (``workspaces``). When ``lock_manager``
+    is None (manifest-refusal checks where no lockfile matched), accepts either declaration.
+    """
+    from .instrumentation_evidence import names_workspace_member
+
+    specs: list[dict[str, Any]] = []
+    if lock_manager == "pnpm":
+        if ws_pnpm_doc is not None and isinstance(ws_pnpm_doc.get("packages"), list):
+            specs.append({"workspaces": ws_pnpm_doc["packages"]})
+    elif lock_manager is not None:
+        if "workspaces" in ws_manifest:
+            specs.append(ws_manifest)
+    else:
+        if ws_pnpm_doc is not None and isinstance(ws_pnpm_doc.get("packages"), list):
+            specs.append({"workspaces": ws_pnpm_doc["packages"]})
+        if "workspaces" in ws_manifest:
+            specs.append(ws_manifest)
+
+    if not specs:
+        return None
+    if member == ws_root:
+        return specs[0]
+    member_rel = member.relative_to(ws_root).as_posix()
+    for spec in specs:
+        if names_workspace_member(spec, member_rel):
+            return spec
+    return None
 
 
 def _checked_js_package_dirs(
     source_root: Path, member_root: Path, pkg_dir: Path
 ) -> tuple[frozenset[Path], Path]:
     """Return all package dirs belonging to this JS manifest check and the primary manifest dir."""
-    from .instrumentation_evidence import names_workspace_member
-
     checked: set[Path] = {member_root, pkg_dir}
     manifest_dir = pkg_dir
     pkg_json = pkg_dir / "package.json"
@@ -2870,73 +2943,45 @@ def _checked_js_package_dirs(
             ws_root = pkg_dir
             ws_manifest = {}
             ws_pnpm_doc = None
-        if is_workspace:
-            if pkg_dir == ws_root:
-                checked.add(ws_root)
-                manifest_dir = ws_root
-            else:
-                member_rel = pkg_dir.relative_to(ws_root).as_posix()
-                listed = False
-                if (
-                    ws_pnpm_doc is not None
-                    and isinstance(ws_pnpm_doc.get("packages"), list)
-                    and names_workspace_member(
-                        {"workspaces": ws_pnpm_doc["packages"]}, member_rel
-                    )
-                ):
-                    listed = True
-                elif "workspaces" in ws_manifest and names_workspace_member(
-                    ws_manifest, member_rel
-                ):
-                    listed = True
-                if listed:
-                    checked.add(ws_root)
-                    manifest_dir = ws_root
+        if (
+            is_workspace
+            and _workspace_member_spec(ws_root, pkg_dir, ws_manifest, ws_pnpm_doc)
+            is not None
+        ):
+            checked.add(ws_root)
+            manifest_dir = ws_root
     return frozenset(checked), manifest_dir
 
 
 def _has_other_runnable_target(
     source_root: Path, checked_pkg_dirs: frozenset[Path]
 ) -> bool:
-    """Return True when ``source_root`` has a Compose file, Python manifest, or another ``package.json``."""
+    """Return True when ``source_root`` has a Compose file, Python file/manifest, or another ``package.json``."""
     if not source_root.is_dir() or source_root.is_symlink():
         return True
     try:
-        resolved_root = source_root.resolve()
+        source_root.resolve()
     except OSError:
         return True
     checked_resolved = frozenset(path.resolve() for path in checked_pkg_dirs)
-    visited_dirs = 0
-    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-        visited_dirs += 1
-        if visited_dirs > _JS_MANIFEST_WALK_MAX_DIRS:
-            return True
-        current = Path(dirpath)
-        dirnames[:] = [
-            name
-            for name in sorted(dirnames)
-            if name not in _JS_MANIFEST_WALK_SKIP_DIRS
-            and not name.startswith(".")
-            and not (current / name).is_symlink()
-        ]
-        for filename in sorted(filenames):
-            is_pkg = filename == "package.json"
-            if not is_pkg and not _is_other_runnable_manifest(filename):
-                continue
-            candidate = current / filename
-            if not candidate.is_file():
-                continue
-            try:
-                resolved_candidate = candidate.resolve()
-            except OSError:
-                continue
-            if not resolved_candidate.is_relative_to(resolved_root):
-                continue
-            if is_pkg:
-                if current.resolve() not in checked_resolved:
+    try:
+        for candidate, _ in _iter_contained_files(
+            source_root,
+            match=lambda path: (
+                path.name == "package.json" or _is_other_runnable_manifest(path)
+            ),
+            skip_dirs=_JS_MANIFEST_WALK_SKIP_DIRS,
+            skip_hidden=True,
+            allow_file_symlinks=True,
+            max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
+        ):
+            if candidate.name == "package.json":
+                if candidate.parent.resolve() not in checked_resolved:
                     return True
             else:
                 return True
+    except _WalkTruncated:
+        return True
     return False
 
 
@@ -3098,20 +3143,14 @@ def refuse_saved_native_js_lockfile(
     folder: Path, source: Path, *, subfolder: str = ""
 ) -> str | None:
     """``native_js_lockfile_refusal`` for the contract saved in ``folder``, written for the build."""
-    from .failure_file import write_failure_file
-    from .understand import load
+    from .failure_file import refuse_saved_contract_with
 
-    try:
-        contract = load(folder)
-    except (OSError, ValueError):
-        return None
-    if contract is None:
-        return None
-    failure = native_js_lockfile_refusal(source, contract, subfolder=subfolder)
-    if failure is None:
-        return None
-    write_failure_file(failure, folder)
-    return failure.code
+    return refuse_saved_contract_with(
+        folder,
+        lambda contract: native_js_lockfile_refusal(
+            source, contract, subfolder=subfolder
+        ),
+    )
 # The only Node options v1 runs, from Node 22.11 `node --help` (V8's for the three `joined` ones), by how
 # each takes its value: `flag` none, `value` the next argument or `=`, `joined` only `=`, `preload` a module
 # loaded before the entry script. A relative or absolute preload is a file in the package that sealing
@@ -4361,8 +4400,6 @@ def _select_node_major(
 
 def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     """Native Node: single package or listed npm/pnpm/yarn workspace member installed from its root lockfile or unlocked npm manifest."""
-    from .instrumentation_evidence import names_workspace_member
-
     command = list(kwargs.get("run_override") or [])
     if (
         kwargs.get("extras")
@@ -4406,19 +4443,15 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         ws_doc = None
 
     if is_workspace:
-        if lock_manager == "pnpm":
-            if ws_doc is None or "packages" not in ws_doc:
-                # pnpm ignores package.json "workspaces"; require pnpm-workspace.yaml packages.
-                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
-            ws_spec: dict[str, Any] = {"workspaces": ws_doc["packages"]}
-        else:
-            if "workspaces" not in ws_manifest:
-                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
-            ws_spec = ws_manifest
-        if member != ws_root:
-            member_rel = member.relative_to(ws_root).as_posix()
-            if not names_workspace_member(ws_spec, member_rel):
-                raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
+        ws_spec = _workspace_member_spec(
+            ws_root,
+            member,
+            ws_manifest,
+            ws_doc,
+            lock_manager=lock_manager,
+        )
+        if ws_spec is None:
+            raise BundleAuthorError(_NODE_LAYOUT_UNSUPPORTED)
 
     if lock_name is None:
         manifests_to_check = [ws_manifest]

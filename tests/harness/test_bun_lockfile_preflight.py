@@ -18,6 +18,7 @@ from fi.alk.harness.authoring_runtime_validation import (
 )
 from fi.alk.harness.bundle_author_v2 import (
     BundleAuthorError,
+    _contained_compose_files,
     _plan_source_process,
     native_js_lockfile_refusal,
     resolve_environment_plan,
@@ -875,6 +876,65 @@ def test_compose_python_agent_with_unbuildable_web_sidecar_stays_repairable(
             ("docker-compose.yml",),
             id="native-bun-contract-with-compose-python-agent",
         ),
+        pytest.param(
+            {
+                "package.json": {"name": "root", "scripts": {"start": "node server.js"}},
+                "bun.lock": "{}",
+                "server.js": "",
+                "agent/main.py": "import uvicorn\n",
+                "agent/requirements/base.txt": "fastapi\nuvicorn\n",
+            },
+            {"language": "node", "command": ["node", "server.js"], "execution": "native"},
+            {
+                "language": "python",
+                "workdir": "agent",
+                "command": ["python", "main.py"],
+                "requirements_files": ["requirements/base.txt"],
+            },
+            ("agent/main.py",),
+            id="root-node-read-with-agent-requirements-base-txt",
+        ),
+        pytest.param(
+            {
+                "package.json": {"name": "root", "scripts": {"start": "node server.js"}},
+                "bun.lock": "{}",
+                "server.js": "",
+                "agent/main.py": "print('ok')\n",
+            },
+            {"language": "node", "command": ["node", "server.js"], "execution": "native"},
+            {"language": "python", "workdir": "agent", "command": ["python", "main.py"]},
+            ("agent/main.py",),
+            id="root-node-read-with-manifestless-python-agent",
+        ),
+        pytest.param(
+            {
+                "package.json": {"name": "root"},
+                "bun.lock": "{}",
+                "server.ts": "Bun.serve({port:4111,fetch:()=>new Response('ok')});\n",
+                "main.py": "print('ok')\n",
+                "docker-compose.prod.yml": (
+                    "services:\n"
+                    "  agent:\n"
+                    "    build: .\n"
+                    "    command: python main.py\n"
+                    "    ports: ['4111:4111']\n"
+                ),
+            },
+            {
+                "language": "bun",
+                "command": ["bun", "run", "server.ts"],
+                "execution": "native",
+            },
+            {
+                "execution": "compose",
+                "compose_file": "docker-compose.prod.yml",
+                "service": "agent",
+                "language": "python",
+                "command": ["python", "main.py"],
+            },
+            ("docker-compose.prod.yml",),
+            id="native-bun-contract-with-docker-compose-prod-yml",
+        ),
     ],
 )
 def test_multi_target_repos_stay_repairable_when_contract_points_at_unbuildable_js(
@@ -919,7 +979,7 @@ def test_non_control_process_and_ignored_dirs_and_sole_subfolder_rules(
         )
     assert sidecar_exc.value.reason is None
 
-    # 2. Manifests inside node_modules / .venv / dist / .next do not suppress refusal.
+    # 2. Manifests, .py files, and Compose files inside skipped dirs do not suppress refusal.
     ignored_repo = tmp_path / "ignored"
     ignored_repo.mkdir()
     _write_repo_files(
@@ -929,8 +989,11 @@ def test_non_control_process_and_ignored_dirs_and_sole_subfolder_rules(
             "bun.lock": "{}",
             "server.ts": "Bun.serve({port:4111,fetch:()=>new Response('ok')});\n",
             "node_modules/dep/package.json": {"name": "dep"},
+            "node_modules/dep/helper.py": "print('ignored')\n",
             ".venv/lib/pyproject.toml": "[project]\nname = 'venv'\n",
+            ".venv/lib/site.py": "print('ignored')\n",
             "dist/package.json": {"name": "dist"},
+            "dist/docker-compose.prod.yml": "services: {}\n",
             ".next/package.json": {"name": "next"},
         },
     )
@@ -972,3 +1035,65 @@ def test_non_control_process_and_ignored_dirs_and_sole_subfolder_rules(
         owner=RepairOwner.SOURCE,
     )
     assert str(sub_exc.value) == sub_failure.message
+
+
+@pytest.mark.parametrize(
+    "compose_name",
+    ["docker-compose.prod.yml", "docker-compose.dev.yml", "compose.agent.yaml"],
+)
+def test_named_compose_variant_without_python_keeps_repair_loop(
+    tmp_path: Path, compose_name: str
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_repo_files(
+        source,
+        {
+            "package.json": {"name": "app", "scripts": {"start": "bun run server.ts"}},
+            "bun.lock": "{}",
+            "server.ts": "Bun.serve({port:4111,fetch:()=>new Response('ok')});\n",
+            "Dockerfile": 'FROM oven/bun:1\nCOPY . .\nRUN bun install\nCMD ["bun","run","server.ts"]\n',
+            compose_name: (
+                "services:\n"
+                "  agent:\n"
+                "    build: .\n"
+                "    ports: ['4111:4111']\n"
+            ),
+        },
+    )
+    contract = _contract(
+        language="bun", command=["bun", "run", "server.ts"], execution="native"
+    )
+    assert native_js_lockfile_refusal(source, contract) is None
+    with pytest.raises(BundleAuthorError) as exc_info:
+        _plan_source_process(
+            source,
+            **_plan_kwargs(source, language="bun", command=["bun", "run", "server.ts"]),
+        )
+    assert exc_info.value.reason is None
+
+
+def test_shared_walk_preserves_contained_compose_files_symlink_and_name_rules(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_repo_files(
+        source,
+        {
+            "docker-compose.yml": "services: {}\n",
+            "sub/compose.yaml": "services: {}\n",
+            "docker-compose.prod.yml": "services: {}\n",
+            "node_modules/pkg/docker-compose.yml": "services: {}\n",
+            ".venv/docker-compose.yml": "services: {}\n",
+        },
+    )
+    (source / "linked-dir").symlink_to(outside, target_is_directory=True)
+    (source / "compose.yml").symlink_to(outside / "docker-compose.yml")
+
+    assert _contained_compose_files(source) == ["docker-compose.yml", "sub/compose.yaml"]
+    assert _contained_compose_files(source, limit=1) == ["docker-compose.yml"]
