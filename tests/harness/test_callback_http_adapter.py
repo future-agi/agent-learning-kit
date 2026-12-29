@@ -2298,15 +2298,27 @@ def test_pydantic_ai_non_overriding_and_delegating_subclasses_keep_framework_wra
 @pytest.mark.parametrize(
     ("entrypoint", "expected_t1", "expected_t2"),
     [
-        ("pyd_bind_sub:kwargs_super", "deps=default:turn=1:hello", "deps=default:turn=2:next"),
-        ("pyd_bind_sub:kwargs_super.run", "deps=default:turn=1:hello", "deps=default:turn=2:next"),
+        (
+            "pyd_bind_sub:kwargs_super",
+            "deps=default:turn=1:hello",
+            "deps=default:turn=2:next",
+        ),
+        (
+            "pyd_bind_sub:kwargs_super.run",
+            "deps=default:turn=1:hello",
+            "deps=default:turn=2:next",
+        ),
         ("pyd_bind_sub:varargs_super", "turn=1:hello", "turn=2:next"),
         ("pyd_bind_sub:varargs_super.run", "turn=1:hello", "turn=2:next"),
         ("pyd_bind_sub:sync_def_coro", "turn=1:hello", "turn=2:next"),
         ("pyd_bind_sub:sync_def_coro.run", "turn=1:hello", "turn=2:next"),
         ("pyd_bind_sub:wrapped_coro", "turn=1:hello", "turn=2:next"),
         ("pyd_bind_sub:wrapped_coro.run", "turn=1:hello", "turn=2:next"),
-        ("pyd_bind_sub:sync_super_agent.run_sync", "sync:turn=1:hello", "sync:turn=2:next"),
+        (
+            "pyd_bind_sub:sync_super_agent.run_sync",
+            "sync:turn=1:hello",
+            "sync:turn=2:next",
+        ),
         ("pyd_bind_sub:plain_question", "plain:hello", "plain:next"),
         ("pyd_bind_sub:plain_question.run", "plain:hello", "plain:next"),
         ("pyd_bind_sub:str_kwargs", "str-hist=0:hello", "str-hist=2:next"),
@@ -2332,7 +2344,7 @@ def test_pydantic_ai_bind_check_preserves_history_across_subclass_override_shape
         "        super().__init__(\n"
         "            deps_type=DefaultDeps,\n"
         "            output_factory=lambda prompt, hist, deps: (\n"
-        "                f'deps={deps.tag if deps else None}:turn={sum(1 for m in hist for p in m.parts if hasattr(p, \"content\") and type(p).__name__ == \"UserPromptPart\") + 1}:{prompt}'\n"
+        '                f\'deps={deps.tag if deps else None}:turn={sum(1 for m in hist for p in m.parts if hasattr(p, "content") and type(p).__name__ == "UserPromptPart") + 1}:{prompt}\'\n'
         "            ),\n"
         "        )\n"
         "    async def run(self, user_prompt, **kwargs):\n"
@@ -2836,9 +2848,14 @@ def test_a_hayhooks_wrapper_overriding_chat_and_api_prefers_chat_and_keeps_histo
         {"role": "user", "content": "first"},
         {"role": "assistant", "content": "reply"},
     ]
-    assert _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="second") == single_expected
     assert (
-        _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="second", history=history)
+        _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="second")
+        == single_expected
+    )
+    assert (
+        _hayhooks_turn(
+            tmp_path, monkeypatch, entrypoint, text="second", history=history
+        )
         == multi_expected
     )
 
@@ -3112,6 +3129,153 @@ def test_hayhooks_wrapper_with_only_unfillable_run_api_still_selects_run_api(
     with pytest.raises(TypeError) as exc_info:
         _hayhooks_fillable_turn(tmp_path, monkeypatch, "ApiOnlyUnfillableWrapper")
     assert "'run_api'" in str(exc_info.value) and "'question'" in str(exc_info.value)
+
+
+def test_hayhooks_unfillable_run_api_beats_none_tier_chat_but_not_guess_or_plain_run(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
+    (tmp_path / "hh_unfill_api_fixture.py").write_text(
+        "import functools\n"
+        "from hayhooks import BasePipelineWrapper\n"
+        "\n"
+        "def _with_wraps(fn):\n"
+        "    @functools.wraps(fn)\n"
+        "    def wrapper(self, *args, **kwargs):\n"
+        "        return fn(self, *args, **kwargs)\n"
+        "    return wrapper\n"
+        "\n"
+        "def _bare(fn):\n"
+        "    def wrapper(self, *args, **kwargs):\n"
+        "        return fn(self, *args, **kwargs)\n"
+        "    return wrapper\n"
+        "\n"
+        "class _Base(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "def _unfillable_api(self, urls, question): return f'api:{urls}:{question}'\n"
+        "async def _unfillable_api_async(self, urls, question): return f'aapi:{urls}:{question}'\n"
+        "\n"
+        "def _no_arg(self): return 'chat:none'\n"
+        "async def _a_no_arg(self): return 'chat:none'\n"
+        "def _thread_id(self, thread_id): return f'chat:{thread_id}'\n"
+        "async def _a_thread_id(self, thread_id): return f'chat:{thread_id}'\n"
+        "def _session_id(self, session_id): return f'chat:{session_id}'\n"
+        "async def _a_session_id(self, session_id): return f'chat:{session_id}'\n"
+        "def _conv_id(self, conversation_id): return f'chat:{conversation_id}'\n"
+        "async def _a_conv_id(self, conversation_id): return f'chat:{conversation_id}'\n"
+        "def _model(self, model): return f'chat:{model}'\n"
+        "async def _a_model(self, model): return f'chat:{model}'\n"
+        "def _body(self, body): return f'chat:{body}'\n"
+        "async def _a_body(self, body): return f'chat:{body}'\n"
+        "def _var_kw(self, **kwargs): return 'chat:' + kwargs['prompt']\n"
+        "async def _a_var_kw(self, **kwargs): return 'chat:' + kwargs['prompt']\n"
+        "def _tid_kw(self, thread_id, **kwargs): return f'chat:{thread_id}'\n"
+        "async def _a_tid_kw(self, thread_id, **kwargs): return f'chat:{thread_id}'\n"
+        "def _question(self, question): return f'chat:{question}'\n"
+        "async def _a_question(self, question): return f'chat:{question}'\n"
+        "\n"
+        "_NONE_SHAPES = (\n"
+        "    ('NoArg', _no_arg, _a_no_arg),\n"
+        "    ('ThreadId', _thread_id, _a_thread_id),\n"
+        "    ('SessionId', _session_id, _a_session_id),\n"
+        "    ('ConvId', _conv_id, _a_conv_id),\n"
+        "    ('Model', _model, _a_model),\n"
+        "    ('Body', _body, _a_body),\n"
+        "    ('VarKw', _var_kw, _a_var_kw),\n"
+        "    ('TidKw', _tid_kw, _a_tid_kw),\n"
+        ")\n"
+        "_DECORATORS = (\n"
+        "    ('Plain', lambda fn: fn),\n"
+        "    ('Wraps', _with_wraps),\n"
+        "    ('Bare', _bare),\n"
+        ")\n"
+        "for _shape, _sync_fn, _async_fn in _NONE_SHAPES:\n"
+        "    for _mode, _chat_attr, _base_fn in (\n"
+        "        ('Sync', 'run_chat_completion', _sync_fn),\n"
+        "        ('Async', 'run_chat_completion_async', _async_fn),\n"
+        "    ):\n"
+        "        for _dec_name, _dec in _DECORATORS:\n"
+        "            _fn = _dec(_base_fn)\n"
+        "            for _api_tag, _api_attrs in (\n"
+        "                ('Api', {'run_api': _unfillable_api}),\n"
+        "                ('ApiAsync', {'run_api_async': _unfillable_api_async}),\n"
+        "                ('BothApi', {'run_api': _unfillable_api, 'run_api_async': _unfillable_api_async}),\n"
+        "            ):\n"
+        "                _cls = f'{_shape}{_mode}{_dec_name}{_api_tag}'\n"
+        "                globals()[_cls] = type(_cls, (_Base,), {_chat_attr: _fn, **_api_attrs})\n"
+        "\n"
+        "class GuessChatSyncAndUnfillableApi(_Base):\n"
+        "    run_chat_completion = _question\n"
+        "    run_api = _unfillable_api\n"
+        "\n"
+        "class GuessChatAsyncAndUnfillableApiAsync(_Base):\n"
+        "    run_chat_completion_async = _a_question\n"
+        "    run_api_async = _unfillable_api_async\n"
+        "\n"
+        "class NoneChatAndUnfillablePlainRun(_Base):\n"
+        "    run_chat_completion = _no_arg\n"
+        "    def run(self, a, b): return f'run:{a}:{b}'\n"
+        "\n"
+        "class NoneKwargsChatAndUnfillablePlainRun(_Base):\n"
+        "    run_chat_completion = _var_kw\n"
+        "    def run(self, a, b): return f'run:{a}:{b}'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    payload = {
+        "thread_id": "t1",
+        "messages": [{"role": "user", "content": "weather"}],
+        "new_message": {"role": "user", "content": "weather"},
+    }
+    with _isolated_modules("hayhooks", "hh_unfill_api_fixture"):
+        for shape in (
+            "NoArg",
+            "ThreadId",
+            "SessionId",
+            "ConvId",
+            "Model",
+            "Body",
+            "VarKw",
+            "TidKw",
+        ):
+            for mode in ("Sync", "Async"):
+                for dec_name in ("Plain", "Wraps", "Bare"):
+                    for api_tag, expected_api in (
+                        ("Api", "'run_api'"),
+                        ("ApiAsync", "'run_api_async'"),
+                        ("BothApi", "'run_api'"),
+                    ):
+                        cls_name = f"{shape}{mode}{dec_name}{api_tag}"
+                        module = _load_fresh_adapter_module(
+                            monkeypatch,
+                            f"hh_unfill_api_fixture:{cls_name}",
+                            module_name=f"cb_hh_unfill_{cls_name}",
+                        )
+                        cb = module._load_callback()
+                        with pytest.raises(TypeError) as exc_info:
+                            _run_adapter_turn(module, cb, payload)
+                        msg = str(exc_info.value)
+                        assert expected_api in msg and "'question'" in msg, (
+                            cls_name,
+                            msg,
+                        )
+
+        for cls_name, expected in (
+            ("GuessChatSyncAndUnfillableApi", "chat:weather"),
+            ("GuessChatAsyncAndUnfillableApiAsync", "chat:weather"),
+            ("NoneChatAndUnfillablePlainRun", "chat:none"),
+            ("NoneKwargsChatAndUnfillablePlainRun", "chat:weather"),
+        ):
+            module = _load_fresh_adapter_module(
+                monkeypatch,
+                f"hh_unfill_api_fixture:{cls_name}",
+                module_name=f"cb_hh_unfill_{cls_name}",
+            )
+            cb = module._load_callback()
+            turn = _run_adapter_turn(module, cb, payload)
+            assert turn["content"] == expected, cls_name
 
 
 def test_class_entrypoint_lookup_is_lazy_and_skips_raising_later_properties(

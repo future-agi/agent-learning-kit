@@ -1014,6 +1014,7 @@ def _load_callback() -> Any:
                     first_callable: Any = None
                     first_name: str | None = None
                     deferred_guess: tuple[Any, str] | None = None
+                    unfillable_api: tuple[Any, str] | None = None
                     deferred_none: tuple[Any, str] | None = None
                     for method_name in method_names:
                         if (
@@ -1032,6 +1033,11 @@ def _load_callback() -> Any:
                             candidate, _PROBE_PAYLOAD, method_name, probe=True
                         )
                         if plan is None:
+                            if (
+                                method_name in ("run_api", "run_api_async")
+                                and unfillable_api is None
+                            ):
+                                unfillable_api = (candidate, method_name)
                             continue
                         tier = plan[2]
                         if tier == "guess":
@@ -1047,6 +1053,8 @@ def _load_callback() -> Any:
                         break
                     if bound is None and deferred_guess is not None:
                         bound, bound_name = deferred_guess
+                    if bound is None and unfillable_api is not None:
+                        bound, bound_name = unfillable_api
                     if bound is None and deferred_none is not None:
                         bound, bound_name = deferred_none
                     if bound is None:

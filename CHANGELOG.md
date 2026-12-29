@@ -25,8 +25,9 @@ All notable release changes for Agent Learning Kit are tracked here.
     (`"message"` for a recognised message slot before `run_api*`, `"guess"` for an unrecognised first
     positional parameter after `run_api*` and before plain `run`, and `"none"` for `()`, `(model)`,
     `(body)`, `_THREAD_PARAMS`, `(*args)`, and `**kwargs`-only/bare-decorated chat methods only when no
-    other method can be filled, with chat methods without `"messages"` keeping `dev`'s introspection
-    keyword set when invoked).
+    other method can be filled and no unfillable `run_api`/`run_api_async` exists, so an unfillable
+    `run_api`/`run_api_async` raises its missing-parameter `TypeError` as on `dev`, while chat methods
+    without `"messages"` keep `dev`'s introspection keyword set when invoked).
   - MCP, stdio, world, and Node hook follow-ups: match JSON-RPC ids in `_extract_mcp_jsonrpc_response` when
     `request_id` is known (preferring exact id matches, then string/int equivalents, then null/missing-id
     responses and `"server-error"` error replies, then the last unmatched error even when unmatched results
