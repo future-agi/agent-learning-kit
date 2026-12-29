@@ -138,6 +138,50 @@ _TRACING_BANNER = re.compile(
     r"(?:\n+`register` has set this TracerProvider.*\nTo disable this behavior.*)?\n?",
     re.MULTILINE,
 )
+_CLI_PROMPT_SYMBOL_LINE = re.compile(r"^[>$#%❯»➜›]{1,4}$")
+_CLI_PROMPT_PHRASE_LINE = re.compile(
+    r"^(?:please\s+)?"
+    r"(?:enter|type|input|write|send|ask)\s+"
+    r"(?:a\s+|an\s+|your\s+|the\s+)?"
+    r"(?:message|prompt|question|query|input|command|text|line)"
+    r"\s*[:>❯»›]{1,3}$",
+    re.IGNORECASE,
+)
+_CLI_PROMPT_LABEL_LINE = re.compile(
+    r"^(?:you|user|human|customer|caller|me|input|prompt|message|query|question|"
+    r"chat|cli|repl|shell|assistant|agent|bot|"
+    r"your\s+(?:message|prompt|input|question|query))"
+    r"\s*[:>❯»›]{1,3}$",
+    re.IGNORECASE,
+)
+_CLI_PROMPT_SHELL_TAG_LINE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9._-]{0,24}\s*[>❯»›]{1,3}$"
+)
+_REPEATED_PROMPT_LINE = re.compile(r"^(.{1,80}?)(?:\s*\1)+$")
+
+
+def _is_cli_prompt_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or len(stripped) > 240:
+        return False
+    if len(stripped) <= 80 and (
+        _CLI_PROMPT_SYMBOL_LINE.fullmatch(stripped)
+        or _CLI_PROMPT_PHRASE_LINE.fullmatch(stripped)
+        or _CLI_PROMPT_LABEL_LINE.fullmatch(stripped)
+        or _CLI_PROMPT_SHELL_TAG_LINE.fullmatch(stripped)
+    ):
+        return True
+    repeated = _REPEATED_PROMPT_LINE.fullmatch(stripped)
+    if repeated is not None:
+        unit = repeated.group(1).strip()
+        if unit and len(unit) <= 80 and unit != stripped:
+            return _is_cli_prompt_line(unit)
+    return False
+
+
+def _is_cli_prompt_only(text: str) -> bool:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return bool(lines) and all(_is_cli_prompt_line(line) for line in lines)
 
 
 def _response_text(stdout: str, stderr: str) -> str:
@@ -147,6 +191,11 @@ def _response_text(stdout: str, stderr: str) -> str:
         if not reply:
             raise RuntimeError(
                 "submitted command produced only an OpenTelemetry tracing startup banner and no chat response"
+            )
+        if _is_cli_prompt_only(reply):
+            preview = reply.splitlines()[0][:80]
+            raise RuntimeError(
+                f"submitted command produced only an interactive CLI prompt ({preview!r}) and no chat response"
             )
         return reply[-20_000:]
     detail = _ANSI.sub("", stderr).strip()
@@ -297,7 +346,7 @@ def _invoke(
             stdin_data = ""
         elif mode is InputMode.STDIN_TEXT:
             argv, _ = _expand_command(COMMAND, utterance, environment)
-            stdin_data = utterance
+            stdin_data = utterance if utterance.endswith("\n") else (utterance + "\n")
         else:
             argv, _ = _expand_command(COMMAND, utterance, environment)
             stdin_mode = os.environ.get("ALK_SUBPROCESS_STDIN_MODE", "").strip().lower()
