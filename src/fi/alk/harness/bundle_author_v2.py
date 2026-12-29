@@ -5170,6 +5170,18 @@ _JS_GRAPH_SUFFIXES = frozenset(
 )
 
 
+def _graphs_are_langgraphjs(graphs: Any) -> bool:
+    return (
+        isinstance(graphs, dict)
+        and bool(graphs)
+        and all(
+            isinstance(value, str)
+            and Path(value.rsplit(":", 1)[0]).suffix in _JS_GRAPH_SUFFIXES
+            for value in graphs.values()
+        )
+    )
+
+
 def _is_langgraphjs_config(root: Path) -> bool:
     """Return True when ``root/langgraph.json`` declares only JavaScript/TypeScript graphs."""
     path = root / "langgraph.json"
@@ -5185,15 +5197,7 @@ def _is_langgraphjs_config(root: Path) -> bool:
     except (OSError, RuntimeError, ValueError):
         return False
     graphs = document.get("graphs") if isinstance(document, dict) else None
-    return (
-        isinstance(graphs, dict)
-        and bool(graphs)
-        and all(
-            isinstance(value, str)
-            and Path(value.rsplit(":", 1)[0]).suffix in _JS_GRAPH_SUFFIXES
-            for value in graphs.values()
-        )
-    )
+    return _graphs_are_langgraphjs(graphs)
 
 
 def _langgraph_entrypoint(root: Path) -> str | None:
@@ -5207,15 +5211,7 @@ def _langgraph_entrypoint(root: Path) -> str | None:
     except (OSError, RuntimeError, ValueError) as exc:
         raise BundleAuthorError(f"langgraph_config_invalid: {exc}") from exc
     graphs = document.get("graphs") if isinstance(document, dict) else None
-    if (
-        isinstance(graphs, dict)
-        and graphs
-        and all(
-            isinstance(value, str)
-            and Path(value.rsplit(":", 1)[0]).suffix in _JS_GRAPH_SUFFIXES
-            for value in graphs.values()
-        )
-    ):
+    if _graphs_are_langgraphjs(graphs):
         # A LangGraph.js graph has no Python callable: its own JS dev server serves it (`server_runtime`).
         return None
     if not isinstance(graphs, dict) or not graphs:

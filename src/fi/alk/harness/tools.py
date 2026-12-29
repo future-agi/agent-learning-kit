@@ -473,7 +473,11 @@ def _build_writes_the_interface(
 
 
 def _callable_entrypoint_problem(
-    runtime: Runtime, source_root: Path, subfolder: str | None
+    runtime: Runtime,
+    source_root: Path,
+    subfolder: str | None,
+    *,
+    node_only: bool = False,
 ) -> str | None:
     """Verify a declared callable chat interface has a valid entrypoint, callback, or LangGraph graph."""
     from .bundle_author_v2 import (
@@ -484,6 +488,7 @@ def _callable_entrypoint_problem(
         _langgraph_entrypoint,
         verify_callable_entrypoint,
     )
+    from .framework_servers import NODE_CALLABLE_REFUSAL
     from .runtime_selection import (
         NativeSelection,
         RuntimeSelectionError,
@@ -498,18 +503,14 @@ def _callable_entrypoint_problem(
         return None
 
     if _is_node(runtime.language, runtime.command):
-        return (
-            "runtime_node_http_interface_required: Node.js/JavaScript/TypeScript "
-            "agents do not support interface.kind='callable' (callable adapters are "
-            "Python-only). Declare runtime.interface.kind='http' (for an HTTP server or "
-            "installed local langgraphjs dev), 'command' (for a noninteractive CLI), or "
-            "'mcp' (for a stdio MCP server)."
-        )
+        return NODE_CALLABLE_REFUSAL
 
     explicit_ep = (
         (runtime.interface.entrypoint if runtime.interface is not None else "") or ""
     ).strip()
     if explicit_ep:
+        if node_only:
+            return None
         if runtime.execution == "compose" or bool((runtime.dockerfile or "").strip()):
             return (
                 "callable-entrypoint-invalid: interface.kind='callable' requires native "
@@ -541,6 +542,8 @@ def _callable_entrypoint_problem(
     try:
         callback_entrypoint = _discover_callback_entrypoint(run_folder)
     except BundleAuthorError as exc:
+        if node_only:
+            return None
         return (
             f"callable-entrypoint-invalid: {exc}. Resolve the callback ambiguity, or declare "
             "runtime.interface.kind='http' for a server or 'command' with command_input for a "
@@ -552,6 +555,8 @@ def _callable_entrypoint_problem(
     try:
         langgraph_entrypoint = _langgraph_entrypoint(run_folder)
     except BundleAuthorError as exc:
+        if node_only:
+            return None
         return (
             f"callable-entrypoint-invalid: {exc}. Fix langgraph.json, or declare "
             "runtime.interface.kind='http' for a server or 'command' with command_input for a "
@@ -559,7 +564,7 @@ def _callable_entrypoint_problem(
         )
 
     if langgraph_entrypoint is not None:
-        if not runtime.command:
+        if node_only or not runtime.command:
             return None
         return (
             "callable-entrypoint-missing: interface.kind='callable' with runtime.command "
@@ -571,13 +576,10 @@ def _callable_entrypoint_problem(
         )
 
     if _is_langgraphjs_config(run_folder):
-        return (
-            "runtime_node_http_interface_required: langgraph.json declares "
-            "JavaScript/TypeScript graph(s), which cannot be served via Python "
-            "interface.kind='callable'. Serve it over HTTP with an installed local CLI "
-            "(for example ['./node_modules/.bin/langgraphjs', 'dev']) or declare a "
-            "Node.js http, command, or mcp interface."
-        )
+        return NODE_CALLABLE_REFUSAL
+
+    if node_only:
+        return None
 
     return (
         "callable-entrypoint-missing: interface.kind='callable' requires "
@@ -897,8 +899,7 @@ def _checked_against_source(
                 "(-c, -e, -p, --eval, --print); name the source file it runs instead"
             )
         if (
-            require_setup_contract
-            and not subfolder_failed
+            not subfolder_failed
             and contract.modality == "chat"
             and runtime.command
         ):
@@ -909,14 +910,16 @@ def _checked_against_source(
             ):
                 problems.append(lgjs_problem)
         if (
-            require_setup_contract
-            and not subfolder_failed
+            not subfolder_failed
             and contract.modality == "chat"
             and runtime.interface is not None
             and runtime.interface.kind == "callable"
         ):
             if callable_problem := _callable_entrypoint_problem(
-                runtime, source_root, subfolder
+                runtime,
+                source_root,
+                subfolder,
+                node_only=not require_setup_contract,
             ):
                 problems.append(callable_problem)
         elif (

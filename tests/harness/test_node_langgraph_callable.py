@@ -997,3 +997,670 @@ def test_mixed_python_langgraph_node_repo_runtime_plan_patch_keeps_dev_behavior(
             ),
             allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
         )
+
+
+def test_shared_langgraph_command_matcher_and_package_spec_predicate() -> None:
+    from fi.alk.harness.framework_servers import (
+        _is_langgraph_server_command,
+        _is_langgraphjs_package_spec,
+        _is_langgraphjs_server_command,
+    )
+
+    assert _is_langgraphjs_package_spec("@langchain/langgraph-cli")
+    assert _is_langgraphjs_package_spec("@langchain/langgraph-cli@0.1.20")
+    assert _is_langgraphjs_package_spec("@langchain/langgraph-cli@latest")
+    assert not _is_langgraphjs_package_spec("@langchain/langgraph-cli-extra")
+    assert not _is_langgraphjs_package_spec("langgraph-cli")
+
+    assert _is_langgraph_server_command(["langgraph", "dev"])
+    assert not _is_langgraphjs_server_command(["langgraph", "dev"])
+
+    for js_cmd in (
+        ["langgraphjs", "dev"],
+        ["./node_modules/.bin/langgraphjs", "dev"],
+        ["npx", "@langchain/langgraph-cli", "dev"],
+        ["npx", "@langchain/langgraph-cli@0.1.20", "dev"],
+        ["pnpm", "exec", "langgraphjs", "dev"],
+    ):
+        assert _is_langgraph_server_command(js_cmd)
+        assert _is_langgraphjs_server_command(js_cmd)
+
+    for non_dev in (
+        ["npx", "@langchain/langgraph-cli-extra", "dev"],
+        ["langgraphjs", "up"],
+        ["npx", "@langchain/langgraph-cli", "build"],
+    ):
+        assert not _is_langgraph_server_command(non_dev)
+        assert not _is_langgraphjs_server_command(non_dev)
+
+
+def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positives(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.framework_servers import (
+        _LANGGRAPHJS_PACKAGE,
+        _lockfile_contains_package,
+    )
+
+    # 1. package-lock.json (v3, v1, alias, suffix false positive, unrelated URL)
+    assert (
+        _lockfile_contains_package(
+            "package-lock.json",
+            json.dumps(
+                {
+                    "lockfileVersion": 3,
+                    "packages": {
+                        "": {"name": "app"},
+                        "node_modules/@langchain/langgraph-cli-extra": {
+                            "version": "1.0.0",
+                            "resolved": "https://registry.npmjs.org/@langchain/langgraph-cli-extra",
+                        },
+                        "node_modules/other": {
+                            "version": "1.0.0",
+                            "resolved": "https://example.com/@langchain/langgraph-cli/fake.tgz",
+                        },
+                    },
+                }
+            ),
+            _LANGGRAPHJS_PACKAGE,
+        )
+        is False
+    )
+    assert (
+        _lockfile_contains_package(
+            "package-lock.json",
+            json.dumps(
+                {
+                    "lockfileVersion": 3,
+                    "packages": {
+                        "": {"name": "app"},
+                        "node_modules/@langchain/langgraph-cli": {"version": "0.1.20"},
+                    },
+                }
+            ),
+            _LANGGRAPHJS_PACKAGE,
+        )
+        is True
+    )
+    assert (
+        _lockfile_contains_package(
+            "package-lock.json",
+            json.dumps(
+                {
+                    "lockfileVersion": 3,
+                    "packages": {
+                        "": {"name": "app"},
+                        "node_modules/lgcli": {
+                            "name": "@langchain/langgraph-cli",
+                            "version": "0.1.20",
+                        },
+                    },
+                }
+            ),
+            _LANGGRAPHJS_PACKAGE,
+        )
+        is True
+    )
+    assert (
+        _lockfile_contains_package(
+            "package-lock.json",
+            json.dumps(
+                {
+                    "lockfileVersion": 1,
+                    "dependencies": {
+                        "@langchain/langgraph-cli-extra": {"version": "1.0.0"}
+                    },
+                }
+            ),
+            _LANGGRAPHJS_PACKAGE,
+        )
+        is False
+    )
+    assert (
+        _lockfile_contains_package(
+            "package-lock.json",
+            json.dumps(
+                {
+                    "lockfileVersion": 1,
+                    "dependencies": {
+                        "outer": {
+                            "version": "1.0.0",
+                            "dependencies": {
+                                "@langchain/langgraph-cli": {"version": "0.1.20"}
+                            },
+                        }
+                    },
+                }
+            ),
+            _LANGGRAPHJS_PACKAGE,
+        )
+        is True
+    )
+
+    # 2. pnpm-lock.yaml (v9, v6, v5, comment/suffix/peer false positives)
+    assert (
+        _lockfile_contains_package(
+            "pnpm-lock.yaml",
+            (
+                "# @langchain/langgraph-cli comment\n"
+                "lockfileVersion: '9.0'\n"
+                "importers:\n"
+                "  .: {}\n"
+                "packages:\n"
+                "  '@langchain/langgraph-cli-extra@1.0.0':\n"
+                "    resolution: {integrity: sha512-abc}\n"
+                "  'other@1.0.0(@langchain/langgraph-cli@0.1.20)':\n"
+                "    resolution: {integrity: sha512-def}\n"
+            ),
+            _LANGGRAPHJS_PACKAGE,
+        )
+        is False
+    )
+    for pnpm_real in (
+        "lockfileVersion: '9.0'\npackages:\n  '@langchain/langgraph-cli@0.1.20':\n    resolution: {integrity: x}\n",
+        "lockfileVersion: '6.0'\npackages:\n  /@langchain/langgraph-cli@0.1.20(react@18.0.0):\n    resolution: {integrity: x}\n",
+        "lockfileVersion: 5.4\npackages:\n  /@langchain/langgraph-cli/0.1.20:\n    resolution: {integrity: x}\n",
+    ):
+        assert (
+            _lockfile_contains_package("pnpm-lock.yaml", pnpm_real, _LANGGRAPHJS_PACKAGE)
+            is True
+        )
+
+    # 3. yarn.lock (v1, v2+ Berry, alias, comment/URL/suffix false positives)
+    assert (
+        _lockfile_contains_package(
+            "yarn.lock",
+            (
+                "# yarn lockfile v1\n"
+                "# mentions @langchain/langgraph-cli in comment\n\n"
+                '"@langchain/langgraph-cli-extra@^1.0.0":\n'
+                '  version "1.0.0"\n'
+                '  resolved "https://registry.yarnpkg.com/@langchain/langgraph-cli/-/fake.tgz"\n'
+            ),
+            _LANGGRAPHJS_PACKAGE,
+        )
+        is False
+    )
+    for yarn_real in (
+        '# yarn lockfile v1\n\n"@langchain/langgraph-cli@^0.1.20":\n  version "0.1.20"\n',
+        '__metadata:\n  version: 8\n\n"@langchain/langgraph-cli@npm:^0.1.20":\n  version: 0.1.20\n  resolution: "@langchain/langgraph-cli@npm:0.1.20"\n',
+        '# yarn lockfile v1\n\n"lgcli@npm:@langchain/langgraph-cli@^0.1.20":\n  version "0.1.20"\n',
+    ):
+        assert (
+            _lockfile_contains_package("yarn.lock", yarn_real, _LANGGRAPHJS_PACKAGE)
+            is True
+        )
+
+    # 4. bun.lock (JSONC with comments & trailing commas, real key/alias vs suffix/comment)
+    assert (
+        _lockfile_contains_package(
+            "bun.lock",
+            (
+                "{\n"
+                "  // @langchain/langgraph-cli comment\n"
+                '  "lockfileVersion": 1,\n'
+                '  "packages": {\n'
+                '    "@langchain/langgraph-cli-extra": ["@langchain/langgraph-cli-extra@1.0.0", "https://example.com/@langchain/langgraph-cli", {}, ""],\n'
+                "  },\n"
+                "}\n"
+            ),
+            _LANGGRAPHJS_PACKAGE,
+        )
+        is False
+    )
+    assert (
+        _lockfile_contains_package(
+            "bun.lock",
+            (
+                "{\n"
+                '  "lockfileVersion": 1,\n'
+                '  "packages": {\n'
+                '    "nested/@langchain/langgraph-cli": ["@langchain/langgraph-cli@0.1.20", "", {}, ""],\n'
+                "  },\n"
+                "}\n"
+            ),
+            _LANGGRAPHJS_PACKAGE,
+        )
+        is True
+    )
+
+    # End-to-end: suffix package in package-lock.json / pnpm-lock.yaml / yarn.lock is refused.
+    for lock_name, lock_body, manager in (
+        (
+            "package-lock.json",
+            json.dumps(
+                {
+                    "lockfileVersion": 3,
+                    "packages": {
+                        "": {"name": "a"},
+                        "node_modules/@langchain/langgraph-cli-extra": {
+                            "version": "1.0.0"
+                        },
+                    },
+                }
+            ),
+            "npm@10.8.2",
+        ),
+        (
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages:\n  '@langchain/langgraph-cli-extra@1.0.0':\n    resolution: {integrity: x}\n",
+            "pnpm@9.1.0",
+        ),
+        (
+            "yarn.lock",
+            '# yarn lockfile v1\n\n"@langchain/langgraph-cli-extra@^1.0.0":\n  version "1.0.0"\n',
+            "yarn@1.22.22",
+        ),
+    ):
+        repo = tmp_path / f"suffix-{lock_name}"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "graph.ts").write_text("export const graph = {};\n", encoding="utf-8")
+        (repo / "langgraph.json").write_text(
+            json.dumps({"node_version": "20", "graphs": {"a": "./src/graph.ts:graph"}}),
+            encoding="utf-8",
+        )
+        (repo / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "a",
+                    "packageManager": manager,
+                    "dependencies": {"@langchain/langgraph": "^0.2.0"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (repo / lock_name).write_text(lock_body, encoding="utf-8")
+        out = tmp_path / f"out-{lock_name}"
+        out.mkdir()
+        res = accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "node",
+                    "execution": "native",
+                    "command": ["./node_modules/.bin/langgraphjs", "dev"],
+                    "required_environment": {"agent": []},
+                }
+            ),
+            out,
+            source_root=repo,
+            require_setup_contract=True,
+        )
+        assert not _is_accepted(res), f"expected refusal for suffix-only {lock_name}"
+        assert "runtime_node_command_required" in _result_text(res)
+
+
+def test_owner_resolution_matches_compile_workspace_root_and_nested_locks(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.framework_servers import _has_langgraphjs_cli_installed
+
+    # 1. npm monorepo with CLI hoisted to root package.json / package-lock.json stays accepted.
+    npm_mono = tmp_path / "npm-mono"
+    npm_member = npm_mono / "apps" / "agent"
+    (npm_member / "src").mkdir(parents=True)
+    (npm_member / "src" / "graph.ts").write_text("export const graph = {};\n", encoding="utf-8")
+    (npm_member / "langgraph.json").write_text(
+        json.dumps({"node_version": "20", "graphs": {"a": "./src/graph.ts:graph"}}),
+        encoding="utf-8",
+    )
+    (npm_mono / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "npm-mono",
+                "private": True,
+                "packageManager": "npm@10.8.2",
+                "workspaces": ["apps/*"],
+                "devDependencies": {"@langchain/langgraph-cli": "^0.1.20"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (npm_mono / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "npm-mono"},
+                    "node_modules/@langchain/langgraph-cli": {"version": "0.1.20"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (npm_member / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "agent",
+                "dependencies": {"@langchain/langgraph": "^0.2.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_npm = tmp_path / "out-npm-mono"
+    out_npm.mkdir()
+    assert _is_accepted(
+        accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "node",
+                    "execution": "native",
+                    "workdir": "apps/agent",
+                    "command": ["./node_modules/.bin/langgraphjs", "dev"],
+                    "required_environment": {"agent": []},
+                }
+            ),
+            out_npm,
+            source_root=npm_mono,
+            require_setup_contract=True,
+        )
+    )
+
+    # 2. pnpm monorepo with CLI hoisted only to root pnpm-lock.yaml stays accepted.
+    pnpm_mono = tmp_path / "pnpm-mono"
+    pnpm_member = pnpm_mono / "apps" / "agent"
+    (pnpm_member / "src").mkdir(parents=True)
+    (pnpm_member / "src" / "graph.ts").write_text("export const graph = {};\n", encoding="utf-8")
+    (pnpm_member / "langgraph.json").write_text(
+        json.dumps({"node_version": "20", "graphs": {"a": "./src/graph.ts:graph"}}),
+        encoding="utf-8",
+    )
+    (pnpm_mono / "package.json").write_text(
+        json.dumps({"name": "pnpm-mono", "private": True, "packageManager": "pnpm@9.1.0"}),
+        encoding="utf-8",
+    )
+    (pnpm_mono / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n", encoding="utf-8")
+    (pnpm_mono / "pnpm-lock.yaml").write_text(
+        "lockfileVersion: '9.0'\nimporters:\n  .:\n    devDependencies:\n      '@langchain/langgraph-cli': {specifier: ^0.1.20, version: 0.1.20}\npackages:\n  '@langchain/langgraph-cli@0.1.20':\n    resolution: {integrity: x}\n",
+        encoding="utf-8",
+    )
+    (pnpm_member / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "agent",
+                "dependencies": {"@langchain/langgraph": "^0.2.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_pnpm = tmp_path / "out-pnpm-mono"
+    out_pnpm.mkdir()
+    assert _is_accepted(
+        accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "node",
+                    "execution": "native",
+                    "workdir": "apps/agent",
+                    "command": ["pnpm", "exec", "langgraphjs", "dev"],
+                    "required_environment": {"agent": []},
+                }
+            ),
+            out_pnpm,
+            source_root=pnpm_mono,
+            require_setup_contract=True,
+        )
+    )
+
+    # 3. Non-workspace nested package with its own lockfile WITHOUT CLI is refused even when
+    #    the unrelated parent root lockfile contains @langchain/langgraph-cli.
+    nested_sep = tmp_path / "nested-separate"
+    nested_app = nested_sep / "apps" / "agent"
+    (nested_app / "src").mkdir(parents=True)
+    (nested_app / "src" / "graph.ts").write_text("export const graph = {};\n", encoding="utf-8")
+    (nested_app / "langgraph.json").write_text(
+        json.dumps({"node_version": "20", "graphs": {"a": "./src/graph.ts:graph"}}),
+        encoding="utf-8",
+    )
+    (nested_sep / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "parent-root",
+                "devDependencies": {"@langchain/langgraph-cli": "^0.1.20"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nested_sep / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "parent-root"},
+                    "node_modules/@langchain/langgraph-cli": {"version": "0.1.20"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nested_app / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "child-agent",
+                "packageManager": "npm@10.8.2",
+                "dependencies": {"@langchain/langgraph": "^0.2.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nested_app / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "child-agent"},
+                    "node_modules/@langchain/langgraph": {"version": "0.2.0"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_sep = tmp_path / "out-sep"
+    out_sep.mkdir()
+    refused_sep = accept_contract(
+        _base_contract_payload(
+            {
+                "language": "node",
+                "execution": "native",
+                "workdir": "apps/agent",
+                "command": ["./node_modules/.bin/langgraphjs", "dev"],
+                "required_environment": {"agent": []},
+            }
+        ),
+        out_sep,
+        source_root=nested_sep,
+        require_setup_contract=True,
+    )
+    assert not _is_accepted(refused_sep)
+    assert "runtime_node_command_required" in _result_text(refused_sep)
+
+    # 4. Workspace member with a nested lockfile defers layout rejection to compile
+    #    (_node_workspace_root raises runtime_node_layout_unsupported -> installed is None).
+    (npm_member / "package-lock.json").write_text(
+        json.dumps({"lockfileVersion": 3, "packages": {"": {"name": "agent"}}}),
+        encoding="utf-8",
+    )
+    assert _has_langgraphjs_cli_installed(npm_mono.resolve(), [npm_member.resolve()]) is None
+
+
+def test_shared_node_callable_refusal_message_and_require_setup_contract_false(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.framework_servers import (
+        NODE_CALLABLE_REFUSAL,
+        NODE_CALLABLE_UNSUPPORTED_GUIDANCE,
+        langgraphjs_cli_command_problem,
+    )
+
+    repo = _write_langgraphjs_repo(tmp_path / "repo", with_server_js=True)
+
+    # 1. Shared message in framework_servers.langgraphjs_cli_command_problem.
+    cli_msg = langgraphjs_cli_command_problem(
+        repo,
+        {
+            "language": "node",
+            "execution": "native",
+            "command": ["./node_modules/.bin/langgraphjs", "dev"],
+        },
+    )
+    assert cli_msg is not None
+    assert NODE_CALLABLE_UNSUPPORTED_GUIDANCE in cli_msg
+
+    # 2. Shared message across accept_contract (require_setup_contract=True AND False).
+    for require_setup in (True, False):
+        for lang in ("node", ""):
+            out = tmp_path / f"out-callable-{require_setup}-{lang or 'empty'}"
+            out.mkdir()
+            res = accept_contract(
+                _base_contract_payload(
+                    {
+                        "language": lang,
+                        "execution": "auto",
+                        "command": [],
+                        "interface": {"kind": "callable", "protocol": "fi.alk"},
+                        "required_environment": {"agent": []},
+                    }
+                ),
+                out,
+                source_root=repo,
+                require_setup_contract=require_setup,
+            )
+            assert not _is_accepted(res)
+            assert NODE_CALLABLE_REFUSAL in _result_text(res)
+
+    # 3. require_setup_contract=False also includes runtime_node_command_required for
+    #    uninstalled langgraphjs dev and npx @langchain/langgraph-cli dev.
+    for bad_cmd in (
+        ["npx", "@langchain/langgraph-cli", "dev"],
+        ["./node_modules/.bin/langgraphjs", "dev"],
+    ):
+        out = tmp_path / f"out-nosetup-{bad_cmd[0].replace('/', '_')}"
+        out.mkdir()
+        res = accept_contract(
+            _base_contract_payload(
+                {
+                    "language": "node",
+                    "execution": "native",
+                    "command": bad_cmd,
+                    "required_environment": {"agent": []},
+                }
+            ),
+            out,
+            source_root=repo,
+            require_setup_contract=False,
+        )
+        assert not _is_accepted(res)
+        assert "runtime_node_command_required" in _result_text(res)
+        assert NODE_CALLABLE_UNSUPPORTED_GUIDANCE in _result_text(res)
+
+    # 4. require_setup_contract=False keeps Python callable (even without entrypoint) accepted.
+    py_repo = tmp_path / "py-no-ep"
+    py_repo.mkdir()
+    (py_repo / "requirements.txt").write_text("openai\n", encoding="utf-8")
+    out_py = tmp_path / "out-py-nosetup"
+    out_py.mkdir()
+    py_res = accept_contract(
+        _base_contract_payload(
+            {
+                "language": "python",
+                "execution": "auto",
+                "command": [],
+                "interface": {"kind": "callable", "protocol": "fi.alk"},
+                "required_environment": {"agent": []},
+            }
+        ),
+        out_py,
+        source_root=py_repo,
+        require_setup_contract=False,
+    )
+    assert _is_accepted(py_res), py_res
+
+    # 5. Shared NODE_CALLABLE_REFUSAL across BOTH RUNTIME_PLAN and CHAT_INGRESS
+    #    (covering runtime_repair.py:2925, :2960, :3157, :4622, :4636).
+    base_runtime = Runtime(
+        language="node",
+        execution="native",
+        command=["node", "server.js"],
+        interface=RuntimeInterface(
+            kind="http",
+            protocol="json_template",
+            port=3000,
+            path="/chat",
+            request_template={"message": "{{new_message_content}}"},
+            response_path="reply",
+        ),
+    )
+    contract_node = AgentContract(
+        agent="js-graph-agent",
+        modality="chat",
+        data_store=DataStore(kind="none"),
+        runtime=base_runtime,
+    )
+    contract_untyped = AgentContract(
+        agent="js-graph-agent",
+        modality="chat",
+        data_store=DataStore(kind="none"),
+        runtime=base_runtime.model_copy(update={"language": ""}),
+    )
+
+    # RUNTIME_PLAN: Node runtime and JS langgraph.json both raise NODE_CALLABLE_REFUSAL.
+    for lang in ("node", ""):
+        with pytest.raises(ValueError) as exc_plan:
+            validate_runtime_plan_patch(
+                repo,
+                contract_node,
+                RuntimePlanPatch(
+                    mode=RuntimeRepairMode.RUNTIME_PLAN,
+                    base_contract_hash=_contract_hash(contract_node),
+                    diagnostic_codes=("generated_runtime_plan_invalid",),
+                    runtime=Runtime(
+                        language=lang,
+                        execution="auto",
+                        command=[],
+                        interface=RuntimeInterface(kind="callable", protocol="fi.alk"),
+                    ),
+                    evidence_paths=("langgraph.json",),
+                    summary="Attempt callable",
+                ),
+                allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+            )
+        assert str(exc_plan.value) == NODE_CALLABLE_REFUSAL
+
+    # CHAT_INGRESS: Node runtime (_validate_ingress_repair), direct _validate_ingress_callable,
+    # and JS langgraph.json (_validate_ingress_callable) all raise NODE_CALLABLE_REFUSAL.
+    from fi.alk.harness.runtime_repair import _validate_ingress_callable
+
+    with pytest.raises(ValueError) as exc_direct:
+        _validate_ingress_callable(
+            repo.resolve(),
+            Runtime(
+                language="node",
+                execution="auto",
+                command=[],
+                interface=RuntimeInterface(kind="callable", protocol="fi.alk"),
+            ),
+            [(repo / "langgraph.json").resolve()],
+        )
+    assert str(exc_direct.value) == NODE_CALLABLE_REFUSAL
+
+    for base_contract, lang in ((contract_node, "node"), (contract_untyped, "")):
+        with pytest.raises(ValueError) as exc_ingress:
+            validate_runtime_plan_patch(
+                repo,
+                base_contract,
+                RuntimePlanPatch(
+                    mode=RuntimeRepairMode.CHAT_INGRESS,
+                    base_contract_hash=_contract_hash(base_contract),
+                    diagnostic_codes=("chat_ingress_failed",),
+                    runtime=Runtime(
+                        language=lang,
+                        execution="auto",
+                        command=[],
+                        interface=RuntimeInterface(kind="callable", protocol="fi.alk"),
+                    ),
+                    evidence_paths=("langgraph.json",),
+                    summary="Attempt ingress callable",
+                ),
+                allowed_diagnostic_codes={"chat_ingress_failed"},
+                allow_ingress_repair=True,
+            )
+        assert str(exc_ingress.value) == NODE_CALLABLE_REFUSAL

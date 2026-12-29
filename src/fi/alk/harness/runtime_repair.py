@@ -2920,9 +2920,10 @@ def _validate_ingress_callable(
         _langgraph_entrypoint,
         verify_callable_entrypoint,
     )
+    from .framework_servers import NODE_CALLABLE_REFUSAL
 
     if _is_node_runtime(runtime):
-        raise ValueError("runtime_node_http_interface_required")
+        raise ValueError(NODE_CALLABLE_REFUSAL)
     if runtime.command or runtime.interface is None:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     if runtime.source_subfolder and runtime.workdir:
@@ -2957,7 +2958,7 @@ def _validate_ingress_callable(
     if graph is not None and (callable_folder / "langgraph.json").resolve() in evidence:
         return
     if _is_langgraphjs_config(callable_folder):
-        raise ValueError("runtime_node_http_interface_required")
+        raise ValueError(NODE_CALLABLE_REFUSAL)
     raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
 
 
@@ -3154,7 +3155,9 @@ def _validate_ingress_repair(
         raise ValueError("runtime_repair_framework_server_interface_immutable")
     if after is not None and after.kind == "callable":
         if _is_node_runtime(runtime):
-            raise ValueError("runtime_node_http_interface_required")
+            from .framework_servers import NODE_CALLABLE_REFUSAL
+
+            raise ValueError(NODE_CALLABLE_REFUSAL)
         if (
             before is None
             or before.kind != "callable"
@@ -4599,6 +4602,7 @@ def validate_runtime_plan_patch(
             _discover_callback_entrypoint,
             _is_langgraphjs_config,
         )
+        from .framework_servers import NODE_CALLABLE_REFUSAL
         from .tools import _build_writes_the_interface
 
         if (
@@ -4617,11 +4621,7 @@ def validate_runtime_plan_patch(
                 )
                 is None
             ):
-                raise ValueError(
-                    "runtime_node_http_interface_required: Node.js/JavaScript/TypeScript "
-                    "agents do not support interface.kind='callable'; declare an "
-                    "http, command, or mcp interface instead."
-                )
+                raise ValueError(NODE_CALLABLE_REFUSAL)
             explicit_ep = (candidate.runtime.interface.entrypoint or "").strip()
             if not explicit_ep:
                 try:
@@ -4631,12 +4631,7 @@ def validate_runtime_plan_patch(
                 if discovered_callback is None and _is_langgraphjs_config(
                     callable_folder
                 ):
-                    raise ValueError(
-                        "runtime_node_http_interface_required: langgraph.json declares "
-                        "JavaScript/TypeScript graph(s) and cannot be served via Python "
-                        "interface.kind='callable'; declare an http, command, or mcp "
-                        "interface instead."
-                    )
+                    raise ValueError(NODE_CALLABLE_REFUSAL)
         problem = generated_chat_interface_problem(candidate.runtime)
         if problem and not _build_writes_the_interface(
             candidate.runtime, root, recorded
