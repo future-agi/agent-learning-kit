@@ -145,7 +145,7 @@ from .runtime_selection import (
     bounded_yaml_load,
     select_runtime,
 )
-from .agent_type_check import EXIT_REFUSED, _is_python_manifest
+from .agent_type_check import EXIT_REFUSED, is_python_manifest
 from .source_folder import (
     SubfolderNotFound,
     agent_folder,
@@ -1151,15 +1151,17 @@ def _iter_contained_files(
     *,
     match: Callable[[Path], bool] | None = None,
     skip_dirs: frozenset[str] = _COMPOSE_WALK_SKIP_DIRS,
+    keep_dirs: Iterable[Path] = (),
     skip_hidden: bool = False,
     allow_file_symlinks: bool = False,
     max_dirs: int | None = None,
 ) -> Iterator[tuple[Path, str]]:
     """Yield ``(candidate, rel_posix)`` for matching regular files contained inside ``source``.
 
-    Skips directory symlinks, ``skip_dirs`` (and optionally dot-directories), and any file whose
-    resolved path escapes ``source`` (or any file symlink unless ``allow_file_symlinks`` is True).
-    Raises ``_WalkTruncated`` when ``max_dirs`` is exceeded.
+    Skips directory symlinks, ``.git``, ``skip_dirs`` (and optionally dot-directories) except
+    resolved directories in ``keep_dirs``, and any file whose resolved path escapes ``source``
+    (or any file symlink unless ``allow_file_symlinks`` is True). Raises ``_WalkTruncated``
+    when ``max_dirs`` is exceeded.
     """
     if not source.is_dir() or source.is_symlink():
         return
@@ -1167,6 +1169,7 @@ def _iter_contained_files(
         resolved_root = source.resolve()
     except OSError:
         return
+    kept = frozenset(keep_dirs)
     visited_dirs = 0
     for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
         visited_dirs += 1
@@ -1176,9 +1179,15 @@ def _iter_contained_files(
         dirnames[:] = [
             name
             for name in sorted(dirnames)
-            if name not in skip_dirs
-            and (not skip_hidden or not name.startswith("."))
+            if name != ".git"
             and not (current / name).is_symlink()
+            and (
+                (current / name) in kept
+                or (
+                    name not in skip_dirs
+                    and (not skip_hidden or not name.startswith("."))
+                )
+            )
         ]
         for filename in sorted(filenames):
             candidate = current / filename
@@ -1197,12 +1206,20 @@ def _iter_contained_files(
             yield candidate, candidate.relative_to(resolved_root).as_posix()
 
 
-def _contained_compose_files(source: Path, *, limit: int = 1024) -> list[str]:
+def _contained_compose_files(
+    source: Path,
+    *,
+    limit: int = 1024,
+    keep_dirs: Iterable[Path] = (),
+    max_dirs: int | None = None,
+) -> list[str]:
     """Return sorted relative POSIX paths to non-symlink Compose files inside ``source``."""
     found: list[str] = []
     for _, rel in _iter_contained_files(
         source,
         match=lambda path: path.name in COMPOSE_FILE_NAMES,
+        keep_dirs=keep_dirs,
+        max_dirs=max_dirs,
     ):
         found.append(rel)
         if len(found) >= limit:
@@ -2871,18 +2888,80 @@ _JS_MANIFEST_WALK_SKIP_DIRS = _COMPOSE_WALK_SKIP_DIRS | frozenset(
     {"out", "target", "coverage"}
 )
 _OTHER_RUNNABLE_MANIFEST_NAMES = frozenset(
-    (*COMPOSE_FILE_NAMES, *_PYTHON_MANIFEST_NAMES, "langgraph.json")
+    {
+        "setup.cfg",
+        "Pipfile",
+        "Pipfile.lock",
+        "poetry.lock",
+        "uv.lock",
+        "langgraph.json",
+    }
 )
 _JS_MANIFEST_WALK_MAX_DIRS = 4096
+_JS_MANIFEST_YAML_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 
 
 def _is_other_runnable_manifest(path: Path) -> bool:
-    if path.name in _OTHER_RUNNABLE_MANIFEST_NAMES or _is_python_manifest(path):
-        return True
-    lowered = path.name.lower()
-    return lowered.endswith(".py") or (
-        "compose" in lowered and lowered.endswith((".yml", ".yaml"))
+    return (
+        path.name in _OTHER_RUNNABLE_MANIFEST_NAMES
+        or is_python_manifest(path)
+        or path.name.lower().endswith(".py")
     )
+
+
+def _is_yaml_file(path: Path) -> bool:
+    return path.suffix.lower() in {".yml", ".yaml"} and path.name != "pnpm-lock.yaml"
+
+
+def _is_compose_yaml_file(
+    path: Path, remaining_bytes: list[int] | None = None
+) -> bool:
+    """Return True when ``path`` is a YAML mapping with a top-level ``services`` mapping.
+
+    Ignores unreadable, non-UTF8, non-mapping, syntactically invalid, and oversized files.
+    Raises ``_WalkTruncated`` only when the cumulative YAML scan budget is exhausted.
+    """
+    if not _is_yaml_file(path):
+        return False
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_LARGEST_RUNTIME_MANIFEST + 1)
+    except OSError:
+        return False
+    if len(raw) > _LARGEST_RUNTIME_MANIFEST:
+        return False
+    if remaining_bytes is not None:
+        remaining_bytes[0] -= len(raw)
+        if remaining_bytes[0] < 0:
+            raise _WalkTruncated
+    try:
+        text = raw.decode("utf-8").lstrip("\ufeff")
+        doc = bounded_yaml_load(text)
+    except (UnicodeError, ValueError, RecursionError, yaml.YAMLError):
+        return False
+    return isinstance(doc, Mapping) and isinstance(doc.get("services"), Mapping)
+
+
+def _ancestor_dirs_within(root: Path, targets: Iterable[Path]) -> frozenset[Path]:
+    """Return all target directories and their ancestors strictly inside ``root``."""
+    kept: set[Path] = set()
+    for target in targets:
+        cur = target
+        while cur != root and cur.is_relative_to(root):
+            kept.add(cur)
+            cur = cur.parent
+    return frozenset(kept)
+
+
+def _in_unkept_hidden_dir(
+    candidate: Path, root: Path, keep_dirs: frozenset[Path]
+) -> bool:
+    cur = candidate.parent
+    while cur != root and cur.is_relative_to(root):
+        if cur.name.startswith(".") and cur not in keep_dirs:
+            return True
+        cur = cur.parent
+    return False
 
 
 def _workspace_member_spec(
@@ -2960,21 +3039,39 @@ def _has_other_runnable_target(
     if not source_root.is_dir() or source_root.is_symlink():
         return True
     try:
-        source_root.resolve()
+        resolved_root = source_root.resolve()
     except OSError:
         return True
     checked_resolved = frozenset(path.resolve() for path in checked_pkg_dirs)
+    keep_dirs = _ancestor_dirs_within(resolved_root, checked_resolved)
     try:
+        if _contained_compose_files(
+            source_root,
+            limit=1,
+            keep_dirs=keep_dirs,
+            max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
+        ):
+            return True
+        yaml_budget = [_JS_MANIFEST_YAML_MAX_TOTAL_BYTES]
         for candidate, _ in _iter_contained_files(
             source_root,
             match=lambda path: (
-                path.name == "package.json" or _is_other_runnable_manifest(path)
+                path.name == "package.json"
+                or _is_other_runnable_manifest(path)
+                or _is_yaml_file(path)
             ),
             skip_dirs=_JS_MANIFEST_WALK_SKIP_DIRS,
-            skip_hidden=True,
+            keep_dirs=keep_dirs,
+            skip_hidden=False,
             allow_file_symlinks=True,
             max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
         ):
+            if _is_yaml_file(candidate):
+                if _is_compose_yaml_file(candidate, yaml_budget):
+                    return True
+                continue
+            if _in_unkept_hidden_dir(candidate, resolved_root, keep_dirs):
+                continue
             if candidate.name == "package.json":
                 if candidate.parent.resolve() not in checked_resolved:
                     return True
@@ -2985,6 +3082,53 @@ def _has_other_runnable_target(
     return False
 
 
+def _js_manifest_fix_guidance(code: str, *, found_bun_lock: bool) -> str:
+    if code in {
+        "runtime_bun_package_manager_missing",
+        "runtime_bun_package_manager_unpinned",
+    }:
+        return (
+            "set packageManager to an exact bun@X.Y.Z with a single Bun lockfile "
+            "(bun.lock or bun.lockb), or use a single Node lockfile "
+            "(package-lock.json, pnpm-lock.yaml, or yarn.lock)"
+        )
+    if code == "runtime_bun_lock_required":
+        return (
+            "commit or keep a single Bun lockfile (bun.lock or bun.lockb) "
+            "matching packageManager"
+        )
+    if code == "runtime_node_lock_required":
+        if found_bun_lock:
+            return (
+                "set packageManager to an exact bun@X.Y.Z for Bun, or add/keep a "
+                "single Node lockfile (package-lock.json, pnpm-lock.yaml, or "
+                "yarn.lock) matching packageManager"
+            )
+        return (
+            "add or keep a single Node lockfile (package-lock.json, pnpm-lock.yaml, "
+            "or yarn.lock) matching packageManager"
+        )
+    if code == "runtime_node_package_manager_unpinned":
+        if found_bun_lock:
+            return (
+                "set packageManager to an exact bun@X.Y.Z for Bun, or an exact "
+                "npm@X.Y.Z, pnpm@X.Y.Z, or yarn@X.Y.Z matching a single Node lockfile"
+            )
+        return (
+            "set packageManager to an exact npm@X.Y.Z, pnpm@X.Y.Z, or yarn@X.Y.Z "
+            "matching your lockfile"
+        )
+    if code == "runtime_node_package_manager_mismatch":
+        return (
+            "align the workspace member packageManager with the workspace root "
+            "package.json (or remove the member override)"
+        )
+    return (
+        "set packageManager to an exact bun@X.Y.Z for Bun, or commit a single "
+        "Node lockfile matching packageManager"
+    )
+
+
 def _js_manifest_refusal_message(
     primary_message: str,
     *,
@@ -2992,7 +3136,7 @@ def _js_manifest_refusal_message(
     display_dir: Path,
     lock_dir: Path,
 ) -> str:
-    """Attach portable manifest path and lockfile names to a terminal JS manifest refusal."""
+    """Attach portable manifest path, lockfile names, and fix guidance to a terminal JS refusal."""
     rel_display = display_dir.relative_to(source_root).as_posix()
     manifest_rel = (
         "package.json" if rel_display == "." else f"{rel_display}/package.json"
@@ -3003,13 +3147,16 @@ def _js_manifest_refusal_message(
         for name in _NODE_ALL_LOCKS
         if (lock_dir / name).exists()
     ]
+    found_bun_lock = any((lock_dir / name).exists() for name in _BUN_LOCK_FILES)
     lock_detail = (
         f"found {', '.join(found_locks)}" if found_locks else "no lockfile found"
     )
     context = f"{manifest_rel}; {lock_detail}"
+    code = primary_message.partition(":")[0].strip()
+    guidance = _js_manifest_fix_guidance(code, found_bun_lock=found_bun_lock)
     if ": " in primary_message:
-        return f"{primary_message} ({context})"
-    return f"{primary_message}: {context}"
+        return f"{primary_message} ({context}); {guidance}"
+    return f"{primary_message}: {context}; {guidance}"
 
 
 def _check_js_manifest(
@@ -3127,12 +3274,13 @@ def native_js_lockfile_refusal(
     try:
         _check_js_manifest(source_root, member, lane, control=True)
     except BundleAuthorError as exc:
-        if refusal_of(exc) is None:
+        refusal = refusal_of(exc)
+        if refusal is None:
             return None
         return HarnessFailure(
             domain=FailureDomain.AGENT,
             stage=HarnessStage.UNDERSTANDING_AGENT,
-            code=_error_code(exc),
+            code=refusal.code.value,
             message=str(exc),
             retryable=False,
         )

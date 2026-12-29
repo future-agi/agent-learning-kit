@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fi.alk.harness.agent_type_check import is_python_manifest
 from fi.alk.harness.authoring_entrypoint import _starting_source_manifest_failure
 from fi.alk.harness.authoring_runtime_validation import (
     RuntimeValidationError,
@@ -17,10 +18,12 @@ from fi.alk.harness.authoring_runtime_validation import (
     validate_and_repair,
 )
 from fi.alk.harness.bundle_author_v2 import (
+    _OTHER_RUNNABLE_MANIFEST_NAMES,
     BundleAuthorError,
     _contained_compose_files,
     _plan_source_process,
     native_js_lockfile_refusal,
+    refuse_saved_native_js_lockfile,
     resolve_environment_plan,
 )
 from fi.alk.harness.contract import AgentContract, write_contract
@@ -216,9 +219,15 @@ def test_planner_and_preflight_agree_on_unbuildable_lockfile_repos(
         source, _contract(language=language, command=command)
     )
     assert failure is not None
-    assert failure.code == planner_code
+    assert failure.code == ReasonCode.JS_MANIFEST_INVALID.value
     assert failure.message == str(planner_err)
+    assert failure.message.startswith(f"{planner_code}: ")
     assert "package.json" in failure.message
+    assert "packageManager" in failure.message
+    if "bun.lock" in failure.message or "bun.lockb" in failure.message:
+        assert "bun@X.Y.Z" in failure.message or "Bun lockfile" in failure.message
+    else:
+        assert "Node lockfile" in failure.message
     assert failure.domain is FailureDomain.AGENT
     assert failure.stage is HarnessStage.UNDERSTANDING_AGENT
     assert failure.retryable is False
@@ -442,7 +451,9 @@ def test_starting_environment_failure_rejects_unpinned_bun_before_authoring(
 
     failure = _starting_source_manifest_failure(_job(), output, None, source)
     assert failure is not None
-    assert failure.code == "runtime_node_lock_required"
+    assert failure.code == ReasonCode.JS_MANIFEST_INVALID.value
+    assert failure.message.startswith("runtime_node_lock_required: ")
+    assert "bun@X.Y.Z" in failure.message
     assert failure.domain is FailureDomain.AGENT
     assert failure.retryable is False
 
@@ -548,7 +559,8 @@ def test_native_js_lockfile_preflight_checks_workspace_root_and_hosted_chat_hook
     )
     failure = native_js_lockfile_refusal(source, contract)
     assert failure is not None
-    assert failure.code == "runtime_node_lock_required"
+    assert failure.code == ReasonCode.JS_MANIFEST_INVALID.value
+    assert failure.message.startswith("runtime_node_lock_required: ")
     assert failure.domain is FailureDomain.AGENT
     assert failure.retryable is False
 
@@ -565,10 +577,25 @@ def test_native_js_lockfile_preflight_checks_workspace_root_and_hosted_chat_hook
     assert HostedChatRuntime._environment_refused(session) is True
     written = json.loads((workspace / FAILURE_FILE).read_text(encoding="utf-8"))
     assert written["domain"] == "agent"
-    assert written["code"] == "runtime_node_lock_required"
+    assert written["code"] == ReasonCode.JS_MANIFEST_INVALID.value
+    assert written["message"].startswith("runtime_node_lock_required: ")
     assert "package.json" in written["message"]
     assert "bun.lock" in written["message"]
+    assert "bun@X.Y.Z" in written["message"]
     assert written["retryable"] is False
+
+    cli_dir = tmp_path / "cli-out"
+    cli_dir.mkdir()
+    (cli_dir / "contract.json").write_text(
+        contract.model_dump_json(), encoding="utf-8"
+    )
+    assert (
+        refuse_saved_native_js_lockfile(cli_dir, source)
+        == ReasonCode.JS_MANIFEST_INVALID.value
+    )
+    cli_written = json.loads((cli_dir / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert cli_written["code"] == ReasonCode.JS_MANIFEST_INVALID.value
+    assert cli_written["message"].startswith("runtime_node_lock_required: ")
 
 
 def _write_repo_files(root: Path, files: dict[str, object]) -> None:
@@ -1002,9 +1029,11 @@ def test_non_control_process_and_ignored_dirs_and_sole_subfolder_rules(
         _contract(language="bun", command=["bun", "run", "server.ts"]),
     )
     assert ignored_failure is not None
-    assert ignored_failure.code == "runtime_bun_package_manager_missing"
+    assert ignored_failure.code == ReasonCode.JS_MANIFEST_INVALID.value
+    assert ignored_failure.message.startswith("runtime_bun_package_manager_missing: ")
     assert "package.json" in ignored_failure.message
     assert "bun.lock" in ignored_failure.message
+    assert "bun@X.Y.Z" in ignored_failure.message
 
     # 3. Sole runnable JS package inside a subfolder still refuses and names the folder + lockfile.
     sub_repo = tmp_path / "sub"
@@ -1020,7 +1049,8 @@ def test_non_control_process_and_ignored_dirs_and_sole_subfolder_rules(
     sub_contract = _contract(language="node", command=["node", "server.js"])
     sub_failure = native_js_lockfile_refusal(sub_repo, sub_contract, subfolder="agent")
     assert sub_failure is not None
-    assert sub_failure.code == "runtime_node_lock_required"
+    assert sub_failure.code == ReasonCode.JS_MANIFEST_INVALID.value
+    assert sub_failure.message.startswith("runtime_node_lock_required: ")
     assert "agent/package.json" in sub_failure.message
     assert "agent/bun.lock" in sub_failure.message
     with pytest.raises(BundleAuthorError) as sub_exc:
@@ -1039,13 +1069,23 @@ def test_non_control_process_and_ignored_dirs_and_sole_subfolder_rules(
 
 @pytest.mark.parametrize(
     "compose_name",
-    ["docker-compose.prod.yml", "docker-compose.dev.yml", "compose.agent.yaml"],
+    [
+        "docker-compose.prod.yml",
+        "docker-compose.dev.yml",
+        "compose.agent.yaml",
+        "deploy/stack.yml",
+        "docker-stack.yml",
+        ".docker/docker-compose.yml",
+        ".devcontainer/docker-compose.yml",
+        ".docker/stack.yml",
+    ],
 )
 def test_named_compose_variant_without_python_keeps_repair_loop(
     tmp_path: Path, compose_name: str
 ) -> None:
     source = tmp_path / "source"
     source.mkdir()
+    build_ctx = ".." if "/" in compose_name else "."
     _write_repo_files(
         source,
         {
@@ -1056,7 +1096,7 @@ def test_named_compose_variant_without_python_keeps_repair_loop(
             compose_name: (
                 "services:\n"
                 "  agent:\n"
-                "    build: .\n"
+                f"    build: {build_ctx}\n"
                 "    ports: ['4111:4111']\n"
             ),
         },
@@ -1073,6 +1113,172 @@ def test_named_compose_variant_without_python_keeps_repair_loop(
     assert exc_info.value.reason is None
 
 
+def test_ci_workflow_and_malformed_or_oversized_yaml_do_not_count_as_compose(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_repo_files(
+        source,
+        {
+            "package.json": {"name": "app", "scripts": {"start": "bun run server.ts"}},
+            "bun.lock": "{}",
+            "server.ts": "Bun.serve({port:4111,fetch:()=>new Response('ok')});\n",
+            ".github/workflows/ci.yml": (
+                "name: CI\n"
+                "on: [push]\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    services:\n"
+                "      postgres:\n"
+                "        image: postgres:16\n"
+            ),
+            "deploy/broken.yml": "services: [unclosed\n",
+            "deploy/list.yaml": "- a\n- b\n",
+            "deploy/services-list.yml": "services:\n  - web\n",
+            "deploy/deep.yml": "[" * 32 + "]" * 32 + "\n",
+            ".git/stack.yml": "services:\n  agent:\n    image: alpine\n",
+            "dist/stack.yml": "services:\n  agent:\n    image: alpine\n",
+        },
+    )
+    (source / "deploy" / "binary.yml").write_bytes(b"\xff\xfe\x00\x00services:\n")
+    (source / "deploy" / "oversized.yml").write_bytes(
+        b"services:\n  agent:\n    image: alpine\n# " + b"x" * (1024 * 1024 + 64) + b"\n"
+    )
+
+    contract = _contract(
+        language="bun", command=["bun", "run", "server.ts"], execution="native"
+    )
+    failure = native_js_lockfile_refusal(source, contract)
+    assert failure is not None
+    assert failure.code == ReasonCode.JS_MANIFEST_INVALID.value
+    assert failure.message.startswith("runtime_bun_package_manager_missing: ")
+    assert "package.json" in failure.message
+    assert "bun.lock" in failure.message
+    assert "bun@X.Y.Z" in failure.message
+    with pytest.raises(BundleAuthorError) as exc_info:
+        _plan_source_process(
+            source,
+            **_plan_kwargs(source, language="bun", command=["bun", "run", "server.ts"]),
+        )
+    assert exc_info.value.reason == FailureReason(
+        code=ReasonCode.JS_MANIFEST_INVALID,
+        owner=RepairOwner.SOURCE,
+    )
+
+
+@pytest.mark.parametrize(
+    ("parent_dir", "extra_files"),
+    [
+        pytest.param(
+            "build",
+            {"build/helper.py": "print('ok')\n"},
+            id="build-agent-with-sibling-py",
+        ),
+        pytest.param(
+            "build",
+            {"build/agent/main.py": "print('ok')\n"},
+            id="build-agent-with-inside-py",
+        ),
+        pytest.param(
+            "vendor",
+            {
+                "vendor/other/package.json": {"name": "other"},
+                "vendor/other/package-lock.json": "{}",
+                "vendor/other/server.js": "",
+            },
+            id="vendor-agent-with-sibling-package-json",
+        ),
+        pytest.param(
+            "vendor",
+            {"vendor/agent/main.py": "print('ok')\n"},
+            id="vendor-agent-with-inside-py",
+        ),
+    ],
+)
+def test_agent_inside_skipped_folder_keeps_ancestors_unskipped(
+    tmp_path: Path, parent_dir: str, extra_files: dict[str, object]
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    agent_rel = f"{parent_dir}/agent"
+    _write_repo_files(
+        source,
+        {
+            f"{agent_rel}/package.json": {
+                "name": "agent",
+                "scripts": {"start": "node server.js"},
+            },
+            f"{agent_rel}/bun.lock": "{}",
+            f"{agent_rel}/server.js": "",
+            **extra_files,
+        },
+    )
+    contract = _contract(
+        language="node",
+        command=["node", "server.js"],
+        execution="native",
+        workdir=agent_rel,
+    )
+    assert native_js_lockfile_refusal(source, contract) is None
+    with pytest.raises(BundleAuthorError) as exc_info:
+        _plan_source_process(
+            source,
+            **_plan_kwargs(
+                source / agent_rel, language="node", command=["node", "server.js"]
+            ),
+        )
+    assert exc_info.value.reason is None
+
+
+def test_sole_agent_inside_skipped_folder_still_refuses_and_skips_unrelated_dirs(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_repo_files(
+        source,
+        {
+            "build/agent/package.json": {"name": "agent"},
+            "build/agent/bun.lock": "{}",
+            "build/agent/server.ts": "Bun.serve({port:4111,fetch:()=>new Response('ok')});\n",
+            "build/agent/node_modules/dep/package.json": {"name": "dep"},
+            "vendor/ignored/package.json": {"name": "ignored"},
+            "dist/ignored.py": "print('ignored')\n",
+        },
+    )
+    contract = _contract(
+        language="bun",
+        command=["bun", "run", "server.ts"],
+        execution="native",
+        workdir="build/agent",
+    )
+    failure = native_js_lockfile_refusal(source, contract)
+    assert failure is not None
+    assert failure.code == ReasonCode.JS_MANIFEST_INVALID.value
+    assert failure.message.startswith("runtime_bun_package_manager_missing: ")
+    assert "build/agent/package.json" in failure.message
+    assert "build/agent/bun.lock" in failure.message
+
+
+def test_public_is_python_manifest_and_minimal_other_manifest_set() -> None:
+    assert is_python_manifest(Path("pyproject.toml")) is True
+    assert is_python_manifest(Path("requirements-dev.txt")) is True
+    assert is_python_manifest(Path("package.json")) is False
+    for redundant in (
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yaml",
+        "docker-compose.yml",
+        "pyproject.toml",
+        "requirements.txt",
+        "setup.py",
+    ):
+        assert redundant not in _OTHER_RUNNABLE_MANIFEST_NAMES
+    assert "langgraph.json" in _OTHER_RUNNABLE_MANIFEST_NAMES
+
+
 def test_shared_walk_preserves_contained_compose_files_symlink_and_name_rules(
     tmp_path: Path,
 ) -> None:
@@ -1087,6 +1293,8 @@ def test_shared_walk_preserves_contained_compose_files_symlink_and_name_rules(
         {
             "docker-compose.yml": "services: {}\n",
             "sub/compose.yaml": "services: {}\n",
+            ".docker/docker-compose.yml": "services: {}\n",
+            ".devcontainer/docker-compose.yml": "services: {}\n",
             "docker-compose.prod.yml": "services: {}\n",
             "node_modules/pkg/docker-compose.yml": "services: {}\n",
             ".venv/docker-compose.yml": "services: {}\n",
@@ -1095,5 +1303,10 @@ def test_shared_walk_preserves_contained_compose_files_symlink_and_name_rules(
     (source / "linked-dir").symlink_to(outside, target_is_directory=True)
     (source / "compose.yml").symlink_to(outside / "docker-compose.yml")
 
-    assert _contained_compose_files(source) == ["docker-compose.yml", "sub/compose.yaml"]
+    assert _contained_compose_files(source) == [
+        ".devcontainer/docker-compose.yml",
+        ".docker/docker-compose.yml",
+        "docker-compose.yml",
+        "sub/compose.yaml",
+    ]
     assert _contained_compose_files(source, limit=1) == ["docker-compose.yml"]

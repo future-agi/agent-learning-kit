@@ -72,15 +72,18 @@ All notable release changes for Agent Learning Kit are tracked here.
   and `strip_comments_preserving_lines`) and clear `fixed_port=None` for parallel `W >= 2` execution.
 
 - Refuse unbuildable native JavaScript lockfile and `packageManager` layouts early without repair loops
-  (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`, `fi.alk.harness.failure_file`,
-  `fi.alk.harness.browser_environment`, `fi.alk.harness.authoring_entrypoint`,
+  (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.agent_type_check`, `fi.alk.harness.failure_reasons`,
+  `fi.alk.harness.failure_file`, `fi.alk.harness.browser_environment`, `fi.alk.harness.authoring_entrypoint`,
   `fi.alk.harness.hosted_chat_entrypoint`, `fi.alk.harness.cli`): shared the Bun and Node
-  `packageManager`/lockfile validation between the planner and preflight, attaching
-  `ReasonCode.JS_MANIFEST_INVALID` (`RepairOwner.SOURCE`, `user_actionable`) and naming the manifest and
-  lockfile(s) only when planning the control agent, neither the Bun nor the Node lane accepts the package,
-  and the repository has no Compose file (`*compose*.yml` / `*compose*.yaml`), Python file or manifest, or
-  other `package.json` outside skipped directories, while keeping multi-service Compose setups,
-  multi-package/polyglot repos, and repairable JS mismatches repairable.
+  `packageManager`/lockfile validation between the planner and preflight, emitting
+  `ReasonCode.JS_MANIFEST_INVALID` (`"js_manifest_invalid"`, `RepairOwner.SOURCE`, `user_actionable`)
+  consistently across validation and preflight lanes with the raw error code, relative manifest and
+  lockfile names, and concrete fix guidance only when planning the control agent, neither the Bun nor the
+  Node lane accepts the package, and the repository has no Compose file (standard names via
+  `_contained_compose_files`, including dot-folders, or any YAML mapping with a top-level `services`
+  mapping), Python file or manifest (`is_python_manifest`), or other `package.json` outside skipped
+  directories (keeping ancestors of the checked package unskipped), while keeping multi-service Compose
+  setups, multi-package/polyglot repos, and repairable JS mismatches repairable.
 
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with
