@@ -25,6 +25,13 @@ All notable release changes for Agent Learning Kit are tracked here.
   (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
   Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only
   the banner still fails.
+- Proxied MCP `tools/call` rows and OpenTelemetry GenAI event-based tool spans now record the tool's own name,
+  arguments, and result (`fi.alk.harness.call_runner`, `fi.alk.harness.simulation_worker_events`,
+  `fi.alk.harness.tool_trace_proxy`, `fi.alk.harness.world_door`): `collect_tool_trace_calls` unwraps proxied
+  JSON-RPC 2.0 `tools/call` answers (JSON or SSE) on the read side while keeping `refused` from the door's `outcome`
+  so MCP tool errors set only `ok=False` and `error`; `simulation_worker_events` falls back to OTel GenAI span events
+  (`gen_ai.tool.message`, `gen_ai.choice`, `gen_ai.client.inference.operation.details`) without altering existing
+  `gen_ai.tool.call.result` attributes.
 - An HTTP chat agent that streams an error event and no reply, as a Google ADK server does when its model call
   fails, now fails with `agent streamed an error instead of a reply: <the agent's error>` at the application
   stage. Before, the error was dropped and the call failed with `response_path segment not found`. A reply or a

@@ -5735,7 +5735,7 @@ def test_a_tool_span_carrying_latest_otel_operation_details_records_arguments_an
     assert by_name["lookup_faq"]["arguments"] == {"topic": "shipping_time"}
     assert by_name["lookup_faq"]["result"] == "3-5 business days"
     assert by_name["attr_tool"]["arguments"] == {"k": "v"}
-    assert by_name["attr_tool"]["result"] == "done"
+    assert by_name["attr_tool"]["result"] == [{"text": "done"}]
 
 
 def test_a_local_tool_recorded_by_both_tracer_and_genai_event_span_merges_once(tmp_path: Path) -> None:

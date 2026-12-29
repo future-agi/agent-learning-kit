@@ -37,6 +37,7 @@ try:  # Beside the proxy in a bundle; the harness package when run from source.
         declared_read,
         forwarded,
         is_timeout,
+        mcp_tool_name,
         method_action,
         read_call_execution_id_file,
         route_values,
@@ -68,6 +69,7 @@ except ImportError:  # pragma: no cover - imported as part of the package
         declared_read,
         forwarded,
         is_timeout,
+        mcp_tool_name,
         method_action,
         read_call_execution_id_file,
         route_values,
@@ -206,21 +208,6 @@ def _worker_limits() -> dict:
     return limits
 
 
-def _mcp_tool_name(arguments: object) -> str:
-    """The tool name inside an MCP JSON-RPC `tools/call` body, else empty."""
-    if (
-        not isinstance(arguments, dict)
-        or arguments.get("jsonrpc") != "2.0"
-        or arguments.get("method") != "tools/call"
-    ):
-        return ""
-    params = arguments.get("params")
-    if not isinstance(params, dict):
-        return ""
-    name = params.get("name")
-    return name.strip() if isinstance(name, str) and name.strip() else ""
-
-
 def _channels_given() -> bool:
     """Whether this trial gave its workers channels."""
     return bool(WORKER_CHANNELS_FILE) and bool(_read_json(WORKER_CHANNELS_FILE))
@@ -349,7 +336,7 @@ class Handler(BaseHTTPRequestHandler):
             content_type=self.headers.get("content-type", "application/json"),
             worker=worker,
             attribution=attribution,
-            tool=action_tool(actions, sealed) or _mcp_tool_name(arguments),
+            tool=action_tool(actions, sealed) or mcp_tool_name(arguments),
             # A templated read (`GET <resource>.{id}`) covers each record it is called for, as an allow-list does.
             effect="read" if declared_read(READ_ACTIONS, sealed, (actions or {}).keys()) else "",
             headers=forwarded(self.headers, MCP_REQUEST_HEADERS),

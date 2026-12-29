@@ -1987,11 +1987,16 @@ def test_tool_trace_proxy_records_agent_tool_for_mcp_tools_call(monkeypatch):
         upstream.shutdown()
 
 
-def test_tool_trace_proxy_extracts_mcp_tool_name_only_for_jsonrpc_tools_call():
-    from fi.alk.harness import tool_trace_proxy
+def test_tool_trace_proxy_extracts_mcp_tool_name_only_for_jsonrpc_tools_call(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
 
+    from fi.alk.harness import tool_trace_proxy, world_door
+
+    assert tool_trace_proxy.mcp_tool_name is world_door.mcp_tool_name
     assert (
-        tool_trace_proxy._mcp_tool_name(
+        world_door.mcp_tool_name(
             {
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -2001,6 +2006,28 @@ def test_tool_trace_proxy_extracts_mcp_tool_name_only_for_jsonrpc_tools_call():
         )
         == "lookup_faq"
     )
-    assert tool_trace_proxy._mcp_tool_name({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) == ""
-    assert tool_trace_proxy._mcp_tool_name({"method": "tools/call", "params": {"name": "lookup_faq"}}) == ""
-    assert tool_trace_proxy._mcp_tool_name({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "   "}}) == ""
+    assert world_door.mcp_tool_name({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) == ""
+    assert world_door.mcp_tool_name({"method": "tools/call", "params": {"name": "lookup_faq"}}) == ""
+    assert world_door.mcp_tool_name({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "   "}}) == ""
+
+    # Confirm the standalone bundle layout (proxy.py + world_door.py without fi.alk) imports mcp_tool_name.
+    bundled = tmp_path / "tool-proxy"
+    bundled.mkdir()
+    (bundled / "proxy.py").write_bytes(Path(tool_trace_proxy.__file__).read_bytes())
+    (bundled / "world_door.py").write_bytes(Path(world_door.__file__).read_bytes())
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                f"import sys; sys.path.insert(0, {str(bundled)!r}); import proxy; "
+                'assert proxy.mcp_tool_name({"jsonrpc": "2.0", "id": 1, "method": "tools/call", '
+                '"params": {"name": "lookup_faq", "arguments": {}}}) == "lookup_faq"'
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr

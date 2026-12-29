@@ -174,6 +174,19 @@ MCP_REQUEST_HEADERS = ("accept", "mcp-session-id", "mcp-protocol-version")
 MCP_RESPONSE_HEADERS = ("mcp-session-id",)
 
 
+def mcp_tool_name(arguments: Any) -> str:
+    """The tool an MCP `tools/call` request names, from its JSON-RPC 2.0 body; empty for any other call."""
+    if (
+        not isinstance(arguments, Mapping)
+        or arguments.get("jsonrpc") != "2.0"
+        or arguments.get("method") != "tools/call"
+        or not isinstance(arguments.get("params"), Mapping)
+    ):
+        return ""
+    name = arguments["params"].get("name")
+    return name.strip() if isinstance(name, str) else ""
+
+
 def forwarded(headers: Any, names: Iterable[str]) -> dict[str, str]:
     """The named headers whose value is printable ASCII, so none can split or inject a header."""
     if headers is None:
