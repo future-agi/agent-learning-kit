@@ -2286,3 +2286,71 @@ def test_a_coroutine_that_catches_the_cancel_and_later_ends_on_its_own_error(
         # The profile path cannot see which exception ended the frame: it reads the re-raise
         # after a cancel as the cancel. Pinned as known behaviour of the fallback.
         assert (is_error, "cancel" in output) == (False, True)
+
+
+def test_python_tracer_unwraps_single_dict_tool_inputs_and_respects_declared_args(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "shop.py").write_text(
+        "class Executor:\n"
+        "    def _add_to_cart(self, tool_input):\n"
+        "        return tool_input['product_id']\n"
+        "    def _get_cart(self, _):\n"
+        "        return []\n"
+        "    def set_filters(self, filters):\n"
+        "        return filters\n"
+        "    def ask(self, input):\n"
+        "        return input\n"
+        "    def custom_wrap(self, payload):\n"
+        "        return payload['sku']\n"
+        "    def explicit_params(self, params):\n"
+        "        return params['page']\n",
+        encoding="utf-8",
+    )
+    bindings = [
+        {"name": "add_to_cart", "module": "shop", "callable": "Executor._add_to_cart"},
+        {"name": "get_cart", "module": "shop", "callable": "Executor._get_cart"},
+        {"name": "set_filters", "module": "shop", "callable": "Executor.set_filters"},
+        {"name": "ask", "module": "shop", "callable": "Executor.ask"},
+        {"name": "custom_wrap", "module": "shop", "callable": "Executor.custom_wrap"},
+        {
+            "name": "explicit_params",
+            "module": "shop",
+            "callable": "Executor.explicit_params",
+        },
+    ]
+    trace, env = _trace_environment(tmp_path, bindings)
+    env["ALK_TOOL_DECLARED_ARGS"] = json.dumps(
+        {
+            "custom_wrap": ["sku", "qty"],
+            "explicit_params": ["params"],
+        }
+    )
+    subprocess.run(
+        [
+            _TRACED_PYTHON,
+            "-c",
+            "from shop import Executor\n"
+            "ex = Executor()\n"
+            "ex._add_to_cart({'product_id': 'AR-1107', 'quantity': 1})\n"
+            "ex._get_cart({})\n"
+            "ex.set_filters({'brand': 'acme'})\n"
+            "ex.ask('plain')\n"
+            "ex.custom_wrap({'sku': 'S1', 'qty': 2})\n"
+            "ex.explicit_params({'page': 4})\n",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [(r["name"], r["arguments"]) for r in records] == [
+        ("add_to_cart", {"product_id": "AR-1107", "quantity": 1}),
+        ("get_cart", {}),
+        ("set_filters", {"filters": {"brand": "acme"}}),
+        ("ask", {"input": "plain"}),
+        ("custom_wrap", {"sku": "S1", "qty": 2}),
+        ("explicit_params", {"params": {"page": 4}}),
+    ]
+

@@ -2980,3 +2980,190 @@ def test_js_in_process_door_preserves_frozen_class_prototypes_and_private_fields
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_single_dict_tool_handlers_unwrap_arguments_for_door_and_sub_goals(monkeypatch):
+    import asyncio
+    from types import MappingProxyType
+
+    from fi.alk.harness.checks import run_check
+    from fi.alk.harness.world.runtime import Call
+
+    in_process, log = _door()
+    _wired(monkeypatch, in_process)
+    monkeypatch.setattr(bootstrap, "FRAMEWORK", "")
+    monkeypatch.delenv("ALK_TOOL_DECLARED_ARGS", raising=False)
+
+    class ToolExecutor:
+        @bootstrap.door("search_products")
+        async def _search_products(self, tool_input):
+            return {"count": 1, "query": tool_input["query"]}
+
+        @bootstrap.door("add_to_cart")
+        async def _add_to_cart(self, tool_input):
+            return {"added": tool_input["product_id"], "qty": tool_input["quantity"]}
+
+        @bootstrap.door("get_cart")
+        async def _get_cart(self, _):
+            return {"items": []}
+
+        @bootstrap.door("get_product_details")
+        def _get_product_details(self, arguments):
+            return {"id": arguments["product_id"]}
+
+    executor = ToolExecutor()
+    asyncio.run(executor._search_products({"query": "laptop stand", "limit": 5}))
+    asyncio.run(executor._add_to_cart({"product_id": "AR-1107", "quantity": 1}))
+    asyncio.run(executor._get_cart({}))
+    executor._get_product_details(MappingProxyType({"product_id": "AR-1107"}))
+
+    assert [(r["name"], r["arguments"]) for r in log.rows()] == [
+        ("search_products", {"query": "laptop stand", "limit": 5}),
+        ("add_to_cart", {"product_id": "AR-1107", "quantity": 1}),
+        ("get_cart", {}),
+        ("get_product_details", {"product_id": "AR-1107"}),
+    ]
+
+    calls = [
+        Call(name=r["name"], arguments=r["arguments"], ok=True, result=r["result"])
+        for r in log.rows()
+    ]
+    check_source = (
+        "def check(world, calls):\n"
+        "    added = [c for c in calls if c.name == 'add_to_cart']\n"
+        "    if not any(c.arguments.get('product_id') == 'AR-1107' and c.arguments.get('quantity') == 1 for c in added):\n"
+        "        return f'wrong args: {[c.arguments.get(\"product_id\") for c in added]}'\n"
+    )
+    assert run_check(check_source, None, calls).held
+
+
+def test_single_dict_unwrapping_preserves_domain_dicts_multi_args_kwargs_and_non_dicts(
+    monkeypatch,
+):
+    in_process, log = _door()
+    _wired(monkeypatch, in_process)
+    monkeypatch.setattr(bootstrap, "FRAMEWORK", "")
+    monkeypatch.delenv("ALK_TOOL_DECLARED_ARGS", raising=False)
+
+    @bootstrap.door("set_filters")
+    def set_filters(filters):
+        return filters
+
+    @bootstrap.door("search_multi")
+    def search_multi(query, filters):
+        return (query, filters)
+
+    @bootstrap.door("emit_kwargs")
+    def emit_kwargs(**kwargs):
+        return kwargs
+
+    @bootstrap.door("ask_text")
+    def ask_text(input):
+        return input
+
+    @bootstrap.door("int_key_map")
+    def int_key_map(tool_input):
+        return tool_input
+
+    set_filters({"brand": "acme"})
+    search_multi("stand", {"max_price": 50})
+    emit_kwargs(args={"a": 1})
+    emit_kwargs(tool_input={"b": 2})
+    ask_text("plain string")
+    int_key_map({1: "one"})
+
+    assert [(r["name"], r["arguments"]) for r in log.rows()] == [
+        ("set_filters", {"filters": {"brand": "acme"}}),
+        ("search_multi", {"query": "stand", "filters": {"max_price": 50}}),
+        ("emit_kwargs", {"args": {"a": 1}}),
+        ("emit_kwargs", {"tool_input": {"b": 2}}),
+        ("ask_text", {"input": "plain string"}),
+        ("int_key_map", {"tool_input": {"1": "one"}}),
+    ]
+
+
+def test_declared_tool_args_guides_custom_wrapper_and_preserves_explicit_dict_arg(
+    monkeypatch,
+):
+    in_process, log = _door()
+    _wired(monkeypatch, in_process)
+    monkeypatch.setattr(bootstrap, "FRAMEWORK", "")
+    monkeypatch.setenv(
+        "ALK_TOOL_DECLARED_ARGS",
+        json.dumps(
+            {
+                "add_to_cart": ["product_id", "quantity"],
+                "query_records": ["params"],
+                "empty_tool": ["unused_opt"],
+            }
+        ),
+    )
+
+    @bootstrap.door("add_to_cart")
+    def add_to_cart(payload):
+        return payload
+
+    @bootstrap.door("query_records")
+    def query_records(params):
+        return params
+
+    @bootstrap.door("empty_tool")
+    def empty_tool(body):
+        return body
+
+    add_to_cart({"product_id": "AR-1104", "quantity": 2})
+    query_records({"page": 3})
+    empty_tool({})
+
+    assert [(r["name"], r["arguments"]) for r in log.rows()] == [
+        ("add_to_cart", {"product_id": "AR-1104", "quantity": 2}),
+        ("query_records", {"params": {"page": 3}}),
+        ("empty_tool", {}),
+    ]
+
+
+def test_with_in_process_door_populates_declared_tool_args_env():
+    from fi.alk.harness.bundle_author_v2 import with_in_process_door
+
+    plan = _minimal_in_process_plan()
+    updated = with_in_process_door(
+        plan,
+        tool_entrypoints=[
+            {
+                "tool": "add_to_cart",
+                "mode": "construct",
+                "module": "shopping.executor",
+                "callable": "Executor._add_to_cart",
+            },
+            {
+                "tool": "get_cart",
+                "mode": "construct",
+                "module": "shopping.executor",
+                "callable": "Executor._get_cart",
+            },
+        ],
+        language="python",
+        tools=[
+            {"name": "add_to_cart", "args": ["product_id", "quantity"]},
+            {"name": "get_cart", "args": []},
+            {"name": "unrelated_tool", "args": ["x"]},
+        ],
+    )
+    agent = next(p for p in updated.processes if p.name == "agent")
+    assert json.loads(agent.environment["ALK_WORLD_DOOR_BINDINGS"]) == [
+        {
+            "callable": "Executor._add_to_cart",
+            "module": "shopping.executor",
+            "name": "add_to_cart",
+        },
+        {
+            "callable": "Executor._get_cart",
+            "module": "shopping.executor",
+            "name": "get_cart",
+        },
+    ]
+    assert json.loads(agent.environment["ALK_TOOL_DECLARED_ARGS"]) == {
+        "add_to_cart": ["product_id", "quantity"],
+        "get_cart": [],
+    }
+

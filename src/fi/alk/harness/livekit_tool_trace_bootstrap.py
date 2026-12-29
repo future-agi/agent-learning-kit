@@ -69,6 +69,63 @@ _MAX_VALUE_CHARS = 2000
 _MAX_DEPTH = 32
 _MAX_NODES = 256
 _MAX_LIST_ITEMS = 64
+_TOOL_DECLARED_ARGS_ENV = "ALK_TOOL_DECLARED_ARGS"
+_SINGLE_DICT_ARG_NAMES = frozenset(
+    {
+        "_",
+        "tool_input",
+        "tool_args",
+        "tool_arguments",
+        "tool_params",
+        "args",
+        "arguments",
+        "input",
+        "params",
+    }
+)
+
+
+def _declared_tool_args() -> dict[str, set[str]]:
+    raw = os.environ.get(_TOOL_DECLARED_ARGS_ENV, "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    result: dict[str, set[str]] = {}
+    for tool_name, arg_names in parsed.items():
+        if not isinstance(tool_name, str) or not tool_name or not isinstance(arg_names, list):
+            continue
+        result[tool_name] = {
+            name for name in arg_names if isinstance(name, str) and name
+        }
+    return result
+
+
+def _unwrap_single_dict_arguments(
+    named: dict[str, Any], tool_name: str, declared_map: dict[str, set[str]]
+) -> dict[str, Any]:
+    if len(named) != 1:
+        return named
+    param_name, raw_value = next(iter(named.items()))
+    if not isinstance(raw_value, Mapping) or not all(
+        isinstance(key, str) for key in raw_value
+    ):
+        return named
+    inner = dict(raw_value)
+    declared = declared_map.get(tool_name) if tool_name else None
+    if declared is not None:
+        if param_name in declared:
+            return named
+        if not inner or any(key in declared for key in inner):
+            return inner
+    framework = os.environ.get("ALK_WORLD_DOOR_FRAMEWORK", "").strip()
+    if framework == "claude_agent_sdk" or param_name in _SINGLE_DICT_ARG_NAMES:
+        return inner
+    return named
 
 
 def _sign_hook_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -907,14 +964,17 @@ def _install_declared_python_tools() -> None:
             None,
         )
 
-    def collect_arguments(frame: Any) -> dict[str, Any]:
+    declared_tool_args = _declared_tool_args()
+
+    def collect_arguments(frame: Any, tool_name: str = "") -> dict[str, Any]:
         code = frame.f_code
         parameter_count = code.co_argcount + code.co_kwonlyargcount
-        return {
+        named = {
             name: frame.f_locals[name]
             for name in code.co_varnames[:parameter_count]
             if name in frame.f_locals and name not in {"self", "cls"}
         }
+        return _unwrap_single_dict_arguments(named, tool_name, declared_tool_args)
 
     def write_record(
         key: str, get_arguments: Any, value: Any, raised: bool, started: float
@@ -1071,7 +1131,9 @@ def _install_declared_python_tools() -> None:
                 return
             active.busy = True
             try:
-                write_record(key, lambda: collect_arguments(frame), value, raised, started)
+                write_record(
+                    key, lambda: collect_arguments(frame, key), value, raised, started
+                )
             finally:
                 active.busy = False
 
@@ -1219,7 +1281,7 @@ def _install_declared_python_tools() -> None:
                     # Encoded now, so a list or dict the tool mutates is recorded as passed.
                     arguments = {
                         name: _entry_value(value)
-                        for name, value in collect_arguments(frame).items()
+                        for name, value in collect_arguments(frame, key).items()
                     }
                 except Exception:  # noqa: BLE001
                     arguments = None

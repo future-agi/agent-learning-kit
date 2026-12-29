@@ -7322,11 +7322,41 @@ def _world_door_process(read_tools: list[str]) -> SourceProcess:
     )
 
 
+def _declared_tool_args_for_bindings(
+    tools: Sequence[Mapping[str, Any]] | None,
+    bindings: Sequence[Mapping[str, Any]],
+) -> dict[str, list[str]]:
+    if not tools or not bindings:
+        return {}
+    bound_names = {
+        str(item.get("name") or "")
+        for item in bindings
+        if isinstance(item, Mapping) and item.get("name")
+    }
+    if not bound_names:
+        return {}
+    declared: dict[str, list[str]] = {}
+    for raw in tools:
+        if not isinstance(raw, Mapping):
+            continue
+        name = str(raw.get("name") or "")
+        if not name or name not in bound_names:
+            continue
+        raw_args = raw.get("args")
+        declared[name] = (
+            [arg for arg in raw_args if isinstance(arg, str) and arg]
+            if isinstance(raw_args, list)
+            else []
+        )
+    return declared
+
+
 def with_in_process_door(
     plan: EnvironmentPlanV2,
     tool_entrypoints: list[dict[str, Any]] | None,
     language: str = "python",
     environment_needs: Sequence[str] = (),
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> EnvironmentPlanV2:
     """The plan with the world's door in front of the tools the agent runs in its own process: a door process on the
     world's database, its address and the bound tools in the agent's environment, and the agent started after it. A
@@ -7346,6 +7376,7 @@ def with_in_process_door(
         or "world-db" not in names
     ):
         return plan
+    declared_args = _declared_tool_args_for_bindings(tools, bound)
     processes: list[ManagedProcess | SourceProcess] = []
     for process in plan.processes:
         if isinstance(process, SourceProcess) and process.name == plan.control_service:
@@ -7355,6 +7386,20 @@ def with_in_process_door(
             }
             # Its own list: the tool trace's bindings also turn on its call records, which this process may not keep.
             environment["ALK_WORLD_DOOR_BINDINGS"] = json.dumps(bound, sort_keys=True)
+            if declared_args:
+                merged_args: dict[str, list[str]] = {}
+                existing_raw = process.environment.get("ALK_TOOL_DECLARED_ARGS", "")
+                if existing_raw:
+                    try:
+                        parsed = json.loads(existing_raw)
+                        if isinstance(parsed, dict):
+                            merged_args.update(parsed)
+                    except ValueError:
+                        pass
+                merged_args.update(declared_args)
+                environment["ALK_TOOL_DECLARED_ARGS"] = json.dumps(
+                    merged_args, sort_keys=True
+                )
             depends = [
                 *process.depends_on,
                 *(
@@ -10723,6 +10768,7 @@ def _with_door_bindings(
     control_service: str,
     tool_entrypoints: list[dict[str, Any]] | None,
     language: str,
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[Any]:
     """A resealed plan's door kept in step with the contract: the agent's bound tools and the door's read tools. A
     plan with no world door is returned as it is."""
@@ -10731,6 +10777,7 @@ def _with_door_bindings(
     ):
         return list(processes)
     bound = in_process_door_bindings(tool_entrypoints, language)
+    declared_args = _declared_tool_args_for_bindings(tools, bound)
     read_tools = declared_read_tools(tool_entrypoints)
     updated = []
     for process in processes:
@@ -10738,11 +10785,15 @@ def _with_door_bindings(
             environment = {
                 key: value
                 for key, value in process.environment.items()
-                if key != "ALK_WORLD_DOOR_BINDINGS"
+                if key not in {"ALK_WORLD_DOOR_BINDINGS", "ALK_TOOL_DECLARED_ARGS"}
             }
             if bound:
                 environment["ALK_WORLD_DOOR_BINDINGS"] = json.dumps(
                     bound, sort_keys=True
+                )
+            if declared_args:
+                environment["ALK_TOOL_DECLARED_ARGS"] = json.dumps(
+                    declared_args, sort_keys=True
                 )
             run = run_bound_script_as_module(
                 process.run_command, bound, process.environment
@@ -10768,7 +10819,9 @@ def _with_source_tool_trace(
     *,
     control_service: str,
     bindings: list[dict[str, str]],
+    tools: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[Any, ...]:
+    declared_args = _declared_tool_args_for_bindings(tools, bindings)
     updated = []
     for process in processes:
         if not isinstance(process, SourceProcess) or process.name != control_service:
@@ -10777,10 +10830,19 @@ def _with_source_tool_trace(
         environment = {
             key: value
             for key, value in process.environment.items()
-            if key not in {"HARNESS_TOOL_TRACE", "ALK_TOOL_TRACE_BINDINGS"}
+            if key
+            not in {
+                "HARNESS_TOOL_TRACE",
+                "ALK_TOOL_TRACE_BINDINGS",
+                "ALK_TOOL_DECLARED_ARGS",
+            }
         }
         if bindings:
             environment["ALK_TOOL_TRACE_BINDINGS"] = json.dumps(bindings)
+        if declared_args:
+            environment["ALK_TOOL_DECLARED_ARGS"] = json.dumps(
+                declared_args, sort_keys=True
+            )
         if bindings or {"ALK_OBSERVE_FRAMEWORKS", "ALK_NODE_TOOL_TRACE"} & environment.keys():
             environment["HARNESS_TOOL_TRACE"] = "{{WORLD_DIR}}/agent-tool-calls.jsonl"
         updated.append(process.model_copy(update={"environment": environment}))
@@ -11156,6 +11218,7 @@ def _author_bundle_v2_impl(
                 plan.processes,
                 control_service=plan.control_service or "",
                 bindings=trace_bindings,
+                tools=contract_body.get("tools"),
             ),
         )
     agent_language = (
@@ -11170,6 +11233,7 @@ def _author_bundle_v2_impl(
         contract_body.get("tool_entrypoints"),
         agent_language,
         environment_needs=contract_body.get("environment_needs") or (),
+        tools=contract_body.get("tools"),
     )
     plan = with_in_process_workers(plan, contract_body)
     plan = with_stdio_mcp(
@@ -12040,6 +12104,7 @@ def _carry_contract(
         control_service=control_service,
         tool_entrypoints=body.get("tool_entrypoints"),
         language=language,
+        tools=body.get("tools"),
     )
     body = with_door_unreached(
         body,
