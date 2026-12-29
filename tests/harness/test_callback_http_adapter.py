@@ -3109,8 +3109,9 @@ def test_hayhooks_wrapper_respects_chat_first_priority_when_both_are_fillable(
 def test_hayhooks_wrapper_with_only_unfillable_run_api_still_selects_run_api(
     tmp_path, monkeypatch
 ):
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError) as exc_info:
         _hayhooks_fillable_turn(tmp_path, monkeypatch, "ApiOnlyUnfillableWrapper")
+    assert "'run_api'" in str(exc_info.value) and "'question'" in str(exc_info.value)
 
 
 def test_class_entrypoint_lookup_is_lazy_and_skips_raising_later_properties(
@@ -3310,7 +3311,9 @@ def test_hayhooks_decorated_run_chat_completion_without_wraps_uses_lookup_name(
         assert turn["content"] == "chat-only:first|reply|weather"
 
 
-def test_can_fill_hayhooks_method_matches_call_hayhooks_method_parity(adapter_module):
+def test_plan_hayhooks_call_matches_call_hayhooks_method_parity(adapter_module):
+    assert not hasattr(adapter_module, "_can_fill_hayhooks_method")
+
     class UninspectableCallable:
         __signature__ = "invalid"
 
@@ -3341,6 +3344,24 @@ def test_can_fill_hayhooks_method_matches_call_hayhooks_method_parity(adapter_mo
 
         def chat_body_only(self, body):
             return ("body-only", body)
+
+        def chat_thread_id_only(self, thread_id):
+            return ("thread-id", thread_id)
+
+        def chat_session_id_only(self, session_id):
+            return ("session-id", session_id)
+
+        def chat_conversation_id_only(self, conversation_id):
+            return ("conversation-id", conversation_id)
+
+        def chat_thread_id_and_question(self, thread_id="", question=""):
+            return ("thread-and-question", thread_id, question)
+
+        def chat_temperature_only(self, temperature):
+            return ("temperature", temperature)
+
+        def chat_user_id_only(self, user_id):
+            return ("user-id", user_id)
 
         def chat_model_and_config(self, model="m", config=None):
             return ("model-config", model, config)
@@ -3387,6 +3408,23 @@ def test_can_fill_hayhooks_method_matches_call_hayhooks_method_parity(adapter_mo
         def chat_user_prompt_only(self, user_prompt):
             return ("chat-user-prompt", user_prompt)
 
+        def chat_message_only(self, message):
+            return ("chat-message", message)
+
+        def chat_history_only(self, history):
+            return ("chat-history", history)
+
+        def chat_payload_only(self, payload):
+            return ("chat-payload", payload)
+
+        def chat_agent_input(self, agent_input):
+            return (
+                "chat-agent-input",
+                agent_input.new_message["content"]
+                if isinstance(agent_input.new_message, dict)
+                else agent_input.new_message.content,
+            )
+
         def chat_question_only(self, question):
             return ("chat-question", question)
 
@@ -3422,274 +3460,357 @@ def test_can_fill_hayhooks_method_matches_call_hayhooks_method_parity(adapter_mo
             "chat_standard",
             shapes.run_chat_completion,
             "run_chat_completion",
-            True,
-            True,
+            "message",
             ("chat", "default", payload["messages"], False),
+            (),
         ),
         (
             "chat_async_standard",
             shapes.run_chat_completion_async,
             "run_chat_completion_async",
-            True,
-            True,
+            "message",
             ("async-chat", "default", payload["messages"], False),
+            (),
         ),
         (
             "chat_extra_required",
             shapes.chat_extra,
             "run_chat_completion",
-            False,
             None,
             None,
+            ("'run_chat_completion'", "'tenant_id'"),
         ),
         (
             "chat_messages_only",
             shapes.chat_messages_only,
             "run_chat_completion",
-            True,
-            True,
+            "message",
             ("messages-only", payload["messages"]),
+            (),
         ),
         (
             "chat_no_args",
             shapes.chat_no_args,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("no-args",),
+            (),
         ),
         (
             "chat_model_only",
             shapes.chat_model_only,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("model-only", "Check weather"),
+            (),
         ),
         (
             "chat_body_only",
             shapes.chat_body_only,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("body-only", "Check weather"),
+            (),
+        ),
+        (
+            "chat_thread_id_only",
+            shapes.chat_thread_id_only,
+            "run_chat_completion",
+            "none",
+            ("thread-id", "Check weather"),
+            (),
+        ),
+        (
+            "chat_session_id_only",
+            shapes.chat_session_id_only,
+            "run_chat_completion",
+            "none",
+            ("session-id", "Check weather"),
+            (),
+        ),
+        (
+            "chat_conversation_id_only",
+            shapes.chat_conversation_id_only,
+            "run_chat_completion",
+            "none",
+            ("conversation-id", "Check weather"),
+            (),
+        ),
+        (
+            "chat_thread_id_and_question",
+            shapes.chat_thread_id_and_question,
+            "run_chat_completion",
+            "none",
+            ("thread-and-question", "Check weather", ""),
+            (),
+        ),
+        (
+            "chat_temperature_only",
+            shapes.chat_temperature_only,
+            "run_chat_completion",
+            "guess",
+            ("temperature", "Check weather"),
+            (),
+        ),
+        (
+            "chat_user_id_only",
+            shapes.chat_user_id_only,
+            "run_chat_completion",
+            "guess",
+            ("user-id", "Check weather"),
+            (),
         ),
         (
             "chat_model_and_config",
             shapes.chat_model_and_config,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("model-config", "Check weather", None),
+            (),
         ),
         (
             "chat_model_and_question",
             shapes.chat_model_and_question,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("model-question", "Check weather", None),
+            (),
         ),
         (
             "chat_model_and_query",
             shapes.chat_model_and_query,
             "run_chat_completion",
-            True,
-            True,
+            "message",
             ("model-query", "m", "Check weather"),
+            (),
         ),
         (
             "chat_var_pos",
             shapes.chat_var_pos,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("var-pos", ("Check weather",)),
+            (),
         ),
         (
             "chat_var_kwargs",
             shapes.chat_kwargs,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("kwargs", "default", payload["messages"], False),
+            (),
         ),
         (
             "chat_model_and_kwargs",
             shapes.chat_model_and_kwargs,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("model-kwargs", "default", payload["messages"]),
+            (),
         ),
         (
             "chat_question_and_kwargs",
             shapes.chat_question_and_kwargs,
             "run_chat_completion",
-            True,
-            True,
+            "guess",
             ("question-kwargs", "Check weather", {}),
+            (),
         ),
         (
             "chat_opt_question_and_kwargs",
             shapes.chat_opt_question_and_kwargs,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("opt-question-kwargs", None, "Check weather"),
+            (),
         ),
         (
             "chat_kwonly_thread_only",
             shapes.chat_kwonly_thread_only,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("thread-only", None),
+            (),
         ),
         (
             "chat_kwonly_thread_and_kwargs",
             shapes.chat_kwonly_thread_and_kwargs,
             "run_chat_completion",
-            True,
-            False,
+            "none",
             ("thread-kwargs", "t-hh-parity", "Check weather"),
+            (),
         ),
         (
             "chat_two_req_and_kwargs",
             shapes.chat_two_req_and_kwargs,
             "run_chat_completion",
-            False,
             None,
             None,
+            ("'run_chat_completion'", "'req_b'"),
         ),
         (
             "chat_kwonly_req_and_kwargs",
             shapes.chat_kwonly_req_and_kwargs,
             "run_chat_completion",
-            False,
             None,
             None,
+            ("'run_chat_completion'", "'req_extra'"),
         ),
         (
             "chat_posonly_messages",
             shapes.chat_posonly_messages,
             "run_chat_completion",
-            False,
             None,
             None,
+            ("'run_chat_completion'", "messages"),
         ),
         (
             "chat_messages_and_query",
             shapes.chat_messages_and_query,
             "run_chat_completion",
-            False,
             None,
             None,
+            ("'run_chat_completion'", "'query'"),
         ),
         (
             "chat_user_prompt_only",
             shapes.chat_user_prompt_only,
             "run_chat_completion",
-            True,
-            True,
+            "message",
             ("chat-user-prompt", "Check weather"),
+            (),
+        ),
+        (
+            "chat_message_only",
+            shapes.chat_message_only,
+            "run_chat_completion",
+            "message",
+            ("chat-message", "Check weather"),
+            (),
+        ),
+        (
+            "chat_history_only",
+            shapes.chat_history_only,
+            "run_chat_completion",
+            "message",
+            ("chat-history", payload["messages"]),
+            (),
+        ),
+        (
+            "chat_payload_only",
+            shapes.chat_payload_only,
+            "run_chat_completion",
+            "message",
+            ("chat-payload", payload),
+            (),
+        ),
+        (
+            "chat_agent_input",
+            shapes.chat_agent_input,
+            "run_chat_completion",
+            "message",
+            ("chat-agent-input", "Check weather"),
+            (),
         ),
         (
             "chat_question_only",
             shapes.chat_question_only,
             "run_chat_completion",
-            True,
-            True,
+            "guess",
             ("chat-question", "Check weather"),
+            (),
         ),
         (
             "chat_query_without_messages",
             shapes.chat_query_only,
             "run_chat_completion",
-            True,
-            True,
+            "message",
             ("chat-query", "Check weather"),
+            (),
         ),
         (
             "chat_unfillable_without_messages",
             shapes.chat_unfillable_no_messages,
             "run_chat_completion",
-            False,
             None,
             None,
+            ("'run_chat_completion'", "'question'"),
         ),
         (
             "api_query",
             shapes.run_api,
             "run_api",
-            True,
-            True,
+            "message",
             ("api", "Check weather"),
+            (),
         ),
         (
             "api_unfillable",
             shapes.api_unfillable,
             "run_api",
-            False,
             None,
             None,
+            ("'run_api'", "'question'"),
         ),
         (
             "api_chat_signature",
             shapes.api_chat_signature,
             "run_api",
-            False,
             None,
             None,
+            ("'run_api'", "'model'", "'body'"),
         ),
         (
             "plain_run",
             shapes.run,
             "run",
-            True,
-            True,
+            "message",
             ("run", "Check weather"),
+            (),
         ),
         (
             "uninspectable_chat",
             UninspectableCallable(),
             "run_chat_completion",
-            True,
-            False,
+            "none",
             "Check weather",
+            (),
         ),
         (
             "uninspectable_api",
             UninspectableCallable(),
             "run_api",
-            True,
-            True,
+            "message",
             "Check weather",
+            (),
         ),
     ]
     for (
         label,
         method,
         method_name,
-        expected_fill,
-        expected_delivers,
+        expected_tier,
         expected_result,
+        expected_error_parts,
     ) in cases:
-        can_fill = adapter_module._can_fill_hayhooks_method(method, method_name)
+        probe_plan = adapter_module._plan_hayhooks_call(
+            method, adapter_module._PROBE_PAYLOAD, method_name, probe=True
+        )
         plan = adapter_module._plan_hayhooks_call(method, payload, method_name)
-        assert can_fill is expected_fill, label
-        if can_fill:
-            assert plan is not None, label
-            assert plan[2] is expected_delivers, label
+        if expected_tier is not None:
+            assert probe_plan is not None and probe_plan[2] == expected_tier, label
+            assert plan is not None and plan[2] == expected_tier, label
             result = adapter_module._call_hayhooks_method(method, payload, method_name)
             assert result == expected_result, label
         else:
-            assert plan is None, label
-            with pytest.raises(TypeError):
+            assert probe_plan is None and plan is None, label
+            with pytest.raises(TypeError) as exc_info:
                 adapter_module._call_hayhooks_method(method, payload, method_name)
+            for part in expected_error_parts:
+                assert part in str(exc_info.value), (label, str(exc_info.value))
 
 
-def test_hayhooks_loader_defers_chat_unless_it_delivers_message(tmp_path, monkeypatch):
+def test_hayhooks_loader_three_way_chat_priority(tmp_path, monkeypatch):
     (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
     (tmp_path / "hh_delivers_fixture.py").write_text(
         "from hayhooks import BasePipelineWrapper\n"
@@ -3703,211 +3824,162 @@ def test_hayhooks_loader_defers_chat_unless_it_delivers_message(tmp_path, monkey
         "    def setup(self):\n"
         "        self.ready = True\n"
         "\n"
-        "# --- Deferred chat methods next to run_api(self, question) ---\n"
-        "class NoArgChatAndApi(_Base):\n"
-        "    def run_chat_completion(self): return 'chat:none'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
+        "# Helper builders for sync and async chat shapes across (with run_api, with run, alone)\n"
+        "def _make_variants(prefix, chat_fn, async_chat_fn):\n"
+        "    ns = {}\n"
+        "    for mode, attr, fn in (\n"
+        "        ('Sync', 'run_chat_completion', chat_fn),\n"
+        "        ('Async', 'run_chat_completion_async', async_chat_fn),\n"
+        "    ):\n"
+        "        ns[f'{prefix}{mode}AndApi'] = type(\n"
+        "            f'{prefix}{mode}AndApi',\n"
+        "            (_Base,),\n"
+        "            {attr: fn, 'run_api': lambda self, question: f'api:{question}'},\n"
+        "        )\n"
+        "        ns[f'{prefix}{mode}AndRun'] = type(\n"
+        "            f'{prefix}{mode}AndRun',\n"
+        "            (_Base,),\n"
+        "            {attr: fn, 'run': lambda self, message: f'run:{message}'},\n"
+        "        )\n"
+        "        ns[f'{prefix}{mode}Only'] = type(\n"
+        "            f'{prefix}{mode}Only',\n"
+        "            (_Base,),\n"
+        "            {attr: fn},\n"
+        "        )\n"
+        "    return ns\n"
         "\n"
-        "class ModelOnlyChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, model): return f'chat:{model}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
+        "def _thread_id(self, thread_id): return f'chat:{thread_id}'\n"
+        "async def _a_thread_id(self, thread_id): return f'chat:{thread_id}'\n"
+        "def _session_id(self, session_id): return f'chat:{session_id}'\n"
+        "async def _a_session_id(self, session_id): return f'chat:{session_id}'\n"
+        "def _conv_id(self, conversation_id): return f'chat:{conversation_id}'\n"
+        "async def _a_conv_id(self, conversation_id): return f'chat:{conversation_id}'\n"
+        "def _tid_question(self, thread_id='', question=''): return f'chat:{thread_id}:{question}'\n"
+        "async def _a_tid_question(self, thread_id='', question=''): return f'chat:{thread_id}:{question}'\n"
+        "def _temperature(self, temperature): return f'chat:{temperature}'\n"
+        "async def _a_temperature(self, temperature): return f'chat:{temperature}'\n"
+        "def _user_id(self, user_id): return f'chat:{user_id}'\n"
+        "async def _a_user_id(self, user_id): return f'chat:{user_id}'\n"
+        "def _question(self, question): return f'chat:{question}'\n"
+        "async def _a_question(self, question): return f'chat:{question}'\n"
+        "def _question_kw(self, question, **kwargs): return f'chat:{question}'\n"
+        "async def _a_question_kw(self, question, **kwargs): return f'chat:{question}'\n"
+        "def _user_prompt(self, user_prompt): return f'chat:{user_prompt}'\n"
+        "async def _a_user_prompt(self, user_prompt): return f'chat:{user_prompt}'\n"
+        "def _message(self, message): return f'chat:{message}'\n"
+        "async def _a_message(self, message): return f'chat:{message}'\n"
+        "def _messages(self, messages): return 'chat:' + messages[-1]['content']\n"
+        "async def _a_messages(self, messages): return 'chat:' + messages[-1]['content']\n"
+        "def _history(self, history): return 'chat:' + history[-1]['content']\n"
+        "async def _a_history(self, history): return 'chat:' + history[-1]['content']\n"
+        "def _payload(self, payload): return 'chat:' + payload['new_message']['content']\n"
+        "async def _a_payload(self, payload): return 'chat:' + payload['new_message']['content']\n"
+        "def _standard(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
+        "async def _a_standard(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
+        "def _no_arg(self): return 'chat:none'\n"
+        "async def _a_no_arg(self): return 'chat:none'\n"
+        "def _model(self, model): return f'chat:{model}'\n"
+        "async def _a_model(self, model): return f'chat:{model}'\n"
+        "def _body(self, body): return f'chat:{body}'\n"
+        "async def _a_body(self, body): return f'chat:{body}'\n"
+        "def _model_cfg(self, model='m', config=None): return f'chat:{model}:{config}'\n"
+        "async def _a_model_cfg(self, model='m', config=None): return f'chat:{model}:{config}'\n"
+        "def _model_q(self, model='m', question=None): return f'chat:{model}:{question}'\n"
+        "async def _a_model_q(self, model='m', question=None): return f'chat:{model}:{question}'\n"
+        "def _model_query(self, model='m', query=None): return f'chat:{model}:{query}'\n"
+        "async def _a_model_query(self, model='m', query=None): return f'chat:{model}:{query}'\n"
+        "def _var_pos(self, *args): return f'chat:{args[0]}'\n"
+        "async def _a_var_pos(self, *args): return f'chat:{args[0]}'\n"
+        "def _var_kw(self, **kwargs): return 'chat:' + kwargs['messages'][-1]['content']\n"
+        "async def _a_var_kw(self, **kwargs): return 'chat:' + kwargs['messages'][-1]['content']\n"
+        "@_bare\n"
+        "def _bare_std(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
+        "@_bare\n"
+        "async def _a_bare_std(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
+        "def _tenant(self, model, messages, body, tenant): return f'chat:{tenant}'\n"
+        "async def _a_tenant(self, model, messages, body, tenant): return f'chat:{tenant}'\n"
         "\n"
-        "class BodyOnlyChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, body): return f'chat:{body}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class ModelConfigChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, model='m', config=None): return f'chat:{model}:{config}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class ModelQuestionChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, model='m', question=None): return f'chat:{model}:{question}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class VarPosChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, *args): return f'chat:{args}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class VarKwChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, **kwargs): return f'chat:{kwargs}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class BareChatAndApi(_Base):\n"
-        "    @_bare\n"
-        "    def run_chat_completion(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class UnfillableTenantChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, model, messages, body, tenant): return f'chat:{tenant}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "# --- Delivering chat methods next to run_api(self, question) ---\n"
-        "class ModelQueryChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, model='m', query=None): return f'chat:{model}:{query}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class UserPromptChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, user_prompt): return f'chat:{user_prompt}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class QuestionChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, question): return f'chat:{question}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class QuestionKwargsChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, question, **kwargs): return f'chat:{question}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class QuestionKwargsChatOnly(_Base):\n"
-        "    def run_chat_completion(self, question, **kwargs): return f'chat-only:{question}'\n"
-        "\n"
-        "class MessagesChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, messages): return 'chat:' + messages[-1]['content']\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class StandardChatAndApi(_Base):\n"
-        "    def run_chat_completion(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "# --- Async chat variants next to run_api(self, question) ---\n"
-        "class AsyncNoArgChatAndApi(_Base):\n"
-        "    async def run_chat_completion_async(self): return 'chat:none'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class AsyncModelChatAndApi(_Base):\n"
-        "    async def run_chat_completion_async(self, model): return f'chat:{model}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class AsyncBodyChatAndApi(_Base):\n"
-        "    async def run_chat_completion_async(self, body): return f'chat:{body}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class AsyncModelConfigChatAndApi(_Base):\n"
-        "    async def run_chat_completion_async(self, model='m', config=None): return f'chat:{model}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class AsyncVarPosChatAndApi(_Base):\n"
-        "    async def run_chat_completion_async(self, *args): return f'chat:{args}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class AsyncVarKwChatAndApi(_Base):\n"
-        "    async def run_chat_completion_async(self, **kwargs): return f'chat:{kwargs}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class AsyncTenantChatAndApi(_Base):\n"
-        "    async def run_chat_completion_async(self, model, messages, body, tenant): return f'chat:{tenant}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class AsyncQuestionKwargsChatAndApi(_Base):\n"
-        "    async def run_chat_completion_async(self, question, **kwargs): return f'chat:{question}'\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "class AsyncStandardChatAndApi(_Base):\n"
-        "    async def run_chat_completion_async(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
-        "    def run_api(self, question): return f'api:{question}'\n"
-        "\n"
-        "# --- Plain run(self, message) instead of run_api ---\n"
-        "class NoArgChatAndRun(_Base):\n"
-        "    def run_chat_completion(self): return 'chat:none'\n"
-        "    def run(self, message): return f'run:{message}'\n"
-        "\n"
-        "class ModelOnlyChatAndRun(_Base):\n"
-        "    def run_chat_completion(self, model): return f'chat:{model}'\n"
-        "    def run(self, message): return f'run:{message}'\n"
-        "\n"
-        "class BodyOnlyChatAndRun(_Base):\n"
-        "    def run_chat_completion(self, body): return f'chat:{body}'\n"
-        "    def run(self, message): return f'run:{message}'\n"
-        "\n"
-        "class VarPosChatAndRun(_Base):\n"
-        "    def run_chat_completion(self, *args): return f'chat:{args}'\n"
-        "    def run(self, message): return f'run:{message}'\n"
-        "\n"
-        "class VarKwChatAndRun(_Base):\n"
-        "    def run_chat_completion(self, **kwargs): return f'chat:{kwargs}'\n"
-        "    def run(self, message): return f'run:{message}'\n"
-        "\n"
-        "class QuestionKwargsChatAndRun(_Base):\n"
-        "    def run_chat_completion(self, question, **kwargs): return f'chat:{question}'\n"
-        "    def run(self, message): return f'run:{message}'\n"
-        "\n"
-        "class UserPromptChatAndRun(_Base):\n"
-        "    def run_chat_completion(self, user_prompt): return f'chat:{user_prompt}'\n"
-        "    def run(self, message): return f'run:{message}'\n"
-        "\n"
-        "class StandardChatAndRun(_Base):\n"
-        "    def run_chat_completion(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
-        "    def run(self, message): return f'run:{message}'\n"
-        "\n"
-        "# --- Only a deferred chat method and nothing else ---\n"
-        "class NoArgChatOnly(_Base):\n"
-        "    def run_chat_completion(self): return 'chat-only:none'\n"
-        "\n"
-        "class ModelOnlyChatOnly(_Base):\n"
-        "    def run_chat_completion(self, model): return f'chat-only:{model}'\n"
-        "\n"
-        "class VarPosChatOnly(_Base):\n"
-        "    def run_chat_completion(self, *args): return f'chat-only:{args[0]}'\n"
-        "\n"
-        "class VarKwChatOnly(_Base):\n"
-        "    def run_chat_completion(self, **kwargs): return 'chat-only:' + kwargs['messages'][-1]['content']\n",
+        "for _prefix, _sync_fn, _async_fn in (\n"
+        "    ('ThreadId', _thread_id, _a_thread_id),\n"
+        "    ('SessionId', _session_id, _a_session_id),\n"
+        "    ('ConvId', _conv_id, _a_conv_id),\n"
+        "    ('TidQuestion', _tid_question, _a_tid_question),\n"
+        "    ('Temp', _temperature, _a_temperature),\n"
+        "    ('UserId', _user_id, _a_user_id),\n"
+        "    ('Question', _question, _a_question),\n"
+        "    ('QuestionKw', _question_kw, _a_question_kw),\n"
+        "    ('UserPrompt', _user_prompt, _a_user_prompt),\n"
+        "    ('Message', _message, _a_message),\n"
+        "    ('Messages', _messages, _a_messages),\n"
+        "    ('History', _history, _a_history),\n"
+        "    ('Payload', _payload, _a_payload),\n"
+        "    ('Standard', _standard, _a_standard),\n"
+        "    ('NoArg', _no_arg, _a_no_arg),\n"
+        "    ('Model', _model, _a_model),\n"
+        "    ('Body', _body, _a_body),\n"
+        "    ('ModelCfg', _model_cfg, _a_model_cfg),\n"
+        "    ('ModelQ', _model_q, _a_model_q),\n"
+        "    ('ModelQuery', _model_query, _a_model_query),\n"
+        "    ('VarPos', _var_pos, _a_var_pos),\n"
+        "    ('VarKw', _var_kw, _a_var_kw),\n"
+        "    ('Bare', _bare_std, _a_bare_std),\n"
+        "    ('Tenant', _tenant, _a_tenant),\n"
+        "):\n"
+        "    globals().update(_make_variants(_prefix, _sync_fn, _async_fn))\n",
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    cases = [
-        ("NoArgChatAndApi", "api:weather"),
-        ("ModelOnlyChatAndApi", "api:weather"),
-        ("BodyOnlyChatAndApi", "api:weather"),
-        ("ModelConfigChatAndApi", "api:weather"),
-        ("ModelQuestionChatAndApi", "api:weather"),
-        ("VarPosChatAndApi", "api:weather"),
-        ("VarKwChatAndApi", "api:weather"),
-        ("BareChatAndApi", "api:weather"),
-        ("UnfillableTenantChatAndApi", "api:weather"),
-        ("ModelQueryChatAndApi", "chat:m:weather"),
-        ("UserPromptChatAndApi", "chat:weather"),
-        ("QuestionChatAndApi", "chat:weather"),
-        ("QuestionKwargsChatAndApi", "chat:weather"),
-        ("QuestionKwargsChatOnly", "chat-only:weather"),
-        ("MessagesChatAndApi", "chat:weather"),
-        ("StandardChatAndApi", "chat:weather"),
-        ("AsyncNoArgChatAndApi", "api:weather"),
-        ("AsyncModelChatAndApi", "api:weather"),
-        ("AsyncBodyChatAndApi", "api:weather"),
-        ("AsyncModelConfigChatAndApi", "api:weather"),
-        ("AsyncVarPosChatAndApi", "api:weather"),
-        ("AsyncVarKwChatAndApi", "api:weather"),
-        ("AsyncTenantChatAndApi", "api:weather"),
-        ("AsyncQuestionKwargsChatAndApi", "chat:weather"),
-        ("AsyncStandardChatAndApi", "chat:weather"),
-        ("NoArgChatAndRun", "run:weather"),
-        ("ModelOnlyChatAndRun", "run:weather"),
-        ("BodyOnlyChatAndRun", "run:weather"),
-        ("VarPosChatAndRun", "run:weather"),
-        ("VarKwChatAndRun", "run:weather"),
-        ("QuestionKwargsChatAndRun", "chat:weather"),
-        ("UserPromptChatAndRun", "chat:weather"),
-        ("StandardChatAndRun", "chat:weather"),
-        ("NoArgChatOnly", "chat-only:none"),
-        ("ModelOnlyChatOnly", "chat-only:weather"),
-        ("VarPosChatOnly", "chat-only:weather"),
-        ("VarKwChatOnly", "chat-only:weather"),
+    table = [
+        # (prefix, with_run_api, with_run, alone)
+        ("ThreadId", "api:weather", "run:weather", "chat:weather"),
+        ("SessionId", "api:weather", "run:weather", "chat:weather"),
+        ("ConvId", "api:weather", "run:weather", "chat:weather"),
+        ("TidQuestion", "api:weather", "run:weather", "chat:weather:"),
+        ("Temp", "api:weather", "chat:weather", "chat:weather"),
+        ("UserId", "api:weather", "chat:weather", "chat:weather"),
+        ("Question", "api:weather", "chat:weather", "chat:weather"),
+        ("QuestionKw", "api:weather", "chat:weather", "chat:weather"),
+        ("UserPrompt", "chat:weather", "chat:weather", "chat:weather"),
+        ("Message", "chat:weather", "chat:weather", "chat:weather"),
+        ("Messages", "chat:weather", "chat:weather", "chat:weather"),
+        ("History", "chat:weather", "chat:weather", "chat:weather"),
+        ("Payload", "chat:weather", "chat:weather", "chat:weather"),
+        ("Standard", "chat:weather", "chat:weather", "chat:weather"),
+        ("NoArg", "api:weather", "run:weather", "chat:none"),
+        ("Model", "api:weather", "run:weather", "chat:weather"),
+        ("Body", "api:weather", "run:weather", "chat:weather"),
+        ("ModelCfg", "api:weather", "run:weather", "chat:weather:None"),
+        ("ModelQ", "api:weather", "run:weather", "chat:weather:None"),
+        ("ModelQuery", "chat:m:weather", "chat:m:weather", "chat:m:weather"),
+        ("VarPos", "api:weather", "run:weather", "chat:weather"),
+        ("VarKw", "api:weather", "run:weather", "chat:weather"),
+        ("Bare", "api:weather", "run:weather", "chat:weather"),
+        ("Tenant", "api:weather", "run:weather", None),
     ]
     with _isolated_modules("hayhooks", "hh_delivers_fixture"):
-        for cls_name, expected in cases:
-            module = _load_fresh_adapter_module(
-                monkeypatch,
-                f"hh_delivers_fixture:{cls_name}",
-                module_name=f"cb_hh_deliv_{cls_name}",
-            )
-            cb = module._load_callback()
-            turn = _run_adapter_turn(
-                module,
-                cb,
-                {
-                    "thread_id": "t1",
-                    "messages": [{"role": "user", "content": "weather"}],
-                    "new_message": {"role": "user", "content": "weather"},
-                },
-            )
-            assert turn["content"] == expected, cls_name
+        for prefix, exp_api, exp_run, exp_alone in table:
+            for mode in ("Sync", "Async"):
+                for suffix, expected in (
+                    ("AndApi", exp_api),
+                    ("AndRun", exp_run),
+                    ("Only", exp_alone),
+                ):
+                    if expected is None:
+                        continue
+                    cls_name = f"{prefix}{mode}{suffix}"
+                    module = _load_fresh_adapter_module(
+                        monkeypatch,
+                        f"hh_delivers_fixture:{cls_name}",
+                        module_name=f"cb_hh_tier_{cls_name}",
+                    )
+                    cb = module._load_callback()
+                    turn = _run_adapter_turn(
+                        module,
+                        cb,
+                        {
+                            "thread_id": "t1",
+                            "messages": [{"role": "user", "content": "weather"}],
+                            "new_message": {"role": "user", "content": "weather"},
+                        },
+                    )
+                    assert turn["content"] == expected, cls_name

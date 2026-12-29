@@ -177,8 +177,16 @@ def _plan_hayhooks_call(
     method_name: str | None = None,
     *,
     probe: bool = False,
-) -> tuple[list[Any], dict[str, Any], bool] | None:
-    """Build ``(pos_args, kw_args, delivers_message)`` for a Hayhooks method, or ``None``."""
+    strict: bool = False,
+) -> tuple[list[Any], dict[str, Any], str] | None:
+    """Build ``(pos_args, kw_args, tier)`` for a Hayhooks method, or ``None``.
+
+    ``tier`` is ``"message"`` when a recognised slot (``messages`` in the chat branch,
+    ``AgentInput``, or a parameter matched by ``_match_introspection_params``) receives
+    the user's message, ``"guess"`` when an unrecognised first positional parameter
+    outside ``model``/``body``/``_THREAD_PARAMS`` receives it, and ``"none"`` otherwise.
+    Non-chat methods always return ``"message"``.
+    """
     name = _hayhooks_method_name(method, method_name)
     is_chat = name in _HAYHOOKS_RUN_METHODS and "chat_completion" in name
     try:
@@ -190,13 +198,14 @@ def _plan_hayhooks_call(
             if probe
             else (_build_agent_input(payload) if AgentInput is not None else utterance)
         )
-        return [arg], {}, not is_chat
+        return [arg], {}, "none" if is_chat else "message"
     params = sig.parameters
-    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    param_list = list(params.values())
+    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in param_list)
     only_chat_meta = not any(
         p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
         and p.name not in _HAYHOOKS_CHAT_META_PARAMS
-        for p in params.values()
+        for p in param_list
     )
     if is_chat and ("messages" in params or (takes_any and only_chat_meta)):
         _, messages, _ = _utterance_and_messages(payload)
@@ -214,40 +223,60 @@ def _plan_hayhooks_call(
         use_chat_branch = False
     try:
         bound = sig.bind(*pos_args, **kw_args)
-    except TypeError:
-        return None
+    except TypeError as exc:
+        if not strict:
+            return None
+        label = repr(name) if name else repr(method)
+        try:
+            partial = sig.bind_partial(*pos_args, **kw_args)
+        except TypeError:
+            detail = str(exc)
+        else:
+            missing = [
+                p.name
+                for p in param_list
+                if _is_required_param(p) and p.name not in partial.arguments
+            ]
+            detail = ", ".join(repr(n) for n in missing) if missing else str(exc)
+        raise TypeError(
+            f"cannot satisfy required parameters of {label}: {detail}"
+        ) from None
     if not is_chat:
-        delivers_message = True
+        tier = "message"
     elif use_chat_branch:
-        delivers_message = "messages" in params
+        tier = "message" if "messages" in params else "none"
+    elif (
+        _wants_agent_input(method, param_list)
+        or _match_introspection_params(param_list)[1]
+    ):
+        tier = "message"
+    elif pos_args and len(bound.arguments) == 1:
+        first_name = next(iter(bound.arguments))
+        if (
+            params[first_name].kind is inspect.Parameter.VAR_POSITIONAL
+            or first_name in _HAYHOOKS_CHAT_META_PARAMS
+            or first_name in _THREAD_PARAMS
+        ):
+            tier = "none"
+        else:
+            tier = "guess"
     else:
-        delivers_message = any(
-            param_name not in _HAYHOOKS_CHAT_META_PARAMS
-            and not (param_name in _THREAD_PARAMS and param_name in kw_args)
-            and params[param_name].kind
-            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-            for param_name in bound.arguments
-        )
-    return pos_args, kw_args, delivers_message
+        tier = "none"
+    return pos_args, kw_args, tier
 
 
 def _call_hayhooks_method(
     method: Any, payload: dict[str, Any], method_name: str | None = None
 ) -> Any:
     """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
-    plan = _plan_hayhooks_call(method, payload, method_name)
+    plan = _plan_hayhooks_call(method, payload, method_name, strict=True)
     if plan is None:
+        label = _hayhooks_method_name(method, method_name)
         raise TypeError(
-            "cannot satisfy required parameters of "
-            f"{_hayhooks_method_name(method, method_name) or method!r}"
+            f"cannot satisfy required parameters of {repr(label) if label else repr(method)}"
         )
     pos_args, kw_args, _ = plan
     return method(*pos_args, **kw_args)
-
-
-def _can_fill_hayhooks_method(method: Any, method_name: str | None = None) -> bool:
-    """Whether the adapter can satisfy every required parameter of a candidate wrapper method."""
-    return _plan_hayhooks_call(method, _PROBE_PAYLOAD, method_name, probe=True) is not None
 
 
 def _adapt_hayhooks_method(method: Any, method_name: str | None = None) -> Any:
@@ -992,8 +1021,15 @@ def _load_callback() -> Any:
                 if hayhooks_methods:
                     first_callable: Any = None
                     first_name: str | None = None
-                    deferred_chat: tuple[Any, str] | None = None
+                    deferred_guess: tuple[Any, str] | None = None
+                    deferred_none: tuple[Any, str] | None = None
                     for method_name in method_names:
+                        if (
+                            method_name not in _HAYHOOKS_RUN_METHODS
+                            and deferred_guess is not None
+                        ):
+                            bound, bound_name = deferred_guess
+                            break
                         candidate = getattr(instance, method_name, None)
                         if not callable(candidate):
                             continue
@@ -1005,15 +1041,22 @@ def _load_callback() -> Any:
                         )
                         if plan is None:
                             continue
-                        if not plan[2]:
-                            if deferred_chat is None:
-                                deferred_chat = (candidate, method_name)
+                        tier = plan[2]
+                        if tier == "guess":
+                            if deferred_guess is None:
+                                deferred_guess = (candidate, method_name)
+                            continue
+                        if tier == "none":
+                            if deferred_none is None:
+                                deferred_none = (candidate, method_name)
                             continue
                         bound = candidate
                         bound_name = method_name
                         break
-                    if bound is None and deferred_chat is not None:
-                        bound, bound_name = deferred_chat
+                    if bound is None and deferred_guess is not None:
+                        bound, bound_name = deferred_guess
+                    if bound is None and deferred_none is not None:
+                        bound, bound_name = deferred_none
                     if bound is None:
                         bound = first_callable
                         bound_name = first_name
