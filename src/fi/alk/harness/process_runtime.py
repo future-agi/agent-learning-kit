@@ -58,6 +58,10 @@ from urllib.parse import quote as urlquote, unquote as urlunquote, urlsplit
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
 
 from .bundle import CapabilityProtocol
+from .generated_runtime import (
+    is_hosted_sandbox_execution,
+    repo_admits_shipped_python,
+)
 from .bundle_v2 import (
     REMOTE_CUA_PACKAGING,
     BaselineStrategy,
@@ -2211,6 +2215,9 @@ _MISSING_INTERPRETER_OUTPUT_PATTERNS = (
         r"\bpython downloads are set to ['\"]?never['\"]?\b",
         re.IGNORECASE,
     ),
+)
+
+_HOSTED_BLOCKED_CPYTHON_DOWNLOAD_PATTERNS = (
     re.compile(
         r"\bpython-build-standalone\b|\bfailed to download\b.{0,160}\b(?:cpython-\d+\.\d+(?:\.\d+)?|managed python)\b",
         re.IGNORECASE,
@@ -2237,10 +2244,18 @@ def _is_disk_full_failure(text: str | None) -> bool:
     return any(pattern.search(text) for pattern in _DISK_FULL_PATTERNS)
 
 
-def _is_missing_interpreter_build_output(text: str | None) -> bool:
+def _is_missing_interpreter_build_output(
+    text: str | None, *, hosted: bool = False
+) -> bool:
     if not text:
         return False
-    return any(pattern.search(text) for pattern in _MISSING_INTERPRETER_OUTPUT_PATTERNS)
+    if any(pattern.search(text) for pattern in _MISSING_INTERPRETER_OUTPUT_PATTERNS):
+        return True
+    if hosted and any(
+        pattern.search(text) for pattern in _HOSTED_BLOCKED_CPYTHON_DOWNLOAD_PATTERNS
+    ):
+        return True
+    return False
 _PACKAGE_INSTALL_EXECUTABLES = frozenset(
     {
         "npm",
@@ -2473,17 +2488,7 @@ def _build_step_evidence(
 
 def _is_hosted_sandbox_build(*, require_declared_user: bool = False) -> bool:
     """Return True when building inside the hosted sandbox (where egress blocks CPython downloads)."""
-    from .secrets import is_hosted_or_sandbox_process
-
-    hosted_flag = os.environ.get("ALK_HOSTED_EXECUTION", "").strip()
-    if hosted_flag == "0":
-        return False
-    return (
-        is_hosted_or_sandbox_process()
-        or require_declared_user
-        or isolation_mode() is IsolationMode.PER_USER
-        or bool((os.environ.get("ALK_HOSTED_TEMPLATE_NAME") or "").strip())
-    )
+    return is_hosted_sandbox_execution(require_declared_user=require_declared_user)
 
 
 def _classify_build_step_failure(
@@ -2493,26 +2498,16 @@ def _classify_build_step_failure(
     *,
     missing_interpreter: bool = False,
     source_root: Path | None = None,
+    hosted: bool = False,
 ) -> FailureReason | None:
     """Classify deterministic source build failures from build output and project metadata."""
     npm_reason = classify_npm_lockfile(build_log)
     if npm_reason is not None:
         return npm_reason
 
-    from .generated_runtime import (
-        _pyproject_admits_native_python,
-        _source_has_python_escape_hatch,
-    )
-
-    escape_repo = source_root if source_root is not None else build_dir
     rel_dir = working_directory.strip().strip("/")
-    escape_current = (
-        escape_repo if rel_dir in ("", ".") else escape_repo / rel_dir
-    )
-
     pyproject_path = build_dir / "pyproject.toml"
     requires_python: str | None = None
-    admits_native: bool | None = None
     pyproject_evidence: tuple[DiagnosticLocation, ...] = ()
     if pyproject_path.is_file():
         from ._toml import tomllib
@@ -2525,13 +2520,11 @@ def _classify_build_step_failure(
             )
         except (OSError, ValueError):
             doc = {}
-        if isinstance(doc, dict):
-            project_table = doc.get("project")
-            if isinstance(project_table, dict):
-                raw_requires = project_table.get("requires-python")
-                if isinstance(raw_requires, str) and raw_requires.strip():
-                    requires_python = raw_requires.strip()
-            admits_native = _pyproject_admits_native_python(doc)
+        project_table = doc.get("project") if isinstance(doc, dict) else None
+        if isinstance(project_table, dict):
+            raw_requires = project_table.get("requires-python")
+            if isinstance(raw_requires, str) and raw_requires.strip():
+                requires_python = raw_requires.strip()
         rel_pyproject = (
             "pyproject.toml"
             if rel_dir in ("", ".")
@@ -2544,37 +2537,42 @@ def _classify_build_step_failure(
                 DiagnosticLocation(source_path=rel_pyproject, line=line_no),
             )
 
-    if admits_native is False:
-        if _source_has_python_escape_hatch(escape_repo, escape_current):
+    if hosted:
+        escape_repo = source_root if source_root is not None else build_dir
+        escape_agent: str | None = working_directory if source_root is not None else None
+        admits_shipped = repo_admits_shipped_python(escape_repo, escape_agent)
+        if missing_interpreter:
+            if admits_shipped is False:
+                return FailureReason(
+                    code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                    owner=RepairOwner.SOURCE,
+                    evidence=pyproject_evidence,
+                    evaluated_python_refusal=True,
+                )
+            if admits_shipped is True:
+                return None
+            py_reason = classify_python_version(
+                build_log=build_log,
+                evidence=pyproject_evidence,
+            )
+            if py_reason is not None:
+                return replace(py_reason, evaluated_python_refusal=True)
+            cpython_match = re.search(
+                r"\bcpython-(\d+\.\d+)(?:\.\d+)?\b",
+                build_log,
+                re.IGNORECASE,
+            )
+            if cpython_match is not None:
+                cpython_reason = classify_python_version(cpython_match.group(1))
+                if cpython_reason is not None:
+                    return replace(cpython_reason, evaluated_python_refusal=True)
             return None
-        return FailureReason(
-            code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
-            owner=RepairOwner.SOURCE,
-            evidence=pyproject_evidence,
-        )
-
-    if missing_interpreter:
-        # When pyproject.toml admits at least one shipped Python, or the repo has a
-        # Compose file or another compatible package, a missing-interpreter error must
-        # stay authoring-repairable rather than failing as source-owned.
-        if admits_native is True or _source_has_python_escape_hatch(
-            escape_repo, escape_current
-        ):
-            return None
-        py_reason = classify_python_version(
-            build_log=build_log,
-            evidence=pyproject_evidence,
-        )
-        if py_reason is not None:
-            return py_reason
-        cpython_match = re.search(
-            r"\bcpython-(\d+\.\d+)(?:\.\d+)?\b",
-            build_log,
-            re.IGNORECASE,
-        )
-        if cpython_match is not None:
-            return classify_python_version(cpython_match.group(1))
-        return None
+        if admits_shipped is False:
+            return FailureReason(
+                code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                owner=RepairOwner.SOURCE,
+                evidence=pyproject_evidence,
+            )
 
     py_reason = classify_python_version(
         requires_python,
@@ -3041,10 +3039,13 @@ def build_process_tree(
     env.update(runtime_environment)
     for vcs_key, vcs_value in _vcs_versioning_bypass_env(build_dir).items():
         env.setdefault(vcs_key, vcs_value)
+    hosted_build = _is_hosted_sandbox_build(
+        require_declared_user=require_declared_user
+    )
     ambient_uv_downloads = (os.environ.get("UV_PYTHON_DOWNLOADS") or "").strip()
     if ambient_uv_downloads:
         env.setdefault("UV_PYTHON_DOWNLOADS", ambient_uv_downloads)
-    elif _is_hosted_sandbox_build(require_declared_user=require_declared_user):
+    elif hosted_build:
         # Hosted sandbox egress blocks CPython downloads; fail immediately on unshipped minors instead of retrying.
         env.setdefault("UV_PYTHON_DOWNLOADS", "never")
     if resolved_user is not None:
@@ -3145,7 +3146,8 @@ def build_process_tree(
             if (
                 network_attempt < max(0, build_step_network_retries)
                 and not _is_missing_interpreter_build_output(
-                    f"{result.stderr or ''}\n{result.stdout or ''}"
+                    f"{result.stderr or ''}\n{result.stdout or ''}",
+                    hosted=hosted_build,
                 )
                 and _is_transient_build_network_failure(result)
             ):
@@ -3229,13 +3231,14 @@ def build_process_tree(
                     process=process.name,
                     domain=FailureDomain.ENVIRONMENT,
                 )
-            if _is_missing_interpreter_build_output(raw_build_log):
+            if _is_missing_interpreter_build_output(raw_build_log, hosted=hosted_build):
                 build_reason = _classify_build_step_failure(
                     build_dir,
                     process.working_directory,
                     raw_build_log,
                     missing_interpreter=True,
                     source_root=resolved_source_root,
+                    hosted=hosted_build,
                 )
                 raise ProcessRuntimeError(
                     "build",
@@ -3292,6 +3295,7 @@ def build_process_tree(
                 process.working_directory,
                 raw_build_log,
                 source_root=resolved_source_root,
+                hosted=hosted_build,
             )
             raise ProcessRuntimeError(
                 "build",

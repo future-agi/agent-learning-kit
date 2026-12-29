@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
@@ -20,6 +20,8 @@ from .diagnostics import DiagnosticLocation, RepairOwner
 from .public_material import SECRET_CONTENT_PATTERNS
 
 if TYPE_CHECKING:
+    from packaging.specifiers import SpecifierSet
+
     from .credentials import CredentialManifest
 
 if sys.version_info >= (3, 11):
@@ -469,6 +471,11 @@ class FailureReason:
     candidates: tuple[str, ...] = ()
     evidence: tuple[DiagnosticLocation, ...] = ()
     tools: tuple[ToolBinding, ...] = ()
+    # Non-serialized internal marker (excluded from equality, repr, and failure-cause.json):
+    # True only when produced by an evaluated plan-time or build/runtime_unsupported Python
+    # version check, distinguishing it from raw build_failed pip-log matches without matching
+    # substrings of exception text.
+    evaluated_python_refusal: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.code, ReasonCode):
@@ -807,6 +814,52 @@ def classify_npm_lockfile(build_log: str) -> FailureReason | None:
     return None
 
 
+def specifier_admits_minor(minor: str, specifier: SpecifierSet) -> bool:
+    """Return True if any patch release of ``minor`` satisfies ``specifier``.
+
+    Used for admissibility and failure classification (e.g. recognizing exact patch pins
+    such as ``==3.12.3`` or bounded patch intervals within a shipped minor), never for
+    choosing which interpreter minor to execute.
+    """
+    from packaging.version import InvalidVersion, Version
+
+    if Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier:
+        return True
+    parts = minor.split(".")
+    if len(parts) < 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return False
+    target = (int(parts[0]), int(parts[1]))
+    for clause in specifier:
+        raw = clause.version.strip()
+        if clause.operator == "===":
+            if (
+                re.fullmatch(r"\d+\.\d+(?:\.\d+)?", raw)
+                and (raw == minor or raw.startswith(f"{minor}."))
+                and raw in specifier
+            ):
+                return True
+            continue
+        cleaned = raw.rstrip("*")
+        if cleaned.endswith("."):
+            cleaned = cleaned[:-1]
+        try:
+            ver = Version(cleaned)
+        except InvalidVersion:
+            continue
+        if (ver.major, ver.minor) != target:
+            continue
+        candidates = [
+            ver,
+            Version(f"{minor}.{ver.micro}"),
+            Version(f"{minor}.{ver.micro + 1}"),
+        ]
+        if ver.micro > 0:
+            candidates.append(Version(f"{minor}.{ver.micro - 1}"))
+        if any(candidate in specifier for candidate in candidates):
+            return True
+    return False
+
+
 def _specifier_supports_any_native(
     specifier_text: str, native_pythons: Sequence[str]
 ) -> bool | None:
@@ -826,9 +879,7 @@ def _specifier_supports_any_native(
         return None
     if not str(spec):
         return None
-    from .generated_runtime import _minor_in_specifier
-
-    return any(_minor_in_specifier(minor, spec) for minor in native_pythons)
+    return any(specifier_admits_minor(minor, spec) for minor in native_pythons)
 
 
 def classify_python_version(

@@ -37,6 +37,7 @@ from .failure_reasons import (
     find_pyproject_line,
     find_pyproject_optional_dependency_line,
     portable_candidates,
+    specifier_admits_minor,
 )
 from .public_material import (
     inspect_public_file,
@@ -505,43 +506,41 @@ def _language_version(value: str, default: str) -> str:
 _NATIVE_PYTHONS = ("3.12", "3.13", "3.11", "3.14")
 
 
+def is_hosted_sandbox_execution(*, require_declared_user: bool = False) -> bool:
+    """Return True inside a hosted sandbox where egress blocks CPython downloads."""
+    from .privilege import IsolationMode, isolation_mode
+    from .secrets import is_hosted_or_sandbox_process
+
+    hosted_flag = os.environ.get("ALK_HOSTED_EXECUTION", "").strip()
+    if hosted_flag == "0":
+        return False
+    return (
+        is_hosted_or_sandbox_process()
+        or require_declared_user
+        or isolation_mode() is IsolationMode.PER_USER
+    )
+
+
 def _minor_in_specifier(minor: str, specifier: SpecifierSet) -> bool:
     """Return True if any patch release of ``minor`` satisfies ``specifier``."""
-    from packaging.version import InvalidVersion, Version
+    from packaging.version import Version
 
-    if Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier:
-        return True
-    parts = minor.split(".")
-    if len(parts) < 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+    return Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier
+
+
+def _pyproject_defines_package(document: dict[str, Any]) -> bool:
+    """Return True when ``pyproject.toml`` defines a Python package/runtime rather than
+    only lint/test/typecheck tool configuration (for example ``[tool.ruff]``, ``[tool.pytest]``,
+    or ``[tool.mypy]``)."""
+    if not document:
         return False
-    target = (int(parts[0]), int(parts[1]))
-    for clause in specifier:
-        raw = clause.version.strip()
-        if clause.operator == "===":
-            if (
-                re.fullmatch(r"\d+\.\d+(?:\.\d+)?", raw)
-                and (raw == minor or raw.startswith(f"{minor}."))
-                and raw in specifier
-            ):
-                return True
-            continue
-        cleaned = raw.rstrip("*")
-        if cleaned.endswith("."):
-            cleaned = cleaned[:-1]
-        try:
-            ver = Version(cleaned)
-        except InvalidVersion:
-            continue
-        if (ver.major, ver.minor) != target:
-            continue
-        candidates = [
-            ver,
-            Version(f"{minor}.{ver.micro}"),
-            Version(f"{minor}.{ver.micro + 1}"),
-        ]
-        if ver.micro > 0:
-            candidates.append(Version(f"{minor}.{ver.micro - 1}"))
-        if any(candidate in specifier for candidate in candidates):
+    if isinstance(document.get("project"), dict) or isinstance(
+        document.get("build-system"), dict
+    ):
+        return True
+    tool = document.get("tool")
+    if isinstance(tool, dict):
+        if isinstance(tool.get("poetry"), dict) or isinstance(tool.get("uv"), dict):
             return True
     return False
 
@@ -553,12 +552,17 @@ def _source_has_python_escape_hatch(
     max_depth: int = 4,
     max_dirs: int = 500,
 ) -> bool:
-    """Return True when the repository has a Compose file or another Python package
+    """Return True when the repository has a Compose file or another runnable Python package
     (outside ``current_root``) that admits at least one shipped Python minor.
     """
     from collections import deque
 
-    from .static_env_runtime import _is_compose_file
+    from .static_env_runtime import (
+        EXAMPLE_DIRS,
+        SKIP_DIRS,
+        TEST_DOC_DIRS,
+        _is_compose_file,
+    )
 
     try:
         repo_root = source_root.resolve()
@@ -568,6 +572,7 @@ def _source_has_python_escape_hatch(
     if not repo_root.is_dir():
         return False
 
+    non_agent_dirs = SKIP_DIRS | TEST_DOC_DIRS | EXAMPLE_DIRS
     queue: deque[tuple[Path, int]] = deque([(repo_root, 0)])
     visited = 0
     while queue and visited < max_dirs:
@@ -588,11 +593,13 @@ def _source_has_python_escape_hatch(
 
         if folder != active_root:
             pyproject = folder / "pyproject.toml"
+            defines_pkg = False
             if pyproject.is_file() and not pyproject.is_symlink():
                 doc = _pyproject_document(pyproject)
-                if _pyproject_admits_native_python(doc) is not False:
+                defines_pkg = _pyproject_defines_package(doc)
+                if defines_pkg and _pyproject_admits_native_python(doc) is not False:
                     return True
-            elif any(
+            if not defines_pkg and any(
                 not marker.is_symlink()
                 for marker in _python_markers(folder)
                 if marker.name != "pyproject.toml"
@@ -601,9 +608,62 @@ def _source_has_python_escape_hatch(
 
         if depth < max_depth:
             for child in sorted(_unignored_folders(folder)):
+                if (
+                    child.name.lower() in non_agent_dirs
+                    and not active_root.is_relative_to(child)
+                ):
+                    continue
                 queue.append((child, depth + 1))
 
     return False
+
+
+def repo_admits_shipped_python(
+    repo_root: Path,
+    agent_root: Path | str | None = None,
+) -> bool | None:
+    """Return whether ``repo_root`` (targeting ``agent_root``) admits any shipped Python
+    or has a runnable escape hatch (Compose file or another compatible Python package).
+
+    Returns ``True`` when the active package's ``pyproject.toml`` admits at least one
+    shipped Python or the repository has an escape hatch, ``False`` when the active
+    package excludes every shipped Python and no escape hatch exists, and ``None`` when
+    no constraining Python metadata or escape hatch is declared.
+    """
+    try:
+        resolved_repo = Path(repo_root).resolve()
+    except OSError:
+        return None
+    if not resolved_repo.is_dir():
+        return None
+    if agent_root is None:
+        resolved_agent = resolved_repo
+    elif isinstance(agent_root, str):
+        cleaned = agent_root.strip().strip("/")
+        try:
+            resolved_agent = (
+                resolved_repo
+                if cleaned in ("", ".")
+                else (resolved_repo / cleaned).resolve()
+            )
+        except OSError:
+            return None
+    else:
+        try:
+            resolved_agent = agent_root.resolve()
+        except OSError:
+            return None
+    if not resolved_agent.is_relative_to(resolved_repo):
+        return None
+
+    admits_native = _pyproject_admits_native_python(
+        _pyproject_document(resolved_agent / "pyproject.toml")
+    )
+    if admits_native is True:
+        return True
+    if _source_has_python_escape_hatch(resolved_repo, resolved_agent):
+        return True
+    return admits_native
 
 
 def _uv_environment_filter(
@@ -662,7 +722,7 @@ def _pyproject_admits_native_python(document: dict[str, Any]) -> bool | None:
         except InvalidSpecifier:
             return None
         return any(
-            _minor_in_specifier(candidate, project) and supported(candidate)
+            specifier_admits_minor(candidate, project) and supported(candidate)
             for candidate in _NATIVE_PYTHONS
         )
     if environments and not all(
@@ -750,6 +810,7 @@ def _python_language_version(
         else ""
     )
     environments, supported = _uv_environment_filter(document)
+    hosted_native = interpreter_selector and is_hosted_sandbox_execution()
     try:
         project = SpecifierSet(requires)
         if interpreter_selector:
@@ -757,7 +818,7 @@ def _python_language_version(
         if (
             re.fullmatch(r"3\.\d+", declared)
             and supported(declared)
-            and (not interpreter_selector or declared in _NATIVE_PYTHONS)
+            and (not hosted_native or declared in _NATIVE_PYTHONS)
         ):
             if interpreter_selector:
                 return str(SpecifierSet(f"=={declared}.*,{requires}".rstrip(",")))
@@ -769,7 +830,7 @@ def _python_language_version(
                 and Version(declared) in project
                 and supported(declared)
                 and (
-                    not interpreter_selector
+                    not hosted_native
                     or ".".join(declared.split(".")[:2]) in _NATIVE_PYTHONS
                 )
             ):
@@ -797,17 +858,30 @@ def _python_language_version(
         if re.fullmatch(r"3\.\d+(?:\.\d+)?", pin):
             source_pin = f"; source .python-version: {pin}"
     reason: FailureReason | None = None
-    if (
-        _pyproject_admits_native_python(document) is False
-        and not _source_has_python_escape_hatch(
-            source_root if source_root is not None else root, root
-        )
-    ):
-        evidence: tuple[DiagnosticLocation, ...] = ()
+    if hosted_native:
+        if (
+            repo_admits_shipped_python(
+                source_root if source_root is not None else root, root
+            )
+            is False
+        ):
+            evidence: tuple[DiagnosticLocation, ...] = ()
+            pyproject_path = root / "pyproject.toml"
+            if pyproject_path.is_file() and (requires or environments):
+                token = "requires-python" if requires else "environments"
+                line = find_pyproject_line(pyproject_path, token) or 1
+                evidence = (DiagnosticLocation(source_path="pyproject.toml", line=line),)
+            reason = FailureReason(
+                code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                owner=RepairOwner.SOURCE,
+                evidence=evidence,
+                evaluated_python_refusal=True,
+            )
+    else:
+        evidence = ()
         pyproject_path = root / "pyproject.toml"
-        if pyproject_path.is_file() and (requires or environments):
-            token = "requires-python" if requires else "environments"
-            line = find_pyproject_line(pyproject_path, token) or 1
+        if requires and pyproject_path.is_file():
+            line = find_pyproject_line(pyproject_path, "requires-python") or 1
             evidence = (DiagnosticLocation(source_path="pyproject.toml", line=line),)
         reason = FailureReason(
             code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,

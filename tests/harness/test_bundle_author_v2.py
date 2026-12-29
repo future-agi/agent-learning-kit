@@ -3959,7 +3959,7 @@ def test_uv_workspace_and_package_sync_keep_plain_sync(
         ("3.10", None, ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
         ("3.10.12", None, ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
         ("", "3.10", ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
-        ("3.10", None, ">=3.10,<3.11", None, None),
+        ("3.10", None, ">=3.10,<3.11", None, "<3.11,==3.10.*,>=3.10"),
         (
             "3.10",
             None,
@@ -3982,10 +3982,9 @@ def test_native_python_never_requests_unprovisioned_minor(
     python_version_file: str | None,
     requires: str,
     uv_environments: list[str] | None,
-    expected_selector: str | None,
+    expected_selector: str,
 ) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_python
-    from fi.alk.harness.failure_reasons import ReasonCode
     from fi.alk.harness.generated_runtime import _python_language_version
 
     (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
@@ -3996,34 +3995,18 @@ def test_native_python_never_requests_unprovisioned_minor(
     if python_version_file is not None:
         (tmp_path / ".python-version").write_text(python_version_file + "\n", encoding="utf-8")
 
-    if expected_selector is None:
-        with pytest.raises(
-            BundleAuthorError, match="generated_runtime_python_version_unsupported"
-        ) as exc_info:
-            _plan_python(
-                tmp_path,
-                name="agent",
-                root=tmp_path,
-                entry="agent.py",
-                control=True,
-                needs_secrets=False,
-                version=declared,
-            )
-        assert exc_info.value.reason is not None
-        assert exc_info.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
-    else:
-        process = _plan_python(
-            tmp_path,
-            name="agent",
-            root=tmp_path,
-            entry="agent.py",
-            control=True,
-            needs_secrets=False,
-            version=declared,
-        )
-        build_cmd = process.build_commands[0]
-        py_idx = build_cmd.index("--python")
-        assert build_cmd[py_idx + 1] == expected_selector
+    process = _plan_python(
+        tmp_path,
+        name="agent",
+        root=tmp_path,
+        entry="agent.py",
+        control=True,
+        needs_secrets=False,
+        version=declared,
+    )
+    build_cmd = process.build_commands[0]
+    py_idx = build_cmd.index("--python")
+    assert build_cmd[py_idx + 1] == expected_selector
 
     # Docker image-tag path (interpreter_selector=False) remains unchanged when environments admit 3.10.
     if uv_environments is None:
