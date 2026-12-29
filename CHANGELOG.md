@@ -21,14 +21,16 @@ All notable release changes for Agent Learning Kit are tracked here.
   default `InMemoryStore` when a compiled graph has `store is None` (`fi.alk.harness.bundle_author_v2`,
   `fi.alk.harness.callback_http_adapter`, `fi.alk.harness.langgraph_http_adapter`): an explicit callable
   entrypoint naming a graph declared in `langgraph.json` routes to `langgraph_http_adapter` at plan time
-  (leaving `.invoke`/`.ainvoke` entrypoints and `@entrypoint` function definitions for load-time inspection),
-  and any other explicit chat callable entrypoint hands over from `callback_http_adapter.main()` to
-  `langgraph_http_adapter` on the same event loop after loading when the loaded object is a compiled
-  LangGraph `CompiledStateGraph` taking a `messages` state (including bindings and bound `ainvoke`/`invoke`
-  methods). Checkpointer graphs remain refused at load, explicit stores are preserved, the default
-  `InMemoryStore` lives for the whole process, and LangGraph functional-API (`@entrypoint`) workflows,
-  non-messages state graphs, plain callables, classes, and non-LangGraph runnables stay on
-  `callback_http_adapter`.
+  only when that module assigns the attribute from a `.compile(...)` call, leaving `.invoke`/`.ainvoke`
+  entrypoints, non-`.compile(...)` callables, classes, imported symbols, factories, and wrapped graphs for
+  live load-time inspection; any other explicit chat callable entrypoint hands over from
+  `callback_http_adapter.main()` to `langgraph_http_adapter` on the same event loop after loading only when
+  `langgraph.graph.state` is already loaded in `sys.modules` and the loaded object is a compiled LangGraph
+  `CompiledStateGraph` taking a `messages` state (including bindings and bound `ainvoke`/`invoke` methods).
+  Plain callables never import LangGraph or LangChain, checkpointer graphs remain refused at load, explicit
+  stores are preserved, the default `InMemoryStore` lives for the whole process, and LangGraph functional-API
+  (`@entrypoint`) workflows, non-messages state graphs, plain callables, classes, lambdas, partials,
+  decorated callables, imported functions, and non-LangGraph runnables stay on `callback_http_adapter`.
 - A Node agent's simulation traces reach the simulation project (`fi.alk.harness.simulation_mark_node`,
   `fi.alk.harness.simulation_mark_bootstrap`, TH-16369). The Node trace hook also covers the undici `Agent`, which
   `@traceai/fi-core` 1.4.2 sends through, and undici's own `fetch`. A Node process that the command adapter starts

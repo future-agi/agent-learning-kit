@@ -5329,65 +5329,157 @@ def _langgraph_entrypoint(root: Path) -> str | None:
     return f"{graph_path.relative_to(root).as_posix()}:{attribute}"
 
 
-def _calls_langgraph_entrypoint(node: ast.AST | None) -> bool:
-    """Whether an AST expression is a LangGraph functional-API ``entrypoint(...)`` call."""
-    if not isinstance(node, ast.Call):
-        return False
-    callee = node.func
-    if isinstance(callee, ast.Call):
-        callee = callee.func
-    return (isinstance(callee, ast.Name) and callee.id == "entrypoint") or (
-        isinstance(callee, ast.Attribute) and callee.attr == "entrypoint"
+def _calls_compile(node: ast.AST | None) -> bool:
+    """Whether an AST expression is a direct ``...compile(...)`` method call."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "compile"
     )
 
 
-def _is_function_or_entrypoint_definition(path: Path, attribute: str) -> bool:
-    """Whether ``attribute`` in ``path`` is statically defined as a function (including
-    ``@entrypoint`` workflows) or assigned directly from an ``entrypoint(...)`` call."""
+def _match_pattern_binds(pattern: ast.AST, attribute: str) -> bool:
+    """Whether a ``match`` pattern binds ``attribute``."""
+    for node in ast.walk(pattern):
+        if getattr(node, "name", None) == attribute or (
+            getattr(node, "rest", None) == attribute
+        ):
+            return True
+    return False
+
+
+def _binding_from_compile(
+    stmts: Sequence[ast.stmt], attribute: str, current: bool | None = None
+) -> bool | None:
+    """Whether ``attribute`` is statically guaranteed to be assigned from a ``.compile(...)`` call."""
+    state = current
+    try_star = getattr(ast, "TryStar", ())
+    match_stmt = getattr(ast, "Match", ())
+    for stmt in stmts:
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and stmt.name == attribute
+        ):
+            state = False
+        elif isinstance(stmt, ast.Assign):
+            if any(
+                isinstance(target, ast.Name) and target.id == attribute
+                for target in stmt.targets
+            ):
+                state = _calls_compile(stmt.value)
+            elif any(
+                name == attribute
+                for target in stmt.targets
+                for name in _target_names(target)
+            ):
+                state = False
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            if isinstance(stmt.target, ast.Name) and stmt.target.id == attribute:
+                state = _calls_compile(stmt.value)
+            elif any(name == attribute for name in _target_names(stmt.target)):
+                state = False
+        elif isinstance(stmt, ast.AugAssign) and any(
+            name == attribute for name in _target_names(stmt.target)
+        ):
+            state = False
+        elif isinstance(stmt, ast.Delete) and any(
+            name == attribute
+            for target in stmt.targets
+            for name in _target_names(target)
+        ):
+            state = False
+        elif isinstance(stmt, ast.Import) and any(
+            (alias.asname or alias.name.split(".", 1)[0]) == attribute
+            for alias in stmt.names
+        ):
+            state = False
+        elif isinstance(stmt, ast.ImportFrom) and any(
+            alias.name == "*" or (alias.asname or alias.name) == attribute
+            for alias in stmt.names
+        ):
+            state = False
+        elif isinstance(stmt, ast.If):
+            if _is_type_checking_guard(stmt.test):
+                state = _binding_from_compile(stmt.orelse, attribute, state)
+            else:
+                then_state = _binding_from_compile(stmt.body, attribute, state)
+                else_state = _binding_from_compile(stmt.orelse, attribute, state)
+                if then_state is True and else_state is True:
+                    state = True
+                elif (
+                    then_state is False
+                    or else_state is False
+                    or then_state != else_state
+                ):
+                    state = False
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            state = _binding_from_compile(stmt.body, attribute, state)
+        elif isinstance(stmt, ast.Try) or (try_star and isinstance(stmt, try_star)):
+            body_state = _binding_from_compile(stmt.body, attribute, state)
+            orelse_state = (
+                _binding_from_compile(stmt.orelse, attribute, body_state)
+                if stmt.orelse
+                else body_state
+            )
+            outcomes = [orelse_state]
+            for handler in stmt.handlers:
+                outcomes.append(_binding_from_compile(handler.body, attribute, state))
+                outcomes.append(
+                    _binding_from_compile(handler.body, attribute, body_state)
+                )
+            if all(item is True for item in outcomes):
+                state = True
+            elif any(item is False for item in outcomes) or len(set(outcomes)) > 1:
+                state = False
+            if stmt.finalbody:
+                state = _binding_from_compile(stmt.finalbody, attribute, state)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            body_state = _binding_from_compile(stmt.body, attribute, state)
+            orelse_state = _binding_from_compile(stmt.orelse, attribute, state)
+            if body_state is False or orelse_state is False:
+                state = False
+            elif state is not True and (
+                body_state is not None or orelse_state is not None
+            ):
+                state = False
+        elif match_stmt and isinstance(stmt, match_stmt):
+            for case in stmt.cases:
+                if (
+                    _match_pattern_binds(case.pattern, attribute)
+                    or _binding_from_compile(case.body, attribute, state) != state
+                ):
+                    state = False
+                    break
+    return state
+
+
+def _is_compiled_graph_assignment(path: Path, attribute: str) -> bool:
+    """Whether ``attribute`` in ``path`` is statically assigned from a ``.compile(...)`` call.
+
+    Only direct ``.compile(...)`` assignments take the plan-time shortcut to
+    ``langgraph_http_adapter``; everything else (functions, ``@entrypoint``
+    workflows, classes, lambdas, partials, decorated callables, imported
+    symbols, helper factories, and wrapped graphs) defers to
+    ``callback_http_adapter`` for live inspection at load time."""
     try:
         if path.stat().st_size > 1_000_000:
             return False
         tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, SyntaxError, ValueError):
         return False
-    defined_as_func: bool | None = None
-    for stmt in _iter_callable_scope_stmts(tree.body):
-        if (
-            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and stmt.name == attribute
-        ):
-            defined_as_func = True
-        elif isinstance(stmt, ast.Assign) and any(
-            name == attribute
-            for target in stmt.targets
-            for name in _target_names(target)
-        ):
-            defined_as_func = _calls_langgraph_entrypoint(stmt.value)
-        elif isinstance(stmt, ast.AnnAssign) and any(
-            name == attribute for name in _target_names(stmt.target)
-        ):
-            defined_as_func = _calls_langgraph_entrypoint(stmt.value)
-        elif isinstance(stmt, ast.Import) and any(
-            (alias.asname or alias.name.split(".", 1)[0]) == attribute
-            for alias in stmt.names
-        ):
-            defined_as_func = False
-        elif isinstance(stmt, ast.ImportFrom) and any(
-            (alias.asname or alias.name) == attribute for alias in stmt.names
-        ):
-            defined_as_func = False
-    return bool(defined_as_func)
+    return _binding_from_compile(tree.body, attribute) is True
 
 
 def _declared_langgraph_entrypoint(
     run_folder: Path, entrypoint: str, *, root: Path
 ) -> str | None:
     """An explicit callable ``entrypoint`` as ``path.py:attribute`` when ``langgraph.json``
-    declares that same Python file and attribute.
+    declares that same Python file and attribute and the module assigns it from a
+    ``.compile(...)`` call.
 
-    Bound ``.invoke``/``.ainvoke`` entrypoints and function/``@entrypoint`` definitions stay
-    on the callback path so ``callback_http_adapter`` can inspect the loaded object and hand
-    over only compiled ``StateGraph`` graphs that accept a ``messages`` state."""
+    Bound ``.invoke``/``.ainvoke`` entrypoints and any non-``.compile(...)`` definitions
+    stay on the callback path so ``callback_http_adapter`` can inspect the loaded object
+    and hand over only compiled ``StateGraph`` graphs that accept a ``messages`` state."""
     folder = run_folder.resolve()
     config = folder / "langgraph.json"
     try:
@@ -5413,7 +5505,7 @@ def _declared_langgraph_entrypoint(
         if (
             graph_path == path
             and graph_path.suffix == ".py"
-            and not _is_function_or_entrypoint_definition(graph_path, attribute)
+            and _is_compiled_graph_assignment(graph_path, attribute)
         ):
             return f"{graph_path.relative_to(folder).as_posix()}:{attribute}"
     return None

@@ -1551,17 +1551,16 @@ def _accepts_messages_state(compiled: Any) -> bool:
 
 
 def _compiled_langgraph_target(obj: Any) -> Any:
-    try:
-        from langchain_core.runnables.base import RunnableBindingBase
-        from langgraph.graph.state import CompiledStateGraph
-    except ImportError:
+    if "langgraph.graph.state" not in sys.modules:
         return None
     if callable(obj) and getattr(obj, "__name__", None) in ("ainvoke", "invoke"):
         obj = getattr(obj, "__self__", None)
     cursor = obj
-    while isinstance(cursor, RunnableBindingBase):
+    while _is_loaded_instance(
+        cursor, "langchain_core.runnables.base", "RunnableBindingBase"
+    ):
         cursor = cursor.bound
-    if not isinstance(cursor, CompiledStateGraph):
+    if not _is_loaded_instance(cursor, "langgraph.graph.state", "CompiledStateGraph"):
         return None
     return obj if _accepts_messages_state(cursor) else None
 
