@@ -5236,6 +5236,106 @@ def _langgraph_entrypoint(root: Path) -> str | None:
     return f"{graph_path.relative_to(root).as_posix()}:{attribute}"
 
 
+def _declared_langgraph_entrypoint(
+    run_folder: Path, entrypoint: str, *, root: Path
+) -> str | None:
+    """An explicit callable ``entrypoint`` as ``path.py:attribute`` when ``langgraph.json``
+    declares that same Python file and attribute (or its ``invoke``/``ainvoke`` method)."""
+    folder = run_folder.resolve()
+    config = folder / "langgraph.json"
+    try:
+        if not config.is_file() or config.stat().st_size > _LANGGRAPH_JSON_LARGEST:
+            return None
+        document = json.loads(config.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    graphs = document.get("graphs") if isinstance(document, dict) else None
+    if not isinstance(graphs, dict) or not graphs:
+        return None
+    path, _problem = verify_callable_entrypoint(folder, entrypoint, root=root)
+    name, _, method = entrypoint.partition(":")[2].partition(".")
+    if (
+        path is None
+        or not path.is_relative_to(folder)
+        or method not in {"", "invoke", "ainvoke"}
+    ):
+        return None
+    for declaration in graphs.values():
+        if not isinstance(declaration, str) or ":" not in declaration:
+            continue
+        file_name, attribute = declaration.rsplit(":", 1)
+        if attribute != name or not attribute.isidentifier():
+            continue
+        graph_path = (folder / file_name).resolve()
+        if graph_path == path and graph_path.suffix == ".py":
+            return f"{graph_path.relative_to(folder).as_posix()}:{attribute}"
+    return None
+
+
+_CALLABLE_OR_GRAPH_LAUNCHER = """\
+import importlib
+import os
+import sys
+from pathlib import Path
+
+_CALLBACK_SOURCE = sys.argv[1]
+_LANGGRAPH_SOURCE = sys.argv[2]
+del sys.argv[1:3]
+
+
+def _compiled_langgraph_target():
+    try:
+        from langchain_core.runnables.base import RunnableBindingBase
+        from langgraph.pregel import Pregel
+    except ImportError:
+        return None
+    target = os.environ.get("ALK_CALLBACK_ENTRYPOINT", "")
+    module_name, sep, attribute = target.partition(":")
+    if not sep or not module_name or not attribute:
+        return None
+    parts = [part for part in attribute.split(".") if part]
+    if not parts:
+        return None
+    top = module_name.split(".", 1)[0]
+    src_dir = Path.cwd() / "src"
+    if (
+        src_dir.is_dir()
+        and ((src_dir / top).is_dir() or (src_dir / f"{top}.py").is_file())
+        and str(src_dir) not in sys.path
+    ):
+        sys.path.insert(0, str(src_dir))
+    try:
+        obj = importlib.import_module(module_name)
+        for part in parts:
+            obj = getattr(obj, part)
+    except (Exception, SystemExit):
+        return None
+    if callable(obj) and getattr(obj, "__name__", None) in ("ainvoke", "invoke"):
+        obj = getattr(obj, "__self__", None)
+    cursor = obj
+    while isinstance(cursor, RunnableBindingBase):
+        cursor = cursor.bound
+    return obj if isinstance(cursor, Pregel) else None
+
+
+_graph = _compiled_langgraph_target()
+if _graph is not None:
+    _source, _filename, _ns = (
+        _LANGGRAPH_SOURCE,
+        "langgraph_http_adapter.py",
+        {"__name__": "__main__", "_PRELOADED_GRAPH": _graph},
+    )
+else:
+    _source, _filename, _ns = (
+        _CALLBACK_SOURCE,
+        "callback_http_adapter.py",
+        {"__name__": "__main__"},
+    )
+del _CALLBACK_SOURCE, _LANGGRAPH_SOURCE, _compiled_langgraph_target, _graph
+exec(compile(_source, _filename, "exec"), _ns)
+"""
+
+
 def _callback_adapter_source() -> str:
     return (
         Path(__file__).with_name("callback_http_adapter.py").read_text(encoding="utf-8")
@@ -7012,7 +7112,11 @@ def _adapter_refusal(
     """`python -c` is read only when it is one of the kit's own adapters, each of
     which imports the agent by its module name or starts the command it is given, in
     the folder the adapter runs in (`folder` below the build root, `tree`)."""
-    if code in (_callback_adapter_source(), _langgraph_adapter_source()):
+    if code in (
+        _callback_adapter_source(),
+        _langgraph_adapter_source(),
+        _CALLABLE_OR_GRAPH_LAUNCHER,
+    ):
         return ""
     if code == _asgi_adapter_source():
         target = (environment or {}).get("ALK_ASGI_TARGET", "")
@@ -9088,16 +9192,27 @@ def resolve_environment_plan(
             or (runtime_model.execution == "native" and runtime_command)
             else _discover_callback_entrypoint(run_folder, input_policy=input_policy)
         )
-        graph_entrypoint = (
-            _langgraph_entrypoint(run_folder)
-            if not is_livekit and contract_modality == "chat" and not runtime_command
+        explicit_graph_entrypoint = (
+            _declared_langgraph_entrypoint(
+                run_folder, contract_interface_entrypoint, root=root
+            )
+            if not is_livekit
+            and contract_modality == "chat"
+            and contract_is_callback
+            and contract_interface_entrypoint
             else None
         )
-        is_graph = (
-            graph_entrypoint is not None
-            and not discovered_callback
+        graph_entrypoint = (
+            explicit_graph_entrypoint
+            if explicit_graph_entrypoint is not None
+            else _langgraph_entrypoint(run_folder)
+            if not is_livekit
+            and contract_modality == "chat"
+            and not runtime_command
             and not (contract_is_callback and contract_interface_entrypoint)
+            else None
         )
+        is_graph = graph_entrypoint is not None and not discovered_callback
         is_callback = (
             not is_livekit
             and not is_graph
@@ -9362,9 +9477,19 @@ def resolve_environment_plan(
             )
         if is_callback:
             python_command = process.run_command
+            adapter_args = (
+                [
+                    "-c",
+                    _CALLABLE_OR_GRAPH_LAUNCHER,
+                    _callback_adapter_source(),
+                    _langgraph_adapter_source(),
+                ]
+                if contract_interface_entrypoint and contract_modality == "chat"
+                else ["-c", _callback_adapter_source()]
+            )
             process = process.model_copy(
                 update={
-                    "run_command": python_command + ["-c", _callback_adapter_source()],
+                    "run_command": python_command + adapter_args,
                     "started_check": StartedCheck(port=True, timeout_seconds=180),
                 }
             )

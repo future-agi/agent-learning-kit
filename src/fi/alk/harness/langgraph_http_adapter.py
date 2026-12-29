@@ -52,7 +52,9 @@ graph keeps of a thread would see it twice. So:
   validation error;
 - a compiled LangGraph graph whose ``store`` is ``None`` receives an in-memory ``BaseStore``
   (``langgraph.store.memory.InMemoryStore`` when installed), matching ``langgraph dev`` /
-  LangGraph Platform; a store explicitly compiled onto the graph is preserved.
+  LangGraph Platform. The default store lives for the whole process, so memories written in one
+  conversation remain visible to later conversations in the same world; a store explicitly
+  compiled onto the graph is preserved.
 """
 
 from __future__ import annotations
@@ -511,19 +513,21 @@ def _reply_text(value: Any) -> str:
 
 
 def _load_graph() -> Any:
-    declaration = os.environ["ALK_LANGGRAPH_ENTRYPOINT"]
-    relative, attribute = declaration.rsplit(":", 1)
-    path = Path(relative)
-    if path.is_absolute() or ".." in path.parts or path.suffix != ".py":
-        raise ValueError("invalid LangGraph entrypoint path")
-    parts = path.with_suffix("").parts
-    if "src" in parts:
-        index = parts.index("src")
-        sys.path.insert(0, str(Path.cwd().joinpath(*parts[: index + 1])))
-        parts = parts[index + 1 :]
-    else:
-        sys.path.insert(0, str(Path.cwd()))
-    graph = getattr(importlib.import_module(".".join(parts)), attribute)
+    graph = globals().get("_PRELOADED_GRAPH")
+    if graph is None:
+        declaration = os.environ["ALK_LANGGRAPH_ENTRYPOINT"]
+        relative, attribute = declaration.rsplit(":", 1)
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts or path.suffix != ".py":
+            raise ValueError("invalid LangGraph entrypoint path")
+        parts = path.with_suffix("").parts
+        if "src" in parts:
+            index = parts.index("src")
+            sys.path.insert(0, str(Path.cwd().joinpath(*parts[: index + 1])))
+            parts = parts[index + 1 :]
+        else:
+            sys.path.insert(0, str(Path.cwd()))
+        graph = getattr(importlib.import_module(".".join(parts)), attribute)
     if not callable(getattr(graph, "ainvoke", None)):
         raise TypeError("declared LangGraph object has no ainvoke method")
     compiled = _compiled_graph(graph)
