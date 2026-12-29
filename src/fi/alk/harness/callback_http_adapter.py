@@ -60,15 +60,12 @@ _CLASS_RUNNABLE_METHODS = (
     "arun",
     "ainvoke",
     "invoke",
-    "run_api",
-    "run_api_async",
-    "run_chat_completion",
-    "run_chat_completion_async",
     "chat",
     "respond",
     "execute",
     "process",
     "handle",
+    *_HAYHOOKS_RUN_METHODS,
 )
 
 
