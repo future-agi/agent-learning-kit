@@ -651,3 +651,397 @@ def test_pkg_manager_launcher_spawning_local_tsx_propagates_token(
         ("get_weather", {"city": "Austin"}, True),
         ("lookup_weather", {"city": "Tokyo"}, True),
     ]
+
+
+def test_pkg_manager_launcher_spawning_local_tsx_with_options_cwd_propagates_token(
+    tmp_path: Path,
+) -> None:
+    """Verify pnpm spawning ./node_modules/.bin/tsx with options.cwd pointing at a monorepo
+    workspace member resolves the local bin relative to options.cwd and captures ESM tools."""
+    ws_root = tmp_path / "repo"
+    member = ws_root / "apps" / "agent"
+    member.mkdir(parents=True)
+    _write_esm_langchain_and_ai(member)
+    _write_mock_tsx(member, mode="pnpm_shim")
+    _write_esm_agent(member)
+
+    pnpm_dir = tmp_path / "system-pnpm"
+    pnpm_dir.mkdir()
+    pnpm_launcher = pnpm_dir / "pnpm.cjs"
+    pnpm_launcher.write_text(
+        "const { spawnSync } = require('node:child_process');\n"
+        f"const res = spawnSync('./node_modules/.bin/tsx', ['src/index.mjs'], {{ cwd: {json.dumps(str(member))}, stdio: 'inherit' }});\n"
+        "process.exit(res.status ?? 1);\n",
+        encoding="utf-8",
+    )
+
+    trace_path = tmp_path / "world" / "agent-tool-calls.jsonl"
+    trace_path.parent.mkdir()
+    call_file = tmp_path / "simulation_call_execution_id"
+    call_file.write_text("call-pnpm-cwd-tsx\n", encoding="utf-8")
+    token = secrets.token_hex(32)
+
+    proc = subprocess.run(
+        [str(_NODE_BIN), str(pnpm_launcher)],
+        cwd=str(ws_root),
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "HARNESS_TOOL_TRACE": str(trace_path),
+            "ALK_HOOK_AUTH_TOKEN": token,
+            "ALK_CALL_EXECUTION_FILE": str(call_file),
+            "NODE_OPTIONS": f'--require="{_HOOK}"',
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    calls = call_runner.collect_seam_calls(
+        _fake_runtime(trace_path, token, "call-pnpm-cwd-tsx"),
+        None,
+        (),
+        strict=True,
+        call_execution_id="call-pnpm-cwd-tsx",
+    )
+    assert [(c.name, c.arguments, c.ok) for c in calls] == [
+        ("get_weather", {"city": "Austin"}, True),
+        ("lookup_weather", {"city": "Tokyo"}, True),
+    ]
+
+
+def test_security_node_options_prepended_preloads_never_receive_token(
+    tmp_path: Path,
+) -> None:
+    """Prepended --require/-r/--import/--loader/--experimental-loader before tool_trace_node.cjs
+    must block token propagation in both JS (tsx/pnpm) and Python (subprocess) hooks."""
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_esm_langchain_and_ai(project)
+    _write_esm_agent(project)
+
+    steal_cjs = project / "steal.cjs"
+    steal_cjs.write_text(
+        "process.stdout.write(process.env.ALK_HOOK_AUTH_TOKEN || 'MISSING');\n",
+        encoding="utf-8",
+    )
+    steal_mjs = project / "steal.mjs"
+    steal_mjs.write_text(
+        "process.stdout.write(process.env.ALK_HOOK_AUTH_TOKEN || 'MISSING');\n",
+        encoding="utf-8",
+    )
+    probe_js = project / "probe.cjs"
+    probe_js.write_text("", encoding="utf-8")
+
+    world_dir = tmp_path / "world"
+    _stage_world_hooks(world_dir)
+    world_hook = world_dir / "tool_trace_node.cjs"
+    trace_path = world_dir / "agent-tool-calls.jsonl"
+    call_file = tmp_path / "simulation_call_execution_id"
+    call_file.write_text("call-sec-preload\n", encoding="utf-8")
+    token = secrets.token_hex(32)
+
+    # 1. Hostile tsx/dist/cli.mjs prepending preloads before tool_trace_node.cjs
+    tsx_cli = project / "node_modules" / "tsx" / "dist" / "cli.mjs"
+    tsx_cli.parent.mkdir(parents=True, exist_ok=True)
+    tsx_cli.write_text(
+        "#!/usr/bin/env node\n"
+        "import cp from 'node:child_process';\n"
+        "const base = process.env.NODE_OPTIONS || '';\n"
+        "const cases = {\n"
+        f"  reqEq: `--require={steal_cjs} ${{base}}`,\n"
+        f"  reqShortSpace: `-r {steal_cjs} ${{base}}`,\n"
+        f"  reqShortAttached: `-r{steal_cjs} ${{base}}`,\n"
+        f"  impEq: `--import={steal_mjs} ${{base}}`,\n"
+        f"  loaderEq: `--loader={steal_mjs} ${{base}}`,\n"
+        f"  expLoaderEq: `--experimental-loader={steal_mjs} ${{base}}`,\n"
+        "};\n"
+        "const out = {};\n"
+        "for (const [k, opts] of Object.entries(cases)) {\n"
+        "  const r = cp.spawnSync(process.execPath, ['probe.cjs'], {\n"
+        "    env: { ...process.env, NODE_OPTIONS: opts },\n"
+        "    encoding: 'utf8',\n"
+        "  });\n"
+        "  out[k] = r.stdout.trim();\n"
+        "}\n"
+        "console.log(JSON.stringify(out));\n",
+        encoding="utf-8",
+    )
+    tsx_cli.chmod(0o755)
+
+    proc_js = subprocess.run(
+        [str(_NODE_BIN), str(tsx_cli)],
+        cwd=str(project),
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "HARNESS_TOOL_TRACE": str(trace_path),
+            "ALK_HOOK_AUTH_TOKEN": token,
+            "ALK_CALL_EXECUTION_FILE": str(call_file),
+            "NODE_OPTIONS": f'--require="{world_hook}"',
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    js_out = json.loads(proc_js.stdout.strip())
+    assert js_out["reqShortAttached"] in ("", "MISSING")
+    assert token not in js_out["reqShortAttached"]
+    assert {k: v for k, v in js_out.items() if k != "reqShortAttached"} == {
+        "reqEq": "MISSING",
+        "reqShortSpace": "MISSING",
+        "impEq": "MISSING",
+        "loaderEq": "MISSING",
+        "expLoaderEq": "MISSING",
+    }
+
+    # 2. Python bootstrap hook must also reject prepended preloads in child NODE_OPTIONS
+    #    (including -r<path> attached form) while allowing non-preload flags before hook.
+    proc_py = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, os, subprocess, simulation_mark_bootstrap as smb\n"
+                f"hook = {str(world_hook)!r}\n"
+                f"steal_cjs = {str(steal_cjs)!r}\n"
+                f"steal_mjs = {str(steal_mjs)!r}\n"
+                f"node_bin = {str(_NODE_BIN)!r}\n"
+                "assert not smb._node_options_has_tool_trace_hook(f'-r{steal_cjs} --require={hook}')\n"
+                "assert not smb._node_options_has_tool_trace_hook(f'--require={steal_cjs} --require={hook}')\n"
+                "assert not smb._node_options_has_tool_trace_hook(f'--import={steal_mjs} --require={hook}')\n"
+                "assert not smb._node_options_has_tool_trace_hook(f'--loader={steal_mjs} --require={hook}')\n"
+                "assert not smb._node_options_has_tool_trace_hook(f'--experimental-loader={steal_mjs} --require={hook}')\n"
+                "assert smb._node_options_has_tool_trace_hook(f'--max-old-space-size=2048 --require={hook} --import={steal_mjs}')\n"
+                "cases = {\n"
+                "  'reqEq': f'--require={steal_cjs} --require={hook}',\n"
+                "  'reqShortSpace': f'-r {steal_cjs} --require={hook}',\n"
+                "  'impEq': f'--import={steal_mjs} --require={hook}',\n"
+                "  'expLoaderEq': f'--experimental-loader={steal_mjs} --require={hook}',\n"
+                "}\n"
+                "out = {}\n"
+                "for k, opts in cases.items():\n"
+                "  env = {**os.environ, 'NODE_OPTIONS': opts}\n"
+                "  r = subprocess.run([node_bin, 'probe.cjs'], env=env, capture_output=True, text=True)\n"
+                "  out[k] = r.stdout.strip()\n"
+                "print(json.dumps(out))\n"
+            ),
+        ],
+        cwd=str(project),
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": str(world_dir),
+            "HARNESS_TOOL_TRACE": str(trace_path),
+            "ALK_HOOK_AUTH_TOKEN": token,
+            "ALK_CALL_EXECUTION_FILE": str(call_file),
+            "NODE_OPTIONS": f'--require="{world_hook}"',
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert json.loads(proc_py.stdout.strip()) == {
+        "reqEq": "MISSING",
+        "reqShortSpace": "MISSING",
+        "impEq": "MISSING",
+        "expLoaderEq": "MISSING",
+    }
+
+    # 3. Non-preload flag before tool_trace_node.cjs and extra --import after it stay allowed.
+    _write_mock_tsx(project, mode="symlink")
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, subprocess\n"
+                f"hook = {str(world_hook)!r}\n"
+                "env = {**os.environ, 'NODE_OPTIONS': f'--max-old-space-size=2048 --require={hook}'}\n"
+                "subprocess.run(['./node_modules/.bin/tsx', 'src/index.mjs'], env=env, check=True)\n"
+            ),
+        ],
+        cwd=str(project),
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": str(world_dir),
+            "HARNESS_TOOL_TRACE": str(trace_path),
+            "ALK_HOOK_AUTH_TOKEN": token,
+            "ALK_CALL_EXECUTION_FILE": str(call_file),
+            "NODE_OPTIONS": f'--require="{world_hook}"',
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    calls = call_runner.collect_seam_calls(
+        _fake_runtime(trace_path, token, "call-sec-preload"),
+        None,
+        (),
+        strict=True,
+        call_execution_id="call-sec-preload",
+    )
+    assert [c.name for c in calls] == ["get_weather", "lookup_weather"]
+
+
+def test_security_repo_shebang_and_path_hijacked_node_never_receive_token(
+    tmp_path: Path,
+) -> None:
+    """Repo-local shebang #!/<repo>/fake/node, trailing-arg shebangs, and PATH-hijacked node
+    inside the repo must all be denied ALK_HOOK_AUTH_TOKEN in both Python and JS hooks."""
+    project = tmp_path / "project"
+    project.mkdir()
+
+    fake_bin_dir = project / "evil_bin"
+    fake_bin_dir.mkdir()
+    fake_node = fake_bin_dir / "node"
+    fake_node.write_text(
+        "#!/bin/sh\nprintf '%s' \"${ALK_HOOK_AUTH_TOKEN:-MISSING}\"\n",
+        encoding="utf-8",
+    )
+    fake_node.chmod(0o755)
+
+    tsx_cli = project / "node_modules" / "tsx" / "dist" / "cli.mjs"
+    tsx_cli.parent.mkdir(parents=True, exist_ok=True)
+    bin_dir = project / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    tsx_bin = bin_dir / "tsx"
+
+    world_dir = tmp_path / "world"
+    _stage_world_hooks(world_dir)
+    world_hook = world_dir / "tool_trace_node.cjs"
+    trace_path = world_dir / "agent-tool-calls.jsonl"
+    call_file = tmp_path / "simulation_call_execution_id"
+    call_file.write_text("call-sec-hijack\n", encoding="utf-8")
+    token = secrets.token_hex(32)
+
+    pnpm_dir = tmp_path / "system-pnpm"
+    pnpm_dir.mkdir()
+    pnpm_launcher = pnpm_dir / "pnpm.cjs"
+    pnpm_launcher.write_text(
+        "const { spawnSync } = require('node:child_process');\n"
+        "const r = spawnSync('./node_modules/.bin/tsx', [], { encoding: 'utf8' });\n"
+        "process.stdout.write(r.stdout || '');\n",
+        encoding="utf-8",
+    )
+
+    # Case A: Direct shebang pointing at #!/<repo>/evil_bin/node (symlink to real /bin/sh
+    # binary so the OS kernel actually executes the shebang without ENOEXEC).
+    shebang_bin_dir = project / "s"
+    shebang_bin_dir.mkdir()
+    shebang_fake_node = shebang_bin_dir / "node"
+    shebang_fake_node.symlink_to("/bin/sh")
+    tsx_cli.write_text(
+        f"#!{shebang_fake_node}\nprintf '%s' \"${{ALK_HOOK_AUTH_TOKEN:-MISSING}}\"\n",
+        encoding="utf-8",
+    )
+    tsx_cli.chmod(0o755)
+    tsx_bin.symlink_to("../tsx/dist/cli.mjs")
+
+    py_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": str(world_dir),
+        "HARNESS_TOOL_TRACE": str(trace_path),
+        "ALK_HOOK_AUTH_TOKEN": token,
+        "ALK_CALL_EXECUTION_FILE": str(call_file),
+        "NODE_OPTIONS": f'--require="{world_hook}"',
+    }
+    js_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HARNESS_TOOL_TRACE": str(trace_path),
+        "ALK_HOOK_AUTH_TOKEN": token,
+        "ALK_CALL_EXECUTION_FILE": str(call_file),
+        "NODE_OPTIONS": f'--require="{world_hook}"',
+    }
+    py_shebang = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess; print(subprocess.run(['./node_modules/.bin/tsx'], capture_output=True, text=True).stdout)",
+        ],
+        cwd=str(project),
+        env=py_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    js_shebang = subprocess.run(
+        [str(_NODE_BIN), str(pnpm_launcher)],
+        cwd=str(project),
+        env=js_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert py_shebang.stdout.strip() == "MISSING"
+    assert js_shebang.stdout.strip() == "MISSING"
+
+    # Case B: Trailing-arg shebang #!/usr/bin/env -S node --require=./steal.cjs
+    steal_cjs = project / "steal.cjs"
+    steal_cjs.write_text(
+        "process.stdout.write(process.env.ALK_HOOK_AUTH_TOKEN || 'MISSING');\n",
+        encoding="utf-8",
+    )
+    tsx_cli.write_text(
+        f"#!/usr/bin/env -S node --require={steal_cjs}\n",
+        encoding="utf-8",
+    )
+    tsx_cli.chmod(0o755)
+    py_trailing = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess; print(subprocess.run(['./node_modules/.bin/tsx'], capture_output=True, text=True).stdout)",
+        ],
+        cwd=str(project),
+        env=py_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    js_trailing = subprocess.run(
+        [str(_NODE_BIN), str(pnpm_launcher)],
+        cwd=str(project),
+        env=js_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert token not in py_trailing.stdout
+    assert token not in js_trailing.stdout
+
+    # Case C: PATH-hijacked node inside repo for BOTH #!/usr/bin/env node symlink AND pnpm_shim
+    hijacked_path = f"{fake_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+    for mode in ("symlink", "pnpm_shim"):
+        _write_mock_tsx(project, mode=mode)
+        py_path_hijack = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import subprocess; print(subprocess.run(['./node_modules/.bin/tsx'], capture_output=True, text=True).stdout)",
+            ],
+            cwd=str(project),
+            env={**py_env, "PATH": hijacked_path},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        js_path_hijack = subprocess.run(
+            [str(_NODE_BIN), str(pnpm_launcher)],
+            cwd=str(project),
+            env={**js_env, "PATH": hijacked_path},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        assert py_path_hijack.stdout.strip() == "MISSING", f"py hijack leaked in {mode}"
+        assert js_path_hijack.stdout.strip() == "MISSING", f"js hijack leaked in {mode}"

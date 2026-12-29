@@ -1018,9 +1018,8 @@ _LOCAL_TS_BIN_TARGETS = {
     "tsx": re.compile(r"/node_modules/tsx/dist/cli\.(?:m?js|cjs)$"),
     "ts-node": re.compile(r"/node_modules/ts-node/dist/bin(?:-[a-z-]+)?\.js$"),
 }
-_NODE_SHEBANG = re.compile(
-    rb"^#![ \t]*/(?:usr/bin/env[ \t]+(?:-S[ \t]+)?node|[^\s]+/node)(?:[ \t\r\n]|$)"
-)
+_NODE_ENV_SHEBANG = re.compile(rb"^#![ \t]*/usr/bin/env[ \t]+node[ \t]*\r?\n?$")
+_NODE_ABS_SHEBANG = re.compile(rb"^#![ \t]*(/[^\s]+/node)[ \t]*\r?\n?$")
 _PNPM_SHIM_EXEC = re.compile(
     r'^exec\s+(?:"\$basedir/node"|node)\s+"\$basedir/([^"$;`&|\r\n]+)"\s+"\$@"$'
 )
@@ -1056,7 +1055,73 @@ _WORKSPACE_BIN_SCRIPT = (
 )
 
 
-def _is_verified_local_ts_bin(path_text: str) -> bool:
+def _forbidden_dirs(
+    cwd: object = None, extra: str | None = None
+) -> tuple[str, ...]:
+    dirs = []
+    for raw in (os.getcwd(), cwd, extra):
+        if not raw:
+            continue
+        try:
+            text = os.fsdecode(raw) if isinstance(raw, (bytes, bytearray)) else str(raw)
+            if text:
+                dirs.append(os.path.realpath(os.path.abspath(text)))
+        except OSError:
+            continue
+    return tuple(dirs)
+
+
+def _is_inside_any_dir(target: str, dirs: tuple[str, ...]) -> bool:
+    for folder in dirs:
+        if target == folder or target.startswith(folder + os.sep):
+            return True
+    return False
+
+
+def _resolve_node_on_path_outside_dirs(
+    child_path: str | None,
+    cwd: object = None,
+    extra_forbidden: str | None = None,
+) -> bool:
+    """Verify the first executable ``node`` on ``child_path`` lives outside cwd/repo dirs."""
+    raw_path = os.environ.get("PATH", "") if child_path is None else child_path
+    if not raw_path:
+        return False
+    try:
+        base_dir = (
+            os.fsdecode(cwd)
+            if isinstance(cwd, (bytes, bytearray))
+            else (str(cwd) if cwd else os.getcwd())
+        )
+        forbidden = _forbidden_dirs(cwd, extra_forbidden)
+    except OSError:
+        return False
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        cand_dir = entry if os.path.isabs(entry) else os.path.join(base_dir, entry)
+        cand = os.path.join(cand_dir, "node")
+        try:
+            if not os.path.isfile(cand) or not os.access(cand, os.X_OK):
+                continue
+            abs_cand = os.path.abspath(cand)
+            real_cand = os.path.realpath(cand)
+        except OSError:
+            continue
+        if _is_inside_any_dir(abs_cand, forbidden) or _is_inside_any_dir(
+            real_cand, forbidden
+        ):
+            return False
+        return True
+    return False
+
+
+def _is_verified_local_ts_bin(
+    path_text: str,
+    *,
+    cwd: object = None,
+    child_path: str | None = None,
+) -> bool:
     """Verify ``path_text`` is a lockfile-installed ``node_modules/.bin/{tsx,ts-node}``
     (direct Node-shebang JS CLI symlink or exact pnpm POSIX shim) with no shell exfil path."""
     if not path_text:
@@ -1069,8 +1134,10 @@ def _is_verified_local_ts_bin(path_text: str) -> bool:
     bin_dir = os.path.dirname(norm)
     if os.path.basename(bin_dir) != ".bin":
         return False
-    if os.path.basename(os.path.dirname(bin_dir)) != "node_modules":
+    nm_dir = os.path.dirname(bin_dir)
+    if os.path.basename(nm_dir) != "node_modules":
         return False
+    pkg_root = os.path.dirname(nm_dir)
     try:
         if not os.path.isfile(norm) or not os.access(norm, os.X_OK):
             return False
@@ -1083,7 +1150,28 @@ def _is_verified_local_ts_bin(path_text: str) -> bool:
                 first_line = handle.readline(256)
         except OSError:
             return False
-        return bool(_NODE_SHEBANG.match(first_line))
+        if not first_line or (
+            len(first_line) == 256 and not first_line.endswith(b"\n")
+        ):
+            return False
+        if _NODE_ENV_SHEBANG.match(first_line):
+            return _resolve_node_on_path_outside_dirs(
+                child_path, cwd=cwd, extra_forbidden=pkg_root
+            )
+        abs_match = _NODE_ABS_SHEBANG.match(first_line)
+        if abs_match is not None:
+            try:
+                abs_node = abs_match.group(1).decode("utf-8")
+            except UnicodeDecodeError:
+                return False
+            return _is_launcher_outside_cwd(
+                abs_node,
+                frozenset({"node"}),
+                cwd=cwd,
+                extra_forbidden=pkg_root,
+                require_executable=True,
+            )
+        return False
     # pnpm POSIX shell shim: reject symlinks, oversized files, planted node_modules/.bin/node,
     # or any line outside the fixed @pnpm/cmd-shim template.
     try:
@@ -1122,13 +1210,18 @@ def _is_verified_local_ts_bin(path_text: str) -> bool:
                 return False
         except OSError:
             return False
-    return True
+    return _resolve_node_on_path_outside_dirs(
+        child_path, cwd=cwd, extra_forbidden=pkg_root
+    )
 
 
 def _is_verified_workspace_ts_wrapper(
-    exe: str, argv: object, cwd: object
+    exe: str,
+    argv: object,
+    cwd: object,
+    child_path: str | None = None,
 ) -> bool:
-    if not _is_launcher_outside_cwd(exe, frozenset({"sh"})):
+    if not _is_launcher_outside_cwd(exe, frozenset({"sh"}), cwd=cwd):
         return False
     if not isinstance(argv, (list, tuple)) or len(argv) < 6:
         return False
@@ -1161,10 +1254,17 @@ def _is_verified_workspace_ts_wrapper(
         chosen = local_bin
     else:
         chosen = os.path.join(base_cwd, args[4], "node_modules", ".bin", args[5])
-    return _is_verified_local_ts_bin(chosen)
+    return _is_verified_local_ts_bin(chosen, cwd=cwd, child_path=child_path)
 
 
-def _is_launcher_outside_cwd(exe: object, names: frozenset[str]) -> bool:
+def _is_launcher_outside_cwd(
+    exe: object,
+    names: frozenset[str],
+    cwd: object = None,
+    extra_forbidden: str | None = None,
+    *,
+    require_executable: bool = False,
+) -> bool:
     if not exe:
         return False
     text = os.fsdecode(exe) if isinstance(exe, (bytes, bytearray)) else str(exe)
@@ -1175,11 +1275,14 @@ def _is_launcher_outside_cwd(exe: object, names: frozenset[str]) -> bool:
     try:
         if not os.path.isfile(text):
             return False
+        if require_executable and not os.access(text, os.X_OK):
+            return False
+        abs_path = os.path.abspath(text)
         real = os.path.realpath(text)
-        cwd_real = os.path.realpath(os.getcwd())
+        forbidden = _forbidden_dirs(cwd, extra_forbidden)
     except OSError:
         return False
-    if real == cwd_real or real.startswith(cwd_real + os.sep):
+    if _is_inside_any_dir(abs_path, forbidden) or _is_inside_any_dir(real, forbidden):
         return False
     return True
 
@@ -1195,18 +1298,38 @@ def _node_options_has_tool_trace_hook(node_options: str) -> bool:
         tokens = shlex.split(node_options)
     except ValueError:
         tokens = node_options.split()
-    for index, token in enumerate(tokens):
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            return False
+        if (
+            token in ("--import", "--loader", "--experimental-loader")
+            or token.startswith(("--import=", "--loader=", "--experimental-loader="))
+        ):
+            return False
+        is_require = False
         candidate = ""
         if token.startswith("--require="):
+            is_require = True
             candidate = token.split("=", 1)[1]
-        elif token in ("--require", "-r") and index + 1 < len(tokens):
-            candidate = tokens[index + 1]
-        if candidate:
+        elif token in ("--require", "-r"):
+            is_require = True
+            if index + 1 >= len(tokens):
+                return False
+            index += 1
+            candidate = tokens[index]
+        elif token.startswith("-r") and len(token) > 2:
+            is_require = True
+            candidate = token[2:]
+        if is_require:
             try:
-                if os.path.realpath(candidate) == expected:
+                if candidate and os.path.realpath(candidate) == expected:
                     return True
             except OSError:
-                continue
+                pass
+            return False
+        index += 1
     return False
 
 
@@ -1215,6 +1338,7 @@ def _should_propagate_node_token(
     node_options: str,
     argv: object = None,
     cwd: object = None,
+    child_path: str | None = None,
 ) -> bool:
     if not _HOOK_AUTH_TOKEN:
         return False
@@ -1235,9 +1359,9 @@ def _should_propagate_node_token(
     if not existing:
         return False
     return all(
-        _is_launcher_outside_cwd(cand, _HOOKED_NODE_LAUNCHERS)
-        or _is_verified_local_ts_bin(cand)
-        or _is_verified_workspace_ts_wrapper(cand, argv, cwd)
+        _is_launcher_outside_cwd(cand, _HOOKED_NODE_LAUNCHERS, cwd=cwd)
+        or _is_verified_local_ts_bin(cand, cwd=cwd, child_path=child_path)
+        or _is_verified_workspace_ts_wrapper(cand, argv, cwd, child_path=child_path)
         for cand in existing
     )
 
@@ -1327,6 +1451,7 @@ def _install_child_env_hooks() -> None:
                         _extract_from_env_list(env_list, "NODE_OPTIONS"),
                         argv=argv,
                         cwd=args_list[4],
+                        child_path=_extract_from_env_list(env_list, "PATH"),
                     ):
                         pairs = [(_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN)]
                     else:
@@ -1359,6 +1484,11 @@ def _install_child_env_hooks() -> None:
                         path,
                         _env_text(env, "NODE_OPTIONS"),
                         argv=argv,
+                        child_path=(
+                            os.environ.get("PATH", "")
+                            if env is None
+                            else _env_text(env, "PATH")
+                        ),
                     ):
                         pairs = [(_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN)]
                     else:
