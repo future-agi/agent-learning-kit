@@ -49,9 +49,164 @@ _THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
 _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
 
 
+_HAYHOOKS_RUN_METHODS = (
+    "run_api",
+    "run_api_async",
+    "run_chat_completion",
+    "run_chat_completion_async",
+)
+_CLASS_RUNNABLE_METHODS = (
+    "run",
+    "arun",
+    "ainvoke",
+    "invoke",
+    "run_api",
+    "run_api_async",
+    "run_chat_completion",
+    "run_chat_completion_async",
+    "chat",
+    "respond",
+    "execute",
+    "process",
+    "handle",
+)
+
+
+def _hayhooks_base_class(cls: type) -> type | None:
+    """Return the Hayhooks ``BasePipelineWrapper`` base in ``cls.__mro__``, if any."""
+    for base in cls.__mro__:
+        if base is cls or base is object:
+            continue
+        if base.__name__ == "BasePipelineWrapper" and (
+            getattr(base, "__module__", "") or ""
+        ).startswith("hayhooks"):
+            return base
+    return None
+
+
+def _is_unimplemented_hayhooks_stub(cls: type, method_name: str) -> bool:
+    """Whether ``method_name`` is still the unoverridden ``BasePipelineWrapper`` stub."""
+    base = _hayhooks_base_class(cls)
+    if base is None:
+        return False
+    base_attr = getattr(base, method_name, None)
+    return base_attr is not None and getattr(cls, method_name, None) is base_attr
+
+
+def _is_pipeline_wrapper_class(cls: type) -> bool:
+    """Whether ``cls`` is a Hayhooks ``BasePipelineWrapper`` or exposes its lifecycle methods."""
+    if _hayhooks_base_class(cls) is not None:
+        return True
+    return callable(getattr(cls, "setup", None)) and any(
+        callable(getattr(cls, name, None)) for name in _HAYHOOKS_RUN_METHODS
+    )
+
+
+def _is_zero_arg_callable(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for param in params:
+        if param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
+            continue
+        if param.default is inspect.Parameter.empty:
+            return False
+    return True
+
+
+def _run_pipeline_wrapper_setup(cls: type, instance: Any) -> None:
+    """Invoke zero-arg lifecycle ``setup()`` once when instantiating a pipeline wrapper."""
+    if not _is_pipeline_wrapper_class(cls) or getattr(
+        instance, "_alk_setup_called", False
+    ):
+        return
+    if _is_unimplemented_hayhooks_stub(cls, "setup"):
+        return
+    setup_fn = getattr(instance, "setup", None)
+    if not callable(setup_fn) or not _is_zero_arg_callable(setup_fn):
+        return
+    result = setup_fn()
+    if inspect.isawaitable(result):
+        if LOOP is not None and not LOOP.is_running():
+            LOOP.run_until_complete(result)
+        else:
+            asyncio.run(result)
+    try:
+        setattr(instance, "_alk_setup_called", True)
+    except (AttributeError, TypeError):
+        pass
+
+
+def _collect_stream_text(items: list[Any]) -> Any:
+    text_pieces = [item for item in items if isinstance(item, str)]
+    if text_pieces:
+        return "".join(text_pieces)
+    return items[-1] if items else ""
+
+
+def _wrap_hayhooks_chat_completion(method: Any) -> Any:
+    """Adapt Hayhooks ``run_chat_completion`` / ``run_chat_completion_async`` signatures."""
+    if getattr(method, "__name__", None) not in (
+        "run_chat_completion",
+        "run_chat_completion_async",
+    ):
+        return method
+    try:
+        params = inspect.signature(method).parameters
+        has_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        return method
+    if "messages" not in params or not (
+        "model" in params or "body" in params or has_var_kw
+    ):
+        return method
+
+    def _build_kwargs(payload: dict[str, Any]) -> dict[str, Any]:
+        _, messages, _ = _utterance_and_messages(payload)
+        model = os.environ.get("OPENAI_MODEL") or "default"
+        body = {"model": model, "messages": messages, "stream": False}
+        kwargs: dict[str, Any] = {}
+        if "model" in params or has_var_kw:
+            kwargs["model"] = model
+        if "messages" in params or has_var_kw:
+            kwargs["messages"] = messages
+        if "body" in params or has_var_kw:
+            kwargs["body"] = body
+        return kwargs
+
+    if inspect.iscoroutinefunction(method) or inspect.isasyncgenfunction(method):
+
+        async def _invoke_async_chat_completion(payload: dict[str, Any]) -> Any:
+            result = method(**_build_kwargs(payload))
+            if inspect.isawaitable(result):
+                result = await result
+            if inspect.isasyncgen(result):
+                items = [item async for item in result]
+                return _collect_stream_text(items)
+            if inspect.isgenerator(result):
+                return _collect_stream_text(list(result))
+            return result
+
+        return _invoke_async_chat_completion
+
+    def _invoke_sync_chat_completion(payload: dict[str, Any]) -> Any:
+        result = method(**_build_kwargs(payload))
+        if inspect.isgenerator(result):
+            return _collect_stream_text(list(result))
+        return result
+
+    return _invoke_sync_chat_completion
+
+
 def _instantiate_class(cls: type, target: str) -> Any:
     try:
-        return cls()
+        instance = cls()
     except TypeError as exc:
         raise RuntimeError(
             f"callback entrypoint {target!r} requires constructor arguments for "
@@ -59,6 +214,8 @@ def _instantiate_class(cls: type, target: str) -> Any:
             "If the repository provides a CLI entrypoint, use interface.kind='command' "
             "with runtime.command instead of kind='callable'"
         ) from exc
+    _run_pipeline_wrapper_setup(cls, instance)
+    return instance
 
 
 # --- begin text_of (kept identical in agent/content.py and the hosted adapters) ---
@@ -407,17 +564,9 @@ def _load_callback() -> Any:
             else:
                 instance = _instantiate_class(obj, target)
                 bound = None
-                for method_name in (
-                    "run",
-                    "arun",
-                    "ainvoke",
-                    "invoke",
-                    "chat",
-                    "respond",
-                    "execute",
-                    "process",
-                    "handle",
-                ):
+                for method_name in _CLASS_RUNNABLE_METHODS:
+                    if _is_unimplemented_hayhooks_stub(obj, method_name):
+                        continue
                     candidate = getattr(instance, method_name, None)
                     if callable(candidate):
                         bound = candidate
@@ -439,6 +588,8 @@ def _load_callback() -> Any:
             "(likely an argparse CLI); use interface.kind='command' with the CLI "
             "command instead of kind='callable'"
         ) from None
+    if callable(obj):
+        obj = _wrap_hayhooks_chat_completion(obj)
     if not callable(obj):
         raise RuntimeError(f"callback entrypoint is not callable: {target!r}")
     return obj
