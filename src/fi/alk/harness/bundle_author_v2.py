@@ -7118,11 +7118,17 @@ def _python_start_refusal(
             server = module.split(".")[0] in _APP_SERVERS
             return _app_module_refusal(rest, bound, tree, server=server)
         if flag == "-c":
-            if index + 2 != len(arguments):
-                return "it runs python -c code, which compose can't read"
-            return _adapter_refusal(
-                arguments[index + 1], bound, environment, folder, tree
-            )
+            if index + 2 == len(arguments):
+                return _adapter_refusal(
+                    arguments[index + 1], bound, environment, folder, tree
+                )
+            if (
+                index + 3 == len(arguments)
+                and arguments[index + 1] == _callback_adapter_source()
+                and arguments[index + 2] == _langgraph_adapter_source()
+            ):
+                return ""
+            return "it runs python -c code, which compose can't read"
         if flag in _PYTHON_VALUE_FLAGS:
             index += 2
             continue
@@ -9411,7 +9417,9 @@ def resolve_environment_plan(
             python_command = process.run_command
             adapter_args = (
                 ["-c", _callback_adapter_source(), _langgraph_adapter_source()]
-                if contract_interface_entrypoint and contract_modality == "chat"
+                if contract_is_callback
+                and contract_interface_entrypoint
+                and contract_modality == "chat"
                 else ["-c", _callback_adapter_source()]
             )
             process = process.model_copy(

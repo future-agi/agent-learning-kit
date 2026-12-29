@@ -1874,7 +1874,7 @@ def test_explicit_entrypoint_matching_langgraph_json_routes_to_langgraph_adapter
     )
     assert "ALK_CALLBACK_ENTRYPOINT" not in control.environment
     assert "ALK_LANGGRAPH_TIMEOUT_SECONDS" in control.environment
-    assert control.run_command[-1] == _langgraph_adapter_source()
+    assert control.run_command[-2:] == ["-c", _langgraph_adapter_source()]
 
 
 REAL_EXPLICIT_STORE_MODULE = (
@@ -2259,3 +2259,116 @@ def test_explicit_callable_does_not_add_src_to_sys_path(tmp_path: Path) -> None:
     control = _plan_explicit_callable(repo, "shadow_mod:reply")
     with _serve_planned_adapter(repo, control) as base:
         assert _post_invoke(base, "hi") == "root"
+
+
+def test_explicit_callable_compose_route_mode_accepts_two_adapter_command(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _callback_adapter_source,
+        _langgraph_adapter_source,
+        route_start_refusal,
+    )
+    from fi.alk.harness.releases import _code_agent_process
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "agent.py").write_text(
+        "def lookup_order(order_id: str) -> str:\n"
+        "    return order_id\n\n"
+        "def run_agent(message: str) -> str:\n"
+        "    return lookup_order(message)\n",
+        encoding="utf-8",
+    )
+    code_agent = {
+        "runtime": {
+            "language": "python",
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": "agent:run_agent",
+            },
+        },
+        "tool_entrypoints": [
+            {
+                "tool": "lookup_order",
+                "mode": "import",
+                "module": "agent",
+                "callable": "lookup_order",
+            }
+        ],
+    }
+
+    control, _capabilities, _readiness = _code_agent_process(
+        repo, _callable_job(), code_agent, agent_tools=["lookup_order"]
+    )
+    bound = [{"name": "lookup_order", "module": "agent", "callable": "lookup_order"}]
+
+    assert control.name == "agent"
+    assert "ALK_WORLD_DOOR_URL" in control.environment
+    assert control.run_command[-3:] == [
+        "-c",
+        _callback_adapter_source(),
+        _langgraph_adapter_source(),
+    ]
+    assert (
+        route_start_refusal(
+            control.run_command, bound, control.environment, source=repo
+        )
+        == ""
+    )
+
+    # Extra or swapped -c arguments must still be refused by Compose route mode.
+    for rejected in (
+        [".venv/bin/python", "-c", _callback_adapter_source(), "print(1)"],
+        [
+            ".venv/bin/python",
+            "-c",
+            _callback_adapter_source(),
+            _langgraph_adapter_source(),
+            "extra",
+        ],
+        [
+            ".venv/bin/python",
+            "-c",
+            _langgraph_adapter_source(),
+            _callback_adapter_source(),
+        ],
+    ):
+        assert "-c" in route_start_refusal(rejected, bound, source=repo)
+
+
+def test_discovered_callback_keeps_two_arg_adapter_command_even_with_non_callable_entrypoint(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _callback_adapter_source,
+        resolve_environment_plan,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    (repo / "agent.py").write_text(
+        "def agent_callback(agent_input):\n    return {'content': 'ok'}\n",
+        encoding="utf-8",
+    )
+    plan = resolve_environment_plan(
+        repo,
+        _callable_job(),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "language": "python",
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "http",
+                "protocol": "fi.alk",
+                "entrypoint": "agent:agent_callback",
+            },
+        },
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    assert control.run_command[-2:] == ["-c", _callback_adapter_source()]
