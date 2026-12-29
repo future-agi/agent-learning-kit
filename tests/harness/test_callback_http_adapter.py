@@ -929,6 +929,9 @@ STREAMS = {
     "strings_then_a_dict": ["The ", "answer ", "is 42", {"content": "The answer is 42"}],
     "dicts_ending_on_the_answer": [{"content": "The "}, {"content": "The answer is 42"}],
     "one_message": [WholeMessage("assistant", "The answer is 42")],
+    "empty_chunks": [StreamingChunk(""), StreamingChunk("", finish_reason="stop")],
+    "empty_chunks_then_meta": [StreamingChunk(""), {"status": "done"}],
+    "empty_strings_then_meta": ["", {"status": "done"}],
     "nothing": [],
 }
 
@@ -956,6 +959,22 @@ class AsyncApiWrapper(Wrapper):
 class ChatWrapper(Wrapper):
     def run_chat_completion(self, model, messages, body):
         assert body["model"] == model and body["messages"] == messages
+        return f"chat:setup={self.setups}:{messages[-1]['content']}"
+
+
+class HelperMethodWrapper(Wrapper):
+    def process(self, text):
+        return f"helper:{text}"
+
+    def run_api(self, query):
+        return f"api:setup={self.setups}:{query}"
+
+
+class HelperChatWrapper(Wrapper):
+    def run(self, text):
+        return f"helper:{text}"
+
+    def run_chat_completion(self, model, messages, body):
         return f"chat:setup={self.setups}:{messages[-1]['content']}"
 
 
@@ -1047,6 +1066,8 @@ def _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="weather in Paris"):
         ("AsyncApiWrapper.run_api_async", "async-api:setup=1:weather in Paris"),
         ("ChatWrapper", "chat:setup=1:weather in Paris"),
         ("ChatWrapper.run_chat_completion", "chat:setup=1:weather in Paris"),
+        ("HelperMethodWrapper", "api:setup=1:weather in Paris"),
+        ("HelperChatWrapper", "chat:setup=1:weather in Paris"),
         ("NeedsArgSetup.run_api", "req-arg:weather in Paris"),
     ],
 )
@@ -1068,6 +1089,9 @@ def test_a_hayhooks_wrapper_is_set_up_once_and_runs_the_method_it_overrides(
         ("strings_then_a_dict", "The answer is 42"),
         ("dicts_ending_on_the_answer", "The answer is 42"),
         ("one_message", "The answer is 42"),
+        ("empty_chunks", ""),
+        ("empty_chunks_then_meta", ""),
+        ("empty_strings_then_meta", ""),
         ("nothing", ""),
     ],
 )

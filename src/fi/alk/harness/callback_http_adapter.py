@@ -115,8 +115,8 @@ def _run_hayhooks_setup(instance: Any) -> None:
             asyncio.run(result)
 
 
-def _stream_piece(item: Any) -> str:
-    """The answer text one Hayhooks stream item adds: a string, or a chunk's ``content``.
+def _stream_piece(item: Any) -> str | None:
+    """The answer text one Hayhooks stream item adds, or None when it is not a piece.
 
     Haystack's ``StreamingChunk`` has no ``type``. A dict or a message with a speaker is a whole
     record, never a piece.
@@ -124,16 +124,19 @@ def _stream_piece(item: Any) -> str:
     if isinstance(item, str):
         return item
     if isinstance(item, Mapping) or _role(item) is not None:
-        return ""
+        return None
     if _field(item, "type") is not None:
-        return _stream_answer_text(item)
+        return _stream_answer_text(item) or None
     content = getattr(item, "content", None)
-    return content if isinstance(content, str) else ""
+    return content if isinstance(content, str) else None
 
 
 def _collect_stream_text(items: list[Any]) -> Any:
     """A stream's pieces joined, or its last item when it has none, as for any other stream."""
-    return "".join(map(_stream_piece, items)) or (items[-1] if items else "")
+    pieces = [piece for item in items if (piece := _stream_piece(item)) is not None]
+    if pieces:
+        return "".join(pieces)
+    return items[-1] if items else ""
 
 
 def _read_hayhooks_result(result: Any) -> Any:
@@ -547,6 +550,7 @@ def _load_callback() -> Any:
                 instance = _instantiate_class(obj, target)
                 bound = None
                 for method_name in (
+                    *_hayhooks_run_methods(obj),
                     "run",
                     "arun",
                     "ainvoke",
@@ -556,7 +560,6 @@ def _load_callback() -> Any:
                     "execute",
                     "process",
                     "handle",
-                    *_hayhooks_run_methods(obj),
                 ):
                     candidate = getattr(instance, method_name, None)
                     if callable(candidate):
