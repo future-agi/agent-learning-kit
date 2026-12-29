@@ -4428,13 +4428,15 @@ class MaterializedSuiteRunner:
             gname = str(getattr(goal, "name", "") or "").strip().lower()
             if gname.startswith(("state:", "calls:")):
                 return False
-            if callable(getattr(goal, "check", None)):
-                return False
             g_ver = str(getattr(goal, "verifier", "") or "").strip().lower()
             if g_ver in ("code", "llm"):
                 return False
             g_judged = str(getattr(goal, "judged", "") or "").strip()
-            if g_judged and not g_judged.startswith("Verifier ("):
+            if g_judged.startswith("Verifier ("):
+                return True
+            if g_judged:
+                return False
+            if callable(getattr(goal, "check", None)):
                 return False
             return True
 

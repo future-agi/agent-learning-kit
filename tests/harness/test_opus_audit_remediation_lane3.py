@@ -2653,19 +2653,46 @@ def test_w2r2_p1_a_p1_b_brief_forwarding_and_refusal_regex(tmp_path: Path) -> No
         context=fake_ctx,  # type: ignore[arg-type]
         client_factory=lambda: SimpleNamespace(chat=SimpleNamespace(completions=_Completions())),
     )
+    # 4. P1-B: MaterializedSuiteRunner handles real _CompiledSubGoal (where non-code judged goals carry
+    #    a callable placeholder `check` + `judged="Verifier (...)"`), keeping verifier goals while excluding
+    #    code-check goals (`judged=""`, callable `check`) and LLM goals (`judged="LLM (...)"`).
+    placeholder_check = lambda *_a, **_kw: True  # noqa: E731
     compiled_code_goal = SimpleNamespace(
         name="po_flagged",
         judged="",
         check=lambda world, calls: True,
         what="PO discrepancy flagged in ERP",
     )
+    compiled_verifier_goal = SimpleNamespace(
+        name="entity:gstin",
+        judged="Verifier (spoken_entities.v1)",
+        check=placeholder_check,
+    )
     sc_obj = SimpleNamespace(
         scenario_key="sc_code_check",
         scenario_id="id-sc-code",
-        sub_goals=(SimpleNamespace(name="entity:gstin", judged="Verifier (spoken_entities.v1)", check=None), compiled_code_goal),
+        sub_goals=(compiled_verifier_goal, compiled_code_goal),
     )
     receipt = asyncio.run(runner.run_scenario(sc_obj, attempt=1))  # type: ignore[arg-type]
     assert receipt.status == "passed", receipt
+    assert any(sg.name == "entity:gstin" and sg.held is True for sg in receipt.sub_goals)
+    assert all(sg.name != "po_flagged" for sg in receipt.sub_goals)
+
+    # And a phantom Verifier goal with callable placeholder `check` MUST STILL BE KEPT and fail!
+    sc_phantom_ver = SimpleNamespace(
+        scenario_key="sc_code_check",
+        scenario_id="id-sc-phantom-ver",
+        sub_goals=(
+            SimpleNamespace(
+                name="field:nonexistent_phantom",
+                judged="Verifier (spoken_entities.v1)",
+                check=placeholder_check,
+            ),
+        ),
+    )
+    receipt_bad = asyncio.run(runner.run_scenario(sc_phantom_ver, attempt=1))  # type: ignore[arg-type]
+    assert receipt_bad.status != "passed"
+    assert any(sg.name == "field:nonexistent_phantom" and sg.held is False for sg in receipt_bad.sub_goals)
 
 
 
