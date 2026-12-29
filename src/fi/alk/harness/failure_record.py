@@ -128,7 +128,10 @@ def _domain(
     soft_codes: tuple[str, ...] = (),
 ) -> str:
     """Whose failure this is, decided here from the error itself: the one rule, which the platform reads as `domain`."""
-    if typed is not None and typed[1] == "runtime_isolation_failed":
+    if typed is not None and (
+        typed[1] == "runtime_isolation_failed"
+        or "runtime_spawn_infrastructure_failed" in codes
+    ):
         return "harness"
     if typed is None and any(
         code.startswith("cua_certification_failed") for code in (*soft_codes, *codes)

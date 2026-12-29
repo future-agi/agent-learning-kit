@@ -409,6 +409,33 @@ def test_bug25_runtime_isolation_failed_records_harness_without_affecting_other_
     assert iso_scenarios_body["code"] == "runtime_isolation_failed"
     assert iso_scenarios_body["phase"] == "scenarios"
 
+    # 1c. Spawn isolation failure carrying runtime_spawn_infrastructure_failed diagnostic MUST ALSO record "harness".
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    spawn_infra_diag = HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="process_runtime",
+        code="runtime_spawn_infrastructure_failed",
+        message="could not isolate runtime files (step=copy_tree, PermissionError[EACCES]: Permission denied)",
+    )
+    spawn_infra_cause = ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        "could not isolate runtime files (step=copy_tree, PermissionError[EACCES]: Permission denied)",
+        process="agent",
+        domain=FailureDomain.INFRASTRUCTURE,
+        diagnostics=(spawn_infra_diag,),
+    )
+    try:
+        raise RuntimeValidationError(
+            "runtime", str(spawn_infra_cause), diagnostics=(spawn_infra_diag,)
+        ) from spawn_infra_cause
+    except RuntimeValidationError as exc:
+        spawn_infra_body = _written(tmp_path, "runtime", exc)
+    assert spawn_infra_body["domain"] == "harness"
+    assert spawn_infra_body["code"] == "spawn_failed"
+
     # 2. Negative guard (P1-3): managed-engine spawn_failed with domain=INFRASTRUCTURE MUST stay "world".
     world_cause = ProcessRuntimeError(
         "spawn",

@@ -1592,7 +1592,7 @@ def test_bug25_runtime_isolation_oserror_preserves_redacted_detail_and_splits_do
         degraded_reason=None,
     )
 
-    # 1. Harness/filesystem PermissionError -> runtime_isolation_failed + INFRASTRUCTURE + redacted detail.
+    # 1. Harness/filesystem PermissionError -> spawn_failed + INFRASTRUCTURE + redacted detail.
     def _fail_perm(*_a, **_kw):
         raise PermissionError(
             errno.EACCES,
@@ -1614,16 +1614,18 @@ def test_bug25_runtime_isolation_oserror_preserves_redacted_detail_and_splits_do
             user_resolver=lambda _n: None,
             require_declared_user=False,
         )
-    assert perm_err.value.code == "runtime_isolation_failed"
+    assert perm_err.value.code == "spawn_failed"
     assert perm_err.value.domain is FailureDomain.INFRASTRUCTURE
+    assert any(
+        d.code == "runtime_spawn_infrastructure_failed"
+        for d in perm_err.value.diagnostics
+    )
     assert "PermissionError" in str(perm_err.value)
     assert "hunter2" not in str(perm_err.value)
 
-    # 2. Customer build-tree FIFO (UnsafeTreeEntryError) -> spawn_failed + AGENT.
+    # 2. Customer build-tree non-regular file (FIFO/socket) -> spawn_failed + AGENT.
     def _fail_fifo(*_a, **_kw):
-        raise user_files.UnsafeTreeEntryError(
-            errno.EPERM, "not a folder, file or link", "bad.fifo"
-        )
+        raise OSError(errno.EPERM, "not a folder, file or link", "bad.fifo")
 
     monkeypatch.setattr(user_files, "copy_tree", _fail_fifo)
     with pytest.raises(pr.ProcessRuntimeError) as fifo_err:
@@ -1641,9 +1643,9 @@ def test_bug25_runtime_isolation_oserror_preserves_redacted_detail_and_splits_do
         )
     assert fifo_err.value.code == "spawn_failed"
     assert fifo_err.value.domain is FailureDomain.AGENT
-    assert "UnsafeTreeEntryError" in str(fifo_err.value)
+    assert "not a folder, file or link" in str(fifo_err.value)
 
-    # 3. Harness OSError in prepare_runtime_environment -> runtime_isolation_failed + INFRASTRUCTURE.
+    # 3. Harness OSError in prepare_runtime_environment -> spawn_failed + INFRASTRUCTURE.
     monkeypatch.undo()
     monkeypatch.setattr(
         runtime_files,
@@ -1663,7 +1665,7 @@ def test_bug25_runtime_isolation_oserror_preserves_redacted_detail_and_splits_do
             user_resolver=lambda _n: None,
             require_declared_user=False,
         )
-    assert cache_err.value.code == "runtime_isolation_failed"
+    assert cache_err.value.code == "spawn_failed"
     assert cache_err.value.domain is FailureDomain.INFRASTRUCTURE
     assert "No space left on device" in str(cache_err.value)
 
