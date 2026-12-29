@@ -2849,8 +2849,8 @@ def is_data_free_conversation(contract: AgentContract) -> bool:
     return bool(contract.conversational and holds_no_business_state(contract))
 
 
-_NON_RELATIONAL_DATA_STORES = frozenset(
-    {"none", "in_process", "in_memory", "filesystem"}
+_PRIVATE_NON_RELATIONAL_DATA_STORES = frozenset(
+    {"in_process", "in_memory", "filesystem"}
 )
 _DATASTORE_DEPENDENCY_KINDS = frozenset({"datastore", "database", "db", "store"})
 _DATASTORE_ENGINE_MARKERS = (
@@ -2890,13 +2890,13 @@ def holds_no_business_state(contract: AgentContract) -> bool:
         else {}
     )
     store_kind = str(store.get("kind") or "").strip().lower()
-    explicit_non_relational = store_kind in _NON_RELATIONAL_DATA_STORES
-    if store_kind in {"", *_NON_RELATIONAL_DATA_STORES}:
+    private_non_relational = store_kind in _PRIVATE_NON_RELATIONAL_DATA_STORES
+    if store_kind in {"", "none", *_PRIVATE_NON_RELATIONAL_DATA_STORES}:
         store.pop("kind", None)
-    if explicit_non_relational:
-        # Descriptive configuration notes on an explicitly non-relational store (such as
-        # local chat-history JSON paths) do not create a harness database baseline; only an
-        # adoptable loader/schema seam or server address implies world-managed state.
+    if private_non_relational:
+        # Descriptive configuration notes on an explicitly private non-relational store
+        # (such as local chat-history JSON paths) do not create a harness database baseline;
+        # only an adoptable loader/schema seam or server address implies world-managed state.
         store.pop("configured_by", None)
         store.pop("config_key", None)
         store.pop("version", None)

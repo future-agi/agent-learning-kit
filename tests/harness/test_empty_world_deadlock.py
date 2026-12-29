@@ -319,6 +319,15 @@ def test_non_data_free_empty_world_refuses_missing_data_instead_of_asking_for_ch
             },
             id="unspecified-store-with-schema",
         ),
+        pytest.param(
+            {
+                "agent": "none-store-with-base-env",
+                "tools": [],
+                "data_store": {"kind": "none"},
+                "base_environment": {"dynamic_variables": {"customer": "Alice"}},
+            },
+            id="none-store-with-base-environment",
+        ),
     ],
 )
 def test_holds_no_business_state_stays_false_for_real_stateful_contracts(
