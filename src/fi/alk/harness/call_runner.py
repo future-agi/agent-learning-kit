@@ -2036,7 +2036,11 @@ def _extract_mcp_jsonrpc_response(raw_result: Any, request_id: Any = None) -> di
         if one.get("id") is None
         or ("error" in one and one.get("id") == "server-error")
     ]
-    return unidentified[-1] if unidentified else None
+    if unidentified:
+        return unidentified[-1]
+    if responses and all("error" in one for one in responses):
+        return responses[-1]
+    return None
 
 
 def _unwrap_mcp_tool_call(
