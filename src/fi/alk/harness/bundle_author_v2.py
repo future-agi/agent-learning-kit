@@ -2858,6 +2858,8 @@ def _is_compose_yaml_file(
         remaining_bytes[0] -= len(raw)
         if remaining_bytes[0] < 0:
             raise WalkTruncated
+    if b"services" not in raw:
+        return False
     try:
         text = raw.decode("utf-8").lstrip("\ufeff")
         doc = bounded_yaml_load(text)

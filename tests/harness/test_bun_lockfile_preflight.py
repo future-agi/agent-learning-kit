@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fi.alk.harness import bundle_author_v2
 from fi.alk.harness.agent_type_check import is_python_manifest
 from fi.alk.harness.authoring_entrypoint import _starting_source_manifest_failure
 from fi.alk.harness.authoring_runtime_validation import (
@@ -1358,3 +1359,46 @@ def test_contained_walk_shared_helper_extensions_start_symlinks_and_budget(
 
     with pytest.raises(WalkTruncated):
         walk_contained_files(root, max_dirs=1)
+
+
+def test_compose_yaml_scan_skips_parse_without_services_and_keeps_real_compose(
+    tmp_path: Path, monkeypatch
+) -> None:
+    parsed: list[str] = []
+    real_load = bundle_author_v2.bounded_yaml_load
+
+    def spy_load(text: str, budget: list[int] | None = None):
+        parsed.append(text)
+        return real_load(text, budget)
+
+    monkeypatch.setattr(bundle_author_v2, "bounded_yaml_load", spy_load)
+
+    no_services = tmp_path / "openapi.yml"
+    no_services.write_text("openapi: '3.1.0'\npaths:\n  /health: {}\n", encoding="utf-8")
+    upper_only = tmp_path / "upper.yaml"
+    upper_only.write_text("SERVICES:\n  agent:\n    image: alpine\n", encoding="utf-8")
+    assert bundle_author_v2._is_compose_yaml_file(no_services) is False
+    assert bundle_author_v2._is_compose_yaml_file(upper_only) is False
+    assert parsed == []
+
+    for idx, body in enumerate(
+        (
+            "services:\n  agent:\n    image: alpine\n",
+            '"services":\n  agent:\n    image: alpine\n',
+            "'services':\n  agent:\n    image: alpine\n",
+            "\ufeffservices:\n  agent:\n    image: alpine\n",
+            "{services: {agent: {image: alpine}}}\n",
+        )
+    ):
+        compose_path = tmp_path / f"stack-{idx}.yml"
+        compose_path.write_text(body, encoding="utf-8")
+        assert bundle_author_v2._is_compose_yaml_file(compose_path) is True
+    assert len(parsed) == 5
+
+    nested_services = tmp_path / "ci.yml"
+    nested_services.write_text(
+        "jobs:\n  test:\n    services:\n      pg:\n        image: postgres:16\n",
+        encoding="utf-8",
+    )
+    assert bundle_author_v2._is_compose_yaml_file(nested_services) is False
+    assert len(parsed) == 6
