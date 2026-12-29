@@ -51,9 +51,149 @@ _THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
 _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
 
 
+_HAYHOOKS_RUN_METHODS = (
+    "run_api",
+    "run_api_async",
+    "run_chat_completion",
+    "run_chat_completion_async",
+)
+_HAYHOOKS_MODEL = "default"
+
+
+def _hayhooks_base(cls: type) -> type | None:
+    """The Hayhooks ``BasePipelineWrapper`` that ``cls`` subclasses, by module and name, or None."""
+    for base in cls.__mro__[1:]:
+        if (
+            base.__name__ == "BasePipelineWrapper"
+            and base.__module__.partition(".")[0] == "hayhooks"
+        ):
+            return base
+    return None
+
+
+def _hayhooks_run_methods(cls: type) -> tuple[str, ...]:
+    """The run methods a Hayhooks wrapper overrides; none for any other class."""
+    base = _hayhooks_base(cls)
+    if base is None:
+        return ()
+    return tuple(
+        name
+        for name in _HAYHOOKS_RUN_METHODS
+        if getattr(cls, name, None) is not getattr(base, name, None)
+    )
+
+
+def _is_zero_arg_callable(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for param in params:
+        if param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
+            continue
+        if param.default is inspect.Parameter.empty:
+            return False
+    return True
+
+
+def _run_hayhooks_setup(instance: Any) -> None:
+    """Call a Hayhooks wrapper's zero-arg ``setup()``, as Hayhooks does before any run method."""
+    base = _hayhooks_base(type(instance))
+    if base is None:
+        return
+    if getattr(type(instance), "setup", None) is getattr(base, "setup", None):
+        return
+    setup = getattr(instance, "setup", None)
+    if not callable(setup) or not _is_zero_arg_callable(setup):
+        return
+    result = setup()
+    if inspect.isawaitable(result):
+        if LOOP is not None and not LOOP.is_running():
+            LOOP.run_until_complete(result)
+        else:
+            asyncio.run(result)
+
+
+def _stream_piece(item: Any) -> str | None:
+    """The answer text one Hayhooks stream item adds, or None when it is not a piece.
+
+    Haystack's ``StreamingChunk`` has no ``type``. A dict or a message with a speaker is a whole
+    record, never a piece.
+    """
+    if isinstance(item, str):
+        return item
+    if isinstance(item, Mapping) or _role(item) is not None:
+        return None
+    if _field(item, "type") is not None:
+        return _stream_answer_text(item) or None
+    content = getattr(item, "content", None)
+    return content if isinstance(content, str) else None
+
+
+def _collect_stream_text(items: list[Any]) -> Any:
+    """A stream's pieces joined, or its last item when it has none, as for any other stream."""
+    pieces = [piece for item in items if (piece := _stream_piece(item)) is not None]
+    if pieces:
+        return "".join(pieces)
+    return items[-1] if items else ""
+
+
+def _read_hayhooks_result(result: Any) -> Any:
+    """A run method's result, a stream read to its end; a coroutine when it must be awaited."""
+    if inspect.isgenerator(result):
+        return _collect_stream_text(list(result))
+    if inspect.isasyncgen(result) or inspect.isawaitable(result):
+        return _await_hayhooks_result(result)
+    return result
+
+
+async def _await_hayhooks_result(result: Any) -> Any:
+    while inspect.isawaitable(result):
+        result = await result
+    if inspect.isasyncgen(result):
+        return _collect_stream_text([item async for item in result])
+    if inspect.isgenerator(result):
+        return _collect_stream_text(list(result))
+    return result
+
+
+def _call_hayhooks_method(method: Any, payload: dict[str, Any]) -> Any:
+    """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return _call_with_introspection(method, payload)
+    if "chat_completion" not in method.__name__ or "messages" not in params:
+        return _call_with_introspection(method, payload)
+    _, messages, _ = _utterance_and_messages(payload)
+    arguments: dict[str, Any] = {"model": _HAYHOOKS_MODEL, "messages": messages}
+    arguments["body"] = {**arguments, "stream": False}
+    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return method(
+        **{name: arguments[name] for name in arguments if takes_any or name in params}
+    )
+
+
+def _adapt_hayhooks_method(method: Any) -> Any:
+    """A bound Hayhooks run method as a one-payload callable; anything else unchanged."""
+    if (
+        getattr(method, "__name__", None) not in _HAYHOOKS_RUN_METHODS
+        or _hayhooks_base(type(getattr(method, "__self__", None))) is None
+    ):
+        return method
+
+    def _invoke_hayhooks_method(payload: dict[str, Any]) -> Any:
+        return _read_hayhooks_result(_call_hayhooks_method(method, payload))
+
+    return _invoke_hayhooks_method
+
+
 def _instantiate_class(cls: type, target: str) -> Any:
     try:
-        return cls()
+        instance = cls()
     except TypeError as exc:
         raise RuntimeError(
             f"callback entrypoint {target!r} requires constructor arguments for "
@@ -61,6 +201,8 @@ def _instantiate_class(cls: type, target: str) -> Any:
             "If the repository provides a CLI entrypoint, use interface.kind='command' "
             "with runtime.command instead of kind='callable'"
         ) from exc
+    _run_hayhooks_setup(instance)
+    return instance
 
 
 # --- begin text_of (kept identical in agent/content.py and the hosted adapters) ---
@@ -651,6 +793,7 @@ def _load_callback() -> Any:
                 instance = _instantiate_class(obj, target)
                 bound = None
                 for method_name in (
+                    *_hayhooks_run_methods(obj),
                     "run",
                     "arun",
                     "ainvoke",
@@ -685,7 +828,7 @@ def _load_callback() -> Any:
         ) from None
     if not callable(obj):
         raise RuntimeError(f"callback entrypoint is not callable: {target!r}")
-    return obj
+    return _adapt_hayhooks_method(obj)
 
 
 # Set by main(): the callback is loaded after the loop exists, and every coroutine runs

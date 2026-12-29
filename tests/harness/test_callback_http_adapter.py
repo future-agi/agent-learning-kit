@@ -12,9 +12,25 @@ from types import SimpleNamespace
 
 import pytest
 
-ADAPTER = (
-    Path(__file__).resolve().parents[2] / "src/fi/alk/harness/callback_http_adapter.py"
-)
+
+def _adapter_path() -> Path:
+    for entry in sys.path:
+        candidate = Path(entry or ".") / "fi/alk/harness/callback_http_adapter.py"
+        if candidate.is_file():
+            return candidate
+    try:
+        spec = importlib.util.find_spec("fi.alk.harness.callback_http_adapter")
+    except (ImportError, ModuleNotFoundError, ValueError):
+        spec = None
+    if spec is not None and spec.origin is not None:
+        return Path(spec.origin)
+    return (
+        Path(__file__).resolve().parents[2]
+        / "src/fi/alk/harness/callback_http_adapter.py"
+    )
+
+
+ADAPTER = _adapter_path()
 
 
 def _free_port() -> int:
@@ -1891,3 +1907,321 @@ def test_a_record_whose_text_is_read_keeps_its_other_fields(adapter_module):
         {"source": "kb", "content": "Hi", "tool_calls": [{"id": "c1"}]}
     )
     assert body == {"source": "kb", "content": "Hi", "tool_calls": [{"id": "c1"}]}
+
+
+# --- Hayhooks pipeline wrappers: setup(), the run methods and their streams. ---
+
+
+_STAND_IN_HAYHOOKS = """
+from abc import ABC, abstractmethod
+
+
+class BasePipelineWrapper(ABC):
+    @abstractmethod
+    def setup(self):
+        pass
+
+    def run_api(self):
+        raise NotImplementedError("run_api not implemented")
+
+    async def run_api_async(self):
+        raise NotImplementedError("run_api_async not implemented")
+
+    def run_chat_completion(self, model, messages, body):
+        raise NotImplementedError("run_chat_completion not implemented")
+
+    async def run_chat_completion_async(self, model, messages, body):
+        raise NotImplementedError("run_chat_completion_async not implemented")
+"""
+
+_HAYHOOKS_WRAPPERS = """
+from dataclasses import dataclass, field
+
+from hayhooks import BasePipelineWrapper
+
+
+@dataclass
+class StreamingChunk:
+    content: str
+    meta: dict = field(default_factory=dict)
+    index: int = None
+    tool_calls: list = None
+    tool_call_result: object = None
+    start: bool = False
+    finish_reason: str = None
+    reasoning: object = None
+
+
+@dataclass
+class StatusEvent:
+    type: str
+    data: dict
+
+
+@dataclass
+class WholeMessage:
+    role: str
+    content: str
+
+
+CHUNKS = [
+    StreamingChunk("The ", start=True),
+    StreamingChunk("answer "),
+    StreamingChunk("is 42"),
+    StreamingChunk("", finish_reason="stop"),
+]
+STREAMS = {
+    "chunks": CHUNKS,
+    "strings": ["The ", "answer ", "is 42"],
+    "repeated_piece": [StreamingChunk("4"), StreamingChunk("4")],
+    "chunks_and_events": [StatusEvent("status", {"description": "searching"}), *CHUNKS],
+    "chunks_then_a_message": [*CHUNKS, WholeMessage("assistant", "The answer is 42")],
+    "chunks_then_a_dict": [*CHUNKS, {"content": "The answer is 42"}],
+    "strings_then_a_dict": ["The ", "answer ", "is 42", {"content": "The answer is 42"}],
+    "dicts_ending_on_the_answer": [{"content": "The "}, {"content": "The answer is 42"}],
+    "one_message": [WholeMessage("assistant", "The answer is 42")],
+    "empty_chunks": [StreamingChunk(""), StreamingChunk("", finish_reason="stop")],
+    "empty_chunks_then_meta": [StreamingChunk(""), {"status": "done"}],
+    "empty_strings_then_meta": ["", {"status": "done"}],
+    "nothing": [],
+}
+
+
+class Wrapper(BasePipelineWrapper):
+    setups = 0
+
+    def setup(self):
+        self.setups += 1
+
+
+class ApiWrapper(Wrapper):
+    def run_api(self, query, image_path=None):
+        return f"api:setup={self.setups}:{query}"
+
+    async def run_chat_completion_async(self, model, messages, body):
+        yield "should-not-prefer-over-run-api"
+
+
+class AsyncApiWrapper(Wrapper):
+    async def run_api_async(self, query):
+        return f"async-api:setup={self.setups}:{query}"
+
+
+class ChatWrapper(Wrapper):
+    def run_chat_completion(self, model, messages, body):
+        assert body["model"] == model and body["messages"] == messages
+        return f"chat:setup={self.setups}:{messages[-1]['content']}"
+
+
+class HelperMethodWrapper(Wrapper):
+    def process(self, text):
+        return f"helper:{text}"
+
+    def run_api(self, query):
+        return f"api:setup={self.setups}:{query}"
+
+
+class HelperChatWrapper(Wrapper):
+    def run(self, text):
+        return f"helper:{text}"
+
+    def run_chat_completion(self, model, messages, body):
+        return f"chat:setup={self.setups}:{messages[-1]['content']}"
+
+
+class ModelWrapper(Wrapper):
+    def run_chat_completion(self, model, messages, body):
+        return model
+
+
+class NeedsArgSetup(BasePipelineWrapper):
+    def setup(self, config):
+        raise AssertionError("a setup that needs an argument must not be called")
+
+    def run_api(self, query):
+        return f"req-arg:{query}"
+
+
+class StreamWrapper(Wrapper):
+    def run_chat_completion(self, model, messages, body):
+        return (item for item in STREAMS[messages[-1]["content"]])
+
+
+class AsyncStreamWrapper(Wrapper):
+    async def run_chat_completion_async(self, model, messages, body):
+        async def stream():
+            for item in STREAMS[messages[-1]["content"]]:
+                yield item
+
+        return stream()
+
+
+class AsyncGeneratorWrapper(Wrapper):
+    async def run_chat_completion_async(self, model, messages, body):
+        for item in STREAMS[messages[-1]["content"]]:
+            yield item
+
+
+class ApiStreamWrapper(Wrapper):
+    def run_api(self, query):
+        yield from STREAMS[query]
+
+
+class PlainAgent:
+    def setup(self):
+        raise AssertionError("a plain class's setup must not be called")
+
+    def run_api(self, query):
+        return f"plain:{query}"
+
+    def run_chat_completion(self, messages, model=None, body=None):
+        yield from STREAMS[messages[-1]["content"]]
+
+
+class PlainRunAgent(PlainAgent):
+    def run(self, query):
+        return f"plain-run:{query}"
+"""
+
+
+def _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="weather in Paris"):
+    import asyncio
+
+    (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
+    (tmp_path / "hh_mod.py").write_text(_HAYHOOKS_WRAPPERS, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name in ("hayhooks", "hh_mod"):
+        monkeypatch.setitem(sys.modules, name, None)
+        del sys.modules[name]
+    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", f"hh_mod:{entrypoint}")
+    spec = importlib.util.spec_from_file_location("cb_hayhooks", ADAPTER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.CALLBACK = module._load_callback()
+    message = {"role": "user", "content": text}
+    payload = {"thread_id": "t1", "messages": [message], "new_message": message}
+
+    async def turn():
+        module.LOOP = asyncio.get_running_loop()
+        return await asyncio.to_thread(module._invoke, payload)
+
+    return asyncio.run(turn())["content"]
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "expected"),
+    [
+        ("ApiWrapper", "api:setup=1:weather in Paris"),
+        ("ApiWrapper.run_api", "api:setup=1:weather in Paris"),
+        ("AsyncApiWrapper", "async-api:setup=1:weather in Paris"),
+        ("AsyncApiWrapper.run_api_async", "async-api:setup=1:weather in Paris"),
+        ("ChatWrapper", "chat:setup=1:weather in Paris"),
+        ("ChatWrapper.run_chat_completion", "chat:setup=1:weather in Paris"),
+        ("HelperMethodWrapper", "api:setup=1:weather in Paris"),
+        ("HelperChatWrapper", "chat:setup=1:weather in Paris"),
+        ("NeedsArgSetup.run_api", "req-arg:weather in Paris"),
+    ],
+)
+def test_a_hayhooks_wrapper_is_set_up_once_and_runs_the_method_it_overrides(
+    tmp_path, monkeypatch, entrypoint, expected
+):
+    assert _hayhooks_turn(tmp_path, monkeypatch, entrypoint) == expected
+
+
+@pytest.mark.parametrize(
+    ("stream", "expected"),
+    [
+        ("chunks", "The answer is 42"),
+        ("strings", "The answer is 42"),
+        ("repeated_piece", "44"),
+        ("chunks_and_events", "The answer is 42"),
+        ("chunks_then_a_message", "The answer is 42"),
+        ("chunks_then_a_dict", "The answer is 42"),
+        ("strings_then_a_dict", "The answer is 42"),
+        ("dicts_ending_on_the_answer", "The answer is 42"),
+        ("one_message", "The answer is 42"),
+        ("empty_chunks", ""),
+        ("empty_chunks_then_meta", ""),
+        ("empty_strings_then_meta", ""),
+        ("nothing", ""),
+    ],
+)
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        "StreamWrapper",
+        "StreamWrapper.run_chat_completion",
+        "AsyncStreamWrapper",
+        "AsyncGeneratorWrapper.run_chat_completion_async",
+        "ApiStreamWrapper",
+    ],
+)
+def test_a_hayhooks_stream_is_read_as_one_reply(
+    tmp_path, monkeypatch, entrypoint, stream, expected
+):
+    assert _hayhooks_turn(tmp_path, monkeypatch, entrypoint, stream) == expected
+
+
+def test_a_hayhooks_model_label_does_not_come_from_a_provider_variable(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    label = _hayhooks_turn(tmp_path, monkeypatch, "ModelWrapper")
+    monkeypatch.setenv("OPENAI_MODEL", "provider-model")
+    assert label and _hayhooks_turn(tmp_path, monkeypatch, "ModelWrapper") == label
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "text", "expected"),
+    [
+        ("PlainAgent.run_api", "hi", "plain:hi"),
+        ("PlainRunAgent", "hi", "plain-run:hi"),
+        ("PlainAgent.run_chat_completion", "strings", "is 42"),
+        ("PlainAgent.run_chat_completion", "chunks_then_a_dict", "The answer is 42"),
+    ],
+)
+def test_a_plain_class_with_hayhooks_method_names_is_not_a_hayhooks_wrapper(
+    tmp_path, monkeypatch, entrypoint, text, expected
+):
+    assert _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text) == expected
+
+
+def test_a_plain_class_with_only_hayhooks_method_names_must_name_its_method(
+    tmp_path, monkeypatch
+):
+    with pytest.raises(RuntimeError):
+        _hayhooks_turn(tmp_path, monkeypatch, "PlainAgent")
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "text", "expected"),
+    [
+        ("ApiWrapper", "hello", "api:setup=1:hello"),
+        ("ApiWrapper.run_api", "hello", "api:setup=1:hello"),
+        ("StreamWrapper", "chunks", "The answer is 42"),
+        ("StreamWrapper.run_chat_completion", "chunks", "The answer is 42"),
+    ],
+)
+def test_a_served_hayhooks_wrapper_answers_over_http(
+    tmp_path, entrypoint, text, expected
+):
+    (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
+    (tmp_path / "hh_mod.py").write_text(_HAYHOOKS_WRAPPERS, encoding="utf-8")
+    served = _serve(tmp_path, f"hh_mod:{entrypoint}")
+    try:
+        body = json.dumps(
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": text}],
+                "new_message": {"role": "user", "content": text},
+            }
+        ).encode()
+        request = urllib.request.Request(
+            f"{next(served)}/invoke",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            assert json.loads(response.read())["content"] == expected
+    finally:
+        next(served, None)
