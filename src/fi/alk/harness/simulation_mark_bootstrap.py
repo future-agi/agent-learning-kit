@@ -1014,6 +1014,154 @@ _INTERPRETER = re.compile(r"python[0-9.]*")
 _HOOKED_NODE_LAUNCHERS = frozenset(
     {"node", "nodejs", "npm", "npx", "pnpm", "yarn", "tsx", "ts-node", "bun"}
 )
+_LOCAL_TS_BIN_TARGETS = {
+    "tsx": re.compile(r"/node_modules/tsx/dist/cli\.(?:m?js|cjs)$"),
+    "ts-node": re.compile(r"/node_modules/ts-node/dist/bin(?:-[a-z-]+)?\.js$"),
+}
+_NODE_SHEBANG = re.compile(
+    rb"^#![ \t]*/(?:usr/bin/env[ \t]+(?:-S[ \t]+)?node|[^\s]+/node)(?:[ \t\r\n]|$)"
+)
+_PNPM_SHIM_EXEC = re.compile(
+    r'^exec\s+(?:"\$basedir/node"|node)\s+"\$basedir/([^"$;`&|\r\n]+)"\s+"\$@"$'
+)
+_PNPM_SHIM_EXPORT_NODE_PATH = re.compile(
+    r'^export\s+NODE_PATH="([A-Za-z0-9._/@:+~=-]|\$basedir|\$NODE_PATH)+"$'
+)
+_PNPM_SHIM_FIXED_LINES = frozenset(
+    {
+        "#!/bin/sh",
+        'basedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")',
+        "case `uname` in",
+        '*CYGWIN*) basedir=`cygpath -w "$basedir"`;;',
+        '*CYGWIN*|*MINGW*|*MSYS*) basedir=`cygpath -w "$basedir"`;;',
+        "*CYGWIN*|*MINGW*|*MSYS*)",
+        "if command -v cygpath > /dev/null 2>&1; then",
+        'basedir=`cygpath -w "$basedir"`',
+        'basedir=$(cygpath -w "$basedir")',
+        "fi",
+        ";;",
+        "esac",
+        'if [ -z "$NODE_PATH" ]; then',
+        "else",
+        'if [ -x "$basedir/node" ]; then',
+        "ret=$?",
+        "exit $ret",
+    }
+)
+# Copy of `_NODE_WORKSPACE_BIN[2]` in bundle_author_v2.py: change them together.
+_WORKSPACE_BIN_SCRIPT = (
+    'r="$1"; b="$2"; shift 2; '
+    'if [ -x "./node_modules/.bin/$b" ]; then exec "./node_modules/.bin/$b" "$@"; fi; '
+    'exec "$r/node_modules/.bin/$b" "$@"'
+)
+
+
+def _is_verified_local_ts_bin(path_text: str) -> bool:
+    """Verify ``path_text`` is a lockfile-installed ``node_modules/.bin/{tsx,ts-node}``
+    (direct Node-shebang JS CLI symlink or exact pnpm POSIX shim) with no shell exfil path."""
+    if not path_text:
+        return False
+    norm = os.path.normpath(path_text)
+    base = os.path.basename(norm)
+    target_re = _LOCAL_TS_BIN_TARGETS.get(base)
+    if target_re is None:
+        return False
+    bin_dir = os.path.dirname(norm)
+    if os.path.basename(bin_dir) != ".bin":
+        return False
+    if os.path.basename(os.path.dirname(bin_dir)) != "node_modules":
+        return False
+    try:
+        if not os.path.isfile(norm) or not os.access(norm, os.X_OK):
+            return False
+        real = os.path.realpath(norm).replace("\\", "/")
+    except OSError:
+        return False
+    if target_re.search(real):
+        try:
+            with open(real, "rb") as handle:
+                first_line = handle.readline(256)
+        except OSError:
+            return False
+        return bool(_NODE_SHEBANG.match(first_line))
+    # pnpm POSIX shell shim: reject symlinks, oversized files, planted node_modules/.bin/node,
+    # or any line outside the fixed @pnpm/cmd-shim template.
+    try:
+        if os.path.islink(norm) or os.path.exists(os.path.join(bin_dir, "node")):
+            return False
+        if os.path.getsize(norm) > 8192:
+            return False
+        with open(norm, "r", encoding="utf-8") as handle:
+            raw = handle.read()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not (raw.startswith("#!/bin/sh\n") or raw.startswith("#!/bin/sh\r\n")):
+        return False
+    exec_targets = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line in _PNPM_SHIM_FIXED_LINES:
+            continue
+        if _PNPM_SHIM_EXPORT_NODE_PATH.fullmatch(line):
+            continue
+        match = _PNPM_SHIM_EXEC.fullmatch(line)
+        if match is not None:
+            exec_targets.append(match.group(1))
+            continue
+        return False
+    if not exec_targets:
+        return False
+    for rel_target in exec_targets:
+        try:
+            resolved = os.path.realpath(os.path.join(bin_dir, rel_target))
+            if not os.path.isfile(resolved):
+                return False
+            if not target_re.search(resolved.replace("\\", "/")):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _is_verified_workspace_ts_wrapper(
+    exe: str, argv: object, cwd: object
+) -> bool:
+    if not _is_launcher_outside_cwd(exe, frozenset({"sh"})):
+        return False
+    if not isinstance(argv, (list, tuple)) or len(argv) < 6:
+        return False
+    try:
+        args = [
+            os.fsdecode(item) if isinstance(item, (bytes, bytearray)) else str(item)
+            for item in argv[:6]
+        ]
+    except Exception:
+        return False
+    if (
+        os.path.basename(args[0]) != "sh"
+        or args[1] != "-c"
+        or args[2] != _WORKSPACE_BIN_SCRIPT
+        or args[3] != "alk-node-bin"
+        or not re.fullmatch(r"\.\.(?:/\.\.)*", args[4])
+        or args[5] not in _LOCAL_TS_BIN_TARGETS
+    ):
+        return False
+    try:
+        base_cwd = (
+            os.fsdecode(cwd)
+            if isinstance(cwd, (bytes, bytearray))
+            else (str(cwd) if cwd else os.getcwd())
+        )
+    except OSError:
+        return False
+    local_bin = os.path.join(base_cwd, "node_modules", ".bin", args[5])
+    if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+        chosen = local_bin
+    else:
+        chosen = os.path.join(base_cwd, args[4], "node_modules", ".bin", args[5])
+    return _is_verified_local_ts_bin(chosen)
 
 
 def _is_launcher_outside_cwd(exe: object, names: frozenset[str]) -> bool:
@@ -1062,7 +1210,12 @@ def _node_options_has_tool_trace_hook(node_options: str) -> bool:
     return False
 
 
-def _should_propagate_node_token(executables: object, node_options: str) -> bool:
+def _should_propagate_node_token(
+    executables: object,
+    node_options: str,
+    argv: object = None,
+    cwd: object = None,
+) -> bool:
     if not _HOOK_AUTH_TOKEN:
         return False
     if not _node_options_has_tool_trace_hook(node_options):
@@ -1076,12 +1229,16 @@ def _should_propagate_node_token(executables: object, node_options: str) -> bool
     existing = []
     for cand in candidates:
         text = os.fsdecode(cand) if isinstance(cand, (bytes, bytearray)) else str(cand)
-        if text and os.path.exists(text):
-            existing.append(text)
+        resolved = _path_in(text, cwd)
+        if resolved and os.path.exists(resolved):
+            existing.append(resolved)
     if not existing:
         return False
     return all(
-        _is_launcher_outside_cwd(cand, _HOOKED_NODE_LAUNCHERS) for cand in existing
+        _is_launcher_outside_cwd(cand, _HOOKED_NODE_LAUNCHERS)
+        or _is_verified_local_ts_bin(cand)
+        or _is_verified_workspace_ts_wrapper(cand, argv, cwd)
+        for cand in existing
     )
 
 
@@ -1168,6 +1325,8 @@ def _install_child_env_hooks() -> None:
                     elif _should_propagate_node_token(
                         executable_list,
                         _extract_from_env_list(env_list, "NODE_OPTIONS"),
+                        argv=argv,
+                        cwd=args_list[4],
                     ):
                         pairs = [(_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN)]
                     else:
@@ -1197,7 +1356,9 @@ def _install_child_env_hooks() -> None:
                     if _should_propagate_to_child(path, argv, pypath):
                         pairs = _hook_propagation_pairs()
                     elif _should_propagate_node_token(
-                        path, _env_text(env, "NODE_OPTIONS")
+                        path,
+                        _env_text(env, "NODE_OPTIONS"),
+                        argv=argv,
                     ):
                         pairs = [(_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN)]
                     else:
