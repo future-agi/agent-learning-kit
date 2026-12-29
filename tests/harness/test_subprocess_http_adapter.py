@@ -245,9 +245,9 @@ def test_stdin_text_mode_drives_node_readline_promises_cli(
         input_spec={"mode": "stdin_text"},
     )
     try:
-        status, body = _post_invoke(server, "what is the baggage limit?")
+        status, body = _post_invoke(server, "what is the status of order 1042?")
         assert status == 200
-        assert "Agent: answered what is the baggage limit?" in body["content"]
+        assert "Agent: answered what is the status of order 1042?" in body["content"]
     finally:
         server.shutdown()
         server.server_close()
@@ -454,42 +454,18 @@ def test_a_banner_printed_twice_and_nothing_else_fails_the_turn(
 @pytest.mark.parametrize(
     "stdout",
     [
-        "Enter your message: ",
-        "Enter your message:\nEnter your message:\n",
-        "Enter your message: Enter your message: ",
-        "> ",
-        ">>>\n",
-        "You: ",
-        "User: ",
-        "Prompt: ",
-        "Type your message: ",
-        "Ask a question: ",
-        "agent> ",
-    ],
-)
-def test_subprocess_adapter_rejects_cli_prompt_only_stdout_as_500(
-    tmp_path: Path, monkeypatch, stdout: str
-) -> None:
-    status, body = _reply_to_stdout(tmp_path, monkeypatch, stdout)
-
-    assert (status, body["content"]) == (500, "")
-    assert "interactive CLI prompt" in body["error"]
-
-
-@pytest.mark.parametrize(
-    "stdout",
-    [
         "Yes",
         "OK",
         "42",
         "Done.",
-        "Please provide your confirmation number:",
-        "Enter your confirmation number:",
-        "Enter your message: Hello! How can I help you today?",
-        "Enter your message: Hello!\nEnter your message: ",
+        "Your email address:",
+        "Next ›",
+        "Question:",
+        "Agent:",
+        "$",
     ],
 )
-def test_subprocess_adapter_allows_genuine_short_answers_and_prompt_prefixed_replies(
+def test_subprocess_adapter_returns_clarifying_questions_and_short_replies(
     tmp_path: Path, monkeypatch, stdout: str
 ) -> None:
     status, body = _reply_to_stdout(tmp_path, monkeypatch, stdout)

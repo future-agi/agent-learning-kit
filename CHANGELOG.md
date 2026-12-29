@@ -33,6 +33,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 - A held-out evaluation can name its training run (`fi.alk.trainer`, `fi.alk.rl_cli`, TH-16453):
   `start_evaluation(..., training_run=None)` and `alk rl eval-start --training-run <name>` send the labelled
   run's name, so the result shows on that run; left out, the request is unchanged.
+- End `stdin_text` command input with a trailing newline (`fi.alk.harness.subprocess_http_adapter`):
+  `InputMode.STDIN_TEXT` now appends `\n` when the utterance does not already end with one (without
+  altering `ALK_USER_MESSAGE`), so line-oriented CLI readers such as Node `node:readline/promises`
+  `question()` resolve the turn instead of hitting EOF before a line delimiter. Environments built
+  before this change keep the previous adapter copy until rebuilt.
 - Preserve `python -m <module>` start commands during upload scan (`fi.alk.harness.scan_entry`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
   `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`

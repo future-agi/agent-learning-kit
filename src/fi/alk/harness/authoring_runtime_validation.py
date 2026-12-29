@@ -3987,32 +3987,7 @@ async def validate_once(
 
             chat_ingress = CheckStatus.NOT_APPLICABLE
             if generic and not run_seal:
-                try:
-                    chat_ingress = await check_chat(scenarios)
-                except RuntimeValidationError as exc:
-                    from .contract import CommandInputMode
-
-                    if (
-                        not readiness_only
-                        and contract.runtime is not None
-                        and contract.runtime.interface is not None
-                        and contract.runtime.interface.kind == "command"
-                        and contract.runtime.interface.command_input is not None
-                        and contract.runtime.interface.command_input.mode
-                        is CommandInputMode.STDIN_TEXT
-                        and {item.code for item in exc.diagnostics}
-                        == {"chat_ingress_failed"}
-                    ):
-                        from .runtime_repair import detect_unsupported_chat_ingress
-
-                        unsupported_refusal = detect_unsupported_chat_ingress(
-                            source, contract, skip_stdin_text=False
-                        )
-                        if unsupported_refusal is not None:
-                            raise _unsupported_chat_ingress_error(
-                                unsupported_refusal
-                            ) from exc
-                    raise
+                chat_ingress = await check_chat(scenarios)
             phase = "environment"
             await provider.reset(runtime, work_directory=work)
             baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))

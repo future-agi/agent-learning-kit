@@ -207,84 +207,6 @@ _REPL_SKIPPED_DIRS = frozenset(
     }
 )
 _EOF_EXCEPTION_NAMES = frozenset({"EOFError", "Exception", "BaseException"})
-_JS_TS_SUFFIXES = frozenset(
-    {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"}
-)
-_JS_HTTP_SERVER_PACKAGES = frozenset(
-    {
-        "express",
-        "fastify",
-        "koa",
-        "hono",
-        "@hono/node-server",
-        "http",
-        "node:http",
-        "https",
-        "node:https",
-        "http2",
-        "node:http2",
-        "next",
-        "@nestjs/core",
-        "h3",
-        "restify",
-        "polka",
-        "micro",
-        "@modelcontextprotocol/sdk",
-        "@mastra/core",
-    }
-)
-_JS_NONINTERACTIVE_CLI_PACKAGES = frozenset(
-    {
-        "commander",
-        "yargs",
-        "minimist",
-        "cac",
-        "citty",
-        "meow",
-        "oclif",
-        "@oclif/core",
-        "arg",
-        "clipanion",
-        "sade",
-        "mri",
-        "yargs-parser",
-        "getopts",
-    }
-)
-_JS_TTY_PROMPT_PACKAGES = frozenset(
-    {
-        "inquirer",
-        "@inquirer/prompts",
-        "prompts",
-        "@clack/prompts",
-        "enquirer",
-        "readline-sync",
-        "prompt-sync",
-    }
-)
-_JS_READLINE_PACKAGES = frozenset(
-    {"readline", "node:readline", "readline/promises", "node:readline/promises"}
-)
-_JS_EOF_ERROR_CODES = frozenset({"ERR_USE_AFTER_CLOSE", "AbortError", "ABORT_ERR"})
-_JS_VALUE_FLAGS = frozenset(
-    {
-        "-r",
-        "--require",
-        "--import",
-        "--loader",
-        "--experimental-loader",
-        "--env-file",
-        "--env-file-if-exists",
-        "--conditions",
-        "-C",
-        "--tsconfig",
-        "--project",
-        "-P",
-    }
-)
-_JS_EVAL_FLAGS = frozenset({"-e", "--eval", "-p", "--print", "-c", "--check"})
-_JS_SHELL_META_RE = re.compile(r"&&|\|\||[;|`]|\$\(")
-_JS_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
 class RuntimeRepairMode(str, Enum):
@@ -4695,21 +4617,20 @@ def apply_runtime_plan_patch(
     return write_contract(repaired, contract_path.parent)
 
 
-def _python_import_roots(
-    root: Path, runtime: Runtime | None
-) -> tuple[list[Path], dict[str, object]]:
+def _resolve_python_command_entrypoint(root: Path, runtime: Runtime) -> Path | None:
     if sys.version_info >= (3, 11):
         import tomllib
     else:
         from ._toml import tomllib
 
-    workdir = (
-        (root / runtime.workdir).resolve()
-        if runtime is not None and runtime.workdir
-        else root
-    )
+    workdir = (root / runtime.workdir).resolve() if runtime.workdir else root
     if not workdir.is_relative_to(root) or not workdir.is_dir():
-        return [], {}
+        return None
+    command = _strip_runner_prefix(list(runtime.command))
+    if not command:
+        return None
+    launcher = Path(command[0]).name
+
     import_roots = [workdir]
     pyproject = workdir / "pyproject.toml"
     project: dict[str, object] = {}
@@ -4729,20 +4650,6 @@ def _python_import_roots(
     src_dir = (workdir / "src").resolve()
     if src_dir.is_relative_to(root) and src_dir.is_dir() and src_dir not in import_roots:
         import_roots.append(src_dir)
-    return import_roots, project
-
-
-def _resolve_python_command_entrypoint(root: Path, runtime: Runtime) -> Path | None:
-    workdir = (root / runtime.workdir).resolve() if runtime.workdir else root
-    if not workdir.is_relative_to(root) or not workdir.is_dir():
-        return None
-    command = _strip_runner_prefix(list(runtime.command))
-    if not command:
-        return None
-    launcher = Path(command[0]).name
-    import_roots, project = _python_import_roots(root, runtime)
-    if not import_roots:
-        return None
 
     def resolve_module(dotted_name: str) -> Path | None:
         module_name = dotted_name.partition(":")[0]
@@ -4786,242 +4693,13 @@ def _resolve_python_command_entrypoint(root: Path, runtime: Runtime) -> Path | N
     return None
 
 
-def _resolve_js_script_candidate(
-    root: Path, workdir: Path, token: str
-) -> Path | None:
-    if not token or token.startswith("-"):
-        return None
-    direct = (workdir / token).resolve()
-    if (
-        direct.is_relative_to(root)
-        and direct.is_file()
-        and direct.suffix.casefold() in _JS_TS_SUFFIXES
-    ):
-        return direct
-    if direct.suffix:
-        return None
-    for ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"):
-        for candidate in (workdir / f"{token}{ext}", workdir / token / f"index{ext}"):
-            resolved = candidate.resolve()
-            if resolved.is_relative_to(root) and resolved.is_file():
-                return resolved
-    return None
-
-
-def _resolve_js_argv_entrypoint(
-    root: Path, workdir: Path, command: list[str], *, depth: int = 0
-) -> Path | None:
-    if depth > 2 or not command:
-        return None
-    launcher = Path(command[0]).name.casefold()
-
-    if launcher == "npx":
-        idx = 1
-        while idx < len(command) and command[idx].startswith("-"):
-            idx += 1
-        return _resolve_js_argv_entrypoint(root, workdir, command[idx:], depth=depth + 1)
-
-    if launcher in {"npm", "pnpm", "yarn", "bun"}:
-        if len(command) >= 2 and command[1] in {"exec", "dlx", "x"}:
-            idx = 2
-            while idx < len(command) and command[idx].startswith("-"):
-                if command[idx] == "--":
-                    idx += 1
-                    break
-                idx += 1
-            return _resolve_js_argv_entrypoint(
-                root, workdir, command[idx:], depth=depth + 1
-            )
-        script_name: str | None = None
-        if len(command) >= 2 and command[1] == "start":
-            script_name = "start"
-        elif len(command) >= 3 and command[1] == "run":
-            if launcher == "bun":
-                direct = _resolve_js_script_candidate(root, workdir, command[2])
-                if direct is not None:
-                    return direct
-            script_name = command[2]
-        elif launcher == "bun" and len(command) >= 2 and not command[1].startswith("-"):
-            direct = _resolve_js_script_candidate(root, workdir, command[1])
-            if direct is not None:
-                return direct
-            script_name = command[1]
-        if script_name:
-            package_json = (workdir / "package.json").resolve()
-            if (
-                package_json.is_relative_to(root)
-                and package_json.is_file()
-                and package_json.stat().st_size <= 1_000_000
-            ):
-                try:
-                    data = json.loads(package_json.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    data = {}
-                scripts = data.get("scripts") if isinstance(data, dict) else None
-                raw_script = scripts.get(script_name) if isinstance(scripts, dict) else None
-                if isinstance(raw_script, str) and not _JS_SHELL_META_RE.search(raw_script):
-                    try:
-                        tokens = shlex.split(raw_script)
-                    except ValueError:
-                        tokens = []
-                    while tokens and _JS_ENV_ASSIGN_RE.match(tokens[0]):
-                        tokens = tokens[1:]
-                    return _resolve_js_argv_entrypoint(
-                        root, workdir, tokens, depth=depth + 1
-                    )
-        return None
-
-    start_idx = 1
-    if launcher == "deno":
-        if len(command) < 3 or command[1] != "run":
-            return None
-        start_idx = 2
-    elif launcher not in {"node", "nodejs", "tsx", "ts-node", "ts-node-esm", "bunx"}:
-        return None
-    if launcher == "bunx":
-        return _resolve_js_argv_entrypoint(root, workdir, command[1:], depth=depth + 1)
-
-    idx = start_idx
-    while idx < len(command):
-        token = command[idx]
-        if token in _JS_EVAL_FLAGS:
-            return None
-        if token == "--":
-            idx += 1
-            if idx < len(command):
-                return _resolve_js_script_candidate(root, workdir, command[idx])
-            return None
-        if token in _JS_VALUE_FLAGS:
-            idx += 2
-            continue
-        if token.startswith("-"):
-            idx += 1
-            continue
-        return _resolve_js_script_candidate(root, workdir, token)
-    return None
-
-
-def _resolve_js_command_entrypoint(root: Path, runtime: Runtime) -> Path | None:
-    workdir = (root / runtime.workdir).resolve() if runtime.workdir else root
-    if not workdir.is_relative_to(root) or not workdir.is_dir():
-        return None
-    return _resolve_js_argv_entrypoint(root, workdir, list(runtime.command))
-
-
-def _ast_dotted_name(expr: ast.AST) -> str | None:
-    if isinstance(expr, ast.Name):
-        return expr.id
-    if isinstance(expr, ast.Attribute):
-        parent = _ast_dotted_name(expr.value)
-        if parent:
-            return f"{parent}.{expr.attr}"
-    return None
-
-
-def _resolve_local_python_module(
-    module_name: str,
-    *,
-    level: int,
-    current_file: Path,
-    scope_root: Path,
-    repo_root: Path,
-    import_roots: Sequence[Path],
-) -> Path | None:
-    if module_name and not re.fullmatch(
-        r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module_name
-    ):
-        return None
-    parts = module_name.split(".") if module_name else []
-
-    def valid_module_file(candidate: Path) -> Path | None:
-        resolved = candidate.resolve()
-        if (
-            not resolved.is_relative_to(scope_root)
-            or not resolved.is_relative_to(repo_root)
-            or not resolved.is_file()
-        ):
-            return None
-        if secret_text(resolved.relative_to(repo_root).as_posix()):
-            return None
-        try:
-            if resolved.stat().st_size > 1_000_000:
-                return None
-        except OSError:
-            return None
-        return resolved
-
-    if level > 0:
-        base = current_file.parent
-        for _ in range(level - 1):
-            base = base.parent
-        base = base.resolve()
-        if not base.is_relative_to(scope_root):
-            return None
-        rel_candidates = (
-            (Path(*parts).with_suffix(".py"), Path(*parts) / "__init__.py")
-            if parts
-            else (Path("__init__.py"),)
-        )
-        for rel in rel_candidates:
-            if found := valid_module_file(base / rel):
-                return found
-        return None
-
-    if not parts:
-        return None
-    rel_candidates = (
-        Path(*parts).with_suffix(".py"),
-        Path(*parts) / "__init__.py",
-    )
-    for base in dict.fromkeys((*import_roots, current_file.parent, scope_root, repo_root)):
-        for rel in rel_candidates:
-            if found := valid_module_file(base / rel):
-                return found
-    return None
-
-
-def _propagate_call_graph(
-    seed: set[str], call_graph: dict[str, set[str]]
-) -> set[str]:
-    propagated = set(seed)
-    changed = True
-    while changed:
-        changed = False
-        for name, callees in call_graph.items():
-            if name not in propagated and callees & propagated:
-                propagated.add(name)
-                changed = True
-    return propagated
-
-
-def _analyze_python_prompt_module(
-    path: Path,
-    *,
-    scope_root: Path | None = None,
-    repo_root: Path | None = None,
-    import_roots: Sequence[Path] = (),
-    helper_mode: bool = False,
-    depth: int = 0,
-    visited: frozenset[Path] = frozenset(),
-) -> tuple[bool, set[str], set[str]]:
-    """Analyze a Python file for interactive REPL loops and/or exported prompt helpers."""
-    resolved_path = path.resolve()
-    if depth > 3 or len(visited) >= 16 or resolved_path in visited:
-        return False, set(), set()
+def _is_interactive_repl_module(path: Path) -> bool:
     try:
-        if resolved_path.stat().st_size > 1_000_000:
-            return False, set(), set()
-        tree = ast.parse(resolved_path.read_text(encoding="utf-8", errors="replace"))
+        if path.stat().st_size > 1_000_000:
+            return False
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, SyntaxError):
-        return False, set(), set()
-
-    effective_scope = (
-        scope_root.resolve() if scope_root is not None else resolved_path.parent
-    )
-    effective_repo = (
-        repo_root.resolve() if repo_root is not None else effective_scope
-    )
-    next_visited = visited | {resolved_path}
+        return False
 
     sys_names: set[str] = {"sys"}
     sys_exit_funcs: set[str] = set()
@@ -5033,29 +4711,14 @@ def _analyze_python_prompt_module(
     prompt_toolkit_funcs: set[str] = set()
     prompt_toolkit_session_classes: set[str] = set()
     prompt_session_instances: set[str] = set()
-    imported_stdin_input_names: set[str] = set()
-    imported_non_stdin_prompt_names: set[str] = set()
-    imported_module_helpers: dict[str, tuple[set[str], set[str]]] = {}
-
-    def resolve_helper_exports(target: Path) -> tuple[set[str], set[str]]:
-        _, stdin_fns, non_stdin_fns = _analyze_python_prompt_module(
-            target,
-            scope_root=effective_scope,
-            repo_root=effective_repo,
-            import_roots=import_roots,
-            helper_mode=True,
-            depth=depth + 1,
-            visited=next_visited,
-        )
-        return stdin_fns, non_stdin_fns
 
     nodes = list(ast.walk(tree))
     for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top_level = alias.name.split(".", 1)[0]
-                if not helper_mode and top_level in _NONINTERACTIVE_CLI_IMPORTS:
-                    return False, set(), set()
+                if top_level in _NONINTERACTIVE_CLI_IMPORTS:
+                    return False
                 if alias.name == "sys":
                     sys_names.add(alias.asname or "sys")
                 elif alias.name == "builtins":
@@ -5066,32 +4729,17 @@ def _analyze_python_prompt_module(
                     prompt_toolkit_modules.add(alias.asname or "prompt_toolkit")
                 elif top_level == "prompt_toolkit" and alias.asname:
                     prompt_toolkit_modules.add(alias.asname)
-                elif depth < 3:
-                    target = _resolve_local_python_module(
-                        alias.name,
-                        level=0,
-                        current_file=resolved_path,
-                        scope_root=effective_scope,
-                        repo_root=effective_repo,
-                        import_roots=import_roots,
-                    )
-                    if target is not None and target not in next_visited:
-                        helpers = resolve_helper_exports(target)
-                        if helpers[0] or helpers[1]:
-                            imported_module_helpers[alias.asname or alias.name] = helpers
         elif isinstance(node, ast.ImportFrom):
             module_name = node.module or ""
             top_level = module_name.split(".", 1)[0]
             if module_name == "sys":
-                if not helper_mode and any(
-                    alias.name in {"stdin", "argv"} for alias in node.names
-                ):
-                    return False, set(), set()
+                if any(alias.name in {"stdin", "argv"} for alias in node.names):
+                    return False
                 for alias in node.names:
                     if alias.name == "exit":
                         sys_exit_funcs.add(alias.asname or "exit")
-            if not helper_mode and top_level in _NONINTERACTIVE_CLI_IMPORTS:
-                return False, set(), set()
+            if top_level in _NONINTERACTIVE_CLI_IMPORTS:
+                return False
             if module_name == "getpass":
                 for alias in node.names:
                     if alias.name == "getpass":
@@ -5108,47 +4756,6 @@ def _analyze_python_prompt_module(
                         prompt_toolkit_session_classes.add(
                             alias.asname or "PromptSession"
                         )
-            elif depth < 3:
-                target = _resolve_local_python_module(
-                    module_name,
-                    level=node.level,
-                    current_file=resolved_path,
-                    scope_root=effective_scope,
-                    repo_root=effective_repo,
-                    import_roots=import_roots,
-                )
-                if target is not None and target not in next_visited:
-                    stdin_fns, non_stdin_fns = resolve_helper_exports(target)
-                    for alias in node.names:
-                        if alias.name == "*":
-                            imported_stdin_input_names.update(stdin_fns)
-                            imported_non_stdin_prompt_names.update(non_stdin_fns)
-                        else:
-                            local_name = alias.asname or alias.name
-                            if alias.name in stdin_fns:
-                                imported_stdin_input_names.add(local_name)
-                            if alias.name in non_stdin_fns:
-                                imported_non_stdin_prompt_names.add(local_name)
-                for alias in node.names:
-                    if alias.name == "*":
-                        continue
-                    sub_module = (
-                        f"{module_name}.{alias.name}" if module_name else alias.name
-                    )
-                    sub_target = _resolve_local_python_module(
-                        sub_module,
-                        level=node.level,
-                        current_file=resolved_path,
-                        scope_root=effective_scope,
-                        repo_root=effective_repo,
-                        import_roots=import_roots,
-                    )
-                    if sub_target is not None and sub_target not in next_visited:
-                        sub_helpers = resolve_helper_exports(sub_target)
-                        if sub_helpers[0] or sub_helpers[1]:
-                            imported_module_helpers[
-                                alias.asname or alias.name
-                            ] = sub_helpers
 
     def is_prompt_session_constructor(call: ast.Call) -> bool:
         callee = call.func
@@ -5162,20 +4769,19 @@ def _analyze_python_prompt_module(
         return False
 
     for node in nodes:
-        if not helper_mode:
-            if (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and node.value in _ALK_ENV_INPUT_VARS
-            ):
-                return False, set(), set()
-            if (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Name)
-                and node.value.id in sys_names
-                and node.attr in {"stdin", "argv"}
-            ):
-                return False, set(), set()
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value in _ALK_ENV_INPUT_VARS
+        ):
+            return False
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in sys_names
+            and node.attr in {"stdin", "argv"}
+        ):
+            return False
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
             if is_prompt_session_constructor(node.value):
                 for target in node.targets:
@@ -5192,28 +4798,18 @@ def _analyze_python_prompt_module(
     def is_stdin_input_call(call: ast.Call) -> bool:
         callee = call.func
         if isinstance(callee, ast.Name):
-            return callee.id == "input" or callee.id in imported_stdin_input_names
-        if isinstance(callee, ast.Attribute):
-            if isinstance(callee.value, ast.Name) and (
-                callee.value.id in builtins_modules and callee.attr == "input"
-            ):
-                return True
-            owner = _ast_dotted_name(callee.value)
-            if owner and owner in imported_module_helpers:
-                return callee.attr in imported_module_helpers[owner][0]
+            return callee.id == "input"
+        if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+            return callee.value.id in builtins_modules and callee.attr == "input"
         return False
 
     def is_non_stdin_prompt_call(call: ast.Call) -> bool:
         callee = call.func
         if isinstance(callee, ast.Name):
-            return (
-                callee.id in getpass_funcs
-                or callee.id in prompt_toolkit_funcs
-                or callee.id in imported_non_stdin_prompt_names
-            )
+            return callee.id in getpass_funcs or callee.id in prompt_toolkit_funcs
         if isinstance(callee, ast.Attribute):
             if isinstance(callee.value, ast.Name):
-                if (
+                return (
                     (callee.value.id in getpass_modules and callee.attr == "getpass")
                     or (callee.value.id in rich_prompt_names and callee.attr == "ask")
                     or (
@@ -5224,13 +4820,9 @@ def _analyze_python_prompt_module(
                         callee.value.id in prompt_session_instances
                         and callee.attr == "prompt"
                     )
-                ):
-                    return True
+                )
             if isinstance(callee.value, ast.Call) and callee.attr == "prompt":
                 return is_prompt_session_constructor(callee.value)
-            owner = _ast_dotted_name(callee.value)
-            if owner and owner in imported_module_helpers:
-                return callee.attr in imported_module_helpers[owner][1]
         return False
 
     def matches_eof_exception(expr: ast.expr | None) -> bool:
@@ -5288,24 +4880,6 @@ def _analyze_python_prompt_module(
             return is_system_exit_cls and is_clean_exit_arg(expr)
         return False
 
-    def statements_have_no_error_exit(statements: list[ast.stmt]) -> bool:
-        for statement in statements:
-            if isinstance(statement, ast.Raise):
-                return is_clean_system_exit(statement.exc)
-            if isinstance(statement, ast.Expr) and isinstance(
-                statement.value, ast.Call
-            ):
-                if is_sys_exit_call(statement.value):
-                    return is_clean_exit_arg(statement.value)
-            if isinstance(statement, ast.Return):
-                return True
-            if isinstance(statement, ast.If):
-                if not statements_have_no_error_exit(statement.body):
-                    return False
-                if not statements_have_no_error_exit(statement.orelse):
-                    return False
-        return True
-
     def statements_exit_cleanly(
         statements: list[ast.stmt], *, allow_break: bool, allow_return: bool
     ) -> bool:
@@ -5344,6 +4918,24 @@ def _analyze_python_prompt_module(
                     return False
         return False
 
+    def statements_have_no_error_exit(statements: list[ast.stmt]) -> bool:
+        for statement in statements:
+            if isinstance(statement, ast.Raise):
+                return is_clean_system_exit(statement.exc)
+            if isinstance(statement, ast.Expr) and isinstance(
+                statement.value, ast.Call
+            ):
+                if is_sys_exit_call(statement.value):
+                    return is_clean_exit_arg(statement.value)
+            if isinstance(statement, ast.Return):
+                return True
+            if isinstance(statement, ast.If):
+                if not statements_have_no_error_exit(statement.body):
+                    return False
+                if not statements_have_no_error_exit(statement.orelse):
+                    return False
+        return True
+
     def eof_handler_for_try(try_node: ast.AST) -> ast.ExceptHandler | None:
         for handler in try_node.handlers:
             if matches_eof_exception(handler.type):
@@ -5355,7 +4947,6 @@ def _analyze_python_prompt_module(
         *,
         in_function: bool,
         allow_loop_exit: bool,
-        allow_helper_catch: bool = False,
     ) -> bool:
         for index in range(len(ancestors) - 1, -1, -1):
             kind, ancestor = ancestors[index]
@@ -5364,8 +4955,6 @@ def _analyze_python_prompt_module(
             handler = eof_handler_for_try(ancestor)
             if handler is None:
                 continue
-            if allow_helper_catch:
-                return statements_have_no_error_exit(handler.body)
             if not allow_loop_exit:
                 return statements_exit_cleanly(
                     handler.body, allow_break=False, allow_return=False
@@ -5450,7 +5039,6 @@ def _analyze_python_prompt_module(
                         ancestors,
                         in_function=True,
                         allow_loop_exit=any(kind == "loop" for kind, _ in ancestors),
-                        allow_helper_catch=helper_mode,
                     )
                     if is_non_stdin_prompt_call(call):
                         direct_non_stdin_prompt_functions.add(node.name)
@@ -5466,19 +5054,29 @@ def _analyze_python_prompt_module(
                 unprotected_stdin_callees.setdefault(node.name, set()).update(
                     stdin_callees
                 )
-            if not helper_mode:
-                collect_functions(list(ast.iter_child_nodes(node)))
+            collect_functions(list(ast.iter_child_nodes(node)))
 
     collect_functions(list(tree.body))
 
-    non_stdin_prompt_functions = _propagate_call_graph(
+    def propagate_prompt_functions(
+        seed: set[str], call_graph: dict[str, set[str]]
+    ) -> set[str]:
+        propagated = set(seed)
+        changed = True
+        while changed:
+            changed = False
+            for function_name, callees in call_graph.items():
+                if function_name not in propagated and callees & propagated:
+                    propagated.add(function_name)
+                    changed = True
+        return propagated
+
+    non_stdin_prompt_functions = propagate_prompt_functions(
         direct_non_stdin_prompt_functions, function_callees
     )
-    stdin_input_functions = _propagate_call_graph(
+    stdin_input_functions = propagate_prompt_functions(
         direct_stdin_input_functions, unprotected_stdin_callees
     )
-    if helper_mode:
-        return False, stdin_input_functions, non_stdin_prompt_functions
 
     scopes: list[tuple[list[ast.stmt], bool]] = [(tree.body, False)]
     for node in nodes:
@@ -5515,586 +5113,8 @@ def _analyze_python_prompt_module(
 
         walk_scope(scope_statements, check_loop_call)
         if found_unbreakable_prompt:
-            return True, stdin_input_functions, non_stdin_prompt_functions
-
-    return False, stdin_input_functions, non_stdin_prompt_functions
-
-
-def _js_pkg_matches(spec: str, package_set: frozenset[str]) -> bool:
-    from .js_scan import _npm_package_root
-
-    if spec in package_set:
-        return True
-    if spec.startswith("node:") and spec[5:] in package_set:
-        return True
-    return _npm_package_root(spec) in package_set
-
-
-def _is_js_interactive_repl_module(path: Path) -> bool:
-    from .js_scan import _collect_imports, _match_brackets, _tokenize_js
-
-    try:
-        if path.stat().st_size > 1_000_000:
-            return False
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-
-    tokens = _tokenize_js(text)
-    if not tokens:
-        return False
-    matches = _match_brackets(tokens)
-    named_aliases, namespace_aliases, default_aliases, package_imports, _ = (
-        _collect_imports(tokens, matches)
-    )
-    n = len(tokens)
-
-    for spec, _line in package_imports:
-        if _js_pkg_matches(spec, _JS_NONINTERACTIVE_CLI_PACKAGES) or _js_pkg_matches(
-            spec, _JS_HTTP_SERVER_PACKAGES
-        ):
-            return False
-    for _local, (spec, orig) in named_aliases.items():
-        if orig == "parseArgs" and spec in {"util", "node:util"}:
-            return False
-
-    for i, (kind, val, _line) in enumerate(tokens):
-        if kind == "STR" and val in _ALK_ENV_INPUT_VARS:
-            return False
-        if kind == "ID" and val == "process" and i + 2 < n:
-            if tokens[i + 1][:2] == ("OP", ".") and tokens[i + 2][:2] == ("ID", "argv"):
-                return False
-        if kind == "ID" and val == "Deno" and i + 2 < n:
-            if tokens[i + 1][:2] == ("OP", ".") and tokens[i + 2][0] == "ID" and tokens[i + 2][1] in {"args", "serve"}:
-                return False
-        if kind == "ID" and val == "Bun" and i + 2 < n:
-            if tokens[i + 1][:2] == ("OP", ".") and tokens[i + 2][:2] == ("ID", "serve"):
-                return False
-        if kind == "ID" and val == "readFileSync" and i + 2 < n:
-            if tokens[i + 1][:2] == ("OP", "(") and tokens[i + 2][:2] == ("NUM", "0"):
-                return False
-
-    readline_modules: set[str] = set()
-    create_interface_names: set[str] = set()
-    tty_prompt_modules: set[str] = set()
-    tty_prompt_funcs: set[str] = set()
-    prompt_sync_factories: set[str] = set()
-
-    for local, spec in (*default_aliases.items(), *namespace_aliases.items()):
-        if _js_pkg_matches(spec, _JS_READLINE_PACKAGES):
-            readline_modules.add(local)
-        if _js_pkg_matches(spec, _JS_TTY_PROMPT_PACKAGES):
-            tty_prompt_modules.add(local)
-            if spec in {"prompts", "prompt-sync"}:
-                tty_prompt_funcs.add(local)
-            if spec == "prompt-sync":
-                prompt_sync_factories.add(local)
-    for local, (spec, orig) in named_aliases.items():
-        if _js_pkg_matches(spec, _JS_READLINE_PACKAGES) and orig == "createInterface":
-            create_interface_names.add(local)
-        if _js_pkg_matches(spec, _JS_TTY_PROMPT_PACKAGES):
-            tty_prompt_funcs.add(local)
-
-    if not (
-        readline_modules
-        or create_interface_names
-        or tty_prompt_modules
-        or tty_prompt_funcs
-    ):
-        return False
-
-    readline_instances: set[str] = set()
-    for i in range(n - 2):
-        kind, val, _line = tokens[i]
-        if kind != "ID" or tokens[i + 1][:2] != ("OP", "="):
-            continue
-        rhs = i + 2
-        if rhs < n and tokens[rhs][:2] == ("ID", "await"):
-            rhs += 1
-        if rhs >= n or tokens[rhs][0] != "ID":
-            continue
-        rhs_name = tokens[rhs][1]
-        if rhs_name in create_interface_names and rhs + 1 < n and tokens[rhs + 1][:2] == ("OP", "("):
-            readline_instances.add(val)
-        elif (
-            rhs_name in readline_modules
-            and rhs + 3 < n
-            and tokens[rhs + 1][:2] == ("OP", ".")
-            and tokens[rhs + 2][:2] == ("ID", "createInterface")
-            and tokens[rhs + 3][:2] == ("OP", "(")
-        ):
-            readline_instances.add(val)
-        elif rhs_name in prompt_sync_factories and rhs + 1 < n and tokens[rhs + 1][:2] == ("OP", "("):
-            tty_prompt_funcs.add(val)
-
-    def find_function_body_after_params(paren_open: int, limit: int) -> tuple[int, int] | None:
-        paren_close = matches.get(paren_open)
-        if paren_close is None or paren_close >= limit:
-            return None
-        cursor = paren_close + 1
-        # Skip optional TypeScript return type annotation `: ...` before `{` or `=>`.
-        while cursor < limit:
-            tk, tv, _ = tokens[cursor]
-            if tk == "OP" and tv == "{":
-                close_brace = matches.get(cursor)
-                if close_brace is not None and close_brace <= limit:
-                    return cursor, close_brace
-                return None
-            if tk == "OP" and tv == "=>":
-                cursor += 1
-                if cursor < limit and tokens[cursor][:2] == ("OP", "{"):
-                    close_brace = matches.get(cursor)
-                    if close_brace is not None and close_brace <= limit:
-                        return cursor, close_brace
-                elif cursor < limit:
-                    expr_start = cursor
-                    expr_cursor = cursor
-                    while expr_cursor < limit:
-                        etk, etv, _ = tokens[expr_cursor]
-                        if etk == "OP" and etv in {"(", "[", "{"} and expr_cursor in matches:
-                            expr_cursor = matches[expr_cursor] + 1
-                            continue
-                        if etk == "OP" and etv in {";", ",", ")", "]", "}"}:
-                            break
-                        expr_cursor += 1
-                    if expr_cursor > expr_start:
-                        return expr_start - 1, expr_cursor
-                return None
-            if tk == "OP" and tv in {"(", "[", "<"} and cursor in matches:
-                cursor = matches[cursor] + 1
-                continue
-            if tk == "OP" and tv == ";":
-                return None
-            cursor += 1
-        return None
-
-    function_bodies: list[tuple[str, int, int]] = []
-    body_starts: dict[int, tuple[str | None, int]] = {}
-
-    idx = 0
-    while idx < n:
-        kind, val, _ = tokens[idx]
-        if kind == "ID" and val == "function":
-            name_idx = idx + 1
-            if name_idx < n and tokens[name_idx][:2] == ("OP", "*"):
-                name_idx += 1
-            if name_idx < n and tokens[name_idx][0] == "ID":
-                fn_name = tokens[name_idx][1]
-                paren_idx = name_idx + 1
-                while paren_idx < n and tokens[paren_idx][:2] != ("OP", "("):
-                    if tokens[paren_idx][:2] in (("OP", ";"), ("OP", "{")):
-                        break
-                    paren_idx += 1
-                if paren_idx < n and tokens[paren_idx][:2] == ("OP", "("):
-                    span = find_function_body_after_params(paren_idx, n)
-                    if span is not None:
-                        function_bodies.append((fn_name, span[0], span[1]))
-                        body_starts[span[0]] = (fn_name, span[1])
-        elif kind == "ID" and val in {"const", "let", "var"} and idx + 3 < n:
-            if tokens[idx + 1][0] == "ID" and tokens[idx + 2][:2] == ("OP", "="):
-                fn_name = tokens[idx + 1][1]
-                rhs = idx + 3
-                if rhs < n and tokens[rhs][:2] == ("ID", "async"):
-                    rhs += 1
-                if rhs < n and tokens[rhs][:2] == ("ID", "function"):
-                    paren_idx = rhs + 1
-                    if paren_idx < n and tokens[paren_idx][0] == "ID":
-                        paren_idx += 1
-                    if paren_idx < n and tokens[paren_idx][:2] == ("OP", "("):
-                        span = find_function_body_after_params(paren_idx, n)
-                        if span is not None:
-                            function_bodies.append((fn_name, span[0], span[1]))
-                            body_starts[span[0]] = (fn_name, span[1])
-                elif rhs < n and tokens[rhs][:2] == ("OP", "("):
-                    paren_close = matches.get(rhs)
-                    if paren_close is not None:
-                        look = paren_close + 1
-                        while look < n and tokens[look][:2] not in (("OP", "=>"), ("OP", ";"), ("OP", "{")):
-                            if tokens[look][:2] in (("OP", "("), ("OP", "["), ("OP", "<")) and look in matches:
-                                look = matches[look] + 1
-                                continue
-                            look += 1
-                        if look < n and tokens[look][:2] == ("OP", "=>"):
-                            span = find_function_body_after_params(rhs, n)
-                            if span is not None:
-                                function_bodies.append((fn_name, span[0], span[1]))
-                                body_starts[span[0]] = (fn_name, span[1])
-        idx += 1
-
-    def is_clean_process_exit(pos: int, limit: int) -> bool:
-        if (
-            pos + 3 < limit
-            and tokens[pos][:2] == ("ID", "process")
-            and tokens[pos + 1][:2] == ("OP", ".")
-            and tokens[pos + 2][:2] == ("ID", "exit")
-            and tokens[pos + 3][:2] == ("OP", "(")
-        ):
-            close_p = matches.get(pos + 3)
-            if close_p is None:
-                return False
-            if close_p == pos + 4:
-                return True
-            if close_p == pos + 5 and tokens[pos + 4][:2] == ("NUM", "0"):
-                return True
-        return False
-
-    def catch_protects_eof(
-        catch_start: int,
-        catch_end: int,
-        *,
-        loops_above_try: int,
-        in_helper: bool,
-    ) -> bool:
-        has_eof_code = False
-        has_break = False
-        has_return = False
-        has_clean_exit = False
-        has_throw = False
-        has_nonzero_exit = False
-        nested_loop_depth = 0
-        c = catch_start + 1
-        while c < catch_end:
-            tk, tv, _ = tokens[c]
-            if tk == "OP" and tv == "{" and c in body_starts:
-                c = body_starts[c][1] + 1
-                continue
-            if tk == "STR" and tv in _JS_EOF_ERROR_CODES:
-                has_eof_code = True
-            elif tk == "ID" and tv in {"while", "for", "do"}:
-                if tv == "do" and c + 1 < catch_end and tokens[c + 1][:2] == ("OP", "{"):
-                    end_b = matches.get(c + 1)
-                    if end_b is not None and end_b < catch_end:
-                        c = end_b + 1
-                        continue
-                elif c + 1 < catch_end and tokens[c + 1][:2] == ("OP", "("):
-                    end_p = matches.get(c + 1)
-                    if end_p is not None and end_p + 1 < catch_end and tokens[end_p + 1][:2] == ("OP", "{"):
-                        end_b = matches.get(end_p + 1)
-                        if end_b is not None and end_b < catch_end:
-                            c = end_b + 1
-                            continue
-                nested_loop_depth += 1
-            elif nested_loop_depth == 0:
-                if tk == "ID" and tv == "break":
-                    has_break = True
-                elif tk == "ID" and tv == "return":
-                    has_return = True
-                elif tk == "ID" and tv == "throw":
-                    has_throw = True
-                elif tk == "ID" and tv == "process" and c + 3 < catch_end and tokens[c + 1][:2] == ("OP", ".") and tokens[c + 2][:2] == ("ID", "exit") and tokens[c + 3][:2] == ("OP", "("):
-                    if is_clean_process_exit(c, catch_end):
-                        has_clean_exit = True
-                    else:
-                        has_nonzero_exit = True
-            c += 1
-
-        if in_helper:
-            if has_eof_code and (has_return or has_clean_exit):
-                return True
-            return not has_throw and not has_nonzero_exit
-        if loops_above_try == 0:
-            if has_eof_code:
-                return True
-            return not has_throw and not has_nonzero_exit
-        if loops_above_try == 1:
-            if has_eof_code and (has_break or has_return or has_clean_exit):
-                return True
-            if (has_break or has_return or has_clean_exit) and not has_throw and not has_nonzero_exit:
-                return True
-            return False
-        if has_eof_code and (has_return or has_clean_exit):
             return True
-        return (has_return or has_clean_exit) and not has_throw and not has_nonzero_exit
 
-    def is_protected_by_js_eof_exit(
-        ancestors: list[tuple[str, tuple[int, int]]], *, in_helper: bool
-    ) -> bool:
-        for pos in range(len(ancestors) - 1, -1, -1):
-            kind, span = ancestors[pos]
-            if kind != "try":
-                continue
-            loops_above = sum(
-                1 for outer_kind, _ in ancestors[:pos] if outer_kind == "loop"
-            )
-            return catch_protects_eof(
-                span[0],
-                span[1],
-                loops_above_try=loops_above,
-                in_helper=in_helper and loops_above == 0,
-            )
-        return False
-
-    def call_at(pos: int, limit: int) -> tuple[str, str, int] | None:
-        tk, tv, _ = tokens[pos]
-        if tk != "ID" or pos + 1 >= limit:
-            return None
-        prev = tokens[pos - 1][:2] if pos > 0 else ("", "")
-        if prev in (("ID", "function"), ("ID", "class"), ("OP", "."), ("OP", "?.")):
-            return None
-        # Check member call `<obj>.<prop>(`
-        if (
-            pos + 3 < limit
-            and tokens[pos + 1][:2] in (("OP", "."), ("OP", "?."))
-            and tokens[pos + 2][0] == "ID"
-            and tokens[pos + 3][:2] == ("OP", "(")
-        ):
-            prop = tokens[pos + 2][1]
-            if tv in readline_instances and prop == "question":
-                return ("readline_question", f"{tv}.question", pos + 3)
-            if tv in tty_prompt_modules:
-                return ("tty_prompt", f"{tv}.{prop}", pos + 3)
-            return None
-        # Check direct call `<fn>(`
-        if tokens[pos + 1][:2] == ("OP", "("):
-            if tv in tty_prompt_funcs:
-                return ("tty_prompt", tv, pos + 1)
-            if tv in create_interface_names:
-                close_p = matches.get(pos + 1)
-                if (
-                    close_p is not None
-                    and close_p + 3 < limit
-                    and tokens[close_p + 1][:2] == ("OP", ".")
-                    and tokens[close_p + 2][:2] == ("ID", "question")
-                    and tokens[close_p + 3][:2] == ("OP", "(")
-                ):
-                    return ("readline_question", "createInterface.question", close_p + 3)
-            return ("ident_call", tv, pos + 1)
-        return None
-
-    def walk_js_span(
-        start: int,
-        end: int,
-        ancestors: list[tuple[str, tuple[int, int]]],
-        on_call: Callable[[str, str, int, list[tuple[str, tuple[int, int]]]], None],
-    ) -> None:
-        pos = start
-        while pos < end:
-            tk, tv, _ = tokens[pos]
-            if tk == "OP" and tv == "{" and pos in body_starts and pos != start:
-                pos = body_starts[pos][1] + 1
-                continue
-            if tk == "ID" and tv in {"while", "for"}:
-                cond_idx = pos + 1
-                if tv == "for" and cond_idx < end and tokens[cond_idx][:2] == ("ID", "await"):
-                    cond_idx += 1
-                if cond_idx < end and tokens[cond_idx][:2] == ("OP", "("):
-                    cond_end = matches.get(cond_idx)
-                    if cond_end is not None and cond_end < end:
-                        body_idx = cond_end + 1
-                        if body_idx < end and tokens[body_idx][:2] == ("OP", "{"):
-                            body_end = matches.get(body_idx)
-                            if body_end is not None and body_end <= end:
-                                walk_js_span(
-                                    body_idx + 1,
-                                    body_end,
-                                    [*ancestors, ("loop", (body_idx, body_end))],
-                                    on_call,
-                                )
-                                pos = body_end + 1
-                                continue
-            if tk == "ID" and tv == "do" and pos + 1 < end and tokens[pos + 1][:2] == ("OP", "{"):
-                body_end = matches.get(pos + 1)
-                if body_end is not None and body_end <= end:
-                    walk_js_span(
-                        pos + 2,
-                        body_end,
-                        [*ancestors, ("loop", (pos + 1, body_end))],
-                        on_call,
-                    )
-                    pos = body_end + 1
-                    continue
-            if tk == "ID" and tv == "try" and pos + 1 < end and tokens[pos + 1][:2] == ("OP", "{"):
-                try_end = matches.get(pos + 1)
-                if try_end is not None and try_end < end:
-                    after = try_end + 1
-                    if after < end and tokens[after][:2] == ("ID", "catch"):
-                        catch_cursor = after + 1
-                        if catch_cursor < end and tokens[catch_cursor][:2] == ("OP", "("):
-                            catch_param_end = matches.get(catch_cursor)
-                            if catch_param_end is not None:
-                                catch_cursor = catch_param_end + 1
-                        if catch_cursor < end and tokens[catch_cursor][:2] == ("OP", "{"):
-                            catch_end = matches.get(catch_cursor)
-                            if catch_end is not None and catch_end <= end:
-                                walk_js_span(
-                                    pos + 2,
-                                    try_end,
-                                    [*ancestors, ("try", (catch_cursor, catch_end))],
-                                    on_call,
-                                )
-                                walk_js_span(
-                                    catch_cursor + 1, catch_end, ancestors, on_call
-                                )
-                                pos = catch_end + 1
-                                continue
-            hit = call_at(pos, end)
-            if hit is not None:
-                on_call(hit[0], hit[1], hit[2], ancestors)
-            pos += 1
-
-    direct_tty_funcs: set[str] = set()
-    direct_readline_funcs: set[str] = set()
-    fn_callees: dict[str, set[str]] = {}
-    unprotected_fn_callees: dict[str, set[str]] = {}
-    recursive_callback_repl = False
-
-    for fn_name, body_open, body_close in function_bodies:
-        callees: set[str] = set()
-        rl_callees: set[str] = set()
-
-        def record_fn_call(
-            kind: str,
-            target: str,
-            open_paren: int,
-            ancestors: list[tuple[str, tuple[int, int]]],
-        ) -> None:
-            nonlocal recursive_callback_repl
-            eof_safe = is_protected_by_js_eof_exit(ancestors, in_helper=True)
-            if kind == "tty_prompt":
-                direct_tty_funcs.add(fn_name)
-            elif kind == "readline_question":
-                if not eof_safe:
-                    direct_readline_funcs.add(fn_name)
-                    close_p = matches.get(open_paren)
-                    if close_p is not None and close_p <= body_close:
-                        # Detect recursive callback `rl.question(prompt, (...) => { ... fn_name(); })`.
-                        for scan_idx in range(open_paren + 1, close_p - 1):
-                            if (
-                                tokens[scan_idx][:2] == ("ID", fn_name)
-                                and tokens[scan_idx + 1][:2] == ("OP", "(")
-                                and tokens[scan_idx - 1][:2] not in (("OP", "."), ("OP", "?."))
-                            ):
-                                recursive_callback_repl = True
-                                break
-            elif kind == "ident_call":
-                callees.add(target)
-                if not eof_safe:
-                    rl_callees.add(target)
-
-        walk_js_span(body_open + 1, body_close, [], record_fn_call)
-        fn_callees.setdefault(fn_name, set()).update(callees)
-        unprotected_fn_callees.setdefault(fn_name, set()).update(rl_callees)
-
-    if recursive_callback_repl:
-        return True
-
-    tty_prompt_functions = _propagate_call_graph(direct_tty_funcs, fn_callees)
-    readline_question_functions = _propagate_call_graph(
-        direct_readline_funcs, unprotected_fn_callees
-    )
-
-    found_unbreakable = False
-    spans_to_check: list[tuple[int, int]] = [(0, n)] + [
-        (body_open + 1, body_close) for _name, body_open, body_close in function_bodies
-    ]
-    for span_start, span_end in spans_to_check:
-
-        def check_loop_call(
-            kind: str,
-            target: str,
-            _open_paren: int,
-            ancestors: list[tuple[str, tuple[int, int]]],
-        ) -> None:
-            nonlocal found_unbreakable
-            if found_unbreakable or not any(k == "loop" for k, _ in ancestors):
-                return
-            if kind == "tty_prompt" or (
-                kind == "ident_call" and target in tty_prompt_functions
-            ):
-                found_unbreakable = True
-                return
-            if kind == "readline_question" or (
-                kind == "ident_call" and target in readline_question_functions
-            ):
-                if not is_protected_by_js_eof_exit(ancestors, in_helper=False):
-                    found_unbreakable = True
-
-        walk_js_span(span_start, span_end, [], check_loop_call)
-        if found_unbreakable:
-            return True
-    return False
-
-
-def _is_interactive_repl_module(
-    path: Path,
-    *,
-    scope_root: Path | None = None,
-    repo_root: Path | None = None,
-    import_roots: Sequence[Path] = (),
-) -> bool:
-    if path.suffix.casefold() in _JS_TS_SUFFIXES:
-        return _is_js_interactive_repl_module(path)
-    is_repl, _, _ = _analyze_python_prompt_module(
-        path,
-        scope_root=scope_root,
-        repo_root=repo_root,
-        import_roots=import_roots,
-        helper_mode=False,
-    )
-    return is_repl
-
-
-def _package_json_has_http_server(path: Path) -> bool:
-    try:
-        if not path.is_file() or path.stat().st_size > 1_000_000:
-            return False
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(data, dict):
-        return False
-    for section in ("dependencies", "devDependencies", "peerDependencies"):
-        deps = data.get(section)
-        if isinstance(deps, dict):
-            for pkg in deps:
-                if isinstance(pkg, str) and _js_pkg_matches(pkg, _JS_HTTP_SERVER_PACKAGES):
-                    return True
-    return False
-
-
-def _js_file_has_alternative_chat_ingress(path: Path, *, is_other_file: bool) -> bool:
-    from .js_scan import _collect_imports, _match_brackets, _tokenize_js
-
-    try:
-        if not path.is_file() or path.stat().st_size > 1_000_000:
-            return False
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    tokens = _tokenize_js(text)
-    if not tokens:
-        return False
-    matches = _match_brackets(tokens)
-    named_aliases, _ns, _def, package_imports, _local = _collect_imports(tokens, matches)
-    has_readline = any(
-        _js_pkg_matches(spec, _JS_READLINE_PACKAGES) for spec, _ in package_imports
-    )
-    for spec, _ in package_imports:
-        if _js_pkg_matches(spec, _JS_HTTP_SERVER_PACKAGES):
-            return True
-        if is_other_file and _js_pkg_matches(spec, _JS_NONINTERACTIVE_CLI_PACKAGES):
-            return True
-    if is_other_file:
-        for _local_name, (spec, orig) in named_aliases.items():
-            if orig == "parseArgs" and spec in {"util", "node:util"}:
-                return True
-    n = len(tokens)
-    for i, (kind, val, _line) in enumerate(tokens):
-        if kind == "ID" and val in {"Bun", "Deno"} and i + 2 < n:
-            if tokens[i + 1][:2] == ("OP", ".") and tokens[i + 2][:2] == ("ID", "serve"):
-                return True
-        if not is_other_file:
-            continue
-        if kind == "STR" and val in _ALK_ENV_INPUT_VARS:
-            return True
-        if kind == "ID" and val == "process" and i + 2 < n and tokens[i + 1][:2] == ("OP", "."):
-            if tokens[i + 2][:2] == ("ID", "argv"):
-                return True
-            if tokens[i + 2][:2] == ("ID", "stdin") and not has_readline:
-                return True
-        if kind == "ID" and val == "Deno" and i + 2 < n:
-            if tokens[i + 1][:2] == ("OP", ".") and tokens[i + 2][:2] == ("ID", "args"):
-                return True
     return False
 
 
@@ -6106,22 +5126,16 @@ def _repo_has_alternative_chat_ingress(
         _discover_callback_entrypoint,
         _langgraph_entrypoint,
     )
-    from .js_scan import is_js_built_or_config_path, is_js_test_path
-
-    is_js_entrypoint = entrypoint_path.suffix.casefold() in _JS_TS_SUFFIXES
 
     def has_contained_file(folder: Path, filename: str) -> bool:
         resolved = (folder / filename).resolve()
         return resolved.is_relative_to(agent_root) and resolved.is_file()
 
     for scope_folder in dict.fromkeys((callable_folder, agent_root)):
-        if has_contained_file(scope_folder, "langgraph.json"):
+        if has_contained_file(scope_folder, "langgraph.json") or has_contained_file(
+            scope_folder, "package.json"
+        ):
             return True
-        if has_contained_file(scope_folder, "package.json"):
-            if not is_js_entrypoint:
-                return True
-            if _package_json_has_http_server((scope_folder / "package.json").resolve()):
-                return True
         if any(has_contained_file(scope_folder, filename) for filename in COMPOSE_FILE_NAMES):
             return True
     try:
@@ -6144,13 +5158,9 @@ def _repo_has_alternative_chat_ingress(
             and not (Path(directory) / name).is_symlink()
         )
         for filename in sorted(filenames):
-            suffix = Path(filename).suffix.casefold()
-            is_py = filename.endswith(".py")
-            is_js = suffix in _JS_TS_SUFFIXES
-            if not is_py and not is_js:
-                continue
-            if is_py and (
-                filename.startswith("test_")
+            if (
+                not filename.endswith(".py")
+                or filename.startswith("test_")
                 or filename.endswith("_test.py")
                 or filename == "conftest.py"
             ):
@@ -6158,17 +5168,7 @@ def _repo_has_alternative_chat_ingress(
             candidate = (Path(directory) / filename).resolve()
             if not candidate.is_relative_to(agent_root) or not candidate.is_relative_to(root):
                 continue
-            rel_posix = candidate.relative_to(root).as_posix()
-            if secret_text(rel_posix):
-                continue
-            is_other_file = candidate != entrypoint_path
-            if is_js:
-                if is_js_test_path(rel_posix) or is_js_built_or_config_path(rel_posix):
-                    continue
-                if _js_file_has_alternative_chat_ingress(
-                    candidate, is_other_file=is_other_file
-                ):
-                    return True
+            if secret_text(candidate.relative_to(root).as_posix()):
                 continue
             try:
                 if not candidate.is_file() or candidate.stat().st_size > 1_000_000:
@@ -6176,6 +5176,7 @@ def _repo_has_alternative_chat_ingress(
                 tree = ast.parse(candidate.read_text(encoding="utf-8", errors="replace"))
             except (OSError, SyntaxError):
                 continue
+            is_other_file = candidate != entrypoint_path
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
@@ -6247,26 +5248,14 @@ def detect_unsupported_chat_ingress(
     agent_root, callable_folder = _chat_ingress_scope(root, runtime)
     if not agent_root.is_relative_to(root) or not agent_root.is_dir():
         return None
-    entrypoint_path = _resolve_python_command_entrypoint(
-        root, runtime
-    ) or _resolve_js_command_entrypoint(root, runtime)
+    entrypoint_path = _resolve_python_command_entrypoint(root, runtime)
     if (
         entrypoint_path is None
         or not entrypoint_path.is_relative_to(agent_root)
         or secret_text(entrypoint_path.relative_to(root).as_posix())
     ):
         return None
-    import_roots = (
-        _python_import_roots(root, runtime)[0]
-        if entrypoint_path.suffix.casefold() == ".py"
-        else ()
-    )
-    if not _is_interactive_repl_module(
-        entrypoint_path,
-        scope_root=agent_root,
-        repo_root=root,
-        import_roots=import_roots,
-    ):
+    if not _is_interactive_repl_module(entrypoint_path):
         return None
     if _repo_has_alternative_chat_ingress(root, agent_root, callable_folder, entrypoint_path):
         return None
@@ -6304,16 +5293,10 @@ def validate_unsupported_chat_ingress_refusal(
         raise ValueError("runtime_repair_subfolder_not_found")
     if any(not evidence_file.is_relative_to(agent_root) for evidence_file in evidence_files):
         raise ValueError("runtime_repair_evidence_escapes_subfolder")
-    import_roots = _python_import_roots(root, contract.runtime)[0]
     repl_files = [
         evidence_file
         for evidence_file in evidence_files
-        if _is_interactive_repl_module(
-            evidence_file,
-            scope_root=agent_root,
-            repo_root=root,
-            import_roots=import_roots,
-        )
+        if _is_interactive_repl_module(evidence_file)
     ]
     if not repl_files:
         raise ValueError("runtime_repair_repl_evidence_required")

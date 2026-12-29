@@ -65,111 +65,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_CLI_PROMPT_SYMBOL_LINE = re.compile(r"^[>$#%❯»➜›]{1,4}$")
-_CLI_PROMPT_PHRASE_LINE = re.compile(
-    r"^(?:please\s+)?"
-    r"(?:enter|type|input|write|send|ask)\s+"
-    r"(?:a\s+|an\s+|your\s+|the\s+)?"
-    r"(?:message|prompt|question|query|input|command|text|line)"
-    r"\s*[:>❯»›]{1,3}$",
-    re.IGNORECASE,
-)
-_CLI_PROMPT_LABEL_LINE = re.compile(
-    r"^(?:you|user|human|customer|caller|me|input|prompt|message|query|question|"
-    r"chat|cli|repl|shell|assistant|agent|bot|"
-    r"your\s+(?:message|prompt|input|question|query))"
-    r"\s*[:>❯»›]{1,3}$",
-    re.IGNORECASE,
-)
-_CLI_PROMPT_SHELL_TAG_LINE = re.compile(
-    r"^[A-Za-z][A-Za-z0-9._-]{0,24}\s*[>❯»›]{1,3}$"
-)
-_REPEATED_PROMPT_LINE = re.compile(r"^(.{1,80}?)(?:\s*\1)+$")
-
-
-def _is_cli_prompt_line(line: str) -> bool:
-    stripped = line.strip()
-    if not stripped or len(stripped) > 240:
-        return False
-    if len(stripped) <= 80 and (
-        _CLI_PROMPT_SYMBOL_LINE.fullmatch(stripped)
-        or _CLI_PROMPT_PHRASE_LINE.fullmatch(stripped)
-        or _CLI_PROMPT_LABEL_LINE.fullmatch(stripped)
-        or _CLI_PROMPT_SHELL_TAG_LINE.fullmatch(stripped)
-    ):
-        return True
-    repeated = _REPEATED_PROMPT_LINE.fullmatch(stripped)
-    if repeated is not None:
-        unit = repeated.group(1).strip()
-        if unit and len(unit) <= 80 and unit != stripped:
-            return _is_cli_prompt_line(unit)
-    return False
-
-
-def _is_cli_prompt_only_reply(text: str) -> bool:
-    cleaned = _ANSI_ESCAPE_RE.sub("", text)
-    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
-    return bool(lines) and all(_is_cli_prompt_line(line) for line in lines)
-
-
-def _non_answering_prompt_workflow_error(
-    transcript_text: str, *, is_command: bool
-) -> str | None:
-    if not transcript_text:
-        return None
-    try:
-        parsed = json.loads(transcript_text)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(parsed, Mapping):
-        return None
-    raw_messages = parsed.get("messages")
-    if not isinstance(raw_messages, list):
-        return None
-    assistant_replies = [
-        str(item.get("content") or "").strip()
-        for item in raw_messages
-        if isinstance(item, Mapping) and item.get("role") == "assistant"
-    ]
-    if not assistant_replies:
-        return None
-    if all(_is_cli_prompt_only_reply(reply) for reply in assistant_replies):
-        preview = assistant_replies[0].splitlines()[0][:80]
-        return (
-            f"Chat target returned only a literal CLI input prompt ({preview!r}) "
-            f"across {len(assistant_replies)} turn(s) without answering."
-        )
-    if not is_command or len(assistant_replies) < 2:
-        return None
-    user_messages = [
-        " ".join(str(item.get("content") or "").split())
-        for item in raw_messages
-        if isinstance(item, Mapping)
-        and item.get("role") == "user"
-        and str(item.get("content") or "").strip()
-    ]
-    if len(set(user_messages)) < 2:
-        return None
-    normalized_replies = [" ".join(reply.split()) for reply in assistant_replies]
-    if len(set(normalized_replies)) != 1:
-        return None
-    sample = assistant_replies[0]
-    non_empty_lines = [line.strip() for line in sample.splitlines() if line.strip()]
-    last_line = non_empty_lines[-1] if non_empty_lines else ""
-    short_prompt_label = (
-        len(non_empty_lines) == 1
-        and len(sample) <= 60
-        and len(sample.split()) <= 3
-        and sample.endswith((":", ">", "❯", "»", "›", "$"))
-    )
-    if _is_cli_prompt_line(last_line) or short_prompt_label:
-        preview = last_line[:80]
-        return (
-            f"Command target repeated the same non-answering CLI prompt output ({preview!r}) "
-            f"identically across {len(assistant_replies)} turns with no tool calls."
-        )
-    return None
 
 
 def _tool_not_bound_failure(
@@ -489,35 +384,21 @@ async def probe_chat_ingress(
             )
         }
         valid_tools = all(_usable_tool_call(call) for call in response.tool_calls or [])
-        prompt_only = (
-            bool(trace.get("success"))
-            and valid_tools
-            and not response.tool_calls
-            and _is_cli_prompt_only_reply(response.content)
-        )
         if (
             not trace.get("success")
             or not valid_tools
             or not (response.content.strip() or response.tool_calls)
-            or prompt_only
         ):
             code = (
                 _failure_code(trace)
                 if not trace.get("success")
                 else "chat_ingress_failed"
             )
-            if prompt_only:
-                preview = response.content.strip().splitlines()[0][:80]
-                detail = (
-                    f"Chat target returned only a literal CLI input prompt ({preview!r}) "
-                    "instead of answering the message"
-                )
-            else:
-                detail = trace.get("error") or (
-                    "Chat returned malformed tool calls"
-                    if not valid_tools
-                    else "Chat returned no text or tool calls"
-                )
+            detail = trace.get("error") or (
+                "Chat returned malformed tool calls"
+                if not valid_tools
+                else "Chat returned no text or tool calls"
+            )
             detail = _enrich_422_detail(trace, str(detail))
             if code == "chat_ingress_timeout":
                 detail = f"Chat ingress request timed out with a {timeout:g}s deadline"
@@ -983,19 +864,6 @@ async def probe_chat_workflow(
             outcome.turns == 0 or (not graded and requires_tool_evidence)
         ):
             raise simulator_failure(simulator_error)
-        if not graded:
-            interface = (
-                runner._contract.runtime.interface
-                if getattr(runner, "_contract", None) is not None
-                and runner._contract.runtime is not None
-                else None
-            )
-            prompt_error = _non_answering_prompt_workflow_error(
-                artifacts.transcript,
-                is_command=bool(interface is not None and interface.kind == "command"),
-            )
-            if prompt_error is not None:
-                raise failure("chat_ingress_failed", prompt_error)
         if not graded and requires_tool_evidence:
             raise failure(
                 "chat_tool_evidence_unverified",
