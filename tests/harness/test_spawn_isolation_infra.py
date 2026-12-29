@@ -18,11 +18,22 @@ from fi.alk.harness import (
     authoring_runtime_validation,
     bundle_author_v2,
     failure_record,
+    hosted_entrypoint,
+    hosted_scheduler,
     process_preflight,
     process_runtime as pr,
     user_files,
 )
-from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+from fi.alk.harness.bundle_v2 import (
+    BUNDLE_V2_SCHEMA_VERSION,
+    BundleProvenanceV2,
+    BundleRuntimeV2,
+    EnvironmentBundleV2,
+    EvidenceSeam,
+    ProcessUser,
+    RuntimeKindV2,
+    SourceProcess,
+)
 from fi.alk.harness.diagnostics import (
     DiagnosticLocation,
     HarnessDiagnostic,
@@ -57,6 +68,34 @@ def _port_plan() -> PortPlan:
         fixed_ports={},
         effective_instances=1,
         degraded_reason=None,
+    )
+
+
+def _two_process_manifest() -> EnvironmentBundleV2:
+    return EnvironmentBundleV2(
+        schema_version=BUNDLE_V2_SCHEMA_VERSION,
+        digest="sha256:" + ("0" * 64),
+        name="demo",
+        runtime=BundleRuntimeV2(
+            kind=RuntimeKindV2.PROCESS,
+            control_service="agent",
+            evidence_seam=EvidenceSeam.TOOL_TRACE,
+        ),
+        processes=[
+            _agent_process(),
+            SourceProcess(
+                name="helper",
+                user=ProcessUser.SVC_TOOLS,
+                working_directory=".",
+                build_commands=(),
+                run_command=("python3", "helper.py"),
+                environment={},
+            ),
+        ],
+        provenance=BundleProvenanceV2(
+            source_kind="local",
+            source_digest="0" * 64,
+        ),
     )
 
 
@@ -264,6 +303,7 @@ def test_spawn_source_process_classifies_enospc_as_repairable_environment(
                 secret_purposes={},
                 runner=_fake_runner,
                 user_resolver=lambda _name: None,
+                runtime_validation=True,
             )
 
     err = exc_info.value
@@ -324,6 +364,245 @@ def test_spawn_source_process_classifies_enospc_as_repairable_environment(
 
 
 @pytest.mark.parametrize(
+    ("target", "expected_prefix", "expected_step", "expect_errno_name", "exc_factory"),
+    [
+        (
+            "isolation",
+            "could not isolate runtime files (",
+            "step=copy_tree",
+            True,
+            lambda secret: OSError(errno.ENOSPC, "No space left on device", secret),
+        ),
+        (
+            "isolation",
+            "could not isolate runtime files (",
+            "step=copy_tree",
+            False,
+            lambda _secret: OSError("No space left on device"),
+        ),
+        (
+            "cache",
+            "could not prepare runtime caches (",
+            "step=prepare_runtime_environment",
+            True,
+            lambda secret: OSError(errno.ENOSPC, "No space left on device", secret),
+        ),
+    ],
+    ids=[
+        "real-run-isolation-enospc-errno",
+        "real-run-isolation-disk-full-text",
+        "real-run-cache-enospc-errno",
+    ],
+)
+def test_spawn_source_process_keeps_enospc_as_infrastructure_on_real_run(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+    target: str,
+    expected_prefix: str,
+    expected_step: str,
+    expect_errno_name: bool,
+    exc_factory,
+) -> None:
+    build_dir = tmp_path / "build"
+    world_dir = tmp_path / "world"
+    build_dir.mkdir()
+    world_dir.mkdir()
+    (build_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+
+    secret_host_path = "/private/var/run/secret-tenant-token/runtime/app.py"
+    if target == "isolation":
+        monkeypatch.setattr(
+            user_files,
+            "copy_tree",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                exc_factory(secret_host_path)
+            ),
+        )
+    else:
+        from fi.alk.harness import runtime_files
+
+        monkeypatch.setattr(
+            runtime_files,
+            "prepare_runtime_environment",
+            lambda _runtime_dir: (_ for _ in ()).throw(exc_factory(secret_host_path)),
+        )
+
+    with caplog.at_level(logging.WARNING, logger=pr.__name__):
+        with pytest.raises(ProcessRuntimeError) as exc_info:
+            pr.spawn_source_process(
+                _agent_process(),
+                build_dir=build_dir,
+                world_dir=world_dir,
+                world_index=0,
+                port_plan=_port_plan(),
+                configuration_addresses={},
+                secret_values={},
+                secret_purposes={},
+                runner=_fake_runner,
+                user_resolver=lambda _name: None,
+                runtime_validation=False,
+            )
+
+    err = exc_info.value
+    assert err.stage == "spawn"
+    assert err.code == "spawn_failed"
+    assert err.domain is FailureDomain.INFRASTRUCTURE
+    assert len(err.diagnostics) == 1
+    diag = err.diagnostics[0]
+    assert diag.code == "runtime_spawn_infrastructure_failed"
+    assert diag.domain is FailureDomain.INFRASTRUCTURE
+    assert diag.owner is RepairOwner.INFRASTRUCTURE
+    assert diag.retryable is True
+    assert secret_host_path not in diag.redacted_message
+    msg = str(err)
+    assert expected_prefix in msg
+    assert expected_step in msg
+    assert "No space left on device" in msg
+    if expect_errno_name:
+        assert "ENOSPC" in msg
+    assert "platform disk space limit" not in msg
+    assert secret_host_path not in msg
+    assert any(
+        ("isolate runtime files" if target == "isolation" else "prepare runtime caches")
+        in rec.message
+        for rec in caplog.records
+    )
+
+    # Both hosted run-side readers must keep real-run ENOSPC retryable as infrastructure.
+    assert (
+        hosted_entrypoint._process_runtime_error_domain(err)
+        is FailureDomain.INFRASTRUCTURE
+    )
+    resolved = hosted_scheduler._resolve_2f_domain(err.code, err.domain)
+    assert resolved == ("spawn_failed", FailureDomain.INFRASTRUCTURE)
+    assert resolved[1] not in hosted_scheduler._SECTION_2F_NEVER_RETRIED
+
+
+@pytest.mark.parametrize("context_runtime_validation", [True, False], ids=["validation", "real-run"])
+@pytest.mark.parametrize("failing_process", ["agent", "helper"], ids=["control", "non-control"])
+@pytest.mark.parametrize("target", ["isolation", "cache"], ids=["isolation", "cache"])
+def test_spawn_world_splits_enospc_between_validation_lane_and_real_run(
+    tmp_path: Path,
+    monkeypatch,
+    context_runtime_validation: bool,
+    failing_process: str,
+    target: str,
+) -> None:
+    manifest = _two_process_manifest()
+    work_dir = tmp_path / "work"
+    for proc in manifest.processes:
+        bdir = pr.build_tree_dir(work_dir, proc.name)
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        (bdir / "helper.py").write_text("print('helper')\n", encoding="utf-8")
+
+    secret_host_path = f"/private/var/run/secret-tenant-token/{failing_process}/file"
+    real_copy_tree = user_files.copy_tree
+    from fi.alk.harness import runtime_files
+
+    real_prepare = runtime_files.prepare_runtime_environment
+    real_spawn_source = pr.spawn_source_process
+    recorded_flags: list[tuple[str, bool, bool]] = []
+
+    def spy_spawn_source(process, *args, **kwargs):
+        recorded_flags.append(
+            (
+                process.name,
+                bool(kwargs.get("runtime_validation", False)),
+                bool(kwargs.get("validation_lane", False)),
+            )
+        )
+        return real_spawn_source(process, *args, **kwargs)
+
+    def fail_target_copy(src: Path, dst: Path, *args, **kwargs):
+        if src.name == failing_process:
+            raise OSError(errno.ENOSPC, "No space left on device", secret_host_path)
+        return real_copy_tree(src, dst, *args, **kwargs)
+
+    def fail_target_caches(runtime_dir: Path):
+        if runtime_dir.parent.name == failing_process:
+            raise OSError(errno.ENOSPC, "No space left on device", secret_host_path)
+        return real_prepare(runtime_dir)
+
+    monkeypatch.setattr(pr, "spawn_source_process", spy_spawn_source)
+    if target == "isolation":
+        monkeypatch.setattr(user_files, "copy_tree", fail_target_copy)
+    else:
+        monkeypatch.setattr(
+            runtime_files, "prepare_runtime_environment", fail_target_caches
+        )
+
+    def _runner(argv, *, cwd, env, log_path, user=None, group=None):
+        del env, log_path, user, group
+        if Path(cwd).parent.name == failing_process:
+            raise AssertionError(
+                f"runner must not be called when {failing_process} fails pre-spawn"
+            )
+        return SimpleNamespace(pid=1, is_running=lambda: True)
+
+    plan = PortPlan(
+        ordinals={"agent": 0, "helper": 1},
+        job_shared=frozenset(),
+        fixed_ports={},
+        effective_instances=2,
+        degraded_reason=None,
+    )
+    context = pr.SpawnContext(
+        work_directory=work_dir,
+        port_plan=plan,
+        credentials={},
+        secret_values={},
+        secret_purposes={},
+        runner=_runner,
+        user_resolver=lambda _name: None,
+        runtime_validation=context_runtime_validation,
+    )
+
+    with pytest.raises(ProcessRuntimeError) as exc_info:
+        pr.spawn_world(manifest, world_index=0, context=context)
+
+    err = exc_info.value
+    assert err.stage == "spawn"
+    assert err.code == "spawn_failed"
+    assert err.process == failing_process
+    assert secret_host_path not in str(err)
+    assert "ENOSPC" in str(err)
+    assert "No space left on device" in str(err)
+
+    # Confirm spawn_world kept runtime_validation scoped to the control service while
+    # forwarding validation_lane=context.runtime_validation to every process.
+    recorded_by_name = {name: (rv, vl) for name, rv, vl in recorded_flags}
+    assert failing_process in recorded_by_name
+    for name, (rv, vl) in recorded_by_name.items():
+        assert rv is (context_runtime_validation and name == "agent")
+        assert vl is context_runtime_validation
+
+    if context_runtime_validation:
+        assert err.domain is FailureDomain.ENVIRONMENT
+        assert err.diagnostics == ()
+        assert "platform disk space limit (ENOSPC)" in str(err)
+    else:
+        assert err.domain is FailureDomain.INFRASTRUCTURE
+        assert len(err.diagnostics) == 1
+        diag = err.diagnostics[0]
+        assert diag.code == "runtime_spawn_infrastructure_failed"
+        assert diag.domain is FailureDomain.INFRASTRUCTURE
+        assert diag.owner is RepairOwner.INFRASTRUCTURE
+        assert diag.retryable is True
+        assert diag.location is not None
+        assert diag.location.process == failing_process
+        assert "platform disk space limit" not in str(err)
+        assert (
+            hosted_entrypoint._process_runtime_error_domain(err)
+            is FailureDomain.INFRASTRUCTURE
+        )
+        resolved = hosted_scheduler._resolve_2f_domain(err.code, err.domain)
+        assert resolved == ("spawn_failed", FailureDomain.INFRASTRUCTURE)
+        assert resolved[1] not in hosted_scheduler._SECTION_2F_NEVER_RETRIED
+
+
+@pytest.mark.parametrize(
     ("target", "expected_step"),
     [
         ("isolation", "step=copy_tree"),
@@ -364,6 +643,7 @@ def test_spawn_source_process_edquot_matches_build_time_infrastructure_domain(
             secret_purposes={},
             runner=_fake_runner,
             user_resolver=lambda _name: None,
+            runtime_validation=True,
         )
 
     err = exc_info.value

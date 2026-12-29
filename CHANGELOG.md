@@ -60,12 +60,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   `fi.alk.harness.diagnostics`, `fi.alk.harness.authoring_runtime_validation`, `fi.alk.harness.user_files`):
   `spawn_source_process` now logs and reports the failing step, error class, symbolic `errno`, and `strerror`
   without host paths. Disk-full errors (`ENOSPC`) during isolation or cache setup are classified as
-  `FailureDomain.ENVIRONMENT` (`platform disk space limit (ENOSPC)`) with no infrastructure diagnostic,
-  matching build time so large build trees remain repairable; other isolation and cache filesystem errors
-  (such as `EIO`, `EACCES`, or `EDQUOT`) attach a retryable `runtime_spawn_infrastructure_failed` diagnostic
-  for bounded infrastructure retries with zero `runtime_repair` loops. Build-created non-regular file errors
-  (FIFOs and Unix sockets, `not a folder, file or link`) and unrelated spawn errors (port conflicts, stdio
-  MCP rewrites, managed-engine spawn) keep their existing recovery paths.
+  `FailureDomain.ENVIRONMENT` (`platform disk space limit (ENOSPC)`) with no infrastructure diagnostic on the
+  runtime-validation lane so large build trees remain repairable, while staying `FailureDomain.INFRASTRUCTURE`
+  (retried) on real runs where multi-world fan-out or mid-run state can fill the sandbox disk. Other
+  isolation and cache filesystem errors (such as `EIO`, `EACCES`, or `EDQUOT`) attach a retryable
+  `runtime_spawn_infrastructure_failed` diagnostic for bounded infrastructure retries with zero
+  `runtime_repair` loops. Build-created non-regular file errors (FIFOs and Unix sockets,
+  `not a folder, file or link`) and unrelated spawn errors (port conflicts, stdio MCP rewrites,
+  managed-engine spawn) keep their existing recovery paths.
 - Serve an environment's agent brief with the task listing (`fi.alk.harness.ors_routes`,
   `fi.alk.harness.bundle_releases`): a packaged environment's `sample_agent.md` is sealed into its release as
   `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,

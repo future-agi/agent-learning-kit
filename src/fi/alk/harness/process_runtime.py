@@ -4678,6 +4678,7 @@ def spawn_source_process(
     egress_environment: dict[str, str] | None = None,
     site_key: str | None = None,
     runtime_validation: bool = False,
+    validation_lane: bool = False,
     build_inputs: Mapping[str, str] | None = None,
     declared_tool_args: Mapping[str, Sequence[str]] | None = None,
 ) -> SpawnedWorldProcess:
@@ -4699,7 +4700,14 @@ def spawn_source_process(
 
     `declared_tool_args` is the contract's argument names per tool; the world's door and the tool trace read a
     handler that takes all its arguments as one dict by them.
+
+    `runtime_validation` enables validation-only stdio stubbing and empty world-MCP addresses
+    (set only for the control service). `validation_lane` records that this spawn belongs to the
+    authoring runtime-validation lane for any process (including non-control processes) so
+    validation-lane `ENOSPC` stays repairable while real runs keep `ENOSPC` as retryable
+    infrastructure.
     """
+    is_validation_lane = validation_lane or runtime_validation
     customer_code_environment = dict(customer_code_environment or {})
     resolved_user = _resolve_process_user(
         process.user,
@@ -5010,7 +5018,9 @@ def spawn_source_process(
                 detail,
                 exc_info=True,
             )
-            if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+            if is_validation_lane and (
+                exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc))
+            ):
                 raise ProcessRuntimeError(
                     "spawn",
                     "spawn_failed",
@@ -5078,7 +5088,9 @@ def spawn_source_process(
             detail,
             exc_info=True,
         )
-        if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+        if is_validation_lane and (
+            exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc))
+        ):
             raise ProcessRuntimeError(
                 "spawn",
                 "spawn_failed",
@@ -8181,6 +8193,7 @@ def spawn_world(
                         context.runtime_validation
                         and name == manifest.runtime.control_service
                     ),
+                    validation_lane=context.runtime_validation,
                     build_inputs=context.build_inputs or None,
                     declared_tool_args=_declared_tool_args(context.bundle_dir)
                     if _TOOL_BINDINGS & effective_process.environment.keys()
