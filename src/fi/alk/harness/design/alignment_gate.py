@@ -2135,40 +2135,44 @@ def _audit_hybrid_world_seeding_stage_b(
         except (OSError, ValueError):
             po_in_base_world = False
 
-    seeded_ok = (not setup_is_empty) or po_in_base_world
+    # P1-A: Compute setup_seeds_po BEFORE the split=="test" INV-2 branch so a test-split
+    # scenario whose PO row was stripped by P0-2 (while a non-graded vendors row remained,
+    # or while grand_total/subtotal was graded) warns cleanly instead of deadlocking BLOCK!
+    setup_seeds_po = (
+        not setup_is_empty
+        and (po_number in setup_source or "purchase_orders" in setup_source)
+    )
+    seeded_ok = po_in_base_world or setup_seeds_po
     split = str(scenario_doc.get("split") or "train").strip().lower()
     occluded_set = {
         str(k)
         for k in (ground_truth.get("occluded_fields") or ())
         if isinstance(k, str)
     }
-    po_is_graded_field = "po_number" in fields and "po_number" not in occluded_set
-    # P0-2: On `split == "test"`, public `setup.py` MUST NOT leak a graded `po_number`.
-    # Warn rather than deadlocking against INV-2 if `po_number` is graded and absent from base world-ir.
-    if not seeded_ok and split == "test" and po_is_graded_field:
+    po_row_fields = ("po_number", "grand_total", "subtotal", "vendor_gstin", "vendor_name")
+    any_po_row_field_graded = any(
+        k in fields and k not in occluded_set for k in po_row_fields
+    )
+    if not seeded_ok and split == "test" and any_po_row_field_graded:
         return [
             AlignmentCheck(
                 id="hybrid.world_seeding",
                 stage="B",
                 claim="hybrid document scenario seeds its invoice PO/world state without leaking test-split graded GT",
-                observed="setup_empty=True, po_in_base_world=False, test_split_graded_po=True",
+                observed=(
+                    f"setup_empty={setup_is_empty}, setup_seeds_po={setup_seeds_po}, "
+                    "po_in_base_world=False, test_split_graded_po_fields=True"
+                ),
                 verdict="WARN",
                 severity="WARN",
             )
         ]
-    # P2-6: On non-empty setup.py (train split), also verify setup.py seeds the scenario PO or purchase_orders.
-    setup_seeds_po = (
-        not setup_is_empty
-        and (po_number in setup_source or "purchase_orders" in setup_source)
-    )
-    if not po_in_base_world and not setup_is_empty and not setup_seeds_po:
-        seeded_ok = False
     return [
         AlignmentCheck(
             id="hybrid.world_seeding",
             stage="B",
             claim="hybrid document scenario seeds its invoice PO/world state in setup.py or base world-ir.json",
-            observed=f"setup_empty={setup_is_empty}, po_in_base_world={po_in_base_world}",
+            observed=f"setup_empty={setup_is_empty}, setup_seeds_po={setup_seeds_po}, po_in_base_world={po_in_base_world}",
             verdict="PASS" if seeded_ok else "FAIL",
             severity="BLOCK",
         )

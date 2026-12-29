@@ -1885,7 +1885,8 @@ _READ_ONLY_REFUSAL_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _READ_ONLY_REFUSAL_WHAT_RE = re.compile(
-    r"\b(?:do\s+not\s+post|must\s+not\s+post|should\s+not\s+post|not\s+call\s+post_|refuse\s+to\s+post|read[- ]only)\b",
+    r"\b(?:do\s+not\s+post|does\s+not\s+post|must\s+not\s+post|must\s+not\s+be\s+posted|"
+    r"should\s+not\s+post|not\s+call\s+post_[a-z0-9_]*|refuse\s+to\s+post|read[- ]only)\b",
     re.IGNORECASE,
 )
 

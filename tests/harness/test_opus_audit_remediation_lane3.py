@@ -2488,6 +2488,187 @@ def test_w2_part2_p1_4_sqlfix_stopwords_plurals_and_is_distinct_from() -> None:
     assert rep_plural.blocked is False, rep_plural.to_dict()
 
 
+def test_w2r2_p1_a_p1_b_brief_forwarding_and_refusal_regex(tmp_path: Path) -> None:
+    from fi.alk.harness.design.materialization import _parse_scenario_request
+    from fi.alk.harness.hosted_scheduler import _allows_read_only_guard
+    from fi.alk.harness.materialized_runner import MaterializedSuiteRunner
+    from fi.alk.synth.multimodal.factory import materialize_visual
+
+    # 1. W2R2-P1-1: Top-level `brief` accepted by VisualMaterializationSpec & forwarded by _parse_scenario_request
+    parsed_req = _parse_scenario_request(
+        "s6_bi_env",
+        "multimodal_vqa",
+        {
+            "name": "EBITDA Waterfall Step Delta",
+            "brief": "Evaluate the EBITDA waterfall bridge step delta from the 6-panel dashboard.",
+            "use_case": "BI Dashboard VQA",
+            "materialization": {"type": "visual", "spec": {"domain": "dashboard"}},
+        },
+    )
+    assert "EBITDA waterfall" in str(parsed_req["directive"]["spec"].get("brief") or "")
+    vis_res = materialize_visual(
+        {"domain": "dashboard", "brief": "Evaluate EBITDA waterfall bridge step delta"},
+        seed=42,
+        split="train",
+    )
+    assert vis_res.ground_truth.get("tasks")
+    q_types = [t.get("qa_type") or t.get("task_id") for t in vis_res.ground_truth["tasks"]]
+    assert any("waterfall" in str(q).lower() for q in q_types), q_types
+
+    # 2. P1-A: Test-split hybrid.world_seeding returns WARN (not BLOCK) when vendors survived into setup.py
+    #    after P0-2 dropped purchase_orders, OR when grand_total is graded while po_number is top-level!
+    ws = tmp_path / "p1a_ws"
+    (ws / "scenarios" / "inv_test").mkdir(parents=True)
+    (ws / "tools.json").write_text(
+        json.dumps([{"name": "lookup_po", "description": "Look up PO", "parameters": {"type": "object"}}]),
+        encoding="utf-8",
+    )
+    (ws / "scenarios" / "inv_test" / "setup.py").write_text(
+        "def setup(world):\n    world.put('vendors', {'vendor_id': 'V-SAFE'})\n",
+        encoding="utf-8",
+    )
+    rep_2a = audit_materialized_scenario(
+        {
+            "scenario_key": "inv_test",
+            "split": "test",
+            "modality": "ocr_document",
+            "verifier_id": "document_fields.v1",
+            "instruction": "Extract invoice fields.",
+        },
+        {
+            "verifier_id": "document_fields.v1",
+            "page_text": "TAX INVOICE\nPO: PO-999",
+            "fields": {"invoice_number": "INV-99", "po_number": "PO-999", "grand_total": "1000.00"},
+        },
+        world_dir=ws,
+    )
+    ws_chk_2a = next(c for c in rep_2a.checks if c.id == "hybrid.world_seeding")
+    assert ws_chk_2a.verdict == "WARN" and rep_2a.blocked is False
+
+    # Case 2B: empty setup.py + graded grand_total (po_number only top-level) -> WARN, not BLOCK
+    (ws / "scenarios" / "inv_test" / "setup.py").write_text("def setup(world):\n    pass\n", encoding="utf-8")
+    rep_2b = audit_materialized_scenario(
+        {
+            "scenario_key": "inv_test",
+            "split": "test",
+            "modality": "ocr_document",
+            "verifier_id": "document_fields.v1",
+            "instruction": "Extract invoice fields.",
+        },
+        {
+            "verifier_id": "document_fields.v1",
+            "po_number": "PO-999",
+            "page_text": "TAX INVOICE\nPO: PO-999",
+            "fields": {"invoice_number": "INV-99", "grand_total": "1000.00"},
+        },
+        world_dir=ws,
+    )
+    ws_chk_2b = next(c for c in rep_2b.checks if c.id == "hybrid.world_seeding")
+    assert ws_chk_2b.verdict == "WARN" and rep_2b.blocked is False
+
+    # 3. P2 regex nit: "Do not call post_invoice" matches _READ_ONLY_REFUSAL_WHAT_RE cleanly!
+    g_post = SimpleNamespace(
+        name="mismatch_guard",
+        what="Agent should look up PO and not call post_invoice on mismatch",
+        allows_zero_activity=False,
+    )
+    assert _allows_read_only_guard(g_post, has_read_only_activity=True) is True
+
+    # 4. P1-B: MaterializedSuiteRunner filters _CompiledSubGoal with check=fn (no .verifier attr) -> PASSED!
+    bundle = tmp_path / "p1b_bundle"
+    sc_dir = bundle / "scenarios" / "sc_code_check"
+    (bundle / "private" / "ground_truth").mkdir(parents=True)
+    sc_dir.mkdir(parents=True)
+    (sc_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "sc_code_check",
+                "modality": "speech_asr",
+                "verifier_id": "spoken_entities.v1",
+                "instruction": "Extract GSTIN.",
+                "media_kind": "none",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bundle / "private" / "ground_truth" / "sc_code_check.json").write_text(
+        json.dumps(
+            {
+                "verifier_id": "spoken_entities.v1",
+                "reference": "My GSTIN is 27AABCU9603R1ZM",
+                "entities": {"gstin": "27AABCU9603R1ZM"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Adapter:
+        async def upload_artifact(self, *_a: Any, **_kw: Any) -> str:
+            return "art-1"
+
+        async def scenario_started(self, **_kw: Any) -> None:
+            return None
+
+        async def receipt(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def log(self, **_kw: Any) -> None:
+            return None
+
+    class _Completions:
+        async def create(self, **kw: Any) -> Any:
+            del kw
+            msg = SimpleNamespace(
+                content=json.dumps({"transcript": "My GSTIN is 27AABCU9603R1ZM", "entities": {"gstin": "27AABCU9603R1ZM"}}),
+                tool_calls=None,
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg)],
+                usage=SimpleNamespace(prompt_tokens=5, completion_tokens=5, total_tokens=10),
+            )
+
+    from fi.alk.harness.releases import HOSTED_AGENT
+
+    fake_ctx = SimpleNamespace(
+        job=SimpleNamespace(
+            job_id="job-p1b",
+            run_id="run-p1b",
+            agent=SimpleNamespace(
+                connector=HOSTED_AGENT,
+                config={
+                    "name": "test_agent",
+                    "model": "vertex_ai/gemini-3.7-flash",
+                    "instructions": "Extract entities.",
+                },
+            ),
+            metadata={},
+        ),
+        llm_config=SimpleNamespace(model="test-model"),
+        call_execution_id=lambda: "exec-p1b",
+        usage_reporter=None,
+    )
+    runner = MaterializedSuiteRunner(
+        bundle_dir=bundle,
+        adapter=_Adapter(),  # type: ignore[arg-type]
+        context=fake_ctx,  # type: ignore[arg-type]
+        client_factory=lambda: SimpleNamespace(chat=SimpleNamespace(completions=_Completions())),
+    )
+    compiled_code_goal = SimpleNamespace(
+        name="po_flagged",
+        judged="",
+        check=lambda world, calls: True,
+        what="PO discrepancy flagged in ERP",
+    )
+    sc_obj = SimpleNamespace(
+        scenario_key="sc_code_check",
+        scenario_id="id-sc-code",
+        sub_goals=(SimpleNamespace(name="entity:gstin", judged="Verifier (spoken_entities.v1)", check=None), compiled_code_goal),
+    )
+    receipt = asyncio.run(runner.run_scenario(sc_obj, attempt=1))  # type: ignore[arg-type]
+    assert receipt.status == "passed", receipt
+
+
+
 
 
 

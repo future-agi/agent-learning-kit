@@ -333,6 +333,7 @@ class VisualMaterializationSpec(BaseModel):
     height: int | None = None
     viewport_width: int | None = None
     viewport_height: int | None = None
+    brief: str | None = None
     prompt: str | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
     max_retries: int = Field(default=3, ge=0, le=10)

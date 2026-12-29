@@ -1071,6 +1071,13 @@ def test_p0_2_bbox_grounding_coordinate_frames_and_anti_weakening_guards() -> No
         target,
     ).status is Status.PASSED
 
+    # 4b. W2R2-P2-1: Playwright/DOMRect {x, y, width, height} top-left corner is NOT treated as companion click point
+    d_domrect = _grade(
+        json.dumps({"x": 716, "y": 446, "width": 296, "height": 44}),
+        target,
+    )
+    assert d_domrect.status is Status.PASSED and d_domrect.score is not None and d_domrect.score > 0.75
+
     # 5. Anti-weakening & out-of-range guards
     assert _grade(
         json.dumps({"bbox": [161, 511, 250, 548], "coord_space": "pixels"}),

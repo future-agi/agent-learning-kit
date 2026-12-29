@@ -588,7 +588,7 @@ def _extract_json_object_for_mapping(answer: str) -> dict[str, Any] | None:
         parsed = json.loads(text)
         if isinstance(parsed, dict):
             return parsed
-    except ValueError:
+    except (ValueError, RecursionError):
         pass
     fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
     if fenced:
@@ -596,7 +596,7 @@ def _extract_json_object_for_mapping(answer: str) -> dict[str, Any] | None:
             parsed = json.loads(fenced.group(1))
             if isinstance(parsed, dict):
                 return parsed
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     start = text.find("{")
     end = text.rfind("}")
@@ -605,7 +605,7 @@ def _extract_json_object_for_mapping(answer: str) -> dict[str, Any] | None:
             parsed = json.loads(text[start : end + 1])
             if isinstance(parsed, dict):
                 return parsed
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     return None
 
@@ -840,7 +840,7 @@ def _parse_maybe_json_mapping(raw: Any) -> Mapping[str, Any] | None:
         if stripped.startswith("{") and stripped.endswith("}"):
             try:
                 parsed = json.loads(stripped)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return None
             if isinstance(parsed, Mapping):
                 return parsed
@@ -4419,16 +4419,26 @@ class MaterializedSuiteRunner:
                 call_summary=call_summary,
             )
 
-        # P1-5: Filter out non-corpus world-only goals (hybrid code checks / state: / calls:)
-        # identically to HostedScheduler, and derive terminal status via `terminal_verdict.decide`
-        # so standalone MaterializedSuiteRunner and HostedScheduler NEVER disagree on `held=None`.
+        # P1-B / P1-5: Filter out non-corpus world-only goals (hybrid code checks / LLM /
+        # state: / calls:) identically to HostedScheduler (`_CompiledSubGoal` carries
+        # `check` & `judged` rather than `verifier`), then route through `decide_terminal`.
         raw_declared = list(getattr(scenario, "sub_goals", None) or ())
-        declared_goals = [
-            g
-            for g in raw_declared
-            if not str(getattr(g, "name", "") or "").strip().lower().startswith(("state:", "calls:"))
-            and str(getattr(g, "verifier", "") or "").strip().lower() not in ("code", "llm")
-        ]
+
+        def _is_corpus_verifier_goal(goal: Any) -> bool:
+            gname = str(getattr(goal, "name", "") or "").strip().lower()
+            if gname.startswith(("state:", "calls:")):
+                return False
+            if callable(getattr(goal, "check", None)):
+                return False
+            g_ver = str(getattr(goal, "verifier", "") or "").strip().lower()
+            if g_ver in ("code", "llm"):
+                return False
+            g_judged = str(getattr(goal, "judged", "") or "").strip()
+            if g_judged and not g_judged.startswith("Verifier ("):
+                return False
+            return True
+
+        declared_goals = [g for g in raw_declared if _is_corpus_verifier_goal(g)]
         sub_goals, evaluations = build_materialized_verdict_parts(
             grade,
             declared_goals=declared_goals,

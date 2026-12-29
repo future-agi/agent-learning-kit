@@ -4911,6 +4911,13 @@ def _parse_scenario_request(
     if top_prompt and not has_spec_prompt:
         spec_mut_initial["prompt"] = top_prompt
         directive = {"type": str(directive.get("type") or ""), "spec": spec_mut_initial}
+    # W2R2-P1-1: Forward scenario `brief` into visual directives so dashboard QA templates
+    # align with the scenario brief when `spec.brief` was omitted.
+    if str(directive.get("type") or "") == "visual" and brief:
+        vis_spec = dict(directive.get("spec") or {})
+        if not str(vis_spec.get("brief") or "").strip():
+            vis_spec["brief"] = brief
+            directive = {"type": "visual", "spec": vis_spec}
     raw_facts = args.get("scenario_facts")
     if raw_facts is not None and not isinstance(raw_facts, Mapping):
         raise ValueError(f"scenario {name!r}: 'scenario_facts' must be a JSON object")

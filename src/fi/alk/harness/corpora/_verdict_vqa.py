@@ -303,7 +303,7 @@ def _extract_pred_geometry_with_source(
             w = _as_finite_float(obj["width"])
             h = _as_finite_float(obj["height"])
             if x is not None and y is not None and w is not None and h is not None and w > 0 and h > 0:
-                return ("bbox", (x, y, x + w, y + h), None)
+                return ("bbox", (x, y, x + w, y + h), "xywh")
         if "x" in obj and "y" in obj:
             x = _as_finite_float(obj["x"])
             y = _as_finite_float(obj["y"])
@@ -361,7 +361,11 @@ def _parse_bbox_or_point_prediction(
                 declared_space = _extract_declared_coord_space(
                     obj, geom[1], source_key=geom[2]
                 )
-                companion_pt = _extract_companion_point(obj) if geom[0] == "bbox" else None
+                companion_pt = (
+                    _extract_companion_point(obj)
+                    if geom[0] == "bbox" and geom[2] != "xywh"
+                    else None
+                )
                 return geom[0], geom[1], None, declared_space, companion_pt
 
     # Fallback: extract bracketed/parenthesized 4-tuple or 2-tuple from prose.

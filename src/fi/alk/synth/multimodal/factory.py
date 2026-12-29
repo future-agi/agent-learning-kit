@@ -206,6 +206,7 @@ _FORWARDED_VISUAL_EXTRA_KEYS: frozenset[str] = frozenset(
         "dropdown_options",
         "max_questions",
         "multi_task",
+        "brief",
     }
 )
 
@@ -1066,7 +1067,7 @@ def materialize_visual(
             dash_max_q = 3
         else:
             dash_max_q = 1
-        dash_brief = str(dash_extra.get("brief") or parsed.prompt or "").strip() or None
+        dash_brief = str(parsed.brief or dash_extra.get("brief") or parsed.prompt or "").strip() or None
         qas = generate_dashboard_qa(
             dash,
             seed=int(seed) ^ 0x3A4B5C6D,
