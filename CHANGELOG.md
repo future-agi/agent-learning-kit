@@ -42,6 +42,11 @@ All notable release changes for Agent Learning Kit are tracked here.
   `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,
   closed with the date and time of that episode's world. Absent when the environment has no brief; the `ors`
   shape is unchanged. Packaged environments get new digests and need a re-seal.
+- A Hayhooks pipeline wrapper runs as a callable agent (`fi.alk.harness.callback_http_adapter`): `setup()` is
+  called before the first turn of a `BasePipelineWrapper` subclass, `module:PipelineWrapper` finds the run method
+  the class overrides, `run_chat_completion` gets its `model`, `messages` and `body`, and a streamed reply is read
+  whole. Before, the class was refused as having no runnable method, or its turns failed on what `setup()` creates.
+  Every other class, function and generator is called and read as before.
 - Open the TRL default system prompt with the environment's agent brief (`fi.alk.trainer_adapters.trl`):
   `environment_factory` reads `agent_brief` from the probe episode's listing and puts it before the generic
   tool-use lines. With `tools=`, pass `agent_brief=` too ("" for none); a row with its own `system` message is
