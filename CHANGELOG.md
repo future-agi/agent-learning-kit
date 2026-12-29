@@ -10,19 +10,21 @@ All notable release changes for Agent Learning Kit are tracked here.
   `fi.alk.harness.authoring_runtime_validation`, TH-16758): hosted sandbox runs (using the shared
   `is_hosted_sandbox_execution` signal, leaving local developer runs identical to prior behavior) now refuse
   exact minor or patch pins outside the shipped interpreters at plan time, default `UV_PYTHON_DOWNLOADS=never`
-  at build time (honoring explicit host or `build_environment` overrides), classify blocked managed-CPython
-  download failures without transient retries, and map `python_version_unsupported` in `_fallback_diagnostic`
-  from structured error origin (`GeneratedRuntimeError` or `ProcessRuntimeError` `build`/`runtime_unsupported`)
-  rather than error-message substrings. Plan, build, and validation share `repo_admits_shipped_python` to
-  attach source-owned `python_version_unsupported` only when the repository's own `requires-python` or
-  `[tool.uv].environments` excludes every shipped interpreter and no Compose file or other runnable Python
-  package admits one (skipping `docs/`, `examples/`, `tests/`, `fixtures/`, and tool-only `pyproject.toml`
-  files). Interpreter selection keeps `_minor_in_specifier` unchanged while admissibility and classification
-  use `specifier_admits_minor` so exact patch pins such as `==3.12.3` stay repairable. Ordinary `pip`
-  install failures that print ignored older package versions, monorepo/Compose repositories with a runnable
-  alternative, conflicts caused only by `runtime.version` or a stale `.python-version` on a compatible
-  repository, Docker image tags, and package downloads whose names contain `python` keep their existing
-  behavior.
+  at build time (honoring explicit `build_environment` overrides and hosted ambient overrides while leaving
+  local builds unchanged), classify blocked managed-CPython download failures without transient retries, and
+  map `python_version_unsupported` in `_fallback_diagnostic` from structured error origin
+  (`GeneratedRuntimeError` or `ProcessRuntimeError` `build`/`runtime_unsupported`) rather than error-message
+  substrings. Plan, build, and validation share `repo_admits_shipped_python` to attach source-owned
+  `python_version_unsupported` only when the repository's own `requires-python` or `[tool.uv].environments`
+  excludes every shipped interpreter and no Compose file or other runnable Python package admits one
+  (skipping `docs/`, `examples/`, `tests/`, `fixtures/`, and tool-only `pyproject.toml` files). Interpreter
+  selection (`_minor_in_specifier`) and generic failure classification (`_specifier_supports_any_native`)
+  keep prior behavior unchanged while hosted admissibility (`_pyproject_admits_native_python`) uses
+  `specifier_admits_minor` so exact shipped-minor patch pins such as `==3.12.3` are not refused at plan time.
+  Ordinary `pip` install failures that print ignored older package versions, monorepo/Compose repositories
+  with a runnable alternative, conflicts caused only by `runtime.version` or a stale `.python-version` on a
+  compatible repository, Docker image tags, and package downloads whose names contain `python` keep their
+  existing behavior.
 - Tool calls of a Python agent that the harness starts for each turn are read again
   (`fi.alk.harness.simulation_mark_bootstrap`) when it is started with `uv run ... python` or by a relative path such
   as `.venv/bin/python`, as uv, pip and Poetry projects are: the startup hook now hands its signing token to that

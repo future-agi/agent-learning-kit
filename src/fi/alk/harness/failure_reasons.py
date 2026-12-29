@@ -817,9 +817,10 @@ def classify_npm_lockfile(build_log: str) -> FailureReason | None:
 def specifier_admits_minor(minor: str, specifier: SpecifierSet) -> bool:
     """Return True if any patch release of ``minor`` satisfies ``specifier``.
 
-    Used for admissibility and failure classification (e.g. recognizing exact patch pins
-    such as ``==3.12.3`` or bounded patch intervals within a shipped minor), never for
-    choosing which interpreter minor to execute.
+    Used for hosted admissibility checks (e.g. recognizing exact patch pins such as
+    ``==3.12.3`` or bounded patch intervals within a shipped minor in
+    ``_pyproject_admits_native_python``), never for choosing which interpreter minor
+    to execute or for generic ``classify_python_version`` matching.
     """
     from packaging.version import InvalidVersion, Version
 
@@ -866,6 +867,7 @@ def _specifier_supports_any_native(
     """Return True if any minor in ``native_pythons`` satisfies ``specifier_text``, False if none,
     or None if ``specifier_text`` is not a parseable version/specifier."""
     from packaging.specifiers import InvalidSpecifier, SpecifierSet
+    from packaging.version import Version
 
     cleaned = specifier_text.strip()
     if not cleaned:
@@ -879,7 +881,10 @@ def _specifier_supports_any_native(
         return None
     if not str(spec):
         return None
-    return any(specifier_admits_minor(minor, spec) for minor in native_pythons)
+    for minor in native_pythons:
+        if Version(f"{minor}.0") in spec or Version(f"{minor}.9999") in spec:
+            return True
+    return False
 
 
 def classify_python_version(

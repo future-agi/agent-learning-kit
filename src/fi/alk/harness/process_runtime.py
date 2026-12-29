@@ -2536,7 +2536,7 @@ def _classify_build_step_failure(
             if rel_dir in ("", ".")
             else f"{rel_dir}/pyproject.toml"
         )
-        token = "requires-python" if requires_python else "environments"
+        token = "requires-python" if requires_python or not hosted else "environments"
         line_no = find_pyproject_line(pyproject_path, token)
         if is_portable_relative_path(rel_pyproject) and line_no is not None:
             pyproject_evidence = (
@@ -3049,7 +3049,7 @@ def build_process_tree(
         require_declared_user=require_declared_user
     )
     ambient_uv_downloads = (os.environ.get("UV_PYTHON_DOWNLOADS") or "").strip()
-    if ambient_uv_downloads:
+    if hosted_build and ambient_uv_downloads:
         env.setdefault("UV_PYTHON_DOWNLOADS", ambient_uv_downloads)
     elif hosted_build:
         # Hosted sandbox egress blocks CPython downloads; fail immediately on unshipped minors instead of retrying.
@@ -3151,9 +3151,12 @@ def build_process_tree(
             )
             if (
                 network_attempt < max(0, build_step_network_retries)
-                and not _is_missing_interpreter_build_output(
-                    f"{result.stderr or ''}\n{result.stdout or ''}",
-                    hosted=hosted_build,
+                and not (
+                    hosted_build
+                    and _is_missing_interpreter_build_output(
+                        f"{result.stderr or ''}\n{result.stdout or ''}",
+                        hosted=True,
+                    )
                 )
                 and _is_transient_build_network_failure(result)
             ):

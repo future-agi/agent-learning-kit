@@ -398,15 +398,28 @@ def test_build_process_tree_uv_python_downloads_hosted_only_and_respects_overrid
     )
     assert "UV_PYTHON_DOWNLOADS" not in seen_envs[-1]
 
-    # Local run honors an explicit host UV_PYTHON_DOWNLOADS value.
-    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "automatic")
+    # Local run drops ambient UV_PYTHON_DOWNLOADS (matching dev) so a shell's
+    # "never" or "manual" does not block local uv from downloading Python,
+    # while still honoring an explicit process build_environment entry.
+    for ambient_value in ("never", "manual", "automatic"):
+        monkeypatch.setenv("UV_PYTHON_DOWNLOADS", ambient_value)
+        pr.build_process_tree(
+            _source_process(build_commands=[["uv", "sync"]]),
+            source_root=tmp_path / "source",
+            build_root=tmp_path / f"build-local-env-{ambient_value}",
+            run=fake_run,
+        )
+        assert "UV_PYTHON_DOWNLOADS" not in seen_envs[-1]
     pr.build_process_tree(
-        _source_process(build_commands=[["uv", "sync"]]),
+        _source_process(
+            build_commands=[["uv", "sync"]],
+            build_environment={"UV_PYTHON_DOWNLOADS": "manual"},
+        ),
         source_root=tmp_path / "source",
-        build_root=tmp_path / "build-local-env",
+        build_root=tmp_path / "build-local-proc-override",
         run=fake_run,
     )
-    assert seen_envs[-1]["UV_PYTHON_DOWNLOADS"] == "automatic"
+    assert seen_envs[-1]["UV_PYTHON_DOWNLOADS"] == "manual"
     monkeypatch.delenv("UV_PYTHON_DOWNLOADS", raising=False)
 
     # Hosted sandbox via ALK_HOSTED_EXECUTION=1 defaults to UV_PYTHON_DOWNLOADS=never.
@@ -1134,14 +1147,14 @@ def test_exact_patch_pin_in_requires_python_admits_shipped_minor_and_rejects_uns
     _set_hosted_env(monkeypatch)
     from packaging.specifiers import SpecifierSet
 
-    for shipped_spec, expected_minor in (
-        ("==3.12.3", "3.12"),
-        ("==3.11.9", "3.11"),
-        ("==3.13.1", "3.13"),
-        ("==3.14.0", "3.14"),
-        ("===3.12.3", "3.12"),
-        (">=3.11,==3.12.3", "3.12"),
-        (">=3.12.1,<3.12.9", "3.12"),
+    for shipped_spec, expected_minor, expect_generic_classifier_none in (
+        ("==3.12.3", "3.12", False),
+        ("==3.11.9", "3.11", False),
+        ("==3.13.1", "3.13", False),
+        ("==3.14.0", "3.14", True),
+        ("===3.12.3", "3.12", False),
+        (">=3.11,==3.12.3", "3.12", False),
+        (">=3.12.1,<3.12.9", "3.12", False),
     ):
         assert specifier_admits_minor(expected_minor, SpecifierSet(shipped_spec)) is True
         assert (
@@ -1150,7 +1163,12 @@ def test_exact_patch_pin_in_requires_python_admits_shipped_minor_and_rejects_uns
             )
             is True
         )
-        assert classify_python_version(shipped_spec) is None
+        classified = classify_python_version(shipped_spec)
+        if expect_generic_classifier_none:
+            assert classified is None
+        else:
+            assert classified is not None
+            assert classified.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
 
     for unshipped_spec in (
         "==3.10.12",
@@ -1170,7 +1188,7 @@ def test_exact_patch_pin_in_requires_python_admits_shipped_minor_and_rejects_uns
         assert unshipped_reason is not None
         assert unshipped_reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
 
-    # ==3.12.3 with stale .python-version 3.10 or unrelated build error stays repairable.
+    # ==3.12.3 with stale .python-version 3.10 or unrelated build error stays repairable on hosted.
     shipped_dir = tmp_path / "shipped_patch"
     shipped_dir.mkdir()
     (shipped_dir / "agent.py").write_text("print('hi')\n", encoding="utf-8")
@@ -1206,7 +1224,18 @@ def test_exact_patch_pin_in_requires_python_admits_shipped_minor_and_rejects_uns
                 stderr="error: Failed to build `psycopg2==2.9.9`\n  pg_config executable not found.\n",
             ),
         )
-    assert extra_exc.value.reason is None
+    assert extra_exc.value.code == "build_failed"
+    extra_val = RuntimeValidationError(
+        "runtime",
+        f"ProcessRuntimeError: {extra_exc.value}",
+        reason=extra_exc.value.reason,
+        origin_error_type="ProcessRuntimeError",
+        origin_stage=extra_exc.value.stage,
+        origin_code=extra_exc.value.code,
+    )
+    extra_diag = _fallback_diagnostic(extra_val)
+    assert extra_diag.code == "generated_runtime_plan_invalid"
+    assert extra_diag.owner is RepairOwner.AUTHORING
 
     # ==3.10.12 with .python-version 3.10 still refuses immediately as source-owned.
     unshipped_dir = tmp_path / "unshipped_patch"
@@ -1625,8 +1654,9 @@ def test_minor_selection_keeps_dev_behavior_separate_from_patch_admissibility(
     assert _minor_in_specifier("3.12", patch_31210) is False
     assert _native_python_minor("3.10", patch_31210, lambda _v: True) == "3.10"
 
-    # Admissibility helper still recognizes exact shipped-minor patch pins (e.g. ==3.12.3)
-    # so repairability checks and failure classification do not falsely refuse them.
+    # Hosted admissibility recognizes exact shipped-minor patch pins (e.g. ==3.12.3)
+    # so hosted plan-time checks do not refuse them, while generic classify_python_version
+    # preserves dev's .0 / .9999 check so ==3.12.10 still classifies and asks as on dev.
     patch_3123 = SpecifierSet("==3.12.3")
     assert _minor_in_specifier("3.12", patch_3123) is False
     assert specifier_admits_minor("3.12", patch_3123) is True
@@ -1637,7 +1667,104 @@ def test_minor_selection_keeps_dev_behavior_separate_from_patch_admissibility(
         encoding="utf-8",
     )
     assert repo_admits_shipped_python(shipped_patch_repo, shipped_patch_repo) is True
-    assert classify_python_version("==3.12.3") is None
+    reason_31210 = classify_python_version("==3.12.10")
+    assert reason_31210 is not None
+    assert reason_31210.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+
+def test_uninstalled_patch_pin_31210_preserves_python_version_unsupported_and_ask(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_local_env(monkeypatch)
+    repo = tmp_path / "patch31210"
+    repo.mkdir()
+    (repo / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.12.10"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(pr.ProcessRuntimeError) as build_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["uv", "sync", "--python", "python3.12"]],
+            ),
+            source_root=repo,
+            build_root=tmp_path / "build-local",
+            run=lambda step, *, cwd, env, **k: subprocess.CompletedProcess(
+                step,
+                1,
+                stdout="",
+                stderr=(
+                    "error: The requested interpreter resolved to Python 3.12.3, "
+                    "which is incompatible with the project's Python requirement: `==3.12.10`\n"
+                ),
+            ),
+        )
+    assert build_exc.value.code == "build_failed"
+    assert build_exc.value.reason is not None
+    assert build_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+    val_exc = RuntimeValidationError(
+        "runtime",
+        f"ProcessRuntimeError: {build_exc.value}",
+        reason=build_exc.value.reason,
+        origin_error_type="ProcessRuntimeError",
+        origin_stage=build_exc.value.stage,
+        origin_code=build_exc.value.code,
+    )
+    decision = RepairController(
+        input_policy=InputPolicy.from_job(_job(input_requests_enabled=True))
+    ).decide(
+        CandidateObservation(
+            candidate_hash="sha256:patch31210",
+            phase=RepairPhase.RUNTIME,
+            diagnostics=(_fallback_diagnostic(val_exc),),
+        ),
+        error=val_exc,
+        source=repo,
+    )
+    assert decision.action is RepairAction.ASK
+    assert decision.request is not None
+    assert decision.request.subject == "python_version"
+
+
+def test_uv_environments_evidence_line_is_hosted_only(tmp_path: Path) -> None:
+    repo = tmp_path / "uv_env_only"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        '[tool.uv]\nenvironments = ["python_version == \'3.10\'"]\n',
+        encoding="utf-8",
+    )
+    log = "Requires-Python: ==3.10.*\n"
+
+    local_reason = pr._classify_build_step_failure(
+        repo,
+        ".",
+        log,
+        source_root=repo,
+        hosted=False,
+    )
+    assert local_reason is not None
+    assert local_reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+    assert local_reason.evidence == ()
+
+    hosted_reason = pr._classify_build_step_failure(
+        repo,
+        ".",
+        log,
+        missing_interpreter=True,
+        source_root=repo,
+        hosted=True,
+    )
+    assert hosted_reason is not None
+    assert hosted_reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+    assert len(hosted_reason.evidence) == 1
+    assert hosted_reason.evidence[0].source_path == "pyproject.toml"
+    assert hosted_reason.evidence[0].line == 5
 
 
 def test_structured_error_origin_classifies_without_message_markers(
