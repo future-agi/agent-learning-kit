@@ -2534,19 +2534,18 @@ def contract_tools(
                         },
                         "required": ["id"],
                     },
-                    "description": "Agents or graph nodes this app orchestrates or hands work to, if any: an id no "
-                    "other worker has, the name the app gives the node or agent (its spans carry it), the names of the "
-                    "tools above that it holds, separate when its tools run through code of their own, with "
-                    "address_env naming the environment variable that code reads for its tools' base address, "
+                    "description": "Agents or orchestration nodes this app delegates or routes work through, if any: "
+                    "an id no other worker has, the name the app gives the node or agent (its spans carry it), the "
+                    "names of the tools above that it holds, separate when its tools run through code of their own, "
+                    "with address_env naming the environment variable that code reads for its tools' base address, "
                     "allowed_tools when it may use fewer tools than its code holds, process naming the environment "
                     "process that runs it alone when the app serves it as its own service, prompt_from (file and line "
                     "range where its prompt is written) or instructions (if built dynamically), parent (the parent "
                     "worker id for nested sub-agents; omit for direct children of the coordinator), and transitions "
-                    "(ids of downstream workers or graph nodes it delegates, routes, or hands off to). In multi-node "
-                    "graphs (such as LangGraph), include deterministic Python router or supervisor entry nodes (for "
-                    "example a supervisor node routing START -> supervisor -> {billing, incident}) in workers even "
-                    "when they have no LLM, prompt, or tools, with empty tools/instructions and transitions naming "
-                    "their downstream nodes. Leave out for a single agent that hands no work on.",
+                    "(ids of downstream workers or nodes it delegates, routes, or hands off to). A node that only "
+                    "routes work between other nodes, with no model, prompt, or tools, is still a worker: include it "
+                    "with empty tools and instructions and transitions naming its downstream nodes. Leave out for a "
+                    "single agent that hands no work on.",
                 },
                 "data_schema": {
                     "type": "object",

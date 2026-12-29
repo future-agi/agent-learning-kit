@@ -90,10 +90,9 @@ Find, in roughly this order:
    `system_prompt_from` and only its delegated/child agents in `workers`; if all agents are peer
    handoff or crew members with no separate coordinator prompt, put each member in `workers` with
    its own `prompt_from` and avoid repeating those same lines in `system_prompt_from` (or tag each
-   repeated slice with its `worker_id`). When the entry node is a deterministic code router or
-   supervisor with no LLM, prompt, or tools (such as a LangGraph supervisor node routing start to
-   specialists), include that router node in `workers` as well (with empty `tools`, no `prompt_from`,
-   and `transitions` naming the downstream nodes it routes to) rather than omitting it.
+   repeated slice with its `worker_id`). A node that only routes work between other nodes, with no
+   model, prompt, or tools, is still a worker: include it in `workers` with empty `tools`, no
+   `prompt_from`, and `transitions` naming the downstream nodes it routes to, rather than omitting it.
 
 2. **Argument names and types.** Read the signature. An argument declared as a list is a
    different tool from one declared as a single value, and an environment built on the wrong one

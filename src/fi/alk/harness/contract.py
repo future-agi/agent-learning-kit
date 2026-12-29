@@ -560,12 +560,10 @@ class PromptSource(BaseModel):
 
 
 class DeclaredWorker(BaseModel):
-    """An agent or orchestration graph node the app delegates or routes work through, as its source declares it.
+    """An agent or orchestration node the app delegates or routes work through, as its source declares it.
 
-    Includes both LLM sub-agents/specialists and deterministic code router or supervisor nodes (for example a
-    LangGraph ``supervisor(state)`` entry node routing ``START -> supervisor -> {billing, incident}``) even when
-    the router node has no LLM, prompt, or tools — recorded with empty ``tools``/``instructions`` and its outgoing
-    ``transitions``.
+    A node that only routes work between other nodes, with no model, prompt, or tools, is still a worker:
+    record it with empty ``tools`` and ``instructions``, and with ``transitions`` naming its downstream nodes.
 
     Declared is not observed: a run shows whether the worker actually took part, from the spans the app exports.
     ``name`` is the name the app gives the agent, because that is the name its spans carry.
