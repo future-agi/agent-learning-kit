@@ -164,7 +164,11 @@ def _call_hayhooks_method(
     method: Any, payload: dict[str, Any], method_name: str | None = None
 ) -> Any:
     """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
-    name = method_name if method_name is not None else getattr(method, "__name__", "")
+    name = (
+        method_name
+        if method_name in _HAYHOOKS_RUN_METHODS
+        else getattr(method, "__name__", "")
+    )
     try:
         params = inspect.signature(method).parameters
     except (TypeError, ValueError):
@@ -182,7 +186,11 @@ def _call_hayhooks_method(
 
 def _can_fill_hayhooks_method(method: Any, method_name: str | None = None) -> bool:
     """Whether the adapter can satisfy every required parameter of a candidate wrapper method."""
-    name = method_name if method_name is not None else getattr(method, "__name__", None)
+    name = (
+        method_name
+        if method_name in _HAYHOOKS_RUN_METHODS
+        else getattr(method, "__name__", None)
+    )
     try:
         params = inspect.signature(method).parameters
     except (TypeError, ValueError):
@@ -201,7 +209,11 @@ def _can_fill_hayhooks_method(method: Any, method_name: str | None = None) -> bo
 
 def _adapt_hayhooks_method(method: Any, method_name: str | None = None) -> Any:
     """A bound Hayhooks run method as a one-payload callable; anything else unchanged."""
-    name = method_name if method_name is not None else getattr(method, "__name__", None)
+    name = (
+        method_name
+        if method_name in _HAYHOOKS_RUN_METHODS
+        else getattr(method, "__name__", None)
+    )
     if (
         name not in _HAYHOOKS_RUN_METHODS
         or _hayhooks_base(type(getattr(method, "__self__", None))) is None

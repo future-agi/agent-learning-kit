@@ -2913,19 +2913,36 @@ def test_hayhooks_decorated_run_chat_completion_without_wraps_falls_back_to_run_
         "        return f'chat:{tenant_id}'\n"
         "\n"
         "    def run_api(self, question: str) -> str:\n"
-        "        return f'api-extra:{question}'\n",
+        "        return f'api-extra:{question}'\n"
+        "\n"
+        "class AliasedChatWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    def run_chat_completion(self, model, messages, body):\n"
+        "        return 'chat:' + '|'.join(m['content'] for m in messages)\n"
+        "\n"
+        "    def run_api(self, question: str):\n"
+        "        yield f'stream:{question}'\n"
+        "\n"
+        "_aliased = AliasedChatWrapper()\n"
+        "_aliased.setup()\n"
+        "chat_handler = _aliased.run_chat_completion\n"
+        "api_handler = _aliased.run_api\n",
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     with _isolated_modules("hayhooks", "hh_decorated_fixture"):
-        for cls_name, expected in (
+        for target_name, expected in (
             ("DecoratedChatAndApiWrapper", "api:weather"),
             ("DecoratedExtraChatAndApiWrapper", "api-extra:weather"),
+            ("chat_handler", "chat:weather"),
+            ("api_handler", "stream:weather"),
         ):
             module = _load_fresh_adapter_module(
                 monkeypatch,
-                f"hh_decorated_fixture:{cls_name}",
-                module_name=f"cb_hh_dec_{cls_name}",
+                f"hh_decorated_fixture:{target_name}",
+                module_name=f"cb_hh_dec_{target_name}",
             )
             cb = module._load_callback()
             turn = _run_adapter_turn(
