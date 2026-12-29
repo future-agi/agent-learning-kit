@@ -53,6 +53,7 @@ from .browser_environment import remote_cua_surface
 from .contract import AgentContract
 from .diagnostics import DiagnosticLocation, RepairOwner
 from .failure_reasons import (
+    REASON_OWNERS,
     FailureReason,
     ReasonCode,
     classify_env_missing,
@@ -60,6 +61,7 @@ from .failure_reasons import (
     classify_python_version,
     has_env_missing_signal,
     reason_of,
+    refusal_of,
 )
 from .prove import JUDGED_CODES
 from .releases import kit_version
@@ -737,6 +739,12 @@ def _invariants_violated(detail: str) -> tuple:
     )
 
 
+_REFUSAL_DIAGNOSTICS = {
+    RepairOwner.UNSUPPORTED: "unsupported_source_construct",
+    RepairOwner.SOURCE: "invalid_source_construct",
+}
+
+
 def _fallback_diagnostic(error, *, authoring: Path | None = None):
     from .diagnostics import HarnessDiagnostic
     from .job import HarnessStage
@@ -813,6 +821,9 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
         is None
     ):
         code = "generated_storage_declaration_missing"
+        stage = HarnessStage.BUILDING_ENVIRONMENT
+    elif (refusal := refusal_of(error)) is not None:
+        code = _REFUSAL_DIAGNOSTICS[REASON_OWNERS[refusal.code]]
         stage = HarnessStage.BUILDING_ENVIRONMENT
     elif (
         (resolved_reason := reason_of(error)) is not None
@@ -2567,16 +2578,32 @@ def early_readiness_refusal(
     )
     if decision.action is not RepairAction.REJECT:
         return None
+    if refusal_of(exc) is not None and kit_adapt.applicable(
+        kit_adapt.AdaptContext(
+            job=job,
+            source=source,
+            authoring=authoring,
+            exc=exc,
+            diagnostics=tuple(diagnostics),
+            validate=validate_once,
+            headroom=lambda: None,
+        )
+    ):
+        return None
     if exc.failure is not None:
         return exc.failure
+    refusal = refusal_of(exc)
+    reason = exc.reason or refusal
     code = (
-        exc.reason.code.value
-        if exc.reason is not None
+        reason.code.value
+        if reason is not None
         else (diagnostics[0].code if diagnostics else f"early_readiness_{exc.phase}")
     )
     owner = diagnostics[0].owner if diagnostics else RepairOwner.ENVIRONMENT
     domain = (
-        FailureDomain.AGENT
+        diagnostics[0].domain
+        if refusal is not None
+        else FailureDomain.AGENT
         if owner is RepairOwner.AGENT
         else FailureDomain.ENVIRONMENT
     )
