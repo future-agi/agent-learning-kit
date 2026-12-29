@@ -4625,6 +4625,22 @@ def expand_surface_placeholders(
     return expanded_env, expanded_command
 
 
+def _format_os_error(exc: OSError, *, step: str) -> str:
+    """Format an ``OSError`` with step, error class, symbolic errno, and strerror without host paths."""
+    err_name = type(exc).__name__
+    err_code = errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno is not None else ""
+    reason = (exc.strerror or "").strip()
+    if not reason:
+        raw = str(exc).strip()
+        if exc.filename:
+            raw = raw.replace(str(exc.filename), "<path>")
+        if exc.filename2:
+            raw = raw.replace(str(exc.filename2), "<path>")
+        reason = raw[:200] or err_name
+    code_part = f"[{err_code}]" if err_code else ""
+    return f"step={step}, {err_name}{code_part}: {reason[:200]}"
+
+
 def spawn_source_process(
     process: SourceProcess,
     *,
@@ -4934,37 +4950,51 @@ def spawn_source_process(
     )
     if private_tree:
         runtime_dir = world_dir / "runtime"
+        step = "check_runtime_dir"
         try:
             # Stop/reap precedes every spawn/reset. Never reuse another world's
             # writable tree or hard-link files back to the shared build.
             if runtime_dir.is_symlink():
                 raise OSError("runtime directory must not be a symlink")
+            step = "rmtree_runtime_dir"
             if runtime_dir.exists():
                 shutil.rmtree(runtime_dir)
             # The declared user owns build_dir and may swap an entry for a link mid-copy, so the
             # copy goes by descriptor and never follows one. Copies come out writable.
+            step = "copy_tree"
             user_files.copy_tree(
                 build_dir, runtime_dir, ignore=_IGNORED_GENERATED_SOURCE_DIRECTORIES
             )
             from .runtime_files import relocate_runtime_files
 
+            step = "relocate_runtime_files"
             relocate_runtime_files(build_dir, runtime_dir)
             if resolved_user is not None:
+                step = "own_tree"
                 user_files.own_tree(
                     runtime_dir,
                     uid=resolved_user.pw_uid,
                     gid=resolved_user.pw_gid,
                     chown=chown,
                 )
+            step = "link_shared_build_outputs"
             _link_shared_build_outputs(build_dir, runtime_dir)
         except OSError as exc:
             if not runtime_dir.is_symlink():
                 shutil.rmtree(runtime_dir, ignore_errors=True)
+            detail = _format_os_error(exc, step=step)
+            logger.warning(
+                "spawn_source_process failed to isolate runtime files (%s): %s",
+                process.name,
+                detail,
+                exc_info=True,
+            )
             raise ProcessRuntimeError(
                 "spawn",
                 "spawn_failed",
-                "could not isolate runtime files",
+                f"could not isolate runtime files ({detail})",
                 process=process.name,
+                domain=FailureDomain.INFRASTRUCTURE,
             ) from exc
     stubbed_stdio_mcp = False
     if stdio_plan:
@@ -4985,9 +5015,11 @@ def spawn_source_process(
         stubbed_stdio_mcp = validation and not world_url and stubbed_without_world
     from .runtime_files import prepare_runtime_environment
 
+    cache_step = "prepare_runtime_environment"
     try:
         runtime_environment = prepare_runtime_environment(runtime_dir)
         if resolved_user is not None and private_tree:
+            cache_step = "own_runtime_caches"
             user_files.own_tree(
                 runtime_dir / ".alk-runtime",
                 uid=resolved_user.pw_uid,
@@ -4995,11 +5027,19 @@ def spawn_source_process(
                 chown=chown,
             )
     except OSError as exc:
+        detail = _format_os_error(exc, step=cache_step)
+        logger.warning(
+            "spawn_source_process failed to prepare runtime caches (%s): %s",
+            process.name,
+            detail,
+            exc_info=True,
+        )
         raise ProcessRuntimeError(
             "spawn",
             "spawn_failed",
-            "could not prepare runtime caches",
+            f"could not prepare runtime caches ({detail})",
             process=process.name,
+            domain=FailureDomain.INFRASTRUCTURE,
         ) from exc
     from .runtime_files import materialize_config_resources
 

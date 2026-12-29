@@ -4329,9 +4329,42 @@ async def validate_once(
                 missing_inputs_from_exception,
             )
 
+            exc_diagnostics = tuple(getattr(exc, "diagnostics", ()))
+            exc_failure = getattr(exc, "failure", None)
+            redacted_detail = outbound.redact_outbound_text(
+                f"{type(exc).__name__}: {exc}", extra_secret_values=secret_values
+            )
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
                 # Generated data cannot repair the infrastructure trust store.
                 phase = "infrastructure"
+            elif (
+                isinstance(exc, ProcessRuntimeError)
+                and exc.stage == "spawn"
+                and exc.domain is not None
+                and exc.domain.value == "infrastructure"
+                and not exc_diagnostics
+                and exc_failure is None
+            ):
+                from .diagnostics import HarnessDiagnostic
+                from .job import FailureDomain, HarnessFailure, HarnessStage
+
+                phase = "infrastructure"
+                exc_diagnostics = (
+                    HarnessDiagnostic.create(
+                        stage=HarnessStage.BUILDING_ENVIRONMENT,
+                        component="process_runtime",
+                        code="runtime_spawn_infrastructure_failed",
+                        message=redacted_detail,
+                    ),
+                )
+                exc_failure = HarnessFailure(
+                    domain=FailureDomain.INFRASTRUCTURE,
+                    stage=HarnessStage.BUILDING_ENVIRONMENT,
+                    code=exc.code or "spawn_failed",
+                    message=redacted_detail,
+                    retryable=False,
+                    cause=exc.cause,
+                )
             detected_input = missing_inputs_from_exception(
                 exc,
                 failed_stage="validating_environment",
@@ -4344,12 +4377,10 @@ async def validate_once(
             )
             validation_error = RuntimeValidationError(
                 phase,
-                outbound.redact_outbound_text(
-                    f"{type(exc).__name__}: {exc}", extra_secret_values=secret_values
-                ),
-                diagnostics=tuple(getattr(exc, "diagnostics", ())),
+                redacted_detail,
+                diagnostics=exc_diagnostics,
                 cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
-                failure=getattr(exc, "failure", None),
+                failure=exc_failure,
                 input_request=detected_input,
                 reason=reason_of(exc),
             )
