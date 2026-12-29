@@ -76,6 +76,9 @@ _YARN_VERSION_RE = re.compile(r'^version(?::\s*|\s+)"?([^"\s]+)"?$')
 _YARN_RESOLUTION_RE = re.compile(r'^resolution(?::\s*|\s+)"?([^"\s][^"\n]*)"?$')
 _YARN_DEP_ENTRY_RE = re.compile(r'^"?(@?[^"\s:]+)"?(?::\s*|\s+)"?([^"\s][^"\n]*)"?$')
 _SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_PNPM_REGISTRY_HOST_RE = re.compile(
+    r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)(?:[:+]\d+)?$"
+)
 
 
 class NodeNativeAddonError(ValueError):
@@ -126,6 +129,32 @@ def _package_name_and_version_from_pnpm_key(key: str) -> tuple[str, str | None]:
     if at == -1:
         return cleaned, None
     return cleaned[:at], cleaned[at + 1 :] or None
+
+
+def _pnpm_package_name_from_key(key: str) -> str:
+    """Extract the package name from a pnpm lockfile v5, v6, or v9 package/snapshot key."""
+    cleaned = key.strip()
+    if "(" in cleaned:
+        cleaned = cleaned.split("(", 1)[0]
+    if not cleaned.startswith(("/", "@")) and "/" in cleaned and "://" not in cleaned:
+        head, tail = cleaned.split("/", 1)
+        if _PNPM_REGISTRY_HOST_RE.match(head) and (
+            (tail.startswith("@") and "/" in tail)
+            or (
+                not tail.startswith("/")
+                and ("/" in tail or ("@" in tail and not tail[0].isdigit()))
+            )
+        ):
+            cleaned = tail
+    pkg, _ = _package_name_and_version_from_pnpm_key(cleaned)
+    if pkg.startswith("@"):
+        parts = pkg.split("/")
+        if len(parts) > 2:
+            return f"{parts[0]}/{parts[1]}"
+        return pkg
+    if "/" in pkg:
+        return pkg.split("/", 1)[0]
+    return pkg
 
 
 def _entry_dep_names(entry: Mapping[str, Any]) -> set[str]:
@@ -191,7 +220,7 @@ def _scan_npm_lock_v1_deps(
             continue
         raw_version = entry.get("version")
         alias = (
-            _parse_npm_alias_spec(raw_version.strip())
+            parse_npm_alias_spec(raw_version.strip())
             if isinstance(raw_version, str)
             else None
         )
@@ -524,7 +553,7 @@ def _split_pkg_and_spec(descriptor: str) -> tuple[str, str] | None:
     return pkg, spec
 
 
-def _parse_npm_alias_spec(spec: str) -> tuple[str, str] | None:
+def parse_npm_alias_spec(spec: str) -> tuple[str, str] | None:
     """Parse an npm alias spec like ``npm:sqlite3@5.1.7`` into ``(pkg, range)``."""
     if not spec.startswith("npm:"):
         return None
@@ -735,7 +764,7 @@ def _scan_yarn_lock(
                 pkg, raw_spec = parsed
                 norm_spec = _normalize_yarn_spec(raw_spec)
                 current_headers.append((pkg, norm_spec, raw_spec))
-                alias = _parse_npm_alias_spec(raw_spec)
+                alias = parse_npm_alias_spec(raw_spec)
                 if alias is not None:
                     alias_pkg, alias_range = alias
                     current_headers.append((alias_pkg, alias_range, raw_spec))
@@ -849,7 +878,7 @@ def _scan_yarn_lock(
             return
         seen_lookups.add(lookup_key)
 
-        alias = _parse_npm_alias_spec(raw_spec)
+        alias = parse_npm_alias_spec(raw_spec)
         if alias is not None:
             alias_pkg, alias_range = alias
             if _is_known_or_gated_native_addon(alias_pkg, alias_range):
@@ -933,6 +962,160 @@ def _scan_yarn_lock(
 
     return found
 
+
+def lockfile_contains_package(
+    lock_name: str, text: str, package: str
+) -> bool | None:
+    """Return whether ``package`` appears as an actual package key/entry in ``lock_name``.
+
+    Returns ``None`` when the lockfile cannot be parsed cleanly.
+    """
+    if lock_name in {"package-lock.json", "npm-shrinkwrap.json"}:
+        try:
+            doc = json.loads(text)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(doc, dict):
+            return None
+        packages = doc.get("packages")
+        if isinstance(packages, dict):
+            for pkg_key, entry in packages.items():
+                if not pkg_key:
+                    continue
+                name = _package_name_from_npm_path(
+                    str(pkg_key), entry if isinstance(entry, dict) else {}
+                )
+                if name == package:
+                    return True
+        deps_root = doc.get("dependencies")
+        if isinstance(deps_root, dict):
+            stack: list[dict[str, Any]] = [deps_root]
+            seen_ids: set[int] = set()
+            while stack:
+                deps = stack.pop()
+                if id(deps) in seen_ids:
+                    continue
+                seen_ids.add(id(deps))
+                for dep_name, entry in deps.items():
+                    if str(dep_name).strip() == package:
+                        return True
+                    if isinstance(entry, dict):
+                        raw_ver = entry.get("version")
+                        if isinstance(raw_ver, str):
+                            alias = parse_npm_alias_spec(raw_ver.strip())
+                            if alias is not None and alias[0] == package:
+                                return True
+                        nested = entry.get("dependencies")
+                        if isinstance(nested, dict):
+                            stack.append(nested)
+        return False
+
+    if lock_name == "pnpm-lock.yaml":
+        try:
+            docs = list(yaml.load_all(text, Loader=_YAML_LOADER))
+        except (yaml.YAMLError, RecursionError, ValueError):
+            return None
+        parsed_any = False
+        for doc in docs:
+            if not isinstance(doc, dict):
+                continue
+            parsed_any = True
+            for section in ("packages", "snapshots"):
+                mapping = doc.get(section)
+                if not isinstance(mapping, dict):
+                    continue
+                for raw_key, entry in mapping.items():
+                    key_str = str(raw_key).strip()
+                    if _pnpm_package_name_from_key(key_str) == package:
+                        return True
+                    if isinstance(entry, dict):
+                        entry_name = entry.get("name")
+                        if isinstance(entry_name, str) and entry_name.strip() == package:
+                            return True
+            dep_owners: list[dict[str, Any]] = [doc]
+            importers = doc.get("importers")
+            if isinstance(importers, dict):
+                dep_owners.extend(
+                    value for value in importers.values() if isinstance(value, dict)
+                )
+            for owner in dep_owners:
+                for dep_section in (
+                    "dependencies",
+                    "devDependencies",
+                    "optionalDependencies",
+                ):
+                    deps = owner.get(dep_section)
+                    if not isinstance(deps, dict):
+                        continue
+                    for dep_name, raw_val in deps.items():
+                        if str(dep_name).strip() == package:
+                            return True
+                        ver = (
+                            raw_val.get("version")
+                            if isinstance(raw_val, dict)
+                            else raw_val
+                        )
+                        if isinstance(ver, str):
+                            ver_str = ver.strip()
+                            alias = parse_npm_alias_spec(ver_str)
+                            if alias is not None and alias[0] == package:
+                                return True
+                            if _pnpm_package_name_from_key(ver_str) == package:
+                                return True
+        return False if parsed_any else None
+
+    if lock_name == "yarn.lock":
+        for raw_line in text.splitlines():
+            if not raw_line or raw_line.lstrip().startswith("#"):
+                continue
+            if raw_line[0] not in (" ", "\t"):
+                stripped_header = raw_line.rstrip()
+                if not stripped_header.endswith(":"):
+                    continue
+                header_body = stripped_header[:-1].strip()
+                if header_body == "__metadata":
+                    continue
+                if (
+                    len(header_body) >= 2
+                    and header_body[0] == header_body[-1]
+                    and header_body[0] in {'"', "'"}
+                ):
+                    header_body = header_body[1:-1]
+                for segment in header_body.split(","):
+                    parsed = _split_pkg_and_spec(segment)
+                    if parsed is None:
+                        continue
+                    pkg, raw_spec = parsed
+                    if pkg == package:
+                        return True
+                    alias = parse_npm_alias_spec(raw_spec)
+                    if alias is not None and alias[0] == package:
+                        return True
+            else:
+                res_match = _YARN_RESOLUTION_RE.match(raw_line.strip())
+                if res_match:
+                    res_parsed = _split_pkg_and_spec(res_match.group(1))
+                    if res_parsed is not None:
+                        if res_parsed[0] == package:
+                            return True
+                        res_alias = parse_npm_alias_spec(res_parsed[1])
+                        if res_alias is not None and res_alias[0] == package:
+                            return True
+        return False
+
+    return None
+
+
+def lockfile_path_contains_package(
+    lock_path: Path, package: str, *, source: Path | None = None
+) -> bool | None:
+    """Read ``lock_path`` within size/root bounds and check whether it contains ``package``."""
+    text = _read_bounded_text(lock_path, source)
+    if text is None:
+        return None
+    return lockfile_contains_package(lock_path.name, text, package)
+
+
 def detect_node_native_addons(
     manifests: Sequence[Mapping[str, Any]],
     *,
@@ -960,7 +1143,7 @@ def detect_node_native_addons(
                 if isinstance(raw_spec, str) and raw_spec.strip():
                     specs.add(raw_spec.strip())
                 alias = (
-                    _parse_npm_alias_spec(raw_spec.strip())
+                    parse_npm_alias_spec(raw_spec.strip())
                     if isinstance(raw_spec, str)
                     else None
                 )

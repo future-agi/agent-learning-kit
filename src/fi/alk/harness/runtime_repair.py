@@ -30,9 +30,10 @@ from .backends import SessionSpec, tool, tool_server
 from .backends.base import ToolSpec
 from .backends.files import file_tools, secret_text
 from .bundle_author_v2 import (
+    ENV_ASSIGN_RE,
+    NODE_BIN_PREFIX,
     BundleAuthorError,
     dockerfile_run,
-    node_declared_packages,
     node_preload_packages,
 )
 from .contract import (
@@ -53,7 +54,7 @@ from .diagnostics import (
     UnsupportedTargetRefusal,
     normalize_portable_evidence,
 )
-from .instrumentation_evidence import package_manifest
+from .instrumentation_evidence import package_dependencies, package_manifest
 from .runtime_selection import COMPOSE_FILE_NAMES
 from .session import DONE, RESULT, TOOL, Event, Stage
 from .source_folder import SubfolderNotFound, bind_runtime, contract_folder, recorded_root
@@ -87,16 +88,17 @@ _PACKAGE_RUNNER_SUBCOMMANDS = {
 }
 _PACKAGE_RUNNERS = {"npx"}
 _TS_RUNNER_PACKAGES = {"tsx": "tsx", "ts-node": "ts-node", "ts-node-esm": "ts-node"}
+# yarn exec runs only local workspace/node_modules binaries (not forbidden as
+# registry execution), but still wraps a Node runner command that must be checked.
 _NODE_RUNNER_WRAPPER_SUBCOMMANDS = {
-    "bun": {"x"},
-    "npm": {"exec"},
-    "pnpm": {"dlx", "exec"},
-    "yarn": {"dlx", "exec"},
+    **_PACKAGE_RUNNER_SUBCOMMANDS,
+    "yarn": _PACKAGE_RUNNER_SUBCOMMANDS["yarn"] | {"exec"},
 }
-_NODE_COMMAND_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_NODE_ENTRYPOINT_WRAPPERS = frozenset({"tini", "dumb-init", "docker-entrypoint.sh"})
+_TINI_VALUE_OPTIONS = frozenset({"-e", "-p"})
+_NODE_ENTRYPOINT_WRAPPERS = frozenset({"tini", "tini-static", "dumb-init"})
 _NODE_ENTRYPOINT_WRAPPER_VALUE_OPTIONS = {
-    "tini": frozenset({"-e", "-p"}),
+    "tini": _TINI_VALUE_OPTIONS,
+    "tini-static": _TINI_VALUE_OPTIONS,
     "dumb-init": frozenset({"-r", "--rewrite"}),
 }
 _SAFE_RUNNER_FLAGS = frozenset({"--no-sync", "--frozen", "--offline", "--quiet", "-q"})
@@ -3831,15 +3833,28 @@ def _validate_observed_change(
     return observed_command_grounded, observed_http_only
 
 
+def _is_entrypoint_shell_script(name: str) -> bool:
+    """Whether ``name`` is a container entrypoint shell script (e.g. ``entrypoint.sh``)."""
+    return name == "entrypoint.sh" or name.endswith(
+        ("-entrypoint.sh", "_entrypoint.sh")
+    )
+
+
 def _node_command_packages(command: Sequence[str]) -> list[str]:
     """Node preload packages and TypeScript runner packages required by ``command``."""
     tokens = list(command)
     while tokens:
         head = Path(tokens[0]).name.casefold()
-        if _NODE_COMMAND_ENV_RE.match(tokens[0]):
+        if ENV_ASSIGN_RE.fullmatch(tokens[0]):
             tokens = tokens[1:]
         elif head in {"env", "cross-env", "exec", "corepack"}:
             tokens = tokens[1:]
+        elif _is_entrypoint_shell_script(head):
+            tokens = (
+                tokens[2:]
+                if len(tokens) > 1 and tokens[1] == "--"
+                else tokens[1:]
+            )
         elif head in _NODE_ENTRYPOINT_WRAPPERS:
             value_options = _NODE_ENTRYPOINT_WRAPPER_VALUE_OPTIONS.get(
                 head, frozenset()
@@ -3997,7 +4012,7 @@ def _refuse_undeclared_node_packages(
     manifests = [package_manifest(folder / "package.json") for folder in folders]
     if not any(manifests):
         return set()
-    allowed = node_declared_packages(*manifests)
+    allowed = package_dependencies(*manifests, include_peer=True)
     for manifest in manifests:
         scripts = manifest.get("scripts")
         if isinstance(scripts, dict):
@@ -4631,7 +4646,7 @@ def validate_runtime_plan_patch(
             and _TS_RUNNER_PACKAGES.get(launcher) not in allowed_node_packages
             and not adk_server_evidenced(root, list(runtime.command), runtime.workdir, declared)
             and not _whole_word(
-                runtime.command[0].removeprefix("./node_modules/.bin/"), declared
+                runtime.command[0].removeprefix(NODE_BIN_PREFIX), declared
             )
         ):
             raise ValueError("runtime_repair_launcher_not_source_evidenced")

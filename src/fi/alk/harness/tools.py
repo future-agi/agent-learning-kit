@@ -506,15 +506,13 @@ def _callable_entrypoint_problem(
 
     if _is_node(runtime.language, runtime.command):
         if (
-            node_only
-            and (runtime.language or "").strip().lower() not in _NODE_LANGUAGES
-            and _callable_graph_without_callback(
+            (runtime.language or "").strip().lower() in _NODE_LANGUAGES
+            or _callable_graph_without_callback(
                 root, run_folder, runtime.model_dump()
             )
-            is not None
+            is None
         ):
-            return None
-        return NODE_CALLABLE_REFUSAL
+            return NODE_CALLABLE_REFUSAL
 
     explicit_ep = (
         (runtime.interface.entrypoint if runtime.interface is not None else "") or ""
@@ -1902,7 +1900,7 @@ def _launch_command(
     planner's manifests decide, not the next folder's CMD."""
     if runtime.command or runtime.language.strip():
         return list(runtime.command)
-    from .bundle_author_v2 import BundleAuthorError, DockerfileUnread, _dockerfile_run
+    from .bundle_author_v2 import BundleAuthorError, DockerfileUnread, dockerfile_run
 
     root = source_root.resolve()
     workdir = (
@@ -1912,7 +1910,7 @@ def _launch_command(
         if not folder.is_relative_to(root) or not folder.is_dir():
             continue
         try:
-            command = _dockerfile_run(folder, largest=_SAVE_DOCKERFILE_BYTES)
+            command = dockerfile_run(folder, largest=_SAVE_DOCKERFILE_BYTES)
         except DockerfileUnread:
             return []
         except BundleAuthorError:

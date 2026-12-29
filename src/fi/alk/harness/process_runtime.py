@@ -854,12 +854,18 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 # The Node counterpart of `simulation_mark_bootstrap.py`, loaded with `--require` so that it runs
 # before CommonJS and ES module code alike, on every Node version the image carries.
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
+_NODE_HOOK_PROGRAMS = "node_hook_programs.cjs"
+_NODE_MARK_FILES = (
+    _NODE_MARK_HOOK,
+    _NODE_HOOK_PROGRAMS,
+)
 _NODE_TOOL_HOOK = "tool_trace_node.cjs"
 _NODE_TOOL_TRACE_HOOK = _NODE_TOOL_HOOK
 _NODE_TOOL_TRACE_FILES = (
     _NODE_TOOL_TRACE_HOOK,
     "tool_trace_node_family.cjs",
     "tool_trace_node_esm.mjs",
+    _NODE_HOOK_PROGRAMS,
 )
 
 
@@ -2250,6 +2256,10 @@ def _is_disk_full_failure(text: str | None) -> bool:
     return any(pattern.search(text) for pattern in _DISK_FULL_PATTERNS)
 
 
+def _is_disk_full_os_error(exc: OSError) -> bool:
+    return exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc))
+
+
 def _is_missing_interpreter_build_output(
     text: str | None, *, hosted: bool = False
 ) -> bool:
@@ -3013,7 +3023,7 @@ def build_process_tree(
     try:
         runtime_environment = prepare_runtime_environment(build_dir)
     except OSError as exc:
-        if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+        if _is_disk_full_os_error(exc):
             raise ProcessRuntimeError(
                 "build",
                 "build_failed",
@@ -3127,7 +3137,7 @@ def build_process_tree(
                     domain=FailureDomain.AGENT,
                 ) from exc
             except OSError as exc:
-                if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+                if _is_disk_full_os_error(exc):
                     raise ProcessRuntimeError(
                         "build",
                         "build_failed",
@@ -4809,7 +4819,6 @@ def spawn_source_process(
     validation-lane `ENOSPC` stays repairable while real runs keep `ENOSPC` as retryable
     infrastructure.
     """
-    is_validation_lane = validation_lane or runtime_validation
     customer_code_environment = dict(customer_code_environment or {})
     resolved_user = _resolve_process_user(
         process.user,
@@ -4889,24 +4898,22 @@ def spawn_source_process(
                     0o444,
                     verify_content=True,
                 )
+        node_hook_files: list[str] = []
         if mark_hook_due:
-            # The Node counterpart of the mark hook, which NODE_OPTIONS names below.
-            user_files.place_file(
-                world_dir / _NODE_MARK_HOOK,
-                Path(__file__).with_name(_NODE_MARK_HOOK).read_bytes(),
-                0o444,
-                verify_content=True,
-            )
+            # The Node counterpart of the mark hook, which NODE_OPTIONS names below,
+            # and the modules it loads from its own folder.
+            node_hook_files.extend(_NODE_MARK_FILES)
         if node_tool_trace_due:
             # The Node in-process tool-call capture preload, named in NODE_OPTIONS below,
             # and the modules it loads from its own folder.
-            for hook_name in _NODE_TOOL_TRACE_FILES:
-                user_files.place_file(
-                    world_dir / hook_name,
-                    Path(__file__).with_name(hook_name).read_bytes(),
-                    0o444,
-                    verify_content=True,
-                )
+            node_hook_files.extend(_NODE_TOOL_TRACE_FILES)
+        for hook_name in dict.fromkeys(node_hook_files):
+            user_files.place_file(
+                world_dir / hook_name,
+                Path(__file__).with_name(hook_name).read_bytes(),
+                0o444,
+                verify_content=True,
+            )
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
             user_files.place_file(
@@ -5122,9 +5129,7 @@ def spawn_source_process(
                 detail,
                 exc_info=True,
             )
-            if is_validation_lane and (
-                exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc))
-            ):
+            if validation_lane and _is_disk_full_os_error(exc):
                 raise ProcessRuntimeError(
                     "spawn",
                     "spawn_failed",
@@ -5192,9 +5197,7 @@ def spawn_source_process(
             detail,
             exc_info=True,
         )
-        if is_validation_lane and (
-            exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc))
-        ):
+        if validation_lane and _is_disk_full_os_error(exc):
             raise ProcessRuntimeError(
                 "spawn",
                 "spawn_failed",

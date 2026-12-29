@@ -573,7 +573,7 @@ def test_process_runtime_stages_node_tool_trace_hook_and_node_options(
     )
 
     hook_file = world_dir / "tool_trace_node.cjs"
-    for name in ("tool_trace_node.cjs", "tool_trace_node_family.cjs", "tool_trace_node_esm.mjs"):
+    for name in pr._NODE_TOOL_TRACE_FILES:
         placed = world_dir / name
         assert placed.is_file()
         assert stat.S_IMODE(placed.stat().st_mode) == 0o444

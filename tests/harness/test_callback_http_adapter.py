@@ -820,6 +820,358 @@ def test_introspection_preserves_conversation_and_conversation_id_and_binds_user
     )
 
 
+def test_introspection_matches_user_prompt_without_breaking_payload_or_required_params(
+    adapter_module,
+):
+    def request_with_optional_user_prompt(request, user_prompt=None):
+        return (request, user_prompt)
+
+    def state_with_default_user_prompt(state, user_prompt="You are X"):
+        return (state, user_prompt)
+
+    def payload_with_optional_user_prompt(payload, user_prompt=None):
+        return (payload, user_prompt)
+
+    def unknown_required_with_optional_user_prompt(body, user_prompt=None):
+        return (body, user_prompt)
+
+    def messages_with_default_user_prompt(messages, user_prompt="You are X"):
+        return (messages, user_prompt)
+
+    def positional_user_prompt(user_prompt):
+        return user_prompt
+
+    def user_prompt_with_optional_deps(user_prompt, *, deps=None):
+        return (user_prompt, deps)
+
+    def optional_user_prompt_with_deps(user_prompt=None, *, deps=None):
+        return (user_prompt, deps)
+
+    def required_user_prompt_with_optional_request(user_prompt, request=None):
+        return (user_prompt, request)
+
+    def required_user_prompt_with_thread_id(user_prompt, thread_id=None):
+        return (user_prompt, thread_id)
+
+    def required_user_prompt_with_messages(user_prompt, messages=None):
+        return (user_prompt, messages)
+
+    def optional_user_prompt_with_history(user_prompt=None, history=None):
+        return (user_prompt, history)
+
+    def optional_messages_with_optional_user_prompt(messages=None, user_prompt=None):
+        return (messages, user_prompt)
+
+    def kwonly_optional_user_prompt_with_history(*, user_prompt=None, history=None):
+        return (user_prompt, history)
+
+    def optional_state_with_optional_user_prompt(state=None, user_prompt=None):
+        return (state, user_prompt)
+
+    def optional_state_with_default_user_prompt(state=None, user_prompt="You are X"):
+        return (state, user_prompt)
+
+    def default_user_prompt_with_history(user_prompt="You are X", history=None):
+        return (user_prompt, history)
+
+    def default_user_prompt_only(user_prompt="You are X"):
+        return user_prompt
+
+    def primary_prompt_with_optional_user_prompt(prompt, user_prompt=None):
+        return (prompt, user_prompt)
+
+    class _BadEq:
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("__eq__ must not be called on non-str defaults")
+
+    bad_eq_sentinel = _BadEq()
+
+    def empty_user_prompt_with_messages(user_prompt="", messages=None):
+        return (user_prompt, messages)
+
+    def typed_empty_user_prompt_with_history(
+        user_prompt: str = "", history: list | None = None
+    ):
+        return (user_prompt, history)
+
+    def optional_state_with_empty_user_prompt(state=None, user_prompt=""):
+        return (state, user_prompt)
+
+    def optional_request_with_empty_user_prompt(request=None, user_prompt=""):
+        return (request, user_prompt)
+
+    def optional_payload_with_empty_user_prompt(payload=None, user_prompt=""):
+        return (payload, user_prompt)
+
+    def required_request_with_empty_user_prompt(request, user_prompt=""):
+        return (request, user_prompt)
+
+    def required_state_with_empty_user_prompt(state, user_prompt=""):
+        return (state, user_prompt)
+
+    def required_payload_with_empty_user_prompt(payload, user_prompt=""):
+        return (payload, user_prompt)
+
+    def optional_state_with_bad_eq_user_prompt(state=None, user_prompt=bad_eq_sentinel):
+        return (state, user_prompt)
+
+    def bad_eq_user_prompt_with_history(user_prompt=bad_eq_sentinel, history=None):
+        return (user_prompt, history)
+
+    def whitespace_user_prompt_with_messages(user_prompt=" ", messages=None):
+        return (user_prompt, messages)
+
+    def optional_state_with_whitespace_user_prompt(state=None, user_prompt=" \t "):
+        return (state, user_prompt)
+
+    def required_request_with_whitespace_user_prompt(request, user_prompt=" "):
+        return (request, user_prompt)
+
+    def optional_state_with_zero_user_prompt(state=None, user_prompt=0):
+        return (state, user_prompt)
+
+    def zero_user_prompt_with_history(user_prompt=0, history=None):
+        return (user_prompt, history)
+
+    def optional_state_with_empty_bytes_user_prompt(state=None, user_prompt=b""):
+        return (state, user_prompt)
+
+    def empty_bytes_user_prompt_with_history(user_prompt=b"", history=None):
+        return (user_prompt, history)
+
+    def optional_message_with_optional_user_prompt(message=None, user_prompt=None):
+        return (message, user_prompt)
+
+    payload = {
+        "thread_id": "t-99",
+        "messages": [{"role": "user", "content": "Check order"}],
+        "new_message": {"role": "user", "content": "Check order"},
+    }
+
+    assert adapter_module._call_with_introspection(
+        request_with_optional_user_prompt, payload
+    ) == (payload, None)
+    assert adapter_module._call_with_introspection(
+        state_with_default_user_prompt, payload
+    ) == (payload, "You are X")
+    assert adapter_module._call_with_introspection(
+        payload_with_optional_user_prompt, payload
+    ) == (payload, None)
+    assert adapter_module._call_with_introspection(
+        unknown_required_with_optional_user_prompt, payload
+    ) == ("Check order", None)
+    assert adapter_module._call_with_introspection(
+        messages_with_default_user_prompt, payload
+    ) == (payload["messages"], "You are X")
+    assert (
+        adapter_module._call_with_introspection(positional_user_prompt, payload)
+        == "Check order"
+    )
+    assert adapter_module._call_with_introspection(
+        user_prompt_with_optional_deps, payload
+    ) == ("Check order", None)
+    assert adapter_module._call_with_introspection(
+        optional_user_prompt_with_deps, payload
+    ) == ("Check order", None)
+    assert adapter_module._call_with_introspection(
+        required_user_prompt_with_optional_request, payload
+    ) == ("Check order", None)
+    assert adapter_module._call_with_introspection(
+        required_user_prompt_with_thread_id, payload
+    ) == ("Check order", "t-99")
+    assert adapter_module._call_with_introspection(
+        required_user_prompt_with_messages, payload
+    ) == ("Check order", payload["messages"])
+    assert adapter_module._call_with_introspection(
+        optional_user_prompt_with_history, payload
+    ) == ("Check order", payload["messages"])
+    assert adapter_module._call_with_introspection(
+        optional_messages_with_optional_user_prompt, payload
+    ) == (payload["messages"], "Check order")
+    assert adapter_module._call_with_introspection(
+        kwonly_optional_user_prompt_with_history, payload
+    ) == ("Check order", payload["messages"])
+    assert adapter_module._call_with_introspection(
+        optional_state_with_optional_user_prompt, payload
+    ) == (None, "Check order")
+    assert adapter_module._call_with_introspection(
+        optional_state_with_default_user_prompt, payload
+    ) == (payload, "You are X")
+    assert adapter_module._call_with_introspection(
+        default_user_prompt_with_history, payload
+    ) == ("You are X", payload["messages"])
+    assert (
+        adapter_module._call_with_introspection(default_user_prompt_only, payload)
+        == "Check order"
+    )
+    assert adapter_module._call_with_introspection(
+        primary_prompt_with_optional_user_prompt, payload
+    ) == ("Check order", None)
+    assert adapter_module._call_with_introspection(
+        optional_message_with_optional_user_prompt, payload
+    ) == ("Check order", None)
+    assert adapter_module._call_with_introspection(
+        empty_user_prompt_with_messages, payload
+    ) == ("Check order", payload["messages"])
+    assert adapter_module._call_with_introspection(
+        typed_empty_user_prompt_with_history, payload
+    ) == ("Check order", payload["messages"])
+    assert adapter_module._call_with_introspection(
+        optional_state_with_empty_user_prompt, payload
+    ) == (None, "Check order")
+    assert adapter_module._call_with_introspection(
+        optional_request_with_empty_user_prompt, payload
+    ) == (None, "Check order")
+    assert adapter_module._call_with_introspection(
+        optional_payload_with_empty_user_prompt, payload
+    ) == (None, "Check order")
+    assert adapter_module._call_with_introspection(
+        required_request_with_empty_user_prompt, payload
+    ) == (payload, "")
+    assert adapter_module._call_with_introspection(
+        required_state_with_empty_user_prompt, payload
+    ) == (payload, "")
+    assert adapter_module._call_with_introspection(
+        required_payload_with_empty_user_prompt, payload
+    ) == (payload, "")
+    state_out, sentinel_out = adapter_module._call_with_introspection(
+        optional_state_with_bad_eq_user_prompt, payload
+    )
+    assert state_out == payload and sentinel_out is bad_eq_sentinel
+    sentinel_hist_out, hist_out = adapter_module._call_with_introspection(
+        bad_eq_user_prompt_with_history, payload
+    )
+    assert sentinel_hist_out is bad_eq_sentinel and hist_out == payload["messages"]
+    assert adapter_module._call_with_introspection(
+        whitespace_user_prompt_with_messages, payload
+    ) == ("Check order", payload["messages"])
+    assert adapter_module._call_with_introspection(
+        optional_state_with_whitespace_user_prompt, payload
+    ) == (None, "Check order")
+    assert adapter_module._call_with_introspection(
+        required_request_with_whitespace_user_prompt, payload
+    ) == (payload, " ")
+    assert adapter_module._call_with_introspection(
+        optional_state_with_zero_user_prompt, payload
+    ) == (payload, 0)
+    assert adapter_module._call_with_introspection(
+        zero_user_prompt_with_history, payload
+    ) == (0, payload["messages"])
+    assert adapter_module._call_with_introspection(
+        optional_state_with_empty_bytes_user_prompt, payload
+    ) == (payload, b"")
+    assert adapter_module._call_with_introspection(
+        empty_bytes_user_prompt_with_history, payload
+    ) == (b"", payload["messages"])
+
+
+def test_can_fill_with_introspection_matches_call_with_introspection_parity(
+    adapter_module,
+):
+    class AgentInput:
+        pass
+
+    class UninspectableCallable:
+        __signature__ = None
+
+        def __call__(self, value):
+            return value
+
+    def no_args():
+        return "ok"
+
+    def one_pos(a):
+        return a
+
+    def two_req_pos(a, b):
+        return (a, b)
+
+    def one_req_one_opt(a, b=1):
+        return (a, b)
+
+    def var_pos(*args):
+        return args
+
+    def var_kw(**kwargs):
+        return kwargs
+
+    def opt_and_var_kw(a=1, **kwargs):
+        return (a, kwargs)
+
+    def kw_only_req(*, req):
+        return req
+
+    def kw_only_opt(*, opt=1):
+        return opt
+
+    def kw_only_req_and_var_kw(*, req, **kwargs):
+        return (req, kwargs)
+
+    def prompt_and_extra_req(prompt, extra_req):
+        return (prompt, extra_req)
+
+    def prompt_and_opt(prompt, opt=1):
+        return (prompt, opt)
+
+    def posonly_req_then_prompt(a, /, prompt):
+        return (a, prompt)
+
+    def posonly_prompt(prompt, /):
+        return prompt
+
+    def opt_user_prompt_and_history(user_prompt=None, history=None):
+        return (user_prompt, history)
+
+    def req_request_and_opt_user_prompt(request, user_prompt=None):
+        return (request, user_prompt)
+
+    def agent_input_only(inp: AgentInput):
+        return inp
+
+    def agent_input_and_extra_req(inp: AgentInput, extra_req):
+        return (inp, extra_req)
+
+    def kwonly_agent_input(*, agent_input):
+        return agent_input
+
+    payload = {
+        "thread_id": "t-parity",
+        "messages": [{"role": "user", "content": "Check order"}],
+        "new_message": {"role": "user", "content": "Check order"},
+    }
+    cases = [
+        ("no_args", no_args, True),
+        ("one_pos", one_pos, True),
+        ("two_req_pos", two_req_pos, False),
+        ("one_req_one_opt", one_req_one_opt, True),
+        ("var_pos", var_pos, True),
+        ("var_kw", var_kw, True),
+        ("opt_and_var_kw", opt_and_var_kw, True),
+        ("kw_only_req", kw_only_req, False),
+        ("kw_only_opt", kw_only_opt, True),
+        ("kw_only_req_and_var_kw", kw_only_req_and_var_kw, False),
+        ("prompt_and_extra_req", prompt_and_extra_req, False),
+        ("prompt_and_opt", prompt_and_opt, True),
+        ("posonly_req_then_prompt", posonly_req_then_prompt, False),
+        ("posonly_prompt", posonly_prompt, True),
+        ("opt_user_prompt_and_history", opt_user_prompt_and_history, True),
+        ("req_request_and_opt_user_prompt", req_request_and_opt_user_prompt, True),
+        ("agent_input_only", agent_input_only, True),
+        ("agent_input_and_extra_req", agent_input_and_extra_req, False),
+        ("kwonly_agent_input", kwonly_agent_input, False),
+        ("builtin_str", str, True),
+        ("uninspectable", UninspectableCallable(), True),
+    ]
+    for label, fn, expected in cases:
+        can_fill = adapter_module._can_fill_with_introspection(fn)
+        assert can_fill is expected, label
+        if can_fill:
+            adapter_module._call_with_introspection(fn, payload)
+        else:
+            with pytest.raises(TypeError):
+                adapter_module._call_with_introspection(fn, payload)
+
+
 def test_json_body_reads_final_output_and_structured_result_outputs(adapter_module):
     from dataclasses import dataclass
 
@@ -1764,6 +2116,321 @@ def test_http_adapter_serves_pydantic_ai_and_openai_agents_end_to_end(tmp_path):
         next(oai_served, None)
 
 
+@pytest.mark.parametrize(
+    ("entrypoint", "expected"),
+    [
+        ("pyd_sub_fixture:SyncStrAgent", "sync-str:hello"),
+        ("pyd_sub_fixture:SyncStrAgent.run", "sync-str:hello"),
+        ("pyd_sub_fixture:sync_str_agent", "sync-str:hello"),
+        ("pyd_sub_fixture:sync_str_agent.run", "sync-str:hello"),
+        ("pyd_sub_fixture:AsyncStrAgent", "async-str:hello"),
+        ("pyd_sub_fixture:async_str_agent", "async-str:hello"),
+        ("pyd_sub_fixture:async_str_agent.run", "async-str:hello"),
+        ("pyd_sub_fixture:AsyncDictAgent", "async-dict:hello"),
+        ("pyd_sub_fixture:async_dict_agent", "async-dict:hello"),
+        ("pyd_sub_fixture:async_dict_agent.run", "async-dict:hello"),
+        ("pyd_sub_fixture:RunSyncStrAgent.run_sync", "run-sync-str:hello"),
+        ("pyd_sub_fixture:run_sync_str_agent.run_sync", "run-sync-str:hello"),
+        ("pyd_sub_fixture:AsyncKwargsStrAgent", "kw-str:hello"),
+        ("pyd_sub_fixture:async_kwargs_str_agent.run", "kw-str:hello"),
+        ("pyd_sub_fixture:HistoryStrAgent", "hist-str:hello"),
+        ("pyd_sub_fixture:history_str_agent", "hist-str:hello"),
+        ("pyd_sub_fixture:history_str_agent.run", "hist-str:hello"),
+    ],
+)
+def test_pydantic_ai_subclass_with_overridden_run_or_run_sync_uses_plain_path(
+    tmp_path, monkeypatch, entrypoint, expected
+):
+    _write_stand_in_pydantic_ai(tmp_path)
+    (tmp_path / "pyd_sub_fixture.py").write_text(
+        "from pydantic_ai import Agent\n"
+        "\n"
+        "class SyncStrAgent(Agent):\n"
+        "    def run(self, message):\n"
+        "        return f'sync-str:{message}'\n"
+        "\n"
+        "class AsyncStrAgent(Agent):\n"
+        "    async def run(self, message):\n"
+        "        return f'async-str:{message}'\n"
+        "\n"
+        "class AsyncDictAgent(Agent):\n"
+        "    async def run(self, message):\n"
+        "        return {'content': f'async-dict:{message}'}\n"
+        "\n"
+        "class RunSyncStrAgent(Agent):\n"
+        "    def run_sync(self, message):\n"
+        "        return f'run-sync-str:{message}'\n"
+        "\n"
+        "class AsyncKwargsStrAgent(Agent):\n"
+        "    async def run(self, user_prompt, **kwargs):\n"
+        "        return f'kw-str:{user_prompt}'\n"
+        "\n"
+        "class HistoryStrAgent(Agent):\n"
+        "    async def run(self, user_prompt=None, *, message_history=None):\n"
+        "        return f'hist-str:{user_prompt}'\n"
+        "\n"
+        "sync_str_agent = SyncStrAgent()\n"
+        "async_str_agent = AsyncStrAgent()\n"
+        "async_dict_agent = AsyncDictAgent()\n"
+        "run_sync_str_agent = RunSyncStrAgent()\n"
+        "async_kwargs_str_agent = AsyncKwargsStrAgent()\n"
+        "history_str_agent = HistoryStrAgent()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_modules("pydantic_ai", "pyd_sub_fixture"):
+        module = _load_fresh_adapter_module(
+            monkeypatch,
+            entrypoint,
+            module_name=f"cb_pai_sub_{entrypoint.replace(':', '_').replace('.', '_')}",
+        )
+        cb = module._load_callback()
+        turn1 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert turn1["content"] == expected
+        turn2 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": turn1["content"]},
+                    {"role": "user", "content": "next"},
+                ],
+                "new_message": {"role": "user", "content": "next"},
+            },
+        )
+        assert turn2["content"] == expected.replace("hello", "next")
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        "pyd_fw_sub:DomainAgent",
+        "pyd_fw_sub:domain_agent",
+        "pyd_fw_sub:domain_agent.run",
+        "pyd_fw_sub:domain_agent.run_sync",
+        "pyd_fw_sub:delegating_agent",
+        "pyd_fw_sub:delegating_agent.run",
+        "pyd_fw_sub:delegating_agent.run_sync",
+    ],
+)
+def test_pydantic_ai_non_overriding_and_delegating_subclasses_keep_framework_wrapping(
+    tmp_path, monkeypatch, entrypoint
+):
+    _write_stand_in_pydantic_ai(tmp_path)
+    (tmp_path / "pyd_fw_sub.py").write_text(
+        "from pydantic_ai import Agent\n"
+        "\n"
+        "class DomainAgent(Agent):\n"
+        "    def __init__(self):\n"
+        "        super().__init__(system_prompt='Be brief.')\n"
+        "\n"
+        "class DelegatingAgent(Agent):\n"
+        "    def __init__(self):\n"
+        "        super().__init__(system_prompt='Be brief.')\n"
+        "        self.seen = []\n"
+        "\n"
+        "    async def run(\n"
+        "        self,\n"
+        "        user_prompt=None,\n"
+        "        *,\n"
+        "        message_history=None,\n"
+        "        conversation_id=None,\n"
+        "        deps=None,\n"
+        "        capabilities=None,\n"
+        "    ):\n"
+        "        self.seen.append(user_prompt)\n"
+        "        return await super().run(\n"
+        "            user_prompt,\n"
+        "            message_history=message_history,\n"
+        "            conversation_id=conversation_id,\n"
+        "            deps=deps,\n"
+        "            capabilities=capabilities,\n"
+        "        )\n"
+        "\n"
+        "domain_agent = DomainAgent()\n"
+        "delegating_agent = DelegatingAgent()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_modules("pydantic_ai", "pyd_fw_sub"):
+        module = _load_fresh_adapter_module(
+            monkeypatch,
+            entrypoint,
+            module_name=f"cb_pai_fw_{entrypoint.replace(':', '_').replace('.', '_')}",
+        )
+        cb = module._load_callback()
+        turn1 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert turn1["content"] == "turn=1:hello"
+        turn2 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": turn1["content"]},
+                    {"role": "user", "content": "follow up"},
+                ],
+                "new_message": {"role": "user", "content": "follow up"},
+            },
+        )
+        assert turn2["content"] == "turn=2:follow up"
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "expected_t1", "expected_t2"),
+    [
+        (
+            "pyd_bind_sub:kwargs_super",
+            "deps=default:turn=1:hello",
+            "deps=default:turn=2:next",
+        ),
+        (
+            "pyd_bind_sub:kwargs_super.run",
+            "deps=default:turn=1:hello",
+            "deps=default:turn=2:next",
+        ),
+        ("pyd_bind_sub:varargs_super", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:varargs_super.run", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:sync_def_coro", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:sync_def_coro.run", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:wrapped_coro", "turn=1:hello", "turn=2:next"),
+        ("pyd_bind_sub:wrapped_coro.run", "turn=1:hello", "turn=2:next"),
+        (
+            "pyd_bind_sub:sync_super_agent.run_sync",
+            "sync:turn=1:hello",
+            "sync:turn=2:next",
+        ),
+        ("pyd_bind_sub:plain_question", "plain:hello", "plain:next"),
+        ("pyd_bind_sub:plain_question.run", "plain:hello", "plain:next"),
+        ("pyd_bind_sub:str_kwargs", "str-hist=0:hello", "str-hist=2:next"),
+        ("pyd_bind_sub:str_kwargs.run", "str-hist=0:hello", "str-hist=2:next"),
+    ],
+)
+def test_pydantic_ai_bind_check_preserves_history_across_subclass_override_shapes(
+    tmp_path, monkeypatch, entrypoint, expected_t1, expected_t2
+):
+    _write_stand_in_pydantic_ai(tmp_path)
+    (tmp_path / "pyd_bind_sub.py").write_text(
+        "import asyncio\n"
+        "import functools\n"
+        "from dataclasses import dataclass\n"
+        "from pydantic_ai import Agent\n"
+        "\n"
+        "@dataclass\n"
+        "class DefaultDeps:\n"
+        "    tag: str = 'default'\n"
+        "\n"
+        "class KwargsSuperAgent(Agent):\n"
+        "    def __init__(self):\n"
+        "        super().__init__(\n"
+        "            deps_type=DefaultDeps,\n"
+        "            output_factory=lambda prompt, hist, deps: (\n"
+        '                f\'deps={deps.tag if deps else None}:turn={sum(1 for m in hist for p in m.parts if hasattr(p, "content") and type(p).__name__ == "UserPromptPart") + 1}:{prompt}\'\n'
+        "            ),\n"
+        "        )\n"
+        "    async def run(self, user_prompt, **kwargs):\n"
+        "        return await super().run(user_prompt, **kwargs)\n"
+        "\n"
+        "class VarargsSuperAgent(Agent):\n"
+        "    async def run(self, *args, **kwargs):\n"
+        "        return await super().run(*args, **kwargs)\n"
+        "\n"
+        "class SyncDefReturningCoroAgent(Agent):\n"
+        "    def run(self, user_prompt, **kwargs):\n"
+        "        return super().run(user_prompt, **kwargs)\n"
+        "\n"
+        "def _keep_wraps(fn):\n"
+        "    @functools.wraps(fn)\n"
+        "    def wrapper(self, user_prompt, **kwargs):\n"
+        "        return fn(self, user_prompt, **kwargs)\n"
+        "    return wrapper\n"
+        "\n"
+        "class WrappedCoroAgent(Agent):\n"
+        "    @_keep_wraps\n"
+        "    def run(self, user_prompt, **kwargs):\n"
+        "        return super().run(user_prompt, **kwargs)\n"
+        "\n"
+        "class SyncBaseAgent(Agent):\n"
+        "    def run_sync(self, user_prompt, **kwargs):\n"
+        "        res = asyncio.run(self.run(user_prompt, **kwargs))\n"
+        "        res.output = f'sync:{res.output}'\n"
+        "        return res\n"
+        "\n"
+        "class SyncSuperOverrideAgent(SyncBaseAgent):\n"
+        "    def run_sync(self, user_prompt, **kw):\n"
+        "        return super().run_sync(user_prompt, **kw)\n"
+        "\n"
+        "class PlainQuestionAgent(Agent):\n"
+        "    def run(self, question):\n"
+        "        return f'plain:{question}'\n"
+        "\n"
+        "class StrWithKwargsAgent(Agent):\n"
+        "    def run(self, question, **kwargs):\n"
+        "        hist = kwargs.get('message_history') or []\n"
+        "        return f'str-hist={len(hist)}:{question}'\n"
+        "\n"
+        "kwargs_super = KwargsSuperAgent()\n"
+        "varargs_super = VarargsSuperAgent()\n"
+        "sync_def_coro = SyncDefReturningCoroAgent()\n"
+        "wrapped_coro = WrappedCoroAgent()\n"
+        "sync_super_agent = SyncSuperOverrideAgent()\n"
+        "plain_question = PlainQuestionAgent()\n"
+        "str_kwargs = StrWithKwargsAgent()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_modules("pydantic_ai", "pyd_bind_sub"):
+        module = _load_fresh_adapter_module(
+            monkeypatch,
+            entrypoint,
+            module_name=f"cb_pai_bind_{entrypoint.replace(':', '_').replace('.', '_')}",
+        )
+        cb = module._load_callback()
+        turn1 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert turn1["content"] == expected_t1
+        turn2 = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": turn1["content"]},
+                    {"role": "user", "content": "next"},
+                ],
+                "new_message": {"role": "user", "content": "next"},
+            },
+        )
+        assert turn2["content"] == expected_t2
+
+
 # --- A record that names its speaker is read by the shared rule, whatever its kind. ---
 
 
@@ -1998,8 +2665,34 @@ class ApiWrapper(Wrapper):
     def run_api(self, query, image_path=None):
         return f"api:setup={self.setups}:{query}"
 
+
+class ApiAndChatWrapper(Wrapper):
+    def run_api(self, query):
+        return f"api:setup={self.setups}:{query}"
+
+    def run_chat_completion(self, model, messages, body):
+        assert body["model"] == model and body["messages"] == messages
+        joined = "|".join(m["content"] for m in messages)
+        return f"chat:setup={self.setups}:{joined}"
+
+
+class ApiAndAsyncChatWrapper(Wrapper):
+    def run_api(self, query):
+        return f"api:setup={self.setups}:{query}"
+
     async def run_chat_completion_async(self, model, messages, body):
-        yield "should-not-prefer-over-run-api"
+        assert body["model"] == model and body["messages"] == messages
+        joined = "|".join(m["content"] for m in messages)
+        return f"async-chat:setup={self.setups}:{joined}"
+
+
+class AsyncApiAndChatWrapper(Wrapper):
+    async def run_api_async(self, query):
+        return f"async-api:setup={self.setups}:{query}"
+
+    def run_chat_completion(self, model, messages, body):
+        joined = "|".join(m["content"] for m in messages)
+        return f"chat:setup={self.setups}:{joined}"
 
 
 class AsyncApiWrapper(Wrapper):
@@ -2084,7 +2777,9 @@ class PlainRunAgent(PlainAgent):
 """
 
 
-def _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="weather in Paris"):
+def _hayhooks_turn(
+    tmp_path, monkeypatch, entrypoint, text="weather in Paris", history=None
+):
     import asyncio
 
     (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
@@ -2099,7 +2794,8 @@ def _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="weather in Paris"):
     spec.loader.exec_module(module)
     module.CALLBACK = module._load_callback()
     message = {"role": "user", "content": text}
-    payload = {"thread_id": "t1", "messages": [message], "new_message": message}
+    messages = [*(history or []), message]
+    payload = {"thread_id": "t1", "messages": messages, "new_message": message}
 
     async def turn():
         module.LOOP = asyncio.get_running_loop()
@@ -2126,6 +2822,42 @@ def test_a_hayhooks_wrapper_is_set_up_once_and_runs_the_method_it_overrides(
     tmp_path, monkeypatch, entrypoint, expected
 ):
     assert _hayhooks_turn(tmp_path, monkeypatch, entrypoint) == expected
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "single_expected", "multi_expected"),
+    [
+        ("ApiAndChatWrapper", "chat:setup=1:second", "chat:setup=1:first|reply|second"),
+        (
+            "ApiAndAsyncChatWrapper",
+            "async-chat:setup=1:second",
+            "async-chat:setup=1:first|reply|second",
+        ),
+        (
+            "AsyncApiAndChatWrapper",
+            "chat:setup=1:second",
+            "chat:setup=1:first|reply|second",
+        ),
+        ("ApiAndChatWrapper.run_api", "api:setup=1:second", "api:setup=1:second"),
+    ],
+)
+def test_a_hayhooks_wrapper_overriding_chat_and_api_prefers_chat_and_keeps_history(
+    tmp_path, monkeypatch, entrypoint, single_expected, multi_expected
+):
+    history = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "reply"},
+    ]
+    assert (
+        _hayhooks_turn(tmp_path, monkeypatch, entrypoint, text="second")
+        == single_expected
+    )
+    assert (
+        _hayhooks_turn(
+            tmp_path, monkeypatch, entrypoint, text="second", history=history
+        )
+        == multi_expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -2225,3 +2957,1245 @@ def test_a_served_hayhooks_wrapper_answers_over_http(
             assert json.loads(response.read())["content"] == expected
     finally:
         next(served, None)
+
+
+_HAYHOOKS_FILLABLE_WRAPPERS = """
+from hayhooks import BasePipelineWrapper
+
+
+class BaseWrapper(BasePipelineWrapper):
+    setups = 0
+
+    def setup(self):
+        self.setups += 1
+
+
+class RunAndUnfillableApiWrapper(BaseWrapper):
+    def run(self, message):
+        return f"run:setup={self.setups}:{message}"
+
+    def run_api(self, urls, question):
+        return f"api:{urls}:{question}"
+
+
+class RunAndUnfillableQueryApiWrapper(BaseWrapper):
+    def run(self, message):
+        return f"run:setup={self.setups}:{message}"
+
+    def run_api(self, urls, query):
+        return f"api:{urls}:{query}"
+
+
+class AsyncRunAndUnfillableAsyncApiWrapper(BaseWrapper):
+    async def run(self, message):
+        return f"async-run:setup={self.setups}:{message}"
+
+    async def run_api_async(self, urls, question):
+        return f"async-api:{urls}:{question}"
+
+
+class UnfillableApiAndChatWrapper(BaseWrapper):
+    def run_api(self, urls, question):
+        return f"api:{urls}:{question}"
+
+    def run_chat_completion(self, model, messages, body):
+        joined = "|".join(m["content"] for m in messages)
+        return f"chat:setup={self.setups}:{joined}"
+
+
+class FillableApiAndUnfillableChatWrapper(BaseWrapper):
+    def run_api(self, query):
+        return f"api:setup={self.setups}:{query}"
+
+    def run_chat_completion(self, model, messages, body, tenant_id):
+        return f"chat:{tenant_id}:{messages[-1]['content']}"
+
+
+class FillableApiAndChatWrapper(BaseWrapper):
+    def run_api(self, query):
+        return f"api:setup={self.setups}:{query}"
+
+    def run_chat_completion(self, model, messages, body):
+        assert body["model"] == model and body["messages"] == messages
+        joined = "|".join(m["content"] for m in messages)
+        return f"chat:setup={self.setups}:{joined}"
+
+
+class ApiOnlyFillableWrapper(BaseWrapper):
+    def run_api(self, query):
+        return f"api-only:setup={self.setups}:{query}"
+
+
+class ApiOnlyUnfillableWrapper(BaseWrapper):
+    def run_api(self, urls, question):
+        return f"api:{urls}:{question}"
+"""
+
+
+def _hayhooks_fillable_turn(
+    tmp_path,
+    monkeypatch,
+    entrypoint,
+    text="weather in Paris",
+    history=None,
+    method_order=None,
+):
+    import asyncio
+
+    (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
+    (tmp_path / "hh_fill_mod.py").write_text(
+        _HAYHOOKS_FILLABLE_WRAPPERS, encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name in ("hayhooks", "hh_fill_mod"):
+        monkeypatch.setitem(sys.modules, name, None)
+        del sys.modules[name]
+    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", f"hh_fill_mod:{entrypoint}")
+    spec = importlib.util.spec_from_file_location("cb_hayhooks_fill", ADAPTER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if method_order is not None:
+        monkeypatch.setattr(module, "_HAYHOOKS_RUN_METHODS", method_order)
+    module.CALLBACK = module._load_callback()
+    message = {"role": "user", "content": text}
+    messages = [*(history or []), message]
+    payload = {"thread_id": "t1", "messages": messages, "new_message": message}
+
+    async def turn():
+        module.LOOP = asyncio.get_running_loop()
+        return await asyncio.to_thread(module._invoke, payload)
+
+    return asyncio.run(turn())["content"]
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "expected"),
+    [
+        ("RunAndUnfillableApiWrapper", "run:setup=1:weather in Paris"),
+        ("RunAndUnfillableQueryApiWrapper", "run:setup=1:weather in Paris"),
+        ("AsyncRunAndUnfillableAsyncApiWrapper", "async-run:setup=1:weather in Paris"),
+        ("UnfillableApiAndChatWrapper", "chat:setup=1:weather in Paris"),
+        ("FillableApiAndUnfillableChatWrapper", "api:setup=1:weather in Paris"),
+        ("ApiOnlyFillableWrapper", "api-only:setup=1:weather in Paris"),
+        ("FillableApiAndChatWrapper.run_api", "api:setup=1:weather in Paris"),
+    ],
+)
+def test_hayhooks_wrapper_prefers_fillable_run_method(
+    tmp_path, monkeypatch, entrypoint, expected
+):
+    assert _hayhooks_fillable_turn(tmp_path, monkeypatch, entrypoint) == expected
+
+
+def test_hayhooks_wrapper_respects_chat_first_priority_when_both_are_fillable(
+    tmp_path, monkeypatch
+):
+    chat_first = (
+        "run_chat_completion",
+        "run_chat_completion_async",
+        "run_api",
+        "run_api_async",
+    )
+    history = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "reply"},
+    ]
+    assert (
+        _hayhooks_fillable_turn(
+            tmp_path,
+            monkeypatch,
+            "FillableApiAndChatWrapper",
+            text="second",
+            history=history,
+            method_order=chat_first,
+        )
+        == "chat:setup=1:first|reply|second"
+    )
+    assert (
+        _hayhooks_fillable_turn(
+            tmp_path,
+            monkeypatch,
+            "FillableApiAndUnfillableChatWrapper",
+            text="second",
+            history=history,
+            method_order=chat_first,
+        )
+        == "api:setup=1:second"
+    )
+
+
+def test_hayhooks_wrapper_with_only_unfillable_run_api_still_selects_run_api(
+    tmp_path, monkeypatch
+):
+    with pytest.raises(TypeError) as exc_info:
+        _hayhooks_fillable_turn(tmp_path, monkeypatch, "ApiOnlyUnfillableWrapper")
+    assert "'run_api'" in str(exc_info.value) and "'question'" in str(exc_info.value)
+
+
+def test_hayhooks_unfillable_run_api_beats_none_tier_chat_but_not_guess_or_plain_run(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
+    (tmp_path / "hh_unfill_api_fixture.py").write_text(
+        "import functools\n"
+        "from hayhooks import BasePipelineWrapper\n"
+        "\n"
+        "def _with_wraps(fn):\n"
+        "    @functools.wraps(fn)\n"
+        "    def wrapper(self, *args, **kwargs):\n"
+        "        return fn(self, *args, **kwargs)\n"
+        "    return wrapper\n"
+        "\n"
+        "def _bare(fn):\n"
+        "    def wrapper(self, *args, **kwargs):\n"
+        "        return fn(self, *args, **kwargs)\n"
+        "    return wrapper\n"
+        "\n"
+        "class _Base(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "def _unfillable_api(self, urls, question): return f'api:{urls}:{question}'\n"
+        "async def _unfillable_api_async(self, urls, question): return f'aapi:{urls}:{question}'\n"
+        "\n"
+        "def _no_arg(self): return 'chat:none'\n"
+        "async def _a_no_arg(self): return 'chat:none'\n"
+        "def _thread_id(self, thread_id): return f'chat:{thread_id}'\n"
+        "async def _a_thread_id(self, thread_id): return f'chat:{thread_id}'\n"
+        "def _session_id(self, session_id): return f'chat:{session_id}'\n"
+        "async def _a_session_id(self, session_id): return f'chat:{session_id}'\n"
+        "def _conv_id(self, conversation_id): return f'chat:{conversation_id}'\n"
+        "async def _a_conv_id(self, conversation_id): return f'chat:{conversation_id}'\n"
+        "def _model(self, model): return f'chat:{model}'\n"
+        "async def _a_model(self, model): return f'chat:{model}'\n"
+        "def _body(self, body): return f'chat:{body}'\n"
+        "async def _a_body(self, body): return f'chat:{body}'\n"
+        "def _var_kw(self, **kwargs): return 'chat:' + kwargs['prompt']\n"
+        "async def _a_var_kw(self, **kwargs): return 'chat:' + kwargs['prompt']\n"
+        "def _tid_kw(self, thread_id, **kwargs): return f'chat:{thread_id}'\n"
+        "async def _a_tid_kw(self, thread_id, **kwargs): return f'chat:{thread_id}'\n"
+        "def _question(self, question): return f'chat:{question}'\n"
+        "async def _a_question(self, question): return f'chat:{question}'\n"
+        "\n"
+        "_NONE_SHAPES = (\n"
+        "    ('NoArg', _no_arg, _a_no_arg),\n"
+        "    ('ThreadId', _thread_id, _a_thread_id),\n"
+        "    ('SessionId', _session_id, _a_session_id),\n"
+        "    ('ConvId', _conv_id, _a_conv_id),\n"
+        "    ('Model', _model, _a_model),\n"
+        "    ('Body', _body, _a_body),\n"
+        "    ('VarKw', _var_kw, _a_var_kw),\n"
+        "    ('TidKw', _tid_kw, _a_tid_kw),\n"
+        ")\n"
+        "_DECORATORS = (\n"
+        "    ('Plain', lambda fn: fn),\n"
+        "    ('Wraps', _with_wraps),\n"
+        "    ('Bare', _bare),\n"
+        ")\n"
+        "for _shape, _sync_fn, _async_fn in _NONE_SHAPES:\n"
+        "    for _mode, _chat_attr, _base_fn in (\n"
+        "        ('Sync', 'run_chat_completion', _sync_fn),\n"
+        "        ('Async', 'run_chat_completion_async', _async_fn),\n"
+        "    ):\n"
+        "        for _dec_name, _dec in _DECORATORS:\n"
+        "            _fn = _dec(_base_fn)\n"
+        "            for _api_tag, _api_attrs in (\n"
+        "                ('Api', {'run_api': _unfillable_api}),\n"
+        "                ('ApiAsync', {'run_api_async': _unfillable_api_async}),\n"
+        "                ('BothApi', {'run_api': _unfillable_api, 'run_api_async': _unfillable_api_async}),\n"
+        "            ):\n"
+        "                _cls = f'{_shape}{_mode}{_dec_name}{_api_tag}'\n"
+        "                globals()[_cls] = type(_cls, (_Base,), {_chat_attr: _fn, **_api_attrs})\n"
+        "\n"
+        "class GuessChatSyncAndUnfillableApi(_Base):\n"
+        "    run_chat_completion = _question\n"
+        "    run_api = _unfillable_api\n"
+        "\n"
+        "class GuessChatAsyncAndUnfillableApiAsync(_Base):\n"
+        "    run_chat_completion_async = _a_question\n"
+        "    run_api_async = _unfillable_api_async\n"
+        "\n"
+        "class NoneChatAndUnfillablePlainRun(_Base):\n"
+        "    run_chat_completion = _no_arg\n"
+        "    def run(self, a, b): return f'run:{a}:{b}'\n"
+        "\n"
+        "class NoneKwargsChatAndUnfillablePlainRun(_Base):\n"
+        "    run_chat_completion = _var_kw\n"
+        "    def run(self, a, b): return f'run:{a}:{b}'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    payload = {
+        "thread_id": "t1",
+        "messages": [{"role": "user", "content": "weather"}],
+        "new_message": {"role": "user", "content": "weather"},
+    }
+    with _isolated_modules("hayhooks", "hh_unfill_api_fixture"):
+        for shape in (
+            "NoArg",
+            "ThreadId",
+            "SessionId",
+            "ConvId",
+            "Model",
+            "Body",
+            "VarKw",
+            "TidKw",
+        ):
+            for mode in ("Sync", "Async"):
+                for dec_name in ("Plain", "Wraps", "Bare"):
+                    for api_tag, expected_api in (
+                        ("Api", "'run_api'"),
+                        ("ApiAsync", "'run_api_async'"),
+                        ("BothApi", "'run_api'"),
+                    ):
+                        cls_name = f"{shape}{mode}{dec_name}{api_tag}"
+                        module = _load_fresh_adapter_module(
+                            monkeypatch,
+                            f"hh_unfill_api_fixture:{cls_name}",
+                            module_name=f"cb_hh_unfill_{cls_name}",
+                        )
+                        cb = module._load_callback()
+                        with pytest.raises(TypeError) as exc_info:
+                            _run_adapter_turn(module, cb, payload)
+                        msg = str(exc_info.value)
+                        assert expected_api in msg and "'question'" in msg, (
+                            cls_name,
+                            msg,
+                        )
+
+        for cls_name, expected in (
+            ("GuessChatSyncAndUnfillableApi", "chat:weather"),
+            ("GuessChatAsyncAndUnfillableApiAsync", "chat:weather"),
+            ("NoneChatAndUnfillablePlainRun", "chat:none"),
+            ("NoneKwargsChatAndUnfillablePlainRun", "chat:weather"),
+        ):
+            module = _load_fresh_adapter_module(
+                monkeypatch,
+                f"hh_unfill_api_fixture:{cls_name}",
+                module_name=f"cb_hh_unfill_{cls_name}",
+            )
+            cb = module._load_callback()
+            turn = _run_adapter_turn(module, cb, payload)
+            assert turn["content"] == expected, cls_name
+
+
+def test_class_entrypoint_lookup_is_lazy_and_skips_raising_later_properties(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "lazy_cls_fixture.py").write_text(
+        "class LazyRunAgent:\n"
+        "    def run(self, message):\n"
+        "        return f'lazy-run:{message}'\n"
+        "\n"
+        "    @property\n"
+        "    def chat(self):\n"
+        "        raise RuntimeError('chat property must not be evaluated')\n"
+        "\n"
+        "    @property\n"
+        "    def process(self):\n"
+        "        raise RuntimeError('process property must not be evaluated')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_modules("lazy_cls_fixture"):
+        module = _load_fresh_adapter_module(
+            monkeypatch,
+            "lazy_cls_fixture:LazyRunAgent",
+            module_name="cb_lazy_cls_fixture",
+        )
+        cb = module._load_callback()
+        turn = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [{"role": "user", "content": "hello"}],
+                "new_message": {"role": "user", "content": "hello"},
+            },
+        )
+        assert turn["content"] == "lazy-run:hello"
+
+
+def test_hayhooks_decorated_run_chat_completion_without_wraps_uses_lookup_name(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
+    (tmp_path / "hh_decorated_fixture.py").write_text(
+        "from hayhooks import BasePipelineWrapper\n"
+        "\n"
+        "def _decorate_no_wraps(fn):\n"
+        "    def wrapper(self, *args, **kwargs):\n"
+        "        return fn(self, *args, **kwargs)\n"
+        "    return wrapper\n"
+        "\n"
+        "def _decorate_extra_no_wraps(fn):\n"
+        "    def wrapper(self, model, messages, body, tenant_id):\n"
+        "        return fn(self, model, messages, body, tenant_id)\n"
+        "    return wrapper\n"
+        "\n"
+        "class DecoratedChatAndApiWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_no_wraps\n"
+        "    def run_chat_completion(self, model, messages, body):\n"
+        "        return 'chat:' + '|'.join(m['content'] for m in messages)\n"
+        "\n"
+        "    def run_api(self, question: str) -> str:\n"
+        "        return f'api:{question}'\n"
+        "\n"
+        "class BareTenantChatAndApiWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_no_wraps\n"
+        "    def run_chat_completion(self, model, messages, body, tenant):\n"
+        "        return f'chat:{tenant}'\n"
+        "\n"
+        "    def run_api(self, question: str) -> str:\n"
+        "        return f'api-tenant:{question}'\n"
+        "\n"
+        "class BareQuestionChatAndApiWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_no_wraps\n"
+        "    def run_chat_completion(self, question: str) -> str:\n"
+        "        return f'chat-q:{question}'\n"
+        "\n"
+        "    def run_api(self, question: str) -> str:\n"
+        "        return f'api-q:{question}'\n"
+        "\n"
+        "class DecoratedExtraChatAndApiWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_extra_no_wraps\n"
+        "    def run_chat_completion(self, model, messages, body, tenant_id):\n"
+        "        return f'chat:{tenant_id}'\n"
+        "\n"
+        "    def run_api(self, question: str) -> str:\n"
+        "        return f'api-extra:{question}'\n"
+        "\n"
+        "class HiddenChatAndRunWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_no_wraps\n"
+        "    def run_chat_completion(self, model, messages, body):\n"
+        "        return 'chat:' + '|'.join(m['content'] for m in messages)\n"
+        "\n"
+        "    def run(self, message: str) -> str:\n"
+        "        return f'run:{message}'\n"
+        "\n"
+        "class HiddenChatOnlyWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    @_decorate_no_wraps\n"
+        "    def run_chat_completion(self, prompt, messages, **kwargs):\n"
+        "        assert prompt == messages[-1]['content'] and kwargs['thread_id'] == 't1'\n"
+        "        return 'chat-only:' + '|'.join(m['content'] for m in messages)\n"
+        "\n"
+        "class QueryOnlyChatWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    def run_chat_completion(self, query: str) -> str:\n"
+        "        return f'chat-query:{query}'\n"
+        "\n"
+        "    def run_api(self, question: str) -> str:\n"
+        "        return f'api:{question}'\n"
+        "\n"
+        "class AliasedChatWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "    def run_chat_completion(self, model, messages, body):\n"
+        "        return 'chat:' + '|'.join(m['content'] for m in messages)\n"
+        "\n"
+        "    def run_api(self, question: str):\n"
+        "        yield f'stream:{question}'\n"
+        "\n"
+        "_aliased = AliasedChatWrapper()\n"
+        "_aliased.setup()\n"
+        "chat_handler = _aliased.run_chat_completion\n"
+        "api_handler = _aliased.run_api\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_modules("hayhooks", "hh_decorated_fixture"):
+        for target_name, expected in (
+            ("DecoratedChatAndApiWrapper", "api:weather"),
+            ("BareTenantChatAndApiWrapper", "api-tenant:weather"),
+            ("BareQuestionChatAndApiWrapper", "api-q:weather"),
+            ("DecoratedExtraChatAndApiWrapper", "api-extra:weather"),
+            ("HiddenChatAndRunWrapper", "run:weather"),
+            ("HiddenChatOnlyWrapper", "chat-only:weather"),
+            ("QueryOnlyChatWrapper", "chat-query:weather"),
+            ("chat_handler", "chat:weather"),
+            ("api_handler", "stream:weather"),
+        ):
+            module = _load_fresh_adapter_module(
+                monkeypatch,
+                f"hh_decorated_fixture:{target_name}",
+                module_name=f"cb_hh_dec_{target_name}",
+            )
+            cb = module._load_callback()
+            turn = _run_adapter_turn(
+                module,
+                cb,
+                {
+                    "thread_id": "t1",
+                    "messages": [{"role": "user", "content": "weather"}],
+                    "new_message": {"role": "user", "content": "weather"},
+                },
+            )
+            assert turn["content"] == expected
+
+        # A wrapper with only a hidden (*args, **kwargs) chat method still uses it with history.
+        module = _load_fresh_adapter_module(
+            monkeypatch,
+            "hh_decorated_fixture:HiddenChatOnlyWrapper",
+            module_name="cb_hh_dec_hidden_only_history",
+        )
+        cb = module._load_callback()
+        turn = _run_adapter_turn(
+            module,
+            cb,
+            {
+                "thread_id": "t1",
+                "messages": [
+                    {"role": "user", "content": "first"},
+                    {"role": "assistant", "content": "reply"},
+                    {"role": "user", "content": "weather"},
+                ],
+                "new_message": {"role": "user", "content": "weather"},
+            },
+        )
+        assert turn["content"] == "chat-only:first|reply|weather"
+
+
+def test_plan_hayhooks_call_matches_call_hayhooks_method_parity(adapter_module):
+    assert not hasattr(adapter_module, "_can_fill_hayhooks_method")
+
+    class UninspectableCallable:
+        __signature__ = "invalid"
+
+        def __call__(self, value):
+            if hasattr(value, "new_message"):
+                msg = value.new_message
+                return msg["content"] if isinstance(msg, dict) else msg.content
+            return value
+
+    class Shapes:
+        def run_chat_completion(self, model, messages, body):
+            return ("chat", model, messages, body["stream"])
+
+        def run_chat_completion_async(self, model, messages, body):
+            return ("async-chat", model, messages, body["stream"])
+
+        def chat_extra(self, model, messages, body, tenant_id):
+            return (model, messages, body, tenant_id)
+
+        def chat_messages_only(self, messages):
+            return ("messages-only", messages)
+
+        def chat_no_args(self):
+            return ("no-args",)
+
+        def chat_model_only(self, model):
+            return ("model-only", model)
+
+        def chat_body_only(self, body):
+            return ("body-only", body)
+
+        def chat_thread_id_only(self, thread_id):
+            return ("thread-id", thread_id)
+
+        def chat_session_id_only(self, session_id):
+            return ("session-id", session_id)
+
+        def chat_conversation_id_only(self, conversation_id):
+            return ("conversation-id", conversation_id)
+
+        def chat_thread_id_and_question(self, thread_id="", question=""):
+            return ("thread-and-question", thread_id, question)
+
+        def chat_temperature_only(self, temperature):
+            return ("temperature", temperature)
+
+        def chat_user_id_only(self, user_id):
+            return ("user-id", user_id)
+
+        def chat_model_and_config(self, model="m", config=None):
+            return ("model-config", model, config)
+
+        def chat_model_and_question(self, model="m", question=None):
+            return ("model-question", model, question)
+
+        def chat_model_and_query(self, model="m", query=None):
+            return ("model-query", model, query)
+
+        def chat_var_pos(self, *args):
+            return ("var-pos", args)
+
+        def chat_kwargs(self, *args, **kwargs):
+            return (
+                "kwargs",
+                kwargs["prompt"],
+                kwargs["message"],
+                kwargs["query"],
+                kwargs["task"],
+                kwargs["input"],
+                kwargs["messages"],
+                kwargs["thread_id"],
+            )
+
+        def chat_model_and_kwargs(self, model, **kwargs):
+            return ("model-kwargs", model, kwargs)
+
+        def chat_question_and_kwargs(self, question, **kwargs):
+            return ("question-kwargs", question, kwargs)
+
+        def chat_opt_question_and_kwargs(self, question=None, **kwargs):
+            return ("opt-question-kwargs", question, kwargs["query"])
+
+        def chat_kwonly_thread_only(self, *, thread_id=None):
+            return ("thread-only", thread_id)
+
+        def chat_kwonly_thread_and_kwargs(self, *, thread_id=None, **kwargs):
+            return ("thread-kwargs", thread_id, kwargs["query"])
+
+        def chat_two_req_and_kwargs(self, req_a, req_b, **kwargs):
+            return (req_a, req_b, kwargs)
+
+        def chat_kwonly_req_and_kwargs(self, *, req_extra, **kwargs):
+            return (req_extra, kwargs)
+
+        def chat_posonly_messages(self, messages, /, body=None):
+            return (messages, body)
+
+        def chat_messages_and_query(self, messages, query, model="m", body=None):
+            return (messages, query, model, body)
+
+        def chat_user_prompt_only(self, user_prompt):
+            return ("chat-user-prompt", user_prompt)
+
+        def chat_message_only(self, message):
+            return ("chat-message", message)
+
+        def chat_history_only(self, history):
+            return ("chat-history", history)
+
+        def chat_payload_only(self, payload):
+            return ("chat-payload", payload)
+
+        def chat_agent_input(self, agent_input):
+            return (
+                "chat-agent-input",
+                agent_input.new_message["content"]
+                if isinstance(agent_input.new_message, dict)
+                else agent_input.new_message.content,
+            )
+
+        def chat_question_only(self, question):
+            return ("chat-question", question)
+
+        def chat_query_only(self, query):
+            return ("chat-query", query)
+
+        def chat_unfillable_no_messages(self, urls, question):
+            return (urls, question)
+
+        def run_api(self, query):
+            return ("api", query)
+
+        def api_unfillable(self, urls, question):
+            return (urls, question)
+
+        def api_chat_signature(self, model, messages, body):
+            return (model, messages, body)
+
+        def run(self, message):
+            return ("run", message)
+
+    shapes = Shapes()
+    payload = {
+        "thread_id": "t-hh-parity",
+        "messages": [
+            {"role": "user", "content": "prior"},
+            {"role": "user", "content": "Check weather"},
+        ],
+        "new_message": {"role": "user", "content": "Check weather"},
+    }
+    cases = [
+        (
+            "chat_standard",
+            shapes.run_chat_completion,
+            "run_chat_completion",
+            "message",
+            ("chat", "default", payload["messages"], False),
+            (),
+        ),
+        (
+            "chat_async_standard",
+            shapes.run_chat_completion_async,
+            "run_chat_completion_async",
+            "message",
+            ("async-chat", "default", payload["messages"], False),
+            (),
+        ),
+        (
+            "chat_extra_required",
+            shapes.chat_extra,
+            "run_chat_completion",
+            None,
+            None,
+            ("'run_chat_completion'", "'tenant_id'"),
+        ),
+        (
+            "chat_messages_only",
+            shapes.chat_messages_only,
+            "run_chat_completion",
+            "message",
+            ("messages-only", payload["messages"]),
+            (),
+        ),
+        (
+            "chat_no_args",
+            shapes.chat_no_args,
+            "run_chat_completion",
+            "none",
+            ("no-args",),
+            (),
+        ),
+        (
+            "chat_model_only",
+            shapes.chat_model_only,
+            "run_chat_completion",
+            "none",
+            ("model-only", "Check weather"),
+            (),
+        ),
+        (
+            "chat_body_only",
+            shapes.chat_body_only,
+            "run_chat_completion",
+            "none",
+            ("body-only", "Check weather"),
+            (),
+        ),
+        (
+            "chat_thread_id_only",
+            shapes.chat_thread_id_only,
+            "run_chat_completion",
+            "none",
+            ("thread-id", "Check weather"),
+            (),
+        ),
+        (
+            "chat_session_id_only",
+            shapes.chat_session_id_only,
+            "run_chat_completion",
+            "none",
+            ("session-id", "Check weather"),
+            (),
+        ),
+        (
+            "chat_conversation_id_only",
+            shapes.chat_conversation_id_only,
+            "run_chat_completion",
+            "none",
+            ("conversation-id", "Check weather"),
+            (),
+        ),
+        (
+            "chat_thread_id_and_question",
+            shapes.chat_thread_id_and_question,
+            "run_chat_completion",
+            "none",
+            ("thread-and-question", "Check weather", ""),
+            (),
+        ),
+        (
+            "chat_temperature_only",
+            shapes.chat_temperature_only,
+            "run_chat_completion",
+            "guess",
+            ("temperature", "Check weather"),
+            (),
+        ),
+        (
+            "chat_user_id_only",
+            shapes.chat_user_id_only,
+            "run_chat_completion",
+            "guess",
+            ("user-id", "Check weather"),
+            (),
+        ),
+        (
+            "chat_model_and_config",
+            shapes.chat_model_and_config,
+            "run_chat_completion",
+            "none",
+            ("model-config", "Check weather", None),
+            (),
+        ),
+        (
+            "chat_model_and_question",
+            shapes.chat_model_and_question,
+            "run_chat_completion",
+            "none",
+            ("model-question", "Check weather", None),
+            (),
+        ),
+        (
+            "chat_model_and_query",
+            shapes.chat_model_and_query,
+            "run_chat_completion",
+            "message",
+            ("model-query", "m", "Check weather"),
+            (),
+        ),
+        (
+            "chat_var_pos",
+            shapes.chat_var_pos,
+            "run_chat_completion",
+            "none",
+            ("var-pos", ("Check weather",)),
+            (),
+        ),
+        (
+            "chat_var_kwargs",
+            shapes.chat_kwargs,
+            "run_chat_completion",
+            "none",
+            (
+                "kwargs",
+                "Check weather",
+                "Check weather",
+                "Check weather",
+                "Check weather",
+                "Check weather",
+                payload["messages"],
+                "t-hh-parity",
+            ),
+            (),
+        ),
+        (
+            "chat_model_and_kwargs",
+            shapes.chat_model_and_kwargs,
+            "run_chat_completion",
+            "none",
+            ("model-kwargs", "Check weather", {}),
+            (),
+        ),
+        (
+            "chat_question_and_kwargs",
+            shapes.chat_question_and_kwargs,
+            "run_chat_completion",
+            "guess",
+            ("question-kwargs", "Check weather", {}),
+            (),
+        ),
+        (
+            "chat_opt_question_and_kwargs",
+            shapes.chat_opt_question_and_kwargs,
+            "run_chat_completion",
+            "none",
+            ("opt-question-kwargs", None, "Check weather"),
+            (),
+        ),
+        (
+            "chat_kwonly_thread_only",
+            shapes.chat_kwonly_thread_only,
+            "run_chat_completion",
+            "none",
+            ("thread-only", None),
+            (),
+        ),
+        (
+            "chat_kwonly_thread_and_kwargs",
+            shapes.chat_kwonly_thread_and_kwargs,
+            "run_chat_completion",
+            "none",
+            ("thread-kwargs", "t-hh-parity", "Check weather"),
+            (),
+        ),
+        (
+            "chat_two_req_and_kwargs",
+            shapes.chat_two_req_and_kwargs,
+            "run_chat_completion",
+            None,
+            None,
+            ("'run_chat_completion'", "'req_b'"),
+        ),
+        (
+            "chat_kwonly_req_and_kwargs",
+            shapes.chat_kwonly_req_and_kwargs,
+            "run_chat_completion",
+            None,
+            None,
+            ("'run_chat_completion'", "'req_extra'"),
+        ),
+        (
+            "chat_posonly_messages",
+            shapes.chat_posonly_messages,
+            "run_chat_completion",
+            None,
+            None,
+            ("'run_chat_completion'", "messages"),
+        ),
+        (
+            "chat_messages_and_query",
+            shapes.chat_messages_and_query,
+            "run_chat_completion",
+            None,
+            None,
+            ("'run_chat_completion'", "'query'"),
+        ),
+        (
+            "chat_user_prompt_only",
+            shapes.chat_user_prompt_only,
+            "run_chat_completion",
+            "message",
+            ("chat-user-prompt", "Check weather"),
+            (),
+        ),
+        (
+            "chat_message_only",
+            shapes.chat_message_only,
+            "run_chat_completion",
+            "message",
+            ("chat-message", "Check weather"),
+            (),
+        ),
+        (
+            "chat_history_only",
+            shapes.chat_history_only,
+            "run_chat_completion",
+            "message",
+            ("chat-history", payload["messages"]),
+            (),
+        ),
+        (
+            "chat_payload_only",
+            shapes.chat_payload_only,
+            "run_chat_completion",
+            "message",
+            ("chat-payload", payload),
+            (),
+        ),
+        (
+            "chat_agent_input",
+            shapes.chat_agent_input,
+            "run_chat_completion",
+            "message",
+            ("chat-agent-input", "Check weather"),
+            (),
+        ),
+        (
+            "chat_question_only",
+            shapes.chat_question_only,
+            "run_chat_completion",
+            "guess",
+            ("chat-question", "Check weather"),
+            (),
+        ),
+        (
+            "chat_query_without_messages",
+            shapes.chat_query_only,
+            "run_chat_completion",
+            "message",
+            ("chat-query", "Check weather"),
+            (),
+        ),
+        (
+            "chat_unfillable_without_messages",
+            shapes.chat_unfillable_no_messages,
+            "run_chat_completion",
+            None,
+            None,
+            ("'run_chat_completion'", "'question'"),
+        ),
+        (
+            "api_query",
+            shapes.run_api,
+            "run_api",
+            "message",
+            ("api", "Check weather"),
+            (),
+        ),
+        (
+            "api_unfillable",
+            shapes.api_unfillable,
+            "run_api",
+            None,
+            None,
+            ("'run_api'", "'question'"),
+        ),
+        (
+            "api_chat_signature",
+            shapes.api_chat_signature,
+            "run_api",
+            None,
+            None,
+            ("'run_api'", "'model'", "'body'"),
+        ),
+        (
+            "plain_run",
+            shapes.run,
+            "run",
+            "message",
+            ("run", "Check weather"),
+            (),
+        ),
+        (
+            "uninspectable_chat",
+            UninspectableCallable(),
+            "run_chat_completion",
+            "none",
+            "Check weather",
+            (),
+        ),
+        (
+            "uninspectable_api",
+            UninspectableCallable(),
+            "run_api",
+            "message",
+            "Check weather",
+            (),
+        ),
+    ]
+    for (
+        label,
+        method,
+        method_name,
+        expected_tier,
+        expected_result,
+        expected_error_parts,
+    ) in cases:
+        probe_plan = adapter_module._plan_hayhooks_call(
+            method, adapter_module._PROBE_PAYLOAD, method_name, probe=True
+        )
+        plan = adapter_module._plan_hayhooks_call(method, payload, method_name)
+        if expected_tier is not None:
+            assert probe_plan is not None and probe_plan[2] == expected_tier, label
+            assert plan is not None and plan[2] == expected_tier, label
+            result = adapter_module._call_hayhooks_method(method, payload, method_name)
+            assert result == expected_result, label
+        else:
+            assert probe_plan is None and plan is None, label
+            with pytest.raises(TypeError) as exc_info:
+                adapter_module._call_hayhooks_method(method, payload, method_name)
+            for part in expected_error_parts:
+                assert part in str(exc_info.value), (label, str(exc_info.value))
+
+
+def test_hayhooks_loader_three_way_chat_priority(tmp_path, monkeypatch):
+    (tmp_path / "hayhooks.py").write_text(_STAND_IN_HAYHOOKS, encoding="utf-8")
+    (tmp_path / "hh_delivers_fixture.py").write_text(
+        "from hayhooks import BasePipelineWrapper\n"
+        "\n"
+        "def _bare(fn):\n"
+        "    def wrapper(self, *args, **kwargs):\n"
+        "        return fn(self, *args, **kwargs)\n"
+        "    return wrapper\n"
+        "\n"
+        "class _Base(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "\n"
+        "# Helper builders for sync and async chat shapes across (with run_api, with run, alone)\n"
+        "def _make_variants(prefix, chat_fn, async_chat_fn):\n"
+        "    ns = {}\n"
+        "    for mode, attr, fn in (\n"
+        "        ('Sync', 'run_chat_completion', chat_fn),\n"
+        "        ('Async', 'run_chat_completion_async', async_chat_fn),\n"
+        "    ):\n"
+        "        ns[f'{prefix}{mode}AndApi'] = type(\n"
+        "            f'{prefix}{mode}AndApi',\n"
+        "            (_Base,),\n"
+        "            {attr: fn, 'run_api': lambda self, question: f'api:{question}'},\n"
+        "        )\n"
+        "        ns[f'{prefix}{mode}AndRun'] = type(\n"
+        "            f'{prefix}{mode}AndRun',\n"
+        "            (_Base,),\n"
+        "            {attr: fn, 'run': lambda self, message: f'run:{message}'},\n"
+        "        )\n"
+        "        ns[f'{prefix}{mode}Only'] = type(\n"
+        "            f'{prefix}{mode}Only',\n"
+        "            (_Base,),\n"
+        "            {attr: fn},\n"
+        "        )\n"
+        "    return ns\n"
+        "\n"
+        "def _thread_id(self, thread_id): return f'chat:{thread_id}'\n"
+        "async def _a_thread_id(self, thread_id): return f'chat:{thread_id}'\n"
+        "def _session_id(self, session_id): return f'chat:{session_id}'\n"
+        "async def _a_session_id(self, session_id): return f'chat:{session_id}'\n"
+        "def _conv_id(self, conversation_id): return f'chat:{conversation_id}'\n"
+        "async def _a_conv_id(self, conversation_id): return f'chat:{conversation_id}'\n"
+        "def _tid_question(self, thread_id='', question=''): return f'chat:{thread_id}:{question}'\n"
+        "async def _a_tid_question(self, thread_id='', question=''): return f'chat:{thread_id}:{question}'\n"
+        "def _temperature(self, temperature): return f'chat:{temperature}'\n"
+        "async def _a_temperature(self, temperature): return f'chat:{temperature}'\n"
+        "def _user_id(self, user_id): return f'chat:{user_id}'\n"
+        "async def _a_user_id(self, user_id): return f'chat:{user_id}'\n"
+        "def _question(self, question): return f'chat:{question}'\n"
+        "async def _a_question(self, question): return f'chat:{question}'\n"
+        "def _question_kw(self, question, **kwargs): return f'chat:{question}'\n"
+        "async def _a_question_kw(self, question, **kwargs): return f'chat:{question}'\n"
+        "def _user_prompt(self, user_prompt): return f'chat:{user_prompt}'\n"
+        "async def _a_user_prompt(self, user_prompt): return f'chat:{user_prompt}'\n"
+        "def _message(self, message): return f'chat:{message}'\n"
+        "async def _a_message(self, message): return f'chat:{message}'\n"
+        "def _messages(self, messages): return 'chat:' + messages[-1]['content']\n"
+        "async def _a_messages(self, messages): return 'chat:' + messages[-1]['content']\n"
+        "def _history(self, history): return 'chat:' + history[-1]['content']\n"
+        "async def _a_history(self, history): return 'chat:' + history[-1]['content']\n"
+        "def _payload(self, payload): return 'chat:' + payload['new_message']['content']\n"
+        "async def _a_payload(self, payload): return 'chat:' + payload['new_message']['content']\n"
+        "def _standard(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
+        "async def _a_standard(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
+        "def _no_arg(self): return 'chat:none'\n"
+        "async def _a_no_arg(self): return 'chat:none'\n"
+        "def _model(self, model): return f'chat:{model}'\n"
+        "async def _a_model(self, model): return f'chat:{model}'\n"
+        "def _body(self, body): return f'chat:{body}'\n"
+        "async def _a_body(self, body): return f'chat:{body}'\n"
+        "def _model_cfg(self, model='m', config=None): return f'chat:{model}:{config}'\n"
+        "async def _a_model_cfg(self, model='m', config=None): return f'chat:{model}:{config}'\n"
+        "def _model_q(self, model='m', question=None): return f'chat:{model}:{question}'\n"
+        "async def _a_model_q(self, model='m', question=None): return f'chat:{model}:{question}'\n"
+        "def _model_query(self, model='m', query=None): return f'chat:{model}:{query}'\n"
+        "async def _a_model_query(self, model='m', query=None): return f'chat:{model}:{query}'\n"
+        "def _var_pos(self, *args): return f'chat:{args[0]}'\n"
+        "async def _a_var_pos(self, *args): return f'chat:{args[0]}'\n"
+        "def _var_kw(self, **kwargs):\n"
+        "    assert sorted(kwargs) == ['input', 'message', 'messages', 'prompt', 'query', 'task', 'thread_id']\n"
+        "    return 'chat:' + kwargs['prompt']\n"
+        "async def _a_var_kw(self, **kwargs):\n"
+        "    assert sorted(kwargs) == ['input', 'message', 'messages', 'prompt', 'query', 'task', 'thread_id']\n"
+        "    return 'chat:' + kwargs['prompt']\n"
+        "@_bare\n"
+        "def _bare_std(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
+        "@_bare\n"
+        "async def _a_bare_std(self, model, messages, body): return 'chat:' + messages[-1]['content']\n"
+        "@_bare\n"
+        "def _bare_prompt(self, prompt, **kwargs): return f'chat:{prompt}'\n"
+        "@_bare\n"
+        "async def _a_bare_prompt(self, prompt, **kwargs): return f'chat:{prompt}'\n"
+        "@_bare\n"
+        "def _bare_message(self, message, **kwargs): return f'chat:{message}'\n"
+        "@_bare\n"
+        "async def _a_bare_message(self, message, **kwargs): return f'chat:{message}'\n"
+        "@_bare\n"
+        "def _bare_query(self, query, **kwargs): return f'chat:{query}'\n"
+        "@_bare\n"
+        "async def _a_bare_query(self, query, **kwargs): return f'chat:{query}'\n"
+        "@_bare\n"
+        "def _bare_input(self, input, **kwargs): return f'chat:{input}'\n"
+        "@_bare\n"
+        "async def _a_bare_input(self, input, **kwargs): return f'chat:{input}'\n"
+        "@_bare\n"
+        "def _bare_task(self, task, **kwargs): return f'chat:{task}'\n"
+        "@_bare\n"
+        "async def _a_bare_task(self, task, **kwargs): return f'chat:{task}'\n"
+        "def _tenant(self, model, messages, body, tenant): return f'chat:{tenant}'\n"
+        "async def _a_tenant(self, model, messages, body, tenant): return f'chat:{tenant}'\n"
+        "\n"
+        "for _prefix, _sync_fn, _async_fn in (\n"
+        "    ('ThreadId', _thread_id, _a_thread_id),\n"
+        "    ('SessionId', _session_id, _a_session_id),\n"
+        "    ('ConvId', _conv_id, _a_conv_id),\n"
+        "    ('TidQuestion', _tid_question, _a_tid_question),\n"
+        "    ('Temp', _temperature, _a_temperature),\n"
+        "    ('UserId', _user_id, _a_user_id),\n"
+        "    ('Question', _question, _a_question),\n"
+        "    ('QuestionKw', _question_kw, _a_question_kw),\n"
+        "    ('UserPrompt', _user_prompt, _a_user_prompt),\n"
+        "    ('Message', _message, _a_message),\n"
+        "    ('Messages', _messages, _a_messages),\n"
+        "    ('History', _history, _a_history),\n"
+        "    ('Payload', _payload, _a_payload),\n"
+        "    ('Standard', _standard, _a_standard),\n"
+        "    ('NoArg', _no_arg, _a_no_arg),\n"
+        "    ('Model', _model, _a_model),\n"
+        "    ('Body', _body, _a_body),\n"
+        "    ('ModelCfg', _model_cfg, _a_model_cfg),\n"
+        "    ('ModelQ', _model_q, _a_model_q),\n"
+        "    ('ModelQuery', _model_query, _a_model_query),\n"
+        "    ('VarPos', _var_pos, _a_var_pos),\n"
+        "    ('VarKw', _var_kw, _a_var_kw),\n"
+        "    ('Bare', _bare_std, _a_bare_std),\n"
+        "    ('BarePrompt', _bare_prompt, _a_bare_prompt),\n"
+        "    ('BareMessage', _bare_message, _a_bare_message),\n"
+        "    ('BareQuery', _bare_query, _a_bare_query),\n"
+        "    ('BareInput', _bare_input, _a_bare_input),\n"
+        "    ('BareTask', _bare_task, _a_bare_task),\n"
+        "    ('Tenant', _tenant, _a_tenant),\n"
+        "):\n"
+        "    globals().update(_make_variants(_prefix, _sync_fn, _async_fn))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    table = [
+        # (prefix, with_run_api, with_run, alone)
+        ("ThreadId", "api:weather", "run:weather", "chat:weather"),
+        ("SessionId", "api:weather", "run:weather", "chat:weather"),
+        ("ConvId", "api:weather", "run:weather", "chat:weather"),
+        ("TidQuestion", "api:weather", "run:weather", "chat:weather:"),
+        ("Temp", "api:weather", "chat:weather", "chat:weather"),
+        ("UserId", "api:weather", "chat:weather", "chat:weather"),
+        ("Question", "api:weather", "chat:weather", "chat:weather"),
+        ("QuestionKw", "api:weather", "chat:weather", "chat:weather"),
+        ("UserPrompt", "chat:weather", "chat:weather", "chat:weather"),
+        ("Message", "chat:weather", "chat:weather", "chat:weather"),
+        ("Messages", "chat:weather", "chat:weather", "chat:weather"),
+        ("History", "chat:weather", "chat:weather", "chat:weather"),
+        ("Payload", "chat:weather", "chat:weather", "chat:weather"),
+        ("Standard", "chat:weather", "chat:weather", "chat:weather"),
+        ("NoArg", "api:weather", "run:weather", "chat:none"),
+        ("Model", "api:weather", "run:weather", "chat:weather"),
+        ("Body", "api:weather", "run:weather", "chat:weather"),
+        ("ModelCfg", "api:weather", "run:weather", "chat:weather:None"),
+        ("ModelQ", "api:weather", "run:weather", "chat:weather:None"),
+        ("ModelQuery", "chat:m:weather", "chat:m:weather", "chat:m:weather"),
+        ("VarPos", "api:weather", "run:weather", "chat:weather"),
+        ("VarKw", "api:weather", "run:weather", "chat:weather"),
+        ("Bare", "api:weather", "run:weather", None),
+        ("BarePrompt", "api:weather", "run:weather", "chat:weather"),
+        ("BareMessage", "api:weather", "run:weather", "chat:weather"),
+        ("BareQuery", "api:weather", "run:weather", "chat:weather"),
+        ("BareInput", "api:weather", "run:weather", "chat:weather"),
+        ("BareTask", "api:weather", "run:weather", "chat:weather"),
+        ("Tenant", "api:weather", "run:weather", None),
+    ]
+    with _isolated_modules("hayhooks", "hh_delivers_fixture"):
+        for prefix, exp_api, exp_run, exp_alone in table:
+            for mode in ("Sync", "Async"):
+                for suffix, expected in (
+                    ("AndApi", exp_api),
+                    ("AndRun", exp_run),
+                    ("Only", exp_alone),
+                ):
+                    if expected is None:
+                        continue
+                    cls_name = f"{prefix}{mode}{suffix}"
+                    module = _load_fresh_adapter_module(
+                        monkeypatch,
+                        f"hh_delivers_fixture:{cls_name}",
+                        module_name=f"cb_hh_tier_{cls_name}",
+                    )
+                    cb = module._load_callback()
+                    turn = _run_adapter_turn(
+                        module,
+                        cb,
+                        {
+                            "thread_id": "t1",
+                            "messages": [{"role": "user", "content": "weather"}],
+                            "new_message": {"role": "user", "content": "weather"},
+                        },
+                    )
+                    assert turn["content"] == expected, cls_name

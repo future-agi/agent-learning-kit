@@ -853,7 +853,7 @@ def test_a_link_put_at_the_dockerfile_after_its_checks_is_not_followed(
     """The checks see a regular file, and a link to a file takes its place before the open. The
     open does not follow it: the Dockerfile is unread, as a link there before the checks is, and
     the file it points to is not read."""
-    from fi.alk.harness.bundle_author_v2 import DockerfileUnread, _dockerfile_run
+    from fi.alk.harness.bundle_author_v2 import DockerfileUnread, dockerfile_run
 
     source = _repository(
         tmp_path / "source",
@@ -885,7 +885,7 @@ def test_a_link_put_at_the_dockerfile_after_its_checks_is_not_followed(
     monkeypatch.setattr(os, "read", recorded_read)
 
     with pytest.raises(DockerfileUnread):
-        _dockerfile_run(source, largest=tools._SAVE_DOCKERFILE_BYTES)
+        dockerfile_run(source, largest=tools._SAVE_DOCKERFILE_BYTES)
 
     assert swapped == [True]
     pointed_to = target.stat()
@@ -898,7 +898,7 @@ def test_a_pipe_at_the_dockerfile_that_passes_its_check_is_not_waited_on(
 ) -> None:
     """A pipe put at the path after the checks; here the check is made to pass it. It is opened
     without waiting on a writer, and unread as no regular file."""
-    from fi.alk.harness.bundle_author_v2 import DockerfileUnread, _dockerfile_run
+    from fi.alk.harness.bundle_author_v2 import DockerfileUnread, dockerfile_run
 
     source = tmp_path / "source"
     source.mkdir()
@@ -915,7 +915,7 @@ def test_a_pipe_at_the_dockerfile_that_passes_its_check_is_not_waited_on(
 
     def read() -> None:
         try:
-            answers.append(_dockerfile_run(source, largest=tools._SAVE_DOCKERFILE_BYTES))
+            answers.append(dockerfile_run(source, largest=tools._SAVE_DOCKERFILE_BYTES))
         except DockerfileUnread:
             answers.append(DockerfileUnread)
 

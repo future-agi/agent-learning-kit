@@ -501,9 +501,9 @@ def test_bundle_author_node_callable_raises_node_http_required_not_callback_miss
         ),
         encoding="utf-8",
     )
-    with pytest.raises(
-        BundleAuthorError, match="runtime_node_http_interface_required"
-    ):
+    from fi.alk.harness.framework_servers import NODE_CALLABLE_REFUSAL
+
+    with pytest.raises(BundleAuthorError) as exc_info:
         author_bundle_v2(
             source=repo,
             job=_job(),
@@ -511,6 +511,7 @@ def test_bundle_author_node_callable_raises_node_http_required_not_callback_miss
             output=tmp_path / "bundle-out",
             include_scenarios=False,
         )
+    assert exc_info.value.args == (NODE_CALLABLE_REFUSAL,)
 
 
 def test_bun_unlocked_npm_and_monorepo_nested_bins_preserve_dev_behavior(
@@ -1037,14 +1038,15 @@ def test_shared_langgraph_command_matcher_and_package_spec_predicate() -> None:
 def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positives(
     tmp_path: Path,
 ) -> None:
-    from fi.alk.harness.framework_servers import (
-        _LANGGRAPHJS_PACKAGE,
-        _lockfile_contains_package,
+    from fi.alk.harness.framework_servers import _LANGGRAPHJS_PACKAGE
+    from fi.alk.harness.node_native_addons import (
+        _pnpm_package_name_from_key,
+        lockfile_contains_package,
     )
 
     # 1. package-lock.json (v3, v1, alias, suffix false positive, unrelated URL)
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "package-lock.json",
             json.dumps(
                 {
@@ -1067,7 +1069,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         is False
     )
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "package-lock.json",
             json.dumps(
                 {
@@ -1083,7 +1085,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         is True
     )
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "package-lock.json",
             json.dumps(
                 {
@@ -1102,7 +1104,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         is True
     )
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "package-lock.json",
             json.dumps(
                 {
@@ -1117,7 +1119,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         is False
     )
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "package-lock.json",
             json.dumps(
                 {
@@ -1138,7 +1140,6 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
     )
 
     # 2. pnpm-lock.yaml (v9, v6, v5, v5 registry-host, comment/suffix/peer false positives)
-    from fi.alk.harness.framework_servers import _pnpm_package_name_from_key
 
     assert (
         _pnpm_package_name_from_key(
@@ -1182,7 +1183,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
     )
 
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "pnpm-lock.yaml",
             (
                 "# @langchain/langgraph-cli comment\n"
@@ -1211,7 +1212,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         "lockfileVersion: 5.4\npackages:\n  registry.npmjs.org/@langchain/langgraph-cli/0.1.2:\n    resolution: {integrity: x}\n",
     ):
         assert (
-            _lockfile_contains_package("pnpm-lock.yaml", pnpm_real, _LANGGRAPHJS_PACKAGE)
+            lockfile_contains_package("pnpm-lock.yaml", pnpm_real, _LANGGRAPHJS_PACKAGE)
             is True
         )
 
@@ -1267,7 +1268,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
 
     # 3. yarn.lock (v1, v2+ Berry, alias, comment/URL/suffix false positives)
     assert (
-        _lockfile_contains_package(
+        lockfile_contains_package(
             "yarn.lock",
             (
                 "# yarn lockfile v1\n"
@@ -1286,7 +1287,7 @@ def test_lockfile_package_key_matching_rejects_suffix_and_comment_false_positive
         '# yarn lockfile v1\n\n"lgcli@npm:@langchain/langgraph-cli@^0.1.20":\n  version "0.1.20"\n',
     ):
         assert (
-            _lockfile_contains_package("yarn.lock", yarn_real, _LANGGRAPHJS_PACKAGE)
+            lockfile_contains_package("yarn.lock", yarn_real, _LANGGRAPHJS_PACKAGE)
             is True
         )
 
@@ -1620,8 +1621,12 @@ def test_shared_node_callable_refusal_message_and_require_setup_contract_false(
 
     # 4. require_setup_contract=False keeps mixed Python langgraph.json + Node repos
     #    accepted for language="" with Node commands (serving agent.py:graph via
-    #    _callable_graph_without_callback), while still refusing declared Node language
-    #    and leaving require_setup_contract=True unchanged.
+    #    _callable_graph_without_callback), while require_setup_contract=True falls
+    #    through to the LangGraph callable-entrypoint-missing refusal instead of
+    #    NODE_CALLABLE_REFUSAL, and declared Node language or pure Node repos stay
+    #    refused with NODE_CALLABLE_REFUSAL.
+    from fi.alk.harness.tools import _callable_entrypoint_problem
+
     mixed = tmp_path / "mixed-py-lg-node-nosetup"
     mixed.mkdir()
     (mixed / "agent.py").write_text("graph = object()\n", encoding="utf-8")
@@ -1652,6 +1657,20 @@ def test_shared_node_callable_refusal_message_and_require_setup_contract_false(
             ["npx", "tsx", "server.js"],
         )
     ):
+        mixed_rt = Runtime(
+            language="",
+            execution="auto",
+            command=cmd,
+            interface=RuntimeInterface(kind="callable", protocol="fi.alk"),
+        )
+        assert _callable_entrypoint_problem(mixed_rt, mixed, None, node_only=True) is None
+        strict_problem = _callable_entrypoint_problem(
+            mixed_rt, mixed, None, node_only=False
+        )
+        assert strict_problem is not None
+        assert strict_problem != NODE_CALLABLE_REFUSAL
+        assert strict_problem.partition(":")[0] == "callable-entrypoint-missing"
+
         out_ok = tmp_path / f"out-mixed-nosetup-ok-{idx}"
         out_ok.mkdir()
         mixed_ok = accept_contract(
@@ -1670,7 +1689,7 @@ def test_shared_node_callable_refusal_message_and_require_setup_contract_false(
         )
         assert _is_accepted(mixed_ok), f"expected acceptance for {cmd}: {mixed_ok}"
 
-        # require_setup_contract=True stays refused with NODE_CALLABLE_REFUSAL.
+        # require_setup_contract=True refuses via callable-entrypoint-missing (not NODE_CALLABLE_REFUSAL).
         out_strict = tmp_path / f"out-mixed-setup-on-{idx}"
         out_strict.mkdir()
         mixed_strict = accept_contract(
@@ -1688,27 +1707,57 @@ def test_shared_node_callable_refusal_message_and_require_setup_contract_false(
             require_setup_contract=True,
         )
         assert not _is_accepted(mixed_strict)
-        assert NODE_CALLABLE_REFUSAL in _result_text(mixed_strict)
+        assert not (out_strict / "contract.json").exists()
+        assert NODE_CALLABLE_REFUSAL not in _result_text(mixed_strict)
+
+    # Pure Node repo with language="" and Node command still refuses with NODE_CALLABLE_REFUSAL.
+    pure_node_rt = Runtime(
+        language="",
+        execution="auto",
+        command=["node", "server.js"],
+        interface=RuntimeInterface(kind="callable", protocol="fi.alk"),
+    )
+    for node_only_flag in (False, True):
+        assert (
+            _callable_entrypoint_problem(
+                pure_node_rt, repo, None, node_only=node_only_flag
+            )
+            == NODE_CALLABLE_REFUSAL
+        )
 
     for declared_lang in ("node", "nodejs"):
-        out_decl = tmp_path / f"out-mixed-nosetup-declared-{declared_lang}"
-        out_decl.mkdir()
-        decl_refused = accept_contract(
-            _base_contract_payload(
-                {
-                    "language": declared_lang,
-                    "execution": "auto",
-                    "command": ["node", "server.js"],
-                    "interface": {"kind": "callable", "protocol": "fi.alk"},
-                    "required_environment": {"agent": []},
-                }
-            ),
-            out_decl,
-            source_root=mixed,
-            require_setup_contract=False,
-        )
-        assert not _is_accepted(decl_refused)
-        assert NODE_CALLABLE_REFUSAL in _result_text(decl_refused)
+        for require_setup in (False, True):
+            out_decl = tmp_path / f"out-mixed-declared-{declared_lang}-{require_setup}"
+            out_decl.mkdir()
+            decl_refused = accept_contract(
+                _base_contract_payload(
+                    {
+                        "language": declared_lang,
+                        "execution": "auto",
+                        "command": ["node", "server.js"],
+                        "interface": {"kind": "callable", "protocol": "fi.alk"},
+                        "required_environment": {"agent": []},
+                    }
+                ),
+                out_decl,
+                source_root=mixed,
+                require_setup_contract=require_setup,
+            )
+            assert not _is_accepted(decl_refused)
+            assert (
+                _callable_entrypoint_problem(
+                    Runtime(
+                        language=declared_lang,
+                        execution="auto",
+                        command=["node", "server.js"],
+                        interface=RuntimeInterface(kind="callable", protocol="fi.alk"),
+                    ),
+                    mixed,
+                    None,
+                    node_only=not require_setup,
+                )
+                == NODE_CALLABLE_REFUSAL
+            )
 
     # 5. require_setup_contract=False keeps Python callable (even without entrypoint) accepted.
     py_repo = tmp_path / "py-no-ep"
