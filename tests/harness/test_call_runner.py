@@ -9234,6 +9234,37 @@ def test_extract_mcp_jsonrpc_response_requires_matching_id_when_known() -> None:
     )
     assert (err_res, err_ok, err_msg) == (None, False, "parse failed")
 
+    # Official MCP Python SDK uses "id": "server-error" for general errors (never for results).
+    sdk_server_error = {
+        "jsonrpc": "2.0",
+        "id": "server-error",
+        "error": {"code": -32600, "message": "Bad Request: Missing session ID"},
+    }
+    sdk_server_error_result = {
+        "jsonrpc": "2.0",
+        "id": "server-error",
+        "result": {"content": [{"type": "text", "text": "not an error"}], "isError": False},
+    }
+    assert cr._extract_mcp_jsonrpc_response(sdk_server_error, 5) == sdk_server_error
+    assert cr._extract_mcp_jsonrpc_response(sdk_server_error_result, 5) is None
+    sse_match_and_sdk_err = (
+        f"event: message\r\ndata: {json.dumps(own_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(sdk_server_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_match_and_sdk_err, 5) == own_result
+    _, sdk_res, sdk_ok, sdk_msg = cr._unwrap_mcp_tool_call(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+        },
+        sdk_server_error,
+        True,
+        "",
+    )
+    assert (sdk_res, sdk_ok, sdk_msg) == (None, False, "Bad Request: Missing session ID")
+
     # Unwrapping a call whose request id is missing from the SSE body leaves raw_result intact.
     tool_args, result, ok, error = cr._unwrap_mcp_tool_call(
         {

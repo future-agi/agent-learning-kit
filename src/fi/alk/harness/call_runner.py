@@ -2030,7 +2030,12 @@ def _extract_mcp_jsonrpc_response(raw_result: Any, request_id: Any = None) -> di
     ]
     if coerced:
         return coerced[-1]
-    unidentified = [one for one in responses if one.get("id") is None]
+    unidentified = [
+        one
+        for one in responses
+        if one.get("id") is None
+        or ("error" in one and one.get("id") == "server-error")
+    ]
     return unidentified[-1] if unidentified else None
 
 
