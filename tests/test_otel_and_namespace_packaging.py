@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +30,11 @@ from fi.evals.otel.processors.base import (
     ConditionalProcessor,
 )
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 
@@ -41,6 +48,19 @@ def test_agent_learning_kit_ships_pure_pep420_fi_namespace():
     assert not (fi_dir / "utils").exists(), "ALK must keep utility helpers private under fi._alk_internal"
     assert (fi_dir / "_alk_internal" / "api" / "auth.py").is_file()
     assert (fi_dir / "_alk_internal" / "utils" / "routes.py").is_file()
+
+
+def test_readme_install_lines_name_the_extras_and_the_npm_package():
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    shell = "\n".join(re.findall(r"```bash\n(.*?)```", readme, re.DOTALL))
+    extras = set(re.findall(r'^pip install "agent-learning-kit\[([\w-]+)\]"$', shell, re.MULTILINE))
+    declared = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    package = json.loads(
+        (REPO_ROOT / "typescript/agent-learning-kit/package.json").read_text(encoding="utf-8")
+    )
+
+    assert {"livekit", "nli", "all"} <= extras <= set(declared["project"]["optional-dependencies"])
+    assert f"npm install {package['name']}\n" in shell
 
 
 def test_coinstall_with_futureagi_namespace_both_path_orders(tmp_path: Path):

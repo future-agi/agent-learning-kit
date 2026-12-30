@@ -42,7 +42,15 @@ source .venv-alk/bin/activate
 pip install agent-learning-kit
 ```
 
-> **Shared environments & TLS:** Use a dedicated virtual environment when working alongside legacy `futureagi<=0.9.0` or retired `ai-evaluation` releases. Current releases ship `fi` as a PEP 420 namespace package with zero file overlap; if upgrading inside an existing shared environment, run `pip install --force-reinstall --no-deps futureagi` once. The kit works with `openai` 2 and 3 (`openai` 3 verifies TLS against the OS certificate store or `SSL_CERT_FILE`).
+> **Shared environments & TLS:** Use a dedicated virtual environment when working alongside legacy `futureagi<=0.9.0` or retired `ai-evaluation` releases. Current releases ship `fi` as a PEP 420 namespace package with zero file overlap; if upgrading inside an existing shared environment, run `pip install --force-reinstall --no-deps futureagi` once. The kit works with `openai` 2 and 3. `openai` 3 verifies TLS against the OS certificate store or `SSL_CERT_FILE`, not a bundled list, so a minimal container image needs its system CA certificates (or `SSL_CERT_FILE` pointing at a bundle), as does a network behind a TLS-inspecting proxy.
+
+Optional extras add the packages for voice simulations (`livekit`) and local entailment models (`nli`). `all` installs both, plus the packages for embeddings, feedback, and PDF inputs:
+
+```bash
+pip install "agent-learning-kit[livekit]"
+pip install "agent-learning-kit[nli]"
+pip install "agent-learning-kit[all]"
+```
 
 **2. Check the installation.**
 
@@ -161,14 +169,13 @@ The [CI quickstart][ci] generates `manifests/run.json` and `manifests/redteam.js
 
 ## TypeScript
 
-Use the TypeScript SDK for evaluation and guardrails; simulation and optimization use Python. To try a local evaluation without relying on a public npm release, build the [SDK source][ts] from the kit checkout. From the checkout root, use the same tools as CI (Node.js 22 and pnpm 8.15.0):
+Use the TypeScript SDK for evaluation and guardrails; simulation and optimization use Python. Install it from npm in your project, with Node.js 18 or later:
 
 ```bash
-pnpm --dir typescript install
-pnpm --dir typescript --filter @future-agi/agent-learning-kit build
+npm install @future-agi/agent-learning-kit
 ```
 
-Save the following as `typescript/agent-learning-kit/check.mjs` inside the built package, so Node resolves the package’s own `/local` export. From the checkout root, run `node typescript/agent-learning-kit/check.mjs`. The expected output is `1`.
+With pnpm, use `pnpm add @future-agi/agent-learning-kit`. Save the following as `check.mjs` in the same directory and run `node check.mjs`. The expected output is `1`.
 
 ```typescript
 import { LocalEvaluator } from '@future-agi/agent-learning-kit/local';
@@ -179,19 +186,28 @@ const result = new LocalEvaluator().evaluate(
 console.log(result.results.eval_results[0]?.output); // 1
 ```
 
+To build the [SDK source][ts] instead, use the same tools as CI (Node.js 22 and pnpm 8.15.0) from the root of a kit checkout:
+
+```bash
+pnpm --dir typescript install
+pnpm --dir typescript --filter @future-agi/agent-learning-kit build
+```
+
+Save the same file as `typescript/agent-learning-kit/check.mjs` inside the built package, so Node resolves the package’s own `/local` export, and run `node typescript/agent-learning-kit/check.mjs` from the checkout root.
+
 See the [TypeScript examples][ts-examples] for local, cloud, and hybrid evaluation.
 
 ## Open source and your data
 
-The kit is licensed under [Apache 2.0][license]; see [NOTICE][notice] for attribution. The scripted quickstart needs no server. For platform-backed evaluation, the Python SDK and CLI look for `FI_API_KEY`, then `FUTURE_AGI_API_KEY`, then `AGENT_LEARNING_API_KEY`. Set `FI_SECRET_KEY` if the account uses a separate secret. For the TypeScript evaluator, set both `FI_API_KEY` and `FI_SECRET_KEY` when configuring credentials through the environment.
+The kit is licensed under [Apache 2.0][license]; see [NOTICE][notice] for attribution. The scripted quickstart needs no server. For platform-backed evaluation, the Python SDK and CLI look for `FI_API_KEY`, then `FUTURE_AGI_API_KEY`, then `AGENT_LEARNING_API_KEY`. Set `FI_SECRET_KEY` as well: the API key alone is not enough. For the TypeScript evaluator, set both `FI_API_KEY` and `FI_SECRET_KEY` when configuring credentials through the environment.
 
 ### Telemetry
 
 The scripted manifest run records metadata in the [local ledger][ledger], by default at `~/.agent-learning/ledger/runs.jsonl`. It does **not** automatically sync that entry. There is no anonymous analytics channel.
 
-With credentials configured, the helpers that report a run summary **automatically attempt to export a run trace** to your account: `run_benchmark`, `optimize_against_dataset`, `improve_agent_code`, and the bench suites (`agent-learn bench`, or `run_bench` and `run_bench_file` from `fi.alk.bench` in Python). The trace includes summary metrics and a span for each task or candidate.
+**Reporting is opt-in; credentials alone do not turn it on.** After you set `ALK_TELEMETRY=auto`, with both keys configured, the helpers that report a run summary attempt to export a run trace to your account: `run_benchmark`, `optimize_against_dataset`, `improve_agent_code`, and the bench suites (`agent-learn bench`, or `run_bench` and `run_bench_file` from `fi.alk.bench` in Python). The trace includes summary metrics and a span for each task or candidate.
 
-- Set `AGENT_LEARNING_SYNC=local` **before running any of them** to keep automatic telemetry reporting local and retain the ledger.
+- Set `ALK_TELEMETRY=offline` **before running any of them** to keep reporting local and retain the ledger.
 - Set `AGENT_LEARNING_TELEMETRY=off` to disable both the ledger and telemetry sync. These switches do not disable calls your own agent makes.
 
 [Manual ledger sync][sync] sends the stored row rather than the run trace. Its default payload includes metadata such as the verdict, scores, and artifact hashes, not prompts or transcripts. With credentials configured, run `agent-learn runs list`, then use an ID from the list in `agent-learn runs sync <run_id> --dry-run` to preview that row without sending it. Pick an ID that appears once; `agent-learn runs list --json` shows repeated rows.

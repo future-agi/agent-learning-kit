@@ -191,9 +191,24 @@ const bleuResult = evaluator.evaluate(
 ### Scanner pass/fail threshold
 
 A `Scanner` fails a scan when a finding reaches `failOnSeverity`. The default is
-`'high'`, so `new Scanner().scan(...)` passes when every finding is medium or
-lower; set `failOnSeverity: 'medium'` (or lower) to block those too. The preset
-helpers (`securityScan`, `privacyScan`, `quickScan`, and the `scanSecurity`,
+`'high'`, so findings that are medium or lower do not fail `new Scanner().scan(...)`;
+set `failOnSeverity: 'medium'` (or lower) to block those too.
+
+A scan passes only when every rule it selected could run. The default rules, which
+`quickScan` also uses, include `quality/hallucination`. It needs source material in
+`context.ragContext` and a factual claim in the scanned text; without them the
+result is `incomplete` and `passed` is `false`. To scan text that has no source
+material, leave that rule out:
+
+```typescript
+import { Scanner } from '@future-agi/agent-learning-kit/local';
+
+const scanner = new Scanner({ disableRules: ['quality/hallucination'] });
+const result = scanner.scan('Write to anna@example.com for help.');
+console.log(result.passed, result.totalFindings); // true 1 (an email address is a medium finding)
+```
+
+The preset helpers (`securityScan`, `privacyScan`, `quickScan`, and the `scanSecurity`,
 `scanPrivacy`, `scanQuality` and `scanRAG` methods) fail on medium findings,
 matching the standalone metrics: a JWT, a raw `.query("SELECT ...")`,
 `dangerouslySetInnerHTML`, or an email or phone number fails them, while an IP

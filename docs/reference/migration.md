@@ -57,8 +57,9 @@ pip install -U agent-learning-kit
   `pip install "ai-evaluation[feedback]"` with
   `pip install "agent-learning-kit[nli]"` or
   `pip install "agent-learning-kit[feedback]"` respectively.
-- **Environment variables**: set `FI_API_KEY` (and `FI_SECRET_KEY` when using
-  hosted evaluation endpoints) or `AGENT_LEARNING_API_KEY`.
+- **Environment variables**: hosted evaluation endpoints need both `FI_API_KEY`
+  and `FI_SECRET_KEY` (or `AGENT_LEARNING_API_KEY` and
+  `AGENT_LEARNING_SECRET_KEY`).
 
 ## 3. Migrating from `agent-opt`
 
