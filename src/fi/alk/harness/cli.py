@@ -1307,13 +1307,9 @@ def _resume_index(
 async def _run_own_agent(executor: Any, job: Any, **options: Any) -> Any:
     """Run the job of a person who points this command at their own agent. A job somebody
     submitted to a server goes to the executor directly and never gets this trust."""
-    from .world.handler_host import (
-        HandlerHostError,
-        require_isolation,
-        trusted_local_run,
-    )
+    from .world.handler_host import HandlerHostError, own_code_run, require_isolation
 
-    with trusted_local_run():
+    with own_code_run():
         try:
             require_isolation()
         except HandlerHostError as exc:

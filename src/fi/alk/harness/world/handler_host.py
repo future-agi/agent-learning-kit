@@ -40,7 +40,6 @@ from __future__ import annotations
 import atexit
 import contextlib
 import contextvars
-import functools
 import json
 import os
 import pwd
@@ -91,7 +90,8 @@ _NO_NAMESPACE_HINT = (
 )
 _LOCAL_NO_NAMESPACE_HINT = (
     "This computer cannot isolate scenario code. If you trust this agent and its scenarios, "
-    "set ALK_HANDLER_ISOLATION=process to run that code without a sandbox."
+    "set ALK_HANDLER_ISOLATION=process in your shell to run that code without a sandbox. "
+    "The agent's own .env cannot set it."
 )
 _PROCESS_MODE_WARNING = (
     "warning: ALK_HANDLER_ISOLATION=process: handler, setup, ready and check code runs without "
@@ -151,16 +151,19 @@ def trusted_local_run():
     calls with somebody else's source must not."""
     token = trusted_local.set(True)
     try:
-        if _allow_local_process_mode():
-            _warn_process_mode()
         yield
     finally:
         trusted_local.reset(token)
 
 
-@functools.cache
-def _warn_process_mode() -> None:
-    print(_PROCESS_MODE_WARNING, file=sys.stderr, flush=True)
+@contextlib.contextmanager
+def own_code_run():
+    """`trusted_local_run` for a command that takes a person's own agent or environment: it says
+    what choosing `process` gives up."""
+    with trusted_local_run():
+        if _allow_local_process_mode():
+            print(_PROCESS_MODE_WARNING, file=sys.stderr, flush=True)
+        yield
 
 
 def require_isolation() -> None:

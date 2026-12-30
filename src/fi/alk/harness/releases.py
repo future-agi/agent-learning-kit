@@ -4749,9 +4749,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.profile
                 else None
             )
-            from .world.handler_host import trusted_local_run
+            from .world.handler_host import own_code_run
 
-            with trusted_local_run():
+            with own_code_run():
                 sealed = seal_suite_release(
                     args.root,
                     name=args.name,

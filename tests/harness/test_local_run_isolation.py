@@ -16,6 +16,10 @@ from fi.alk.harness.job import HarnessJob, HarnessJobStatus
 from fi.alk.harness.world import handler_host
 
 HOSTED_WORLD = SimpleNamespace(requires_namespace=True)
+WARNING = (
+    "warning: ALK_HANDLER_ISOLATION=process: handler, setup, ready and check code runs without "
+    "a sandbox. It can read your files and use the network. Use it only for code you trust.\n"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -58,22 +62,10 @@ def _auto(tmp_path: Path, *flags: str) -> int:
 
 
 @pytest.mark.parametrize("flags", [(), ("--certified",)])
-def test_every_step_of_ones_own_run_honours_the_setting(tmp_path, modes, flags):
+def test_every_step_of_ones_own_run_honours_the_setting(tmp_path, modes, capsys, flags):
     assert _auto(tmp_path, *flags) == 0
     assert modes == [("process", False)]
-
-
-def test_the_setting_is_answered_with_one_warning(capsys):
-    handler_host._warn_process_mode.cache_clear()
-    for _ in range(2):
-        with handler_host.trusted_local_run():
-            pass
-
-    assert capsys.readouterr().err == (
-        "warning: ALK_HANDLER_ISOLATION=process: handler, setup, ready and check code runs "
-        "without a sandbox. It can read your files and use the network. Use it only for code "
-        "you trust.\n"
-    )
+    assert capsys.readouterr().err == WARNING
 
 
 @pytest.mark.parametrize("flags", [(), ("--certified",)])
@@ -127,7 +119,11 @@ def test_the_agents_own_files_cannot_choose_the_setting(tmp_path, monkeypatch, m
     assert modes == []
 
 
-def test_building_ones_own_environment_honours_the_setting(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("packaged", [False, True])
+def test_building_ones_own_environment_honours_the_setting(
+    tmp_path, monkeypatch, capsys, packaged
+):
+    here = Path(designed.__file__).parent / "retail" if packaged else tmp_path / "mine"
     seen = []
 
     def build_suite(*_args, trusted_source, **_options):
@@ -139,11 +135,11 @@ def test_building_ones_own_environment_honours_the_setting(tmp_path, monkeypatch
     monkeypatch.setattr(designed, "build_environment", lambda *_args: "sha256:environment")
     monkeypatch.setattr(designed, "build_suite", build_suite)
 
-    assert designed.main(tmp_path / "mine", ["--out", str(tmp_path / "out")]) == 0
-    assert seen == [("process", False)]
-    assert capsys.readouterr().out == (
-        '{"environment": "sha256:environment", "suite": "sha256:suite"}\n'
-    )
+    assert designed.main(here, ["--out", str(tmp_path / "out")]) == 0
+    assert seen == [("process", packaged)]
+    output = capsys.readouterr()
+    assert output.out == '{"environment": "sha256:environment", "suite": "sha256:suite"}\n'
+    assert output.err == ("" if packaged else WARNING)
 
 
 def test_sealing_ones_own_suite_honours_the_setting(monkeypatch):
