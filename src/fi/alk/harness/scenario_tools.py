@@ -7120,7 +7120,10 @@ def scenario_tools(
             return _err(
                 "Not dropped: the whole suite is never dropped while a round of writers is out, nor under a deal."
             )
-        held = next((one for one in kept if one.name == name), None)
+        held = next(
+            (one for one in kept if one.name == name or one.scenario_key == name),
+            None,
+        )
         if held is not None and (problem := _off_its_deal(deal, held, None)):
             return _err(f"Not dropped. {problem}")
         if held is not None and (dealt := deals.get(deal)):
@@ -7134,9 +7137,12 @@ def scenario_tools(
             discard_proofs(destination, {proof_key(one) for one in kept})
             kept.clear()
             return _ok(_EMPTIED)
-        key = next((one.scenario_key for one in kept if one.name == name), "")
+        key = next(
+            (one.scenario_key for one in kept if one.name == name or one.scenario_key == name),
+            "",
+        )
         before = len(kept)
-        kept[:] = [one for one in kept if one.name != name]
+        kept[:] = [one for one in kept if one.name != name and one.scenario_key != name]
         if len(kept) == before:
             return _err(f"no scenario called {name!r}")
         discard_proofs(destination, {key})

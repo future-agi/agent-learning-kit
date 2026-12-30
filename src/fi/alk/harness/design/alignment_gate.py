@@ -3366,6 +3366,8 @@ def _declared_resolvable_sub_goals(
         cat_path = Path(world_dir) / "sub_goals.json"
         if cat_path.is_file():
             try:
+                from ..materialized_runner import is_deterministic_verifier_goal_name  # noqa: PLC0415
+
                 cat_obj = json.loads(cat_path.read_text(encoding="utf-8"))
                 if isinstance(cat_obj, Mapping) and isinstance(cat_obj.get("sub_goals"), list):
                     for sg in cat_obj["sub_goals"]:
@@ -3374,10 +3376,24 @@ def _declared_resolvable_sub_goals(
                         sg_name = str(sg.get("name") or "").strip()
                         if not sg_name:
                             continue
+                        sg_ver = str(sg.get("verifier") or "").strip().lower()
+                        sg_judged = str(sg.get("judged") or "").strip()
+                        is_explicit_judge = (
+                            not is_deterministic_verifier_goal_name(sg_name)
+                            and not sg_name.lower().startswith(("field:", "entity:", "check:"))
+                            and (
+                                sg_ver in ("llm", "judge")
+                                or (
+                                    bool(sg_judged)
+                                    and not sg_judged.startswith(("Verifier (", "Verified by "))
+                                )
+                            )
+                        )
                         if (
                             sg.get("private_check") is True
-                            or str(sg.get("verifier") or "").strip().lower() == "code"
+                            or sg_ver == "code"
                             or bool(str(sg.get("check") or "").strip())
+                            or is_explicit_judge
                         ):
                             code_backed_catalogue_names.add(sg_name)
             except (OSError, ValueError):

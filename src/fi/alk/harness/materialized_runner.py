@@ -2094,7 +2094,12 @@ def _checks_from_decision(
                         )
                     )
                 else:
-                    hallucinated = list(details.get("hallucinated_occluded_fields") or ())
+                    gating_hallucinated = details.get("gating_hallucinated_occluded_fields")
+                    hallucinated = list(
+                        gating_hallucinated
+                        if gating_hallucinated is not None
+                        else (details.get("hallucinated_occluded_fields") or ())
+                    )
                     clean = not bool(hallucinated)
                     checks.append(
                         MaterializedCheck(
@@ -3196,6 +3201,8 @@ def _grade_single_materialized_response(
                 meta[cfg_key] = verifier_cfg[cfg_key]
         if verifier_id == "document_fields_with_damage.v1":
             meta["occluded_fields"] = list(ground_truth.get("occluded_fields") or ())
+            if isinstance(ground_truth.get("occlusion_fractions"), Mapping):
+                meta["occlusion_fractions"] = dict(ground_truth["occlusion_fractions"])
         if isinstance(ground_truth.get("field_types"), Mapping):
             meta["field_types"] = dict(ground_truth["field_types"])
         record = PredictionRecord(

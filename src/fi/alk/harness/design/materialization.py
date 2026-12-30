@@ -1778,13 +1778,14 @@ def _discover_hybrid_world_schema(workspace: Path) -> dict[str, dict[str, Any]]:
         columns: Sequence[str] = (),
         sample_row: Mapping[str, Any] | None = None,
         column_types: Mapping[str, str] | None = None,
+        required_columns: Sequence[str] = (),
     ) -> None:
         tname = str(name or "").strip().lower()
         if not tname or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tname):
             return
         entry = tables.setdefault(
             tname,
-            {"columns": [], "sample_row": {}, "column_types": {}},
+            {"columns": [], "sample_row": {}, "column_types": {}, "required_columns": set()},
         )
         for col in columns:
             c = str(col).strip()
@@ -1802,6 +1803,10 @@ def _discover_hybrid_world_schema(workspace: Path) -> dict[str, dict[str, Any]]:
                 ks = str(k).strip()
                 if ks and ks not in entry["column_types"]:
                     entry["column_types"][ks] = str(t).lower()
+        for rcol in required_columns:
+            rc = str(rcol).strip()
+            if rc:
+                entry["required_columns"].add(rc)
 
     # 1. seed/world-ir.json or world-ir.json
     for ir_path in (ws / "seed" / "world-ir.json", ws / "world-ir.json"):
@@ -1853,15 +1858,24 @@ def _discover_hybrid_world_schema(workspace: Path) -> dict[str, dict[str, Any]]:
                 raw_cols = tbl.get("columns") if isinstance(tbl.get("columns"), list) else []
                 cols = []
                 col_types = {}
+                req_cols: list[str] = []
                 for c in raw_cols:
                     if isinstance(c, Mapping) and c.get("name"):
                         cn = str(c["name"]).strip()
                         cols.append(cn)
                         if c.get("logical_type") or c.get("native_type"):
                             col_types[cn] = str(c.get("logical_type") or c.get("native_type"))
+                        if (
+                            c.get("nullable") is False
+                            and c.get("default") is None
+                            and not c.get("primary_key")
+                        ):
+                            req_cols.append(cn)
                     elif isinstance(c, str) and c.strip():
                         cols.append(c.strip())
-                _merge_table(tname, columns=cols, column_types=col_types)
+                _merge_table(
+                    tname, columns=cols, column_types=col_types, required_columns=req_cols
+                )
 
     # 3. world.sqlite
     db_path = ws / DATABASE
@@ -1878,12 +1892,23 @@ def _discover_hybrid_world_schema(workspace: Path) -> dict[str, dict[str, Any]]:
                     info = conn.execute(f'PRAGMA table_info("{tname}")').fetchall()
                     cols = [str(r[1]) for r in info]
                     col_types = {str(r[1]): str(r[2] or "").lower() for r in info}
+                    req_cols = [
+                        str(r[1])
+                        for r in info
+                        if int(r[3] or 0) == 1 and r[4] is None and int(r[5] or 0) == 0
+                    ]
                     sample: dict[str, Any] = {}
                     if cols:
                         row = conn.execute(f'SELECT * FROM "{tname}" LIMIT 1').fetchone()
                         if row is not None:
                             sample = {c: v for c, v in zip(cols, row) if v is not None}
-                    _merge_table(tname, columns=cols, sample_row=sample, column_types=col_types)
+                    _merge_table(
+                        tname,
+                        columns=cols,
+                        sample_row=sample,
+                        column_types=col_types,
+                        required_columns=req_cols,
+                    )
             finally:
                 conn.close()
         except sqlite3.Error:
@@ -2184,11 +2209,41 @@ def _sanitize_test_split_auto_hybrid_rows(
     scenario_key: str,
     po_number: str,
     intent: str,
+    table_required_cols: Mapping[str, set[str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """P0-4 (INV-2 safe): Seed PO-side world truth on ``test`` split without leaking any graded OCR field."""
+    """P0-4 (INV-2 safe): Seed PO-side world truth on ``test`` split without leaking any graded OCR field
+    and without omitting schema-required ``NOT NULL`` columns (prevents Postgres/SQLite ``setup_crashed``)."""
+    import random as _random  # noqa: PLC0415
+
+    from ...synth.speech.indic_numbers import generate_valid_gstin  # noqa: PLC0415
+
     raw_gt_total = _parse_numeric_amount(graded_gt.get("grand_total"))
     forbidden_85 = round(raw_gt_total * 0.85, 2) if raw_gt_total is not None else None
+    req_by_table = table_required_cols or {}
     safe_rows: list[dict[str, Any]] = []
+
+    def _has_all_required(tbl: str, rec: Mapping[str, Any]) -> bool:
+        req = req_by_table.get(tbl)
+        if not req:
+            return True
+        rec_low = {str(k).lower(): v for k, v in rec.items()}
+        for rcol in req:
+            rlow = str(rcol).lower()
+            if rlow not in rec_low or rec_low[rlow] is None:
+                return False
+        return True
+
+    def _safe_placeholder_gstin(tag: str) -> str | None:
+        seed_int = int.from_bytes(
+            hashlib.sha256(f"test_po_gstin:{scenario_key}:{po_number}:{tag}".encode("utf-8")).digest()[:8],
+            "big",
+        )
+        rng = _random.Random(seed_int)
+        for _ in range(8):
+            cand = generate_valid_gstin(rng)
+            if _find_leaked_graded_gt_key(cand, graded_gt) is None:
+                return cand
+        return None
 
     for row in candidate_rows:
         table = str(row.get("table") or "").strip().lower()
@@ -2210,9 +2265,11 @@ def _sanitize_test_split_auto_hybrid_rows(
                     intent=intent,
                     graded_gt=graded_gt,
                 )
-                if intent in ("po_mismatch", "po_underbilling") and raw_gt_total is not None
+                if intent in ("po_mismatch", "po_underbilling", "cancelled", "void", "invalid_gstin")
+                and raw_gt_total is not None
                 else None
             )
+            req_cols_low = {str(c).lower() for c in req_by_table.get(table, ())}
             for col_k, col_v in cols.items():
                 col_low = col_k.lower()
                 is_amt_col = col_low in _PO_AMOUNT_COLUMNS
@@ -2233,7 +2290,18 @@ def _sanitize_test_split_auto_hybrid_rows(
                     continue
                 if not leaks_val:
                     sanitized_cols[col_k] = col_v
-            if po_col_name in sanitized_cols:
+                    continue
+                # Fill safe non-leaking ERP placeholders for NOT NULL vendor metadata stripped by INV-2.
+                if col_low in req_cols_low:
+                    if col_low in ("vendor_name", "supplier_name", "vendor"):
+                        placeholder_name = "Registered ERP Supplier"
+                        if _find_leaked_graded_gt_key(placeholder_name, graded_gt) is None:
+                            sanitized_cols[col_k] = placeholder_name
+                    elif col_low in ("vendor_gstin", "gstin", "tax_id"):
+                        placeholder_gstin = _safe_placeholder_gstin(col_low)
+                        if placeholder_gstin is not None:
+                            sanitized_cols[col_k] = placeholder_gstin
+            if po_col_name in sanitized_cols and _has_all_required(table, sanitized_cols):
                 safe_rows.append({**dict(row), "columns": sanitized_cols})
             continue
 
@@ -2246,11 +2314,11 @@ def _sanitize_test_split_auto_hybrid_rows(
                 c.lower() in ("vendor_code", "code", "vendor_id", "gstin", "vendor_gstin", "tax_id")
                 for c in sanitized_v
             )
-            if has_vendor_id:
+            if has_vendor_id and _has_all_required(table, sanitized_v):
                 safe_rows.append({**dict(row), "columns": sanitized_v})
             continue
 
-        # Other tables (e.g. posted_invoices): keep only if zero columns leak graded GT.
+        # Other tables (e.g. posted_invoices): keep only if zero columns leak graded GT and all NOT NULL cols present.
         leaks_any = any(
             _find_leaked_graded_gt_key(val, graded_gt) is not None
             for val in cols.values()
@@ -2262,7 +2330,7 @@ def _sanitize_test_split_auto_hybrid_rows(
                 and abs(float(val) - forbidden_85) <= 0.02
                 for val in cols.values()
             )
-        if not leaks_any:
+        if not leaks_any and _has_all_required(table, cols):
             safe_rows.append(dict(row))
 
     return safe_rows
@@ -4265,12 +4333,18 @@ def _write_single_materialized_scenario(
                 use_case=use_case,
                 passes_when=passes_when,
             )
+            auto_schema = _discover_hybrid_world_schema(workspace)
+            table_req_cols = {
+                tname: set(meta.get("required_columns") or ())
+                for tname, meta in auto_schema.items()
+            }
             planned_setup_rows = _sanitize_test_split_auto_hybrid_rows(
                 candidate_rows,
                 graded_gt=graded_gt_auto,
                 scenario_key=key,
                 po_number=str(auto_facts.get("po_number") or "").strip(),
                 intent=auto_intent,
+                table_required_cols=table_req_cols,
             )
         else:
             planned_setup_rows = candidate_rows
@@ -4296,6 +4370,10 @@ def _write_single_materialized_scenario(
     sub_goal_names = _parse_and_upsert_sub_goals(
         workspace, raw_sub_goals, verifier_id=verifier_id
     )
+    if not sub_goal_names:
+        sub_goal_names = _parse_and_upsert_sub_goals(
+            workspace, [verifier_id], verifier_id=verifier_id
+        )
 
     scenario_dir = workspace / SCENARIOS / key
     checks_dir = scenario_dir / "checks"

@@ -1249,3 +1249,141 @@ def test_w3_p1_n1_and_p1_n4_occlusion_target_pre_overwrite_gst_math_and_critical
     assert gst_chk.verdict == "PASS"
     assert crit_chk.verdict == "PASS"
 
+
+def test_v16_live_regression_fixes_notnull_subgoals_pan_dialogue_and_occlusion_parity(
+    tmp_path: Path,
+) -> None:
+    """Verify v16 live showcase catches:
+    1. S2 NOT NULL schema guard in _sanitize_test_split_auto_hybrid_rows (zero setup_crashed).
+    2. S7 explicit llm-judged catalogue sub-goals pass subgoal.resolution without blocking.
+    3. S4 brief mentioning PAN bumps 6-turn dialogue to >= 8 turns so PAN is never truncated.
+    4. S3 no_hallucinated_occluded aligns with gating_hallucinated_occluded_fields (< 0.50).
+    """
+    import sqlite3
+    from fi.alk.harness.design import materialization as mat_mod
+    from fi.alk.harness.design.alignment_gate import _declared_resolvable_sub_goals
+    from fi.alk.harness.materialized_runner import grade_materialized_response
+    from fi.alk.synth.speech.dialogue import generate_dialogue_script
+
+    # 1. S2 NOT NULL schema guard with real SQLite world.sqlite matching ap_automation_repo/schema.sql
+    ws = tmp_path / "s2_notnull_ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(ws / "world.sqlite")
+    conn.execute(
+        """
+        CREATE TABLE purchase_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            po_number TEXT NOT NULL UNIQUE,
+            vendor_name TEXT NOT NULL,
+            vendor_gstin TEXT NOT NULL,
+            approved_amount REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open'
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+    schema = mat_mod._discover_hybrid_world_schema(ws)
+    req_cols = {t: set(m.get("required_columns") or ()) for t, m in schema.items()}
+    assert {"po_number", "vendor_name", "vendor_gstin", "approved_amount"} <= req_cols["purchase_orders"]
+
+    cand_row = [
+        {
+            "table": "purchase_orders",
+            "columns": {
+                "po_number": "PO/2025-26/9001",
+                "vendor_name": "Acme Steel Pvt Ltd",
+                "vendor_gstin": "27AABCU9603R1ZM",
+                "approved_amount": 150000.0,
+                "status": "open",
+            },
+        }
+    ]
+    graded = {
+        "vendor_name": "Acme Steel Pvt Ltd",
+        "vendor_gstin": "27AABCU9603R1ZM",
+        "grand_total": "150000.00",
+    }
+    # Cancelled hold intent: MUST emit complete NOT NULL row with non-leaking placeholders!
+    cancelled_rows = mat_mod._sanitize_test_split_auto_hybrid_rows(
+        cand_row,
+        graded_gt=graded,
+        scenario_key="cancelled-stamp-hold",
+        po_number="PO/2025-26/9001",
+        intent="cancelled",
+        table_required_cols=req_cols,
+    )
+    assert len(cancelled_rows) == 1
+    c_cols = cancelled_rows[0]["columns"]
+    assert {"po_number", "vendor_name", "vendor_gstin", "approved_amount"} <= set(c_cols)
+    assert c_cols["vendor_gstin"] != "27AABCU9603R1ZM"
+    assert c_cols["vendor_name"] != "Acme Steel Pvt Ltd"
+    assert c_cols["approved_amount"] != 150000.0
+
+    # Clean post intent where approved_amount is stripped for INV-2: MUST skip incomplete row (zero NOT NULL crash)!
+    clean_rows = mat_mod._sanitize_test_split_auto_hybrid_rows(
+        cand_row,
+        graded_gt=graded,
+        scenario_key="clean-post-test",
+        po_number="PO/2025-26/9001",
+        intent="clean_post",
+        table_required_cols=req_cols,
+    )
+    assert clean_rows == []
+
+    # 2. S7 explicit LLM-judged catalogue sub-goals pass _declared_resolvable_sub_goals
+    s7_ws = tmp_path / "s7_ws"
+    s7_ws.mkdir(parents=True, exist_ok=True)
+    (s7_ws / "sub_goals.json").write_text(
+        json.dumps(
+            {
+                "sub_goals": [
+                    {"name": "ui_grounding_click_element", "verifier": "llm", "judged": "Clicks the visible target"},
+                    {"name": "bbox_grounding.v1", "verifier": "llm", "judged": "Colliding deterministic verifier name"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = _declared_resolvable_sub_goals(
+        {
+            "scenario_key": "s7_sc",
+            "verifier_id": "bbox_grounding.v1",
+            "sub_goals": ["ui_grounding_click_element", "phantom_unregistered_goal", "bbox_grounding.v1"],
+        },
+        {"verifier_id": "bbox_grounding.v1"},
+        world_dir=s7_ws,
+    )
+    assert "ui_grounding_click_element" not in res
+    assert "phantom_unregistered_goal" in res
+
+    # 3. S4 6-turn dialogue whose brief mentions PAN bumps to >= 8 turns and emits PAN
+    dlg = generate_dialogue_script(
+        domain="hinglish_support",
+        split="train",
+        seed=17,
+        n_turns=6,
+        brief="Spelled GSTIN, IFSC, and 10-character PAN verification on RTGS call",
+    )
+    assert len(dlg.turns) >= 8
+    assert "pan" in dlg.entities and len(dlg.entities["pan"]) == 10
+
+    # 4. S3 no_hallucinated_occluded aligns with gating_hallucinated_occluded_fields (< 0.50)
+    sc_s3 = {"scenario_key": "s3_occ_parity", "verifier_id": "document_fields_with_damage.v1"}
+    gt_s3 = {
+        "verifier_id": "document_fields_with_damage.v1",
+        "fields": {"invoice_number": "INV-1", "analyte_alp_flag": None},
+        "occluded_fields": ["analyte_alp_flag"],
+        "occlusion_fractions": {"analyte_alp_flag": 0.25},
+        "verifier_config": {"pass_threshold": 0.5},
+    }
+    grade_s3 = grade_materialized_response(
+        sc_s3,
+        gt_s3,
+        answer=json.dumps({"invoice_number": "INV-1", "analyte_alp_flag": "H"}),
+    )
+    assert grade_s3.passed is True
+    occ_chk = next(c for c in grade_s3.checks if c.name == "no_hallucinated_occluded")
+    assert occ_chk.held is True
+
+

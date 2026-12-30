@@ -1186,8 +1186,13 @@ def generate_dialogue_script(
         DialogueTurn(speaker="caller", voice="", text=caller_t5_written, written_text=caller_t5_written, gap_ms=_sample_turn_gap_ms(rng, barge_in=include_barge_in), lang=caller_lang),
     ]
 
-    # When n_turns < 10, ensure core entity turns (GSTIN/IFSC + amount/OTP, and PAN/email if requested) stay included!
-    if "spelled_pan" in cats or "spoken_email" in cats:
+    # When n_turns < 10, ensure core entity turns (GSTIN/IFSC + amount/OTP, and PAN/email if requested
+    # via hard_content_category OR brief cues) stay included so speech.claimed_entities never drops PAN/email!
+    if (
+        "spelled_pan" in cats
+        or "spoken_email" in cats
+        or (brief and re.search(r"\b(?:pan|email|e-mail)\b", brief, re.IGNORECASE))
+    ):
         eff_turns = max(eff_turns, 8)
     if eff_turns == 4:
         selected_turns = [full_turns[2], full_turns[3], full_turns[4], full_turns[5]]

@@ -2612,6 +2612,7 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
         "field_matches": field_matches,
         "occluded_fields": sorted(occluded_keys),
         "hallucinated_occluded_fields": sorted(hallucinated_occluded),
+        "gating_hallucinated_occluded_fields": sorted(gating_hallucinated_occluded),
     }
     if derived_occluded:
         details_dmg["derived_occluded_fields"] = sorted(derived_occluded)
