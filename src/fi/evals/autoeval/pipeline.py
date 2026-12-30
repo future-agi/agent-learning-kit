@@ -63,6 +63,17 @@ def _get_eval_class(name: str) -> Optional[Type]:
     return None
 
 
+def _eval_names() -> List[str]:
+    """The evaluation names a configuration may use: the local metrics, the framework
+    evaluations and the registered classes."""
+    from fi.evals.framework import EvalRegistry
+    from fi.evals.local.registry import get_registry
+
+    return sorted({
+        *get_registry().list_metrics(), *EvalRegistry.list_all(), *_EVAL_CLASS_REGISTRY,
+    })
+
+
 def _scanner_classes() -> Dict[str, Type]:
     """The scanners a configuration may name: the exported scanner classes and scanner
     factories (such as ``PIIScanner``), then registered ones.
@@ -377,7 +388,9 @@ class AutoEvalPipeline:
         for eval_config in class_configs:
             eval_class = _get_eval_class(eval_config.name)
             if eval_class is None:
-                raise ValueError(f"unknown evaluation {eval_config.name!r}")
+                raise ValueError(
+                    f"unknown evaluation {eval_config.name!r}; valid: {', '.join(_eval_names())}"
+                )
 
             try:
                 instance = eval_class(**eval_config.params)

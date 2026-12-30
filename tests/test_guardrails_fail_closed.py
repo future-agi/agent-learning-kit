@@ -1773,7 +1773,7 @@ def test_unknown_predefined_regex_pattern_raises(monkeypatch, with_custom):
     custom = [RegexPatternConfig(name="internal_id", pattern=INTERNAL_ID_PATTERN)] if with_custom else []
     scanners = _scanner_only(predefined_patterns=["email", "no_such_pattern"], regex_patterns=custom)
 
-    with pytest.raises(ValueError, match="Unknown predefined regex pattern: 'no_such_pattern'"):
+    with pytest.raises(ValueError, match=r"Unknown regex pattern\(s\): 'no_such_pattern'; valid"):
         _build(monkeypatch, [_Stub(M1)], scanners=scanners)
 
 
