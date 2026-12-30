@@ -5652,36 +5652,36 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
     return False
 
 
-def _iter_callable_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
+def iter_callable_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
     """Yield module-scope statements descending into runtime control-flow blocks, never defs/classes."""
     try_star = getattr(ast, "TryStar", ())
     for stmt in stmts:
         yield stmt
         if isinstance(stmt, ast.If):
             if not _is_type_checking_guard(stmt.test):
-                yield from _iter_callable_scope_stmts(stmt.body)
-            yield from _iter_callable_scope_stmts(stmt.orelse)
+                yield from iter_callable_scope_stmts(stmt.body)
+            yield from iter_callable_scope_stmts(stmt.orelse)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            yield from _iter_callable_scope_stmts(stmt.body)
+            yield from iter_callable_scope_stmts(stmt.body)
         elif isinstance(stmt, ast.Try) or (try_star and isinstance(stmt, try_star)):
-            yield from _iter_callable_scope_stmts(stmt.body)
+            yield from iter_callable_scope_stmts(stmt.body)
             for handler in stmt.handlers:
-                yield from _iter_callable_scope_stmts(handler.body)
-            yield from _iter_callable_scope_stmts(stmt.orelse)
-            yield from _iter_callable_scope_stmts(stmt.finalbody)
+                yield from iter_callable_scope_stmts(handler.body)
+            yield from iter_callable_scope_stmts(stmt.orelse)
+            yield from iter_callable_scope_stmts(stmt.finalbody)
 
 
-def _target_names(target: ast.expr) -> Iterator[str]:
+def assigned_names(target: ast.expr) -> Iterator[str]:
     if isinstance(target, ast.Name):
         yield target.id
     elif isinstance(target, (ast.Tuple, ast.List)):
         for elt in target.elts:
-            yield from _target_names(elt)
+            yield from assigned_names(elt)
     elif isinstance(target, ast.Starred):
-        yield from _target_names(target.value)
+        yield from assigned_names(target.value)
 
 
-def _callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
+def callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
     resolved_root = root.resolve()
     resolved_folder = run_folder.resolve()
     if not resolved_folder.is_relative_to(resolved_root) or not resolved_folder.is_dir():
@@ -5750,7 +5750,7 @@ def verify_callable_entrypoint(
             f"callable-entrypoint-invalid: interface.entrypoint {raw!r} must use valid Python identifiers ('module:callable').",
         )
     resolved_root = root.resolve()
-    import_roots = _callable_import_roots(run_folder, resolved_root)
+    import_roots = callable_import_roots(run_folder, resolved_root)
     resolved_path: Path | None = None
     for base in import_roots:
         for candidate in (
@@ -5803,7 +5803,7 @@ def verify_callable_entrypoint(
     target_name = attr_parts[0]
     found_non_class = False
     found_classes: list[ast.ClassDef] = []
-    for stmt in _iter_callable_scope_stmts(tree.body):
+    for stmt in iter_callable_scope_stmts(tree.body):
         if isinstance(stmt, ast.ImportFrom) and any(
             alias.name == "*" for alias in stmt.names
         ):
@@ -5824,11 +5824,11 @@ def verify_callable_entrypoint(
             if any(
                 name == target_name
                 for target in stmt.targets
-                for name in _target_names(target)
+                for name in assigned_names(target)
             ):
                 found_non_class = True
         elif isinstance(stmt, ast.AnnAssign):
-            if any(name == target_name for name in _target_names(stmt.target)):
+            if any(name == target_name for name in assigned_names(stmt.target)):
                 found_non_class = True
         elif isinstance(stmt, ast.Import):
             if any(
@@ -5867,11 +5867,11 @@ def verify_callable_entrypoint(
             if isinstance(item, ast.Assign) and any(
                 name == member_name
                 for target in item.targets
-                for name in _target_names(target)
+                for name in assigned_names(target)
             ):
                 return resolved_path, None
             if isinstance(item, ast.AnnAssign) and any(
-                name == member_name for name in _target_names(item.target)
+                name == member_name for name in assigned_names(item.target)
             ):
                 return resolved_path, None
     return (

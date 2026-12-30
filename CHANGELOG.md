@@ -9,9 +9,8 @@ All notable release changes for Agent Learning Kit are tracked here.
   `fi.alk.harness.chat_ingress_scan`): the adapter's own planner decides what is fillable, and a fillable entry in any
   scanned file, or source that cannot be judged, still goes to repair. The adapter names the callable in an
   `unfillable_callable` field of its error reply (`fi.alk.harness.callback_http_adapter`), and a second failure ends
-  the build only for the same callable. A `failure_rule` whose `status_path` is missing
-  from a healthy HTTP 2xx reply can now be corrected or removed by the repair, unless the cited source still returns
-  that field in a 2xx body (`fi.alk.harness.chat_readiness`, `fi.alk.harness.runtime_repair`,
+  the build only for the same callable. A `failure_rule` whose `status_path` is missing from an HTTP 2xx reply can now
+  be corrected or removed by the repair (`fi.alk.harness.chat_readiness`, `fi.alk.harness.runtime_repair`,
   `fi.simulate.agent.wrappers.http`).
 - Callback adapter regression fixes and round follow-ups (`fi.alk.harness.callback_http_adapter`,
   `fi.alk.harness.call_runner`, `fi.alk.harness.subprocess_http_adapter`, `fi.alk.harness.world.tools`,

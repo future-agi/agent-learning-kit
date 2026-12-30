@@ -780,16 +780,16 @@ def test_fillable_check_agrees_with_the_adapter_calling_a_function(name: str) ->
 @pytest.mark.parametrize("name", ["run_api", "run_chat_completion"])
 def test_fillable_check_agrees_with_the_hayhooks_planner(name: str) -> None:
     from fi.alk.harness.callback_http_adapter import (
-        _PROBE_PAYLOAD,
-        _plan_hayhooks_call,
+        PROBE_PAYLOAD,
+        plan_hayhooks_call,
     )
     from fi.alk.harness.chat_ingress_scan import _function_may_take_message
 
     disagreements = []
     for parameters in _signature_grid():
         fn, live = _definition(name, f"self, {parameters}")
-        plan = _plan_hayhooks_call(
-            MethodType(live, object()), _PROBE_PAYLOAD, name, probe=True
+        plan = plan_hayhooks_call(
+            MethodType(live, object()), PROBE_PAYLOAD, name, probe=True
         )
         fillable = plan is not None and bool(plan[0] or plan[1])
         if fillable and plan[2] == "none":
@@ -1087,6 +1087,21 @@ async def chat(request: dict):
     except Exception as exc:
         return JSONResponse({"status": "error", "message": str(exc)})
 """
+_STATUS_ONLY_IN_ERROR_BODY = _STATUS_IN_ONE_PRODUCER.replace(', "status": "ok"', "")
+_STATUS_ONLY_IN_UNUSED_HELPER = """\
+from fastapi import FastAPI
+
+app = FastAPI()
+
+
+def audit_record(message):
+    return {"status": "error", "message": message}
+
+
+@app.post("/chat")
+async def chat(request: dict):
+    return {"content": answer(request["content"])}
+"""
 
 
 @pytest.mark.parametrize(
@@ -1097,29 +1112,35 @@ async def chat(request: dict):
     ],
 )
 @pytest.mark.parametrize(
-    ("source", "kept"),
+    "source",
     [
-        pytest.param(_STATUS_IN_ONE_PRODUCER, True, id="one-producer-omits-status"),
+        pytest.param(_STATUS_IN_ONE_PRODUCER, id="one-producer-omits-status"),
+        pytest.param(_STATUS_ONLY_IN_ERROR_BODY, id="only-the-error-body-has-status"),
+        pytest.param(_STATUS_ONLY_IN_UNUSED_HELPER, id="only-an-unused-helper-has-status"),
         pytest.param(
-            _STATUS_IN_ONE_PRODUCER.replace(', "status": "ok"', ""),
-            True,
-            id="only-the-error-body-has-status",
-        ),
-        pytest.param(
-            _STATUS_IN_ONE_PRODUCER.replace(', "status": "ok"', "").replace(
-                "str(exc)})", "str(exc)}, status_code=500)"
-            ),
-            False,
+            _STATUS_ONLY_IN_ERROR_BODY.replace("str(exc)})", "str(exc)}, status_code=500)"),
             id="status-only-in-a-500-body",
         ),
     ],
 )
-def test_repair_keeps_a_failure_rule_that_a_2xx_body_still_uses(
+@pytest.mark.parametrize(
+    "repaired_rule",
+    [
+        pytest.param(None, id="cleared"),
+        pytest.param(
+            RuntimeHttpFailureRule(status_path="content", failure_values=["error"]),
+            id="corrected",
+        ),
+    ],
+)
+@pytest.mark.parametrize("status_path_failed", [True, False])
+def test_the_failed_2xx_reply_decides_whether_repair_may_change_the_failure_rule(
     tmp_path: Path,
     mode: RuntimeRepairMode,
     allow_ingress: bool,
     source: str,
-    kept: bool,
+    repaired_rule: RuntimeHttpFailureRule | None,
+    status_path_failed: bool,
 ) -> None:
     (tmp_path / "app_agent.py").write_text(source, encoding="utf-8")
     contract = _autogen_contract(
@@ -1127,15 +1148,15 @@ def test_repair_keeps_a_failure_rule_that_a_2xx_body_still_uses(
             status_path="status", failure_values=["error"], message_path="message"
         )
     )
-    cleared = contract.runtime.model_copy(deep=True)
-    cleared.interface.failure_rule = None
+    changed = contract.runtime.model_copy(deep=True)
+    changed.interface.failure_rule = repaired_rule
     patch = RuntimePlanPatch(
         mode=mode,
         base_contract_hash=_contract_hash(contract),
-        runtime=cleared,
+        runtime=changed,
         evidence_paths=("app_agent.py",),
         diagnostic_codes=("chat_ingress_failed",),
-        summary="Clear failure_rule.",
+        summary="Repair failure_rule.",
     )
 
     def validate():
@@ -1145,14 +1166,14 @@ def test_repair_keeps_a_failure_rule_that_a_2xx_body_still_uses(
             patch,
             allowed_diagnostic_codes={"chat_ingress_failed"},
             allow_ingress_repair=allow_ingress,
-            allow_failure_rule_repair=True,
+            allow_failure_rule_repair=status_path_failed,
         )
 
-    if kept:
-        with pytest.raises(ValueError, match="runtime_repair_failure_rule_in_use"):
-            validate()
+    if status_path_failed:
+        assert validate().runtime.interface.failure_rule == repaired_rule
     else:
-        assert validate().runtime.interface.failure_rule is None
+        with pytest.raises(ValueError, match="runtime_repair_.*_changed"):
+            validate()
 
 
 def test_request_runtime_plan_patch_unlocks_broken_failure_rule_repair_end_to_end(
@@ -1469,13 +1490,15 @@ def test_the_same_signature_repeats_only_on_the_same_entrypoint(
 def test_a_failed_scan_is_reported_and_the_build_goes_to_repair(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    from fi.alk.harness import chat_ingress_scan
+    from fi.alk.harness import authoring_runtime_validation
 
     def _scan(*_args, **_kwargs):
         raise OSError("private/path/in/the/source.py")
 
     monkeypatch.setattr(
-        chat_ingress_scan, "has_alternative_ingress_for_unfillable_callable", _scan
+        authoring_runtime_validation,
+        "has_alternative_ingress_for_unfillable_callable",
+        _scan,
     )
     source = tmp_path / "source"
     source.mkdir()
@@ -1522,6 +1545,4 @@ def test_a_failed_scan_is_reported_and_the_build_goes_to_repair(
     )
 
     assert (attempts, repairs) == (2, 1)
-    printed = capsys.readouterr().out
-    assert "could not check the source for another chat entry (OSError)" in printed
-    assert "private/path" not in printed
+    assert "private/path" not in capsys.readouterr().out

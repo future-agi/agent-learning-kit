@@ -10,24 +10,24 @@ from typing import Any
 
 from .backends.files import secret_text
 from .bundle_author_v2 import (
-    _callable_import_roots,
-    _iter_callable_scope_stmts,
-    _target_names,
+    callable_import_roots,
+    iter_callable_scope_stmts,
+    assigned_names,
 )
 from .contract import AgentContract
 from .runtime_repair import (
-    _BUILTIN_NAMES,
-    _REPL_SKIPPED_DIRS,
-    _STDLIB_CONFIG_MODULES,
-    _chat_ingress_scope,
-    _has_cli_or_input_handling,
-    _repo_has_alternative_chat_ingress,
+    BUILTIN_NAMES,
+    REPL_SKIPPED_DIRS,
+    STDLIB_CONFIG_MODULES,
+    chat_ingress_scope,
+    has_cli_or_input_handling,
+    repo_has_alternative_chat_ingress,
 )
 from .runtime_selection import COMPOSE_FILE_NAMES
 
 
 _HAYHOOKS_WRAPPER_BASE = "BasePipelineWrapper"
-_INERT_CLASS_BASES = _BUILTIN_NAMES | {
+_INERT_CLASS_BASES = BUILTIN_NAMES | {
     _HAYHOOKS_WRAPPER_BASE,
     "ABC",
     "BaseModel",
@@ -47,7 +47,7 @@ _PROPERTY_DECORATORS = frozenset({"cached_property", "deleter", "property", "set
 _SIGNATURE_KEEPING_DECORATORS = frozenset(
     {"abstractmethod", "cache", "classmethod", "lru_cache", "override", "staticmethod"}
 )
-_DATA_MODULES = (_STDLIB_CONFIG_MODULES - {"functools"}) | {
+_DATA_MODULES = (STDLIB_CONFIG_MODULES - {"functools"}) | {
     "datetime",
     "decimal",
     "enum",
@@ -147,10 +147,10 @@ def _adapter_delivers_message(
 ) -> bool:
     """Whether the callback adapter's own planner can call ``name`` with the user's message."""
     from .callback_http_adapter import (
-        _HAYHOOKS_RUN_METHODS,
-        _PROBE_PAYLOAD,
+        HAYHOOKS_RUN_METHODS,
+        PROBE_PAYLOAD,
         _can_fill_with_introspection,
-        _plan_hayhooks_call,
+        plan_hayhooks_call,
         _plan_introspection_call,
     )
 
@@ -158,8 +158,8 @@ def _adapter_delivers_message(
 
     target.__name__ = name
     target.__signature__ = signature
-    if hayhooks and name in _HAYHOOKS_RUN_METHODS:
-        plan = _plan_hayhooks_call(target, _PROBE_PAYLOAD, name, probe=True)
+    if hayhooks and name in HAYHOOKS_RUN_METHODS:
+        plan = plan_hayhooks_call(target, PROBE_PAYLOAD, name, probe=True)
         if plan is None or not (plan[0] or plan[1]):
             return False
         return plan[2] != "none" or any(
@@ -167,7 +167,7 @@ def _adapter_delivers_message(
             for param in signature.parameters.values()
         )
     return _can_fill_with_introspection(target) and any(
-        _plan_introspection_call(signature, target, _PROBE_PAYLOAD, probe=True)
+        _plan_introspection_call(signature, target, PROBE_PAYLOAD, probe=True)
     )
 
 
@@ -231,7 +231,7 @@ def _assignment_may_hold_entry(
     if stmt.value is None:
         return False
     targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-    names = {name for target in targets for name in _target_names(target)}
+    names = {name for target in targets for name in assigned_names(target)}
     unpacked = any(isinstance(target, (ast.List, ast.Tuple)) for target in targets)
     values = (
         stmt.value.elts
@@ -289,7 +289,7 @@ def _class_may_take_message(
                 return True
     seen = set(skipped)
     for current in lineage:
-        scope = list(_iter_callable_scope_stmts(current.body))
+        scope = list(iter_callable_scope_stmts(current.body))
         fields = set(data)
         for item in scope:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -327,9 +327,9 @@ def _module_may_take_message(
     failed_methods: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether a module may take a message as a callable or a CLI, beyond the failed methods."""
-    if _has_cli_or_input_handling(tree):
+    if has_cli_or_input_handling(tree):
         return True
-    scope = list(_iter_callable_scope_stmts(tree.body))
+    scope = list(iter_callable_scope_stmts(tree.body))
     classes = {stmt.name: stmt for stmt in scope if isinstance(stmt, ast.ClassDef)}
     public_classes = {name for name in classes if not name.startswith("_")}
     definitions = public_classes | {
@@ -417,7 +417,7 @@ def has_alternative_ingress_for_unfillable_callable(
     if ":" not in entrypoint:
         return True
     root = source_root.resolve()
-    agent_root, callable_folder = _chat_ingress_scope(root, runtime)
+    agent_root, callable_folder = chat_ingress_scope(root, runtime)
     if not agent_root.is_relative_to(root) or not agent_root.is_dir():
         return True
     entrypoint_path, err = verify_callable_entrypoint(
@@ -451,7 +451,7 @@ def has_alternative_ingress_for_unfillable_callable(
         agent_root,
         *(
             folder
-            for folder in _callable_import_roots(callable_folder, root)
+            for folder in callable_import_roots(callable_folder, root)
             if not folder.is_relative_to(agent_root)
         ),
     ]
@@ -462,7 +462,7 @@ def has_alternative_ingress_for_unfillable_callable(
             subdirectories[:] = sorted(
                 name
                 for name in subdirectories
-                if name not in _REPL_SKIPPED_DIRS
+                if name not in REPL_SKIPPED_DIRS
                 and not name.startswith(".")
                 and not (Path(directory) / name).is_symlink()
             )
@@ -486,6 +486,6 @@ def has_alternative_ingress_for_unfillable_callable(
                 other_tree = _parsed_module(candidate)
                 if other_tree is None or _module_may_take_message(other_tree):
                     return True
-    return bool(unreadable_folders) or _repo_has_alternative_chat_ingress(
+    return bool(unreadable_folders) or repo_has_alternative_chat_ingress(
         root, agent_root, callable_folder, entrypoint_path
     )

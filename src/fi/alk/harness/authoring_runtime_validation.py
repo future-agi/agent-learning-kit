@@ -50,6 +50,7 @@ from .egress_failure import (
     strip_egress_blocked_note,
 )
 from .browser_environment import remote_cua_surface
+from .chat_ingress_scan import has_alternative_ingress_for_unfillable_callable
 from .contract import AgentContract
 from .diagnostics import (
     DiagnosticLocation,
@@ -964,8 +965,6 @@ def missing_module_names(detail: str) -> set[str]:
 def _unfillable_callable_has_alternative_ingress(
     source: Path, authoring: Path, failed_methods: frozenset[str]
 ) -> bool:
-    from .chat_ingress_scan import has_alternative_ingress_for_unfillable_callable
-
     try:
         saved = AgentContract.model_validate_json(
             (authoring / "contract.json").read_text(encoding="utf-8")

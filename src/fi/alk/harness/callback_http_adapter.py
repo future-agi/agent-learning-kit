@@ -51,7 +51,7 @@ _THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
 _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
 
 
-_HAYHOOKS_RUN_METHODS = (
+HAYHOOKS_RUN_METHODS = (
     "run_chat_completion",
     "run_chat_completion_async",
     "run_api",
@@ -78,7 +78,7 @@ def _hayhooks_run_methods(cls: type) -> tuple[str, ...]:
         return ()
     return tuple(
         name
-        for name in _HAYHOOKS_RUN_METHODS
+        for name in HAYHOOKS_RUN_METHODS
         if getattr(cls, name, None) is not getattr(base, name, None)
     )
 
@@ -150,6 +150,16 @@ def _read_hayhooks_result(result: Any) -> Any:
     return result
 
 
+class _UnfillableCallableError(TypeError):
+    """Raised before the call, when the payload cannot fill a callable's required parameters."""
+
+    def __init__(
+        self, message: str, callable_name: str, missing: tuple[str, ...] = ()
+    ) -> None:
+        super().__init__(message)
+        self.report = {"callable": callable_name, "missing": list(missing)}
+
+
 async def _await_hayhooks_result(result: Any) -> Any:
     while inspect.isawaitable(result):
         result = await result
@@ -162,7 +172,7 @@ async def _await_hayhooks_result(result: Any) -> Any:
 
 def _hayhooks_method_name(method: Any, method_name: str | None = None) -> str:
     """Resolve the Hayhooks run-method name, preferring an explicit lookup name."""
-    if method_name in _HAYHOOKS_RUN_METHODS:
+    if method_name in HAYHOOKS_RUN_METHODS:
         return method_name
     raw = getattr(method, "__name__", None)
     return raw if isinstance(raw, str) else ""
@@ -171,17 +181,7 @@ def _hayhooks_method_name(method: Any, method_name: str | None = None) -> str:
 _HAYHOOKS_CHAT_META_PARAMS = ("model", "body")
 
 
-class _UnfillableCallableError(TypeError):
-    """Raised before the call, when the payload cannot fill a callable's required parameters."""
-
-    def __init__(
-        self, message: str, callable_name: str, missing: tuple[str, ...] = ()
-    ) -> None:
-        super().__init__(message)
-        self.report = {"callable": callable_name, "missing": list(missing)}
-
-
-def _plan_hayhooks_call(
+def plan_hayhooks_call(
     method: Any,
     payload: dict[str, Any],
     method_name: str | None = None,
@@ -198,7 +198,7 @@ def _plan_hayhooks_call(
     Non-chat methods always return ``"message"``.
     """
     name = _hayhooks_method_name(method, method_name)
-    is_chat = name in _HAYHOOKS_RUN_METHODS and "chat_completion" in name
+    is_chat = name in HAYHOOKS_RUN_METHODS and "chat_completion" in name
     try:
         sig = inspect.signature(method)
     except (TypeError, ValueError):
@@ -274,7 +274,7 @@ def _call_hayhooks_method(
     method: Any, payload: dict[str, Any], method_name: str | None = None
 ) -> Any:
     """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
-    plan = _plan_hayhooks_call(method, payload, method_name, strict=True)
+    plan = plan_hayhooks_call(method, payload, method_name, strict=True)
     if plan is None:
         label = _hayhooks_method_name(method, method_name)
         raise _UnfillableCallableError(
@@ -289,7 +289,7 @@ def _adapt_hayhooks_method(method: Any, method_name: str | None = None) -> Any:
     """A bound Hayhooks run method as a one-payload callable; anything else unchanged."""
     name = _hayhooks_method_name(method, method_name)
     if (
-        name not in _HAYHOOKS_RUN_METHODS
+        name not in HAYHOOKS_RUN_METHODS
         or _hayhooks_base(type(getattr(method, "__self__", None))) is None
     ):
         return method
@@ -1032,7 +1032,7 @@ def _load_callback() -> Any:
                     deferred_none: tuple[Any, str] | None = None
                     for method_name in method_names:
                         if (
-                            method_name not in _HAYHOOKS_RUN_METHODS
+                            method_name not in HAYHOOKS_RUN_METHODS
                             and deferred_guess is not None
                         ):
                             bound, bound_name = deferred_guess
@@ -1043,8 +1043,8 @@ def _load_callback() -> Any:
                         if first_callable is None:
                             first_callable = candidate
                             first_name = method_name
-                        plan = _plan_hayhooks_call(
-                            candidate, _PROBE_PAYLOAD, method_name, probe=True
+                        plan = plan_hayhooks_call(
+                            candidate, PROBE_PAYLOAD, method_name, probe=True
                         )
                         if plan is None:
                             if (
@@ -1607,7 +1607,7 @@ def _match_introspection_params(
     return bound, matched
 
 
-_PROBE_PAYLOAD: dict[str, Any] = {
+PROBE_PAYLOAD: dict[str, Any] = {
     "thread_id": "",
     "messages": [{"role": "user", "content": ""}],
     "new_message": {"role": "user", "content": ""},
@@ -1684,7 +1684,7 @@ def _can_fill_with_introspection(callback: Any) -> bool:
     except (TypeError, ValueError):
         return True
     pos_args, kw_args = _plan_introspection_call(
-        sig, callback, _PROBE_PAYLOAD, probe=True
+        sig, callback, PROBE_PAYLOAD, probe=True
     )
     try:
         sig.bind(*pos_args, **kw_args)
