@@ -216,7 +216,9 @@ class InProcessDoor:
         """Marks a call of the agent's that ran without the door recording what it did."""
         self.door.record(call, Outcome("unrecorded", 0, reason=why, refusal_code=EVIDENCE_INCOMPLETE))
 
-    def end(self, call_id: str, ok: bool, result: Any, error: str = "") -> dict[str, Any]:
+    def end(
+        self, call_id: str, ok: bool, result: Any, error: str = "", sqlstate: str = ""
+    ) -> dict[str, Any]:
         """What the door made of a call the agent ran: `lost` with the delay when the scenario's fault loses its
         answer."""
         with self._lock:
@@ -230,7 +232,12 @@ class InProcessDoor:
             if answered
             else Executed(200, result)
             if ok
-            else Executed(400, result, error=str(error or "the tool raised")[:2000])
+            else Executed(
+                400,
+                result,
+                error=str(error or "the tool raised")[:2000],
+                sqlstate=str(sqlstate or "").strip().upper(),
+            )
         )
         waiting.ended.set()
         waiting.finished.wait(DECIDE_SECONDS)
@@ -403,8 +410,16 @@ class Handler(BaseHTTPRequestHandler):
                 ),
             )
         elif self.path == "/end":
-            self._reply(200, _door().end(str(body.get("id") or ""), bool(body.get("ok")), body.get("result"),
-                                         str(body.get("error") or "")))
+            self._reply(
+                200,
+                _door().end(
+                    str(body.get("id") or ""),
+                    bool(body.get("ok")),
+                    body.get("result"),
+                    str(body.get("error") or ""),
+                    str(body.get("sqlstate") or ""),
+                ),
+            )
         elif self.path == "/worker_deadline":
             self._reply(200, worker_remaining(str(body.get("worker") or "")))
         elif self.path == "/worker_stop":

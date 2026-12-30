@@ -97,6 +97,7 @@ from .egress_failure import (
     runtime_proxy_blocked_hosts,
 )
 from .failure_reasons import NO_ERROR_GIVEN
+from .diagnostic_adapters.postgres import is_agent_sqlstate
 from .world_door import (
     logged_ok,
     logged_outcome,
@@ -2140,6 +2141,7 @@ def collect_tool_trace_calls(
         if mcp_tool:
             name = mcp_tool
             arguments, result, ok, error = _unwrap_mcp_tool_call(arguments, result, ok, error)
+        row_sqlstate = str(record.get("sqlstate") or "").strip()
         row_call_id = _clean_call_execution_id(record.get("call_execution_id")) or active_call_id or ""
         calls.append(
             Call(
@@ -2156,6 +2158,8 @@ def collect_tool_trace_calls(
                 refusal_code=str(record.get("refusal_code") or "") if refused else "",
                 channel=str(record["worker_id"] or "") if "worker_id" in record else None,
                 call_execution_id=row_call_id,
+                sqlstate=row_sqlstate,
+                db_error=is_agent_sqlstate(row_sqlstate),
             )
         )
     return tuple(calls)

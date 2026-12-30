@@ -694,6 +694,22 @@ function copyFunctionMetadata(wrapped, fn, fallbackName) {
   }
 }
 
+function errorSqlstate(err) {
+  if (!err || typeof err !== "object") return "";
+  const isPgErr =
+    typeof err.code === "string" && typeof err.severity === "string" && typeof err.routine === "string";
+  const raw = isPgErr ? err.code : typeof err.sqlstate === "string" ? err.sqlstate : "";
+  const trimmed = raw.trim().toUpperCase();
+  return /^[0-9A-Z]{5}$/.test(trimmed) ? trimmed : "";
+}
+
+function endErrorBody(callId, err) {
+  const body = { id: callId, ok: false, error: formatError(err) };
+  const sqlstate = errorSqlstate(err);
+  if (sqlstate) body.sqlstate = sqlstate;
+  return body;
+}
+
 function runAsyncThroughDoor(toolName, fn, thisArg, args, paramNames) {
   return (async () => {
     const { body, missed } = buildBeginBody(toolName, args, paramNames);
@@ -712,7 +728,7 @@ function runAsyncThroughDoor(toolName, fn, thisArg, args, paramNames) {
       result = await fn.apply(thisArg, args);
     } catch (err) {
       if (callId) {
-        await postJsonAsync("/end", { id: callId, ok: false, error: formatError(err) });
+        await postJsonAsync("/end", endErrorBody(callId, err));
       }
       throw err;
     }
@@ -767,7 +783,7 @@ function door(toolName, fn) {
       result = fn.apply(this, args);
     } catch (err) {
       if (callId) {
-        postJsonSync("/end", { id: callId, ok: false, error: formatError(err) });
+        postJsonSync("/end", endErrorBody(callId, err));
       }
       throw err;
     }
@@ -789,11 +805,7 @@ function door(toolName, fn) {
         },
         async (err) => {
           if (callId) {
-            await postJsonAsync("/end", {
-              id: callId,
-              ok: false,
-              error: formatError(err),
-            });
+            await postJsonAsync("/end", endErrorBody(callId, err));
           }
           throw err;
         }

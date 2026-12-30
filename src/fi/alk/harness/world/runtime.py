@@ -261,6 +261,9 @@ class Call:
     call_execution_id: str = field(default="", compare=False)
     # The tool tracer bounded this record. Its cut values are not complete evidence.
     truncated: bool = False
+    # Driver PostgreSQL SQLSTATE recorded on the world log row when a DB query raised.
+    sqlstate: str = ""
+    db_error: bool = False
 
 
 def tool_call_attribution(record: Mapping[str, Any]) -> dict[str, Any]:
