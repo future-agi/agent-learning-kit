@@ -23,6 +23,18 @@ _SQLSTATE_CODES = {
     "42703": "generated_setup_invalid",
     "42601": "generated_setup_invalid",
 }
+AGENT_SQLSTATE_CLASSES: frozenset[str] = frozenset({"42", "3F"})
+AGENT_SQLSTATE_CODES: frozenset[str] = frozenset({"22023"})
+
+
+def is_agent_sqlstate(code: Any) -> bool:
+    """True only for 5-char PostgreSQL SQLSTATE codes caused by the agent's query or role."""
+    if not isinstance(code, str):
+        return False
+    trimmed = code.strip().upper()
+    return len(trimmed) == 5 and (
+        trimmed[:2] in AGENT_SQLSTATE_CLASSES or trimmed in AGENT_SQLSTATE_CODES
+    )
 
 
 # A data exception's message quotes the authored value, which may hold quotes of its own:
@@ -102,4 +114,9 @@ def diagnose_postgres_error(
     )
 
 
-__all__ = ["diagnose_postgres_error"]
+__all__ = [
+    "AGENT_SQLSTATE_CLASSES",
+    "AGENT_SQLSTATE_CODES",
+    "diagnose_postgres_error",
+    "is_agent_sqlstate",
+]
