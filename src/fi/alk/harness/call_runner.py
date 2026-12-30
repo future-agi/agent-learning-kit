@@ -2147,6 +2147,7 @@ def collect_tool_trace_calls(
         row_sqlstate = str(record.get("sqlstate") or "").strip()
         row_call_id = _clean_call_execution_id(record.get("call_execution_id")) or active_call_id or ""
         structured_result = _structured(result)
+        refusal_code = str(record.get("refusal_code") or "") if refused else ""
         calls.append(
             Call(
                 name=name,
@@ -2159,7 +2160,7 @@ def collect_tool_trace_calls(
                 endpoint=str(record.get("endpoint") or ""),
                 # The worker the world saw make it, by the channel it came through.
                 worker_id=str(record.get("worker_id") or ""),
-                refusal_code=str(record.get("refusal_code") or "") if refused else "",
+                refusal_code=refusal_code,
                 channel=str(record["worker_id"] or "") if "worker_id" in record else None,
                 call_execution_id=row_call_id,
                 sqlstate=row_sqlstate,
@@ -2169,6 +2170,8 @@ def collect_tool_trace_calls(
                         structured_result,
                         is_error=not ok,
                         error_text=error,
+                        refused=refused,
+                        refusal_code=refusal_code,
                     )
                 ),
             )
@@ -6140,6 +6143,7 @@ def _collect_provider_tool_calls(case: Any) -> tuple[Call, ...]:
                         structured_result,
                         is_error=not ok,
                         error_text=error_text,
+                        refused=not ok,
                     ),
                 )
             )

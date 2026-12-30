@@ -135,8 +135,14 @@ def is_agent_db_error_result(
     *,
     is_error: bool = False,
     error_text: str = "",
+    refused: bool = False,
+    refusal_code: str = "",
 ) -> bool:
     """Return True only when a tool result carries a structured PostgreSQL agent-side DB error.
+
+    A call refused by a world rule (``refused=True`` or non-empty ``refusal_code``) always
+    returns ``False`` so world-rule refusals whose detail happens to echo PostgreSQL wording
+    remain eligible for ``answered()``.
 
     Two-part rule:
     1. Structured error envelope: protocol/span ``is_error is True``, OR ``result`` (after
@@ -163,6 +169,8 @@ def is_agent_db_error_result(
     and application wrappers that strip PostgreSQL's message stay fail-open (same as dev).
     ``_AGENT_PG_ERROR_TEMPLATES`` must not be extended with ad-hoc phrases.
     """
+    if refused or bool(refusal_code):
+        return False
     if isinstance(result, str):
         stripped = result.strip()
         if stripped.startswith("{"):

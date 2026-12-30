@@ -1051,6 +1051,7 @@ def _record_completed_tool_call(
                 result,
                 is_error=not ok,
                 error_text=error,
+                refused=refused,
             ),
         )
     )

@@ -322,3 +322,40 @@ def test_fail_open_and_non_pg_probe_cases_stay_passing(monkeypatch: Any) -> None
         assert _reached_world(calls[0]) is True
         assert len(answered(calls, "run_sql")) == 1
         assert len(succeeded(calls, "run_sql")) == 1
+
+
+def test_world_rule_refusal_with_pg_like_detail_stays_in_answered(monkeypatch: Any) -> None:
+    detail = "refused (403): permission denied for table customers"
+    payload = {"ok": False, "detail": detail}
+
+    assert is_agent_db_error_result(payload, is_error=True, error_text=detail) is True
+    assert is_agent_db_error_result(payload, is_error=True, error_text=detail, refused=True) is False
+    assert (
+        is_agent_db_error_result(payload, is_error=True, error_text=detail, refusal_code="world_rule")
+        is False
+    )
+
+    calls = _calls_from_rows(
+        monkeypatch,
+        [
+            {
+                "name": "run_sql",
+                "arguments": {"sql": "SELECT * FROM customers"},
+                "result": payload,
+                "ok": False,
+                "error": detail,
+                "at": 1.0,
+                "outcome": "refused",
+                "refusal_code": "world_rule",
+                "sqlstate": "",
+            }
+        ],
+    )
+    assert len(calls) == 1
+    call = calls[0]
+    assert call.refused is True
+    assert call.refusal_code == "world_rule"
+    assert call.db_error is False
+    assert _reached_world(call) is True
+    assert answered(calls, "run_sql") == [call]
+
