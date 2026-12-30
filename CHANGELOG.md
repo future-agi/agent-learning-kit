@@ -195,6 +195,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,
   closed with the date and time of that episode's world. Absent when the environment has no brief; the `ors`
   shape is unchanged. Packaged environments get new digests and need a re-seal.
+- Hayhooks wrappers keep the conversation (`fi.alk.harness.callback_http_adapter`,
+  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.runtime_repair`): authoring suggests the class entrypoint,
+  and when a pinned `module:Class.run_api` belongs to a `BasePipelineWrapper` subclass whose chat method takes
+  `messages`, the callback adapter runs that chat method.
 - A Hayhooks pipeline wrapper runs as a callable agent (`fi.alk.harness.callback_http_adapter`): `setup()` is
   called before the first turn of a `BasePipelineWrapper` subclass, `module:PipelineWrapper` finds the run method
   the class overrides, `run_chat_completion` gets its `model`, `messages` and `body`, and a streamed reply is read

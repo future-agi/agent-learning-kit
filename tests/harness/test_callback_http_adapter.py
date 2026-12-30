@@ -2838,7 +2838,11 @@ def test_a_hayhooks_wrapper_is_set_up_once_and_runs_the_method_it_overrides(
             "chat:setup=1:second",
             "chat:setup=1:first|reply|second",
         ),
-        ("ApiAndChatWrapper.run_api", "api:setup=1:second", "api:setup=1:second"),
+        (
+            "ApiAndChatWrapper.run_api",
+            "chat:setup=1:second",
+            "chat:setup=1:first|reply|second",
+        ),
     ],
 )
 def test_a_hayhooks_wrapper_overriding_chat_and_api_prefers_chat_and_keeps_history(
@@ -3055,7 +3059,7 @@ def _hayhooks_fillable_turn(
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     if method_order is not None:
-        monkeypatch.setattr(module, "_HAYHOOKS_RUN_METHODS", method_order)
+        monkeypatch.setattr(module, "HAYHOOKS_RUN_METHODS", method_order)
     module.CALLBACK = module._load_callback()
     message = {"role": "user", "content": text}
     messages = [*(history or []), message]
@@ -3077,7 +3081,7 @@ def _hayhooks_fillable_turn(
         ("UnfillableApiAndChatWrapper", "chat:setup=1:weather in Paris"),
         ("FillableApiAndUnfillableChatWrapper", "api:setup=1:weather in Paris"),
         ("ApiOnlyFillableWrapper", "api-only:setup=1:weather in Paris"),
-        ("FillableApiAndChatWrapper.run_api", "api:setup=1:weather in Paris"),
+        ("FillableApiAndChatWrapper.run_api", "chat:setup=1:weather in Paris"),
     ],
 )
 def test_hayhooks_wrapper_prefers_fillable_run_method(
@@ -3975,10 +3979,10 @@ def test_plan_hayhooks_call_matches_call_hayhooks_method_parity(adapter_module):
         expected_result,
         expected_error_parts,
     ) in cases:
-        probe_plan = adapter_module._plan_hayhooks_call(
-            method, adapter_module._PROBE_PAYLOAD, method_name, probe=True
+        probe_plan = adapter_module.plan_hayhooks_call(
+            method, adapter_module.PROBE_PAYLOAD, method_name, probe=True
         )
-        plan = adapter_module._plan_hayhooks_call(method, payload, method_name)
+        plan = adapter_module.plan_hayhooks_call(method, payload, method_name)
         if expected_tier is not None:
             assert probe_plan is not None and probe_plan[2] == expected_tier, label
             assert plan is not None and plan[2] == expected_tier, label

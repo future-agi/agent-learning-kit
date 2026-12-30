@@ -31,9 +31,11 @@ from .backends.base import ToolSpec
 from .backends.files import file_tools, secret_text
 from .bundle_author_v2 import (
     ENV_ASSIGN_RE,
+    HAYHOOKS_CHAT_METHODS,
     NODE_BIN_PREFIX,
     BundleAuthorError,
     dockerfile_run,
+    hayhooks_class_candidates_from_tree,
     node_preload_packages,
 )
 from .contract import (
@@ -2833,7 +2835,8 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
         return None
 
     # Condition 4 (computed ahead of Condition 3 so module-level invocation of a public callable is detected)
-    raw_candidates: list[tuple[str, str]] = []
+    hayhooks_handled, hayhooks_candidates = hayhooks_class_candidates_from_tree(tree)
+    raw_candidates: list[tuple[str, str]] = list(hayhooks_candidates)
     public_fn_names: set[str] = set()
     for stmt in tree.body:
         if (
@@ -2844,7 +2847,11 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
         ):
             raw_candidates.append((stmt.name, stmt.name))
             public_fn_names.add(stmt.name)
-        elif isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_"):
+        elif (
+            isinstance(stmt, ast.ClassDef)
+            and not stmt.name.startswith("_")
+            and stmt.name not in hayhooks_handled
+        ):
             for item in stmt.body:
                 if (
                     isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -2905,14 +2912,21 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
 
     _, callable_folder = _chat_ingress_scope(root, runtime)
     module_name = _module_name_for_entry(entry, callable_folder, root)
-    ranked = sorted(
-        enumerate(raw_candidates),
-        key=lambda pair: (
-            0 if pair[1][1] in _CHAT_CALLABLE_RANK else 1,
-            _CHAT_CALLABLE_RANK.get(pair[1][1], 999),
-            pair[0],
-        ),
-    )
+
+    def _callable_rank(pair: tuple[int, tuple[str, str]]) -> tuple[int, int, int]:
+        index, (attr, name) = pair
+        if index < len(hayhooks_candidates):
+            if "." not in attr:
+                name = "agent_callback"
+            elif name in HAYHOOKS_CHAT_METHODS:
+                name = "run_agent"
+        return (
+            0 if name in _CHAT_CALLABLE_RANK else 1,
+            _CHAT_CALLABLE_RANK.get(name, 999),
+            index,
+        )
+
+    ranked = sorted(enumerate(raw_candidates), key=_callable_rank)
     formatted = [f"{module_name}:{attr}" for _, (attr, _) in ranked]
     rel_path = entry.relative_to(root).as_posix()
     return (

@@ -10,6 +10,7 @@ private copy of it, not an import.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import concurrent.futures
 import copy
@@ -20,6 +21,7 @@ import json
 import math
 import os
 import sys
+import textwrap
 import threading
 import time
 from collections.abc import Mapping
@@ -51,12 +53,14 @@ _THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
 _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
 
 
-_HAYHOOKS_RUN_METHODS = (
+HAYHOOKS_RUN_METHODS = (
     "run_chat_completion",
     "run_chat_completion_async",
     "run_api",
     "run_api_async",
 )
+HAYHOOKS_API_METHODS = frozenset({"run_api", "run_api_async"})
+HAYHOOKS_CHAT_METHODS = frozenset({"run_chat_completion", "run_chat_completion_async"})
 _HAYHOOKS_MODEL = "default"
 
 
@@ -78,7 +82,7 @@ def _hayhooks_run_methods(cls: type) -> tuple[str, ...]:
         return ()
     return tuple(
         name
-        for name in _HAYHOOKS_RUN_METHODS
+        for name in HAYHOOKS_RUN_METHODS
         if getattr(cls, name, None) is not getattr(base, name, None)
     )
 
@@ -162,7 +166,7 @@ async def _await_hayhooks_result(result: Any) -> Any:
 
 def _hayhooks_method_name(method: Any, method_name: str | None = None) -> str:
     """Resolve the Hayhooks run-method name, preferring an explicit lookup name."""
-    if method_name in _HAYHOOKS_RUN_METHODS:
+    if method_name in HAYHOOKS_RUN_METHODS:
         return method_name
     raw = getattr(method, "__name__", None)
     return raw if isinstance(raw, str) else ""
@@ -171,7 +175,7 @@ def _hayhooks_method_name(method: Any, method_name: str | None = None) -> str:
 _HAYHOOKS_CHAT_META_PARAMS = ("model", "body")
 
 
-def _plan_hayhooks_call(
+def plan_hayhooks_call(
     method: Any,
     payload: dict[str, Any],
     method_name: str | None = None,
@@ -188,7 +192,7 @@ def _plan_hayhooks_call(
     Non-chat methods always return ``"message"``.
     """
     name = _hayhooks_method_name(method, method_name)
-    is_chat = name in _HAYHOOKS_RUN_METHODS and "chat_completion" in name
+    is_chat = name in HAYHOOKS_RUN_METHODS and "chat_completion" in name
     try:
         sig = inspect.signature(method)
     except (TypeError, ValueError):
@@ -257,11 +261,83 @@ def _plan_hayhooks_call(
     return pos_args, kw_args, tier
 
 
+def _ast_leaf_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return expr.id if isinstance(expr, ast.Name) else None
+
+
+def is_stub_hayhooks_method(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether a method's source only refuses or does nothing: abstract, empty, or NotImplementedError."""
+    if any(_ast_leaf_name(dec) == "abstractmethod" for dec in fn.decorator_list):
+        return True
+    body = list(fn.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    if not body:
+        return True
+    if all(
+        isinstance(stmt, ast.Pass)
+        or (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value is Ellipsis
+        )
+        for stmt in body
+    ):
+        return True
+    if len(body) == 1 and isinstance(body[0], ast.Raise) and body[0].exc is not None:
+        exc = body[0].exc
+        target = exc.func if isinstance(exc, ast.Call) else exc
+        return _ast_leaf_name(target) == "NotImplementedError"
+    return False
+
+
+def _has_stub_source(method: Any) -> bool:
+    try:
+        body = ast.parse(textwrap.dedent(inspect.getsource(method))).body
+    except (OSError, SyntaxError, TypeError):
+        return False
+    return (
+        bool(body)
+        and isinstance(body[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+        and is_stub_hayhooks_method(body[0])
+    )
+
+
+def _hayhooks_history_method(instance: Any) -> str | None:
+    """The first overridden chat method, bound to ``instance``, that takes ``messages``, or None."""
+    for name in _hayhooks_run_methods(type(instance)):
+        method = getattr(instance, name, None)
+        if (
+            name not in HAYHOOKS_CHAT_METHODS
+            or getattr(method, "__self__", None) is not instance
+        ):
+            continue
+        try:
+            takes_messages = "messages" in inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            continue
+        if (
+            takes_messages
+            and not _has_stub_source(method)
+            and plan_hayhooks_call(method, PROBE_PAYLOAD, name, probe=True)
+            is not None
+        ):
+            return name
+    return None
+
+
 def _call_hayhooks_method(
     method: Any, payload: dict[str, Any], method_name: str | None = None
 ) -> Any:
     """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
-    plan = _plan_hayhooks_call(method, payload, method_name, strict=True)
+    plan = plan_hayhooks_call(method, payload, method_name, strict=True)
     if plan is None:
         label = _hayhooks_method_name(method, method_name)
         raise TypeError(
@@ -275,7 +351,7 @@ def _adapt_hayhooks_method(method: Any, method_name: str | None = None) -> Any:
     """A bound Hayhooks run method as a one-payload callable; anything else unchanged."""
     name = _hayhooks_method_name(method, method_name)
     if (
-        name not in _HAYHOOKS_RUN_METHODS
+        name not in HAYHOOKS_RUN_METHODS
         or _hayhooks_base(type(getattr(method, "__self__", None))) is None
     ):
         return method
@@ -985,7 +1061,9 @@ def _load_callback() -> Any:
             params = list(inspect.signature(obj).parameters.values())
             if params and params[0].name == "self":
                 instance = _instantiate_class(parent, target)
-                obj = getattr(instance, parts[-1])
+                if bound_name in HAYHOOKS_API_METHODS:
+                    bound_name = _hayhooks_history_method(instance) or bound_name
+                obj = getattr(instance, bound_name)
         elif inspect.isclass(obj):
             bound_name = None
             if any(
@@ -1018,7 +1096,7 @@ def _load_callback() -> Any:
                     deferred_none: tuple[Any, str] | None = None
                     for method_name in method_names:
                         if (
-                            method_name not in _HAYHOOKS_RUN_METHODS
+                            method_name not in HAYHOOKS_RUN_METHODS
                             and deferred_guess is not None
                         ):
                             bound, bound_name = deferred_guess
@@ -1029,12 +1107,12 @@ def _load_callback() -> Any:
                         if first_callable is None:
                             first_callable = candidate
                             first_name = method_name
-                        plan = _plan_hayhooks_call(
-                            candidate, _PROBE_PAYLOAD, method_name, probe=True
+                        plan = plan_hayhooks_call(
+                            candidate, PROBE_PAYLOAD, method_name, probe=True
                         )
                         if plan is None:
                             if (
-                                method_name in ("run_api", "run_api_async")
+                                method_name in HAYHOOKS_API_METHODS
                                 and unfillable_api is None
                             ):
                                 unfillable_api = (candidate, method_name)
@@ -1593,7 +1671,7 @@ def _match_introspection_params(
     return bound, matched
 
 
-_PROBE_PAYLOAD: dict[str, Any] = {
+PROBE_PAYLOAD: dict[str, Any] = {
     "thread_id": "",
     "messages": [{"role": "user", "content": ""}],
     "new_message": {"role": "user", "content": ""},
@@ -1670,7 +1748,7 @@ def _can_fill_with_introspection(callback: Any) -> bool:
     except (TypeError, ValueError):
         return True
     pos_args, kw_args = _plan_introspection_call(
-        sig, callback, _PROBE_PAYLOAD, probe=True
+        sig, callback, PROBE_PAYLOAD, probe=True
     )
     try:
         sig.bind(*pos_args, **kw_args)
