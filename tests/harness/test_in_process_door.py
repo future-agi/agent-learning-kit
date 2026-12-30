@@ -680,6 +680,194 @@ def test_closure_made_tools_are_marked_door_unreached_and_not_held(tmp_path: Pat
     assert evidence_notices(log, calls, held) == []
 
 
+def test_factory_dotted_callable_marked_door_unreached_while_class_and_instance_stay_held(tmp_path: Path):
+    """Dotted callables whose head is a module-level def or async def are marked DOOR_UNREACHED_FACTORY;
+    class and instance dotted forms stay unmarked and held by the door."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_FACTORY,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import in_process_tools
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    (agent_dir / "ext.py").write_text("class Client:\n    def search(self, q: str) -> str: return q\nclient_imported = Client()\n", encoding="utf-8")
+    (agent_dir / "graph.py").write_text(
+        "from agent.ext import Client, client_imported\n"
+        "def make_db_tools(db):\n"
+        "    def run_sql(query: str) -> str: return query\n"
+        "    def inner():\n"
+        "        def deep_sql(query: str) -> str: return query\n"
+        "        return deep_sql\n"
+        "    return [run_sql, inner()]\n"
+        "async def make_async_tools(db):\n"
+        "    async def fetch_rows(query: str) -> str: return query\n"
+        "    return [fetch_rows]\n"
+        "class Alpha:\n"
+        "    def run(self, x: str) -> str: return x\n"
+        "client = Client()\n"
+        "typed_client: Client = Client()\n",
+        encoding="utf-8",
+    )
+
+    entries = [
+        {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.run_sql"},
+        {"tool": "deep_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.inner.deep_sql"},
+        {"tool": "fetch_rows", "mode": "import", "module": "agent.graph", "callable": "make_async_tools.fetch_rows"},
+        {"tool": "alpha_run", "mode": "construct", "module": "agent.graph", "callable": "Alpha.run"},
+        {"tool": "search", "mode": "import", "module": "agent.graph", "callable": "client.search"},
+        {"tool": "typed_search", "mode": "import", "module": "agent.graph", "callable": "typed_client.search"},
+        {"tool": "imported_search", "mode": "import", "module": "agent.graph", "callable": "client_imported.search"},
+    ]
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": e["tool"]} for e in entries],
+        "tool_entrypoints": entries,
+    }
+    factory = factory_unreached_tools(contract_body, tmp_path)
+    assert factory == ["deep_sql", "fetch_rows", "run_sql"]
+
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    found = door_unreached_tools([agent, door], "agent", entries, "python", factory=factory)
+    assert found == {
+        "deep_sql": DOOR_UNREACHED_FACTORY,
+        "fetch_rows": DOOR_UNREACHED_FACTORY,
+        "run_sql": DOOR_UNREACHED_FACTORY,
+    }
+
+    held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
+    assert set(held) == {"alpha_run", "search", "typed_search", "imported_search"}
+
+
+def test_factory_dotted_tool_grades_from_trace_and_only_unmeasured_when_unrecorded(
+    monkeypatch, tmp_path: Path
+):
+    """Control-style calls on a factory-dotted tool grade as measured from trace rows
+    (clean control passes, db_error fails, never evidence_unmeasured); unmeasured is returned
+    only when neither the door nor the trace recorded the call."""
+    import json
+    from types import SimpleNamespace
+
+    from fi.alk.harness import call_runner as cr
+    from fi.alk.harness.bundle_author_v2 import (
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import evidence_notices, in_process_tools
+    from fi.alk.harness.checks import run_check
+    from fi.alk.harness.terminal_verdict import UNMEASURED, Status, decide
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    (agent_dir / "graph.py").write_text(
+        "def make_db_tools(db):\n"
+        "    def run_sql(query: str) -> str: return query\n"
+        "    return [run_sql]\n",
+        encoding="utf-8",
+    )
+    entries = [
+        {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.run_sql"},
+    ]
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": "run_sql"}],
+        "tool_entrypoints": entries,
+    }
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    found = door_unreached_tools(
+        [agent, door], "agent", entries, "python", factory=factory_unreached_tools(contract_body, tmp_path)
+    )
+    held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
+    assert held == {}
+
+    sealed_check = (
+        "def check(world, calls):\n"
+        '    made = [c for c in calls if c.name == "run_sql" and c.ok]\n'
+        "    if not made:\n"
+        '        return "run_sql never succeeded"\n'
+        "    return None\n"
+    )
+
+    def _trace_calls(records: list[dict], subdir: str):
+        trace_file = tmp_path / subdir / "tool_trace.jsonl"
+        trace_file.parent.mkdir(parents=True, exist_ok=True)
+        trace_file.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        monkeypatch.setattr(cr, "_tool_trace_file", lambda _rt: trace_file)
+        monkeypatch.setattr(cr, "_hook_auth_token", lambda _rt: None)
+        monkeypatch.setattr(cr, "_trial_trace_text", lambda _rt, p: p.read_text(encoding="utf-8"))
+        calls, spans = cr._read_file_tool_calls(SimpleNamespace())
+        return calls + spans
+
+    clean_calls = _trace_calls(
+        [
+            {
+                "name": "run_sql",
+                "arguments": json.dumps({"sql": "SELECT 1"}),
+                "output": {"ok": True, "rows": [[1]]},
+                "is_error": False,
+                "at": 1.0,
+                "source": cr._SPAN_SOURCE,
+            }
+        ],
+        "clean",
+    )
+    assert evidence_notices([], clean_calls, held) == []
+    clean_outcome = run_check(sealed_check, None, clean_calls, name="ran_sql_ok")
+    assert clean_outcome.held is True
+    clean_decision = decide([SimpleNamespace(name="ran_sql_ok", held=clean_outcome.held, judged=False, reason=None)])
+    assert clean_decision.status is Status.PASSED
+    assert clean_decision.failure_code is None
+
+    err_calls = _trace_calls(
+        [
+            {
+                "name": "run_sql",
+                "arguments": json.dumps({"sql": "SELECT 1"}),
+                "output": {"ok": False, "error": 'role "analyst_ro" does not exist'},
+                "is_error": False,
+                "at": 1.0,
+                "source": cr._SPAN_SOURCE,
+            }
+        ],
+        "db_err",
+    )
+    assert evidence_notices([], err_calls, held) == []
+    err_outcome = run_check(sealed_check, None, err_calls, name="ran_sql_ok")
+    assert err_outcome.held is False
+    err_decision = decide([SimpleNamespace(name="ran_sql_ok", held=err_outcome.held, judged=False, reason=None)])
+    assert err_decision.status is Status.FAILED
+    assert err_decision.failure_code is None
+
+    # Neither door nor trace recorded any call -> unmeasured verdict.
+    empty_calls = _trace_calls([], "empty")
+    assert empty_calls == []
+    unmeasured_decision = decide(
+        [SimpleNamespace(name="ran_sql_ok", held=None, judged=False, reason=f"{UNMEASURED}: no call recorded")],
+        lacking_evidence=frozenset({"ran_sql_ok"}),
+    )
+    assert unmeasured_decision.status is Status.ERRORED
+    assert unmeasured_decision.failure_code == "evidence_unmeasured"
+
+
 @pytest.mark.parametrize(
     ("files", "entries"),
     [

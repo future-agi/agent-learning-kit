@@ -1689,6 +1689,33 @@ def python_module_never_binds(
     return _tree_never_binds(tree, module.strip(), name)
 
 
+def python_module_binds_function(
+    root: Path, bases: Sequence[Path], module: str, name: str
+) -> bool:
+    """Whether ``module`` defines ``name`` at module scope as a ``def`` or ``async def``
+    (and not a class, assignment, or import). When a dotted callable names a local inside a
+    factory function (for example ``make_db_tools.run_sql``), the head is a function object
+    and the dotted tail cannot be reached by attribute lookup on the module."""
+    if not name.isidentifier():
+        return False
+    located = _locate_python_file(root, bases, module)
+    if located is None:
+        return False
+    text = read_module(located[0], _LARGEST_TOOL_MODULE)
+    tree = parsed(text) if text is not None else None
+    if tree is None:
+        return False
+    found_func = False
+    for stmt in _iter_module_scope_stmts(tree.body):
+        if not _stmt_binds_name(stmt, name):
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            found_func = True
+        else:
+            return False
+    return found_func
+
+
 def script_module_defines(
     root: Path, bases: Sequence[Path], module: str, name: str, tool: str
 ) -> bool:
