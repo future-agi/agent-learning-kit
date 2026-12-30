@@ -278,6 +278,8 @@ def collections_used(source: str, collections: Collection[str], hosted: Collecti
         elif isinstance(node, ast.If):
             branches += [*node.body, *node.orelse]
         elif isinstance(node, ast.Try):
+            branches += [*node.body, *node.handlers]
+        elif isinstance(node, ast.match_case):
             branches += node.body
     skippable = {node for branch in branches for node in ast.walk(branch)}
 

@@ -6868,6 +6868,16 @@ _OPEN_TICKET = "[t for t in s['tickets'] if t['customer'] == 'C-1']"
         ),
         pytest.param(
             "",
+            "    s = world.state()\n"
+            "    try:\n"
+            "        rows = s['tickets']\n"
+            "    except KeyError:\n"
+            "        rows = s['customer']\n"
+            "    return any(t['customer'] == 'C-1' for t in rows)\n",
+            id="a-lookup-that-is-the-fallback",
+        ),
+        pytest.param(
+            "",
             "    most = world.state().get('status', {}).get('most', 5)\n"
             "    return bool(world.query(f'SELECT * FROM tickets LIMIT {most}'))\n",
             id="the-table-is-read-with-sql",
@@ -7003,6 +7013,8 @@ def test_the_collections_a_scenario_uses_are_read_from_its_code(body, used):
         ("s = world.state()\n    if 'orders' not in s:\n        return s['tickets']\n    return s['orders']", ()),
         ("s = world.state()\n    if not s['tickets']:\n        return 'none'\n    return s['orders']", ("orders",)),
         ("s = world.state()\n    try:\n        s['orders']\n    except KeyError:\n        return s['tickets']", ()),
+        ("s = world.state()\n    try:\n        s['tickets']\n    except KeyError:\n        return s['orders']", ()),
+        ("s = world.state()\n    match s['tickets']:\n        case []:\n            return s['orders']", ()),
         ("state = world.state() and world.calls\n    return state['orders']", ()),
         ("return rows(world.state(), 'orders')", ()),
         ("return list(world.state())", ()),
