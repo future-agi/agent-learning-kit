@@ -925,7 +925,7 @@ class RuntimeInterface(BaseModel):
         default="",
         description="Generated chat supports http, callable, command, or mcp. Use callable "
         "for a source-exported agent_callback or an explicit module:callable entrypoint "
-        "(e.g. pkg.mod:func or pkg.mod:Class.method), or for a langgraph.json that declares "
+        "(e.g. pkg.mod:func, pkg.mod:Class, or pkg.mod:Class.method), or for a langgraph.json that declares "
         "exactly one graph with runtime.command left empty. Use command only for a noninteractive "
         "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
         "({{new_message_content}}), a file path argument ({{input_file}}), or "
@@ -942,8 +942,10 @@ class RuntimeInterface(BaseModel):
     )
     entrypoint: str = Field(
         default="",
-        description="For callable only: optional 'module:function' or 'pkg.mod:Class.method' "
-        "Python import target. Omit to auto-discover a module-level agent_callback.",
+        description="For callable only: optional 'module:function', 'pkg.mod:Class' (preferred "
+        "for Hayhooks BasePipelineWrapper subclasses so multi-turn run_chat_completion* is "
+        "selected when fillable), or 'pkg.mod:Class.method' Python import target. Omit to "
+        "auto-discover a module-level agent_callback.",
     )
     mcp_tool: str = Field(
         default="",
@@ -1252,8 +1254,8 @@ class RuntimeInterface(BaseModel):
                 or not re.fullmatch(ident_chain, attr_part)
             ):
                 raise ValueError(
-                    "runtime_callable_entrypoint_invalid: expected module:callable "
-                    "or pkg.mod:Class.method"
+                    "runtime_callable_entrypoint_invalid: expected module:callable, "
+                    "pkg.mod:Class, or pkg.mod:Class.method"
                 )
             self.entrypoint = f"{module_part}:{attr_part}"
         if self.mcp_tool or self.mcp_arg_name:
@@ -1804,7 +1806,7 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
         "supports http with fi.alk, openai_chat, or json_template, and callable, command, "
         "or mcp with fi.alk. Callable supports a source-exported agent_callback or an explicit "
-        "module:function / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
+        "module:function / pkg.mod:Class / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
         "one graph with runtime.command left empty. Declare command only for a proven "
         "noninteractive entrypoint consuming JSON/text stdin, an argv prompt "
         "({{new_message_content}} with command_input.mode='argv'), a file path argument "

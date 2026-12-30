@@ -18189,3 +18189,281 @@ def test_node_preload_packages_reads_only_bare_preloads(
     from fi.alk.harness.bundle_author_v2 import node_preload_packages
 
     assert node_preload_packages(command) == packages
+
+
+def test_bundle_promotes_hayhooks_run_api_to_class_when_multiturn_chat_exists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sealing a Hayhooks BasePipelineWrapper contract promotes .run_api to class-level dispatch."""
+    import asyncio
+    import importlib.util
+    import sys
+
+    from fi.alk.harness import bundle_author_v2 as author
+    from fi.alk.harness.callback_http_adapter import __file__ as adapter_path
+
+    cookbook = tmp_path / "cookbook"
+    sub = cookbook / "multimodal_agent" / "vision-enabled-agent"
+    sub.mkdir(parents=True)
+    (sub / "hayhooks.py").write_text(
+        "class BasePipelineWrapper:\n"
+        "    def setup(self): pass\n"
+        "    def run_api(self): raise NotImplementedError\n"
+        "    async def run_chat_completion_async(self, model, messages, body): raise NotImplementedError\n",
+        encoding="utf-8",
+    )
+    (sub / "pipeline_wrapper.py").write_text(
+        "from typing import Optional\n"
+        "from hayhooks import BasePipelineWrapper\n\n"
+        "class PipelineWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n\n"
+        "    def run_api(self, query: str, image_path: Optional[str] = None) -> str:\n"
+        "        return f'single-turn:{query}'\n\n"
+        "    async def run_chat_completion_async(\n"
+        "        self, model: str, messages: list[dict], body: dict\n"
+        "    ):\n"
+        "        assert self.ready is True\n"
+        "        return 'multi-turn:' + '|'.join(m['content'] for m in messages)\n",
+        encoding="utf-8",
+    )
+
+    job = _job(connector="auto")
+    job = job.model_copy(
+        update={"source": job.source.model_copy(update={"subfolder": "multimodal_agent/vision-enabled-agent"})}
+    )
+    plan = author.resolve_environment_plan(
+        cookbook,
+        job,
+        contract_interface_kind="callable",
+        contract_modality="chat",
+        contract_runtime={
+            "execution": "auto",
+            "workdir": "multimodal_agent/vision-enabled-agent",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": "pipeline_wrapper:PipelineWrapper.run_api",
+            },
+        },
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    sealed_ep = control.environment.get("ALK_CALLBACK_ENTRYPOINT")
+    assert sealed_ep == "pipeline_wrapper:PipelineWrapper"
+
+    # End-to-end check: loading the sealed entrypoint through callback_http_adapter retains Turn 2 city.
+    monkeypatch.syspath_prepend(str(sub))
+    for mod_name in ("hayhooks", "pipeline_wrapper"):
+        monkeypatch.setitem(sys.modules, mod_name, None)
+        del sys.modules[mod_name]
+    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", sealed_ep)
+    spec = importlib.util.spec_from_file_location("cb_hh_bundle_e2e", adapter_path)
+    assert spec is not None and spec.loader is not None
+    cb_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cb_mod)
+    cb_mod.CALLBACK = cb_mod._load_callback()
+    payload = {
+        "thread_id": "t1",
+        "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"},
+            {"role": "user", "content": "What is the weather in London?"},
+            {"role": "assistant", "content": "It is rainy in London."},
+            {"role": "user", "content": "What city did I just ask about?"},
+        ],
+        "new_message": {"role": "user", "content": "What city did I just ask about?"},
+    }
+
+    async def _run_turn():
+        cb_mod.LOOP = asyncio.get_running_loop()
+        return await asyncio.to_thread(cb_mod._invoke, payload)
+
+    reply = asyncio.run(_run_turn())["content"]
+    assert reply.startswith("multi-turn:")
+    assert "London" in reply
+
+
+def test_bundle_preserves_hayhooks_run_api_when_chat_unfillable_stub_or_plain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Variant A/C, unfillable/stub chat, api-only, and plain classes keep explicit .run_api."""
+    import asyncio
+    import importlib.util
+    import sys
+
+    from fi.alk.harness import bundle_author_v2 as author
+    from fi.alk.harness.callback_http_adapter import __file__ as adapter_path
+
+    stand_in_hayhooks = (
+        "class BasePipelineWrapper:\n"
+        "    def setup(self): pass\n"
+        "    def run_api(self): raise NotImplementedError\n"
+        "    def run_chat_completion(self, model, messages, body): raise NotImplementedError\n"
+    )
+    cases = {
+        "variant_a": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, question: str) -> str: return f'api:{question}'\n"
+            "    def run_chat_completion(self, thread_id: str) -> str:\n"
+            "        return f'UNEXPECTED_CHAT:{thread_id}'\n"
+        ),
+        "variant_c": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, urls: list[str], question: str) -> str: return f'api:{urls}:{question}'\n"
+            "    def run_chat_completion(self, thread_id: str) -> str:\n"
+            "        return f'UNEXPECTED_CHAT:{thread_id}'\n"
+        ),
+        "unfillable_tenant": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str: return query\n"
+            "    def run_chat_completion(self, model, messages, body, tenant_id): return tenant_id\n"
+        ),
+        "stub_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str: return query\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        raise NotImplementedError('unsupported')\n"
+        ),
+        "staticmethod_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str: return f'api:{query}'\n"
+            "    @staticmethod\n"
+            "    def run_chat_completion(model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "classmethod_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str: return f'api:{query}'\n"
+            "    @classmethod\n"
+            "    def run_chat_completion(cls, model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "api_only": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str: return query\n"
+        ),
+        "plain_class": (
+            "class PipelineWrapper:\n"
+            "    def run_api(self, query: str) -> str: return query\n"
+            "    def run_chat_completion(self, model, messages, body): return messages[-1]['content']\n"
+        ),
+    }
+    for name, code in cases.items():
+        repo = tmp_path / name
+        repo.mkdir()
+        (repo / "hayhooks.py").write_text(stand_in_hayhooks, encoding="utf-8")
+        (repo / "pipeline_wrapper.py").write_text(code, encoding="utf-8")
+        plan = author.resolve_environment_plan(
+            repo,
+            _job(connector="auto"),
+            contract_interface_kind="callable",
+            contract_modality="chat",
+            contract_runtime={
+                "execution": "auto",
+                "command": [],
+                "interface": {
+                    "kind": "callable",
+                    "protocol": "fi.alk",
+                    "entrypoint": "pipeline_wrapper:PipelineWrapper.run_api",
+                },
+            },
+        )
+        control = next(p for p in plan.processes if p.name == plan.control_service)
+        assert (
+            control.environment.get("ALK_CALLBACK_ENTRYPOINT")
+            == "pipeline_wrapper:PipelineWrapper.run_api"
+        ), name
+
+    # Runtime verification for Variant A & Variant C under both class-level and .run_api entrypoints.
+    def _invoke_wrapper(repo_dir: Path, entrypoint: str) -> str:
+        monkeypatch.syspath_prepend(str(repo_dir))
+        for mod_name in ("hayhooks", "pipeline_wrapper"):
+            monkeypatch.setitem(sys.modules, mod_name, None)
+            del sys.modules[mod_name]
+        monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", entrypoint)
+        spec = importlib.util.spec_from_file_location("cb_hh_variant_e2e", adapter_path)
+        assert spec is not None and spec.loader is not None
+        cb_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cb_mod)
+        cb_mod.CALLBACK = cb_mod._load_callback()
+        payload = {
+            "thread_id": "t1",
+            "messages": [{"role": "user", "content": "hello"}],
+            "new_message": {"role": "user", "content": "hello"},
+        }
+
+        async def _run_turn():
+            cb_mod.LOOP = asyncio.get_running_loop()
+            return await asyncio.to_thread(cb_mod._invoke, payload)
+
+        return asyncio.run(_run_turn())["content"]
+
+    for ep in ("pipeline_wrapper:PipelineWrapper", "pipeline_wrapper:PipelineWrapper.run_api"):
+        assert _invoke_wrapper(tmp_path / "variant_a", ep) == "api:hello"
+        with pytest.raises(TypeError) as exc_info:
+            _invoke_wrapper(tmp_path / "variant_c", ep)
+        assert "'run_api'" in str(exc_info.value) and "'question'" in str(exc_info.value)
+
+    # @staticmethod and @classmethod chat wrappers keep .run_api and execute cleanly at runtime.
+    for case_name in ("staticmethod_chat", "classmethod_chat"):
+        assert (
+            _invoke_wrapper(tmp_path / case_name, "pipeline_wrapper:PipelineWrapper.run_api")
+            == "api:hello"
+        )
+
+    # Stub run_chat_completion + real run_chat_completion_async promotes to explicit
+    # Class.run_chat_completion_async so runtime never hits the stub's NotImplementedError.
+    stub_sync_repo = tmp_path / "stub_sync_real_async"
+    stub_sync_repo.mkdir()
+    (stub_sync_repo / "hayhooks.py").write_text(
+        stand_in_hayhooks
+        + "    async def run_chat_completion_async(self, model, messages, body): raise NotImplementedError\n",
+        encoding="utf-8",
+    )
+    (stub_sync_repo / "pipeline_wrapper.py").write_text(
+        "from hayhooks import BasePipelineWrapper\n"
+        "class PipelineWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "    def run_api(self, query: str) -> str:\n"
+        "        return f'api:{query}'\n"
+        "    def run_chat_completion(self, model, messages, body):\n"
+        "        raise NotImplementedError('use async')\n"
+        "    async def run_chat_completion_async(self, model, messages, body):\n"
+        "        assert self.ready is True\n"
+        "        return 'async-chat:' + '|'.join(m['content'] for m in messages)\n",
+        encoding="utf-8",
+    )
+    stub_plan = author.resolve_environment_plan(
+        stub_sync_repo,
+        _job(connector="auto"),
+        contract_interface_kind="callable",
+        contract_modality="chat",
+        contract_runtime={
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": "pipeline_wrapper:PipelineWrapper.run_api",
+            },
+        },
+    )
+    stub_control = next(
+        p for p in stub_plan.processes if p.name == stub_plan.control_service
+    )
+    stub_ep = stub_control.environment.get("ALK_CALLBACK_ENTRYPOINT")
+    assert stub_ep == "pipeline_wrapper:PipelineWrapper.run_chat_completion_async"
+    assert _invoke_wrapper(stub_sync_repo, stub_ep) == "async-chat:hello"
+
+

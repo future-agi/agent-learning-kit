@@ -5723,6 +5723,469 @@ def _callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
     return roots
 
 
+_HAYHOOKS_API_METHODS = frozenset({"run_api", "run_api_async"})
+_HAYHOOKS_CHAT_METHODS = ("run_chat_completion", "run_chat_completion_async")
+_HAYHOOKS_RUN_METHODS = (
+    "run_chat_completion",
+    "run_chat_completion_async",
+    "run_api",
+    "run_api_async",
+)
+_HAYHOOKS_CHAT_PARAMS = frozenset({"model", "messages", "body"})
+
+
+def _dotted_ast_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        parent = _dotted_ast_name(expr.value)
+        if parent:
+            return f"{parent}.{expr.attr}"
+    return None
+
+
+def _hayhooks_wrapper_classes(
+    tree: ast.Module,
+) -> tuple[dict[str, ast.ClassDef], set[str]]:
+    """Return ``(classes_by_name, hayhooks_class_names)`` for a parsed Python module."""
+    hayhooks_base_aliases: set[str] = set()
+    hayhooks_module_aliases: set[str] = set()
+    classes_by_name: dict[str, ast.ClassDef] = {}
+    direct_stmts = set(tree.body)
+
+    for stmt in _iter_callable_scope_stmts(tree.body):
+        is_direct = stmt in direct_stmts
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                if alias.name.partition(".")[0] == "hayhooks":
+                    hayhooks_module_aliases.add(local)
+                    hayhooks_base_aliases.discard(local)
+                    if is_direct:
+                        classes_by_name.pop(local, None)
+                elif is_direct:
+                    hayhooks_base_aliases.discard(local)
+                    hayhooks_module_aliases.discard(local)
+        elif isinstance(stmt, ast.ImportFrom):
+            is_hayhooks_mod = (
+                stmt.level == 0
+                and (stmt.module or "").partition(".")[0] == "hayhooks"
+            )
+            for alias in stmt.names:
+                if alias.name == "*":
+                    if is_hayhooks_mod:
+                        hayhooks_base_aliases.add("BasePipelineWrapper")
+                        hayhooks_module_aliases.discard("BasePipelineWrapper")
+                        if is_direct:
+                            classes_by_name.pop("BasePipelineWrapper", None)
+                    continue
+                local = alias.asname or alias.name
+                if is_hayhooks_mod:
+                    if alias.name == "BasePipelineWrapper":
+                        hayhooks_base_aliases.add(local)
+                        hayhooks_module_aliases.discard(local)
+                    else:
+                        hayhooks_module_aliases.add(local)
+                        hayhooks_base_aliases.discard(local)
+                    if is_direct:
+                        classes_by_name.pop(local, None)
+                elif is_direct:
+                    hayhooks_base_aliases.discard(local)
+                    hayhooks_module_aliases.discard(local)
+        elif isinstance(stmt, ast.ClassDef):
+            if is_direct or stmt.name not in hayhooks_base_aliases:
+                classes_by_name[stmt.name] = stmt
+            if is_direct:
+                hayhooks_base_aliases.discard(stmt.name)
+                hayhooks_module_aliases.discard(stmt.name)
+        elif is_direct:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                hayhooks_base_aliases.discard(stmt.name)
+                hayhooks_module_aliases.discard(stmt.name)
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    for name in _target_names(target):
+                        hayhooks_base_aliases.discard(name)
+                        hayhooks_module_aliases.discard(name)
+            elif isinstance(stmt, ast.AnnAssign):
+                for name in _target_names(stmt.target):
+                    hayhooks_base_aliases.discard(name)
+                    hayhooks_module_aliases.discard(name)
+
+    def _is_hayhooks(name: str, visiting: set[str]) -> bool:
+        cls = classes_by_name.get(name)
+        if cls is None:
+            return False
+        for base in cls.bases:
+            dotted = _dotted_ast_name(base)
+            if not dotted:
+                continue
+            if dotted in hayhooks_base_aliases:
+                return True
+            if (
+                "." in dotted
+                and dotted.endswith(".BasePipelineWrapper")
+                and dotted.split(".", 1)[0] in hayhooks_module_aliases
+            ):
+                return True
+            if dotted in classes_by_name and dotted not in visiting:
+                if _is_hayhooks(dotted, visiting | {dotted}):
+                    return True
+        return False
+
+    hayhooks_classes = {
+        name for name in classes_by_name if _is_hayhooks(name, {name})
+    }
+    return classes_by_name, hayhooks_classes
+
+
+def _local_class_mro(
+    cls_name: str, classes_by_name: dict[str, ast.ClassDef]
+) -> list[ast.ClassDef]:
+    """Walk ``cls_name`` and any locally-defined bases in left-to-right order."""
+    ordered: list[ast.ClassDef] = []
+    seen: set[str] = set()
+
+    def _visit(name: str) -> None:
+        if name in seen:
+            return
+        cls = classes_by_name.get(name)
+        if cls is None:
+            return
+        seen.add(name)
+        ordered.append(cls)
+        for base in cls.bases:
+            if isinstance(base, ast.Name) and base.id in classes_by_name:
+                _visit(base.id)
+
+    _visit(cls_name)
+    return ordered
+
+
+def _find_class_method(
+    mro: Sequence[ast.ClassDef], method_name: str
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """Return the winning method def for ``method_name`` across a local MRO, or None."""
+    for cls in mro:
+        for item in reversed(cls.body):
+            if (
+                isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and item.name == method_name
+            ):
+                return item
+            if isinstance(item, ast.Assign) and any(
+                name == method_name
+                for target in item.targets
+                for name in _target_names(target)
+            ):
+                return None
+            if isinstance(item, ast.AnnAssign) and any(
+                name == method_name for name in _target_names(item.target)
+            ):
+                return None
+    return None
+
+
+def _has_class_attr(mro: Sequence[ast.ClassDef], attr_name: str) -> bool:
+    for cls in mro:
+        for item in cls.body:
+            if (
+                isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and item.name == attr_name
+            ):
+                return True
+            if isinstance(item, ast.Assign) and any(
+                name == attr_name
+                for target in item.targets
+                for name in _target_names(target)
+            ):
+                return True
+            if isinstance(item, ast.AnnAssign) and any(
+                name == attr_name for name in _target_names(item.target)
+            ):
+                return True
+    return False
+
+
+def _decorator_leaf_names(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[str | None]:
+    names: list[str | None] = []
+    for dec in fn.decorator_list:
+        dotted = _dotted_ast_name(dec)
+        names.append(dotted.rsplit(".", 1)[-1] if dotted else None)
+    return names
+
+
+def _is_plain_self_method(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """True for an undecorated instance method whose first parameter is named ``self``."""
+    if fn.decorator_list:
+        return False
+    all_pos = list(fn.args.posonlyargs) + list(fn.args.args)
+    return bool(all_pos) and all_pos[0].arg == "self"
+
+
+def _is_stub_hayhooks_method(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    if "abstractmethod" in _decorator_leaf_names(fn):
+        return True
+    body = list(fn.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    if not body:
+        return True
+    if all(
+        isinstance(stmt, ast.Pass)
+        or (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value is Ellipsis
+        )
+        for stmt in body
+    ):
+        return True
+    if len(body) == 1 and isinstance(body[0], ast.Raise) and body[0].exc is not None:
+        exc = body[0].exc
+        target = exc.func if isinstance(exc, ast.Call) else exc
+        dotted = _dotted_ast_name(target)
+        if dotted and dotted.rsplit(".", 1)[-1] == "NotImplementedError":
+            return True
+    return False
+
+
+def _is_fillable_hayhooks_chat_method(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    """True when an undecorated Hayhooks ``run_chat_completion*`` instance method accepts ``messages``."""
+    if fn.decorator_list or _is_stub_hayhooks_method(fn):
+        return False
+    all_pos = list(fn.args.posonlyargs) + list(fn.args.args)
+    if not all_pos:
+        return False
+    required_pos_count = len(all_pos) - len(fn.args.defaults)
+    pos_is_required = [idx < required_pos_count for idx in range(len(all_pos))]
+    all_pos = all_pos[1:]
+    pos_is_required = pos_is_required[1:]
+    remaining_posonly = max(0, len(fn.args.posonlyargs) - 1)
+    if any(pos_is_required[:remaining_posonly]):
+        return False
+    if fn.args.kwarg is None and any(
+        param.arg in _HAYHOOKS_CHAT_PARAMS for param in all_pos[:remaining_posonly]
+    ):
+        return False
+    kw_bindable_pos = all_pos[remaining_posonly:]
+    kw_bindable_pos_req = pos_is_required[remaining_posonly:]
+    kwonly = list(fn.args.kwonlyargs)
+    kwonly_req = [default is None for default in fn.args.kw_defaults]
+    kw_param_names = {p.arg for p in kw_bindable_pos} | {p.arg for p in kwonly}
+    if "messages" not in kw_param_names:
+        return False
+    for param, is_req in zip(kw_bindable_pos, kw_bindable_pos_req):
+        if is_req and param.arg not in _HAYHOOKS_CHAT_PARAMS:
+            return False
+    for param, is_req in zip(kwonly, kwonly_req):
+        if is_req and param.arg not in _HAYHOOKS_CHAT_PARAMS:
+            return False
+    return True
+
+
+def _hayhooks_preferred_entrypoint_from_tree(
+    tree: ast.Module,
+    module_part: str,
+    attr_parts: list[str],
+) -> tuple[str, str] | None:
+    """Return ``(preferred_entrypoint, chat_method)`` when ``attr_parts`` pins single-turn ``run_api*``
+    on a Hayhooks ``BasePipelineWrapper`` subclass that also defines a fillable multi-turn chat method."""
+    if len(attr_parts) != 2 or attr_parts[1] not in _HAYHOOKS_API_METHODS:
+        return None
+    cls_name = attr_parts[0]
+    classes_by_name, hayhooks_classes = _hayhooks_wrapper_classes(tree)
+    if cls_name not in hayhooks_classes:
+        return None
+    mro = _local_class_mro(cls_name, classes_by_name)
+    has_dunder_call = _has_class_attr(mro, "__call__")
+    for idx, chat_name in enumerate(_HAYHOOKS_CHAT_METHODS):
+        fn = _find_class_method(mro, chat_name)
+        if fn is None or not _is_fillable_hayhooks_chat_method(fn):
+            continue
+        earlier_shadowed = any(
+            _has_class_attr(mro, earlier) for earlier in _HAYHOOKS_CHAT_METHODS[:idx]
+        )
+        if has_dunder_call or earlier_shadowed:
+            if not _is_plain_self_method(fn):
+                return None
+            return f"{module_part}:{cls_name}.{chat_name}", chat_name
+        return f"{module_part}:{cls_name}", chat_name
+    return None
+
+
+def hayhooks_class_candidates_from_tree(
+    tree: ast.Module,
+) -> tuple[set[str], list[tuple[str, str]]]:
+    """Return ``(wrapper_class_names, candidates)`` for Hayhooks wrappers defined in ``tree``."""
+    classes_by_name, hayhooks_classes = _hayhooks_wrapper_classes(tree)
+    handled: set[str] = set()
+    candidates: list[tuple[str, str]] = []
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.ClassDef) or stmt.name.startswith("_"):
+            continue
+        if stmt.name not in hayhooks_classes:
+            continue
+        mro = _local_class_mro(stmt.name, classes_by_name)
+        run_defs = [
+            (name, fn)
+            for name in _HAYHOOKS_RUN_METHODS
+            if (fn := _find_class_method(mro, name)) is not None
+            and not _is_stub_hayhooks_method(fn)
+            and not fn.decorator_list
+        ]
+        if not run_defs:
+            continue
+        fillable_chats = [
+            (name, fn)
+            for name, fn in run_defs
+            if name in _HAYHOOKS_CHAT_METHODS and _is_fillable_hayhooks_chat_method(fn)
+        ]
+        api_runs = [(name, fn) for name, fn in run_defs if name in _HAYHOOKS_API_METHODS]
+        if fillable_chats:
+            target_name = fillable_chats[0][0]
+            target_is_chat = True
+        elif api_runs:
+            target_name = api_runs[0][0]
+            target_is_chat = False
+        else:
+            target_name = run_defs[0][0]
+            target_is_chat = False
+        target_idx = _HAYHOOKS_RUN_METHODS.index(target_name)
+        earlier_unsafe = False
+        for earlier in _HAYHOOKS_RUN_METHODS[:target_idx]:
+            if not _has_class_attr(mro, earlier):
+                continue
+            if target_is_chat and earlier in _HAYHOOKS_CHAT_METHODS:
+                earlier_unsafe = True
+                break
+            earlier_fn = _find_class_method(mro, earlier)
+            if (
+                earlier_fn is None
+                or _is_stub_hayhooks_method(earlier_fn)
+                or bool(earlier_fn.decorator_list)
+            ):
+                earlier_unsafe = True
+                break
+        if not _has_class_attr(mro, "__call__") and not earlier_unsafe:
+            handled.add(stmt.name)
+            candidates.append((stmt.name, "hayhooks_wrapper"))
+            continue
+        class_candidates: list[tuple[str, str]] = []
+        for name, fn in fillable_chats:
+            if _is_plain_self_method(fn):
+                class_candidates.append((f"{stmt.name}.{name}", name))
+        for name, fn in api_runs:
+            if _is_plain_self_method(fn):
+                class_candidates.append((f"{stmt.name}.{name}", name))
+        if class_candidates:
+            handled.add(stmt.name)
+            candidates.extend(class_candidates)
+    return handled, candidates
+
+
+def _find_callable_module_path(
+    run_folder: Path,
+    module_parts: Sequence[str],
+    resolved_root: Path,
+) -> Path | None:
+    import_roots = _callable_import_roots(run_folder, resolved_root)
+    for base in import_roots:
+        for candidate in (
+            base.joinpath(*module_parts).with_suffix(".py"),
+            base.joinpath(*module_parts, "__init__.py"),
+        ):
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved.is_relative_to(resolved_root) and resolved.is_file():
+                return resolved
+    return None
+
+
+def _resolve_callable_module(
+    run_folder: Path,
+    entrypoint: str,
+    *,
+    root: Path,
+) -> tuple[str, list[str], Path | None, ast.Module | None]:
+    raw = (entrypoint or "").strip()
+    if ":" not in raw:
+        return "", [], None, None
+    module_part, attr_part = raw.split(":", 1)
+    module_parts = module_part.split(".")
+    attr_parts = attr_part.split(".")
+    if (
+        not module_part
+        or not attr_part
+        or not all(part.isidentifier() for part in module_parts)
+        or not all(part.isidentifier() for part in attr_parts)
+    ):
+        return module_part, attr_parts, None, None
+    resolved_path = _find_callable_module_path(run_folder, module_parts, root.resolve())
+    if resolved_path is None:
+        return module_part, attr_parts, None, None
+    try:
+        if resolved_path.stat().st_size > 1_000_000:
+            return module_part, attr_parts, resolved_path, None
+        text = resolved_path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(text)
+    except (OSError, SyntaxError, ValueError):
+        return module_part, attr_parts, resolved_path, None
+    return module_part, attr_parts, resolved_path, tree
+
+
+def hayhooks_single_turn_entrypoint_problem(
+    run_folder: Path,
+    entrypoint: str,
+    *,
+    root: Path,
+) -> str | None:
+    """Reject pinning single-turn ``.run_api*`` on a Hayhooks wrapper with fillable multi-turn chat."""
+    module_part, attr_parts, _path, tree = _resolve_callable_module(
+        run_folder, entrypoint, root=root
+    )
+    if tree is None:
+        return None
+    preferred = _hayhooks_preferred_entrypoint_from_tree(tree, module_part, attr_parts)
+    if preferred is None:
+        return None
+    suggested, chat_name = preferred
+    cls_name, api_name = attr_parts
+    return (
+        f"callable-entrypoint-invalid: interface.entrypoint {entrypoint.strip()!r} pins "
+        f"single-turn {api_name!r} on Hayhooks BasePipelineWrapper subclass {cls_name!r}, "
+        f"which also defines multi-turn {chat_name!r}. Use {suggested!r} so ALK runs "
+        "setup() and dispatches to the multi-turn chat method."
+    )
+
+
+def hayhooks_preferred_entrypoint(
+    run_folder: Path,
+    entrypoint: str,
+    *,
+    root: Path,
+) -> str:
+    """Promote pinned Hayhooks ``.run_api*`` to the class/chat entrypoint when multi-turn chat exists."""
+    module_part, attr_parts, _path, tree = _resolve_callable_module(
+        run_folder, entrypoint, root=root
+    )
+    if tree is None:
+        return entrypoint
+    preferred = _hayhooks_preferred_entrypoint_from_tree(tree, module_part, attr_parts)
+    return preferred[0] if preferred is not None else entrypoint
+
+
 def verify_callable_entrypoint(
     run_folder: Path,
     entrypoint: str,
@@ -5749,23 +6212,7 @@ def verify_callable_entrypoint(
             None,
             f"callable-entrypoint-invalid: interface.entrypoint {raw!r} must use valid Python identifiers ('module:callable').",
         )
-    resolved_root = root.resolve()
-    import_roots = _callable_import_roots(run_folder, resolved_root)
-    resolved_path: Path | None = None
-    for base in import_roots:
-        for candidate in (
-            base.joinpath(*module_parts).with_suffix(".py"),
-            base.joinpath(*module_parts, "__init__.py"),
-        ):
-            try:
-                resolved = candidate.resolve()
-            except OSError:
-                continue
-            if resolved.is_relative_to(resolved_root) and resolved.is_file():
-                resolved_path = resolved
-                break
-        if resolved_path is not None:
-            break
+    resolved_path = _find_callable_module_path(run_folder, module_parts, root.resolve())
     if resolved_path is None:
         return (
             None,
@@ -10003,6 +10450,10 @@ def resolve_environment_plan(
             if is_callback
             else None
         )
+        if callback_entrypoint:
+            callback_entrypoint = hayhooks_preferred_entrypoint(
+                run_folder, callback_entrypoint, root=root
+            )
         if subfolder and callback_entrypoint:
             module = callback_entrypoint.partition(":")[0].replace(".", "/")
             module_file = run_folder / f"{module}.py"

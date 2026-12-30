@@ -1208,3 +1208,456 @@ def test_command_rejected_at_save_contract_for_callable_only_python_module(tmp_p
         require_setup_contract=True,
     )
     assert not res_script.get("is_error"), res_script["content"][0]["text"]
+
+
+def test_hayhooks_single_turn_run_api_rejected_when_multiturn_chat_exists(tmp_path):
+    """Pinning .run_api/.run_api_async on a Hayhooks wrapper with fillable chat is refused."""
+    # 1. Subfolder vision-agent shape: run_api + async run_chat_completion_async
+    cookbook = tmp_path / "cookbook"
+    sub = cookbook / "multimodal_agent" / "vision-enabled-agent"
+    sub.mkdir(parents=True)
+    (sub / "pipeline_wrapper.py").write_text(
+        "from typing import Optional\n"
+        "from hayhooks import BasePipelineWrapper\n\n"
+        "class PipelineWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n\n"
+        "    def run_api(self, query: str, image_path: Optional[str] = None) -> str:\n"
+        "        return f'api:{query}'\n\n"
+        "    async def run_api_async(self, query: str) -> str:\n"
+        "        return f'api-async:{query}'\n\n"
+        "    async def run_chat_completion_async(\n"
+        "        self, model: str, messages: list[dict], body: dict\n"
+        "    ):\n"
+        "        return '|'.join(m['content'] for m in messages)\n",
+        encoding="utf-8",
+    )
+
+    for pinned in (
+        "pipeline_wrapper:PipelineWrapper.run_api",
+        "pipeline_wrapper:PipelineWrapper.run_api_async",
+    ):
+        rejected = accept_contract(
+            payload(
+                data_store={"kind": "none"},
+                runtime={
+                    "execution": "auto",
+                    "workdir": "multimodal_agent/vision-enabled-agent",
+                    "command": [],
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "entrypoint": pinned,
+                    },
+                },
+            ),
+            tmp_path / f"out_rej_{pinned.split('.')[-1]}",
+            source_root=cookbook,
+            subfolder="multimodal_agent/vision-enabled-agent",
+            require_setup_contract=True,
+        )
+        assert rejected.get("is_error"), pinned
+        text = rejected["content"][0]["text"]
+        assert "callable-entrypoint-invalid" in text
+        assert "pipeline_wrapper:PipelineWrapper" in text
+        assert "run_chat_completion_async" in text
+
+    # Class entrypoint and explicit multi-turn chat method are both accepted.
+    for allowed_ep in (
+        "pipeline_wrapper:PipelineWrapper",
+        "pipeline_wrapper:PipelineWrapper.run_chat_completion_async",
+    ):
+        accepted = accept_contract(
+            payload(
+                data_store={"kind": "none"},
+                runtime={
+                    "execution": "auto",
+                    "workdir": "multimodal_agent/vision-enabled-agent",
+                    "command": [],
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "entrypoint": allowed_ep,
+                    },
+                },
+            ),
+            tmp_path / f"out_ok_{allowed_ep.replace(':', '_').replace('.', '_')}",
+            source_root=cookbook,
+            subfolder="multimodal_agent/vision-enabled-agent",
+            require_setup_contract=True,
+        )
+        assert not accepted.get("is_error"), accepted["content"][0]["text"]
+
+    # 2. Aliased import, module-attribute base, local intermediate base, and __call__ class
+    variants = {
+        "sync_chat_aliased_base": (
+            "from hayhooks.server.pipelines.base import BasePipelineWrapper as BPW\n"
+            "class PipelineWrapper(BPW):\n"
+            "    def run_api(self, question: str) -> str:\n"
+            "        return question\n"
+            "    def run_chat_completion(self, model: str, messages: list[dict], body: dict) -> str:\n"
+            "        return messages[-1]['content']\n",
+            "pipeline_wrapper:PipelineWrapper",
+        ),
+        "module_attr_and_transitive_base": (
+            "import hayhooks as hh\n"
+            "class BaseWrapper(hh.BasePipelineWrapper):\n"
+            "    def setup(self): pass\n"
+            "class PipelineWrapper(BaseWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, messages: list[dict], model: str = 'default') -> str:\n"
+            "        return messages[-1]['content']\n",
+            "pipeline_wrapper:PipelineWrapper",
+        ),
+        "callable_class_prefers_chat_method": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def __call__(self, x): return x\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    async def run_chat_completion_async(self, model: str, messages: list[dict], body: dict):\n"
+            "        return messages[-1]['content']\n",
+            "pipeline_wrapper:PipelineWrapper.run_chat_completion_async",
+        ),
+        "stub_sync_chat_with_real_async_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, model: str, messages: list[dict], body: dict):\n"
+            "        raise NotImplementedError('use async')\n"
+            "    async def run_chat_completion_async(self, model: str, messages: list[dict], body: dict):\n"
+            "        return messages[-1]['content']\n",
+            "pipeline_wrapper:PipelineWrapper.run_chat_completion_async",
+        ),
+        "prompt_sync_chat_with_real_async_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, prompt: str) -> str:\n"
+            "        return prompt\n"
+            "    async def run_chat_completion_async(self, model: str, messages: list[dict], body: dict):\n"
+            "        return messages[-1]['content']\n",
+            "pipeline_wrapper:PipelineWrapper.run_chat_completion_async",
+        ),
+    }
+    for name, (code, expected_suggestion) in variants.items():
+        src = tmp_path / f"src_{name}"
+        src.mkdir()
+        (src / "pipeline_wrapper.py").write_text(code, encoding="utf-8")
+        res = accept_contract(
+            payload(
+                data_store={"kind": "none"},
+                runtime={
+                    "execution": "auto",
+                    "command": [],
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "entrypoint": "pipeline_wrapper:PipelineWrapper.run_api",
+                    },
+                },
+            ),
+            tmp_path / f"out_{name}",
+            source_root=src,
+            require_setup_contract=True,
+        )
+        assert res.get("is_error"), name
+        text = res["content"][0]["text"]
+        assert "callable-entrypoint-invalid" in text, name
+        assert f"'{expected_suggestion}'" in text, f"{name}: {text}"
+
+
+def test_hayhooks_run_api_accepted_when_chat_unfillable_stub_absent_or_plain_class(
+    tmp_path,
+):
+    """Variant A/C, unfillable/stub chat, api-only wrappers, and plain classes stay unaffected."""
+    cases = {
+        "variant_a_thread_id_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, question: str) -> str:\n"
+            "        return question\n"
+            "    def run_chat_completion(self, thread_id: str) -> str:\n"
+            "        return thread_id\n"
+        ),
+        "variant_c_unfillable_api_and_thread_id": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, urls: list[str], question: str) -> str:\n"
+            "        return question\n"
+            "    def run_chat_completion(self, thread_id: str) -> str:\n"
+            "        return thread_id\n"
+        ),
+        "extra_required_pos_param": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, model, messages, body, tenant_id):\n"
+            "        return tenant_id\n"
+        ),
+        "extra_required_kwonly_param": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, model, messages, body, *, tenant_id):\n"
+            "        return tenant_id\n"
+        ),
+        "posonly_messages": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, model, messages, body, /):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "stub_not_implemented": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        '''Not supported.'''\n"
+            "        raise NotImplementedError('no chat')\n"
+        ),
+        "stub_pass": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        pass\n"
+        ),
+        "staticmethod_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    @staticmethod\n"
+            "    def run_chat_completion(model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "classmethod_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    @classmethod\n"
+            "    def run_chat_completion(cls, model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "decorated_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "def trace(fn): return fn\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    @trace\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "non_self_param_with_stub_sync_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        raise NotImplementedError('use async')\n"
+            "    async def run_chat_completion_async(this, model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "api_only": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+        ),
+        "plain_class_not_hayhooks": (
+            "class PipelineWrapper:\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "other_package_base_pipeline_wrapper": (
+            "from other_pkg import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "local_shadowed_base_pipeline_wrapper": (
+            "class BasePipelineWrapper:\n"
+            "    pass\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+    }
+    for name, code in cases.items():
+        src = tmp_path / f"ok_{name}"
+        src.mkdir()
+        (src / "pipeline_wrapper.py").write_text(code, encoding="utf-8")
+        res = accept_contract(
+            payload(
+                data_store={"kind": "none"},
+                runtime={
+                    "execution": "auto",
+                    "command": [],
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "entrypoint": "pipeline_wrapper:PipelineWrapper.run_api",
+                    },
+                },
+            ),
+            tmp_path / f"out_ok_{name}",
+            source_root=src,
+            require_setup_contract=True,
+        )
+        assert not res.get("is_error"), f"{name}: {res['content'][0]['text']}"
+
+
+def test_command_not_cli_suggests_hayhooks_class_entrypoint(tmp_path):
+    """When authoring tries kind='command' on pipeline_wrapper.py, suggest class entrypoint."""
+    src = tmp_path / "hayhooks_repo"
+    src.mkdir()
+    (src / "pipeline_wrapper.py").write_text(
+        "from hayhooks import BasePipelineWrapper\n\n"
+        "class PipelineWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n\n"
+        "    def run_api(self, query: str) -> str:\n"
+        "        return query\n\n"
+        "    async def run_chat_completion_async(self, model: str, messages: list[dict], body: dict):\n"
+        "        return messages[-1]['content']\n",
+        encoding="utf-8",
+    )
+    res = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={
+                "execution": "native",
+                "command": ["python", "pipeline_wrapper.py"],
+                "interface": {
+                    "kind": "command",
+                    "protocol": "fi.alk",
+                    "command_input": {"mode": "stdin_text"},
+                },
+            },
+        ),
+        tmp_path / "out_cmd",
+        source_root=src,
+        require_setup_contract=True,
+    )
+    assert res.get("is_error")
+    text = res["content"][0]["text"]
+    assert "command-entrypoint-not-cli" in text
+    assert "'entrypoint': 'pipeline_wrapper:PipelineWrapper'" in text
+
+    # Non-Hayhooks plain class keeps recommending Class.method.
+    plain = tmp_path / "plain_repo"
+    plain.mkdir()
+    (plain / "agent.py").write_text(
+        "class PlainAgent:\n"
+        "    def run_api(self, query: str) -> str:\n"
+        "        return query\n",
+        encoding="utf-8",
+    )
+    res_plain = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime={
+                "execution": "native",
+                "command": ["python", "agent.py"],
+                "interface": {
+                    "kind": "command",
+                    "protocol": "fi.alk",
+                    "command_input": {"mode": "stdin_text"},
+                },
+            },
+        ),
+        tmp_path / "out_plain",
+        source_root=plain,
+        require_setup_contract=True,
+    )
+    assert res_plain.get("is_error")
+    assert "'entrypoint': 'agent:PlainAgent.run_api'" in res_plain["content"][0]["text"]
+
+    # Earlier stub/non-fillable chat shadowing real run_chat_completion_async or run_api emits concrete Class.method.
+    shadowed_cases = {
+        "stub_chat_before_async_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        raise NotImplementedError('use async')\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    async def run_chat_completion_async(self, model, messages, body):\n"
+            "        return messages[-1]['content']\n",
+            "pipeline_wrapper:PipelineWrapper.run_chat_completion_async",
+        ),
+        "prompt_chat_before_async_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_chat_completion(self, prompt: str) -> str:\n"
+            "        return prompt\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n"
+            "    async def run_chat_completion_async(self, model, messages, body):\n"
+            "        return messages[-1]['content']\n",
+            "pipeline_wrapper:PipelineWrapper.run_chat_completion_async",
+        ),
+        "stub_chat_before_api": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        raise NotImplementedError('no chat')\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n",
+            "pipeline_wrapper:PipelineWrapper.run_api",
+        ),
+        "staticmethod_chat_before_api": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    @staticmethod\n"
+            "    def run_chat_completion(model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+            "    def run_api(self, query: str) -> str:\n"
+            "        return query\n",
+            "pipeline_wrapper:PipelineWrapper.run_api",
+        ),
+    }
+    for name, (code, expected_ep) in shadowed_cases.items():
+        sdir = tmp_path / f"shadow_{name}"
+        sdir.mkdir()
+        (sdir / "pipeline_wrapper.py").write_text(code, encoding="utf-8")
+        res_s = accept_contract(
+            payload(
+                data_store={"kind": "none"},
+                runtime={
+                    "execution": "native",
+                    "command": ["python", "pipeline_wrapper.py"],
+                    "interface": {
+                        "kind": "command",
+                        "protocol": "fi.alk",
+                        "command_input": {"mode": "stdin_text"},
+                    },
+                },
+            ),
+            tmp_path / f"out_shadow_{name}",
+            source_root=sdir,
+            require_setup_contract=True,
+        )
+        assert res_s.get("is_error"), name
+        assert f"'entrypoint': '{expected_ep}'" in res_s["content"][0]["text"], (
+            f"{name}: {res_s['content'][0]['text']}"
+        )
+

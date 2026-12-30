@@ -206,7 +206,10 @@ _CHAT_CALLABLE_RANK = {
     name: idx
     for idx, name in enumerate(
         (
+            "hayhooks_wrapper",
             "agent_callback",
+            "run_chat_completion",
+            "run_chat_completion_async",
             "run_agent",
             "chat",
             "respond",
@@ -2833,7 +2836,10 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
         return None
 
     # Condition 4 (computed ahead of Condition 3 so module-level invocation of a public callable is detected)
-    raw_candidates: list[tuple[str, str]] = []
+    from .bundle_author_v2 import hayhooks_class_candidates_from_tree
+
+    hayhooks_handled, hayhooks_candidates = hayhooks_class_candidates_from_tree(tree)
+    raw_candidates: list[tuple[str, str]] = list(hayhooks_candidates)
     public_fn_names: set[str] = set()
     for stmt in tree.body:
         if (
@@ -2844,7 +2850,11 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
         ):
             raw_candidates.append((stmt.name, stmt.name))
             public_fn_names.add(stmt.name)
-        elif isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_"):
+        elif (
+            isinstance(stmt, ast.ClassDef)
+            and not stmt.name.startswith("_")
+            and stmt.name not in hayhooks_handled
+        ):
             for item in stmt.body:
                 if (
                     isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))

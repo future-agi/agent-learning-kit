@@ -405,13 +405,17 @@ Find, in roughly this order:
    the save asks once for an answer.
 
    **Python callable agents (`kind: "callable"`).** Whenever a Python repository exports an
-   importable chat function or method (for example `def run_agent(message: str) -> str`,
-   `def chat(...)`, or `Class.respond`) and has no HTTP server, Compose topology, or
-   noninteractive CLI entrypoint, declare `execution: "auto"`, `command: []`, and
+   importable chat function, class, or method (for example `def run_agent(message: str) -> str`,
+   `def chat(...)`, `module:Class`, or `Class.respond`) and has no HTTP server, Compose topology,
+   or noninteractive CLI entrypoint, declare `execution: "auto"`, `command: []`, and
    `interface: {"kind": "callable", "protocol": "fi.alk", "entrypoint": "module:callable"}`
    (omit `entrypoint` only when the repository defines a unique module-level agent callback or
-   a single-graph `langgraph.json` without `langgraph-cli`). Never declare `kind: "command"` on a
-   Python library module that has no `if __name__ == "__main__":` block or CLI/stdin handling.
+   a single-graph `langgraph.json` without `langgraph-cli`). For Hayhooks `BasePipelineWrapper`
+   subclasses, target the class entrypoint (`module:Class`, e.g. `pipeline_wrapper:PipelineWrapper`)
+   rather than pinning `.run_api` or `.run_api_async`, so the callback adapter runs `setup()` and
+   selects multi-turn `run_chat_completion` / `run_chat_completion_async` when fillable (falling
+   back to `run_api` / `run_api_async` otherwise). Never declare `kind: "command"` on a Python
+   library module that has no `if __name__ == "__main__":` block or CLI/stdin handling.
 
    **Gradio 5 and `smolagents.GradioUI` apps.** When a Gradio 5 or `smolagents.GradioUI` app
    wraps an in-process Python agent, prefer `interface.kind: "callable"` (`execution: "auto"`,
