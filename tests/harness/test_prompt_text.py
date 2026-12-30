@@ -1735,7 +1735,7 @@ def test_copy_prompt_keeps_plain_literal_worker_prompt_as_written_with_dev_hash(
 
 
 def test_copy_prompt_keeps_main_plus_constant_as_written_with_dev_hash(tmp_path) -> None:
-    """Main prompts written as text + CONST or A + B stay as written with no as_text and
+    """Main prompts written as text + CONST, CONST + text or A + B stay as written with no as_text and
     exact dev setup_hash (both single-agent and multi-worker), while worker prompt_from
     with + CONST still resolves."""
     (tmp_path / "app.py").write_text(
@@ -1743,7 +1743,8 @@ def test_copy_prompt_keeps_main_plus_constant_as_written_with_dev_hash(tmp_path)
         'SYSTEM_PROMPT = "You are a support bot. " + RULES\n'
         'A = "One. "\n'
         'B = "Two."\n'
-        'BOTH = A + B\n',
+        'BOTH = A + B\n'
+        'CONST_FIRST = RULES + " Be brief."\n',
         encoding="utf-8",
         newline="",
     )
@@ -1764,6 +1765,14 @@ def test_copy_prompt_keeps_main_plus_constant_as_written_with_dev_hash(tmp_path)
             ),
             "BOTH = A + B",
             "sh1:664f16711f985ad035d9f0a730b6834dd539e248615a2e8e60efce813b94e89e",
+        ),
+        (
+            AgentContract(
+                agent="support",
+                system_prompt_from=[PromptSource(path="app.py", start_line=6, end_line=6)],
+            ),
+            'CONST_FIRST = RULES + " Be brief."',
+            "sh1:fe0b3fd049478743a2be9dd4f93af1234e50ad5871bc1d89c0668b563064695e",
         ),
         (
             AgentContract(
