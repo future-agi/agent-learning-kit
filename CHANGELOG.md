@@ -6,6 +6,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 - Chat endpoint runs (`fi.alk.harness.http_chat_call_runner`): a failed HTTP or SSE call reports the endpoint's
   status and answer, with its saved key redacted, instead of `<diagnostic omitted: credential context unavailable>`.
+- Retell chat runs (`fi.alk.harness.retell_chat_call_runner`): a finished chat reports the cost Retell billed for it.
+- LiveKit voice runs (`fi.simulate.simulation.engines.livekit`): the caller's background sound stops before the room is
+  deleted, so a passing call no longer waits five seconds and logs a cleanup error.
 - Callback adapter regression fixes and round follow-ups (`fi.alk.harness.callback_http_adapter`,
   `fi.alk.harness.call_runner`, `fi.alk.harness.subprocess_http_adapter`, `fi.alk.harness.world.tools`,
   `fi.alk.harness.build`, `fi.alk.harness.node_hook_programs`, `fi.alk.harness.process_runtime`,

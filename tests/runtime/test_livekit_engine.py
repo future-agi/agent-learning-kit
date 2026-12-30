@@ -1414,6 +1414,9 @@ def test_managed_case_dispatches_waits_and_cleans_up(monkeypatch) -> None:
         def end_of_call(self):
             pass
 
+        async def _stop_background_audio(self):
+            calls.append(("stop_background_audio",))
+
         async def start_session(self, _room, **_kwargs):
             return FakeSession()
 
@@ -1458,7 +1461,8 @@ def test_managed_case_dispatches_waits_and_cleans_up(monkeypatch) -> None:
     # Metadata forwarding is covered by test_dispatch_metadata_* below; only a
     # target that opts in via AgentDefinition.dispatch_metadata gets a payload.
     assert dispatch[3] == ""
-    assert ("delete_room", room_name) in calls
+    # An unpublish on a deleted room is never answered, so the caller's sound stops first.
+    assert calls.index(("stop_background_audio",)) < calls.index(("delete_room", room_name))
     assert ("open",) in calls
 
 

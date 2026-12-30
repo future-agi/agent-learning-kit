@@ -3417,6 +3417,16 @@ class LiveKitEngine(BaseEngine):
             await call_actors.close()
             if customer_agent is not None:
                 customer_agent.end_of_call()
+                # LiveKit never answers an unpublish on a deleted room, so this comes before the delete.
+                try:
+                    await asyncio.wait_for(
+                        customer_agent._stop_background_audio(),
+                        timeout=_cleanup_budget(_BACKGROUND_AUDIO_CLEANUP_TIMEOUT_SECONDS),
+                    )
+                except Exception as exc:  # noqa: BLE001 - independent cleanup must continue
+                    _record_cleanup_error(
+                        cleanup_errors, exc, "background_audio_close", run_id, test_case_id
+                    )
             # Stop the media source before flushing its final transcription.
             if api_client is not None and managed_room_owned:
                 try:
@@ -3479,16 +3489,6 @@ class LiveKitEngine(BaseEngine):
                 except Exception as exc:  # noqa: BLE001 - independent cleanup must continue
                     _record_cleanup_error(
                         cleanup_errors, exc, "transcription_cancel", run_id, test_case_id
-                    )
-            if customer_agent is not None:
-                try:
-                    await asyncio.wait_for(
-                        customer_agent._stop_background_audio(),
-                        timeout=_cleanup_budget(_BACKGROUND_AUDIO_CLEANUP_TIMEOUT_SECONDS),
-                    )
-                except Exception as exc:  # noqa: BLE001 - independent cleanup must continue
-                    _record_cleanup_error(
-                        cleanup_errors, exc, "background_audio_close", run_id, test_case_id
                     )
             if models is not None:
                 try:

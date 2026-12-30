@@ -254,6 +254,59 @@ def test_retell_chat_wrapper_close_is_idempotent_after_provider_ended_chat(
     assert wrapper._chat_id is None
 
 
+def _closed_chat(monkeypatch, *chats):
+    """A closed Retell chat whose successive reads answer `chats`; an exception among them is raised."""
+    wrapper = RetellChatWrapper(api_key="secret", agent_id="agent-1")
+    wrapper._chat_id = "chat-1"
+    reads = iter(chats)
+    requests = []
+
+    def request(method, path, payload=None):
+        del payload
+        requests.append((method, path))
+        if method == "PATCH":
+            return {}
+        chat = next(reads)
+        if isinstance(chat, Exception):
+            raise chat
+        return chat
+
+    monkeypatch.setattr(wrapper, "_request", request)
+    monkeypatch.setattr(retell, "_COST_RETRY_SECONDS", 0)
+
+    async def metrics():
+        await wrapper.aclose()
+        return await retell._reported_metrics(wrapper)
+
+    return asyncio.run(metrics()), requests
+
+
+def test_a_closed_retell_chat_reports_what_retell_billed_in_cents(monkeypatch) -> None:
+    metrics, requests = _closed_chat(
+        monkeypatch, {"chat_status": "ended"}, {"chat_cost": {"combined_cost": 3.6}}
+    )
+
+    assert metrics == {"provider": "retell", "cost_cents": 4}
+    assert requests == [
+        ("PATCH", "/end-chat/chat-1"),
+        ("GET", "/get-chat/chat-1"),
+        ("GET", "/get-chat/chat-1"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "chats",
+    [
+        ({}, {"chat_cost": None}, {"chat_cost": {"combined_cost": None}}),
+        (retell.RetellChatError("retell_chat_api_error: GET returned HTTP 500"),),
+    ],
+)
+def test_a_retell_chat_without_a_readable_cost_reports_none(monkeypatch, chats) -> None:
+    metrics, _requests = _closed_chat(monkeypatch, *chats)
+
+    assert metrics is None
+
+
 def test_retell_chat_uses_authored_scenario_document_for_selected_trial(
     tmp_path, monkeypatch
 ) -> None:
@@ -643,6 +696,22 @@ def _stoppable_runner(tmp_path, monkeypatch, *, drive, close=None):
     adapter = _Adapter()
     runner = retell.RetellChatCallRunner(adapter, replace(_context(tmp_path), stop_requested=lambda: stopped["value"]))
     return adapter, runner, stopped
+
+
+def test_a_finished_retell_chat_carries_its_cost(tmp_path, monkeypatch) -> None:
+    async def drive(*_args, **_kwargs):
+        return _a_full_exchange()
+
+    async def metrics(_self):
+        return {"provider": "retell", "cost_cents": 4}
+
+    monkeypatch.setattr(_ClosingWrapper, "target_metrics", metrics, raising=False)
+    _adapter, runner, _stopped = _stoppable_runner(tmp_path, monkeypatch, drive=drive)
+    outcome = asyncio.run(
+        runner.run(SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), _stop_runtime())
+    )
+
+    assert outcome.target_metrics == {"provider": "retell", "cost_cents": 4}
 
 
 def _cancelled_once(runner, stopped, reached: asyncio.Event, *, stop: bool):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import urllib.error
 import urllib.request
@@ -58,6 +59,10 @@ from .scenario_clock import dated_document
 from .usage import simulator_funding
 
 logger = logging.getLogger(__name__)
+
+_COST_ATTEMPTS = 3
+_COST_RETRY_SECONDS = 1.0
+_COST_TIMEOUT_SECONDS = 5.0
 
 
 class RetellChatError(RuntimeError):
@@ -169,6 +174,7 @@ class RetellChatWrapper(AgentWrapper):
         self._metadata = dict(metadata or {})
         self._base = api_base_url.rstrip("/")
         self._chat_id: str | None = None
+        self._closed_chat_id: str | None = None
 
     def _request(
         self, method: str, path: str, payload: Mapping[str, Any] | None = None
@@ -304,6 +310,7 @@ class RetellChatWrapper(AgentWrapper):
         if self._chat_id is None:
             return
         chat_id, self._chat_id = self._chat_id, None
+        self._closed_chat_id = chat_id
         try:
             await asyncio.to_thread(self._request, "PATCH", f"/end-chat/{chat_id}")
         except (RetellChatError, RetellChatEnded):
@@ -312,6 +319,33 @@ class RetellChatWrapper(AgentWrapper):
             # "Chat already ended". Cleanup must never replace a valid call
             # outcome with that harmless terminal response.
             return
+
+    async def target_metrics(self) -> dict[str, Any] | None:
+        """What Retell billed for the closed chat, in cents, or None when it reports nothing in time."""
+        if self._closed_chat_id is None:
+            return None
+        for attempt in range(_COST_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(_COST_RETRY_SECONDS)
+            chat = await asyncio.to_thread(
+                self._request, "GET", f"/get-chat/{self._closed_chat_id}"
+            )
+            cost = chat.get("chat_cost")
+            cents = cost.get("combined_cost") if isinstance(cost, Mapping) else None
+            if isinstance(cents, (int, float)) and math.isfinite(cents) and cents >= 0:
+                return {"provider": "retell", "cost_cents": round(cents)}
+        return None
+
+
+async def _reported_metrics(wrapper: Any) -> dict[str, Any] | None:
+    """The chat's cost, read within a bound: a cost that can't be read never fails the trial."""
+    if not hasattr(wrapper, "target_metrics"):
+        return None
+    try:
+        return await asyncio.wait_for(wrapper.target_metrics(), _COST_TIMEOUT_SECONDS)
+    except (RetellChatError, RetellChatEnded, asyncio.TimeoutError) as exc:
+        logger.warning("retell_chat_cost_unavailable: %s", type(exc).__name__)
+        return None
 
 
 class RetellChatCallRunner:
@@ -515,6 +549,11 @@ class RetellChatCallRunner:
             duration_ms=_duration_ms(started, ended),
             transcript_artifact=transcript_id,
             messages=tuple(transcript.canonical_messages()),
+            target_metrics=(
+                None
+                if self._context.stop_requested()
+                else await _reported_metrics(wrapper)
+            ),
         )
         if isinstance(failure, CallCancelled):
             failure.partial = replace(outcome, stop_reason="user_canceled")
