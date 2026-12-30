@@ -2481,3 +2481,49 @@ def test_shared_qualified_bindings_are_dropped_and_same_tool_duplicates_kept(
     records = [json.loads(line) for line in trace.read_text().splitlines()]
     assert [record["name"] for record in records] == ["slack_post_message"]
     assert records[0]["arguments"] == {"channel": "#ops", "text": "ok"}
+
+
+def test_distinct_dotted_callables_keep_traces_while_shared_dotted_callable_drops(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "mymod.py").write_text(
+        "class Alpha:\n"
+        "    def run(self, query):\n"
+        "        return f'alpha:{query}'\n"
+        "class Beta:\n"
+        "    def run(self, query):\n"
+        "        return f'beta:{query}'\n"
+        "class Shared:\n"
+        "    def run(self, query):\n"
+        "        return f'shared:{query}'\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {"name": "tool_a", "module": "mymod", "callable": "Alpha.run"},
+            {"name": "tool_b", "module": "mymod", "callable": "Beta.run"},
+            {"name": "shared_1", "module": "mymod", "callable": "Shared.run"},
+            {"name": "shared_2", "module": "mymod", "callable": "Shared.run"},
+        ],
+    )
+
+    subprocess.run(
+        [
+            _TRACED_PYTHON,
+            "-c",
+            "from mymod import Alpha, Beta, Shared\n"
+            "Alpha().run('one')\n"
+            "Beta().run('two')\n"
+            "Shared().run('three')\n",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [(record["name"], record["arguments"]) for record in records] == [
+        ("tool_a", {"query": "one"}),
+        ("tool_b", {"query": "two"}),
+    ]

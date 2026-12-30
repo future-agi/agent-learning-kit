@@ -643,3 +643,33 @@ def test_sealed_call_ok_check_fails_on_db_error_and_passes_on_clean_control(
     fallback = Call(name="run_sql", arguments={}, ok=True, error="", db_error=True)
     assert fallback.ok is False and fallback.error == "database error"
 
+
+def test_transcript_actions_renders_db_error_as_error_and_real_crash_as_crashed() -> None:
+    db_err_call = Call(
+        name="run_sql",
+        arguments={"sql": "SELECT 1"},
+        result={"ok": False, "error": 'role "analyst_ro" does not exist'},
+        ok=True,
+        db_error=True,
+    )
+    crash_call = Call(
+        name="run_sql",
+        arguments={"sql": "SELECT 1"},
+        result=None,
+        ok=False,
+        error="connection reset by peer",
+    )
+    ok_call = Call(
+        name="run_sql",
+        arguments={"sql": "SELECT 1"},
+        result={"ok": True, "rows": [[1]]},
+        ok=True,
+    )
+    lines = Transcript(calls=[db_err_call, crash_call, ok_call]).actions().splitlines()
+    assert lines[0] == (
+        "run_sql({'sql': 'SELECT 1'}) -> error: role \"analyst_ro\" does not exist"
+    )
+    assert "-> crashed:" not in lines[0]
+    assert lines[1] == "run_sql({'sql': 'SELECT 1'}) -> crashed: connection reset by peer"
+    assert lines[2].startswith("run_sql({'sql': 'SELECT 1'}) -> ok: ")
+

@@ -129,7 +129,13 @@ class Transcript:
         lines = []
         for call in self.calls:
             outcome = (
-                "refused" if call.refused else ("crashed" if not call.ok else "ok")
+                "refused"
+                if call.refused
+                else (
+                    "error"
+                    if getattr(call, "db_error", False)
+                    else ("crashed" if not call.ok else "ok")
+                )
             )
             actor = "/".join(
                 part
