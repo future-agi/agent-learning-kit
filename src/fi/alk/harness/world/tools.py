@@ -1793,6 +1793,32 @@ def _requires_simulated_site(contract: AgentContract) -> bool:
     )
 
 
+def _write_overlay_problem(
+    contract: AgentContract, destination: Path, known_tools: set[str]
+) -> str | None:
+    """Why a hybrid website cannot be saved yet: capture saw writes and no route takes one."""
+    from ..releases import REPLAY
+    from ..url_gym.route_aliases import missing_write_route_error, parse_route_aliases
+
+    url_gym = contract.base_environment.get("url_gym")
+    if not isinstance(url_gym, dict) or url_gym.get("track") != "hybrid":
+        return None
+    captured_writes = url_gym.get("mutation_endpoints")
+    if not isinstance(captured_writes, list) or not captured_writes:
+        return None
+    try:
+        manifest = json.loads(
+            (destination / REPLAY / "manifest.json").read_text(encoding="utf-8")
+        )
+        overlay = parse_route_aliases(
+            manifest.get("write_overlay") if isinstance(manifest, dict) else None,
+            known_tools=known_tools,
+        )
+    except (OSError, ValueError) as exc:
+        return f"replay/manifest.json has no usable write_overlay: {exc}"
+    return missing_write_route_error([str(one) for one in captured_writes], overlay.routes)
+
+
 def _stood_in_servers(contract: AgentContract, source_root: str) -> dict[str, str]:
     """Each tool the world's own handlers serve through the stdio stand-in (`with_stdio_mcp`), with its server: the
     tools of a server the sandbox can't start that the agent's own code does not serve. They are not runtime-owned,
@@ -5738,6 +5764,13 @@ def world_tools(
                 )
         if _requires_simulated_site(contract) and not site_saved:
             return _err("site_required: call scaffold_site/save_site first")
+        if overlay_problem := _write_overlay_problem(
+            contract, destination, set(world.handlers) | set(site_handler_specs)
+        ):
+            return _err(
+                f"Not saved. {overlay_problem}. Without a write route nothing the agent does "
+                "on the site changes this world. Then call save_site and save_world again."
+            )
         # The caller is an actor like any other, listed from the first build so the editor always shows it.
         from ..actors import ensure_caller
 

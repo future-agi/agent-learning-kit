@@ -37,7 +37,12 @@ from . import scrub
 from .blueprint import SiteBlueprint, UrlGymTrack
 from .classify import _collect_mutation_endpoints
 from .replay_matcher import STATIC_ASSET_EXTENSIONS
-from .route_aliases import RouteAliasError, parse_route_aliases
+from .route_aliases import (
+    RouteAlias,
+    RouteAliasError,
+    missing_write_route_error,
+    parse_route_aliases,
+)
 
 MAX_API_MISS_RATE = 0.02
 MIN_AX_LANDMARK_RECALL = 0.7
@@ -1131,19 +1136,18 @@ def _captured_write_endpoints(ctx: CloneIntegrityContext) -> list[str] | None:
     return sorted(endpoints) if recorded else None
 
 
-def _missing_write_overlay_error(ctx: CloneIntegrityContext) -> str | None:
-    """Why a hybrid bundle without a write route is unfinished; ``None`` when the site has no writes."""
+def _missing_write_overlay_error(
+    ctx: CloneIntegrityContext, overlay: Sequence[RouteAlias]
+) -> str | None:
+    """``missing_write_route_error`` for a bundle, which may hold no record of the captured writes."""
     endpoints = _captured_write_endpoints(ctx)
-    if endpoints is None:
-        return (
-            "hybrid bundle has no write_overlay write route and no record of the captured "
-            "write endpoints"
-        )
-    if not endpoints:
+    if endpoints is not None:
+        return missing_write_route_error(endpoints, overlay)
+    if any(alias.method != "GET" for alias in overlay):
         return None
     return (
-        "hybrid bundle has no write_overlay route for its captured write endpoints "
-        f"({', '.join(endpoints[:8])}); bind each to a handler with save_route_aliases"
+        "hybrid bundle has no write_overlay write route and no record of the captured "
+        "write endpoints"
     )
 
 
@@ -1160,7 +1164,7 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
     total_aliases = 0
     checked_sources: list[str] = []
     has_write_overlay_routes = False
-    has_write_route = False
+    overlay_aliases: list[RouteAlias] = []
 
     # 1. Check site_routes.json if present
     for routes_path in _site_routes_candidates(ctx.bundle_root):
@@ -1204,7 +1208,7 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
         try:
             table = parse_route_aliases(write_overlay, known_tools=known_tools)
             total_aliases += len(table.routes)
-            has_write_route |= any(alias.method != "GET" for alias in table.routes)
+            overlay_aliases.extend(table.routes)
         except RouteAliasError as exc:
             alias_errors.append(f"write_overlay: {exc}")
 
@@ -1219,8 +1223,7 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
     if (
         ctx.track == UrlGymTrack.HYBRID.value
         and not alias_errors
-        and not has_write_route
-        and (missing_overlay := _missing_write_overlay_error(ctx))
+        and (missing_overlay := _missing_write_overlay_error(ctx, overlay_aliases))
     ):
         alias_errors.append(missing_overlay)
 
@@ -1620,7 +1623,8 @@ def check_clone_integrity(
             "track": resolved.track,
             "sub_checks": sub_checks,
             "failed_sub_checks": failed_sub_checks,
-            # Repair feedback quotes `failures`, so the builder reads what to change.
+            # Certification quotes `failures` in the reason it stores with the build. A failure
+            # here does not reopen the builder: save_world refuses a missing write route.
             "failures": list(
                 sub_checks["route_aliases_and_overlay"].get("alias_errors", ())
             ),

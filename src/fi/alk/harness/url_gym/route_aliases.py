@@ -581,6 +581,22 @@ def parse_route_aliases(
     )
 
 
+def missing_write_route_error(
+    captured_writes: Sequence[str], overlay: Sequence[RouteAlias]
+) -> str | None:
+    """Why a hybrid site's write overlay is unfinished; ``None`` when it is not.
+
+    One write route is enough: some sites send reads as ``POST``, so not every captured
+    endpoint needs a handler.
+    """
+    if not captured_writes or any(alias.method != "GET" for alias in overlay):
+        return None
+    return (
+        "replay/manifest.json write_overlay has no route for the captured write endpoints "
+        f"({', '.join(captured_writes[:8])}); bind each to a handler with save_route_aliases"
+    )
+
+
 def _split_request_path(path: str) -> tuple[str, ...] | None:
     if not isinstance(path, str) or not path.startswith("/"):
         return None

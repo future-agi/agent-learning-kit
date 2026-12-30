@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -36,6 +37,7 @@ from fi.alk.harness.url_gym.clone_integrity import (
 )
 from fi.alk.harness.url_gym.replay_archive import ReplayArchive
 from fi.alk.harness.world.snapshot import read_manifest, restore
+from fi.alk.harness.world.snapshot import saved as world_saved
 from fi.alk.harness.world.tools import WORLD_SERVER
 
 
@@ -310,20 +312,28 @@ async def _capture_site_with_one_write(_website, destination: Path, _job, **_kwa
     return _materialized_blueprint(capture_dir, mutations=(write,)), capture_dir
 
 
-async def _build_with_a_script(stage: Stage, workspace: Path) -> None:
-    """The tool calls the opened stage asks its model for, in order."""
-    assert "URL-to-Gym Hybrid Overlay World" in stage.spec.system_prompt
-    assert "Existing external provider runtime" not in stage.spec.system_prompt
-    tools = {tool.name: tool.handler for tool in stage.spec.servers[WORLD_SERVER].tools}
+_CART_ITEMS_READ = {"method": "GET", "path_template": "/api/cart/items", "tool": "add_to_cart"}
+_CART_WRITE = {
+    "method": "POST",
+    "path_template": "/api/cart",
+    "tool": "add_to_cart",
+    "args": {"sku": {"kind": "json", "ref": "sku"}},
+    "status_ok": 201,
+}
 
-    async def use(tool: str, /, **arguments: Any) -> None:
-        reply = await tools[tool](arguments)
-        assert not reply.get("is_error"), reply
 
-    await use("save_site")
-    unfinished = _clone_integrity(workspace)
-    assert unfinished.evidence["failed_sub_checks"] == ["route_aliases_and_overlay"]
+async def _call(stage: Stage, tool: str, /, **arguments: Any) -> dict[str, Any]:
+    tools = {one.name: one.handler for one in stage.spec.servers[WORLD_SERVER].tools}
+    return await tools[tool](arguments)
 
+
+async def _use(stage: Stage, tool: str, /, **arguments: Any) -> None:
+    reply = await _call(stage, tool, **arguments)
+    assert not reply.get("is_error"), reply
+
+
+async def _build_all_but_the_write_route(stage: Stage) -> None:
+    use = partial(_use, stage)
     await use(
         "create_schema",
         sql="CREATE TABLE cart_items (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)",
@@ -338,22 +348,6 @@ async def _build_with_a_script(stage: Stage, workspace: Path) -> None:
             "    return {'sku': args['sku']}\n"
         ),
     )
-    await use(
-        "save_route_aliases",
-        routes=[
-            {
-                "method": "POST",
-                "path_template": "/api/cart",
-                "tool": "add_to_cart",
-                "args": {"sku": {"kind": "json", "ref": "sku"}},
-                "status_ok": 201,
-            }
-        ],
-    )
-    await use("save_site")
-    finished = _clone_integrity(workspace)
-    assert finished.passed, finished.to_dict()
-
     await use(
         "write_simulator_prompt",
         prompt="You are {{ persona }}. Your task: {{ instruction }}. " + "Stay in character. " * 20,
@@ -375,7 +369,41 @@ async def _build_with_a_script(stage: Stage, workspace: Path) -> None:
             "    return None if world.state().get('cart_items') else 'the cart is empty'\n"
         ),
     )
-    await use("save_world")
+    await use("save_site")
+
+
+async def _expect_save_world_asks_for_the_write_route(stage: Stage, workspace: Path) -> None:
+    refused = await _call(stage, "save_world")
+    assert refused.get("is_error"), refused
+    message = refused["content"][0]["text"]
+    assert "POST /api/cart" in message
+    assert "save_route_aliases" in message
+    assert not world_saved(workspace)
+    unfinished = _clone_integrity(workspace)
+    assert unfinished.evidence["failed_sub_checks"] == ["route_aliases_and_overlay"]
+
+
+async def _build_with_a_script(stage: Stage, workspace: Path) -> None:
+    """The tool calls the opened stage asks its model for, in order."""
+    assert "URL-to-Gym Hybrid Overlay World" in stage.spec.system_prompt
+    assert "Existing external provider runtime" not in stage.spec.system_prompt
+    await _build_all_but_the_write_route(stage)
+    await _expect_save_world_asks_for_the_write_route(stage, workspace)
+
+    await _use(stage, "save_route_aliases", routes=[_CART_ITEMS_READ])
+    await _use(stage, "save_site")
+    await _expect_save_world_asks_for_the_write_route(stage, workspace)
+
+    await _use(stage, "save_route_aliases", routes=[_CART_WRITE])
+    await _use(stage, "save_site")
+    finished = _clone_integrity(workspace)
+    assert finished.passed, finished.to_dict()
+    await _use(stage, "save_world")
+
+
+async def _stop_without_a_write_route(stage: Stage, workspace: Path) -> None:
+    await _build_all_but_the_write_route(stage)
+    await _expect_save_world_asks_for_the_write_route(stage, workspace)
 
 
 def _build_in_conversation(runtime: HostedChatRuntime) -> None:
@@ -384,9 +412,11 @@ def _build_in_conversation(runtime: HostedChatRuntime) -> None:
     asyncio.run(_build_with_a_script(stage, runtime.workspace))
 
 
-def _build_unattended(runtime: HostedChatRuntime) -> None:
+def _run_unattended(
+    runtime: HostedChatRuntime, script: Callable[[Stage, Path], Awaitable[None]]
+) -> int:
     async def converse(stage, _opening, **_kwargs):
-        await _build_with_a_script(stage, runtime.workspace)
+        await script(stage, runtime.workspace)
 
     args = SimpleNamespace(
         path=None,
@@ -404,20 +434,53 @@ def _build_unattended(runtime: HostedChatRuntime) -> None:
         patch.object(cli, "_scenarios", new=AsyncMock(return_value=0)),
         patch.object(cli, "load_written", return_value=[object()]),
     ):
-        assert asyncio.run(cli._auto(args)) == 0
+        return asyncio.run(cli._auto(args))
 
 
-@pytest.mark.parametrize("build", [_build_in_conversation, _build_unattended])
-def test_site_with_one_write_is_built_by_adding_a_write_overlay(
-    tmp_path: Path, build: Callable[[HostedChatRuntime], None]
-) -> None:
-    """Every step from capture to serving is real except the remote browser and the model."""
+def _build_unattended(runtime: HostedChatRuntime) -> None:
+    assert _run_unattended(runtime, _build_with_a_script) == 0
+
+
+@pytest.fixture
+def one_write_runtime(tmp_path: Path) -> Iterator[HostedChatRuntime]:
+    """A website job whose capture finds one ``POST``; only the remote browser is replaced."""
     runtime = _make_runtime(tmp_path, _website_job("https://docs.example.com/start"))
     runtime._hosted_prompt = lambda: ""
     with patch.object(
         url_gym_pipeline, "capture_website", side_effect=_capture_site_with_one_write
     ):
-        build(runtime)
+        yield runtime
+
+
+def test_unattended_build_fails_when_the_builder_adds_no_write_route(
+    one_write_runtime: HostedChatRuntime,
+) -> None:
+    assert _run_unattended(one_write_runtime, _stop_without_a_write_route) == 1
+    assert not world_saved(one_write_runtime.workspace)
+
+
+def test_hybrid_site_without_writes_is_saved_without_a_write_route(
+    one_write_runtime: HostedChatRuntime,
+) -> None:
+    contract = asyncio.run(one_write_runtime._run_website_capture())["contract"]
+    contract.base_environment["url_gym"]["mutation_endpoints"] = []
+    stage = one_write_runtime._open_for_building(contract)
+
+    async def build() -> None:
+        await _build_all_but_the_write_route(stage)
+        await _use(stage, "save_world")
+
+    asyncio.run(build())
+    assert world_saved(one_write_runtime.workspace)
+
+
+@pytest.mark.parametrize("build", [_build_in_conversation, _build_unattended])
+def test_site_with_one_write_is_built_by_adding_a_write_overlay(
+    one_write_runtime: HostedChatRuntime, build: Callable[[HostedChatRuntime], None]
+) -> None:
+    """Every step from capture to serving is real except the remote browser and the model."""
+    runtime = one_write_runtime
+    build(runtime)
 
     # Scenario authoring drops every reference solution of an external runtime.
     assert read_manifest(runtime.workspace)["external_runtime"] is False
