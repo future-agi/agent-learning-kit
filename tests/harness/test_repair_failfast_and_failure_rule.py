@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import itertools
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 
@@ -471,6 +473,229 @@ def test_validate_and_repair_still_repairs_callable_entrypoint_typo(
     )
     assert attempts == 2
     assert repairs == 1
+
+
+_FILLABLE_FUNCTION = "def answer(question: str) -> str:\n    return question\n"
+_FILLABLE_CLASS = (
+    "class Assistant:\n    def reply(self, text: str) -> str:\n        return text\n"
+)
+_NOTHING_FILLABLE = (
+    "import logging\n\nLOG = logging.getLogger(__name__)\nLIMIT = 3\n\n\n"
+    "def add(left, right):\n    return left + right\n"
+)
+
+
+def _alternative_ingress(source: Path, files: dict[str, str], entrypoint: str) -> bool:
+    from fi.alk.harness.runtime_repair import (
+        has_alternative_ingress_for_unfillable_callable,
+    )
+
+    for name, text in {"pipeline_wrapper.py": VARIANT_C_SOURCE, **files}.items():
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return has_alternative_ingress_for_unfillable_callable(
+        source, _callable_contract(entrypoint), failed_methods=frozenset({"run_api"})
+    )
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        "pipeline_wrapper:PipelineWrapper",
+        "pipeline_wrapper:PipelineWrapper.run_api",
+    ],
+)
+@pytest.mark.parametrize(
+    ("files", "goes_to_repair"),
+    [
+        pytest.param({"helpers.py": _NOTHING_FILLABLE}, False, id="nothing-fillable"),
+        pytest.param({"bot.py": _FILLABLE_FUNCTION}, True, id="function-other-file"),
+        pytest.param(
+            {"app/core/bot.py": _FILLABLE_FUNCTION}, True, id="function-subpackage"
+        ),
+        pytest.param({"assistant.py": _FILLABLE_CLASS}, True, id="method-other-file"),
+        pytest.param({"tests/bot.py": _FILLABLE_FUNCTION}, False, id="only-in-tests"),
+        pytest.param({"venv/lib/bot.py": _FILLABLE_FUNCTION}, False, id="only-in-venv"),
+        pytest.param({"bot.py": "def answer(question:\n"}, True, id="syntax-error"),
+        pytest.param({"bot.py": "#" * 1_000_001}, True, id="file-over-the-size-limit"),
+        pytest.param({"server.py": FASTAPI_AUTOGEN_SOURCE}, True, id="http-app"),
+        pytest.param(
+            {"cli.py": "import sys\n\nprint(sys.argv[1])\n"}, True, id="argv-script"
+        ),
+        pytest.param({"web/package.json": "{}"}, True, id="node-project"),
+        pytest.param(
+            {"bot.py": "from pydantic_ai import Agent\n\nagent = Agent('m')\n"},
+            True,
+            id="agent-object",
+        ),
+        pytest.param(
+            {"bot.py": "from sdk import Base\n\n\nclass Bot(Base):\n    pass\n"},
+            True,
+            id="unknown-base-class",
+        ),
+        pytest.param(
+            {"bot.py": "from sdk import wrap\n\n\n@wrap\ndef ask(a, b):\n    ...\n"},
+            True,
+            id="unknown-decorator",
+        ),
+        pytest.param(
+            {"bot.py": "def ask(prompt, query):\n    return prompt\n"},
+            False,
+            id="two-prompt-parameters",
+        ),
+        pytest.param(
+            {"other/pipeline_wrapper.py": VARIANT_C_SOURCE},
+            False,
+            id="second-unfillable-wrapper",
+        ),
+        pytest.param(
+            {"other/pipeline_wrapper.py": REPAIRABLE_HAYHOOKS_SOURCE},
+            True,
+            id="second-fillable-wrapper",
+        ),
+    ],
+)
+def test_unfillable_callable_ends_the_build_only_without_another_entry(
+    tmp_path: Path, files: dict[str, str], goes_to_repair: bool, entrypoint: str
+) -> None:
+    assert _alternative_ingress(tmp_path, files, entrypoint) is goes_to_repair
+
+
+def test_validate_and_repair_reaches_a_fillable_function_in_another_file(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pipeline_wrapper.py").write_text(VARIANT_C_SOURCE, encoding="utf-8")
+    (source / "bot.py").write_text(_FILLABLE_FUNCTION, encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        _callable_contract("pipeline_wrapper:PipelineWrapper").model_dump_json(),
+        encoding="utf-8",
+    )
+
+    attempts = 0
+
+    async def _validate(*_args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _unfillable_error()
+        return 1
+
+    async def _repair(*_args):
+        return _patch_contract(
+            authoring,
+            mode=RuntimeRepairMode.CHAT_INGRESS,
+            evidence_paths=("bot.py",),
+            mutate=lambda rt: setattr(rt.interface, "entrypoint", "bot:answer"),
+        )
+
+    asyncio.run(
+        validate_and_repair(
+            _local_job(source),
+            source,
+            authoring,
+            validate=_validate,
+            repair=_repair,
+            readiness_only=True,
+            controller=RepairController(
+                RepairBudgets(
+                    runtime_patches=2, environment_patches=2, held_case_rounds=0
+                )
+            ),
+        )
+    )
+    assert attempts == 2
+    assert _read_contract(authoring).runtime.interface.entrypoint == "bot:answer"
+
+
+def _signature_grid() -> list[str]:
+    names = (
+        "prompt",
+        "query",
+        "messages",
+        "thread_id",
+        "payload",
+        "user_prompt",
+        "question",
+        "agent_input",
+        "model",
+        "body",
+    )
+    pairs = list(itertools.permutations(names, 2))
+    return [
+        *names,
+        *(f"{name}=None" for name in names),
+        *(f"*, {name}" for name in names),
+        *(f"{name}, *args, **kwargs" for name in names),
+        *(f"{first}, {second}" for first, second in pairs),
+        *(f"{first}, /, {second}=''" for first, second in pairs),
+        *(f"{first}, *, {second}" for first, second in pairs),
+        *(f"{first}=None, *, {second}='x'" for first, second in pairs),
+        "*args",
+        "**kwargs",
+        "request: 'AgentInput'",
+        "prompt, messages, thread_id",
+        "urls, question, top_k",
+        "prompt, messages, thread_id, payload",
+    ]
+
+
+def _definition(name: str, parameters: str) -> tuple[ast.FunctionDef, object]:
+    text = f"def {name}({parameters}):\n    return locals()\n"
+    namespace: dict = {}
+    exec(text, namespace)  # noqa: S102
+    return ast.parse(text).body[0], namespace[name]
+
+
+@pytest.mark.parametrize("name", ["answer", "agent_callback", "run_chat_completion"])
+def test_fillable_check_agrees_with_the_adapter_calling_a_function(name: str) -> None:
+    from fi.alk.harness.callback_http_adapter import _call_with_introspection
+    from fi.alk.harness.runtime_repair import _function_may_take_message
+
+    payload = {
+        "thread_id": "t1",
+        "messages": [{"role": "user", "content": "hello"}],
+        "new_message": {"role": "user", "content": "hello"},
+    }
+    disagreements = []
+    for parameters in _signature_grid():
+        fn, live = _definition(name, parameters)
+        try:
+            delivered = "hello" in repr(_call_with_introspection(live, payload))
+        except TypeError:
+            delivered = False
+        if _function_may_take_message(fn) is not delivered:
+            disagreements.append(parameters)
+    assert disagreements == []
+
+
+@pytest.mark.parametrize("name", ["run_api", "run_chat_completion"])
+def test_fillable_check_agrees_with_the_hayhooks_planner(name: str) -> None:
+    from fi.alk.harness.callback_http_adapter import (
+        _PROBE_PAYLOAD,
+        _plan_hayhooks_call,
+    )
+    from fi.alk.harness.runtime_repair import _function_may_take_message
+
+    disagreements = []
+    for parameters in _signature_grid():
+        fn, live = _definition(name, f"self, {parameters}")
+        plan = _plan_hayhooks_call(
+            MethodType(live, object()), _PROBE_PAYLOAD, name, probe=True
+        )
+        fillable = plan is not None and bool(plan[0] or plan[1])
+        if fillable and plan[2] == "none":
+            fillable = "*args" in parameters or "**kwargs" in parameters
+        if (
+            _function_may_take_message(fn, is_method=True, hayhooks=True)
+            is not fillable
+        ):
+            disagreements.append(parameters)
+    assert disagreements == []
 
 
 # ---------------------------------------------------------------------------

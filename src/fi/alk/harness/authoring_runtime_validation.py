@@ -993,9 +993,12 @@ def _unfillable_callable_has_alternative_ingress(
     failed_methods = frozenset(
         sig.split(":", 1)[0].strip() for sig in signatures if sig.split(":", 1)[0].strip()
     )
-    return has_alternative_ingress_for_unfillable_callable(
-        source, saved, failed_methods=failed_methods
-    )
+    try:
+        return has_alternative_ingress_for_unfillable_callable(
+            source, saved, failed_methods=failed_methods
+        )
+    except (OSError, RuntimeError, ValueError):
+        return True
 
 
 def unexcludable_secret_files(detail: str) -> list[str]:

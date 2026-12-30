@@ -4,6 +4,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- End a build at once when the declared callable has required parameters the callback adapter cannot fill and the
+  repository has no other chat entry (`fi.alk.harness.authoring_runtime_validation`,
+  `fi.alk.harness.runtime_repair`): the adapter's own planner decides what is fillable, and a fillable entry in any
+  scanned file, or source that cannot be judged, still goes to repair. A `failure_rule` whose `status_path` is missing
+  from a healthy HTTP 2xx reply can now be corrected or removed by the repair (`fi.alk.harness.chat_readiness`,
+  `fi.simulate.agent.wrappers.http`).
 - Callback adapter regression fixes and round follow-ups (`fi.alk.harness.callback_http_adapter`,
   `fi.alk.harness.call_runner`, `fi.alk.harness.subprocess_http_adapter`, `fi.alk.harness.world.tools`,
   `fi.alk.harness.build`, `fi.alk.harness.node_hook_programs`, `fi.alk.harness.process_runtime`,
