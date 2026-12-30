@@ -127,7 +127,7 @@ from .contract import (
 from .source_tool_evidence import (
     contract_search_bases,
     module_attribute_writes,
-    python_module_binds_function,
+    python_module_binds_nested_local,
     python_module_never_binds,
 )
 from .tool_binding import Binding, tool_bindings
@@ -8416,9 +8416,10 @@ def factory_unreached_tools(contract_body: Mapping[str, Any], source: Path | Non
     """The tools the source proves are only ever made inside a function, so no import of their module gives the door
     the object the agent calls. A tool is named only when its module provably never binds the callable's name when it
     runs: where it may, the door may find that binding by attribute and hold it, whatever a same-named nested ``def``
-    suggests, and the tool is left unmarked as before. A dotted callable whose head is a module-level function
-    (such as ``make_db_tools.run_sql``) names a local of that function and is also marked. The mark is a build-time
-    estimate that errs towards no mark. Empty with no source."""
+    suggests, and the tool is left unmarked as before. A dotted callable whose head is an undecorated module-level
+    function with no attribute writes or dynamic exports and whose tail names a nested ``def`` or ``class`` inside
+    that function (such as ``make_db_tools.run_sql``) is also marked. The mark is a build-time estimate that errs
+    towards no mark. Empty with no source."""
     if source is None or not source.is_dir():
         return []
     contract = AgentContract.model_validate(contract_body)
@@ -8426,20 +8427,21 @@ def factory_unreached_tools(contract_body: Mapping[str, Any], source: Path | Non
     factory = {
         name for name, verdict in tool_bindings(contract, source).items() if verdict.code is Binding.FACTORY_CREATED
     }
+    dotted_candidates = [
+        entry
+        for entry in contract.tool_entrypoints
+        if entry.mode in ("import", "construct") and "." in entry.callable.strip()
+    ]
+    if not factory and not dotted_candidates:
+        return []
+    written = module_attribute_writes(source)
     dotted_factory = {
         entry.tool
-        for entry in contract.tool_entrypoints
-        if entry.mode in ("import", "construct")
-        and "." in entry.callable.strip()
-        and python_module_binds_function(
-            source, bases, entry.module, entry.callable.strip().partition(".")[0]
-        )
+        for entry in dotted_candidates
+        if python_module_binds_nested_local(source, bases, entry.module, entry.callable, written)
     }
-    if not factory and not dotted_factory:
-        return []
     may_be_held: set[str] = set()
     if factory:
-        written = module_attribute_writes(source)
         may_be_held = {
             entry.tool
             for entry in contract.tool_entrypoints

@@ -1689,14 +1689,93 @@ def python_module_never_binds(
     return _tree_never_binds(tree, module.strip(), name)
 
 
-def python_module_binds_function(
-    root: Path, bases: Sequence[Path], module: str, name: str
+def _iter_nested_defs(
+    stmts: Sequence[ast.stmt], name: str
+) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]:
+    """Yield ``def``/``async def``/``class`` nodes named ``name`` directly inside ``stmts``
+    (descending into compound blocks like ``if``/``try``/``with``/``for``/``while``/``match``,
+    never into other ``def`` or ``class`` bodies)."""
+    compound: tuple[type, ...] = (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)
+    if _TRY_STAR is not None:
+        compound = (*compound, _TRY_STAR)
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name == name:
+                yield stmt
+            continue
+        if isinstance(stmt, compound):
+            yield from _iter_nested_defs(stmt.body, name)
+            for branch in getattr(stmt, "orelse", ()):
+                yield from _iter_nested_defs((branch,), name)
+            for handler in getattr(stmt, "handlers", ()):
+                yield from _iter_nested_defs(handler.body, name)
+            for final in getattr(stmt, "finalbody", ()):
+                yield from _iter_nested_defs((final,), name)
+        elif _MATCH is not None and isinstance(stmt, _MATCH):
+            for case in stmt.cases:
+                yield from _iter_nested_defs(case.body, name)
+
+
+def _body_defines_nested_chain(body: Sequence[ast.stmt], tail: Sequence[str]) -> bool:
+    """Whether ``body`` defines a nested ``def``/``async def``/``class`` chain matching ``tail``."""
+    if not tail:
+        return True
+    head, rest = tail[0], tail[1:]
+    return any(_body_defines_nested_chain(nested.body, rest) for nested in _iter_nested_defs(body, head))
+
+
+def _function_attr_may_be_written(tree: ast.Module, head: str, attr: str) -> bool:
+    """Whether ``tree`` contains a dynamic write to ``head``'s attributes (``setattr``, ``__setattr__``,
+    ``__dict__``, or ``vars(head)``) that may bind ``attr``."""
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == head:
+            if node.attr == "__setattr__":
+                return True
+            if node.attr == "__dict__" and _namespace_use_may_bind(parents.get(node), node, attr):
+                return True
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if (
+                node.func.id == "setattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == head
+                and _may_name(node.args[1], attr)
+            ):
+                return True
+            if (
+                node.func.id == "vars"
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == head
+                and _namespace_use_may_bind(parents.get(node), node, attr)
+            ):
+                return True
+    return False
+
+
+def python_module_binds_nested_local(
+    root: Path,
+    bases: Sequence[Path],
+    module: str,
+    callable_name: str,
+    written: frozenset[str] | None,
 ) -> bool:
-    """Whether ``module`` defines ``name`` at module scope as a ``def`` or ``async def``
-    (and not a class, assignment, or import). When a dotted callable names a local inside a
-    factory function (for example ``make_db_tools.run_sql``), the head is a function object
-    and the dotted tail cannot be reached by attribute lookup on the module."""
-    if not name.isidentifier():
+    """Whether ``module`` proves that a dotted ``callable_name`` (such as ``make_db_tools.run_sql``)
+    names a local nested inside an undecorated module-scope ``def`` or ``async def``, so no attribute
+    lookup on the module can reach it.
+
+    Refuses the proof when the module has dynamic exports (star imports or ``__getattr__``), when the
+    head is decorated or may be rebound at module scope (assignment, class, import, loop/with/match
+    target, ``global``, ``globals()``/``vars()``/``locals()`` writes, ``exec``/``eval``), when
+    ``written`` (from ``module_attribute_writes``) or the module itself may write the first tail
+    attribute on the head, or when no nested ``def``/``async def``/``class`` chain matching the tail
+    exists inside the head function's body."""
+    parts = callable_name.strip().split(".")
+    if len(parts) < 2 or not all(part.isidentifier() for part in parts):
+        return False
+    head, tail = parts[0], parts[1:]
+    if written is None or tail[0] in written:
         return False
     located = _locate_python_file(root, bases, module)
     if located is None:
@@ -1705,15 +1784,53 @@ def python_module_binds_function(
     tree = parsed(text) if text is not None else None
     if tree is None:
         return False
-    found_func = False
-    for stmt in _iter_module_scope_stmts(tree.body):
-        if not _stmt_binds_name(stmt, name):
+    top_stmts = list(_iter_module_scope_stmts(tree.body))
+    if _python_module_has_dynamic_exports(top_stmts):
+        return False
+    head_defs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for stmt in top_stmts:
+        if not _stmt_binds_name(stmt, head):
             continue
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            found_func = True
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and not stmt.decorator_list:
+            head_defs.append(stmt)
         else:
             return False
-    return found_func
+    if not head_defs:
+        return False
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    head_def_ids = {id(fn) for fn in head_defs}
+    for node in _module_scope_nodes(tree):
+        if any(
+            isinstance(child, definitions) and child.name == head and id(child) not in head_def_ids
+            for child in ast.iter_child_nodes(node)
+        ):
+            return False
+        if isinstance(node, ast.Name) and node.id == head and isinstance(node.ctx, ast.Store):
+            return False
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and _stmt_binds_name(node, head):
+            return False
+        if isinstance(node, _PATTERNS_BINDING_BY_NAME) and head in (
+            getattr(node, "name", None),
+            getattr(node, "rest", None),
+        ):
+            return False
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in {"exec", "eval"}:
+                return False
+            if node.func.id in {"vars", "locals"} and not node.args:
+                if _namespace_use_may_bind(parents.get(node), node, head):
+                    return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global) and head in node.names:
+            return False
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "globals" and not node.args:
+                if _namespace_use_may_bind(parents.get(node), node, head):
+                    return False
+    if _function_attr_may_be_written(tree, head, tail[0]):
+        return False
+    return any(_body_defines_nested_chain(fn.body, tail) for fn in head_defs)
 
 
 def script_module_defines(

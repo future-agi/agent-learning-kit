@@ -681,8 +681,9 @@ def test_closure_made_tools_are_marked_door_unreached_and_not_held(tmp_path: Pat
 
 
 def test_factory_dotted_callable_marked_door_unreached_while_class_and_instance_stay_held(tmp_path: Path):
-    """Dotted callables whose head is a module-level def or async def are marked DOOR_UNREACHED_FACTORY;
-    class and instance dotted forms stay unmarked and held by the door."""
+    """Dotted callables whose head is an undecorated module-level def or async def with a nested
+    def/class matching the tail are marked DOOR_UNREACHED_FACTORY; decorated heads, attribute writes,
+    star imports, unknown attributes, classes, and instances stay unmarked and held by the door."""
     from fi.alk.harness.bundle_author_v2 import (
         DOOR_UNREACHED_FACTORY,
         WORLD_DOOR_PROCESS,
@@ -696,29 +697,62 @@ def test_factory_dotted_callable_marked_door_unreached_while_class_and_instance_
     agent_dir = tmp_path / "agent"
     agent_dir.mkdir(parents=True)
     (agent_dir / "__init__.py").write_text("", encoding="utf-8")
-    (agent_dir / "ext.py").write_text("class Client:\n    def search(self, q: str) -> str: return q\nclient_imported = Client()\n", encoding="utf-8")
+    (agent_dir / "ext.py").write_text(
+        "class Client:\n"
+        "    def search(self, q: str) -> str: return q\n"
+        "client_imported = Client()\n"
+        "def tool(fn): return fn\n",
+        encoding="utf-8",
+    )
     (agent_dir / "graph.py").write_text(
-        "from agent.ext import Client, client_imported\n"
+        "from agent.ext import Client, client_imported, tool\n"
         "def make_db_tools(db):\n"
+        "    @tool\n"
         "    def run_sql(query: str) -> str: return query\n"
         "    def inner():\n"
         "        def deep_sql(query: str) -> str: return query\n"
         "        return deep_sql\n"
-        "    return [run_sql, inner()]\n"
+        "    class NestedTool:\n"
+        "        def run(self, q: str) -> str: return q\n"
+        "    return [run_sql, inner(), NestedTool]\n"
         "async def make_async_tools(db):\n"
         "    async def fetch_rows(query: str) -> str: return query\n"
         "    return [fetch_rows]\n"
+        "@tool\n"
+        "def decorated_search(q: str) -> str: return q\n"
+        "def plain_factory():\n"
+        "    return 1\n"
         "class Alpha:\n"
         "    def run(self, x: str) -> str: return x\n"
         "client = Client()\n"
         "typed_client: Client = Client()\n",
         encoding="utf-8",
     )
+    (agent_dir / "attr_written.py").write_text(
+        "def make():\n"
+        "    def attached(q: str) -> str: return q\n"
+        "    return [attached]\n"
+        "make.attached = lambda q: q\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "star_mod.py").write_text(
+        "from agent.ext import *\n"
+        "def make():\n"
+        "    def starred(q: str) -> str: return q\n"
+        "    return [starred]\n",
+        encoding="utf-8",
+    )
 
     entries = [
         {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.run_sql"},
         {"tool": "deep_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.inner.deep_sql"},
+        {"tool": "nested_cls", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.NestedTool"},
         {"tool": "fetch_rows", "mode": "import", "module": "agent.graph", "callable": "make_async_tools.fetch_rows"},
+        {"tool": "decorated_invoke", "mode": "import", "module": "agent.graph", "callable": "decorated_search.invoke"},
+        {"tool": "decorated_func", "mode": "import", "module": "agent.graph", "callable": "decorated_search.func"},
+        {"tool": "unknown_attr", "mode": "import", "module": "agent.graph", "callable": "plain_factory.missing"},
+        {"tool": "attr_written", "mode": "import", "module": "agent.attr_written", "callable": "make.attached"},
+        {"tool": "star_imported", "mode": "import", "module": "agent.star_mod", "callable": "make.starred"},
         {"tool": "alpha_run", "mode": "construct", "module": "agent.graph", "callable": "Alpha.run"},
         {"tool": "search", "mode": "import", "module": "agent.graph", "callable": "client.search"},
         {"tool": "typed_search", "mode": "import", "module": "agent.graph", "callable": "typed_client.search"},
@@ -730,7 +764,7 @@ def test_factory_dotted_callable_marked_door_unreached_while_class_and_instance_
         "tool_entrypoints": entries,
     }
     factory = factory_unreached_tools(contract_body, tmp_path)
-    assert factory == ["deep_sql", "fetch_rows", "run_sql"]
+    assert factory == ["deep_sql", "fetch_rows", "nested_cls", "run_sql"]
 
     agent = SourceProcess(
         name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
@@ -742,11 +776,22 @@ def test_factory_dotted_callable_marked_door_unreached_while_class_and_instance_
     assert found == {
         "deep_sql": DOOR_UNREACHED_FACTORY,
         "fetch_rows": DOOR_UNREACHED_FACTORY,
+        "nested_cls": DOOR_UNREACHED_FACTORY,
         "run_sql": DOOR_UNREACHED_FACTORY,
     }
 
     held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
-    assert set(held) == {"alpha_run", "search", "typed_search", "imported_search"}
+    assert set(held) == {
+        "alpha_run",
+        "attr_written",
+        "decorated_func",
+        "decorated_invoke",
+        "imported_search",
+        "search",
+        "star_imported",
+        "typed_search",
+        "unknown_attr",
+    }
 
 
 def test_factory_dotted_tool_grades_from_trace_and_only_unmeasured_when_unrecorded(
