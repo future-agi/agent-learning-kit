@@ -834,17 +834,23 @@ def _install_declared_python_tools() -> None:
         ):
             continue
         leaf = callable_name.rsplit(".", 1)[-1]
-        full_name = item.get("qualname")
-        if not (isinstance(full_name, str) and full_name) and "." in callable_name:
-            full_name = callable_name
-        if isinstance(full_name, str) and full_name:
+        explicit_qualname = item.get("qualname")
+        has_explicit_qualname = (
+            isinstance(explicit_qualname, str) and bool(explicit_qualname)
+        )
+        full_name = (
+            explicit_qualname
+            if has_explicit_qualname
+            else (callable_name if "." in callable_name else None)
+        )
+        if full_name:
             qkey = (module, leaf, full_name)
             existing = qualified.get(qkey)
             if existing is not None and existing != name:
                 qualified_collisions.add(qkey)
             else:
                 qualified[qkey] = name
-        else:
+        if not has_explicit_qualname:
             dkey = (module, leaf)
             existing = declared.get(dkey)
             if existing is not None and existing != name:

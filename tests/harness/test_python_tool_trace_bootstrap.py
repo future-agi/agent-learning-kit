@@ -2496,6 +2496,16 @@ def test_distinct_dotted_callables_keep_traces_while_shared_dotted_callable_drop
         "class Shared:\n"
         "    def run(self, query):\n"
         "        return f'shared:{query}'\n"
+        "class Client:\n"
+        "    def search(self, query):\n"
+        "        return f'client:{query}'\n"
+        "client = Client()\n"
+        "class SBase:\n"
+        "    @staticmethod\n"
+        "    def srun(query):\n"
+        "        return f'sbase:{query}'\n"
+        "class SKid(SBase):\n"
+        "    pass\n"
     )
     trace, env = _trace_environment(
         tmp_path,
@@ -2504,6 +2514,8 @@ def test_distinct_dotted_callables_keep_traces_while_shared_dotted_callable_drop
             {"name": "tool_b", "module": "mymod", "callable": "Beta.run"},
             {"name": "shared_1", "module": "mymod", "callable": "Shared.run"},
             {"name": "shared_2", "module": "mymod", "callable": "Shared.run"},
+            {"name": "client_search", "module": "mymod", "callable": "client.search"},
+            {"name": "static_run", "module": "mymod", "callable": "SKid.srun"},
         ],
     )
 
@@ -2511,10 +2523,12 @@ def test_distinct_dotted_callables_keep_traces_while_shared_dotted_callable_drop
         [
             _TRACED_PYTHON,
             "-c",
-            "from mymod import Alpha, Beta, Shared\n"
+            "from mymod import Alpha, Beta, Shared, SKid, client\n"
             "Alpha().run('one')\n"
             "Beta().run('two')\n"
-            "Shared().run('three')\n",
+            "Shared().run('three')\n"
+            "client.search('four')\n"
+            "SKid.srun('five')\n",
         ],
         check=True,
         text=True,
@@ -2526,4 +2540,6 @@ def test_distinct_dotted_callables_keep_traces_while_shared_dotted_callable_drop
     assert [(record["name"], record["arguments"]) for record in records] == [
         ("tool_a", {"query": "one"}),
         ("tool_b", {"query": "two"}),
+        ("client_search", {"query": "four"}),
+        ("static_run", {"query": "five"}),
     ]
