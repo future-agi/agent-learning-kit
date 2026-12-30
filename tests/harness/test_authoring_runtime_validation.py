@@ -6803,6 +6803,32 @@ def test_a_ready_failure_goes_to_repair_when_the_hosted_tables_cannot_be_listed(
     assert [item.code for item in error.diagnostics] == ["ready_condition_invalid"]
 
 
+def test_the_refusal_reads_the_tables_of_a_real_hosted_world(tmp_path):
+    import random
+
+    from fi.alk.harness.authoring_runtime_validation import _adopted_state_error
+    from fi.alk.harness.scenario_source import _compile_entry
+    from fi.alk.harness.world.handle import HostedWorld
+
+    (tmp_path / "state.json").write_text(json.dumps(CUSTOMERS))
+    scenario = SimpleNamespace(
+        scenario_key="refund",
+        setup=_compile_entry("", label="setup", entry="setup", defer_execution=True),
+        ready=_compile_entry(READY_CUSTOMERS, label="ready", entry="ready", defer_execution=True),
+    )
+
+    def refused(table, code="ready_not_ready"):
+        store = SimpleNamespace(query=lambda _sql, _params=(): [{"tablename": table}])
+        world = HostedWorld(store, 0, random.Random(0), {table: 0})
+        return asyncio.run(
+            _adopted_state_error(world, tmp_path, scenario, phase="ready", code=code, detail="not held")
+        )
+
+    assert refused("tickets").failure.code == "adopted_state_not_hosted"
+    assert refused("customers") is None
+    assert refused("tickets", code="ready_timeout") is None
+
+
 def test_a_world_whose_scenarios_hold_is_not_refused_for_its_frozen_state(validate_scenarios):
     error, repairs = validate_scenarios(
         {"refund": ("", READY_TICKETS)}, state=CUSTOMERS, hosted={"tickets": [{"id": "T-1"}]}
