@@ -39,7 +39,6 @@ import gc
 import hashlib
 import hmac
 import inspect
-import io
 import itertools
 import json
 import random
@@ -51,7 +50,6 @@ import re
 import stat
 import tempfile
 import threading
-import tokenize
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -98,7 +96,11 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
-from .diagnostic_adapters.postgres import is_agent_db_error_result, is_agent_sqlstate
+from .diagnostic_adapters.postgres import (
+    is_agent_db_error_result,
+    is_agent_sqlstate,
+    parse_framework_message_content,
+)
 from .failure_reasons import NO_ERROR_GIVEN
 from .in_process_door import clean_tool_names
 from .world_door import (
@@ -5002,16 +5004,6 @@ def _read_file_tool_calls(
             output_text = str(output).strip() if output is not None else ""
             span_error = str(record.get("error") or "").strip()
             raw_error = output_text or span_error or NO_ERROR_GIVEN
-        inspected_result: Any = result
-        if _framework_message(result):
-            written = result["output"]
-            _, unwrapped = (
-                _message_text.__wrapped__(written)
-                if len(written) > _MESSAGE_CACHED_CHARS
-                else _message_text(written)
-            )
-            if unwrapped is not None:
-                inspected_result = unwrapped
         call = Call(
             name=name,
             arguments=arguments,
@@ -5024,7 +5016,7 @@ def _read_file_tool_calls(
             at=float(raw_at) if isinstance(raw_at, (int, float)) else 0.0,
             call_execution_id=line_call_id or active_call_id or "",
             db_error=is_agent_db_error_result(
-                inspected_result,
+                result,
                 is_error=is_error,
                 error_text=raw_error,
             ),
@@ -6205,22 +6197,15 @@ _MESSAGE_CACHED_CHARS = 4096
 def _message_text(written: str) -> tuple[bool, Any]:
     """Whether a framework's message has one whole quoted text, with another field or nothing after it, and that text
     as a result is read. Python's own tokenizer and literal reader find it; anything else is no text."""
-    content = written.removeprefix("content=")
-    try:
-        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
-        rest = content[len(first.string) :]
-        if first.type != tokenize.STRING or (
-            rest and not re.match(r" [A-Za-z_]+=", rest)
-        ):
-            return False, None
-        text = _structured(ast.literal_eval(first.string))
-        # A text as long as the cut may be one cut off, on either side.
-        whole = isinstance(text, (dict, list)) or (
-            isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS
-        )
-        return whole, text
-    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+    raw = parse_framework_message_content(written)
+    if raw is None:
         return False, None
+    text = _structured(raw)
+    # A text as long as the cut may be one cut off, on either side.
+    whole = isinstance(text, (dict, list)) or (
+        isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS
+    )
+    return whole, text
 
 
 def _read_message(call: Call) -> tuple[bool, Any]:

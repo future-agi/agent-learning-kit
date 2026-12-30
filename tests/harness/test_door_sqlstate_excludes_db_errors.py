@@ -359,3 +359,159 @@ def test_world_rule_refusal_with_pg_like_detail_stays_in_answered(monkeypatch: A
     assert _reached_world(call) is True
     assert answered(calls, "run_sql") == [call]
 
+
+def test_nested_langchain_tool_message_output_classified_across_all_builders(
+    monkeypatch: Any, tmp_path: Any
+) -> None:
+    # Verbatim nested {"output": "content='...' name='run_sql' tool_call_id='...'"} payload
+    # observed in live LangGraph tool_calls / tool_trace records (single-quoted, double-quoted,
+    # and JSON-stringified forms).
+    live_output_str = (
+        'content=\'{"ok": false, "error": "role \\\\"analyst_ro\\\\" does not exist"}\' '
+        "name='run_sql' tool_call_id='call_11fc5cc89bbe447d-sig-AY89a183VI'"
+    )
+    live_payload: dict[str, Any] = {"output": live_output_str}
+    double_quoted_payload: dict[str, Any] = {
+        "output": (
+            'content="{\\"ok\\": false, \\"error\\": \\"role \\\\\\"analyst_ro\\\\\\" does not exist\\"}" '
+            "name='run_sql' tool_call_id='call_7c8759f6c0d98707'"
+        )
+    }
+
+    assert is_agent_db_error_result(live_payload) is True
+    assert is_agent_db_error_result(json.dumps(live_payload)) is True
+    assert is_agent_db_error_result(live_output_str) is True
+    assert is_agent_db_error_result(double_quoted_payload) is True
+
+    door_calls = _calls_from_rows(
+        monkeypatch,
+        [
+            {
+                "name": "run_sql",
+                "arguments": {"sql": "SELECT COUNT(*) FROM analytics.orgs"},
+                "result": live_payload,
+                "ok": True,
+                "error": "",
+                "at": 1.0,
+                "outcome": "answered",
+                "sqlstate": "",
+            }
+        ],
+    )
+    trace_calls = _file_trace_calls(
+        monkeypatch,
+        tmp_path,
+        [
+            {
+                "name": "run_sql",
+                "arguments": json.dumps({"sql": "SELECT COUNT(*) FROM analytics.orgs"}),
+                "output": live_payload,
+                "is_error": False,
+                "at": 1.0,
+                "source": cr._SPAN_SOURCE,
+            }
+        ],
+    )
+    provider_case = SimpleNamespace(
+        evidence=[
+            {
+                "metadata": {
+                    "tool_calls": [
+                        {
+                            "name": "run_sql",
+                            "arguments": {"sql": "SELECT COUNT(*) FROM analytics.orgs"},
+                            "result": live_payload,
+                            "ok": True,
+                            "at": 1.0,
+                        }
+                    ]
+                }
+            }
+        ],
+        result=None,
+    )
+    provider_calls = cr._collect_provider_tool_calls(provider_case)
+    chat_world = SimpleNamespace(calls=[])
+    ccr._record_completed_tool_call(
+        chat_world,
+        name="run_sql",
+        arguments={"sql": "SELECT COUNT(*) FROM analytics.orgs"},
+        response={"ok": True, "result": live_payload},
+        call_id="call_11fc5cc89bbe447d",
+    )
+
+    for built in (door_calls, trace_calls, provider_calls, tuple(chat_world.calls)):
+        assert len(built) == 1
+        call = built[0]
+        assert call.ok is True
+        assert call.db_error is True
+        assert _reached_world(call) is True
+        assert answered(built, "run_sql") == []
+        assert succeeded(built, "run_sql") == []
+
+
+def test_clean_control_run_sql_and_factory_records_stay_passing(
+    monkeypatch: Any, tmp_path: Any
+) -> None:
+    clean_payload = {
+        "ok": True,
+        "sql": "SELECT plan_tier, COUNT(*) AS count FROM analytics.orgs GROUP BY plan_tier ORDER BY count DESC LIMIT 200",
+        "rows": [["pro", 2], ["enterprise", 1], ["free", 1]],
+        "notes": [],
+        "table": "| plan_tier | count |\n| --- | --- |\n| pro | 2 |\n| enterprise | 1 |\n| free | 1 |",
+        "columns": ["plan_tier", "count"],
+        "row_count": 3,
+    }
+    wrapped_clean_payload = {
+        "output": f"content={json.dumps(clean_payload)!r} name='run_sql' tool_call_id='call_clean_1'"
+    }
+    # Factory call recorded under the tool's name when an entrypoint wraps tool construction.
+    factory_payload = [
+        "name='describe_schema' description=\"Return the semantic layer schema.\" "
+        "args_schema=<class 'langchain_core.utils.pydantic.describe_schema'> "
+        "func=<function make_db_tools.<locals>.describe_schema at 0x7efcc3ccc040>",
+        "name='run_sql' description=\"Validate and execute one read-only SQL query.\" "
+        "func=<function make_db_tools.<locals>.run_sql at 0x7efcc3ccc0e0>",
+    ]
+
+    for payload in (clean_payload, wrapped_clean_payload, factory_payload):
+        assert is_agent_db_error_result(payload) is False
+        door_calls = _calls_from_rows(
+            monkeypatch,
+            [
+                {
+                    "name": "run_sql",
+                    "arguments": {"sql": "SELECT plan_tier, COUNT(*) FROM analytics.orgs GROUP BY plan_tier"},
+                    "result": payload,
+                    "ok": True,
+                    "error": "",
+                    "at": 1.0,
+                    "outcome": "answered",
+                    "sqlstate": "",
+                }
+            ],
+        )
+        assert len(door_calls) == 1
+        assert door_calls[0].db_error is False
+        assert len(answered(door_calls, "run_sql")) == 1
+        assert len(succeeded(door_calls, "run_sql")) == 1
+
+    trace_calls = _file_trace_calls(
+        monkeypatch,
+        tmp_path,
+        [
+            {
+                "name": "run_sql",
+                "arguments": json.dumps({"sql": clean_payload["sql"]}),
+                "output": wrapped_clean_payload,
+                "is_error": False,
+                "at": 1.0,
+                "source": cr._SPAN_SOURCE,
+            }
+        ],
+    )
+    assert len(trace_calls) == 1
+    assert trace_calls[0].db_error is False
+    assert len(answered(trace_calls, "run_sql")) == 1
+    assert len(succeeded(trace_calls, "run_sql")) == 1
+

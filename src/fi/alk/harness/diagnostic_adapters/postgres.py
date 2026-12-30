@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
+import io
 import json
 import re
+import tokenize
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -130,6 +133,57 @@ def _structured_error_texts(
     return tuple(texts)
 
 
+def parse_framework_message_content(written: str) -> str | None:
+    """Extract the unescaped string literal from a LangChain ``ToolMessage`` repr
+    (``content='...'`` / ``content="..."``, optionally followed by `` <field>=...``).
+
+    Uses Python's own tokenizer and literal reader so single-quoted, double-quoted, and
+    nested-escaped payloads decode identically across call builders and span matching.
+    """
+    if not isinstance(written, str) or not written.startswith("content="):
+        return None
+    content = written.removeprefix("content=")
+    try:
+        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
+        rest = content[len(first.string) :]
+        if first.type != tokenize.STRING or (
+            rest and not re.match(r" [A-Za-z_]+=", rest)
+        ):
+            return None
+        value = ast.literal_eval(first.string)
+        return value if isinstance(value, str) else None
+    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+        return None
+
+
+def _unwrap_result_for_db_error(result: Any) -> Any:
+    """Unwrap JSON object strings, single-key ``{"output": ...}`` wrappers, and
+    LangChain ``ToolMessage`` repr strings (``content='...'`` / ``content="..."``)
+    in bounded steps before checking for a structured error envelope."""
+    current = result
+    for _ in range(4):
+        if isinstance(current, Mapping) and set(current) == {"output"}:
+            current = current["output"]
+            continue
+        if isinstance(current, str):
+            stripped = current.strip()
+            if stripped.startswith("content="):
+                extracted = parse_framework_message_content(stripped)
+                if extracted is not None:
+                    current = extracted
+                    continue
+            if stripped.startswith("{"):
+                try:
+                    parsed = json.loads(stripped)
+                except (ValueError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, Mapping):
+                    current = parsed
+                    continue
+        break
+    return current
+
+
 def is_agent_db_error_result(
     result: Any,
     *,
@@ -146,9 +200,11 @@ def is_agent_db_error_result(
 
     Two-part rule:
     1. Structured error envelope: protocol/span ``is_error is True``, OR ``result`` (after
-       unwrapping a JSON object string) is a mapping with ``ok is False`` (strict bool),
-       ``is_error is True``, ``isError is True``, or ``status == "error"`` (case-insensitive).
-       Normal payloads that merely contain an ``"error"`` field fail Part 1.
+       unwrapping JSON object strings, single-key ``{"output": ...}`` wrappers, and LangChain
+       ``ToolMessage`` ``content='...'`` / ``content="..."`` reprs) is a mapping with
+       ``ok is False`` (strict bool), ``is_error is True``, ``isError is True``, or
+       ``status == "error"`` (case-insensitive). Normal payloads that merely contain an
+       ``"error"`` field fail Part 1.
     2. PostgreSQL SQLSTATE resolution, decided solely by ``is_agent_sqlstate(code)``:
        checks structured ``sqlstate``/``pgcode`` fields, explicit SQLSTATE tokens via
        ``extract_sqlstates``, or exact machine-emitted PostgreSQL server ``errmsg`` templates
@@ -171,15 +227,7 @@ def is_agent_db_error_result(
     """
     if refused or bool(refusal_code):
         return False
-    if isinstance(result, str):
-        stripped = result.strip()
-        if stripped.startswith("{"):
-            try:
-                parsed = json.loads(stripped)
-            except (ValueError, RecursionError):
-                parsed = None
-            if isinstance(parsed, Mapping):
-                result = parsed
+    result = _unwrap_result_for_db_error(result)
 
     mapping = result if isinstance(result, Mapping) else None
     has_envelope = bool(is_error)
@@ -294,4 +342,5 @@ __all__ = [
     "extract_sqlstates",
     "is_agent_db_error_result",
     "is_agent_sqlstate",
+    "parse_framework_message_content",
 ]
