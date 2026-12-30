@@ -440,6 +440,18 @@ def test_a_retell_chat_and_call_report_the_same_cost(cost) -> None:
     assert wrapper._metrics(cost) == _target_metrics(SimpleNamespace(evidence=[call]))
 
 
+@pytest.mark.parametrize("cost", [-1, "-3.6", float("inf"), float("nan")])
+def test_a_retell_cost_that_is_not_an_amount_is_left_out(cost) -> None:
+    from fi.alk.harness.call_runner import _target_metrics
+
+    metadata = {"provider": "retell", "call_id": "call-1", "cost": {"combined_cost": cost}}
+
+    metrics = _target_metrics(SimpleNamespace(evidence=[{"metadata": metadata}]))
+
+    assert metrics["provider_call_id"] == "call-1"
+    assert metrics.get("cost_cents") is None
+
+
 def test_retell_chat_uses_authored_scenario_document_for_selected_trial(
     tmp_path, monkeypatch
 ) -> None:
