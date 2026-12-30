@@ -83,7 +83,7 @@ _DIALOGUE_ACOUSTIC_PRESETS: dict[str, dict[str, Any]] = {
         "base_profile": "office",
         "soundscape": "office_hum",
         "caller_rir": "call_center_hall",
-        "agent_rir": None,
+        "agent_rir": "call_center_hall",
         "caller_channel": "telephony",
         "agent_channel": "telephony",
         "snr_range": (14.5, 17.5),
@@ -92,7 +92,7 @@ _DIALOGUE_ACOUSTIC_PRESETS: dict[str, dict[str, Any]] = {
         "base_profile": "noisy_street",
         "soundscape": "street_traffic",
         "caller_rir": None,
-        "agent_rir": None,
+        "agent_rir": "call_center_hall",
         "caller_channel": "telephony",
         "agent_channel": "telephony",
         "snr_range": (10.5, 13.5),
@@ -101,7 +101,7 @@ _DIALOGUE_ACOUSTIC_PRESETS: dict[str, dict[str, Any]] = {
         "base_profile": "telephony_8k",
         "soundscape": "car_cabin",
         "caller_rir": "car_cabin",
-        "agent_rir": None,
+        "agent_rir": "call_center_hall",
         "caller_channel": "telephony",
         "agent_channel": "telephony",
         "snr_range": (11.0, 14.0),
@@ -110,7 +110,7 @@ _DIALOGUE_ACOUSTIC_PRESETS: dict[str, dict[str, Any]] = {
         "base_profile": "call_center",
         "soundscape": "cafe_babble",
         "caller_rir": "call_center_hall",
-        "agent_rir": None,
+        "agent_rir": "call_center_hall",
         "caller_channel": "telephony",
         "agent_channel": "telephony",
         "snr_range": (11.0, 13.5),
@@ -128,7 +128,7 @@ _DIALOGUE_ACOUSTIC_PRESETS: dict[str, dict[str, Any]] = {
         "base_profile": "telephony_8k",
         "soundscape": "voip_jitter",
         "caller_rir": None,
-        "agent_rir": None,
+        "agent_rir": "call_center_hall",
         "caller_channel": "voip_jitter",
         "agent_channel": "telephony",
         "snr_range": (15.0, 18.5),
@@ -403,26 +403,112 @@ def _default_dialogue_asr_prompt(target_speaker: str) -> str:
     return f"Transcribe only the {speaker_label}'s spoken turns verbatim."
 
 
+_CONFLICTING_ALL_SPEAKERS_RE = re.compile(
+    r"\b(?:"
+    r"transcribe\s+(?:the\s+|this\s+|entire\s+|full\s+|complete\s+)?(?:dialogue|dialog|conversation|call\s+dialogue|exchange|both\s+speakers|all\s+speakers)"
+    r"|both\s+speakers"
+    r"|all\s+speakers"
+    r"|full\s+(?:conversation|dialogue|dialog|call\s+transcript)"
+    r"|entire\s+(?:conversation|dialogue|dialog)"
+    r"|caller\s+and\s+(?:the\s+)?agent"
+    r"|agent\s+and\s+(?:the\s+)?caller"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_dialogue_cue_text(data: Mapping[str, Any]) -> str:
+    """Concatenate available brief/title/description/prompt cues from a dialogue spec."""
+    return " ".join(
+        str(data.get(k) or "").strip()
+        for k in ("brief", "title", "scenario_title", "description", "prompt")
+        if data.get(k) and str(data.get(k)).strip()
+    )
+
+
+def _resolve_dialogue_n_turns(
+    data: Mapping[str, Any],
+    *,
+    domain: str,
+    seed: int,
+) -> int:
+    """Resolve dialogue turn count, defaulting to 6–8 turns for 30–45s or multi-turn calls."""
+    cue_text = _extract_dialogue_cue_text(data).lower()
+    asks_long_call = bool(
+        cue_text
+        and re.search(
+            r"\b(?:3[0-9]|4[0-5])\s*(?:[-–—]|to)\s*(?:3[5-9]|4[0-5])\s*s(?:ec(?:ond)?s?)?\b"
+            r"|\b(?:3[0-9]|4[0-5])\s*s(?:ec(?:ond)?s?)?\b"
+            r"|\bmulti[\s_-]*turn\b"
+            r"|\bextended\s+(?:call|dialogue|conversation)\b",
+            cue_text,
+        )
+    )
+    raw_n = data.get("n_turns")
+    if raw_n is not None:
+        n_val = int(raw_n)
+        if asks_long_call and n_val < 6:
+            return 8 if re.search(r"\b(?:3[5-9]|4[0-5])\s*s", cue_text) else 6
+        return max(4, min(10, n_val))
+    if asks_long_call:
+        return 8
+    if domain.lower().startswith("hinglish"):
+        return 8
+    return random.Random(int(seed) ^ 0x704A5).choice((6, 8))
+
+
 def _ensure_target_speaker_scope(
     prompt: str,
     target_speaker: str,
     *,
     include_entities: bool = False,
 ) -> str:
-    """Ensure a custom multi-speaker dialogue prompt names ``target_speaker`` so agent turns are excluded."""
+    """Ensure a custom multi-speaker dialogue prompt strictly restricts transcription to ``target_speaker``.
+
+    Even when a custom prompt mentions ``target_speaker`` or ``dialogue``, if it asks to
+    transcribe the dialogue / both speakers / full conversation or does not explicitly restrict
+    transcription to ONLY ``target_speaker``, always append the crisp caller-only scoping directive.
+    """
+    _ = include_entities
     base = str(prompt or "").strip()
     speaker_label = str(target_speaker or "caller").strip() or "caller"
     if not base:
         return base
-    if re.search(rf"(?<![A-Za-z0-9_]){re.escape(speaker_label)}(?![A-Za-z0-9_])", base, re.IGNORECASE):
-        return base
-    suffix = (
-        f"Transcribe and extract entities from only the {speaker_label}'s spoken turns, ignoring other speakers."
-        if include_entities
-        else f"Transcribe only the {speaker_label}'s spoken turns verbatim, ignoring other speakers."
+    directive = (
+        f"IMPORTANT: Transcribe ONLY the {speaker_label}'s spoken turns verbatim "
+        "(exclude the other speaker's turns)."
     )
+    if directive.casefold() in base.casefold():
+        return base
+
+    spk = re.escape(speaker_label)
+    has_conflicting_scope = _CONFLICTING_ALL_SPEAKERS_RE.search(base) is not None
+    has_strict_target_only = (
+        re.search(
+            rf"\b(?:only|solely|exclusively)\s+(?:the\s+|what\s+the\s+)?{spk}\b",
+            base,
+            re.IGNORECASE,
+        )
+        is not None
+        or re.search(
+            rf"\b{spk}(?:'s|\s+spoken|\s+turns?)?\s+only\b",
+            base,
+            re.IGNORECASE,
+        )
+        is not None
+        or re.search(
+            r"\b(?:exclude|excluding|ignore|ignoring|omit|omitting|do\s+not\s+transcribe)\s+"
+            r"(?:the\s+)?(?:agent|other\s+speaker|other\s+speakers|interviewer|operator|representative)\b",
+            base,
+            re.IGNORECASE,
+        )
+        is not None
+    )
+    if has_strict_target_only and not has_conflicting_scope:
+        return base
+
     sep = " " if base.endswith((".", "!", "?", ":")) else ". "
-    return f"{base}{sep}{suffix}"
+    return f"{base}{sep}{directive}"
 
 
 def _ensure_crosstalk_focus_prompt(prompt: str) -> str:
@@ -809,14 +895,15 @@ def generate_speech_rows(
 
     if is_dialogue_mode:
         dialogue_cfg = extra.get("dialogue") if isinstance(extra.get("dialogue"), Mapping) else {}
-        n_turns = int(dialogue_cfg.get("n_turns", extra.get("n_turns", 6)))
         verifier_override = str(extra.get("verifier_id") or "").strip()
         merged_dlg_data = {**extra, **dialogue_cfg}
+        cue_text = _extract_dialogue_cue_text(merged_dlg_data)
         wants_ct, ct_snr_hint = _spec_requests_crosstalk(merged_dlg_data, spec_mutations)
         for i, doc_id in enumerate(doc_ids):
             split = split_map[doc_id]
             base_seed = spec.task_seed(i)
             lang = _select_language(spec, base_seed)
+            n_turns = _resolve_dialogue_n_turns(merged_dlg_data, domain=spec.domain, seed=base_seed)
             ac = _resolve_dialogue_acoustics(
                 merged_dlg_data,
                 raw_profile=spec.perturb_profile,
@@ -835,6 +922,7 @@ def generate_speech_rows(
                 include_repair=bool(dialogue_cfg.get("include_repair", True)),
                 include_crosstalk=wants_ct,
                 hard_content_category=merged_dlg_data.get("hard_content_category"),
+                brief=cue_text or None,
             )
             eff_ct_snr = ct_snr_hint if ct_snr_hint is not None else dlg_script.crosstalk_snr_db
             dlg_res = synthesize_dialogue(
@@ -1431,6 +1519,7 @@ def materialize_dialogue(
     speaker_rir_presets = ac["speaker_rir_presets"]
     include_barge_in = bool(data.get("include_barge_in", True))
     raw_turns = data.get("dialogue_turns") if data.get("dialogue_turns") is not None else data.get("turns")
+    dialogue_flow = ""
 
     if (
         isinstance(raw_turns, Sequence)
@@ -1475,18 +1564,20 @@ def materialize_dialogue(
             if crosstalk_snr_db is None:
                 crosstalk_snr_db = gen_ct_snr
     else:
-        default_n_turns = 8 if data.get("n_turns") is None and domain.lower().startswith("hinglish") else 6
+        eff_n_turns = _resolve_dialogue_n_turns(data, domain=domain, seed=int(seed))
+        cue_text = _extract_dialogue_cue_text(data)
         dlg_script = generate_dialogue_script(
             domain=domain,
             split=eff_split,
             seed=int(seed),
             language=language,
-            n_turns=int(data.get("n_turns") or default_n_turns),
+            n_turns=eff_n_turns,
             target_speaker=target_speaker,
             include_barge_in=include_barge_in,
             include_repair=bool(data.get("include_repair", True)),
             include_crosstalk=wants_crosstalk,
             hard_content_category=data.get("hard_content_category"),
+            brief=cue_text or None,
         )
         turns = dlg_script.turns
         entities = dict(dlg_script.entities)
@@ -1494,6 +1585,7 @@ def materialize_dialogue(
             entities.update(data["entities"])
         crosstalk_text = str(data.get("crosstalk_text") or dlg_script.crosstalk_text)
         crosstalk_snr_db = ct_snr_hint if ct_snr_hint is not None else dlg_script.crosstalk_snr_db
+        dialogue_flow = dlg_script.flow_id
 
     pre_codec_muts: list[dict[str, Any]] = []
     post_codec_muts: list[dict[str, Any]] = []
@@ -1685,6 +1777,7 @@ def materialize_dialogue(
             "language": corpus_lang,
             "acoustic_profile": profile,
             "acoustic_preset": acoustic_preset,
+            "dialogue_flow": dialogue_flow,
             "tts_backend": backend.name,
             "tts_license_spdx": backend.license_spdx,
             "silence_ratio": round(silence_ratio, 4),

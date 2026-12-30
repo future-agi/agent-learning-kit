@@ -114,6 +114,98 @@ _PLACEHOLDER_GST_ID_RE = re.compile(r"^(?:BUY|VEN|GST|TAX|IRN)-\d{3,6}$", re.IGN
 _ANALYTE_REF_RANGE_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*-\s*(-?\d+(?:\.\d+)?)\s*$")
 _DERIVABLE_LINE_TOTAL_RE = re.compile(r"^(?:line|item)_\d+_total$")
 _TORN_CORNER_NAMES: tuple[str, ...] = ("top_left", "top_right", "bottom_left", "bottom_right")
+MIN_OCCLUDED_FIELD_FRACTION: float = 0.50
+
+_CAPTURE_PROFILE_BRIEF_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("whatsapp_forward", re.compile(r"\bwhats[\s_-]?app\b", re.IGNORECASE)),
+    ("fax_halftone", re.compile(r"\b(?:fax|halftone|telefax)\b", re.IGNORECASE)),
+    (
+        "phone_flash_photo",
+        re.compile(r"\b(?:flash[\s_-]+glare|flash[\s_-]+photo|specular[\s_-]+glare|camera[\s_-]+flash)\b", re.IGNORECASE),
+    ),
+    (
+        "phone_desk_photo",
+        re.compile(
+            r"\b(?:desk[\s_-]+photo|angled(?:\s+(?:desk|phone|mobile|camera|capture|shot|photo))?|wooden[\s_-]+desk|handheld[\s_-]+photo|phone[\s_-]+photo)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_BRIEF_OCCLUSION_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:occlud(?:ing|es|ed)|obscur(?:ing|es|ed)|redact(?:ing|ed|s)|tearing\s+off)\s+"
+        r"(?:the\s+)?(?:printed\s+)?([a-z][a-z0-9_]+(?:\s+[a-z][a-z0-9_]+){0,2})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:torn\s+corner|black\s+redaction|redaction\s+box|opaque\s+patch)\s+"
+        r"(?:over|on|covering|occluding|hiding)\s+(?:the\s+)?(?:printed\s+)?([a-z][a-z0-9_]+(?:\s+[a-z][a-z0-9_]+){0,2})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\breturn\s+null\s+for\s+(?:the\s+)?(?:torn|redacted|occluded|unreadable)\s+"
+        r"([a-z][a-z0-9_]+(?:\s+[a-z][a-z0-9_]+){0,2})",
+        re.IGNORECASE,
+    ),
+)
+
+_BRIEF_OCCLUSION_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    "grand_total": ("grand_total", "invoice_total", "total", "total_amount"),
+    "subtotal": ("subtotal", "taxable_subtotal"),
+    "tax_amount": ("tax_amount", "total_tax", "igst_total", "cgst_total", "sgst_total"),
+    "invoice_number": ("invoice_number", "invoice_no"),
+    "invoice_no": ("invoice_number", "invoice_no"),
+    "vendor_gstin": ("vendor_gstin", "vendor_tax_id", "gstin"),
+    "buyer_gstin": ("buyer_gstin", "customer_gstin"),
+    "po_number": ("po_number",),
+    "bank_account_no": ("bank_account_no", "account_number", "bank_account"),
+    "account_number": ("account_number", "bank_account_no"),
+    "bilirubin": ("analyte_tbil", "tbil"),
+    "total_bilirubin": ("analyte_tbil", "tbil"),
+    "hemoglobin": ("analyte_hb", "hb"),
+    "haemoglobin": ("analyte_hb", "hb"),
+    "wbc": ("analyte_wbc",),
+    "platelets": ("analyte_plt",),
+    "sgpt": ("analyte_sgpt",),
+    "sgot": ("analyte_sgot",),
+    "irn": ("irn",),
+    "closing_balance": ("closing_balance",),
+}
+
+
+def infer_document_capture_profile_from_brief(text: str | None) -> str | None:
+    """Map explicit capture cues in a brief/prompt to a canonical photo/scan profile (P1-5)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    for profile_name, pat in _CAPTURE_PROFILE_BRIEF_RULES:
+        if pat.search(raw):
+            return profile_name
+    return None
+
+
+def _extract_brief_occlusion_target(
+    text: str | None,
+    available_keys: Sequence[str],
+) -> str | None:
+    """Resolve an explicitly named occlusion target field from brief/prompt prose."""
+    raw = str(text or "").strip()
+    if not raw or not available_keys:
+        return None
+    avail_map = {str(k).lower(): str(k) for k in available_keys}
+    for pat in _BRIEF_OCCLUSION_TARGET_PATTERNS:
+        for m in pat.finditer(raw):
+            phrase = re.sub(r"[\s-]+", "_", m.group(1).strip().lower()).strip("_")
+            words = phrase.split("_")
+            for n_words in range(len(words), 0, -1):
+                cand = "_".join(words[:n_words])
+                if cand in avail_map:
+                    return avail_map[cand]
+                for alias in _BRIEF_OCCLUSION_FIELD_ALIASES.get(cand, ()):
+                    if alias in avail_map:
+                        return avail_map[alias]
+    return None
 
 
 def _derive_attempt_seed(seed: int, attempt: int) -> int:
@@ -159,11 +251,11 @@ def _is_overwritten_field_meta(meta: Any) -> bool:
     )
 
 
-def _extract_grand_total_overwrite_hint(
+def _extract_invoice_overwrite_hint(
     mutation_dicts: Sequence[Mapping[str, Any]],
     field_overrides: Mapping[str, Any] | None,
-) -> Decimal | None:
-    """Return explicit numeric target for a ``grand_total`` handwritten overwrite when safe to scale."""
+) -> tuple[str, Decimal] | None:
+    """Return ``(target_field, target_decimal)`` for a ``grand_total`` or ``subtotal`` overwrite when safe to scale."""
     ovr = field_overrides or {}
     for k in ovr:
         kn = str(k or "").strip().lower()
@@ -175,15 +267,108 @@ def _extract_grand_total_overwrite_hint(
         if str(op.get("op") or "").strip().lower() != "handwritten_overwrite":
             continue
         tf = str(op.get("target_field") or op.get("field") or "").strip().lower()
-        if tf != "grand_total":
+        if tf not in ("grand_total", "subtotal"):
             continue
         for val_key in ("corrected_text", "new_value", "corrected", "replacement", "text"):
             raw_v = op.get(val_key)
             if raw_v is not None and str(raw_v).strip():
                 dec = _parse_gst_decimal(raw_v)
                 if dec is not None and dec > Decimal("0"):
-                    return dec
+                    return tf, dec
     return None
+
+
+def _extract_grand_total_overwrite_hint(
+    mutation_dicts: Sequence[Mapping[str, Any]],
+    field_overrides: Mapping[str, Any] | None,
+) -> Decimal | None:
+    """Return explicit numeric target for a ``grand_total`` handwritten overwrite when safe to scale."""
+    hint = _extract_invoice_overwrite_hint(mutation_dicts, field_overrides)
+    if hint is not None and hint[0] == "grand_total":
+        return hint[1]
+    return None
+
+
+def _inject_companion_lab_flag_overwrites(
+    ops: Sequence[dict[str, Any]],
+    *,
+    tmpl_spec: RenderedTemplateSpec | None,
+    rendered_pages: Sequence[RenderedDocument],
+) -> list[dict[str, Any]]:
+    """P1-N5: Draw a matching pen strike-through + H/L/Normal annotation on the printed flag cell
+    whenever a handwritten analyte overwrite changes an analyte's clinical H/L band."""
+    if tmpl_spec is None or tmpl_spec.family != "lab_report":
+        return list(ops)
+    analytes = tmpl_spec.data.get("analytes")
+    if not isinstance(analytes, Sequence):
+        return list(ops)
+    analyte_by_key: dict[str, Mapping[str, Any]] = {
+        str(a.get("gt_key") or "").strip(): a
+        for a in analytes
+        if isinstance(a, Mapping) and str(a.get("gt_key") or "").strip()
+    }
+    dom_keys: set[str] = {
+        el.key for pg in rendered_pages for el in pg.gt_elements
+    }
+    already_targeted: set[str] = {
+        str(op.get("target_field") or op.get("field") or "").strip()
+        for op in ops
+        if str(op.get("op") or "").strip().lower() == "handwritten_overwrite"
+    }
+    out: list[dict[str, Any]] = list(ops)
+    for op in ops:
+        if str(op.get("op") or "").strip().lower() != "handwritten_overwrite":
+            continue
+        tf = str(op.get("target_field") or op.get("field") or "").strip()
+        analyte = analyte_by_key.get(tf)
+        if analyte is None:
+            continue
+        corr_raw = next(
+            (
+                op.get(k)
+                for k in ("corrected_text", "new_value", "corrected", "replacement", "text")
+                if op.get(k) is not None and str(op.get(k)).strip() != ""
+            ),
+            None,
+        )
+        if corr_raw is None:
+            continue
+        num_val = _parse_gst_decimal(corr_raw)
+        if num_val is None:
+            continue
+        m_ref = _ANALYTE_REF_RANGE_RE.fullmatch(str(analyte.get("reference_range") or ""))
+        if not m_ref:
+            continue
+        lo_v = Decimal(m_ref.group(1))
+        hi_v = Decimal(m_ref.group(2))
+        if num_val > hi_v:
+            new_flag = "H"
+        elif num_val < lo_v:
+            new_flag = "L"
+        else:
+            new_flag = "N"
+        old_flag = str(analyte.get("flag") or "N")
+        if new_flag == old_flag:
+            continue
+        flag_key = str(analyte.get("flag_gt_key") or f"{tf}_flag")
+        if flag_key in already_targeted or flag_key not in dom_keys:
+            continue
+        companion_op: dict[str, Any] = {
+            "op": "handwritten_overwrite",
+            "target_field": flag_key,
+            "corrected_text": "Normal" if new_flag == "N" else new_flag,
+        }
+        if op.get("ink_color") is not None:
+            companion_op["ink_color"] = op["ink_color"]
+        elif op.get("color") is not None:
+            companion_op["color"] = op["color"]
+        if op.get("page_index") is not None:
+            companion_op["page_index"] = op["page_index"]
+        if op.get("page_number") is not None:
+            companion_op["page_number"] = op["page_number"]
+        out.append(companion_op)
+        already_targeted.add(flag_key)
+    return out
 
 
 def _reconcile_post_overwrite_lab_flags(
@@ -229,18 +414,26 @@ def _reconcile_post_overwrite_lab_flags(
         else:
             new_flag = "N"
         flag_key = str(analyte.get("flag_gt_key") or f"{fk}_flag")
-        old_flag = str(fields_gt.get(flag_key) or analyte.get("flag") or "N")
+        old_flag = str(analyte.get("flag") or "N")
+        existing_flag_meta = (
+            dict(field_metadata.get(flag_key))
+            if isinstance(field_metadata.get(flag_key), Mapping)
+            else {}
+        )
+        was_cell_overwritten = bool(existing_flag_meta.get("was_overwritten"))
         if new_flag in ("H", "L"):
             fields_gt[flag_key] = new_flag
             field_types[flag_key] = "string"
             if field_pages is not None and fk in field_pages:
                 field_pages[flag_key] = field_pages[fk]
-            if old_flag != new_flag:
+            if old_flag != new_flag or was_cell_overwritten:
                 field_metadata[flag_key] = {
+                    **existing_flag_meta,
                     "recomputed_from_overwrite": True,
                     "source_field": fk,
                     "previous_flag": old_flag,
                     "recomputed_flag": new_flag,
+                    "flag_cell_overwritten": was_cell_overwritten,
                 }
         else:
             had_flag = flag_key in fields_gt
@@ -248,13 +441,15 @@ def _reconcile_post_overwrite_lab_flags(
             field_types.pop(flag_key, None)
             if field_pages is not None:
                 field_pages.pop(flag_key, None)
-            if had_flag or old_flag in ("H", "L"):
+            if had_flag or old_flag in ("H", "L") or was_cell_overwritten:
                 field_metadata[flag_key] = {
+                    **existing_flag_meta,
                     "recomputed_from_overwrite": True,
                     "source_field": fk,
                     "previous_flag": old_flag,
                     "recomputed_flag": "N",
                     "removed_stale_flag": True,
+                    "flag_cell_overwritten": was_cell_overwritten,
                 }
 
 
@@ -394,10 +589,12 @@ def _anchor_torn_corner_ops(
                         for sk in ("severity", "fraction", "size", "ratio"):
                             if sk in op and op[sk] is not None:
                                 try:
-                                    if float(op[sk]) < 0.25:
-                                        op[sk] = 0.30
+                                    if float(op[sk]) < 0.35:
+                                        op[sk] = 0.38
                                 except (TypeError, ValueError):
                                     pass
+                        if not any(op.get(sk) is not None for sk in ("severity", "fraction", "size", "ratio")):
+                            op["severity"] = 0.38
         anchored.append(op)
     return anchored
 
@@ -429,13 +626,7 @@ def _reconcile_torn_corner_occlusions(
     *,
     surviving_anywhere: set[str] | frozenset[str] | None = None,
 ) -> None:
-    """Ensure fields overlapped by ``torn_corner`` / ``black_redaction`` are marked occluded."""
-    destructive_targets = {
-        str(rec.get("target_field") or "").strip()
-        for rec in degraded.damage_records
-        if str(rec.get("op") or "").strip().lower() in ("torn_corner", "black_redaction")
-        and str(rec.get("target_field") or "").strip()
-    }
+    """Ensure fields genuinely occluded (>=50%) by ``torn_corner`` / ``black_redaction`` are marked occluded."""
     has_destructive = any(
         str(rec.get("op") or "").strip().lower() in ("torn_corner", "black_redaction")
         for rec in degraded.damage_records
@@ -447,7 +638,7 @@ def _reconcile_torn_corner_occlusions(
         if fk in occluded_fields or fields_gt.get(fk) is None or fk in survived_other_page:
             continue
         occ_frac = float(degraded.occlusion_fractions.get(fk, 0.0))
-        if occ_frac >= 0.15 or (fk in destructive_targets and occ_frac > 0.0):
+        if occ_frac >= MIN_OCCLUDED_FIELD_FRACTION:
             occluded_fields.append(fk)
             fields_gt[fk] = None
             if fk not in field_types:
@@ -1506,13 +1697,22 @@ def _run_document_gates_detailed(
         for el in degraded.surviving_elements
         if el.role == "field"
     }
+    # Repeated clinical flag tokens ("Normal", "H", "L") legitimately appear on OTHER rows of a
+    # lab report even after one analyte's flag cell is overwritten in pen; exclude analyte_*_flag
+    # from the page-wide stale-original substring check in critique_document while keeping full
+    # overwrite metadata on the final ground_truth.
+    critic_field_meta = {
+        k: v
+        for k, v in degraded.field_metadata.items()
+        if not (str(k).startswith("analyte_") and str(k).endswith("_flag"))
+    }
     critic_gt: dict[str, Any] = {
         "family": template_spec.family if template_spec is not None else "",
         "fields": fields_map,
         "field_bboxes": field_bboxes,
         "unclamped_field_bboxes": dict(degraded.unclamped_field_bboxes),
         "occluded_fields": list(degraded.occluded_fields),
-        "field_metadata": dict(degraded.field_metadata),
+        "field_metadata": critic_field_meta,
         "damage_records": list(degraded.damage_records),
         "operators_applied": list(degraded.operators_applied),
         "page_text": extract_page_text_from_gt(degraded.surviving_elements),
@@ -1639,6 +1839,26 @@ def materialize_document(
         raise ValueError(
             f"unknown perturb_profile {parsed.perturb_profile!r}; expected one of {ALL_DEGRADATION_PROFILES}"
         )
+    # P1-5: When perturb_profile is default ("clean") or "office_scan", honor explicit capture
+    # cues from brief / prompt (desk photo, WhatsApp, fax halftone, flash glare).
+    brief_capture_text = " ".join(
+        part
+        for part in (
+            raw_brief,
+            str(parsed.field_overrides.get("brief") or "").strip() if parsed.field_overrides else "",
+            parsed.prompt.strip() if parsed.prompt else "",
+        )
+        if part
+    )
+    if profile in ("clean", "office_scan") and brief_capture_text:
+        has_explicit_scan_op = any(
+            str(m.get("op") or "").strip().lower() in ALL_DEGRADATION_PROFILES
+            for m in mutation_dicts
+        )
+        if not has_explicit_scan_op:
+            inferred_profile = infer_document_capture_profile_from_brief(brief_capture_text)
+            if inferred_profile is not None and inferred_profile in ALL_DEGRADATION_PROFILES:
+                profile = inferred_profile
 
     is_custom = bool(parsed.custom_html and parsed.custom_html.strip())
     if is_custom:
@@ -1656,8 +1876,8 @@ def materialize_document(
         for m in mutation_dicts
         if str(m.get("target_field") or m.get("field") or "").strip()
     ]
-    grand_total_overwrite_hint = (
-        _extract_grand_total_overwrite_hint(mutation_dicts, parsed.field_overrides)
+    invoice_overwrite_hint = (
+        _extract_invoice_overwrite_hint(mutation_dicts, parsed.field_overrides)
         if doc_family == "invoice"
         else None
     )
@@ -1709,8 +1929,11 @@ def materialize_document(
                     tmpl_kwargs["brief"] = eff_brief
                 if mutation_target_fields:
                     tmpl_kwargs["target_fields"] = mutation_target_fields
-            if doc_family == "invoice" and grand_total_overwrite_hint is not None:
-                tmpl_kwargs["grand_total_hint"] = grand_total_overwrite_hint
+            if doc_family == "invoice" and invoice_overwrite_hint is not None:
+                if invoice_overwrite_hint[0] == "grand_total":
+                    tmpl_kwargs["grand_total_hint"] = invoice_overwrite_hint[1]
+                elif invoice_overwrite_hint[0] == "subtotal":
+                    tmpl_kwargs["subtotal_hint"] = invoice_overwrite_hint[1]
             for opt_attr in (
                 "n_items",
                 "line_count",
@@ -1828,13 +2051,37 @@ def materialize_document(
             )
             continue
 
+        # Anchor untargeted torn_corner to an explicit brief occlusion target when stated (P1-N1).
+        all_rendered_field_keys = [
+            el.key for pg in rendered_pages for el in pg.gt_elements if el.role == "field"
+        ]
+        brief_occ_target = _extract_brief_occlusion_target(
+            brief_capture_text, all_rendered_field_keys
+        )
+        eff_mutation_dicts: list[dict[str, Any]] = []
+        for raw_m in mutation_dicts:
+            m_copy = dict(raw_m)
+            if (
+                str(m_copy.get("op") or "").strip().lower() == "torn_corner"
+                and not str(m_copy.get("target_field") or m_copy.get("field") or "").strip()
+                and brief_occ_target is not None
+            ):
+                m_copy["target_field"] = brief_occ_target
+                m_copy.pop("corner", None)
+            eff_mutation_dicts.append(m_copy)
+
         is_multipage_packet = len(rendered_pages) > 1
         degraded_pages: list[DegradedDocument] = []
         if is_multipage_packet:
             prepared_muts = _prepare_multipage_mutations(
-                mutation_dicts,
+                eff_mutation_dicts,
                 rendered_pages=rendered_pages,
                 attempt_seed=attempt_seed,
+            )
+            prepared_muts = _inject_companion_lab_flag_overwrites(
+                prepared_muts,
+                tmpl_spec=tmpl_spec,
+                rendered_pages=rendered_pages,
             )
             first_page_by_field: dict[str, int] = {}
             packet_field_counts: dict[str, int] = {}
@@ -1867,10 +2114,15 @@ def materialize_document(
                     profile=profile,
                     extra_operators=page_muts or None,
                     seed=page_seed,
+                    destructive_occlusion_threshold=MIN_OCCLUDED_FIELD_FRACTION,
+                )
+                has_real_occ = any(
+                    float(pg_deg.occlusion_fractions.get(k, 0.0)) >= MIN_OCCLUDED_FIELD_FRACTION
+                    for k in pg_deg.occluded_fields
                 )
                 if (
                     _has_active_torn_corner(page_muts)
-                    and not pg_deg.occluded_fields
+                    and not has_real_occ
                     and any(el.role == "field" for el in page_rendered.gt_elements)
                 ):
                     retargeted = _anchor_torn_corner_ops(
@@ -1884,12 +2136,23 @@ def materialize_document(
                         profile=profile,
                         extra_operators=retargeted or None,
                         seed=page_seed,
+                        destructive_occlusion_threshold=MIN_OCCLUDED_FIELD_FRACTION,
                     )
                 degraded_pages.append(pg_deg)
             degraded = degraded_pages[0]
         else:
+            prepared_single = _prepare_multipage_mutations(
+                eff_mutation_dicts,
+                rendered_pages=rendered_pages,
+                attempt_seed=attempt_seed,
+            )
+            prepared_single = _inject_companion_lab_flag_overwrites(
+                prepared_single,
+                tmpl_spec=tmpl_spec,
+                rendered_pages=rendered_pages,
+            )
             single_muts = _mutations_for_page(
-                mutation_dicts,
+                prepared_single,
                 page_index=0,
                 page_count=1,
                 page_field_keys={el.key for el in rendered.gt_elements},
@@ -1905,10 +2168,15 @@ def materialize_document(
                 profile=profile,
                 extra_operators=single_muts or None,
                 seed=single_seed,
+                destructive_occlusion_threshold=MIN_OCCLUDED_FIELD_FRACTION,
+            )
+            has_real_single_occ = any(
+                float(degraded.occlusion_fractions.get(k, 0.0)) >= MIN_OCCLUDED_FIELD_FRACTION
+                for k in degraded.occluded_fields
             )
             if (
                 _has_active_torn_corner(single_muts)
-                and not degraded.occluded_fields
+                and not has_real_single_occ
                 and any(el.role == "field" for el in rendered.gt_elements)
             ):
                 retargeted_single = _anchor_torn_corner_ops(
@@ -1921,6 +2189,7 @@ def materialize_document(
                     profile=profile,
                     extra_operators=retargeted_single or None,
                     seed=single_seed,
+                    destructive_occlusion_threshold=MIN_OCCLUDED_FIELD_FRACTION,
                 )
             degraded_pages = [degraded]
 
@@ -2125,12 +2394,32 @@ def materialize_document(
                         return True
                 return False
 
-            merged_occluded_fields: list[str] = [
-                k
-                for k in raw_occluded_keys
-                if k not in all_surviving_keys
-                and (k in explicit_pkt_occluded or not _is_packet_derivable(k))
-            ]
+            # P1-N1: Only mark a field occluded when its occlusion fraction is >= 0.50 (truly
+            # unreadable). Restore any barely-touched (<0.50) field's readable printed value so
+            # partially touched fields are NEVER forced to null.
+            pre_degrade_fields_pkt: dict[str, str] = {}
+            pre_degrade_types_pkt: dict[str, str] = {}
+            for pg_r in rendered_pages:
+                pg_rf, pg_rt = extract_fields_from_gt(pg_r.gt_elements)
+                for k_r, v_r in pg_rf.items():
+                    pre_degrade_fields_pkt.setdefault(k_r, v_r)
+                for k_t, v_t in pg_rt.items():
+                    pre_degrade_types_pkt.setdefault(k_t, v_t)
+
+            merged_occluded_fields: list[str] = []
+            for k in raw_occluded_keys:
+                if k in all_surviving_keys:
+                    continue
+                if k not in explicit_pkt_occluded and _is_packet_derivable(k):
+                    continue
+                occ_frac_k = float(merged_occlusion_fractions.get(k, 0.0))
+                if occ_frac_k >= MIN_OCCLUDED_FIELD_FRACTION:
+                    merged_occluded_fields.append(k)
+                elif k in pre_degrade_fields_pkt:
+                    fields_gt[k] = pre_degrade_fields_pkt[k]
+                    all_surviving_keys.add(k)
+                    if k in pre_degrade_types_pkt and k not in field_types:
+                        field_types[k] = pre_degrade_types_pkt[k]
             merged_dropped_keys: list[str] = [
                 k for k in raw_dropped_keys if k not in all_surviving_element_keys
             ]
@@ -2344,17 +2633,26 @@ def materialize_document(
             surviving_fields, field_types = extract_fields_from_gt(
                 degraded.surviving_elements
             )
-            # Destructive-occlusion GT contract (INV-3): occluded fields are explicitly ``None``
-            # so evaluators test unreadable/manual-review detection and NEVER hallucinated text.
+            pre_degrade_fields_s, pre_degrade_types_s = extract_fields_from_gt(rendered.gt_elements)
+            # Destructive-occlusion GT contract (INV-3 / P1-N1): only fields with occlusion >= 0.50
+            # are marked occluded (None). Partially touched (<0.50) fields remain readable in GT.
             fields_gt = dict(surviving_fields)
+            eff_occluded_fields = []
             for occ_key in degraded.occluded_fields:
-                fields_gt[occ_key] = None
-                if occ_key not in field_types:
-                    orig_el = next(
-                        (el for el in rendered.gt_elements if el.key == occ_key), None
-                    )
-                    if orig_el is not None:
-                        field_types[occ_key] = orig_el.field_type
+                occ_frac_k = float(degraded.occlusion_fractions.get(occ_key, 0.0))
+                if occ_frac_k >= MIN_OCCLUDED_FIELD_FRACTION:
+                    eff_occluded_fields.append(occ_key)
+                    fields_gt[occ_key] = None
+                    if occ_key not in field_types:
+                        orig_el = next(
+                            (el for el in rendered.gt_elements if el.key == occ_key), None
+                        )
+                        if orig_el is not None:
+                            field_types[occ_key] = orig_el.field_type
+                elif occ_key in pre_degrade_fields_s:
+                    fields_gt[occ_key] = pre_degrade_fields_s[occ_key]
+                    if occ_key in pre_degrade_types_s and occ_key not in field_types:
+                        field_types[occ_key] = pre_degrade_types_s[occ_key]
 
             page_text = extract_page_text_from_gt(degraded.surviving_elements)
             if degraded.annotations:
@@ -2370,7 +2668,6 @@ def materialize_document(
                 width=degraded.image_width,
                 height=degraded.image_height,
             )
-            eff_occluded_fields = list(degraded.occluded_fields)
             eff_dropped_keys = list(degraded.dropped_keys)
             eff_field_metadata = dict(degraded.field_metadata)
             _reconcile_torn_corner_occlusions(
@@ -2534,6 +2831,13 @@ def materialize_document(
                     and ov_k not in critical_fields
                 ):
                     critical_fields.append(ov_k)
+            # P1-N4: Ensure handwritten-overwritten invoice fields (grand_total, subtotal, tax_amount)
+            # and any other explicitly overwritten fields from damage_records are ALWAYS critical.
+            for dmg_rec in eff_damage_records:
+                if str(dmg_rec.get("op") or "").strip().lower() == "handwritten_overwrite":
+                    tf_dmg = str(dmg_rec.get("target_field") or "").strip()
+                    if tf_dmg and tf_dmg in fields_gt and tf_dmg not in critical_fields:
+                        critical_fields.append(tf_dmg)
             verifier_config = {
                 "pass_threshold": DEFAULT_DOCUMENT_PASS_THRESHOLD,
                 "critical_fields": critical_fields,
@@ -2645,11 +2949,13 @@ def materialize_document(
 
 __all__ = [
     "GENERATOR_VERSION",
+    "MIN_OCCLUDED_FIELD_FRACTION",
     "VALID_TASK_FAMILIES",
     "SealResult",
     "build_document_corpus",
     "default_task_families_for_domain",
     "generate_document_rows",
+    "infer_document_capture_profile_from_brief",
     "materialize_document",
     "validate_gst_invoice_gt",
 ]

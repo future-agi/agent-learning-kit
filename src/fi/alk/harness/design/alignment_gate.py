@@ -277,11 +277,66 @@ _OVERWRITE_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "total_bilirubin": ("analyte_tbil", "tbil", "total_bilirubin", "bilirubin_total"),
     "bilirubin": ("analyte_tbil", "tbil", "total_bilirubin", "bilirubin"),
     "wbc": ("analyte_wbc", "wbc", "total_wbc"),
-    "alt/sgpt": ("analyte_alt", "alt", "sgpt", "alt_sgpt"),
-    "alt": ("analyte_alt", "alt", "sgpt"),
-    "sgpt": ("analyte_alt", "alt", "sgpt"),
+    "alt/sgpt": ("analyte_alt", "analyte_sgpt", "alt", "sgpt", "alt_sgpt"),
+    "alt": ("analyte_alt", "analyte_sgpt", "alt", "sgpt"),
+    "sgpt": ("analyte_sgpt", "analyte_alt", "alt", "sgpt"),
     "amount": ("grand_total", "subtotal", "amount", "line_total"),
 }
+_PROMPT_PO_ID_RE = re.compile(r"\bPO[-/][A-Z0-9]+(?:[-/][A-Z0-9]+)*\b", re.IGNORECASE)
+_OCCLUSION_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:occlud(?:ing|es|ed)|obscur(?:ing|es|ed)|redact(?:ing|ed|s)|tearing\s+off)\s+"
+        r"(?:the\s+)?(?:printed\s+)?([a-z][a-z0-9_]+(?:\s+[a-z][a-z0-9_]+){0,2})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:torn\s+corner|black\s+redaction|redaction\s+box|opaque\s+patch)\s+"
+        r"(?:over|on|covering|occluding|hiding)\s+(?:the\s+)?(?:printed\s+)?([a-z][a-z0-9_]+(?:\s+[a-z][a-z0-9_]+){0,2})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\breturn\s+null\s+for\s+(?:the\s+)?(?:torn|redacted|occluded|unreadable)\s+"
+        r"([a-z][a-z0-9_]+(?:\s+[a-z][a-z0-9_]+){0,2})",
+        re.IGNORECASE,
+    ),
+)
+_OCCLUSION_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    "grand_total": ("grand_total", "invoice_total", "total", "total_amount", "net_payable"),
+    "subtotal": ("subtotal", "taxable_subtotal", "sub_total"),
+    "tax_amount": ("tax_amount", "total_tax", "igst_total", "cgst_total", "sgst_total"),
+    "total_tax": ("tax_amount", "total_tax"),
+    "invoice_number": ("invoice_number", "invoice_no"),
+    "invoice_no": ("invoice_number", "invoice_no"),
+    "invoice_date": ("invoice_date",),
+    "vendor_gstin": ("vendor_gstin", "vendor_tax_id", "gstin"),
+    "supplier_gstin": ("vendor_gstin", "vendor_tax_id", "gstin"),
+    "buyer_gstin": ("buyer_gstin", "customer_gstin"),
+    "po_number": ("po_number",),
+    "bank_account_no": ("bank_account_no", "account_number", "bank_account"),
+    "bank_account_number": ("bank_account_no", "account_number", "bank_account"),
+    "account_number": ("account_number", "bank_account_no", "bank_account"),
+    "ifsc": ("ifsc", "ifsc_code", "bank_ifsc"),
+    "ifsc_code": ("ifsc", "ifsc_code", "bank_ifsc"),
+    "irn": ("irn",),
+    "closing_balance": ("closing_balance",),
+    "opening_balance": ("opening_balance",),
+    "patient_name": ("patient_name",),
+    "uhid": ("uhid",),
+    "bilirubin": ("analyte_tbil", "tbil", "bilirubin", "total_bilirubin"),
+    "total_bilirubin": ("analyte_tbil", "tbil", "bilirubin", "total_bilirubin"),
+    "hemoglobin": ("analyte_hb", "hb", "hemoglobin", "haemoglobin"),
+    "haemoglobin": ("analyte_hb", "hb", "hemoglobin", "haemoglobin"),
+    "wbc": ("analyte_wbc", "wbc"),
+    "platelets": ("analyte_plt", "plt", "platelets"),
+    "platelet": ("analyte_plt", "plt", "platelets"),
+    "sgpt": ("analyte_sgpt", "analyte_alt", "sgpt", "alt"),
+    "sgot": ("analyte_sgot", "analyte_ast", "sgot", "ast"),
+    "creatinine": ("analyte_creat", "creatinine"),
+    "glucose": ("analyte_glu", "analyte_fbs", "glucose"),
+}
+_CRITICAL_INVOICE_OVERWRITE_FIELDS: frozenset[str] = frozenset(
+    {"grand_total", "subtotal", "tax_amount"}
+)
 _SPEAKERS_EXACT_RE = re.compile(
     r"\b(\d+|two|three|four)\s*[- ]?speakers?\b", re.IGNORECASE
 )
@@ -845,6 +900,8 @@ def _audit_document_stage_b(
     scenario_doc: Mapping[str, Any],
     ground_truth: Mapping[str, Any],
     claims: Sequence[BriefClaim],
+    *,
+    world_dir: str | Path | None = None,
 ) -> list[AlignmentCheck]:
     checks: list[AlignmentCheck] = []
     meta = _merged_meta(scenario_doc, ground_truth)
@@ -1085,9 +1142,31 @@ def _audit_document_stage_b(
             isinstance(field_meta.get("subtotal"), Mapping)
             and field_meta["subtotal"].get("was_overwritten") is True
         )
+        tax_overwritten = (
+            isinstance(field_meta.get("tax_amount"), Mapping)
+            and field_meta["tax_amount"].get("was_overwritten") is True
+        )
         eff_tax = tax_amt
         if eff_tax is None and (has_intra or has_inter):
             eff_tax = (cgst or Decimal("0")) + (sgst or Decimal("0")) + (igst or Decimal("0"))
+
+        def _pre_overwrite_decimal(fk: str, fallback: Decimal | None) -> Decimal | None:
+            fmeta_k = field_meta.get(fk)
+            if isinstance(fmeta_k, Mapping) and fmeta_k.get("was_overwritten") is True:
+                raw_orig = fmeta_k.get("original_value")
+                if raw_orig is None:
+                    raw_orig = fmeta_k.get("original_text")
+                if raw_orig is None:
+                    for drec in damage_records:
+                        if (
+                            "overwrite" in str(drec.get("op") or drec.get("kind") or "").lower()
+                            and str(drec.get("target_field") or drec.get("target") or "").strip().lower() == fk
+                        ):
+                            raw_orig = drec.get("original_text") or drec.get("original_value")
+                            if raw_orig is not None:
+                                break
+                return _parse_decimal(raw_orig, allow_currency=True) if raw_orig is not None else None
+            return fallback
 
         mat_spec_inner = (
             scenario_doc.get("materialization_spec", {}).get("spec", {})
@@ -1119,7 +1198,7 @@ def _audit_document_stage_b(
                 re.search(r"reverse\s+charge\s*(?:\(rcm\))?\s*[:\-]?\s*yes\b", page_text, re.IGNORECASE)
             )
 
-        if sub is not None and gt_tot is not None and not gt_overwritten and not sub_overwritten:
+        if sub is not None and gt_tot is not None and not gt_overwritten and not sub_overwritten and not tax_overwritten:
             tol = max(Decimal("1.00"), Decimal("0.01") * abs(gt_tot))
             if is_reverse_charge:
                 if abs(sub - gt_tot) > tol:
@@ -1127,6 +1206,20 @@ def _audit_document_stage_b(
             elif eff_tax is not None:
                 if abs((sub + eff_tax) - gt_tot) > tol:
                     gst_errors.append("subtotal_plus_tax_mismatch_grand_total")
+        elif gt_overwritten or sub_overwritten or tax_overwritten:
+            # P1-N4: Verify pre-overwrite printed GST arithmetic against original_value/original_text
+            # instead of blindly skipping doc.gst_arithmetic on overwritten invoices!
+            orig_sub = _pre_overwrite_decimal("subtotal", sub)
+            orig_gt = _pre_overwrite_decimal("grand_total", gt_tot)
+            orig_tax = _pre_overwrite_decimal("tax_amount", eff_tax)
+            if orig_sub is not None and orig_gt is not None:
+                tol_orig = max(Decimal("1.00"), Decimal("0.01") * abs(orig_gt))
+                if is_reverse_charge:
+                    if abs(orig_sub - orig_gt) > tol_orig:
+                        gst_errors.append("pre_overwrite_rcm_subtotal_mismatch_grand_total")
+                elif orig_tax is not None:
+                    if abs((orig_sub + orig_tax) - orig_gt) > tol_orig:
+                        gst_errors.append("pre_overwrite_subtotal_plus_tax_mismatch_grand_total")
         checks.append(
             AlignmentCheck(
                 id="doc.gst_arithmetic",
@@ -1137,6 +1230,48 @@ def _audit_document_stage_b(
                 severity="BLOCK",
             )
         )
+
+    # 6b. P1-N4: Overwritten invoice monetary fields must be in verifier_config.critical_fields
+    vcfg = (
+        ground_truth.get("verifier_config")
+        if isinstance(ground_truth.get("verifier_config"), Mapping)
+        else (meta.get("verifier_config") if isinstance(meta.get("verifier_config"), Mapping) else None)
+    )
+    if vcfg is not None and isinstance(vcfg.get("critical_fields"), Sequence) and not isinstance(
+        vcfg.get("critical_fields"), (str, bytes)
+    ):
+        crit_set = {str(c).strip() for c in vcfg["critical_fields"] if str(c).strip()}
+        occluded_key_set_crit = {
+            str(k).strip() for k in (ground_truth.get("occluded_fields") or ()) if isinstance(k, str)
+        }
+        overwritten_invoice_fields: set[str] = set()
+        for fk in _CRITICAL_INVOICE_OVERWRITE_FIELDS:
+            if fk not in fields or fk in occluded_key_set_crit:
+                continue
+            fmeta_k = field_meta.get(fk)
+            if isinstance(fmeta_k, Mapping) and (
+                fmeta_k.get("was_overwritten") is True
+                or fmeta_k.get("overwritten") is True
+                or str(fmeta_k.get("source") or "").lower() == "handwritten_overwrite"
+            ):
+                overwritten_invoice_fields.add(fk)
+        for drec in damage_records:
+            if "overwrite" in str(drec.get("op") or drec.get("kind") or "").lower():
+                tf_d = str(drec.get("target_field") or drec.get("target") or "").strip()
+                if tf_d in _CRITICAL_INVOICE_OVERWRITE_FIELDS and tf_d in fields and tf_d not in occluded_key_set_crit:
+                    overwritten_invoice_fields.add(tf_d)
+        if overwritten_invoice_fields:
+            missing_crit = sorted(overwritten_invoice_fields - crit_set)
+            checks.append(
+                AlignmentCheck(
+                    id="doc.overwrite_critical",
+                    stage="B",
+                    claim="handwritten-overwritten invoice fields are listed in verifier_config.critical_fields",
+                    observed="ok" if not missing_crit else f"missing_from_critical_fields={missing_crit}",
+                    verdict="PASS" if not missing_crit else "FAIL",
+                    severity="BLOCK",
+                )
+            )
 
     # 7. Zero answer-key / decision keys leaked in page_text or OCR fields
     mat_spec_doc = (
@@ -1194,6 +1329,103 @@ def _audit_document_stage_b(
                     severity="BLOCK",
                 )
             )
+
+    # 9. P1-N1: Explicit occlusion target claimed in brief must actually be in ground_truth.occluded_fields
+    occluded_low_set = {str(k).strip().lower() for k in occluded_fields if str(k).strip()}
+    field_low_set = {str(k).strip().lower() for k in fields if str(k).strip()}
+    claimed_occ_targets: list[tuple[str, tuple[str, ...]]] = []
+    seen_occ_claims: set[str] = set()
+    for _src, blob in _as_text_blobs(scenario_doc):
+        for pat in _OCCLUSION_TARGET_PATTERNS:
+            for m_occ in pat.finditer(blob):
+                phrase = re.sub(r"[\s-]+", "_", m_occ.group(1).strip().lower()).strip("_")
+                words = phrase.split("_")
+                resolved_canon: str | None = None
+                resolved_aliases: tuple[str, ...] = ()
+                for n_words in range(len(words), 0, -1):
+                    cand = "_".join(words[:n_words])
+                    if cand in _OCCLUSION_FIELD_ALIASES:
+                        resolved_canon = cand
+                        resolved_aliases = _OCCLUSION_FIELD_ALIASES[cand]
+                        break
+                    if cand in field_low_set or cand in occluded_low_set:
+                        resolved_canon = cand
+                        resolved_aliases = (cand,)
+                        break
+                if resolved_canon and resolved_canon not in seen_occ_claims:
+                    seen_occ_claims.add(resolved_canon)
+                    claimed_occ_targets.append((resolved_canon, resolved_aliases))
+    for canon_target, target_aliases in claimed_occ_targets:
+        matched_occ = any(alias in occluded_low_set for alias in target_aliases)
+        checks.append(
+            AlignmentCheck(
+                id="doc.occlusion_target",
+                stage="B",
+                claim=f"brief-claimed occluded field {canon_target!r} is in ground_truth.occluded_fields",
+                observed=f"matched={matched_occ}, occluded_count={len(occluded_low_set)}",
+                verdict="PASS" if matched_occ else "FAIL",
+                severity="BLOCK",
+            )
+        )
+
+    # 10. P0-4: Prompt PO ID consistency — any PO ID explicitly cited in instruction/prompt
+    #     must actually exist on the invoice (fields/page_text) or in world seeding (setup.py/world-ir.json).
+    prompt_texts = [
+        str(scenario_doc.get(pk) or "")
+        for pk in ("instruction", "prompt")
+        if isinstance(scenario_doc.get(pk), str) and str(scenario_doc.get(pk)).strip()
+    ]
+    cited_po_ids: list[str] = []
+    seen_cited_pos: set[str] = set()
+    for ptxt in prompt_texts:
+        for m_po in _PROMPT_PO_ID_RE.finditer(ptxt):
+            tok = m_po.group(0).strip()
+            if not re.search(r"\d", tok):
+                continue
+            tok_up = tok.upper()
+            if tok_up not in seen_cited_pos:
+                seen_cited_pos.add(tok_up)
+                cited_po_ids.append(tok)
+    if cited_po_ids:
+        haystack_parts: list[str] = [str(ground_truth.get("page_text") or "")]
+        if ground_truth.get("po_number"):
+            haystack_parts.append(str(ground_truth["po_number"]))
+        if isinstance(ground_truth.get("world_lookup_keys"), Mapping):
+            haystack_parts.extend(str(v) for v in ground_truth["world_lookup_keys"].values() if v is not None)
+        haystack_parts.extend(str(v) for v in fields.values() if v is not None)
+        if world_dir is not None:
+            wroot = Path(world_dir)
+            sc_key_po = str(scenario_doc.get("scenario_key") or scenario_doc.get("key") or "").strip()
+            if sc_key_po:
+                sc_setup_p = wroot / "scenarios" / sc_key_po / "setup.py"
+                if sc_setup_p.is_file():
+                    try:
+                        haystack_parts.append(sc_setup_p.read_text(encoding="utf-8"))
+                    except OSError:
+                        pass
+            for wir_cand in (wroot / "seed" / "world-ir.json", wroot / "world-ir.json"):
+                if wir_cand.is_file():
+                    try:
+                        haystack_parts.append(wir_cand.read_text(encoding="utf-8"))
+                    except OSError:
+                        pass
+                    break
+        haystack_upper = "\n".join(haystack_parts).upper()
+        missing_po_ids = [po for po in cited_po_ids if po.upper() not in haystack_upper]
+        checks.append(
+            AlignmentCheck(
+                id="doc.prompt_po_consistency",
+                stage="B",
+                claim="every PO ID cited in prompt/instruction exists on the invoice or in world seed",
+                observed=(
+                    f"cited_count={len(cited_po_ids)}, missing={missing_po_ids}"
+                    if missing_po_ids
+                    else f"cited_count={len(cited_po_ids)}, all_grounded=True"
+                ),
+                verdict="PASS" if not missing_po_ids else "FAIL",
+                severity="BLOCK",
+            )
+        )
 
     return checks
 
@@ -2092,7 +2324,17 @@ def _audit_hybrid_world_seeding_stage_b(
         return []
 
     fields = ground_truth.get("fields") if isinstance(ground_truth.get("fields"), Mapping) else {}
-    po_number = str(fields.get("po_number") or ground_truth.get("po_number") or "").strip()
+    world_lookup_keys = (
+        ground_truth.get("world_lookup_keys")
+        if isinstance(ground_truth.get("world_lookup_keys"), Mapping)
+        else {}
+    )
+    po_number = str(
+        fields.get("po_number")
+        or world_lookup_keys.get("po_number")
+        or ground_truth.get("po_number")
+        or ""
+    ).strip()
     if not po_number:
         return []
 
@@ -3416,7 +3658,7 @@ def audit_materialized_scenario(
 
     checks: list[AlignmentCheck] = []
     if modality == "ocr_document":
-        checks.extend(_audit_document_stage_b(scenario_doc, ground_truth, claims))
+        checks.extend(_audit_document_stage_b(scenario_doc, ground_truth, claims, world_dir=world_dir))
         checks.extend(
             _audit_hybrid_world_seeding_stage_b(
                 scenario_doc, ground_truth, world_dir=world_dir

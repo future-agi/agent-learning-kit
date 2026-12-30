@@ -1429,6 +1429,183 @@ def test_wave2_p1_4_and_p2_2_single_utterance_crosstalk_aliases_and_negation_gua
     assert stats.accepted == 1 and len(rows) == 1
 
 
+# ---------------------------------------------------------------------------
+# 7. Wave-3 Lane 3: P1-N2 Caller-Only Scope, P2-6 Agent RIR & 30-40s Turns, P2-8 Variety
+# ---------------------------------------------------------------------------
+
+
+def test_wave3_p1_n2_caller_only_scope_always_enforced_on_dialogue_prompts(
+    tmp_path: Path,
+) -> None:
+    """P1-N2: Conflicting or ambiguous multi-speaker prompts ALWAYS append crisp caller-only scope."""
+    from fi.alk.synth.speech.factory import _ensure_target_speaker_scope
+
+    expected_directive = (
+        "IMPORTANT: Transcribe ONLY the caller's spoken turns verbatim "
+        "(exclude the other speaker's turns)."
+    )
+
+    # S4 #7 live failure pattern: mentions BOTH "transcribe the dialogue" AND "caller"
+    conflicting_prompts = (
+        "Transcribe the dialogue and extract the caller's GSTIN, IFSC, amount, and OTP.",
+        "Transcribe the full conversation between the caller and agent.",
+        "Transcribe both speakers verbatim and capture caller payment details.",
+        "Listen to the caller's banking inquiry and transcribe.",
+    )
+    for raw_p in conflicting_prompts:
+        scoped = _ensure_target_speaker_scope(raw_p, "caller", include_entities=True)
+        assert expected_directive in scoped, f"Missing caller-only directive for {raw_p!r}: {scoped!r}"
+        # Idempotent when applied twice
+        assert _ensure_target_speaker_scope(scoped, "caller", include_entities=True) == scoped
+
+    # Strictly caller-only prompts without conflicting multi-speaker scope remain untouched
+    clean_prompts = (
+        "Transcribe only what the caller says verbatim.",
+        "Transcribe only the caller's spoken turns verbatim.",
+        "Transcribe this banking call verbatim, ignoring the agent.",
+    )
+    for raw_p in clean_prompts:
+        assert _ensure_target_speaker_scope(raw_p, "caller", include_entities=False) == raw_p
+
+    # End-to-end via materialize_speech for S4 #7 exact prompt pattern
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+    res_s4_7 = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 6,
+            "tts_backend": "cartesia",
+            "prompt": (
+                "Transcribe the dialogue and extract the caller's corporate tax challan "
+                "GSTIN, IFSC, amount, and OTP."
+            ),
+        },
+        seed=907,
+        split="test",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_s4_7.verifier_id == "spoken_entities.v1"
+    assert expected_directive in res_s4_7.prompt
+    assert '"transcript"' in res_s4_7.prompt
+    assert '"entities"' in res_s4_7.prompt
+
+
+def test_wave3_p2_6_and_p2_8_dialogue_variety_long_turns_and_agent_rir(
+    tmp_path: Path,
+) -> None:
+    """P2-6 & P2-8: 7 distinct banking/GST flows, continuous lakh/crore amounts, 30-40s turns & agent RIR."""
+    from fi.alk.synth.speech.dialogue import DIALOGUE_FLOW_IDS, generate_dialogue_script
+
+    assert len(DIALOGUE_FLOW_IDS) >= 6
+
+    # 1. Seed diversity across 16 scenarios: rich flow variety, continuous amounts, varied scripts
+    seen_flows: set[str] = set()
+    seen_amounts: set[int] = set()
+    seen_openings: set[str] = set()
+    for idx in range(16):
+        split = "train" if idx % 2 == 0 else "test"
+        sc = generate_dialogue_script(
+            domain="hinglish_support",
+            split=split,
+            seed=1200 + idx * 17,
+            language="hinglish",
+            n_turns=8,
+            include_repair=True,
+        )
+        assert sc.flow_id in DIALOGUE_FLOW_IDS
+        seen_flows.add(sc.flow_id)
+        seen_amounts.add(int(sc.entities["amount"]))
+        seen_openings.add(sc.turns[0].text)
+        assert is_valid_gstin(sc.entities["gstin"])
+        assert is_valid_pan(sc.entities["pan"])
+        assert is_valid_ifsc(sc.entities["ifsc"])
+
+    assert len(seen_flows) >= 5, f"expected >=5 distinct dialogue flows, got {seen_flows}"
+    assert len(seen_amounts) >= 12, f"expected >=12 continuous randomized amounts, got {seen_amounts}"
+    assert len(seen_openings) >= 8, f"expected varied agent scripts, got {len(seen_openings)}"
+
+    # 2. Brief-driven flow routing covers all 7 banking/GST/NEFT/RTGS/Challan/KYC/Remittance flows
+    brief_to_flow = [
+        ("Urgent supplier RTGS vendor payout settlement", "rtgs_vendor_payout"),
+        ("GSTR-3B GST filing correction ledger debit", "gst_filing_correction"),
+        ("New NEFT beneficiary transfer verification", "neft_beneficiary_transfer"),
+        ("Quarterly corporate tax challan clearance", "corporate_tax_challan"),
+        ("Annual KYC reverification and daily limit upgrade", "kyc_account_reverification"),
+        ("Working capital loan disbursal drawdown tranche", "loan_disbursal_drawdown"),
+        ("Treasury outward remittance escrow release", "inward_outward_remittance"),
+    ]
+    for brief_text, expected_flow in brief_to_flow:
+        sc_b = generate_dialogue_script(
+            domain="hinglish_support",
+            split="test",
+            seed=1301,
+            language="hinglish",
+            n_turns=8,
+            brief=brief_text,
+        )
+        assert sc_b.flow_id == expected_flow
+
+    # 3. 30-45s / multi-turn brief defaults to 6-8 turns (even if n_turns omitted or set to 4)
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+    res_long = materialize_speech(
+        {
+            "domain": "banking_ivr",
+            "mode": "dialogue",
+            "brief": "30-45s multi-turn Hinglish corporate tax challan call with barge-in",
+            "language": "hinglish",
+            "tts_backend": "cartesia",
+        },
+        seed=1401,
+        split="test",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_long.quality["passed"] is True, f"long dialogue failed critic: {res_long.quality}"
+    assert 6 <= res_long.metadata["num_turns"] <= 8
+    assert 28.0 <= res_long.metadata["duration_s"] <= 45.0
+    assert res_long.metadata["dialogue_flow"] == "corporate_tax_challan"
+
+    res_bumped = materialize_speech(
+        {
+            "domain": "hinglish_support",
+            "mode": "dialogue",
+            "n_turns": 4,
+            "brief": "35-45s multi-turn NEFT beneficiary call over noisy telephony",
+            "tts_backend": "cartesia",
+        },
+        seed=1402,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_bumped.quality["passed"] is True, f"bumped dialogue failed critic: {res_bumped.quality}"
+    assert res_bumped.metadata["num_turns"] >= 6
+    assert res_bumped.metadata["dialogue_flow"] == "neft_beneficiary_transfer"
+
+    # 4. Subtle room RIR applied on the agent leg across all realistic telephony presets without hurting critic
+    for idx, preset in enumerate(("office_hum", "street_traffic", "car_cabin", "cafe_babble", "voip_jitter")):
+        res_rir = materialize_speech(
+            {
+                "domain": "hinglish_support",
+                "mode": "dialogue",
+                "n_turns": 6,
+                "acoustic_profile": preset,
+                "tts_backend": "cartesia",
+            },
+            seed=1450 + idx,
+            split="train",
+            tts_backend=backend,
+            cache_dir=tmp_path / "cache",
+        )
+        assert res_rir.quality["passed"] is True, f"preset {preset} failed critic: {res_rir.quality}"
+        assert res_rir.metadata["speaker_rir_presets"]["agent"] == "call_center_hall"
+        agent_tel = res_rir.metadata["channel_telemetry"]["agent"]
+        assert agent_tel["rir_preset"] == "call_center_hall"
+        assert 0.0 < float(agent_tel["rir_wet_mix"]) < 1.0
+
+
+
 
 
 

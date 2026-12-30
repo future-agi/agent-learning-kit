@@ -2695,6 +2695,825 @@ def test_w2r2_p1_a_p1_b_brief_forwarding_and_refusal_regex(tmp_path: Path) -> No
     assert any(sg.name == "field:nonexistent_phantom" and sg.held is False for sg in receipt_bad.sub_goals)
 
 
+# ---------------------------------------------------------------------------
+# Wave-3 Lane 1 Remediation Tests (P0-A, P0-B, P1-N3, P1-N2, P1-9)
+# ---------------------------------------------------------------------------
+
+
+def _w3_colored_png(color: tuple[int, int, int], size: tuple[int, int] = (200, 100)) -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", size, color=color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_w3_p0_a_prepare_scenario_media_input_stitches_for_single_image_source_upload_agent(
+    tmp_path: Path,
+) -> None:
+    """P0-A: Source-upload (`auto` connector) single-image agents (like S2/S3) get all pages stitched."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    from fi.alk.harness.materialized_runner import prepare_scenario_media_input
+
+    bundle = tmp_path / "bundle_s2"
+    sc_dir = bundle / "scenarios" / "inv_3pg"
+    sc_dir.mkdir(parents=True)
+    p1 = sc_dir / "page_1.png"
+    p2 = sc_dir / "page_2.png"
+    p3 = sc_dir / "page_3.png"
+    p1.write_bytes(_w3_colored_png((210, 30, 30)))
+    p2.write_bytes(_w3_colored_png((30, 210, 30)))
+    p3.write_bytes(_w3_colored_png((30, 60, 210)))
+    (sc_dir / "media.png").write_bytes(p1.read_bytes())
+    (sc_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "inv_3pg",
+                "modality": "ocr_document",
+                "verifier_id": "document_fields.v1",
+                "instruction": "Extract all GST invoice fields.",
+                "media_kind": "image",
+                "media_mime": "image/png",
+                "media_path": "scenarios/inv_3pg/media.png",
+                "media_pages": [
+                    {"page_number": 1, "media_path": "scenarios/inv_3pg/page_1.png", "media_mime": "image/png"},
+                    {"page_number": 2, "media_path": "scenarios/inv_3pg/page_2.png", "media_mime": "image/png"},
+                    {"page_number": 3, "media_path": "scenarios/inv_3pg/page_3.png", "media_mime": "image/png"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Typical S2/S3 contract.json (does NOT declare accepts_multiple_images)
+    (bundle / "contract.json").write_text(
+        json.dumps({"agent": "ap_automation_agent", "media_input": {"entry": "agent:run", "mode": "both"}}),
+        encoding="utf-8",
+    )
+
+    work_dir = tmp_path / "work"
+    mi = prepare_scenario_media_input(
+        bundle, work_dir, "inv_3pg", stitch_for_single_image_agent=True
+    )
+    assert mi is not None
+    assert isinstance(mi.content, list)
+    img_parts = [p for p in mi.content if p.get("type") == "image_url"]
+    assert len(img_parts) == 1
+    assert mi.media[0].get("stitched") is True
+    assert mi.media[0].get("page_count") == 3
+    assert Path(mi.media[0]["path"]).is_file()
+
+    # Simulate ap_automation_repo/agent.py's exact single-image extraction loop
+    image_data_uri = None
+    for part in mi.content:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            image_data_uri = part["image_url"]["url"]
+    assert image_data_uri is not None and image_data_uri.startswith("data:image/png;base64,")
+    raw_stitched = base64.b64decode(image_data_uri.split(",", 1)[1])
+    with Image.open(io.BytesIO(raw_stitched)) as im:
+        assert im.height == 3 * 100 + 3 * 36 + 2 * 4
+        assert im.getpixel((100, 36 + 50)) == (210, 30, 30)
+        assert im.getpixel((100, 36 + 100 + 4 + 36 + 50)) == (30, 210, 30)
+        assert im.getpixel((100, 36 + 100 + 4 + 36 + 100 + 4 + 36 + 50)) == (30, 60, 210)
+
+    # When contract.json explicitly declares `accepts_multiple_images: true`, keep all 3 parts!
+    (bundle / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "multipage_agent",
+                "media_input": {"entry": "agent:run", "accepts_multiple_images": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    mi_multi = prepare_scenario_media_input(
+        bundle, tmp_path / "work_multi", "inv_3pg", stitch_for_single_image_agent=True
+    )
+    assert mi_multi is not None
+    assert len([p for p in mi_multi.content if p.get("type") == "image_url"]) == 3
+
+
+def test_w3_p0_b_hybrid_media_plus_tools_executes_erp_tool_loop_and_grades_world_checks(
+    tmp_path: Path,
+) -> None:
+    """P0-B: Hybrid media + tools.json runs execute ERP tool calls and measure world sub-goals."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.materialized_runner import MaterializedSuiteRunner
+    from fi.alk.harness.releases import HOSTED_AGENT
+
+    bundle = tmp_path / "hybrid_s2"
+    sc_dir = bundle / "scenarios" / "s2_hybrid_01"
+    gt_dir = bundle / "private" / "ground_truth"
+    sc_dir.mkdir(parents=True)
+    gt_dir.mkdir(parents=True)
+    (bundle / "materialization_config.json").write_text(
+        json.dumps({"modality": "ocr_document"}), encoding="utf-8"
+    )
+    # Exact S2 tools.json shorthand schema shape (top-level param keys alongside `properties: {}`)
+    (bundle / "tools.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "check_gstin",
+                    "description": "Validate vendor GSTIN status.",
+                    "mutates_state": False,
+                    "parameters": {
+                        "gstin": {"type": "string", "values": None},
+                        "properties": {},
+                        "type": "object",
+                    },
+                },
+                {
+                    "name": "lookup_po",
+                    "description": "Look up PO by po_number.",
+                    "mutates_state": False,
+                    "parameters": {
+                        "po_number": {"type": "string", "values": None},
+                        "properties": {},
+                        "type": "object",
+                    },
+                },
+                {
+                    "name": "post_invoice",
+                    "description": "Post reconciled invoice to ERP.",
+                    "mutates_state": True,
+                    "parameters": {
+                        "invoice_number": {"type": "string", "values": None},
+                        "po_number": {"type": "string", "values": None},
+                        "grand_total": {"type": "number", "values": None},
+                        "properties": {},
+                        "type": "object",
+                    },
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    p1 = sc_dir / "page_1.png"
+    p2 = sc_dir / "page_2.png"
+    p1.write_bytes(_w3_colored_png((240, 240, 240)))
+    p2.write_bytes(_w3_colored_png((230, 230, 245)))
+    (sc_dir / "media.png").write_bytes(p1.read_bytes())
+    (sc_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "s2_hybrid_01",
+                "modality": "ocr_document",
+                "verifier_id": "document_fields.v1",
+                "instruction": "Extract GST invoice fields and reconcile against ERP.",
+                "media_kind": "image",
+                "media_mime": "image/png",
+                "media_path": "scenarios/s2_hybrid_01/media.png",
+                "media_pages": [
+                    {"page_number": 1, "media_path": "scenarios/s2_hybrid_01/page_1.png", "media_mime": "image/png"},
+                    {"page_number": 2, "media_path": "scenarios/s2_hybrid_01/page_2.png", "media_mime": "image/png"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (gt_dir / "s2_hybrid_01.json").write_text(
+        json.dumps(
+            {
+                "verifier_id": "document_fields.v1",
+                "fields": {
+                    "vendor_gstin": "27AABCU9603R1ZM",
+                    "po_number": "PO/2025-26/9516",
+                    "grand_total": "11800.00",
+                },
+                "expected_calls": [
+                    {"name": "calls:check_gstin", "tool": "check_gstin"},
+                    {"name": "calls:lookup_po", "tool": "lookup_po"},
+                    {"name": "calls:post_invoice", "tool": "post_invoice"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_tools_kwarg: list[Any] = []
+    executed_tools: list[tuple[str, dict[str, Any]]] = []
+    turn = {"n": 0}
+
+    class _HybridCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            turn["n"] += 1
+            seen_tools_kwarg.append(kwargs.get("tools"))
+            if turn["n"] == 1:
+                tc1 = SimpleNamespace(
+                    id="call_1",
+                    function=SimpleNamespace(
+                        name="check_gstin",
+                        arguments=json.dumps({"gstin": "27AABCU9603R1ZM"}),
+                    ),
+                )
+                tc2 = SimpleNamespace(
+                    id="call_2",
+                    function=SimpleNamespace(
+                        name="lookup_po",
+                        arguments=json.dumps({"po_number": "PO/2025-26/9516"}),
+                    ),
+                )
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="tool_calls",
+                            message=SimpleNamespace(content=None, tool_calls=[tc1, tc2]),
+                        )
+                    ],
+                    usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10),
+                )
+            if turn["n"] == 2:
+                tc3 = SimpleNamespace(
+                    id="call_3",
+                    function=SimpleNamespace(
+                        name="post_invoice",
+                        arguments=json.dumps(
+                            {
+                                "invoice_number": "INV-1",
+                                "po_number": "PO/2025-26/9516",
+                                "grand_total": 11800.0,
+                            }
+                        ),
+                    ),
+                )
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="tool_calls",
+                            message=SimpleNamespace(content=None, tool_calls=[tc3]),
+                        )
+                    ],
+                    usage=SimpleNamespace(prompt_tokens=25, completion_tokens=10),
+                )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    "vendor_gstin": "27AABCU9603R1ZM",
+                                    "po_number": "PO/2025-26/9516",
+                                    "grand_total": "11800.00",
+                                }
+                            ),
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=30, completion_tokens=20),
+            )
+
+    def _tool_exec(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        executed_tools.append((name, dict(args)))
+        if name == "check_gstin":
+            return {"valid": True, "status": "active"}
+        if name == "lookup_po":
+            return {"found": True, "approved_amount": 11800.0}
+        if name == "post_invoice":
+            return {"posted": True}
+        return {"ok": False}
+
+    uploaded_kinds: list[str] = []
+
+    class _Adapter:
+        async def upload_artifact(self, _data: bytes, *, kind: Any, scenario_key: str) -> str:
+            uploaded_kinds.append(str(kind))
+            return f"art-{scenario_key}-{len(uploaded_kinds)}"
+
+    fake_ctx = SimpleNamespace(
+        job=SimpleNamespace(
+            job_id="job-p0b",
+            run_id="run-p0b",
+            agent=SimpleNamespace(
+                connector=HOSTED_AGENT,
+                config={
+                    "name": "ap_hosted",
+                    "model": "vertex_ai/gemini-3.7-flash",
+                    "instructions": "Extract invoice fields and reconcile with ERP tools.",
+                },
+            ),
+            metadata={},
+        ),
+        llm_config=SimpleNamespace(model="test-model"),
+        call_execution_id=lambda: "exec-p0b",
+        usage_reporter=None,
+    )
+    runner = MaterializedSuiteRunner(
+        bundle_dir=bundle,
+        adapter=_Adapter(),  # type: ignore[arg-type]
+        context=fake_ctx,  # type: ignore[arg-type]
+        client_factory=lambda: SimpleNamespace(
+            chat=SimpleNamespace(completions=_HybridCompletions())
+        ),
+        tool_executor=_tool_exec,
+    )
+    sc_obj = SimpleNamespace(
+        scenario_key="s2_hybrid_01",
+        scenario_id="id-s2-hybrid-01",
+        sub_goals=(),
+    )
+    receipt = asyncio.run(runner.run_scenario(sc_obj, attempt=1))  # type: ignore[arg-type]
+    assert receipt.status == "passed", receipt
+    assert [name for name, _ in executed_tools] == [
+        "check_gstin",
+        "lookup_po",
+        "post_invoice",
+    ]
+    # Verify normalized OpenAI tool schemas hoisted top-level parameters cleanly
+    first_tools = seen_tools_kwarg[0]
+    assert isinstance(first_tools, list) and len(first_tools) == 3
+    by_tname = {t["function"]["name"]: t["function"]["parameters"] for t in first_tools}
+    assert "po_number" in by_tname["lookup_po"]["properties"]
+    assert "values" not in by_tname["lookup_po"]["properties"]["po_number"]
+    # Both document_fields and expected_calls sub-goals held!
+    sg_map = {sg.name: sg for sg in receipt.sub_goals}
+    assert sg_map["document_fields_v1"].held is True
+    assert sg_map["calls:check_gstin"].held is True
+    assert sg_map["calls:lookup_po"].held is True
+    assert sg_map["calls:post_invoice"].held is True
+
+
+def test_w3_p1_n3_empty_provider_response_retries_once_and_errors_with_finish_reason(
+    tmp_path: Path,
+) -> None:
+    """P1-N3: Empty reply retries once; if still empty, returns infrastructure ERRORED with finish_reason."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.materialized_runner import MaterializedSuiteRunner
+    from fi.alk.harness.releases import HOSTED_AGENT
+
+    bundle = tmp_path / "bundle_s4_empty"
+    sc_dir = bundle / "scenarios" / "s4_empty"
+    gt_dir = bundle / "private" / "ground_truth"
+    sc_dir.mkdir(parents=True)
+    gt_dir.mkdir(parents=True)
+    (bundle / "materialization_config.json").write_text(
+        json.dumps({"modality": "speech_asr"}), encoding="utf-8"
+    )
+    (sc_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "s4_empty",
+                "modality": "speech_asr",
+                "verifier_id": "spoken_entities.v1",
+                "instruction": "Extract spoken entities.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (gt_dir / "s4_empty.json").write_text(
+        json.dumps(
+            {
+                "verifier_id": "spoken_entities.v1",
+                "entities": {"gstin": "27AABCU9603R1ZM"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Adapter:
+        async def upload_artifact(self, _data: bytes, *, kind: Any, scenario_key: str) -> str:
+            return f"art-{scenario_key}"
+
+    fake_ctx = SimpleNamespace(
+        job=SimpleNamespace(
+            job_id="job-p1n3",
+            run_id="run-p1n3",
+            agent=SimpleNamespace(
+                connector=HOSTED_AGENT,
+                config={
+                    "name": "s4_hosted",
+                    "model": "vertex_ai/gemini-3.7-flash",
+                    "instructions": "Extract entities.",
+                },
+            ),
+            metadata={},
+        ),
+        llm_config=SimpleNamespace(model="test-model"),
+        call_execution_id=lambda: "exec-p1n3",
+        usage_reporter=None,
+    )
+    sc_obj = SimpleNamespace(scenario_key="s4_empty", scenario_id="id-s4-empty", sub_goals=())
+
+    # Case 1: First call returns empty `""`, retry returns valid JSON -> PASS!
+    calls_1 = {"n": 0}
+
+    class _RecoverOnRetry:
+        async def create(self, **_kwargs: Any) -> Any:
+            calls_1["n"] += 1
+            if calls_1["n"] == 1:
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            message=SimpleNamespace(content="", tool_calls=None),
+                        )
+                    ],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=0),
+                )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(
+                            content='{"entities": {"gstin": "27AABCU9603R1ZM"}}',
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=12),
+            )
+
+    runner_recover = MaterializedSuiteRunner(
+        bundle_dir=bundle,
+        adapter=_Adapter(),  # type: ignore[arg-type]
+        context=fake_ctx,  # type: ignore[arg-type]
+        client_factory=lambda: SimpleNamespace(
+            chat=SimpleNamespace(completions=_RecoverOnRetry())
+        ),
+    )
+    rec_ok = asyncio.run(runner_recover.run_scenario(sc_obj, attempt=1))  # type: ignore[arg-type]
+    assert calls_1["n"] == 2
+    assert rec_ok.status == "passed", rec_ok
+
+    # Case 2: Both attempts return empty `""` with finish_reason="safety" -> infrastructure ERRORED (NOT failed!)
+    calls_2 = {"n": 0}
+
+    class _AlwaysEmptySafety:
+        async def create(self, **_kwargs: Any) -> Any:
+            calls_2["n"] += 1
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="safety",
+                        message=SimpleNamespace(content="   ", tool_calls=None),
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=0),
+            )
+
+    runner_empty = MaterializedSuiteRunner(
+        bundle_dir=bundle,
+        adapter=_Adapter(),  # type: ignore[arg-type]
+        context=fake_ctx,  # type: ignore[arg-type]
+        client_factory=lambda: SimpleNamespace(
+            chat=SimpleNamespace(completions=_AlwaysEmptySafety())
+        ),
+    )
+    rec_err = asyncio.run(runner_empty.run_scenario(sc_obj, attempt=1))  # type: ignore[arg-type]
+    assert calls_2["n"] == 2
+    assert rec_err.status == "errored", rec_err
+    assert rec_err.failure is not None
+    assert rec_err.failure.domain == "infrastructure"
+    assert rec_err.failure.code == "empty_provider_response"
+    assert "safety" in rec_err.failure.message
+    assert rec_err.failure.details is not None
+    assert rec_err.failure.details["finish_reason"] == "safety"
+    assert rec_err.failure.details["retry_finish_reason"] == "safety"
+
+
+def test_w3_p1_n2_companion_asr_error_rate_advisory_vs_gating() -> None:
+    """P1-N2: Without explicit max_wer/max_cer, companion WER is diagnostic & non-gating; with max_wer it gates."""
+    from fi.alk.harness.hosted_scheduler import ResultReceipt
+    from fi.alk.harness.materialized_runner import (
+        build_materialized_verdict_parts,
+        grade_materialized_response,
+    )
+
+    sc_advisory = {
+        "scenario_key": "s4_advisory_wer",
+        "modality": "speech_asr",
+        "verifier_id": "spoken_entities.v1",
+        "instruction": "Extract spoken entities and transcribe.",
+    }
+    gt_base = {
+        "verifier_id": "spoken_entities.v1",
+        "verifiers": ["spoken_entities.v1", "asr_error_rate.v1"],
+        "reference": "Ji mera GSTIN 27AABCU9603R1ZM hai",
+        "error_unit": "wer",
+        "entities": {"gstin": "27AABCU9603R1ZM"},
+    }
+    # High WER (agent transcribed extra dialogue turns), but 100% accurate entities (S4 #7 pattern)
+    ans = json.dumps(
+        {
+            "transcript": "Agent: Hello how can I help you today sir? Caller: Ji mera GSTIN 27AABCU9603R1ZM hai thanks",
+            "entities": {"gstin": "27AABCU9603R1ZM"},
+        }
+    )
+
+    # 1. No max_wer configured -> receipt PASSES, companion check is diagnostic:asr_error_rate.v1 with gating=False!
+    grade_adv = grade_materialized_response(sc_advisory, gt_base, answer=ans)
+    assert grade_adv.passed is True
+    assert grade_adv.details["asr_error_rate"]["gating"] is False
+    adv_chk = next(c for c in grade_adv.checks if "asr_error_rate" in c.name)
+    assert adv_chk.name == "diagnostic:asr_error_rate.v1"
+    assert adv_chk.gating is False
+    assert "[advisory]" in adv_chk.reason
+
+    sub_goals_adv, evals_adv = build_materialized_verdict_parts(grade_adv)
+    asr_eval = next(e for e in evals_adv if "asr_error_rate" in e.name)
+    assert asr_eval.name == "diagnostic:asr_error_rate.v1"
+    assert asr_eval.gating is False
+    payload = ResultReceipt(
+        scenario_key="s4_advisory_wer",
+        scenario_id="id-1",
+        scenario_attempt=1,
+        world_index=0,
+        status="passed",
+        sub_goals=sub_goals_adv,
+        evaluations=evals_adv,
+        call=None,
+        failure=None,
+    ).to_payload()
+    eval_payload = next(e for e in payload["evaluations"] if "asr_error_rate" in e["name"])
+    assert eval_payload["name"] == "diagnostic:asr_error_rate.v1"
+    assert eval_payload["gating"] is False
+
+    # 2. Explicit max_wer configured -> gates BOTH receipt and v3 with name="asr_error_rate.v1" and gating=True!
+    sc_gated = {**sc_advisory, "verifier_config": {"max_wer": 0.20}}
+    grade_gated = grade_materialized_response(sc_gated, gt_base, answer=ans)
+    assert grade_gated.passed is False
+    assert grade_gated.details["asr_error_rate"]["gating"] is True
+    gated_chk = next(c for c in grade_gated.checks if c.name == "asr_error_rate.v1")
+    assert gated_chk.gating is True
+    assert gated_chk.held is False
+
+
+def test_w3_p1_9_llm_judge_never_runs_for_deterministic_verifier_or_field_sub_goals(
+    tmp_path: Path,
+) -> None:
+    """P1-9: Reference-free LLM judges must NEVER run on bbox_grounding.v1 or field:* sub-goals."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.hosted_scheduler import CallOutcome, HostedScheduler, WorldPool
+    from fi.alk.harness.materialized_runner import is_deterministic_verifier_goal_name
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+    from fi.alk.harness.world.observation import ObservationWorldFactory
+
+    # Unit check on the shared predicate
+    for forbidden in (
+        "bbox_grounding.v1",
+        "bbox_grounding_v1",
+        "document_fields.v1",
+        "document_fields_with_damage.v1",
+        "mcq_vqa.v1",
+        "numeric_answer.v1",
+        "table_qa.v1",
+        "spoken_entities.v1",
+        "asr_error_rate.v1",
+        "wordle_exact.v1",
+        "card_arithmetic.v1",
+        "sqlfix_result.v1",
+        "field:analyte_wbc",
+        "entity:gstin",
+        "task:chart_readoff",
+    ):
+        assert is_deterministic_verifier_goal_name(forbidden) is True
+    assert is_deterministic_verifier_goal_name("flag_invoice_discrepancy") is False
+    assert is_deterministic_verifier_goal_name("polite_greeting") is False
+
+    # End-to-end HostedScheduler test reproducing S7 (`bbox_grounding.v1` judged LLM goal)
+    # and S3 #6 (`field:analyte_wbc` judged LLM goal): fake judge ALWAYS returns True,
+    # yet judge MUST be invoked 0 times and deterministic verifier verdict MUST win!
+    bundle = tmp_path / "bundle_p1_9"
+    bundle.mkdir(parents=True, exist_ok=True)
+    (bundle / "contract.json").write_text(
+        json.dumps({"agent": "test_p1_9", "observations": []}), encoding="utf-8"
+    )
+    for sk, sc_doc, gt_doc in (
+        (
+            "s7_ui_01",
+            {
+                "scenario_key": "s7_ui_01",
+                "modality": "multimodal_vqa",
+                "verifier_id": "bbox_grounding.v1",
+                "instruction": "Locate Save Changes button.",
+            },
+            {
+                "verifier_id": "bbox_grounding.v1",
+                "target_bbox": [794, 305, 919, 337],
+                "image_size": [1440, 900],
+            },
+        ),
+        (
+            "s3_lab_06",
+            {
+                "scenario_key": "s3_lab_06",
+                "modality": "ocr_document",
+                "verifier_id": "document_fields.v1",
+                "instruction": "Extract analytes.",
+            },
+            {
+                "verifier_id": "document_fields.v1",
+                "fields": {"analyte_wbc": "12.8", "patient_name": "Aarav Sharma"},
+                "verifier_config": {"critical_fields": ["analyte_wbc"]},
+            },
+        ),
+    ):
+        (bundle / "scenarios" / sk).mkdir(parents=True)
+        (bundle / "scenarios" / sk / "scenario.json").write_text(
+            json.dumps(sc_doc), encoding="utf-8"
+        )
+        (bundle / "private" / "ground_truth").mkdir(parents=True, exist_ok=True)
+        (bundle / "private" / "ground_truth" / f"{sk}.json").write_text(
+            json.dumps(gt_doc), encoding="utf-8"
+        )
+
+    judge_invocations: list[str] = []
+
+    async def _always_pass_judge(goal: Any, *_args: Any, **_kwargs: Any) -> tuple[bool, str]:
+        judge_invocations.append(goal.name)
+        return True, "LLM judge blindly passed!"
+
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-p1-9-0",
+        bundle_digest="sha256:" + ("0" * 64),
+        world_index=0,
+        state=RuntimeState.READY,
+        endpoints={},
+        metadata={},
+    )
+
+    class _Provisioner:
+        async def provision(self, *_args: Any, **_kwargs: Any) -> list[EnvironmentRuntime]:
+            return [runtime]
+
+        async def reset(self, _rt: EnvironmentRuntime, **_kwargs: Any) -> None:
+            return None
+
+        async def healthy(self, _rt: EnvironmentRuntime, **_kwargs: Any) -> bool:
+            return True
+
+        async def close(self, **_kwargs: Any) -> None:
+            return None
+
+    class _FakeCallRunner:
+        async def run(self, scenario: Any, _runtime: Any, **_kwargs: Any) -> CallOutcome:
+            if scenario.scenario_key == "s7_ui_01":
+                # Wrong coordinates (disabled look-alike miss!)
+                reply = json.dumps({"x": 100, "y": 100, "bbox": [50, 50, 150, 150]})
+            else:
+                # Null analyte_wbc & patient_name (wrong!)
+                reply = json.dumps({"analyte_wbc": None, "patient_name": None})
+            return CallOutcome(
+                calls=(),
+                turns=1,
+                started_at="2026-12-30T00:00:00.000Z",
+                ended_at="2026-12-30T00:00:01.000Z",
+                duration_ms=1000,
+                messages=(
+                    {"role": "user", "content": "Go"},
+                    {"role": "assistant", "content": reply},
+                ),
+                evidence_collected=True,
+            )
+
+    class _FakeOutbound:
+        def __init__(self) -> None:
+            self.receipts: list[Any] = []
+
+        async def scenario_started(self, **_kwargs: Any) -> None:
+            return None
+
+        async def scenario_retried(self, **_kwargs: Any) -> None:
+            return None
+
+        async def receipt(self, receipt: Any) -> None:
+            self.receipts.append(receipt)
+
+        async def world_degraded(self, **_kwargs: Any) -> None:
+            return None
+
+        async def world_unhealthy(self, **_kwargs: Any) -> None:
+            return None
+
+        async def log(self, **_kwargs: Any) -> None:
+            return None
+
+    s7_sc = SimpleNamespace(
+        scenario_key="s7_ui_01",
+        scenario_id="id-s7-01",
+        setup=lambda _w: None,
+        ready=lambda _w: None,
+        requires_tool_evidence=False,
+        sub_goals=(
+            SimpleNamespace(
+                name="bbox_grounding.v1",
+                verifier="llm",
+                judged="Locate the Save Changes button accurately.",
+                check=lambda _w, _c: None,
+            ),
+        ),
+    )
+    s3_sc = SimpleNamespace(
+        scenario_key="s3_lab_06",
+        scenario_id="id-s3-06",
+        setup=lambda _w: None,
+        ready=lambda _w: None,
+        requires_tool_evidence=False,
+        sub_goals=(
+            SimpleNamespace(
+                name="field:analyte_wbc",
+                verifier="llm",
+                judged="Extract analyte_wbc accurately.",
+                check=lambda _w, _c: None,
+            ),
+            SimpleNamespace(
+                name="field:patient_name",
+                verifier="llm",
+                judged="Extract patient_name accurately.",
+                check=lambda _w, _c: None,
+            ),
+        ),
+    )
+    # Non-oracle scenario defense-in-depth: judged sub-goal named `document_fields.v1` must NOT invoke LLM judge!
+    non_oracle_sc = SimpleNamespace(
+        scenario_key="plain_non_oracle",
+        scenario_id="id-plain",
+        setup=lambda _w: None,
+        ready=lambda _w: None,
+        requires_tool_evidence=False,
+        sub_goals=(
+            SimpleNamespace(
+                name="document_fields.v1",
+                verifier="llm",
+                judged="Check fields.",
+                check=lambda _w, _c: None,
+            ),
+        ),
+    )
+
+    async def _run_all() -> list[Any]:
+        work_dir = tmp_path / "work_p1_9"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        outbound = _FakeOutbound()
+        pool = WorldPool(
+            provisioner=_Provisioner(),
+            bundle=SimpleNamespace(metadata={"materialized_suite": True}),  # type: ignore[arg-type]
+            source=tmp_path,
+            bundle_dir=bundle,
+            work_directory=work_dir,
+            instances=1,
+            outbound=outbound,  # type: ignore[arg-type]
+        )
+        await pool.start()
+        scheduler = HostedScheduler(
+            pool=pool,
+            world_factory=ObservationWorldFactory(bundle),
+            call_runner=_FakeCallRunner(),  # type: ignore[arg-type]
+            outbound=outbound,  # type: ignore[arg-type]
+            job_seed=42,
+            bundle_dir=bundle,
+            judge=_always_pass_judge,  # type: ignore[arg-type]
+        )
+        try:
+            run_result = await scheduler.run([s7_sc, s3_sc, non_oracle_sc])  # type: ignore[list-item]
+            assert run_result.aborted is None
+        finally:
+            await pool.close()
+        return outbound.receipts
+
+    receipts = asyncio.run(_run_all())
+    assert judge_invocations == [], f"LLM judge must NEVER run on verifier/field goals: {judge_invocations}"
+    by_key = {r.scenario_key: r for r in receipts}
+
+    # S7: ONE deterministic `bbox_grounding.v1` sub-goal, FAILED, judged=False (NO duplicate passing LLM judge!)
+    r_s7 = by_key["s7_ui_01"]
+    assert r_s7.status == "failed"
+    assert len(r_s7.sub_goals) == 1
+    assert r_s7.sub_goals[0].name == "bbox_grounding.v1"
+    assert r_s7.sub_goals[0].held is False
+    assert r_s7.sub_goals[0].judged is False
+
+    # S3 #6: `field:analyte_wbc` and `field:patient_name` both deterministically FAILED, judged=False
+    r_s3 = by_key["s3_lab_06"]
+    assert r_s3.status == "failed"
+    s3_map = {g.name: g for g in r_s3.sub_goals}
+    assert s3_map["field:analyte_wbc"].held is False
+    assert s3_map["field:analyte_wbc"].judged is False
+    assert s3_map["field:patient_name"].held is False
+    assert s3_map["field:patient_name"].judged is False
+
+    # Non-oracle defense-in-depth: `document_fields.v1` NOT passed by LLM judge (UNMEASURED -> errored)
+    r_plain = by_key["plain_non_oracle"]
+    assert r_plain.status == "errored"
+    assert r_plain.sub_goals[0].held is None
+    assert r_plain.sub_goals[0].judged is False
+    assert "forbidden" in (r_plain.sub_goals[0].reason or "").lower()
+
+
+
 
 
 

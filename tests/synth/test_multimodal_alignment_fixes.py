@@ -742,5 +742,156 @@ def test_wave2_p1_3_materialize_visual_dashboard_wires_brief_and_spec(
         assert critique_vqa(res.ground_truth, prompt=res.prompt) == []
 
 
+# ---------------------------------------------------------------------------
+# 6. Wave-3 Lane 3 Regression Tests (P1-N6: Overlay-Aware UI MCQs)
+# ---------------------------------------------------------------------------
+
+
+def test_wave3_p1_n6_overlay_aware_ui_mcq_templates(
+    live_chromium: str,
+) -> None:
+    """P1-N6: SaaS UI mcq_vqa.v1 scenarios with overlays/disabled_lookalike prioritize overlay MCQs."""
+    from fi.alk.synth.multimodal.ui import OVERLAY_UI_MCQ_TEMPLATE_IDS, _question_leaks_answer
+
+    assert set(OVERLAY_UI_MCQ_TEMPLATE_IDS) == {
+        "modal_primary_action_mcq",
+        "dropdown_active_option_mcq",
+        "toast_message_action_mcq",
+        "disabled_vs_enabled_control_mcq",
+    }
+
+    cases = [
+        # S7 #5: Desktop Issue Tracker Modal MCQ (test split)
+        (
+            {
+                "domain": "ui",
+                "skin": "issue_tracker",
+                "task_type": "mcq",
+                "viewport": "desktop",
+                "overlays": ["modal"],
+                "disabled_lookalike": True,
+                "prompt": "Inspect the open modal dialog and answer the question below.",
+            },
+            "test",
+            "modal_primary_action_mcq",
+        ),
+        # S7 #7: Mobile Admin Modal MCQ (train split)
+        (
+            {
+                "domain": "ui",
+                "skin": "admin_console",
+                "task_type": "mcq",
+                "viewport": "mobile",
+                "overlays": ["modal"],
+                "target_label": "Confirm Export",
+            },
+            "train",
+            "modal_primary_action_mcq",
+        ),
+        # S7 #9: Mobile Issue Tracker Dropdown MCQ (test split)
+        (
+            {
+                "domain": "ui",
+                "skin": "issue_tracker",
+                "task_type": "mcq",
+                "viewport": "mobile",
+                "overlays": ["dropdown"],
+                "prompt": "Select the topmost menu option in the expanded dropdown menu.",
+            },
+            "test",
+            "dropdown_active_option_mcq",
+        ),
+        # Toast overlay MCQ (default toast message)
+        (
+            {
+                "domain": "ui",
+                "skin": "billing",
+                "task_type": "mcq",
+                "viewport": "desktop",
+                "overlays": ["toast"],
+            },
+            "train",
+            "toast_message_action_mcq",
+        ),
+        # Disabled lookalike vs enabled toolbar control MCQ
+        (
+            {
+                "domain": "ui",
+                "skin": "settings",
+                "task_type": "mcq",
+                "viewport": "desktop",
+                "overlays": [],
+                "disabled_lookalike": True,
+            },
+            "test",
+            "disabled_vs_enabled_control_mcq",
+        ),
+        # Multi-overlay cue routing: prompt asks about disabled lookalike even when toast is shown
+        (
+            {
+                "domain": "ui",
+                "skin": "cloud_console",
+                "task_type": "mcq",
+                "viewport": "desktop",
+                "overlays": ["toast"],
+                "disabled_lookalike": True,
+                "prompt": "Identify which toolbar button is a disabled lookalike control.",
+            },
+            "train",
+            "disabled_vs_enabled_control_mcq",
+        ),
+    ]
+
+    for idx, (spec, split, expected_tid) in enumerate(cases):
+        res = materialize_visual(spec, seed=910 + idx, split=split)
+        assert res.quality["passed"] is True, f"case {idx} failed quality: {res.quality}"
+        assert res.verifier_id == "mcq_vqa.v1"
+        tasks = res.ground_truth["tasks"]
+        assert len(tasks) == 1
+        mcq = tasks[0]
+        meta = mcq["metadata"]
+        assert meta["mcq_template_id"] == expected_tid, (
+            f"case {idx}: expected {expected_tid!r}, got {meta['mcq_template_id']!r}"
+        )
+        assert meta["overlay_mcq_active"] is True
+
+        # Zero answer leakage in the generated MCQ question stem (paragraph immediately before A) options)
+        options_map = meta["options"]
+        correct_letter = str(mcq["expected"])
+        correct_text = str(options_map[correct_letter])
+        blocks = [b.strip() for b in mcq["prompt"].split("\n\n") if b.strip()]
+        opt_idx = next(i for i, b in enumerate(blocks) if b.startswith("A) "))
+        q_stem = blocks[opt_idx - 1]
+        assert not _question_leaks_answer(q_stem, correct_text), (
+            f"case {idx}: question leaked answer {correct_text!r} in {q_stem!r}"
+        )
+
+        # Verify overlay-specific ground-truth invariants
+        if expected_tid == "modal_primary_action_mcq" and spec.get("target_label"):
+            assert correct_text == spec["target_label"]
+        if expected_tid == "disabled_vs_enabled_control_mcq":
+            disabled_labels = {
+                str(d["label"]).strip().casefold()
+                for d in res.ground_truth["disabled_targets"]
+            }
+            assert correct_text.casefold() in disabled_labels
+            distractor_texts = [v for k, v in options_map.items() if k != correct_letter]
+            assert all(d.casefold() not in disabled_labels for d in distractor_texts), (
+                f"disabled_vs_enabled_control_mcq included another disabled control as distractor: {options_map}"
+            )
+
+        # Grades 1.0 PASSED cleanly via materialized_runner
+        grade = grade_materialized_response(
+            {"scenario_key": f"s7_overlay_mcq_{idx}", "verifier_id": "mcq_vqa.v1"},
+            res.ground_truth,
+            answer=json.dumps({"answer": correct_letter}),
+        )
+        assert grade.graded is True
+        assert grade.passed is True
+        assert grade.score == pytest.approx(1.0)
+        assert critique_vqa(res.ground_truth, prompt=res.prompt) == []
+
+
+
 
 

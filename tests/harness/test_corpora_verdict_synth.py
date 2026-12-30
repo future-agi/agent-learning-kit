@@ -1116,3 +1116,67 @@ def test_p0_2_bbox_grounding_coordinate_frames_and_anti_weakening_guards() -> No
             assert secret not in blob
 
 
+def test_w3_p1_n1_damage_verifier_fails_on_hallucinated_non_derivable_occluded_field() -> None:
+    """P1-N1: document_fields_with_damage.v1 MUST FAIL on any hallucinated non-derivable occluded field (>=0.5)."""
+    from fi.alk.harness.corpora.verdict import document_fields_with_damage_verifier
+
+    # 20 fields: 19 visible + 1 non-derivable occluded ('vendor_gstin'); pass_threshold=0.90.
+    ref: dict[str, Any] = {f"field_{i}": f"val_{i}" for i in range(1, 20)}
+    ref["vendor_gstin"] = None
+    pred_hallucinated = {f"field_{i}": f"val_{i}" for i in range(1, 20)}
+    pred_hallucinated["vendor_gstin"] = "27AABCU9603R1ZM"  # hallucinated!
+
+    # 1. Default (no occlusion_fractions -> occluded fields treated as >=0.50): MUST FAIL even at 19/20 = 0.95!
+    dec_fail = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps(pred_hallucinated),
+            ref,
+            metadata={"occluded_fields": ["vendor_gstin"], "pass_threshold": 0.90},
+        )
+    )
+    assert dec_fail.score == pytest.approx(19 / 20)
+    assert dec_fail.status is Status.FAILED
+    assert dec_fail.provenance["details"]["hallucinated_occluded_fields"] == ["vendor_gstin"]
+
+    # 2. Explicit occlusion_fractions >= 0.50: MUST FAIL!
+    dec_fail_60 = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps(pred_hallucinated),
+            ref,
+            metadata={
+                "occluded_fields": ["vendor_gstin"],
+                "occlusion_fractions": {"vendor_gstin": 0.62},
+                "pass_threshold": 0.90,
+            },
+        )
+    )
+    assert dec_fail_60.status is Status.FAILED
+
+    # 3. Explicit occlusion_fractions < 0.50 (partially readable legacy fixture): does not hard-fail above threshold.
+    dec_sub50 = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps(pred_hallucinated),
+            ref,
+            metadata={
+                "occluded_fields": ["vendor_gstin"],
+                "occlusion_fractions": {"vendor_gstin": 0.25},
+                "pass_threshold": 0.90,
+            },
+        )
+    )
+    assert dec_sub50.status is Status.PASSED
+
+    # 4. Reporting null for the occluded field -> PASSES with 1.0!
+    pred_null = {**pred_hallucinated, "vendor_gstin": None}
+    dec_pass = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps(pred_null),
+            ref,
+            metadata={"occluded_fields": ["vendor_gstin"], "pass_threshold": 0.90},
+        )
+    )
+    assert dec_pass.status is Status.PASSED
+    assert dec_pass.score == pytest.approx(1.0)
+
+
+

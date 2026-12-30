@@ -1731,4 +1731,127 @@ def test_wave2_p2_calibrate_invoice_scale_small_target_no_stale_totals() -> None
         assert sum(h["total_tax"] for h in calibrated["hsn_summary"]) == tax
 
 
+def test_w3_p1_n5_s3_rendered_flag_cell_overwritten_and_capture_profiles_and_p2_n3() -> None:
+    """P1-N5 + P1-5 + P2-N3: Lab flag cell pen overwrite matches GT, brief maps capture profiles, SGPT >= 8.0, gender coherent."""
+    # 1. P2-N3: Across 50 seeds (both default and panel-selected lab reports), every analyte is strictly
+    #    positive, SGPT >= 8.0, and patient_name <-> patient_sex is 100% gender-coherent.
+    male_names = templates._MALE_FIRST_NAMES
+    female_names = templates._FEMALE_FIRST_NAMES
+    for s in range(50):
+        for brief_arg in (None, "Liver function LFT and CBC clinical panel"):
+            tmpl = templates.build_document_template(
+                family="lab_report",
+                template_variant="lab_report_multipage_clinical" if s % 2 == 0 else None,
+                split="train" if s % 2 == 0 else "test",
+                seed=2000 + s,
+                brief=brief_arg,
+            )
+            data = tmpl.data
+            first_tok = str(data["patient_name"]).split()[0].strip(".,").lower()
+            sex = str(data["patient_sex"]).strip().lower()
+            if first_tok in male_names:
+                assert sex in ("male", "m"), f"seed={s}: {data['patient_name']} got {data['patient_sex']}"
+            if first_tok in female_names:
+                assert sex in ("female", "f"), f"seed={s}: {data['patient_name']} got {data['patient_sex']}"
+            for a in data["analytes"]:
+                val_f = float(a["value"])
+                assert val_f > 0.0, f"seed={s}: analyte {a['code']} printed 0.0"
+                if str(a["code"]).upper() == "SGPT":
+                    assert val_f >= 8.0, f"seed={s}: SGPT={val_f} < 8.0"
+
+    # 2. P1-5: Brief capture cues map cleanly from default / office_scan.
+    assert factory.infer_document_capture_profile_from_brief("Kalam Hb Overwrite Desk Photo") == "phone_desk_photo"
+    assert factory.infer_document_capture_profile_from_brief("Angled phone capture of lab report") == "phone_desk_photo"
+    assert factory.infer_document_capture_profile_from_brief("Kalam PLT Overwrite WhatsApp forward") == "whatsapp_forward"
+    assert factory.infer_document_capture_profile_from_brief("Kalam ALP Overwrite Fax Halftone") == "fax_halftone"
+    assert factory.infer_document_capture_profile_from_brief("Invoice with Flash Glare reflection") == "phone_flash_photo"
+
+    # 3. P1-N5 + P1-5 + P1-N4 + P1-N1 end-to-end Chromium materialization checks!
+    with render.ChromiumPagePool() as pool:
+        # 3a. Multipage S3 lab report: Normal -> High pen overwrite MUST overwrite the printed flag cell too!
+        res_s3 = factory.materialize_document(
+            {
+                "family": "lab_report",
+                "template_variant": "lab_report_multipage_clinical",
+                "perturb_profile": "office_scan",
+                "brief": "Kalam WBC Overwrite WhatsApp forward clinical pathology report.",
+                "field_overrides": {"analyte_wbc": "8.49"},  # ref 4.00 - 11.00 -> Normal
+                "mutations": [
+                    {"op": "handwritten_overwrite", "target_field": "analyte_wbc", "corrected_text": "12.80"}
+                ],
+            },
+            seed=301,
+            split="test",
+            renderer=pool,
+        )
+        assert res_s3.quality["passed"] is True, res_s3.quality
+        assert res_s3.metadata["perturb_profile"] == "whatsapp_forward"
+        assert res_s3.ground_truth["fields"]["analyte_wbc"] == "12.80"
+        assert res_s3.ground_truth["fields"]["analyte_wbc_flag"] == "H"
+        assert res_s3.ground_truth["field_metadata"]["analyte_wbc_flag"]["flag_cell_overwritten"] is True
+        flag_dmg = [
+            rec
+            for rec in res_s3.ground_truth["damage_records"]
+            if rec.get("op") == "handwritten_overwrite" and rec.get("target_field") == "analyte_wbc_flag"
+        ]
+        assert flag_dmg, "Expected companion handwritten_overwrite damage record on analyte_wbc_flag cell!"
+        assert "analyte_wbc" in res_s3.ground_truth["verifier_config"]["critical_fields"]
+
+        # 3b. P1-5: Desk photo & fax halftone brief mapping on office_scan.
+        res_fax = factory.materialize_document(
+            {
+                "family": "lab_report",
+                "perturb_profile": "office_scan",
+                "brief": "Hepatic panel fax halftone transmission.",
+            },
+            seed=302,
+            split="train",
+            renderer=pool,
+        )
+        assert res_fax.quality["passed"] is True, res_fax.quality
+        assert res_fax.metadata["perturb_profile"] == "fax_halftone"
+
+        # 3c. P1-N4: Handwritten overwrite on subtotal scales invoice coherently & marks subtotal critical.
+        res_sub = factory.materialize_document(
+            {
+                "family": "invoice",
+                "template_variant": "invoice_gst_sap_b1",
+                "perturb_profile": "clean",
+                "mutations": [
+                    {"op": "handwritten_overwrite", "target_field": "subtotal", "corrected_text": "₹1,45,200.00"}
+                ],
+            },
+            seed=303,
+            split="test",
+            renderer=pool,
+        )
+        assert res_sub.quality["passed"] is True, res_sub.quality
+        assert "subtotal" in res_sub.ground_truth["verifier_config"]["critical_fields"]
+        orig_sub = factory._parse_gst_decimal(res_sub.ground_truth["field_metadata"]["subtotal"]["original_value"])
+        new_sub = factory._parse_gst_decimal(res_sub.ground_truth["fields"]["subtotal"])
+        assert new_sub == factory._parse_gst_decimal("145200.00")
+        assert orig_sub is not None and abs(orig_sub - new_sub) / new_sub <= Decimal("0.35")
+
+        # 3d. P1-N1: Torn corner only places fields with occlusion >= 0.50 into occluded_fields.
+        res_occ = factory.materialize_document(
+            {
+                "family": "invoice",
+                "template_variant": "invoice_gst_tally",
+                "perturb_profile": "clean",
+                "mutations": [{"op": "torn_corner", "corner": "top_right"}],
+            },
+            seed=304,
+            split="train",
+            renderer=pool,
+        )
+        assert res_occ.quality["passed"] is True, res_occ.quality
+        occ_list = res_occ.ground_truth["occluded_fields"]
+        occ_fracs = res_occ.metadata["occlusion_fractions"]
+        assert len(occ_list) >= 1
+        for ok in occ_list:
+            assert float(occ_fracs.get(ok, 0.0)) >= 0.50, f"Field {ok!r} occluded below 0.50: {occ_fracs.get(ok)}"
+            assert res_occ.ground_truth["fields"][ok] is None
+
+
+
 

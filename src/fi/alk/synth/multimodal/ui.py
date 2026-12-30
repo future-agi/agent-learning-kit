@@ -101,6 +101,12 @@ TEST_UI_MCQ_TEMPLATE_IDS: tuple[str, ...] = (
     "test_panel_neighbor",
     "test_nav_highlighted",
 )
+OVERLAY_UI_MCQ_TEMPLATE_IDS: tuple[str, ...] = (
+    "modal_primary_action_mcq",
+    "dropdown_active_option_mcq",
+    "toast_message_action_mcq",
+    "disabled_vs_enabled_control_mcq",
+)
 
 _EXTRA_BUTTON_DISTRACTORS: tuple[str, ...] = (
     "Archive View",
@@ -2075,6 +2081,241 @@ def _pick_button_distractors(
     return out[:3]
 
 
+def _strip_toast_button_suffix(banner_text: str, button_text: str) -> str:
+    """Extract the clean notification message from a toast banner's ``innerText``."""
+    raw = " ".join(str(banner_text or "").split()).strip()
+    btn = " ".join(str(button_text or "").split()).strip()
+    if raw and btn and raw.casefold().endswith(btn.casefold()):
+        trimmed = raw[: len(raw) - len(btn)].strip()
+        if trimmed:
+            return trimmed
+    return raw
+
+
+def _build_overlay_ui_mcq_candidates(
+    screen: UIScreenSpec,
+    *,
+    readback: dict[str, Any] | None,
+    btn_labels: Sequence[str],
+    is_test: bool,
+    rng: random.Random,
+) -> dict[str, list[tuple[str, str, str, list[str]]]]:
+    """Build overlay-aware MCQ candidates for active modal/dropdown/toast/disabled_lookalike UIs."""
+    by_template: dict[str, list[tuple[str, str, str, list[str]]]] = {}
+    action_by_key = {a.key: a for a in screen.actions}
+
+    modal_confirm_lbl = ""
+    modal_cancel_lbl = ""
+    dropdown_items: list[tuple[str, float]] = []
+    toast_banner_raw = ""
+    toast_btn_lbl = ""
+    disabled_toolbar_labels: list[str] = []
+    enabled_toolbar_labels: list[str] = []
+    disabled_lookalike_lbl = ""
+
+    if readback and isinstance(readback.get("elements"), list):
+        for el in readback["elements"]:
+            if not el.get("visible", True):
+                continue
+            role = str(el.get("role") or "")
+            key = str(el.get("key") or el.get("gt_id") or "")
+            text = str(el.get("innerText") or el.get("textContent") or "").strip()
+            rect = el.get("rect") or {}
+            ry = float(rect.get("y", 0.0))
+            if role == "dialog_button" and text:
+                if key == "modal_confirm":
+                    modal_confirm_lbl = text
+                elif key == "modal_cancel":
+                    modal_cancel_lbl = text
+            elif role == "menu_item" and text:
+                dropdown_items.append((text, ry))
+            elif role == "toast" and text:
+                toast_banner_raw = text
+            elif role == "toast_button" and text:
+                toast_btn_lbl = text
+            elif role == "button" and key in action_by_key and text:
+                act = action_by_key[key]
+                is_dis = bool(
+                    el.get("disabled", False)
+                    or el.get("aria_disabled", False)
+                    or act.disabled
+                    or act.aria_disabled
+                )
+                if is_dis:
+                    disabled_toolbar_labels.append(text)
+                    if key == "btn_disabled_lookalike":
+                        disabled_lookalike_lbl = text
+                else:
+                    enabled_toolbar_labels.append(text)
+    else:
+        for act in screen.actions:
+            if act.disabled or act.aria_disabled:
+                disabled_toolbar_labels.append(act.label)
+                if act.key == "btn_disabled_lookalike":
+                    disabled_lookalike_lbl = act.label
+            else:
+                enabled_toolbar_labels.append(act.label)
+
+    # 1. Modal overlay: primary action button on bottom-right of foreground dialog
+    if "modal" in screen.overlays and modal_confirm_lbl:
+        modal_pool = [
+            *([modal_cancel_lbl] if modal_cancel_lbl else []),
+            *btn_labels,
+        ]
+        modal_dists = _pick_button_distractors(modal_confirm_lbl, modal_pool, rng=rng)
+        modal_questions = (
+            (
+                "Inspect the foreground popup window in this screenshot. Which highlighted "
+                "control sits at the bottom-right of its footer?",
+                "Look at the centered modal overlay in this view. Which filled button is "
+                "placed on the far right of its footer?",
+            )
+            if is_test
+            else (
+                "Inside the open modal overlay shown in this screenshot, which highlighted "
+                "button is the primary choice on the bottom right?",
+                "Look at the foreground popup window in this view. Which filled control sits "
+                "at the bottom-right corner of its footer?",
+            )
+        )
+        for q_modal in modal_questions:
+            by_template.setdefault("modal_primary_action_mcq", []).append(
+                ("modal_primary_action_mcq", q_modal, modal_confirm_lbl, modal_dists)
+            )
+
+    # 2. Dropdown overlay: topmost active option inside open dropdown menu
+    if "dropdown" in screen.overlays and dropdown_items:
+        dropdown_items.sort(key=lambda pair: pair[1])
+        top_opt = dropdown_items[0][0]
+        other_opts = [lbl for lbl, _ in dropdown_items[1:] if lbl.casefold() != top_opt.casefold()]
+        dd_dists = _pick_button_distractors(top_opt, [*other_opts, *btn_labels], rng=rng)
+        dd_questions = (
+            (
+                "In the open dropdown menu shown in this screenshot, which entry appears "
+                "first at the very top?",
+                "Look at the expanded floating menu in this view. Which label occupies its "
+                "topmost row?",
+            )
+            if is_test
+            else (
+                "Look at the floating menu currently expanded over the lower strip. Which "
+                "entry sits at the very top?",
+                "Inspect the open dropdown panel shown here. Which label appears on its "
+                "first row?",
+            )
+        )
+        for q_dd in dd_questions:
+            by_template.setdefault("dropdown_active_option_mcq", []).append(
+                ("dropdown_active_option_mcq", q_dd, top_opt, dd_dists)
+            )
+
+    # 3. Toast overlay: notification message OR custom toast action button
+    if "toast" in screen.overlays and (toast_banner_raw or toast_btn_lbl):
+        toast_msg = _strip_toast_button_suffix(toast_banner_raw, toast_btn_lbl)
+        if toast_btn_lbl and toast_btn_lbl.casefold() != "dismiss":
+            toast_btn_pool = ["Dismiss", "Undo", "Retry", "View Details", *btn_labels]
+            toast_btn_dists = _pick_button_distractors(toast_btn_lbl, toast_btn_pool, rng=rng)
+            q_toast_btn = (
+                "Check the dark banner along the bottom of this screenshot. Which control "
+                "label sits on its right side?"
+                if is_test
+                else "Inside the dark banner near the bottom edge, which button label "
+                "appears on the right?"
+            )
+            by_template.setdefault("toast_message_action_mcq", []).append(
+                ("toast_message_action_mcq", q_toast_btn, toast_btn_lbl, toast_btn_dists)
+            )
+        if toast_msg:
+            other_toasts = [
+                prof.toast_text
+                for prof in _SAAS_SKIN_PROFILES.values()
+                if prof.toast_text.strip().casefold() != toast_msg.casefold()
+            ]
+            rng.shuffle(other_toasts)
+            toast_msg_dists = other_toasts[:3]
+            toast_msg_questions = (
+                (
+                    "Look at the dark pop-up bar along the bottom of this view. Which "
+                    "message appears inside it?",
+                    "Inspect the dark bar near the bottom edge of this image. Which line "
+                    "is shown inside it?",
+                )
+                if is_test
+                else (
+                    "Read the dark banner near the bottom edge of this image. Which line "
+                    "does it show?",
+                    "Check the dark notification bar at the bottom of this view. Which "
+                    "statement is shown there?",
+                )
+            )
+            for q_tm in toast_msg_questions:
+                by_template.setdefault("toast_message_action_mcq", []).append(
+                    ("toast_message_action_mcq", q_tm, toast_msg, toast_msg_dists)
+                )
+        if toast_btn_lbl and "toast_message_action_mcq" not in by_template:
+            toast_btn_pool = ["Undo", "Retry", "View Details", "Snooze", *btn_labels]
+            toast_btn_dists = _pick_button_distractors(toast_btn_lbl, toast_btn_pool, rng=rng)
+            q_tb_fb = (
+                "Inside the dark bar at the bottom of this view, which right-hand control "
+                "is shown?"
+            )
+            by_template.setdefault("toast_message_action_mcq", []).append(
+                ("toast_message_action_mcq", q_tb_fb, toast_btn_lbl, toast_btn_dists)
+            )
+
+    # 4. Disabled lookalike vs enabled toolbar controls
+    if screen.disabled_lookalike and disabled_toolbar_labels:
+        enabled_low = {lbl.casefold() for lbl in enabled_toolbar_labels}
+        disabled_low = {lbl.casefold() for lbl in disabled_toolbar_labels}
+        # Pick a toolbar button that is ONLY disabled on the toolbar (never duplicated as enabled on toolbar).
+        disabled_only = [lbl for lbl in disabled_toolbar_labels if lbl.casefold() not in enabled_low]
+        enabled_only = [lbl for lbl in enabled_toolbar_labels if lbl.casefold() not in disabled_low]
+        if disabled_only:
+            ans_dis = (
+                disabled_lookalike_lbl
+                if disabled_lookalike_lbl and disabled_lookalike_lbl in disabled_only
+                else disabled_only[0]
+            )
+            # Distractors MUST be strictly enabled (never another disabled button).
+            safe_pool = [lbl for lbl in enabled_only if lbl.casefold() != ans_dis.casefold()]
+            extra_safe = [
+                lbl
+                for lbl in _EXTRA_BUTTON_DISTRACTORS
+                if lbl.casefold() not in disabled_low and lbl.casefold() != ans_dis.casefold()
+            ]
+            rng.shuffle(extra_safe)
+            dis_dists: list[str] = []
+            seen_dis_d: set[str] = {ans_dis.casefold()} | disabled_low
+            for cand_lbl in (*safe_pool, *extra_safe):
+                if len(dis_dists) >= 3:
+                    break
+                k_low = cand_lbl.casefold()
+                if k_low not in seen_dis_d:
+                    seen_dis_d.add(k_low)
+                    dis_dists.append(cand_lbl)
+            dis_questions = (
+                (
+                    "Looking at the lower toolbar in this screenshot, which of the four "
+                    "listed controls is dimmed and non-interactive?",
+                    "Inspect the lower button strip here. Which listed label belongs to a "
+                    "faded, locked control?",
+                )
+                if is_test
+                else (
+                    "Among the four toolbar buttons listed below, which control is rendered "
+                    "in a dimmed, inactive state?",
+                    "Look across the lower button strip in this view. Which listed control "
+                    "appears faded and locked?",
+                )
+            )
+            for q_dis in dis_questions:
+                by_template.setdefault("disabled_vs_enabled_control_mcq", []).append(
+                    ("disabled_vs_enabled_control_mcq", q_dis, ans_dis, dis_dists)
+                )
+
+    return by_template
+
+
 def _build_grounded_ui_mcq(
     screen: UIScreenSpec,
     *,
@@ -2082,6 +2323,7 @@ def _build_grounded_ui_mcq(
     is_test: bool,
     rng: random.Random,
     base_meta: dict[str, Any],
+    custom_prompt: str | None = None,
 ) -> UITask | None:
     """Build a visually & positionally grounded DOM-readback UI MCQ with split-disjoint templates."""
     action_by_key = {a.key: a for a in screen.actions}
@@ -2121,9 +2363,65 @@ def _build_grounded_ui_mcq(
         buttons_single_row = len(rendered_buttons) >= 2
 
     btn_labels = [b[0] for b in rendered_buttons]
+
+    # P1-N6: Prioritize overlay-aware MCQ templates whenever modal/dropdown/toast overlays
+    # or disabled_lookalike traps are active on this UI scenario.
+    used_overlay_template = False
+    chosen_candidate: tuple[str, str, str, list[str]] | None = None
+    if screen.overlays or screen.disabled_lookalike:
+        overlay_by_tid = _build_overlay_ui_mcq_candidates(
+            screen,
+            readback=readback,
+            btn_labels=btn_labels,
+            is_test=is_test,
+            rng=rng,
+        )
+        valid_by_tid: dict[str, list[tuple[str, str, str, list[str]]]] = {}
+        for tid, cands in overlay_by_tid.items():
+            ok_cands = [
+                c for c in cands if len(c[3]) == 3 and not _question_leaks_answer(c[1], c[2])
+            ]
+            if ok_cands:
+                valid_by_tid[tid] = ok_cands
+
+        if valid_by_tid:
+            cue = str(custom_prompt or "").strip().lower()
+            preferred_tids: list[str] = []
+            if cue:
+                if re.search(r"\b(modal|dialog|popup|pop-up)\b", cue) and "modal_primary_action_mcq" in valid_by_tid:
+                    preferred_tids.append("modal_primary_action_mcq")
+                if re.search(r"\b(dropdown|menu|option)\b", cue) and "dropdown_active_option_mcq" in valid_by_tid:
+                    preferred_tids.append("dropdown_active_option_mcq")
+                if re.search(r"\b(toast|banner|snackbar|notification)\b", cue) and "toast_message_action_mcq" in valid_by_tid:
+                    preferred_tids.append("toast_message_action_mcq")
+                if (
+                    re.search(r"\b(disabled|look[\s_-]*alike|inactive|dimmed)\b", cue)
+                    and "disabled_vs_enabled_control_mcq" in valid_by_tid
+                ):
+                    preferred_tids.append("disabled_vs_enabled_control_mcq")
+
+            if preferred_tids:
+                picked_tid = preferred_tids[0]
+            else:
+                active_overlay_tids = [
+                    tid
+                    for tid in (
+                        "modal_primary_action_mcq",
+                        "dropdown_active_option_mcq",
+                        "toast_message_action_mcq",
+                    )
+                    if tid in valid_by_tid
+                ]
+                if active_overlay_tids:
+                    picked_tid = rng.choice(active_overlay_tids)
+                else:
+                    picked_tid = "disabled_vs_enabled_control_mcq"
+            chosen_candidate = valid_by_tid[picked_tid][0]
+            used_overlay_template = True
+
     candidates: list[tuple[str, str, str, list[str]]] = []
 
-    if not is_test:
+    if chosen_candidate is None and not is_test:
         # --- Train / validation templates (strictly disjoint from TEST_UI_MCQ_TEMPLATE_IDS) ---
         if buttons_single_row and len(rendered_buttons) >= 4:
             for idx in range(len(rendered_buttons) - 1):
@@ -2195,7 +2493,7 @@ def _build_grounded_ui_mcq(
             )
             dists_nav = [n for n in all_navs if n != ans_nav][:3]
             candidates.append(("train_nav_active", q_nav, ans_nav, dists_nav))
-    else:
+    elif chosen_candidate is None:
         # --- Held-out test templates (strictly disjoint from TRAIN_UI_MCQ_TEMPLATE_IDS) ---
         if buttons_single_row and len(rendered_buttons) >= 4:
             for idx in range(1, len(rendered_buttons)):
@@ -2263,15 +2561,18 @@ def _build_grounded_ui_mcq(
             dists_nav = [n for n in all_navs if n != ans_nav][:3]
             candidates.append(("test_nav_highlighted", q_nav, ans_nav, dists_nav))
 
-    valid_candidates = [
-        cand
-        for cand in candidates
-        if len(cand[3]) == 3 and not _question_leaks_answer(cand[1], cand[2])
-    ]
-    if not valid_candidates:
-        return None
+    if chosen_candidate is not None:
+        template_id, question, correct_text, distractors = chosen_candidate
+    else:
+        valid_candidates = [
+            cand
+            for cand in candidates
+            if len(cand[3]) == 3 and not _question_leaks_answer(cand[1], cand[2])
+        ]
+        if not valid_candidates:
+            return None
 
-    template_id, question, correct_text, distractors = rng.choice(valid_candidates)
+        template_id, question, correct_text, distractors = rng.choice(valid_candidates)
     options = [correct_text, *distractors]
     rng.shuffle(options)
     correct_letter = _OPTION_LETTERS[options.index(correct_text)]
@@ -2295,6 +2596,7 @@ def _build_grounded_ui_mcq(
             "options": dict(zip(_OPTION_LETTERS, options)),
             "mcq_template_id": template_id,
             "mcq_split_pool": "test" if is_test else "train",
+            "overlay_mcq_active": bool(used_overlay_template),
         },
     )
 
@@ -2510,6 +2812,7 @@ def build_ui_tasks(
             is_test=is_test,
             rng=rng,
             base_meta=base_meta,
+            custom_prompt=cleaned_custom_prompt,
         )
         if mcq_task is not None:
             if cleaned_custom_prompt and primary_task_kind == "mcq":
@@ -2740,6 +3043,7 @@ def get_ui_theme(theme_id: str) -> UITheme:
 
 __all__ = [
     "ALL_UI_TASK_TYPES",
+    "OVERLAY_UI_MCQ_TEMPLATE_IDS",
     "SAAS_SKINS",
     "SCREEN_TYPES",
     "TEST_UI_MCQ_TEMPLATE_IDS",

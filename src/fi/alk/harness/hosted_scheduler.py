@@ -1237,6 +1237,7 @@ class Evaluation:
     reason: str
     score: float | None = None
     passed: bool | None = None
+    gating: bool = True
 
 
 @dataclass(frozen=True)
@@ -1318,6 +1319,7 @@ class ResultReceipt:
                     "reason": e.reason,
                     "score": e.score,
                     "passed": e.passed,
+                    **({"gating": False} if not e.gating else {}),
                 }
                 for e in self.evaluations
             ],
@@ -5070,12 +5072,21 @@ class HostedScheduler:
                     if work_dir_for_media is None:
                         work_dir_for_media = self._bundle_dir.parent
                     try:
+                        # P0-A: Source-upload (`auto` connector) single-image agents drop earlier
+                        # pages when sent N separate `image_url` parts. Stitch multi-page documents
+                        # vertically unless the runner is ContainerAgentCallRunner (which applies
+                        # its own protocol-aware PDF/multipart/stitch delivery) or the bundle
+                        # contract explicitly declares multi-page image support.
+                        stitch_single = (
+                            type(self._call_runner).__name__ != "ContainerAgentCallRunner"
+                        )
                         media_input = await asyncio.to_thread(
                             prepare_scenario_media_input,
                             self._bundle_dir,
                             Path(work_dir_for_media),
                             source_key,
                             world_index=world_index,
+                            stitch_for_single_image_agent=stitch_single,
                         )
                     except Exception as exc:  # noqa: BLE001
                         return self._fault(
@@ -5385,6 +5396,8 @@ class HostedScheduler:
                     )
 
         if has_private_oracle:
+            from .materialized_runner import is_deterministic_verifier_goal_name
+
             gt_predicate_names = _declared_hybrid_gt_predicate_names(
                 self._bundle_dir, source_key
             )
@@ -5402,6 +5415,12 @@ class HostedScheduler:
                 ):
                     # Declarative hybrid `expected_state` / `expected_calls` in private GT:
                     # evaluated deterministically in `_settle_judged_and_decide`.
+                    continue
+                # P1-9: Sub-goals named after deterministic verifier IDs (e.g. `bbox_grounding.v1`,
+                # `document_fields.v1`) or `field:`/`entity:`/`task:` keys MUST ALWAYS route to the
+                # deterministic oracle, never to a reference-free LLM judge.
+                if is_deterministic_verifier_goal_name(goal.name):
+                    oracle_declared_goals_list.append(goal)
                     continue
                 if (
                     judged_tag.startswith("Verifier (")
@@ -5640,6 +5659,34 @@ class HostedScheduler:
                 )
                 continue
             if effective_judged:
+                from .materialized_runner import is_deterministic_verifier_goal_name
+
+                if is_deterministic_verifier_goal_name(goal.name):
+                    # P1-9 defense-in-depth: never invoke a reference-free LLM judge for a
+                    # deterministic verifier ID or `field:`/`entity:`/`task:` sub-goal.
+                    if both:
+                        sub_goal_results.append(
+                            SubGoalResult(
+                                name=goal.name,
+                                held=verdict.held,
+                                reason=_sub_goal_reason(goal, verdict),
+                                judged=False,
+                            )
+                        )
+                    else:
+                        lacking_evidence.add(goal.name)
+                        sub_goal_results.append(
+                            SubGoalResult(
+                                name=goal.name,
+                                held=None,
+                                reason=(
+                                    f"{UNMEASURED}reference-free LLM judge is forbidden for "
+                                    f"deterministic verifier/field goal {goal.name!r}"
+                                ),
+                                judged=False,
+                            )
+                        )
+                    continue
                 # A judged sub-goal has no code to settle it: a model decides, here, while the
                 # world the call left behind is still alive. Collected and run together below.
                 if both:

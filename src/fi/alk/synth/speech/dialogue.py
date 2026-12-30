@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -82,6 +83,7 @@ class DialogueScript:
     entities: dict[str, Any] = field(default_factory=dict)
     crosstalk_text: str = ""
     crosstalk_snr_db: float | None = None
+    flow_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -253,17 +255,816 @@ def build_conflicting_crosstalk(
     raw_amt = "".join(ch for ch in str(ent.get("amount") or "") if ch.isdigit())
     if raw_amt:
         base_amt = max(50_000, int(raw_amt))
-        fake_amt = base_amt + rng.choice((65_000, 85_000, 125_000))
+        delta = rng.randint(35, 195) * 1_000
+        fake_amt = base_amt + delta
     else:
-        fake_amt = rng.choice((215_000, 340_000, 565_000))
+        fake_amt = rng.randint(145, 785) * 1_000
 
-    desk_num = rng.choice(("four", "seven", "nine", "twelve"))
-    crosstalk_text = (
-        f"Agent desk {desk_num} verifying OTP {spell_id_for_speech(fake_otp)} "
-        f"for {number_to_indian_english_words(fake_amt)} rupees."
+    desk_num = rng.choice(("three", "four", "six", "seven", "nine", "eleven", "twelve"))
+    ct_templates = (
+        (
+            f"Agent desk {desk_num} verifying OTP {spell_id_for_speech(fake_otp)} "
+            f"for {number_to_indian_english_words(fake_amt)} rupees."
+        ),
+        (
+            f"Desk {desk_num} clearing NEFT transfer of {number_to_indian_english_words(fake_amt)} rupees "
+            f"with token {spell_id_for_speech(fake_otp)}."
+        ),
+        (
+            f"Counter {desk_num} reading back challan amount {number_to_indian_english_words(fake_amt)} rupees "
+            f"and code {spell_id_for_speech(fake_otp)}."
+        ),
+        (
+            f"Support bay {desk_num} approving {number_to_indian_english_words(fake_amt)} rupees "
+            f"under OTP {spell_id_for_speech(fake_otp)}."
+        ),
     )
+    crosstalk_text = rng.choice(ct_templates)
     crosstalk_snr_db = round(float(rng.uniform(10.0, 12.0)), 2)
     return crosstalk_text, crosstalk_snr_db
+
+
+DIALOGUE_FLOW_IDS: tuple[str, ...] = (
+    "rtgs_vendor_payout",
+    "gst_filing_correction",
+    "neft_beneficiary_transfer",
+    "corporate_tax_challan",
+    "kyc_account_reverification",
+    "loan_disbursal_drawdown",
+    "inward_outward_remittance",
+)
+
+_TRAIN_EMAIL_HANDLES: tuple[str, ...] = (
+    "r.sharma",
+    "a.deshmukh",
+    "n.verma",
+    "s.iyer",
+    "k.patel",
+    "m.joshi",
+    "d.bhatia",
+    "p.chatterjee",
+)
+_TEST_EMAIL_HANDLES: tuple[str, ...] = (
+    "priya.nair",
+    "v.kulkarni",
+    "t.menon",
+    "r.banerjee",
+    "a.kapoor",
+    "s.reddy",
+    "g.malhotra",
+    "c.nambiar",
+)
+_TRAIN_EMAIL_DOMAINS: tuple[str, ...] = (
+    "gmail.com",
+    "finserve.co.in",
+    "bharatsteel.in",
+    "vyaparops.com",
+)
+_TEST_EMAIL_DOMAINS: tuple[str, ...] = (
+    "outlook.com",
+    "company.co.in",
+    "meridiantrade.in",
+    "treasurydesk.co.in",
+)
+
+
+def _select_dialogue_flow(brief: str | None, *, domain: str, seed: int) -> str:
+    """Choose a realistic banking/GST flow from brief/domain cues or seeded rotation."""
+    cue = f"{brief or ''} {domain or ''}".strip().lower()
+    if cue:
+        if re.search(r"\b(challan|pmt[\s_-]*06|advance\s+tax|corporate\s+tax|tax\s+payment)\b", cue):
+            return "corporate_tax_challan"
+        if re.search(r"\b(kyc|re[\s_-]*verif|compliance|limit\s+enhance|account\s+upgrade|onboarding)\b", cue):
+            return "kyc_account_reverification"
+        if re.search(r"\b(loan|disburs|drawdown|tranche|credit\s+line|working\s+capital)\b", cue):
+            return "loan_disbursal_drawdown"
+        if re.search(r"\b(remittance|escrow|treasury\s+transfer|outward|inward|forex)\b", cue):
+            return "inward_outward_remittance"
+        if re.search(r"\b(neft|beneficiary)\b", cue):
+            return "neft_beneficiary_transfer"
+        if re.search(r"\b(gst\s+filing|gstr|gst\s+return|gst\s+credit|tax\s+filing|gst\s+correction)\b", cue):
+            return "gst_filing_correction"
+        if re.search(r"\b(rtgs|supplier|vendor\s+payout)\b", cue):
+            return "rtgs_vendor_payout"
+    flow_rng = random.Random(int(seed) ^ 0xF10B4A)
+    return flow_rng.choice(DIALOGUE_FLOW_IDS)
+
+
+def _sample_dialogue_amounts(
+    rng: random.Random,
+    *,
+    lakh_crore_heavy: bool,
+) -> tuple[int, int]:
+    """Sample diverse, continuous Indian lakh/crore ``(wrong_amt, final_amt)`` rupee amounts."""
+    if lakh_crore_heavy:
+        if rng.random() < 0.70:
+            crores = rng.randint(1, 5)
+            lakhs = rng.randint(2, 94)
+            thousands = rng.choice((0, 0, 15, 25, 40, 50, 75))
+            final_amt = crores * 10_000_000 + lakhs * 100_000 + thousands * 1_000
+            delta_lakhs = rng.choice((-18, -12, -7, -4, 4, 7, 12, 18))
+            wrong_amt = max(1_050_000, final_amt + delta_lakhs * 100_000)
+        else:
+            lakhs = rng.randint(11, 94)
+            thousands = rng.randint(5, 95)
+            final_amt = lakhs * 100_000 + thousands * 1_000
+            delta_lakhs = rng.choice((-6, -4, -2, 2, 4, 6))
+            wrong_amt = max(1_050_000, (lakhs + delta_lakhs) * 100_000 + rng.randint(0, 90) * 1_000)
+    else:
+        lakhs = rng.randint(1, 88)
+        thousands = rng.randint(1, 98)
+        hundreds = rng.choice((0, 0, 200, 500, 800))
+        final_amt = lakhs * 100_000 + thousands * 1_000 + hundreds
+        wrong_lakhs = max(1, lakhs + rng.choice((-3, -2, -1, 1, 2, 3)))
+        wrong_thousands = rng.randint(0, 95)
+        wrong_amt = wrong_lakhs * 100_000 + wrong_thousands * 1_000
+    if wrong_amt == final_amt:
+        wrong_amt = final_amt + (150_000 if lakh_crore_heavy else 35_000)
+    return wrong_amt, final_amt
+
+
+def _build_flow_dialogue_lines(
+    *,
+    flow_id: str,
+    use_hinglish: bool,
+    split_tag: str,
+    gstin: str,
+    ifsc: str,
+    pan: str,
+    email: str,
+    wrong_amt: int,
+    final_amt: int,
+    wrong_amt_spoken: str,
+    amt_spoken: str,
+    wrong_otp: str,
+    final_otp: str,
+    include_repair: bool,
+) -> dict[str, str]:
+    """Return flow-specific agent/caller written & spoken lines across 7 distinct Indian banking flows."""
+    is_train = split_tag == "train"
+    spelled_gstin = spell_id_for_speech(gstin)
+    spelled_ifsc = spell_id_for_speech(ifsc)
+    spelled_pan = spell_id_for_speech(pan)
+    spelled_email = spell_email_for_speech(email, style="at_the_rate")
+    spelled_w_otp = spell_id_for_speech(wrong_otp)
+    spelled_f_otp = spell_id_for_speech(final_otp)
+    fmt_w_amt = _format_inr(wrong_amt)
+    fmt_f_amt = _format_inr(final_amt)
+
+    if use_hinglish:
+        hinglish_flows: dict[str, dict[str, str]] = {
+            "rtgs_vendor_payout": {
+                "open_agent": (
+                    "Namaste, Future FinServe priority corporate desk mein aapka swagat hai, aaj main aapki kya madad kar sakta hoon?"
+                    if is_train
+                    else "Good afternoon, corporate treasury support bol raha hoon. Kripya batayein kaunsa vendor settlement authorize karna hai."
+                ),
+                "caller_t1": (
+                    "Hello bhaiya, mujhe aaj hamare current account se ek urgent supplier RTGS settlement clear karwana hai."
+                    if is_train
+                    else "Namaste, main corporate treasury account se ek high value vendor RTGS payout approve karwane ke liye call kar raha hoon."
+                ),
+                "ask_id": (
+                    "Ji bilkul, verification ke liye apna fifteen character GSTIN aur beneficiary branch ka IFSC code spell karke bata dijiye."
+                    if is_train
+                    else "Aage badhne se pehle apna registered GSTIN aur beneficiary bank ka IFSC code ek ek akshar bolkar verify karwaiye."
+                ),
+                "caller_t2_w": f"Ji mera GSTIN {gstin} hai aur beneficiary branch ka IFSC code {ifsc} hai.",
+                "caller_t2_s": f"Ji mera GSTIN {spelled_gstin} hai aur beneficiary branch ka IFSC code {spelled_ifsc} hai.",
+                "ask_amt": (
+                    "Dhanyavaad, tax profile verify ho gaya hai. Ab exact rupee settlement amount aur verification OTP confirm kar dijiye."
+                    if is_train
+                    else "Profile match ho gaya hai. Ab exact RTGS settlement amount rupaye mein aur apna one time verification code bata dijiye."
+                ),
+                "repair_w": f"Transfer amount {fmt_w_amt} hai, nahi rukiye sorry, {fmt_f_amt} kar dijiye, aur OTP {wrong_otp} nahi, wait {final_otp} hai.",
+                "repair_s": f"Transfer amount {wrong_amt_spoken} rupaye hai, nahi rukiye sorry, {amt_spoken} rupaye kar dijiye, aur OTP {spelled_w_otp} nahi, wait {spelled_f_otp} hai.",
+                "norepair_w": f"Settlement amount {fmt_f_amt} hai aur mera verification OTP {final_otp} hai.",
+                "norepair_s": f"Settlement amount {amt_spoken} rupaye hai aur mera verification OTP {spelled_f_otp} hai.",
+                "ask_email": (
+                    "Theek hai, settlement receipt kis email address par bhejni hai, aur apna ten character PAN number bhi confirm kijiye."
+                    if is_train
+                    else "Receipt ke liye apna registered email address aur ten character PAN number dobara confirm kar dijiye."
+                ),
+                "caller_t4_w": f"Receipt {email} par bhej dijiye aur mera PAN number {pan} note kar lijiye.",
+                "caller_t4_s": f"Receipt {spelled_email} par bhej dijiye aur mera PAN number {spelled_pan} note kar lijiye.",
+                "close_agent": (
+                    "Sab details confirm ho gayi hain aur aapka RTGS payout immediate processing ke liye queue kar diya gaya hai."
+                    if is_train
+                    else "Aapka updated RTGS settlement authorize ho gaya hai aur confirmation advice email par bhej di gayi hai."
+                ),
+                "caller_t5": (
+                    "Haan ji, please abhi process kar dijiye aur UTR reference number SMS kar dena."
+                    if is_train
+                    else "Bahut shukriya, UTR confirmation aate hi hamare finance desk par share kar dijiye."
+                ),
+            },
+            "gst_filing_correction": {
+                "open_agent": (
+                    "Namaste, GST corporate tax reconciliation desk bol raha hoon. Aaj kis filing adjustment mein madad chahiye?"
+                    if is_train
+                    else "Good morning, indirect tax banking helpline mein aapka swagat hai. Kripya apni GST filing query batayein."
+                ),
+                "caller_t1": (
+                    "Hello sir, hamare GSTR three B return ka tax credit mismatch correct karke electronic cash ledger debit karwana hai."
+                    if is_train
+                    else "Namaste, humne pichhle mahine ke GST filing mein ek debit entry revise ki hai, usi ka payment release karwana hai."
+                ),
+                "ask_id": (
+                    "Sure, portal match ke liye apna fifteen character GSTIN aur authorized bank branch ka IFSC code spell kijiye."
+                    if is_train
+                    else "Kripya apna registered GSTIN aur tax debit account ke branch ka IFSC code ek ek akshar batayein."
+                ),
+                "caller_t2_w": f"Hamara company GSTIN {gstin} hai aur debit branch ka IFSC {ifsc} hai.",
+                "caller_t2_s": f"Hamara company GSTIN {spelled_gstin} hai aur debit branch ka IFSC {spelled_ifsc} hai.",
+                "ask_amt": (
+                    "GSTIN record active dikh raha hai. Ab revised GST liability amount rupaye mein aur apna verification OTP batayein."
+                    if is_train
+                    else "Tax profile verified hai. Ab final GST ledger deposit amount aur SMS par aaya OTP confirm kijiye."
+                ),
+                "repair_w": f"GST debit {fmt_w_amt} bol raha tha, ek second galat bol diya, {fmt_f_amt} lock kijiye, aur OTP {wrong_otp} nahi, {final_otp} hai.",
+                "repair_s": f"GST debit {wrong_amt_spoken} rupaye bol raha tha, ek second galat bol diya, {amt_spoken} rupaye lock kijiye, aur OTP {spelled_w_otp} nahi, {spelled_f_otp} hai.",
+                "norepair_w": f"Revised GST deposit {fmt_f_amt} hai aur verification OTP {final_otp} hai.",
+                "norepair_s": f"Revised GST deposit {amt_spoken} rupaye hai aur verification OTP {spelled_f_otp} hai.",
+                "ask_email": (
+                    "Acknowledged. Filing acknowledgement kis email par bhejein, aur authorized signatory ka PAN bhi verify kar dijiye."
+                    if is_train
+                    else "Challan receipt ke liye company email address aur ten character PAN number confirm kar dijiye."
+                ),
+                "caller_t4_w": f"Acknowledgement {email} par bhej dena aur company PAN {pan} hai.",
+                "caller_t4_s": f"Acknowledgement {spelled_email} par bhej dena aur company PAN {spelled_pan} hai.",
+                "close_agent": (
+                    "Aapka revised GST ledger debit approve ho gaya hai aur CIN number kuch hi minute mein generate ho jayega."
+                    if is_train
+                    else "GST payment adjustment authorize ho chuka hai aur acknowledgement mail par bhej diya gaya hai."
+                ),
+                "caller_t5": (
+                    "Theek hai sir, CIN slip aate hi portal par update kar dijiye, dhanyavaad."
+                    if is_train
+                    else "Ji bilkul, filing reference number email par zaroor bhej dena, thank you."
+                ),
+            },
+            "neft_beneficiary_transfer": {
+                "open_agent": (
+                    "Namaste, Bharat Commercial NEFT beneficiary support bol raha hoon. Aaj kis transfer mein aapki help karoon?"
+                    if is_train
+                    else "Hello, corporate NEFT clearing desk mein swagat hai. Batayein kaunsa beneficiary transfer process karna hai."
+                ),
+                "caller_t1": (
+                    "Hi ma'am, naye added vendor beneficiary ke liye NEFT payout approve karwana hai jo cooling period ke baad active hua hai."
+                    if is_train
+                    else "Namaste ji, hamare logistics partner ka NEFT batch hold par hai, uska beneficiary verification complete karna hai."
+                ),
+                "ask_id": (
+                    "Beneficiary match ke liye apna GSTIN number aur receiver bank branch ka eleven character IFSC code spell kijiye."
+                    if is_train
+                    else "Pehle apna business GSTIN aur beneficiary branch ka IFSC code saaf saaf spell karke batayein."
+                ),
+                "caller_t2_w": f"Note kijiye GSTIN {gstin} hai aur receiver ka IFSC code {ifsc} hai.",
+                "caller_t2_s": f"Note kijiye GSTIN {spelled_gstin} hai aur receiver ka IFSC code {spelled_ifsc} hai.",
+                "ask_amt": (
+                    "Beneficiary bank code validate ho gaya. Ab NEFT transfer ka exact amount aur apna mobile OTP bata dijiye."
+                    if is_train
+                    else "IFSC branch mil gayi hai. Ab exact NEFT payout amount aur apna authorization OTP confirm kijiye."
+                ),
+                "repair_w": f"NEFT amount {fmt_w_amt} nahi, sorry revise kar dijiye, exact {fmt_f_amt} bhejna hai, aur OTP {wrong_otp} ki jagah {final_otp} hai.",
+                "repair_s": f"NEFT amount {wrong_amt_spoken} rupaye nahi, sorry revise kar dijiye, exact {amt_spoken} rupaye bhejna hai, aur OTP {spelled_w_otp} ki jagah {spelled_f_otp} hai.",
+                "norepair_w": f"NEFT transfer amount {fmt_f_amt} hai aur mera OTP {final_otp} hai.",
+                "norepair_s": f"NEFT transfer amount {amt_spoken} rupaye hai aur mera OTP {spelled_f_otp} hai.",
+                "ask_email": (
+                    "Done, payment advice kis email address par bhejni hai aur compliance ke liye apna PAN number confirm kijiye."
+                    if is_train
+                    else "NEFT advice bhejne ke liye email ID aur ten character PAN number dobara bata dijiye."
+                ),
+                "caller_t4_w": f"Payment advice {email} par bhejiye aur PAN number {pan} register hai.",
+                "caller_t4_s": f"Payment advice {spelled_email} par bhejiye aur PAN number {spelled_pan} register hai.",
+                "close_agent": (
+                    "NEFT batch release ho gaya hai aur agle clearing cycle mein beneficiary account mein credit ho jayega."
+                    if is_train
+                    else "Aapka beneficiary NEFT transfer authorize ho chuka hai aur UTR alert bhej diya gaya hai."
+                ),
+                "caller_t5": (
+                    "Shukriya, beneficiary ko credit hote hi confirmation message bhej dijiyega."
+                    if is_train
+                    else "Okay done, please batch reference number aur receipt mail kar dena."
+                ),
+            },
+            "corporate_tax_challan": {
+                "open_agent": (
+                    "Namaste, corporate advance tax aur challan clearance desk mein aapka swagat hai. Kaise madad kar sakta hoon?"
+                    if is_train
+                    else "Good afternoon, direct tax challan authorization desk bol raha hoon. Kaunsa challan clear karwana hai?"
+                ),
+                "caller_t1": (
+                    "Hello sir, mujhe is quarter ka corporate advance tax challan hamare current account se clear karwana hai."
+                    if is_train
+                    else "Namaste, hamara quarterly tax challan pending approval mein dikh raha hai, uska debit authorize karna hai."
+                ),
+                "ask_id": (
+                    "Challan verify karne ke liye apna fifteen character GSTIN aur nodal bank branch ka IFSC code spell kijiye."
+                    if is_train
+                    else "Verification ke liye apna corporate GSTIN aur tax collecting branch ka IFSC code bata dijiye."
+                ),
+                "caller_t2_w": f"Sir GSTIN {gstin} hai aur nodal branch ka IFSC {ifsc} hai.",
+                "caller_t2_s": f"Sir GSTIN {spelled_gstin} hai aur nodal branch ka IFSC {spelled_ifsc} hai.",
+                "ask_amt": (
+                    "Entity profile match ho gayi hai. Ab exact challan amount rupaye mein aur apna security OTP bata dijiye."
+                    if is_train
+                    else "Taxpayer details confirm hain. Ab challan ki exact rashi aur apna one time passcode read out kijiye."
+                ),
+                "repair_w": f"Challan amount {fmt_w_amt} hai, wait sir correct kar lijiye, final amount {fmt_f_amt} hai, aur OTP {wrong_otp} nahi {final_otp} daaliye.",
+                "repair_s": f"Challan amount {wrong_amt_spoken} rupaye hai, wait sir correct kar lijiye, final amount {amt_spoken} rupaye hai, aur OTP {spelled_w_otp} nahi {spelled_f_otp} daaliye.",
+                "norepair_w": f"Challan ka exact amount {fmt_f_amt} hai aur security OTP {final_otp} hai.",
+                "norepair_s": f"Challan ka exact amount {amt_spoken} rupaye hai aur security OTP {spelled_f_otp} hai.",
+                "ask_email": (
+                    "Challan counterfoil kis email address par bhejein, aur saath mein corporate PAN number bhi confirm kar dijiye."
+                    if is_train
+                    else "Paid challan PDF bhejne ke liye email address aur ten digit PAN number verify karwaiye."
+                ),
+                "caller_t4_w": f"Challan copy {email} par bhej dijiye aur hamara PAN {pan} hai.",
+                "caller_t4_s": f"Challan copy {spelled_email} par bhej dijiye aur hamara PAN {spelled_pan} hai.",
+                "close_agent": (
+                    "Aapka corporate tax challan authorize ho gaya hai aur BSR code ke saath receipt email par bhej di gayi hai."
+                    if is_train
+                    else "Tax challan debit successful hai aur stamped PDF receipt aapke mail par aa jayegi."
+                ),
+                "caller_t5": (
+                    "Bahut badhiya, please BSR serial number bhi email body mein mention kar dena."
+                    if is_train
+                    else "Dhanyavaad sir, paid challan PDF milte hi auditor ko forward kar dunga."
+                ),
+            },
+            "kyc_account_reverification": {
+                "open_agent": (
+                    "Namaste, corporate KYC compliance aur trade limit desk bol raha hoon. Aaj main aapki kya sahayata karoon?"
+                    if is_train
+                    else "Hello, business KYC reverification desk mein swagat hai. Kripya apni account upgrade request batayein."
+                ),
+                "caller_t1": (
+                    "Namaste, hamare corporate current account ka annual KYC update aur daily transfer limit enhance karwana hai."
+                    if is_train
+                    else "Hello, compliance hold hatane ke liye KYC reverification aur treasury payout limit review karwana hai."
+                ),
+                "ask_id": (
+                    "KYC file open karne ke liye apna GSTIN number aur home branch ka IFSC code ek ek akshar spell kijiye."
+                    if is_train
+                    else "Record pull karne ke liye registered GSTIN aur account branch ka IFSC code batayein."
+                ),
+                "caller_t2_w": f"Hamara registered GSTIN {gstin} hai aur home branch IFSC {ifsc} hai.",
+                "caller_t2_s": f"Hamara registered GSTIN {spelled_gstin} hai aur home branch IFSC {spelled_ifsc} hai.",
+                "ask_amt": (
+                    "KYC record mil gaya hai. Ab aap kitni daily transfer limit set karwana chahte hain aur apna verification OTP batayein."
+                    if is_train
+                    else "Account details verified hain. Ab requested daily settlement limit rupaye mein aur apna OTP confirm kijiye."
+                ),
+                "repair_w": f"Limit {fmt_w_amt} rakhni thi, actually rukiye, {fmt_f_amt} approve kar dijiye, aur OTP {wrong_otp} galat tha, {final_otp} note kijiye.",
+                "repair_s": f"Limit {wrong_amt_spoken} rupaye rakhni thi, actually rukiye, {amt_spoken} rupaye approve kar dijiye, aur OTP {spelled_w_otp} galat tha, {spelled_f_otp} note kijiye.",
+                "norepair_w": f"Requested daily limit {fmt_f_amt} hai aur mera OTP {final_otp} hai.",
+                "norepair_s": f"Requested daily limit {amt_spoken} rupaye hai aur mera OTP {spelled_f_otp} hai.",
+                "ask_email": (
+                    "Updated KYC certificate kis email par bhejein, aur corporate PAN number bhi ek baar spell karke confirm kijiye."
+                    if is_train
+                    else "Compliance confirmation ke liye registered email ID aur ten character PAN verify kar dijiye."
+                ),
+                "caller_t4_w": f"Certificate {email} par bhej dena aur hamara PAN number {pan} hai.",
+                "caller_t4_s": f"Certificate {spelled_email} par bhej dena aur hamara PAN number {spelled_pan} hai.",
+                "close_agent": (
+                    "Aapka corporate KYC update complete ho gaya hai aur nayi daily transfer limit immediately active kar di gayi hai."
+                    if is_train
+                    else "Reverification approve ho gaya hai aur enhanced limit ka confirmation email bhej diya gaya hai."
+                ),
+                "caller_t5": (
+                    "Great, thank you so much, please SMS par bhi limit activation alert bhej dijiye."
+                    if is_train
+                    else "Dhanyavaad, compliance team ko email receipt milte hi hum transfers start kar denge."
+                ),
+            },
+            "loan_disbursal_drawdown": {
+                "open_agent": (
+                    "Namaste, corporate credit aur working capital loan desk bol raha hoon. Aaj kis drawdown mein help chahiye?"
+                    if is_train
+                    else "Good afternoon, commercial loan disbursal desk mein aapka swagat hai. Kripya apni tranche request batayein."
+                ),
+                "caller_t1": (
+                    "Hello bhaiya, hamari sanctioned working capital facility se naya loan disbursal tranche release karwana hai."
+                    if is_train
+                    else "Namaste, factory machinery invoice ke against sanctioned term loan ka agla drawdown disburse karwana hai."
+                ),
+                "ask_id": (
+                    "Sanction letter match karne ke liye apna GSTIN aur disbursement account branch ka IFSC code spell kijiye."
+                    if is_train
+                    else "Loan profile verify karne ke liye apna business GSTIN aur credit branch ka IFSC code bata dijiye."
+                ),
+                "caller_t2_w": f"Ji GSTIN {gstin} hai aur loan credit branch ka IFSC {ifsc} hai.",
+                "caller_t2_s": f"Ji GSTIN {spelled_gstin} hai aur loan credit branch ka IFSC {spelled_ifsc} hai.",
+                "ask_amt": (
+                    "Sanction line active hai. Ab exact loan disbursal tranche amount rupaye mein aur apna verification OTP confirm kijiye."
+                    if is_train
+                    else "Credit facility verified hai. Ab exact drawdown amount aur authorized signatory ka OTP bata dijiye."
+                ),
+                "repair_w": f"Drawdown {fmt_w_amt} bola tha, galti se purana figure bol diya, {fmt_f_amt} disburse kijiye, aur OTP {wrong_otp} nahi {final_otp} hai.",
+                "repair_s": f"Drawdown {wrong_amt_spoken} rupaye bola tha, galti se purana figure bol diya, {amt_spoken} rupaye disburse kijiye, aur OTP {spelled_w_otp} nahi {spelled_f_otp} hai.",
+                "norepair_w": f"Disbursal tranche amount {fmt_f_amt} hai aur verification OTP {final_otp} hai.",
+                "norepair_s": f"Disbursal tranche amount {amt_spoken} rupaye hai aur verification OTP {spelled_f_otp} hai.",
+                "ask_email": (
+                    "Disbursal schedule kis email par bhejna hai, aur company ka ten character PAN number bhi confirm kar dijiye."
+                    if is_train
+                    else "Loan advice aur repayment schedule ke liye email address aur PAN number verify kijiye."
+                ),
+                "caller_t4_w": f"Schedule {email} par bhej dijiye aur company PAN {pan} note kar lijiye.",
+                "caller_t4_s": f"Schedule {spelled_email} par bhej dijiye aur company PAN {spelled_pan} note kar lijiye.",
+                "close_agent": (
+                    "Aapka loan disbursal tranche approve ho gaya hai aur funds same day credit ke liye schedule ho gaye hain."
+                    if is_train
+                    else "Drawdown request authorize ho chuki hai aur disbursal advice aapke registered email par bhej di gayi hai."
+                ),
+                "caller_t5": (
+                    "Thank you sir, credit advice aate hi hamare accounts department ko inform ho jayega."
+                    if is_train
+                    else "Bahut dhanyavaad, please UTR aur repayment schedule mail par zaroor bhej dena."
+                ),
+            },
+            "inward_outward_remittance": {
+                "open_agent": (
+                    "Namaste, treasury remittance aur escrow settlement desk mein aapka swagat hai. Kaise madad kar sakta hoon?"
+                    if is_train
+                    else "Good morning, corporate remittance desk bol raha hoon. Kripya batayein kaunsa escrow transfer release karna hai."
+                ),
+                "caller_t1": (
+                    "Hello, mujhe hamare escrow collection account se regional vendor ke liye ek outward remittance release karwana hai."
+                    if is_train
+                    else "Namaste, hamare distribution hub ka inward remittance reconciliation complete karke payout release karwana hai."
+                ),
+                "ask_id": (
+                    "Escrow mapping ke liye apna fifteen character GSTIN aur settlement branch ka IFSC code spell karke batayein."
+                    if is_train
+                    else "Remittance verify karne ke liye apna registered GSTIN aur beneficiary branch ka IFSC code bata dijiye."
+                ),
+                "caller_t2_w": f"Mera GSTIN {gstin} hai aur settlement branch ka IFSC code {ifsc} hai.",
+                "caller_t2_s": f"Mera GSTIN {spelled_gstin} hai aur settlement branch ka IFSC code {spelled_ifsc} hai.",
+                "ask_amt": (
+                    "Escrow account active hai. Ab exact remittance amount rupaye mein aur apna security OTP confirm kar dijiye."
+                    if is_train
+                    else "Remittance mandate verified hai. Ab final transfer amount aur SMS par aaya verification code batayein."
+                ),
+                "repair_w": f"Remittance {fmt_w_amt} hai, ek minute change kijiye, exact {fmt_f_amt} release karna hai, aur OTP {wrong_otp} nahi {final_otp} hai.",
+                "repair_s": f"Remittance {wrong_amt_spoken} rupaye hai, ek minute change kijiye, exact {amt_spoken} rupaye release karna hai, aur OTP {spelled_w_otp} nahi {spelled_f_otp} hai.",
+                "norepair_w": f"Remittance amount {fmt_f_amt} hai aur security OTP {final_otp} hai.",
+                "norepair_s": f"Remittance amount {amt_spoken} rupaye hai aur security OTP {spelled_f_otp} hai.",
+                "ask_email": (
+                    "Remittance advice kis email par bhejni hai, aur compliance record ke liye apna PAN number bhi confirm kijiye."
+                    if is_train
+                    else "Settlement confirmation ke liye apna registered email aur ten character PAN verify kijiye."
+                ),
+                "caller_t4_w": f"Advice {email} par bhej dijiye aur hamara PAN number {pan} hai.",
+                "caller_t4_s": f"Advice {spelled_email} par bhej dijiye aur hamara PAN number {spelled_pan} hai.",
+                "close_agent": (
+                    "Aapka escrow remittance release authorize ho gaya hai aur advice aapke email par dispatch kar di gayi hai."
+                    if is_train
+                    else "Treasury remittance queue ho gaya hai aur settlement advice thodi der mein email par mil jayegi."
+                ),
+                "caller_t5": (
+                    "Shukriya ji, remittance reference number SMS aur email dono par bhej dena."
+                    if is_train
+                    else "Thank you, settlement complete hote hi confirmation alert zaroor bhejiyega."
+                ),
+            },
+        }
+        chosen = hinglish_flows[flow_id]
+    else:
+        en_flows: dict[str, dict[str, str]] = {
+            "rtgs_vendor_payout": {
+                "open_agent": (
+                    "Welcome to Future FinServe priority desk, how may I assist you with your business transfer today?"
+                    if is_train
+                    else "Good afternoon, corporate treasury support speaking. Please state the transaction you want to authorize."
+                ),
+                "caller_t1": (
+                    "Hello, I need to authorize an urgent vendor RTGS settlement from our current account today."
+                    if is_train
+                    else "Hi, I am calling to clear a high value supplier payout from our corporate treasury account."
+                ),
+                "ask_id": (
+                    "Sure, could you please spell out your fifteen character GSTIN and your branch IFSC code for verification?"
+                    if is_train
+                    else "Before we proceed, please dictate your registered GSTIN along with the beneficiary IFSC code."
+                ),
+                "caller_t2_w": f"My GSTIN is {gstin} and the branch IFSC code is {ifsc}.",
+                "caller_t2_s": f"My GSTIN is {spelled_gstin} and the branch IFSC code is {spelled_ifsc}.",
+                "ask_amt": (
+                    "Thank you, I have verified the tax profile. What is the settlement amount and the verification OTP?"
+                    if is_train
+                    else "Profile matched. Now read out the exact rupee settlement amount and the one time verification code."
+                ),
+                "repair_w": f"The transfer amount is {fmt_w_amt}, no wait, sorry, make it {fmt_f_amt}, and the OTP is {wrong_otp}, wait not {wrong_otp}, it is {final_otp}.",
+                "repair_s": f"The transfer amount is {wrong_amt_spoken} rupees, no wait, sorry, make it {amt_spoken} rupees, and the OTP is {spelled_w_otp}, wait not {spelled_w_otp}, it is {spelled_f_otp}.",
+                "norepair_w": f"The transfer amount is {fmt_f_amt} and the OTP is {final_otp}.",
+                "norepair_s": f"The transfer amount is {amt_spoken} rupees and the OTP is {spelled_f_otp}.",
+                "ask_email": (
+                    "Got it, and which email address should I send the settlement advice to, plus confirm your PAN number?"
+                    if is_train
+                    else "Please confirm the registered email address for the receipt and verify your ten character PAN."
+                ),
+                "caller_t4_w": f"Send the receipt to {email} and my PAN is {pan}.",
+                "caller_t4_s": f"Send the receipt to {spelled_email} and my PAN is {spelled_pan}.",
+                "close_agent": (
+                    "Everything is confirmed and queued for immediate RTGS settlement. Thank you for calling."
+                    if is_train
+                    else "Your updated settlement request has been authorized and the receipt is on its way."
+                ),
+                "caller_t5": (
+                    "Yes, please process it right away and keep the UTR reference handy."
+                    if is_train
+                    else "Thank you, please email the settlement advice as soon as it clears."
+                ),
+            },
+            "gst_filing_correction": {
+                "open_agent": (
+                    "Welcome to the GST tax reconciliation desk, how can I help with your return payment today?"
+                    if is_train
+                    else "Good morning, corporate indirect tax support speaking. Which GST adjustment are you authorizing?"
+                ),
+                "caller_t1": (
+                    "Hello, I need to release a revised GST cash ledger debit after correcting our monthly filing."
+                    if is_train
+                    else "Hi, we reconciled an input credit difference on our GSTR return and need to clear the debit."
+                ),
+                "ask_id": (
+                    "Please spell out your fifteen character company GSTIN and the debit branch IFSC code."
+                    if is_train
+                    else "To locate your tax profile, dictate your registered GSTIN and bank branch IFSC code."
+                ),
+                "caller_t2_w": f"Our company GSTIN is {gstin} and the debit branch IFSC is {ifsc}.",
+                "caller_t2_s": f"Our company GSTIN is {spelled_gstin} and the debit branch IFSC is {spelled_ifsc}.",
+                "ask_amt": (
+                    "The GST profile is active. Please confirm the revised tax deposit amount and your security OTP."
+                    if is_train
+                    else "Tax profile verified. State the exact GST ledger amount in rupees and the verification code."
+                ),
+                "repair_w": f"The GST deposit is {fmt_w_amt}, sorry hold on, update it to {fmt_f_amt}, and the OTP is {wrong_otp}, no actually {final_otp}.",
+                "repair_s": f"The GST deposit is {wrong_amt_spoken} rupees, sorry hold on, update it to {amt_spoken} rupees, and the OTP is {spelled_w_otp}, no actually {spelled_f_otp}.",
+                "norepair_w": f"The revised GST deposit is {fmt_f_amt} and my verification OTP is {final_otp}.",
+                "norepair_s": f"The revised GST deposit is {amt_spoken} rupees and my verification OTP is {spelled_f_otp}.",
+                "ask_email": (
+                    "Where should we email the filing acknowledgement, and please confirm the ten character PAN."
+                    if is_train
+                    else "Please provide the email address for the CIN receipt and confirm your corporate PAN."
+                ),
+                "caller_t4_w": f"Email the acknowledgement to {email} and our PAN is {pan}.",
+                "caller_t4_s": f"Email the acknowledgement to {spelled_email} and our PAN is {spelled_pan}.",
+                "close_agent": (
+                    "Your revised GST ledger payment is approved and the CIN receipt will arrive shortly."
+                    if is_train
+                    else "The GST debit adjustment is authorized and confirmation has been emailed."
+                ),
+                "caller_t5": (
+                    "Thanks, please ensure the CIN reference appears on the receipt."
+                    if is_train
+                    else "Great, thank you for clearing the filing payment promptly."
+                ),
+            },
+            "neft_beneficiary_transfer": {
+                "open_agent": (
+                    "Welcome to corporate NEFT beneficiary support, how may I assist you today?"
+                    if is_train
+                    else "Hello, NEFT clearing desk speaking. Which beneficiary payout would you like to release?"
+                ),
+                "caller_t1": (
+                    "Hi, I want to authorize a NEFT payout to a newly activated supplier beneficiary."
+                    if is_train
+                    else "Good afternoon, our logistics partner NEFT transfer is on hold for verification."
+                ),
+                "ask_id": (
+                    "Please spell your business GSTIN and the beneficiary branch IFSC code to verify the payee."
+                    if is_train
+                    else "Read out your registered GSTIN and the receiving branch IFSC code letter by letter."
+                ),
+                "caller_t2_w": f"My GSTIN is {gstin} and the beneficiary IFSC code is {ifsc}.",
+                "caller_t2_s": f"My GSTIN is {spelled_gstin} and the beneficiary IFSC code is {spelled_ifsc}.",
+                "ask_amt": (
+                    "Beneficiary bank code validated. What is the exact NEFT amount and your one time passcode?"
+                    if is_train
+                    else "Payee branch confirmed. Now give me the NEFT payout amount and the verification OTP."
+                ),
+                "repair_w": f"Send {fmt_w_amt}, wait please revise that to {fmt_f_amt}, and the OTP is {wrong_otp}, sorry it is {final_otp}.",
+                "repair_s": f"Send {wrong_amt_spoken} rupees, wait please revise that to {amt_spoken} rupees, and the OTP is {spelled_w_otp}, sorry it is {spelled_f_otp}.",
+                "norepair_w": f"The NEFT payout amount is {fmt_f_amt} and the OTP is {final_otp}.",
+                "norepair_s": f"The NEFT payout amount is {amt_spoken} rupees and the OTP is {spelled_f_otp}.",
+                "ask_email": (
+                    "Which email address should receive the NEFT advice, and please confirm your corporate PAN."
+                    if is_train
+                    else "Confirm the email address for payment advice and read out your ten character PAN."
+                ),
+                "caller_t4_w": f"Send the NEFT advice to {email} and our PAN is {pan}.",
+                "caller_t4_s": f"Send the NEFT advice to {spelled_email} and our PAN is {spelled_pan}.",
+                "close_agent": (
+                    "Your NEFT transfer is released for the next clearing batch and advice has been queued."
+                    if is_train
+                    else "Beneficiary verification is complete and your NEFT batch is now authorized."
+                ),
+                "caller_t5": (
+                    "Thank you, please notify us once the beneficiary credit completes."
+                    if is_train
+                    else "Appreciate the help, please include the batch reference in the email."
+                ),
+            },
+            "corporate_tax_challan": {
+                "open_agent": (
+                    "Welcome to the corporate tax challan clearance desk, how may I help you today?"
+                    if is_train
+                    else "Good afternoon, direct tax challan support speaking. Which challan payment are we clearing?"
+                ),
+                "caller_t1": (
+                    "Hello, I need to authorize our quarterly corporate advance tax challan from our current account."
+                    if is_train
+                    else "Hi, our quarterly tax challan is awaiting debit authorization on the banking portal."
+                ),
+                "ask_id": (
+                    "Please spell out your company GSTIN and the nodal branch IFSC code for verification."
+                    if is_train
+                    else "Dictate your registered GSTIN and the collecting bank branch IFSC code."
+                ),
+                "caller_t2_w": f"The company GSTIN is {gstin} and the nodal IFSC code is {ifsc}.",
+                "caller_t2_s": f"The company GSTIN is {spelled_gstin} and the nodal IFSC code is {spelled_ifsc}.",
+                "ask_amt": (
+                    "Taxpayer profile matched. Confirm the exact challan amount in rupees and the security OTP."
+                    if is_train
+                    else "Account verified. Please read out the exact challan value and your verification OTP."
+                ),
+                "repair_w": f"The challan is {fmt_w_amt}, hold on correct that to {fmt_f_amt}, and the OTP is {wrong_otp}, no make it {final_otp}.",
+                "repair_s": f"The challan is {wrong_amt_spoken} rupees, hold on correct that to {amt_spoken} rupees, and the OTP is {spelled_w_otp}, no make it {spelled_f_otp}.",
+                "norepair_w": f"The exact challan amount is {fmt_f_amt} and my security OTP is {final_otp}.",
+                "norepair_s": f"The exact challan amount is {amt_spoken} rupees and my security OTP is {spelled_f_otp}.",
+                "ask_email": (
+                    "Where should I send the stamped challan counterfoil, and please verify your PAN number."
+                    if is_train
+                    else "Confirm the email address for the paid challan PDF and state your corporate PAN."
+                ),
+                "caller_t4_w": f"Send the challan copy to {email} and our PAN is {pan}.",
+                "caller_t4_s": f"Send the challan copy to {spelled_email} and our PAN is {spelled_pan}.",
+                "close_agent": (
+                    "Your corporate tax challan has been debited and the receipt with BSR code is emailed."
+                    if is_train
+                    else "The tax challan is authorized and the stamped PDF counterfoil is on its way."
+                ),
+                "caller_t5": (
+                    "Thanks, please make sure the BSR serial number is listed on the email."
+                    if is_train
+                    else "Thank you, I will forward the paid challan to our auditor right away."
+                ),
+            },
+            "kyc_account_reverification": {
+                "open_agent": (
+                    "Welcome to corporate KYC compliance and limit review, how can I assist you?"
+                    if is_train
+                    else "Hello, business KYC reverification desk speaking. What account update do you need?"
+                ),
+                "caller_t1": (
+                    "Hello, we need to complete annual KYC reverification and raise our daily transfer limit."
+                    if is_train
+                    else "Hi, I am calling to clear a compliance hold and update our daily treasury payout limit."
+                ),
+                "ask_id": (
+                    "To open your KYC record, please spell your GSTIN and home branch IFSC code."
+                    if is_train
+                    else "Please provide your registered GSTIN and account branch IFSC code letter by letter."
+                ),
+                "caller_t2_w": f"Our registered GSTIN is {gstin} and our home branch IFSC is {ifsc}.",
+                "caller_t2_s": f"Our registered GSTIN is {spelled_gstin} and our home branch IFSC is {spelled_ifsc}.",
+                "ask_amt": (
+                    "KYC file verified. What daily settlement limit in rupees are you requesting, plus your OTP?"
+                    if is_train
+                    else "Record matched. Please state the requested daily limit amount and your verification OTP."
+                ),
+                "repair_w": f"Set the limit to {fmt_w_amt}, actually wait, make it {fmt_f_amt}, and the OTP is {wrong_otp}, sorry it is {final_otp}.",
+                "repair_s": f"Set the limit to {wrong_amt_spoken} rupees, actually wait, make it {amt_spoken} rupees, and the OTP is {spelled_w_otp}, sorry it is {spelled_f_otp}.",
+                "norepair_w": f"The requested daily limit is {fmt_f_amt} and my OTP is {final_otp}.",
+                "norepair_s": f"The requested daily limit is {amt_spoken} rupees and my OTP is {spelled_f_otp}.",
+                "ask_email": (
+                    "Which email should receive the updated KYC certificate, and confirm your ten character PAN."
+                    if is_train
+                    else "Please verify the registered email address and corporate PAN for compliance records."
+                ),
+                "caller_t4_w": f"Send the certificate to {email} and our PAN is {pan}.",
+                "caller_t4_s": f"Send the certificate to {spelled_email} and our PAN is {spelled_pan}.",
+                "close_agent": (
+                    "Your KYC reverification is approved and the enhanced daily transfer limit is active."
+                    if is_train
+                    else "Compliance update is complete and confirmation has been emailed to your team."
+                ),
+                "caller_t5": (
+                    "Thank you, please send an SMS confirmation once the new limit reflects."
+                    if is_train
+                    else "Thanks for the quick turnaround, we will watch for the confirmation email."
+                ),
+            },
+            "loan_disbursal_drawdown": {
+                "open_agent": (
+                    "Welcome to corporate credit and loan disbursal support, how may I assist you today?"
+                    if is_train
+                    else "Good afternoon, commercial loan drawdown desk speaking. Which tranche are you requesting?"
+                ),
+                "caller_t1": (
+                    "Hello, I need to release a working capital drawdown tranche from our sanctioned loan facility."
+                    if is_train
+                    else "Hi, I am calling to authorize the next term loan disbursal against our equipment invoice."
+                ),
+                "ask_id": (
+                    "Please spell your business GSTIN and the credit account branch IFSC code."
+                    if is_train
+                    else "To verify the credit line, dictate your registered GSTIN and disbursement branch IFSC."
+                ),
+                "caller_t2_w": f"Our GSTIN is {gstin} and the loan branch IFSC is {ifsc}.",
+                "caller_t2_s": f"Our GSTIN is {spelled_gstin} and the loan branch IFSC is {spelled_ifsc}.",
+                "ask_amt": (
+                    "Credit facility is active. Confirm the exact drawdown amount in rupees and your security OTP."
+                    if is_train
+                    else "Sanction line verified. State the exact loan disbursal tranche and verification OTP."
+                ),
+                "repair_w": f"Disburse {fmt_w_amt}, sorry wrong figure, change it to {fmt_f_amt}, and the OTP is {wrong_otp}, wait it is {final_otp}.",
+                "repair_s": f"Disburse {wrong_amt_spoken} rupees, sorry wrong figure, change it to {amt_spoken} rupees, and the OTP is {spelled_w_otp}, wait it is {spelled_f_otp}.",
+                "norepair_w": f"The loan disbursal amount is {fmt_f_amt} and my verification OTP is {final_otp}.",
+                "norepair_s": f"The loan disbursal amount is {amt_spoken} rupees and my verification OTP is {spelled_f_otp}.",
+                "ask_email": (
+                    "Where should we email the disbursal schedule, and please confirm the corporate PAN."
+                    if is_train
+                    else "Confirm the email address for the repayment schedule and your ten character PAN."
+                ),
+                "caller_t4_w": f"Email the schedule to {email} and our corporate PAN is {pan}.",
+                "caller_t4_s": f"Email the schedule to {spelled_email} and our corporate PAN is {spelled_pan}.",
+                "close_agent": (
+                    "Your loan disbursal tranche is approved for same day credit and advice is emailed."
+                    if is_train
+                    else "Drawdown request is authorized and the disbursal schedule has been dispatched."
+                ),
+                "caller_t5": (
+                    "Thank you, please include the UTR and repayment schedule in the email."
+                    if is_train
+                    else "Great, our accounts team will track the credit advice once received."
+                ),
+            },
+            "inward_outward_remittance": {
+                "open_agent": (
+                    "Welcome to the treasury remittance and escrow desk, how can I help you today?"
+                    if is_train
+                    else "Good morning, corporate remittance desk speaking. Which escrow release are you authorizing?"
+                ),
+                "caller_t1": (
+                    "Hello, I need to release an outward remittance from our escrow collection account."
+                    if is_train
+                    else "Hi, we need to reconcile an inward remittance and release the regional vendor payout."
+                ),
+                "ask_id": (
+                    "For escrow verification, please spell your GSTIN and the settlement branch IFSC code."
+                    if is_train
+                    else "Read out your registered GSTIN and the beneficiary settlement branch IFSC code."
+                ),
+                "caller_t2_w": f"My GSTIN is {gstin} and the settlement branch IFSC is {ifsc}.",
+                "caller_t2_s": f"My GSTIN is {spelled_gstin} and the settlement branch IFSC is {spelled_ifsc}.",
+                "ask_amt": (
+                    "Escrow mandate verified. Please state the exact remittance amount and your security OTP."
+                    if is_train
+                    else "Remittance profile matched. Confirm the transfer amount in rupees and verification OTP."
+                ),
+                "repair_w": f"Release {fmt_w_amt}, one moment please adjust to {fmt_f_amt}, and the OTP is {wrong_otp}, no make it {final_otp}.",
+                "repair_s": f"Release {wrong_amt_spoken} rupees, one moment please adjust to {amt_spoken} rupees, and the OTP is {spelled_w_otp}, no make it {spelled_f_otp}.",
+                "norepair_w": f"The remittance amount is {fmt_f_amt} and my security OTP is {final_otp}.",
+                "norepair_s": f"The remittance amount is {amt_spoken} rupees and my security OTP is {spelled_f_otp}.",
+                "ask_email": (
+                    "Which email address should get the remittance advice, and confirm your corporate PAN."
+                    if is_train
+                    else "Verify your registered email address and ten character PAN for the remittance receipt."
+                ),
+                "caller_t4_w": f"Send the remittance advice to {email} and our PAN is {pan}.",
+                "caller_t4_s": f"Send the remittance advice to {spelled_email} and our PAN is {spelled_pan}.",
+                "close_agent": (
+                    "Your escrow remittance release is authorized and the advice has been emailed."
+                    if is_train
+                    else "The treasury remittance is queued and confirmation advice is on the way."
+                ),
+                "caller_t5": (
+                    "Thanks, please send the remittance reference by both SMS and email."
+                    if is_train
+                    else "Thank you, please notify us as soon as settlement completes."
+                ),
+            },
+        }
+        chosen = en_flows[flow_id]
+
+    return {
+        "open_agent": chosen["open_agent"],
+        "ask_id": chosen["ask_id"],
+        "ask_amt": chosen["ask_amt"],
+        "ask_email": chosen["ask_email"],
+        "close_agent": chosen["close_agent"],
+        "caller_t1_written": chosen["caller_t1"],
+        "caller_t2_written": chosen["caller_t2_w"],
+        "caller_t2_spoken": chosen["caller_t2_s"],
+        "caller_t3_written": chosen["repair_w"] if include_repair else chosen["norepair_w"],
+        "caller_t3_spoken": chosen["repair_s"] if include_repair else chosen["norepair_s"],
+        "caller_t4_written": chosen["caller_t4_w"],
+        "caller_t4_spoken": chosen["caller_t4_s"],
+        "caller_t5_written": chosen["caller_t5"],
+    }
 
 
 def generate_dialogue_script(
@@ -278,14 +1079,16 @@ def generate_dialogue_script(
     include_repair: bool = True,
     include_crosstalk: bool = False,
     hard_content_category: str | Sequence[str] | None = None,
+    brief: str | None = None,
 ) -> DialogueScript:
-    """Generate a realistic 4–10 turn Indian banking/KYC/Hinglish support dialogue script.
+    """Generate a realistic 4–10 turn Indian banking/GST/KYC/Hinglish support dialogue script.
 
-    Targets 20–45 s duration for multi-turn dialogues with realistic 150–550 ms turn gaps,
-    10–20% negative-gap barge-in overlaps when enabled, distinct caller/agent languages
-    (caller = Hinglish/Hindi voice; agent = Indian English voice), spelled GSTIN/PAN/IFSC/email,
-    lakh/crore amounts, mid-sentence self-repairs (with ONLY final post-repair values in
-    ``entities``), and optional conflicting-number crosstalk.
+    Targets 20–45 s duration for multi-turn dialogues across 7 distinct Indian banking/GST/NEFT/
+    RTGS/Challan/KYC/Remittance flows, with realistic 150–550 ms turn gaps, 10–20% negative-gap
+    barge-in overlaps when enabled, distinct caller/agent languages (caller = Hinglish/Hindi voice;
+    agent = Indian English voice), spelled GSTIN/PAN/IFSC/email, continuous randomized lakh/crore
+    amounts, mid-sentence self-repairs (with ONLY final post-repair values in ``entities``), and
+    optional conflicting-number crosstalk.
     """
     eff_turns = max(4, min(10, int(n_turns)))
     rng = random.Random(int(seed))
@@ -295,6 +1098,7 @@ def generate_dialogue_script(
     caller_lang = "hinglish" if use_hinglish else eff_language
     agent_lang = "en-IN" if use_hinglish else eff_language
     cats = _normalize_hard_categories(hard_content_category, seed=int(seed))
+    flow_id = _select_dialogue_flow(brief, domain=domain, seed=int(seed))
 
     if "crosstalk_trap" in cats or (
         isinstance(hard_content_category, str) and is_crosstalk_alias(hard_content_category)
@@ -312,17 +1116,13 @@ def generate_dialogue_script(
     else:
         final_otp = f"{(int(wrong_otp) + rng.randint(13, 87)) % 9000 + 1000}"
 
-    if "lakh_crore_amount" in cats:
-        wrong_amt = rng.choice((1_250_000, 12_500_000, 18_000_000))
-        final_amt = rng.choice((15_250_000, 24_500_000, 32_750_000, 1_850_000))
-    else:
-        wrong_amt = rng.choice((150_000, 220_000, 340_000))
-        final_amt = rng.choice((152_500, 240_000, 375_200, 485_000))
-    if final_amt == wrong_amt:
-        final_amt += 25_000
-    email = rng.choice(
-        ("r.sharma@gmail.com", "priya.nair@outlook.com", "v.kulkarni@company.co.in")
+    wrong_amt, final_amt = _sample_dialogue_amounts(
+        rng,
+        lakh_crore_heavy=("lakh_crore_amount" in cats or flow_id == "loan_disbursal_drawdown"),
     )
+    handle_pool = _TRAIN_EMAIL_HANDLES if split_tag == "train" else _TEST_EMAIL_HANDLES
+    domain_pool = _TRAIN_EMAIL_DOMAINS if split_tag == "train" else _TEST_EMAIL_DOMAINS
+    email = f"{rng.choice(handle_pool)}@{rng.choice(domain_pool)}"
 
     amt_spoken = (
         number_to_hindi_words(final_amt)
@@ -335,96 +1135,35 @@ def generate_dialogue_script(
         else number_to_indian_english_words(wrong_amt)
     )
 
-    # Disjoint greeting/closing phrasings between train and test splits
-    if use_hinglish:
-        if split_tag == "train":
-            open_agent = "Namaste, Future FinServe priority corporate desk mein aapka swagat hai, aaj main aapki kya madad kar sakta hoon?"
-            ask_id = "Ji bilkul, verification ke liye apna fifteen character GSTIN aur beneficiary branch ka IFSC code spell karke bata dijiye."
-            ask_amt = "Dhanyavaad, tax profile verify ho gaya hai. Ab exact rupee settlement amount aur verification OTP confirm kar dijiye."
-            ask_email = "Theek hai, settlement receipt kis email address par bhejni hai, aur apna ten character PAN number bhi confirm kijiye."
-            close_agent = "Sab details confirm ho gayi hain aur aapka RTGS payout immediate processing ke liye queue kar diya gaya hai."
-        else:
-            open_agent = "Good afternoon, corporate treasury support bol raha hoon. Kripya batayein kaunsa business transaction authorize karna hai."
-            ask_id = "Aage badhne se pehle apna registered GSTIN aur beneficiary bank ka IFSC code ek ek akshar bolkar verify karwaiye."
-            ask_amt = "Profile match ho gaya hai. Ab exact settlement amount rupaye mein aur apna one time verification code bata dijiye."
-            ask_email = "Receipt ke liye apna registered email address aur ten character PAN number dobara confirm kar dijiye."
-            close_agent = "Aapka updated settlement request authorize ho gaya hai aur confirmation advice email par bhej di gayi hai."
-
-        caller_t1_written = (
-            "Hello bhaiya, mujhe aaj hamare current account se ek urgent supplier RTGS settlement clear karwana hai."
-            if split_tag == "train"
-            else "Namaste, main corporate treasury account se ek high value vendor payout approve karwane ke liye call kar raha hoon."
-        )
-        caller_t2_written = f"Ji mera GSTIN {gstin} hai aur beneficiary branch ka IFSC code {ifsc} hai."
-        caller_t2_spoken = (
-            f"Ji mera GSTIN {spell_id_for_speech(gstin)} hai aur beneficiary branch ka IFSC code {spell_id_for_speech(ifsc)} hai."
-        )
-        if include_repair:
-            caller_t3_written = (
-                f"Transfer amount {_format_inr(wrong_amt)} hai, nahi rukiye sorry, {_format_inr(final_amt)} kar dijiye, "
-                f"aur OTP {wrong_otp} nahi, wait {final_otp} hai."
-            )
-            caller_t3_spoken = (
-                f"Transfer amount {wrong_amt_spoken} rupaye hai, nahi rukiye sorry, {amt_spoken} rupaye kar dijiye, "
-                f"aur OTP {spell_id_for_speech(wrong_otp)} nahi, wait {spell_id_for_speech(final_otp)} hai."
-            )
-        else:
-            caller_t3_written = f"Settlement amount {_format_inr(final_amt)} hai aur mera verification OTP {final_otp} hai."
-            caller_t3_spoken = (
-                f"Settlement amount {amt_spoken} rupaye hai aur mera verification OTP {spell_id_for_speech(final_otp)} hai."
-            )
-        caller_t4_written = f"Receipt {email} par bhej dijiye aur mera PAN number {pan} note kar lijiye."
-        caller_t4_spoken = (
-            f"Receipt {spell_email_for_speech(email, style='at_the_rate')} par bhej dijiye "
-            f"aur mera PAN number {spell_id_for_speech(pan)} note kar lijiye."
-        )
-        caller_t5_written = "Haan ji, please abhi process kar dijiye aur UTR reference number SMS kar dena."
-    else:
-        if split_tag == "train":
-            open_agent = "Welcome to Future FinServe priority desk, how may I assist you with your business transfer today?"
-            ask_id = "Sure, could you please spell out your fifteen character GSTIN and your branch IFSC code for verification?"
-            ask_amt = "Thank you, I have verified the tax profile. What is the settlement amount and the verification OTP?"
-            ask_email = "Got it, and which email address should I send the settlement advice to, plus confirm your PAN number?"
-            close_agent = "Everything is confirmed and queued for immediate RTGS settlement. Thank you for calling."
-        else:
-            open_agent = "Good afternoon, corporate treasury support speaking. Please state the transaction you want to authorize."
-            ask_id = "Before we proceed, please dictate your registered GSTIN along with the beneficiary IFSC code."
-            ask_amt = "Profile matched. Now read out the exact rupee settlement amount and the one time verification code."
-            ask_email = "Please confirm the registered email address for the receipt and verify your ten character PAN."
-            close_agent = "Your updated settlement request has been authorized and the receipt is on its way."
-
-        caller_t1_written = (
-            "Hello, I need to authorize an urgent vendor settlement from our current account today."
-            if split_tag == "train"
-            else "Hi, I am calling to clear a high value supplier payout from our corporate account."
-        )
-        caller_t2_written = f"My GSTIN is {gstin} and the branch IFSC code is {ifsc}."
-        caller_t2_spoken = (
-            f"My GSTIN is {spell_id_for_speech(gstin)} and the branch IFSC code is {spell_id_for_speech(ifsc)}."
-        )
-
-        if include_repair:
-            caller_t3_written = (
-                f"The transfer amount is {_format_inr(wrong_amt)}, no wait, sorry, make it {_format_inr(final_amt)}, "
-                f"and the OTP is {wrong_otp}, wait not {wrong_otp}, it is {final_otp}."
-            )
-            caller_t3_spoken = (
-                f"The transfer amount is {wrong_amt_spoken} rupees, no wait, sorry, make it {amt_spoken} rupees, "
-                f"and the OTP is {spell_id_for_speech(wrong_otp)}, wait not {spell_id_for_speech(wrong_otp)}, "
-                f"it is {spell_id_for_speech(final_otp)}."
-            )
-        else:
-            caller_t3_written = f"The transfer amount is {_format_inr(final_amt)} and the OTP is {final_otp}."
-            caller_t3_spoken = (
-                f"The transfer amount is {amt_spoken} rupees and the OTP is {spell_id_for_speech(final_otp)}."
-            )
-
-        caller_t4_written = f"Send the receipt to {email} and my PAN is {pan}."
-        caller_t4_spoken = (
-            f"Send the receipt to {spell_email_for_speech(email, style='at_the_rate')} "
-            f"and my PAN is {spell_id_for_speech(pan)}."
-        )
-        caller_t5_written = "Yes, please process it right away and keep the reference handy."
+    lines = _build_flow_dialogue_lines(
+        flow_id=flow_id,
+        use_hinglish=use_hinglish,
+        split_tag=split_tag,
+        gstin=gstin,
+        ifsc=ifsc,
+        pan=pan,
+        email=email,
+        wrong_amt=wrong_amt,
+        final_amt=final_amt,
+        wrong_amt_spoken=wrong_amt_spoken,
+        amt_spoken=amt_spoken,
+        wrong_otp=wrong_otp,
+        final_otp=final_otp,
+        include_repair=include_repair,
+    )
+    open_agent = lines["open_agent"]
+    ask_id = lines["ask_id"]
+    ask_amt = lines["ask_amt"]
+    ask_email = lines["ask_email"]
+    close_agent = lines["close_agent"]
+    caller_t1_written = lines["caller_t1_written"]
+    caller_t2_written = lines["caller_t2_written"]
+    caller_t2_spoken = lines["caller_t2_spoken"]
+    caller_t3_written = lines["caller_t3_written"]
+    caller_t3_spoken = lines["caller_t3_spoken"]
+    caller_t4_written = lines["caller_t4_written"]
+    caller_t4_spoken = lines["caller_t4_spoken"]
+    caller_t5_written = lines["caller_t5_written"]
 
     # Realistic 150–550 ms inter-turn gaps + negative barge-in overlaps when requested
     full_turns: list[DialogueTurn] = [
@@ -502,6 +1241,7 @@ def generate_dialogue_script(
         entities=entities,
         crosstalk_text=crosstalk_text,
         crosstalk_snr_db=crosstalk_snr_db,
+        flow_id=flow_id,
     )
 
 
@@ -605,6 +1345,7 @@ def _apply_speaker_channel_clean(
     sample_rate: int,
     channel: str,
     rir_preset: str | None,
+    rir_wet_mix: float = 1.0,
     use_agc: bool,
     seed: int,
     pre_codec_mutations: Sequence[str | Mapping[str, Any]] = (),
@@ -617,6 +1358,7 @@ def _apply_speaker_channel_clean(
     telemetry: dict[str, Any] = {
         "channel": chan_key,
         "rir_preset": rir_preset,
+        "rir_wet_mix": round(float(rir_wet_mix), 3) if rir_preset else 0.0,
         "agc": bool(use_agc),
         "pre_codec_mutations": [],
         "realised_loss_rate": 0.0,
@@ -629,7 +1371,13 @@ def _apply_speaker_channel_clean(
 
     if chan_key in _TELEPHONY_CHANNELS:
         if rir_preset:
-            out = _perturb.apply_room_rir(out, preset=rir_preset, sample_rate=cur_sr, seed=seed + 11)
+            out = _perturb.apply_room_rir(
+                out,
+                preset=rir_preset,
+                sample_rate=cur_sr,
+                wet_mix=float(rir_wet_mix),
+                seed=seed + 11,
+            )
         if pre_codec_mutations:
             out, cur_sr, pre_recs = apply_acoustic_mutations(
                 out,
@@ -784,7 +1532,7 @@ def synthesize_dialogue(
     rir_map = dict(
         speaker_rir_presets
         if speaker_rir_presets is not None
-        else {"caller": "call_center_hall", "agent": None}
+        else {"caller": "call_center_hall", "agent": "call_center_hall"}
     )
     agc_set = {str(s) for s in agc_speakers}
 
@@ -908,10 +1656,11 @@ def synthesize_dialogue(
         effective_channels[spk] = chan
         if spk in rir_map:
             rir_preset = rir_map[spk]
-        elif spk == target_speaker and chan in _TELEPHONY_CHANNELS and chan != "clean_telephony":
+        elif chan in _TELEPHONY_CHANNELS and chan != "clean_telephony":
             rir_preset = "call_center_hall"
         else:
             rir_preset = None
+        spk_rir_wet = 1.0 if spk == target_speaker else 0.30
         spk_pre_muts = pre_codec_mutations if spk == target_speaker else ()
         if chan == "clean_telephony":
             spk_loss_avg = 0.0
@@ -926,6 +1675,7 @@ def synthesize_dialogue(
             sample_rate=sr,
             channel=chan,
             rir_preset=rir_preset,
+            rir_wet_mix=spk_rir_wet,
             use_agc=(spk in agc_set),
             seed=int(seed) + 503 * (idx + 1),
             pre_codec_mutations=spk_pre_muts,
@@ -1183,6 +1933,7 @@ def synthesize_dialogue(
 
 
 __all__ = [
+    "DIALOGUE_FLOW_IDS",
     "DialogueResult",
     "DialogueScript",
     "DialogueTurn",

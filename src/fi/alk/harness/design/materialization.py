@@ -1923,6 +1923,11 @@ def _classify_hybrid_invoice_intent(
     ):
         return "invalid_gstin"
     if re.search(
+        r"\b(?:under[- ]?bill(?:ed|ing)?|short[- ]?bill(?:ed|ing)?|below\s+po)\b",
+        spaced,
+    ):
+        return "po_underbilling"
+    if re.search(
         r"\b(?:po\s+(?:amount\s+)?mismatch|amount\s+mismatch|exceeds?\s+po|over[- ]?billed|price\s+mismatch)\b",
         spaced,
     ):
@@ -2044,6 +2049,8 @@ def _synthesize_auto_hybrid_seed_rows(
         if po_amount is not None:
             if intent == "po_mismatch":
                 po_amount = round(po_amount * 0.85, 2)
+            elif intent == "po_underbilling":
+                po_amount = round(po_amount * 1.18, 2)
             else:
                 po_amount = round(po_amount, 2)
             for amt_col in (
@@ -2091,6 +2098,174 @@ def _synthesize_auto_hybrid_seed_rows(
             planned.append({"table": "posted_invoices", "columns": rec, "fact_map": {}, "on_conflict": "DO NOTHING", "on_conflict_columns": ()})
 
     return planned
+
+
+_PO_AMOUNT_COLUMNS: frozenset[str] = frozenset(
+    {
+        "expected_total",
+        "po_amount",
+        "amount",
+        "total_amount",
+        "approved_amount",
+        "grand_total",
+        "max_amount",
+    }
+)
+
+
+def _is_field_explicitly_graded(
+    field_key: str,
+    *,
+    field_schema: Mapping[str, Any] | None,
+    sub_goals: Sequence[Any] | None,
+    ground_truth: Mapping[str, Any],
+) -> bool:
+    """Return True iff ``field_key`` is explicitly named in field_schema, field:/slot: sub_goals, or critical_fields."""
+    fk = str(field_key).strip()
+    if not fk:
+        return False
+    if isinstance(field_schema, Mapping) and fk in field_schema:
+        return True
+    vcfg = ground_truth.get("verifier_config")
+    if isinstance(vcfg, Mapping) and isinstance(vcfg.get("critical_fields"), Sequence):
+        if any(str(c).strip() == fk for c in vcfg["critical_fields"]):
+            return True
+    if isinstance(sub_goals, Sequence) and not isinstance(sub_goals, (str, bytes)):
+        for sg in sub_goals:
+            raw_name = (
+                sg.strip()
+                if isinstance(sg, str)
+                else (str(sg.get("name") or "").strip() if isinstance(sg, Mapping) else "")
+            )
+            if raw_name in (f"field:{fk}", f"slot:{fk}"):
+                return True
+    return False
+
+
+def _deterministic_test_po_discrepancy_amount(
+    *,
+    scenario_key: str,
+    po_number: str,
+    invoice_total: float,
+    intent: str,
+    graded_gt: Mapping[str, Any],
+) -> float | None:
+    """Derive a realistic, non-leaking PO-side amount for test-split mismatch/underbilling scenarios."""
+    if not (math.isfinite(invoice_total) and invoice_total > 0.0):
+        return None
+    digest = hashlib.sha256(f"test_po_side:{scenario_key}:{po_number}:{intent}".encode("utf-8")).digest()
+    frac = int.from_bytes(digest[:4], "big") / float(0xFFFFFFFF)
+    if intent == "po_underbilling":
+        ratio = 1.14 + 0.20 * frac  # 1.14x .. 1.34x
+    else:
+        ratio = 0.64 + 0.15 * frac  # 0.64x .. 0.79x (never 0.85x)
+    step = 50.0 if invoice_total >= 500.0 else 10.0
+    cand = round(round((invoice_total * ratio) / step) * step, 2)
+    if cand <= 0.0:
+        cand = round(invoice_total * ratio, 2)
+    forbidden_85 = round(invoice_total * 0.85, 2)
+    if (
+        abs(cand - invoice_total) <= 1.0
+        or abs(cand - forbidden_85) <= 1.0
+        or _find_leaked_graded_gt_key(cand, graded_gt) is not None
+    ):
+        cand = round(cand + (step if intent == "po_underbilling" else -step), 2)
+    if cand <= 0.0 or abs(cand - invoice_total) <= 1.0 or abs(cand - forbidden_85) <= 1.0:
+        return None
+    if _find_leaked_graded_gt_key(cand, graded_gt) is not None:
+        return None
+    return cand
+
+
+def _sanitize_test_split_auto_hybrid_rows(
+    candidate_rows: Sequence[Mapping[str, Any]],
+    *,
+    graded_gt: Mapping[str, Any],
+    scenario_key: str,
+    po_number: str,
+    intent: str,
+) -> list[dict[str, Any]]:
+    """P0-4 (INV-2 safe): Seed PO-side world truth on ``test`` split without leaking any graded OCR field."""
+    raw_gt_total = _parse_numeric_amount(graded_gt.get("grand_total"))
+    forbidden_85 = round(raw_gt_total * 0.85, 2) if raw_gt_total is not None else None
+    safe_rows: list[dict[str, Any]] = []
+
+    for row in candidate_rows:
+        table = str(row.get("table") or "").strip().lower()
+        cols = row.get("columns") if isinstance(row.get("columns"), Mapping) else {}
+        if not table or not cols:
+            continue
+
+        if table == "purchase_orders":
+            # Never emit a purchase_orders row if po_number itself is a graded held-out OCR field.
+            po_col_name = next((c for c in cols if c.lower() in ("po_number", "po_id", "order_number")), None)
+            if po_col_name is None or _find_leaked_graded_gt_key(cols[po_col_name], graded_gt) is not None:
+                continue
+            sanitized_cols: dict[str, Any] = {}
+            test_po_amt = (
+                _deterministic_test_po_discrepancy_amount(
+                    scenario_key=scenario_key,
+                    po_number=po_number or str(cols[po_col_name]),
+                    invoice_total=raw_gt_total,
+                    intent=intent,
+                    graded_gt=graded_gt,
+                )
+                if intent in ("po_mismatch", "po_underbilling") and raw_gt_total is not None
+                else None
+            )
+            for col_k, col_v in cols.items():
+                col_low = col_k.lower()
+                is_amt_col = col_low in _PO_AMOUNT_COLUMNS
+                leaks_val = _find_leaked_graded_gt_key(col_v, graded_gt) is not None
+                if (
+                    not leaks_val
+                    and forbidden_85 is not None
+                    and isinstance(col_v, (int, float))
+                    and not isinstance(col_v, bool)
+                    and abs(float(col_v) - forbidden_85) <= 0.02
+                ):
+                    leaks_val = True
+                if is_amt_col:
+                    if test_po_amt is not None:
+                        sanitized_cols[col_k] = test_po_amt
+                    elif not leaks_val:
+                        sanitized_cols[col_k] = col_v
+                    continue
+                if not leaks_val:
+                    sanitized_cols[col_k] = col_v
+            if po_col_name in sanitized_cols:
+                safe_rows.append({**dict(row), "columns": sanitized_cols})
+            continue
+
+        if table == "vendors":
+            sanitized_v: dict[str, Any] = {}
+            for col_k, col_v in cols.items():
+                if _find_leaked_graded_gt_key(col_v, graded_gt) is None:
+                    sanitized_v[col_k] = col_v
+            has_vendor_id = any(
+                c.lower() in ("vendor_code", "code", "vendor_id", "gstin", "vendor_gstin", "tax_id")
+                for c in sanitized_v
+            )
+            if has_vendor_id:
+                safe_rows.append({**dict(row), "columns": sanitized_v})
+            continue
+
+        # Other tables (e.g. posted_invoices): keep only if zero columns leak graded GT.
+        leaks_any = any(
+            _find_leaked_graded_gt_key(val, graded_gt) is not None
+            for val in cols.values()
+        )
+        if not leaks_any and forbidden_85 is not None:
+            leaks_any = any(
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and abs(float(val) - forbidden_85) <= 0.02
+                for val in cols.values()
+            )
+        if not leaks_any:
+            safe_rows.append(dict(row))
+
+    return safe_rows
 
 
 def _coerce_setup_primitive(val: Any) -> Any:
@@ -4022,8 +4197,9 @@ def _write_single_materialized_scenario(
     elif str(directive.get("type") or "").strip().lower() == "document":
         # P0-4 + P0-2 (INV-2): When no explicit world_bindings are configured on a hybrid workspace
         # containing ERP DB tables (purchase_orders / vendors / posted_invoices), automatically
-        # synthesize intent-aware scenario seed rows on `train` split (and on `test` split ONLY
-        # when zero held-out graded GT values leak into public `setup.py`!).
+        # synthesize intent-aware scenario seed rows on `train` split, and on `test` split seed
+        # ONLY INV-2-safe PO-side world truth (demoting `po_number` to `world_lookup_keys` when not
+        # explicitly graded, and stripping all held-out OCR fields so zero graded GT leaks into setup.py).
         auto_facts = _extract_scenario_facts_from_gt(ground_truth, scenario_facts)
         candidate_rows = _synthesize_auto_hybrid_seed_rows(
             workspace,
@@ -4047,28 +4223,55 @@ def _write_single_materialized_scenario(
                     else None
                 )
             )
+            gt_fields_mut = ground_truth.get("fields")
+            if (
+                isinstance(gt_fields_mut, Mapping)
+                and "po_number" in gt_fields_mut
+                and gt_fields_mut.get("po_number") is not None
+                and not _is_field_explicitly_graded(
+                    "po_number",
+                    field_schema=eff_schema_auto,
+                    sub_goals=raw_sub_goals,
+                    ground_truth=ground_truth,
+                )
+            ):
+                new_fields = dict(gt_fields_mut)
+                demoted_po = str(new_fields.pop("po_number")).strip()
+                ground_truth["fields"] = new_fields
+                lookup_map = (
+                    dict(ground_truth["world_lookup_keys"])
+                    if isinstance(ground_truth.get("world_lookup_keys"), Mapping)
+                    else {}
+                )
+                lookup_map["po_number"] = demoted_po
+                ground_truth["world_lookup_keys"] = lookup_map
+                ground_truth["po_number"] = demoted_po
+                if isinstance(ground_truth.get("field_types"), Mapping):
+                    ft_copy = dict(ground_truth["field_types"])
+                    ft_copy.pop("po_number", None)
+                    ground_truth["field_types"] = ft_copy
+                if isinstance(ground_truth.get("field_pages"), Mapping):
+                    fp_copy = dict(ground_truth["field_pages"])
+                    fp_copy.pop("po_number", None)
+                    ground_truth["field_pages"] = fp_copy
             _, graded_gt_auto = _collect_graded_gt_fields(
                 ground_truth, field_schema=eff_schema_auto, sub_goals=raw_sub_goals
             )
-            safe_rows: list[dict[str, Any]] = []
-            for row in candidate_rows:
-                cols = row.get("columns") if isinstance(row.get("columns"), Mapping) else {}
-                leaks_any = any(
-                    _find_leaked_graded_gt_key(val, graded_gt_auto) is not None
-                    for val in cols.values()
-                )
-                if not leaks_any:
-                    raw_gt_total = _parse_numeric_amount(graded_gt_auto.get("grand_total"))
-                    if raw_gt_total is not None and any(
-                        isinstance(val, (int, float))
-                        and not isinstance(val, bool)
-                        and abs(float(val) - round(raw_gt_total * 0.85, 2)) <= 0.02
-                        for val in cols.values()
-                    ):
-                        leaks_any = True
-                if not leaks_any:
-                    safe_rows.append(row)
-            planned_setup_rows = safe_rows
+            auto_intent = _classify_hybrid_invoice_intent(
+                name=name,
+                key=key,
+                brief=brief,
+                tags=tags,
+                use_case=use_case,
+                passes_when=passes_when,
+            )
+            planned_setup_rows = _sanitize_test_split_auto_hybrid_rows(
+                candidate_rows,
+                graded_gt=graded_gt_auto,
+                scenario_key=key,
+                po_number=str(auto_facts.get("po_number") or "").strip(),
+                intent=auto_intent,
+            )
         else:
             planned_setup_rows = candidate_rows
 
@@ -5014,6 +5217,23 @@ def materialize_scenario_in_workspace(
     parsed["directive"] = _apply_materialization_config_defaults(
         parsed["directive"], config, modality=modality
     )
+    # P1-5: When a document directive still carries default ("clean") or "office_scan" profile,
+    # upgrade perturb_profile from explicit brief/name capture cues (desk photo, WhatsApp, fax, flash glare).
+    if str(parsed["directive"].get("type") or "").strip().lower() == "document":
+        doc_spec_pp = dict(parsed["directive"].get("spec") or {})
+        cur_pp = str(doc_spec_pp.get("perturb_profile") or "clean").strip().lower()
+        if cur_pp in ("", "clean", "office_scan"):
+            from ...synth.document.factory import (  # noqa: PLC0415
+                infer_document_capture_profile_from_brief,
+            )
+
+            brief_cue_blob = " ".join(
+                p for p in (parsed["name"], parsed["brief"], parsed["prompt"] or "") if p
+            )
+            inferred_pp = infer_document_capture_profile_from_brief(brief_cue_blob)
+            if inferred_pp is not None:
+                doc_spec_pp["perturb_profile"] = inferred_pp
+                parsed["directive"] = {"type": "document", "spec": doc_spec_pp}
     effective_world_bindings = (
         parsed["world_bindings"]
         if parsed["world_bindings"] is not None

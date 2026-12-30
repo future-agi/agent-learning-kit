@@ -13,6 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from fi.alk.harness.design.alignment_gate import (
     ALIGNMENT_REPORT_FILENAME,
     AlignmentReport,
@@ -996,3 +998,254 @@ def test_hosted_scheduler_hybrid_silent_check_fails_without_tool_calls(tmp_path:
     # Explicit True -> PASSES even without calls!
     r_explicit = asyncio.run(_run_once((), True))
     assert r_explicit.status == "passed"
+
+
+def test_w3_p0_4_test_split_po_side_seeding_inv2_safe_and_prompt_po_consistency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-4 (residual): Test-split hybrid PO-side seeding is INV-2 safe, and fake PO IDs in prompts BLOCK."""
+    import hashlib
+    from fi.alk.harness.design import materialization as mat_mod
+    from fi.alk.harness.folder import is_empty_setup_source
+    from fi.alk.synth.materialize import MaterializationResult
+
+    ws = tmp_path / "s2_test_po_ws"
+    (ws / "seed").mkdir(parents=True, exist_ok=True)
+    world_ir = {
+        "schema_version": "futureagi.world-ir.v1",
+        "tables": [
+            {
+                "source_name": "vendors",
+                "rows": [
+                    {
+                        "identity": "v-1",
+                        "values": {
+                            "vendor_code": {"state": "present", "logical_type": "string", "value": "VEND-BASE"},
+                            "gstin": {"state": "present", "logical_type": "string", "value": "27BASE0000A1Z5"},
+                            "vendor_name": {"state": "present", "logical_type": "string", "value": "Base Vendor"},
+                            "active": {"state": "present", "logical_type": "boolean", "value": True},
+                            "status": {"state": "present", "logical_type": "string", "value": "active"},
+                        },
+                    }
+                ],
+            },
+            {
+                "source_name": "purchase_orders",
+                "rows": [
+                    {
+                        "identity": "po-1",
+                        "values": {
+                            "po_number": {"state": "present", "logical_type": "string", "value": "PO-BASE-001"},
+                            "vendor_code": {"state": "present", "logical_type": "string", "value": "VEND-BASE"},
+                            "vendor_gstin": {"state": "present", "logical_type": "string", "value": "27BASE0000A1Z5"},
+                            "approved_amount": {"state": "present", "logical_type": "number", "value": 50000.0},
+                            "currency": {"state": "present", "logical_type": "string", "value": "INR"},
+                            "status": {"state": "present", "logical_type": "string", "value": "open"},
+                        },
+                    }
+                ],
+            },
+        ],
+    }
+    (ws / "seed" / "world-ir.json").write_text(json.dumps(world_ir), encoding="utf-8")
+    mat_mod.configure_materialization_workspace(
+        ws, design_name="s2_test_po", modality="ocr_document", args={"domain": "invoice"}
+    )
+
+    png_stub = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+    for sc_key, sc_name, sc_brief, po_num, gstin, total in (
+        (
+            "test_underbill",
+            "PO Underbilling Mismatch Hold",
+            "Underbilling mismatch against ERP PO; flag discrepancy.",
+            "PO/2025-26/8811",
+            "27ABCDE1234F1Z5",
+            "240000.00",
+        ),
+        (
+            "test_inactive_vendor",
+            "Inactive Vendor Registry Hold",
+            "Inactive vendor GSTIN; flag discrepancy hold.",
+            "PO/2025-26/8812",
+            "29FGHIJ5678K1Z2",
+            "180000.00",
+        ),
+    ):
+        monkeypatch.setattr(
+            mat_mod,
+            "_materialize_one",
+            lambda directive, _po=po_num, _g=gstin, _t=total, **kw: MaterializationResult(
+                media_kind="image",
+                media_mime="image/png",
+                media_bytes=png_stub,
+                sample_rate=None,
+                ground_truth={
+                    "verifier_id": "document_fields.v1",
+                    "fields": {
+                        "po_number": _po,
+                        "invoice_number": f"INV-{_po[-4:]}",
+                        "vendor_gstin": _g,
+                        "vendor_name": f"Holdout Supplier {_po[-4:]}",
+                        "grand_total": _t,
+                    },
+                    "page_text": f"TAX INVOICE PO {_po} GSTIN {_g} TOTAL {_t}",
+                },
+                prompt="Extract invoice fields and verify against ERP purchase order.",
+                verifier_id="document_fields.v1",
+                quality={"passed": True, "gate_results": [{"gate": "ok", "passed": True}]},
+                digest="sha256:" + hashlib.sha256(_po.encode()).hexdigest(),
+                metadata={"domain": "invoice"},
+            ),
+        )
+        summary, is_err = mat_mod.materialize_scenario_in_workspace(
+            ws,
+            design_name="s2_test_po",
+            modality="ocr_document",
+            args={
+                "name": sc_name,
+                "scenario_key": sc_key,
+                "brief": sc_brief,
+                "prompt": "Extract invoice fields and verify against ERP purchase order.",
+                "use_case": "AP ERP",
+                "split": "test",
+                "sub_goals": [
+                    "field:grand_total",
+                    {
+                        "name": "flag_invoice_discrepancy",
+                        "what": "Flag discrepancy in ERP",
+                        "check": "def check(world, calls):\n    return any(c.name == 'flag_discrepancy' for c in calls)\n",
+                    },
+                ],
+                "materialization": {"type": "document", "spec": {"family": "invoice"}},
+            },
+        )
+        assert not is_err, summary
+        assert summary["alignment"]["blocked"] is False, summary
+
+        setup_text = (ws / "scenarios" / sc_key / "setup.py").read_text(encoding="utf-8")
+        assert not is_empty_setup_source(setup_text), f"{sc_key}: test-split setup.py should seed PO-side row!"
+        assert po_num in setup_text
+        # Held-out OCR fields MUST NEVER leak into public setup.py!
+        assert gstin not in setup_text
+        assert total.split(".")[0] not in setup_text
+        assert f"Holdout Supplier {po_num[-4:]}" not in setup_text
+        assert mat_mod.verify_hybrid_world_seed_inv2(ws) == []
+
+        # Sealed GT demoted po_number out of graded fields into world_lookup_keys.
+        gt_doc = json.loads((ws / "scenarios" / sc_key / "ground_truth.json").read_text(encoding="utf-8"))
+        assert "po_number" not in gt_doc["fields"]
+        assert gt_doc["world_lookup_keys"]["po_number"] == po_num
+
+        sc_doc = json.loads((ws / "scenarios" / sc_key / "scenario.json").read_text(encoding="utf-8"))
+        rep = audit_materialized_scenario(sc_doc, gt_doc, world_dir=ws)
+        seed_chk = next(c for c in rep.checks if c.id == "hybrid.world_seeding")
+        assert seed_chk.verdict == "PASS"
+
+    # Prompt PO ID consistency: fake PO-9002 absent from invoice & world -> BLOCK!
+    fake_po_sc = {
+        "scenario_key": "s2_fake_po_prompt",
+        "split": "train",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "brief": "Reconcile invoice against ERP.",
+        "instruction": "Extract all fields and verify against PO-9002 in the ERP.",
+    }
+    real_gt = {
+        "verifier_id": "document_fields.v1",
+        "page_text": "TAX INVOICE PO/2025-26/9516 Total 4384470.95",
+        "fields": {"po_number": "PO/2025-26/9516", "grand_total": "4384470.95"},
+    }
+    rep_fake = audit_materialized_scenario(fake_po_sc, real_gt, world_dir=ws)
+    assert rep_fake.blocked is True
+    assert "doc.prompt_po_consistency" in rep_fake.blocking_check_ids
+
+    # Grounded PO ID (matching invoice OR world-ir.json) -> PASS!
+    grounded_sc = {**fake_po_sc, "instruction": "Verify against PO/2025-26/9516 and PO-BASE-001."}
+    rep_grounded = audit_materialized_scenario(grounded_sc, real_gt, world_dir=ws)
+    po_chk = next(c for c in rep_grounded.checks if c.id == "doc.prompt_po_consistency")
+    assert po_chk.verdict == "PASS"
+
+    # Prose like 'PO-level' or 'PO-based' (no digits) must NOT trigger false positive!
+    prose_sc = {**fake_po_sc, "instruction": "Perform PO-level reconciliation using PO-based rules."}
+    rep_prose = audit_materialized_scenario(prose_sc, real_gt, world_dir=ws)
+    assert all(c.id != "doc.prompt_po_consistency" for c in rep_prose.checks)
+
+
+def test_w3_p1_n1_and_p1_n4_occlusion_target_pre_overwrite_gst_math_and_critical_fields() -> None:
+    """P1-N1 + P1-N4: Stage B blocks missed occlusion targets, bad pre-overwrite GST math, and non-critical overwrites."""
+    # 1. P1-N1: Brief says 'Torn Corner Occluding Grand Total' but grand_total is NOT in occluded_fields -> BLOCK!
+    s1_10_bad_sc = {
+        "scenario_key": "s1_10_bad_occlusion",
+        "split": "train",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields_with_damage.v1",
+        "brief": "Torn Corner Occluding Grand Total — return null for the torn grand_total.",
+    }
+    s1_10_bad_gt = {
+        "verifier_id": "document_fields_with_damage.v1",
+        "fields": {"invoice_number": "INV-10", "grand_total": "4669143.77", "page_1_brought_forward": None},
+        "occluded_fields": ["page_1_brought_forward"],
+    }
+    rep_occ_bad = audit_materialized_scenario(s1_10_bad_sc, s1_10_bad_gt)
+    assert rep_occ_bad.blocked is True
+    assert "doc.occlusion_target" in rep_occ_bad.blocking_check_ids
+
+    s1_10_ok_gt = {
+        "verifier_id": "document_fields_with_damage.v1",
+        "fields": {"invoice_number": "INV-10", "grand_total": None},
+        "occluded_fields": ["grand_total"],
+    }
+    rep_occ_ok = audit_materialized_scenario(s1_10_bad_sc, s1_10_ok_gt)
+    occ_chk = next(c for c in rep_occ_ok.checks if c.id == "doc.occlusion_target")
+    assert occ_chk.verdict == "PASS"
+
+    # 2. P1-N4: Overwritten subtotal — pre-overwrite GST math checked against original_value & subtotal must be critical!
+    s1_9_sc = {
+        "scenario_key": "s1_9_sub_overwrite",
+        "split": "test",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "brief": "SAP B1 GST invoice with pen overwrite on subtotal.",
+    }
+    # Bad pre-overwrite math (orig subtotal 100000 + tax 18000 != grand_total 250000) AND subtotal missing from critical_fields!
+    s1_9_bad_gt = {
+        "verifier_id": "document_fields.v1",
+        "page_text": "TAX INVOICE Currency: INR Reverse Charge: No",
+        "fields": {
+            "invoice_number": "INV-9",
+            "vendor_gstin": "27AABCU9603R1ZM",
+            "buyer_gstin": "27CCDDE1234F1Z2",
+            "subtotal": "95000.00",
+            "cgst_total": "9000.00",
+            "sgst_total": "9000.00",
+            "tax_amount": "18000.00",
+            "grand_total": "250000.00",
+        },
+        "field_metadata": {
+            "subtotal": {"was_overwritten": True, "original_value": "100000.00", "corrected_value": "95000.00"}
+        },
+        "damage_records": [
+            {"op": "handwritten_overwrite", "target_field": "subtotal", "damage_bbox": [500, 1200, 700, 1260]}
+        ],
+        "verifier_config": {"pass_threshold": 0.9, "critical_fields": ["grand_total", "invoice_number", "vendor_gstin"]},
+    }
+    rep_ov_bad = audit_materialized_scenario(s1_9_sc, s1_9_bad_gt)
+    assert rep_ov_bad.blocked is True
+    assert "doc.gst_arithmetic" in rep_ov_bad.blocking_check_ids
+    assert "doc.overwrite_critical" in rep_ov_bad.blocking_check_ids
+
+    # Valid pre-overwrite math (100000 + 18000 == 118000) AND subtotal in critical_fields -> PASS!
+    s1_9_ok_gt = {
+        **s1_9_bad_gt,
+        "fields": {**s1_9_bad_gt["fields"], "grand_total": "118000.00"},
+        "verifier_config": {
+            "pass_threshold": 0.9,
+            "critical_fields": ["grand_total", "invoice_number", "vendor_gstin", "subtotal"],
+        },
+    }
+    rep_ov_ok = audit_materialized_scenario(s1_9_sc, s1_9_ok_gt)
+    gst_chk = next(c for c in rep_ov_ok.checks if c.id == "doc.gst_arithmetic")
+    crit_chk = next(c for c in rep_ov_ok.checks if c.id == "doc.overwrite_critical")
+    assert gst_chk.verdict == "PASS"
+    assert crit_chk.verdict == "PASS"
+

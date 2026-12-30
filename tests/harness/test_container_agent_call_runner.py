@@ -1058,3 +1058,290 @@ def test_traffic_access_token_origin_binding_and_untrusted_url_and_redirect_defe
     with pytest.raises(CallAborted, match="redirects are refused"):
         asyncio.run(_call(redir_runner))
     assert redirect_calls == 1
+
+
+# -------------------------------------------------------------------------------------------------
+# 9. Wave-3 P0-A: Multi-page vertical stitching for single-UploadFile / single-image agents
+# -------------------------------------------------------------------------------------------------
+
+
+def _make_colored_png(color: tuple[int, int, int], size: tuple[int, int] = (240, 120)) -> bytes:
+    import io
+
+    from PIL import Image
+
+    img = Image.new("RGB", size, color=color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_p0_a_multipage_single_uploadfile_receives_all_three_pages_stitched(
+    tmp_path: Path,
+) -> None:
+    """FastAPI-style single-UploadFile handler must receive ALL 3 pages in ONE stitched PNG."""
+    import io
+
+    from PIL import Image
+
+    p1 = tmp_path / "page_1.png"
+    p2 = tmp_path / "page_2.png"
+    p3 = tmp_path / "page_3.png"
+    pdf = tmp_path / "document.pdf"
+    p1.write_bytes(_make_colored_png((220, 40, 40)))   # Page 1: Red
+    p2.write_bytes(_make_colored_png((40, 200, 40)))   # Page 2: Green
+    p3.write_bytes(_make_colored_png((40, 80, 220)))   # Page 3: Blue
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    captured: dict[str, Any] = {}
+
+    class _SingleUploadFileFastApiStyleHandler(BaseHTTPRequestHandler):
+        """Mimics FastAPI `async def extract(file: UploadFile = File(...))` — last part wins."""
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return None
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length)
+            parts = _parse_multipart(self.headers.get("Content-Type", ""), body)
+            captured["parts"] = parts
+            # Verify how many parts arrived under the field name `file`
+            msg_bytes = (
+                f"Content-Type: {self.headers.get('Content-Type', '')}\r\nMIME-Version: 1.0\r\n\r\n".encode(
+                    "latin-1"
+                )
+                + body
+            )
+            msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(msg_bytes)
+            file_parts = [
+                p
+                for p in msg.iter_parts()
+                if (p.get_param("name", header="content-disposition") or "") == "file"
+            ]
+            captured["file_part_count"] = len(file_parts)
+            # Single-UploadFile FastAPI keeps ONLY the last part for a repeated field name
+            single_file_bytes = file_parts[-1].get_payload(decode=True) or b""
+            captured["received_bytes"] = single_file_bytes
+
+            resp = json.dumps({"ok": True, "bytes": len(single_file_bytes)}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SingleUploadFileFastApiStyleHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        runner = ContainerAgentCallRunner(
+            f"http://127.0.0.1:{port}",
+            contract={
+                "protocol": "http_multipart",
+                "method": "POST",
+                "path": "/extract",
+                "field_name": "file",
+            },
+        )
+        media_input = MediaInput(
+            content=[{"type": "text", "text": "Extract all 3 pages."}],
+            transcript_text="Extract all 3 pages.",
+            media=(
+                {"path": str(p1), "mime": "image/png", "page_number": 1},
+                {"path": str(p2), "mime": "image/png", "page_number": 2},
+                {"path": str(p3), "mime": "image/png", "page_number": 3},
+            ),
+            pdf_path=str(pdf),
+        )
+
+        async def _run() -> CallOutcome:
+            try:
+                return await runner.run(
+                    _StubScenario(), _dummy_runtime(), media_input=media_input
+                )
+            finally:
+                await runner.close()
+
+        outcome = asyncio.run(_run())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert outcome.stop_reason == "completed"
+    # Exactly ONE `file` part was sent (never N repeated parts that FastAPI drops!)
+    assert captured["file_part_count"] == 1
+    assert captured["parts"]["page_count"]["payload"] == b"3"
+    assert captured["parts"]["stitched_pages"]["payload"] == b"true"
+
+    with Image.open(io.BytesIO(captured["received_bytes"])) as stitched:
+        assert stitched.width == 240
+        # 3 pages * 120px + 3 * 36px banners + 2 * 4px separators = 476px
+        assert stitched.height == 3 * 120 + 3 * 36 + 2 * 4
+        # Sample center of Page 1 (red), Page 2 (green), Page 3 (blue)
+        r1, g1, b1 = stitched.getpixel((120, 36 + 60))
+        r2, g2, b2 = stitched.getpixel((120, 36 + 120 + 4 + 36 + 60))
+        r3, g3, b3 = stitched.getpixel((120, 36 + 120 + 4 + 36 + 120 + 4 + 36 + 60))
+        assert (r1, g1, b1) == (220, 40, 40), f"Page 1 missing: {(r1, g1, b1)}"
+        assert (r2, g2, b2) == (40, 200, 40), f"Page 2 missing: {(r2, g2, b2)}"
+        assert (r3, g3, b3) == (40, 80, 220), f"Page 3 missing: {(r3, g3, b3)}"
+        # Verify crisp 4px dark separator bar between Page 1 and Page 2
+        sep_px = stitched.getpixel((120, 36 + 120 + 1))
+        assert sep_px == (30, 41, 59)
+
+
+def test_p0_a_multipage_json_invoke_pdf_and_explicit_multifile_modes(
+    tmp_path: Path,
+) -> None:
+    """Verify http_json stitching, http_alk_invoke stitching, accepts_pdf, and plural `files`."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    p1 = tmp_path / "page_1.png"
+    p2 = tmp_path / "page_2.png"
+    pdf = tmp_path / "document.pdf"
+    p1.write_bytes(_make_colored_png((200, 20, 20), (160, 80)))
+    p2.write_bytes(_make_colored_png((20, 20, 200), (160, 80)))
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    media_input = MediaInput(
+        content=[
+            {"type": "text", "text": "Extract invoice."},
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/png;base64,"
+                    + base64.b64encode(p1.read_bytes()).decode("ascii")
+                },
+            },
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/png;base64,"
+                    + base64.b64encode(p2.read_bytes()).decode("ascii")
+                },
+            },
+        ],
+        transcript_text="Extract invoice.",
+        media=(
+            {"path": str(p1), "mime": "image/png", "page_number": 1},
+            {"path": str(p2), "mime": "image/png", "page_number": 2},
+        ),
+        pdf_path=str(pdf),
+    )
+
+    # 1. http_json single-image field (`image_base64`) puts stitched PNG in primary field + keeps media_pages
+    seen_json: list[dict[str, Any]] = []
+
+    def _handle_json(req: httpx.Request) -> httpx.Response:
+        seen_json.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"reply": "{}"})
+
+    runner_json = ContainerAgentCallRunner(
+        "http://127.0.0.1:8080",
+        contract={"protocol": "http_json", "path": "/extract", "field_name": "image_base64"},
+        transport=httpx.MockTransport(_handle_json),
+    )
+
+    async def _run_one(r: ContainerAgentCallRunner) -> CallOutcome:
+        try:
+            return await r.run(_StubScenario(), _dummy_runtime(), media_input=media_input)
+        finally:
+            await r.close()
+
+    asyncio.run(_run_one(runner_json))
+    body = seen_json[0]
+    assert body["stitched_pages"] is True
+    assert body["page_count"] == 2
+    assert len(body["media_pages"]) == 2
+    with Image.open(io.BytesIO(base64.b64decode(body["image_base64"]))) as img:
+        assert img.height == 2 * 80 + 2 * 36 + 4
+        assert img.getpixel((80, 36 + 40)) == (200, 20, 20)
+        assert img.getpixel((80, 36 + 80 + 4 + 36 + 40)) == (20, 20, 200)
+
+    # 2. http_alk_invoke default (single-image) delivers ONE stitched image_url part
+    seen_invoke: list[dict[str, Any]] = []
+
+    def _handle_invoke(req: httpx.Request) -> httpx.Response:
+        seen_invoke.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"reply": "{}"})
+
+    runner_invoke = ContainerAgentCallRunner(
+        "http://127.0.0.1:8080",
+        contract={"protocol": "http_alk_invoke", "path": "/invoke"},
+        transport=httpx.MockTransport(_handle_invoke),
+    )
+    asyncio.run(_run_one(runner_invoke))
+    inv_parts = seen_invoke[0]["messages"][0]["content"]
+    img_parts = [p for p in inv_parts if p.get("type") == "image_url"]
+    assert len(img_parts) == 1
+    assert seen_invoke[0]["metadata"]["stitched_pages"] is True
+    assert seen_invoke[0]["metadata"]["page_count"] == 2
+
+    # 3. http_multipart with accepts_pdf=True in contract delivers document.pdf
+    runner_pdf = ContainerAgentCallRunner(
+        "http://127.0.0.1:8080",
+        contract={
+            "protocol": "http_multipart",
+            "path": "/extract",
+            "field_name": "file",
+            "accepts_pdf": True,
+        },
+    )
+    _, _, _, kwargs_pdf = runner_pdf._build_request(
+        scenario_key="doc2",
+        thread_id="t1",
+        prompt="Extract",
+        user_content="Extract",
+        media_entries=[],
+        primary_media=None,
+        all_media=[
+            runner_pdf._build_request.__globals__["_ResolvedMedia"](
+                "page_1.png", p1.read_bytes(), "image/png"
+            ),
+            runner_pdf._build_request.__globals__["_ResolvedMedia"](
+                "page_2.png", p2.read_bytes(), "image/png"
+            ),
+        ],
+        pdf_media=runner_pdf._build_request.__globals__["_ResolvedMedia"](
+            "document.pdf", pdf.read_bytes(), "application/pdf"
+        ),
+        accepts_pdf=False,
+    )
+    assert isinstance(kwargs_pdf["files"], dict)
+    assert kwargs_pdf["files"]["file"][0] == "document.pdf"
+    assert kwargs_pdf["files"]["file"][2] == "application/pdf"
+
+    # 4. http_multipart with plural `files` field explicitly delivers N separate parts
+    runner_multi = ContainerAgentCallRunner(
+        "http://127.0.0.1:8080",
+        contract={
+            "protocol": "http_multipart",
+            "path": "/extract",
+            "field_name": "files",
+        },
+    )
+    _, _, _, kwargs_multi = runner_multi._build_request(
+        scenario_key="doc2",
+        thread_id="t1",
+        prompt="Extract",
+        user_content="Extract",
+        media_entries=[],
+        primary_media=None,
+        all_media=[
+            runner_multi._build_request.__globals__["_ResolvedMedia"](
+                "page_1.png", p1.read_bytes(), "image/png"
+            ),
+            runner_multi._build_request.__globals__["_ResolvedMedia"](
+                "page_2.png", p2.read_bytes(), "image/png"
+            ),
+        ],
+        pdf_media=None,
+        accepts_pdf=False,
+    )
+    assert isinstance(kwargs_multi["files"], list)
+    assert len(kwargs_multi["files"]) == 2
+

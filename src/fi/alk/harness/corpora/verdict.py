@@ -2500,7 +2500,18 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
     score = max(0.0, min(1.0, matched_fields / total_fields))
     score_ok = (matched_fields == total_fields) if pass_threshold >= 1.0 else (score >= pass_threshold)
     failed_critical = [k for k in critical_fields if k in field_matches and not field_matches[k]]
-    passed = bool(score_ok and not failed_critical)
+    raw_occ_fracs = _cfg_get(kwargs, meta, "occlusion_fractions")
+    occ_fracs_map = raw_occ_fracs if isinstance(raw_occ_fracs, Mapping) else {}
+    gating_hallucinated_occluded: list[str] = []
+    for hk in hallucinated_occluded:
+        raw_f = occ_fracs_map.get(hk, 1.0)
+        try:
+            occ_f = float(raw_f)
+        except (TypeError, ValueError):
+            occ_f = 1.0
+        if occ_f >= 0.50:
+            gating_hallucinated_occluded.append(hk)
+    passed = bool(score_ok and not failed_critical and not gating_hallucinated_occluded)
     details_dmg: dict[str, Any] = {
         "parsed_ok": True,
         "matched_fields": matched_fields,

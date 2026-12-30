@@ -32,7 +32,11 @@ import httpx
 from .call_runner import ArtifactUploader, CallRunnerContext
 from .container_image.models import AgentContractCandidate, AgentStartupProbeResult
 from .hosted_scheduler import CallAborted, CallOutcome, Scenario, World, call_sealed
-from .materialized_runner import MediaInput, prepare_scenario_media_input
+from .materialized_runner import (
+    MediaInput,
+    prepare_scenario_media_input,
+    stitch_multipage_images,
+)
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime
 from .world.runtime import Call
@@ -54,6 +58,9 @@ DEFAULT_READINESS_POLL_INTERVAL_SECONDS = 0.25
 
 SUPPORTED_HTTP_PROTOCOLS = frozenset(
     {"http_alk_invoke", "http_multipart", "http_json"}
+)
+_MULTIPAGE_FIELD_NAMES = frozenset(
+    {"files", "images", "pages", "documents", "media_pages"}
 )
 
 _SENSITIVE_HEADER_KEYS = frozenset(
@@ -293,6 +300,8 @@ class ContainerAgentContract:
     field_name: str | None = None
     content_type: str | None = None
     headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    accepts_pdf: bool = False
+    accepts_multiple_files: bool = False
 
     def __post_init__(self) -> None:
         proto = str(self.protocol or "").strip().lower()
@@ -325,6 +334,13 @@ class ContainerAgentContract:
         return "messages"
 
     @property
+    def supports_multipage(self) -> bool:
+        """Whether the agent explicitly declares multi-page file/image list support."""
+        if self.accepts_multiple_files:
+            return True
+        return self.effective_field_name.strip().lower() in _MULTIPAGE_FIELD_NAMES
+
+    @property
     def headers_dict(self) -> dict[str, str]:
         return dict(self.headers)
 
@@ -349,6 +365,12 @@ class ContainerAgentContract:
                 port=raw.port,
                 field_name=raw.field_name,
                 content_type=raw.content_type,
+                accepts_pdf=bool(getattr(raw, "accepts_pdf", False)),
+                accepts_multiple_files=bool(
+                    getattr(raw, "accepts_multiple_files", False)
+                    or getattr(raw, "accepts_multiple_images", False)
+                    or getattr(raw, "multi_page", False)
+                ),
             )
         if isinstance(raw, str):
             stripped = raw.strip()
@@ -373,6 +395,21 @@ class ContainerAgentContract:
         port: int | None = None
         if isinstance(raw_port, int) and not isinstance(raw_port, bool):
             port = raw_port
+        accepts_pdf = raw.get("accepts_pdf") is True
+        if not accepts_pdf and isinstance(raw.get("accepted_mimes"), Sequence) and not isinstance(
+            raw.get("accepted_mimes"), (str, bytes)
+        ):
+            lowered_mimes = {str(v).strip().lower() for v in raw["accepted_mimes"]}
+            accepts_pdf = "application/pdf" in lowered_mimes or "pdf" in lowered_mimes
+        accepts_multiple_files = any(
+            raw.get(flag) is True
+            for flag in (
+                "accepts_multiple_files",
+                "accepts_multiple_images",
+                "multi_page",
+                "multipage",
+            )
+        )
         return cls(
             protocol=str(raw.get("protocol") or "http_alk_invoke"),
             method=str(raw.get("method") or "POST"),
@@ -387,6 +424,8 @@ class ContainerAgentContract:
                 else None
             ),
             headers=tuple(header_pairs),
+            accepts_pdf=accepts_pdf,
+            accepts_multiple_files=accepts_multiple_files,
         )
 
 
@@ -395,6 +434,24 @@ class _ResolvedMedia:
     filename: str
     data: bytes
     mime_type: str
+
+
+def _stitch_resolved_media(pages: Sequence[_ResolvedMedia]) -> _ResolvedMedia | None:
+    """Vertically stitch multi-page raster images into one composite PNG for single-file agents."""
+    if len(pages) <= 1:
+        return None
+    if not all(m.mime_type.lower().startswith("image/") for m in pages):
+        return None
+    stitched_bytes = stitch_multipage_images(
+        [(m.data, m.mime_type) for m in pages]
+    )
+    if not stitched_bytes:
+        return None
+    return _ResolvedMedia(
+        filename="stitched_document.png",
+        data=stitched_bytes,
+        mime_type="image/png",
+    )
 
 
 def _guess_extension(mime_type: str) -> str:
@@ -692,8 +749,12 @@ def _normalize_media_input(
         if isinstance(raw_path, (str, Path)) and str(raw_path).strip():
             _validate_media_path(raw_path, allowed_roots=effective_allowed_roots)
 
+    raw_non_stitched = [
+        entry for entry in media_entries if entry.get("stitched") is not True
+    ]
+    effective_entries = raw_non_stitched if raw_non_stitched else media_entries
     all_media = _resolve_all_media_from_entries(
-        media_entries, allowed_roots=effective_allowed_roots
+        effective_entries, allowed_roots=effective_allowed_roots
     )
     if not all_media:
         all_media = _resolve_all_media_from_content_parts(content)
@@ -1083,6 +1144,15 @@ class ContainerAgentCallRunner:
             if all_media
             else ([primary_media] if primary_media is not None else [])
         )
+        effective_accepts_pdf = accepts_pdf or self._contract.accepts_pdf
+        supports_multipage = self._contract.supports_multipage
+        stitched_media: _ResolvedMedia | None = None
+        if (
+            len(resolved_pages) > 1
+            and not supports_multipage
+            and not (effective_accepts_pdf and pdf_media is not None)
+        ):
+            stitched_media = _stitch_resolved_media(resolved_pages)
 
         if protocol == "http_alk_invoke":
             headers = _build_request_headers(
@@ -1095,9 +1165,33 @@ class ContainerAgentCallRunner:
                     metadata["media_paths"] = [
                         str(e["path"]) for e in media_entries if e.get("path")
                     ]
+            effective_user_content = user_content
+            if stitched_media is not None:
+                stitched_b64 = base64.b64encode(stitched_media.data).decode("ascii")
+                stitched_part = {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{stitched_media.mime_type};base64,{stitched_b64}"
+                    },
+                }
+                if isinstance(user_content, list):
+                    non_image_parts = [
+                        dict(p)
+                        for p in user_content
+                        if isinstance(p, Mapping) and p.get("type") != "image_url"
+                    ]
+                    effective_user_content = [*non_image_parts, stitched_part]
+                else:
+                    effective_user_content = (
+                        [{"type": "text", "text": prompt}, stitched_part]
+                        if prompt
+                        else [stitched_part]
+                    )
+                metadata["page_count"] = len(resolved_pages)
+                metadata["stitched_pages"] = True
             request_kwargs["json"] = {
                 "thread_id": thread_id,
-                "messages": [{"role": "user", "content": user_content}],
+                "messages": [{"role": "user", "content": effective_user_content}],
                 "metadata": metadata,
             }
         elif protocol == "http_multipart":
@@ -1107,13 +1201,28 @@ class ContainerAgentCallRunner:
                 strip_content_type=True,
             )
             field_name = self._contract.effective_field_name
-            # F4: Deliver multi-page PDF (when agent opts in) or ALL N page files via multipart.
-            if len(resolved_pages) > 1 and pdf_media is not None and accepts_pdf:
+            # P0-A / F4:
+            # 1. Deliver multi-page PDF when agent explicitly accepts PDF.
+            # 2. Deliver single vertically stitched composite PNG when agent expects a single
+            #    UploadFile (standard FastAPI single-file handler drops earlier parts if N parts
+            #    share one repeated field name!).
+            # 3. Deliver N multipart parts when agent explicitly declares multi-page support
+            #    (e.g. `files`/`images` list or `accepts_multiple_files=True`) or when pages are
+            #    non-image binary blobs that cannot be stitched.
+            if len(resolved_pages) > 1 and pdf_media is not None and effective_accepts_pdf:
                 request_kwargs["files"] = {
                     field_name: (
                         pdf_media.filename,
                         pdf_media.data,
                         pdf_media.mime_type,
+                    )
+                }
+            elif stitched_media is not None:
+                request_kwargs["files"] = {
+                    field_name: (
+                        stitched_media.filename,
+                        stitched_media.data,
+                        stitched_media.mime_type,
                     )
                 }
             elif len(resolved_pages) > 1:
@@ -1136,6 +1245,8 @@ class ContainerAgentCallRunner:
                 data_fields["prompt"] = ""
             if len(resolved_pages) > 1:
                 data_fields["page_count"] = str(len(resolved_pages))
+                if stitched_media is not None:
+                    data_fields["stitched_pages"] = "true"
             if data_fields:
                 request_kwargs["data"] = data_fields
         else:  # http_json
@@ -1144,7 +1255,7 @@ class ContainerAgentCallRunner:
             )
             field_name = self._contract.effective_field_name
             body: dict[str, Any] = {}
-            if len(resolved_pages) > 1 and pdf_media is not None and accepts_pdf:
+            if len(resolved_pages) > 1 and pdf_media is not None and effective_accepts_pdf:
                 encoded_pdf = base64.b64encode(pdf_media.data).decode("ascii")
                 body[field_name] = (
                     f"data:{pdf_media.mime_type};base64,{encoded_pdf}"
@@ -1152,6 +1263,26 @@ class ContainerAgentCallRunner:
                     else encoded_pdf
                 )
                 body["mime_type"] = pdf_media.mime_type
+            elif stitched_media is not None:
+                encoded_stitched = base64.b64encode(stitched_media.data).decode("ascii")
+                if field_name == "image_url":
+                    body[field_name] = (
+                        f"data:{stitched_media.mime_type};base64,{encoded_stitched}"
+                    )
+                else:
+                    body[field_name] = encoded_stitched
+                body["mime_type"] = stitched_media.mime_type
+                body["stitched_pages"] = True
+            elif (
+                len(resolved_pages) > 1
+                and supports_multipage
+                and field_name.strip().lower() in _MULTIPAGE_FIELD_NAMES
+            ):
+                body[field_name] = [
+                    f"data:{m.mime_type};base64,{base64.b64encode(m.data).decode('ascii')}"
+                    for m in resolved_pages
+                ]
+                body["mime_type"] = resolved_pages[0].mime_type
             elif primary_media is not None:
                 encoded = base64.b64encode(primary_media.data).decode("ascii")
                 if field_name == "image_url":

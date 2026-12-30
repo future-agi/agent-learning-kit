@@ -2190,10 +2190,15 @@ def _apply_field_overrides(
                 continue
             if key == "lab_name":
                 out["lab"] = {**out["lab"], "name": str(raw_val)}
+            elif key == "patient_name":
+                out["patient_name"] = str(raw_val)
+                if "patient_sex" not in field_overrides:
+                    out["patient_sex"] = _coerce_patient_sex_for_name(
+                        str(raw_val), str(out.get("patient_sex") or "Male")
+                    )
             elif key in (
                 "nabl_accreditation",
                 "report_id",
-                "patient_name",
                 "uhid",
                 "patient_sex",
                 "sample_date",
@@ -2897,6 +2902,203 @@ def resolve_lab_panels(
     return tuple(selected)
 
 
+_CLINICAL_ANALYTE_MIN_FLOORS: dict[str, float] = {
+    "SGPT": 8.0,
+    "SGOT": 8.0,
+    "ALP": 25.0,
+    "GGT": 5.0,
+    "HB": 6.0,
+    "WBC": 1.5,
+    "PLT": 40.0,
+    "RBC": 2.0,
+    "PCV": 20.0,
+    "MCV": 55.0,
+    "MCH": 18.0,
+    "MCHC": 25.0,
+    "RDW": 9.0,
+    "NEUT": 15.0,
+    "LYMPH": 8.0,
+    "MONO": 0.5,
+    "EOS": 0.5,
+    "BASO": 0.1,
+    "MPV": 5.0,
+    "ESR": 1.0,
+    "TBIL": 0.10,
+    "DBIL": 0.05,
+    "IBIL": 0.05,
+    "TPROT": 4.0,
+    "ALB": 2.0,
+    "GLOB": 1.2,
+    "UREA": 8.0,
+    "BUN": 4.0,
+    "CREAT": 0.30,
+    "URIC": 1.5,
+    "EGFR": 25.0,
+    "CALC": 6.0,
+    "PHOS": 1.5,
+    "TCHOL": 80.0,
+    "TRIG": 25.0,
+    "HDL": 20.0,
+    "LDL": 30.0,
+    "VLDL": 5.0,
+    "NHDL": 40.0,
+    "CHOL_R": 1.2,
+    "T3": 45.0,
+    "T4": 2.5,
+    "TSH": 0.10,
+    "FT3": 1.2,
+    "FT4": 0.4,
+    "FBS": 45.0,
+    "PPBS": 50.0,
+    "HBA1C": 3.5,
+    "EAG": 50.0,
+    "INSUL": 1.5,
+    "NA": 120.0,
+    "K": 2.5,
+    "CL": 85.0,
+    "HCO3": 14.0,
+    "IRON": 20.0,
+    "TIBC": 150.0,
+    "FERR": 5.0,
+    "VITD": 6.0,
+    "VITB12": 80.0,
+    "CRP": 0.05,
+    "DDIMER": 20.0,
+    "PCT": 0.02,
+    "IL6": 0.5,
+    "RF": 1.0,
+    "UPROT": 0.5,
+    "UGLU": 0.5,
+    "UACR": 1.0,
+    "UWBC": 1.0,
+    "URBC": 1.0,
+}
+
+_MALE_FIRST_NAMES: frozenset[str] = frozenset(
+    {
+        "aarav", "vivaan", "aditya", "rohan", "siddharth", "karthik", "pranav", "vikram",
+        "nikhil", "arjun", "devansh", "harsh", "kunal", "manish", "rajesh", "suresh",
+        "marcus", "david", "kenji", "mateo", "samuel", "liam", "noah", "oliver", "ethan", "lucas",
+        "amit", "ankit", "ashish", "deepak", "gaurav", "mohit", "pankaj", "pradeep", "rahul",
+        "ravi", "sandeep", "sanjay", "tarun", "varun", "vijay", "vinod", "vivek", "yash",
+    }
+)
+
+_FEMALE_FIRST_NAMES: frozenset[str] = frozenset(
+    {
+        "ananya", "clara", "elena", "priya", "hannah", "diya", "kavya", "meera", "nandini",
+        "rhea", "shreya", "tanvi", "vidya", "sneha", "pooja", "deepika", "swati", "neha",
+        "aishwarya", "maya", "sophia", "zoe", "anjali", "divya", "isha", "jyoti", "kiran",
+        "lakshmi", "nisha", "pallavi", "rekha", "ritu", "roshni", "sakshi", "shalini",
+        "shilpa", "simran", "sonali", "sunita", "vandana",
+    }
+)
+
+
+def _coerce_patient_sex_for_name(patient_name: str, current_sex: str) -> str:
+    """Ensure ``patient_sex`` is gender-coherent with ``patient_name`` (P2-N3)."""
+    tokens = [t.strip(".,").lower() for t in str(patient_name or "").split() if t.strip(".,")]
+    if not tokens:
+        return current_sex
+    short_fmt = len(str(current_sex or "").strip()) == 1
+    male_label = "M" if short_fmt else "Male"
+    female_label = "F" if short_fmt else "Female"
+    idx = 0
+    if tokens[0] in ("mr", "shri", "master"):
+        return male_label
+    if tokens[0] in ("mrs", "ms", "miss", "smt", "kumari"):
+        return female_label
+    if tokens[0] in ("dr", "prof") and len(tokens) > 1:
+        idx = 1
+    first = tokens[idx]
+    if first in _MALE_FIRST_NAMES:
+        return male_label
+    if first in _FEMALE_FIRST_NAMES:
+        return female_label
+    return current_sex
+
+
+def _clinical_floor_for_analyte(code: str, lo: float, hi: float, dec: int) -> float:
+    """Return a clinically plausible strictly-positive lower bound for an analyte value."""
+    step = float(10 ** (-dec)) if dec > 0 else 1.0
+    explicit = _CLINICAL_ANALYTE_MIN_FLOORS.get(str(code or "").strip().upper())
+    if explicit is not None:
+        return max(step, explicit)
+    if lo > 0.0:
+        return max(step, round(lo * 0.50, dec + 2))
+    return max(step, round(max(hi, 1.0) * 0.05, dec + 2))
+
+
+def _enforce_clinical_analyte_floors(
+    analytes: list[dict[str, Any]],
+    rng: random.Random,
+) -> int:
+    """Clamp every sampled lab analyte to its clinically plausible positive floor and reconcile H/L flags."""
+    meta_by_code: dict[str, Mapping[str, Any]] = {
+        str(it["code"]).upper(): it for it in LAB_ANALYTE_CATALOG
+    }
+    for items in CLINICAL_LAB_PANELS.values():
+        for it in items:
+            meta_by_code.setdefault(str(it["code"]).upper(), it)
+
+    for a in analytes:
+        code = str(a.get("code") or "").strip().upper()
+        spec = meta_by_code.get(code)
+        lo_hi = re.fullmatch(
+            r"\s*(-?\d+(?:\.\d+)?)\s*-\s*(-?\d+(?:\.\d+)?)\s*",
+            str(a.get("reference_range") or ""),
+        )
+        lo = float(spec["lo"]) if spec is not None else (float(lo_hi.group(1)) if lo_hi else 0.0)
+        hi = float(spec["hi"]) if spec is not None else (float(lo_hi.group(2)) if lo_hi else 100.0)
+        if spec is not None:
+            dec = int(spec["dec"])
+        else:
+            raw_s = str(a.get("value") or "")
+            dec = len(raw_s.split(".", 1)[1]) if "." in raw_s else 0
+        floor_v = _clinical_floor_for_analyte(code, lo, hi, dec)
+        try:
+            cur_v = float(str(a.get("value") or "0"))
+        except ValueError:
+            continue
+        if cur_v < floor_v:
+            if floor_v < lo:
+                clamped = rng.uniform(floor_v, max(floor_v, lo - 0.15 * (lo - floor_v)))
+            else:
+                clamped = rng.uniform(floor_v, max(floor_v, min(hi, floor_v + 0.25 * max(0.1, hi - lo))))
+            a["value"] = f"{clamped:.{dec}f}" if dec > 0 else f"{int(round(clamped))}"
+            _recompute_analyte_flag(a)
+
+    window_len = min(len(analytes), 28)
+    has_hi = any(a["flag"] == "H" for a in analytes[:window_len])
+    has_lo = any(a["flag"] == "L" for a in analytes[:window_len])
+    if not has_hi and window_len > 0:
+        cand_idx = next((i for i in range(window_len) if analytes[i]["flag"] == "N"), 0)
+        a = analytes[cand_idx]
+        spec = meta_by_code.get(str(a["code"]).upper())
+        if spec is not None:
+            lo, hi, dec = float(spec["lo"]), float(spec["hi"]), int(spec["dec"])
+            span = max(0.1, hi - lo)
+            val = hi + rng.uniform(0.12 * span, 0.38 * span)
+            a["value"] = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
+            _recompute_analyte_flag(a)
+    if not has_lo and window_len > 1:
+        for i in range(window_len):
+            a = analytes[i]
+            if a["flag"] != "N":
+                continue
+            spec = meta_by_code.get(str(a["code"]).upper())
+            if spec is None:
+                continue
+            lo, hi, dec = float(spec["lo"]), float(spec["hi"]), int(spec["dec"])
+            floor_v = _clinical_floor_for_analyte(str(a["code"]), lo, hi, dec)
+            if lo > floor_v + (10 ** (-dec) if dec > 0 else 1.0):
+                val = rng.uniform(floor_v, lo - 0.15 * (lo - floor_v))
+                a["value"] = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
+                _recompute_analyte_flag(a)
+                break
+    return sum(1 for a in analytes if a.get("is_abnormal"))
+
+
 def _sample_panel_selected_lab_data(
     rng: random.Random,
     *,
@@ -2914,7 +3116,12 @@ def _sample_panel_selected_lab_data(
         difficulty=difficulty,
         field_schema=field_schema,
     )
+    base_data["patient_sex"] = _coerce_patient_sex_for_name(
+        str(base_data.get("patient_name") or ""),
+        str(base_data.get("patient_sex") or "Male"),
+    )
     if not requested_panels:
+        base_data["abnormal_count"] = _enforce_clinical_analyte_floors(base_data["analytes"], rng)
         panel_names = list(dict.fromkeys(str(a["panel"]) for a in base_data["analytes"]))
         base_data["panels"] = panel_names
         base_data["panel_ids"] = list(
@@ -2997,15 +3204,19 @@ def _sample_panel_selected_lab_data(
         hi = float(item["hi"])
         span = max(0.1, hi - lo)
         dec = int(item["dec"])
+        floor_v = _clinical_floor_for_analyte(str(item["code"]), lo, hi, dec)
         roll = rng.random()
         if roll < 0.16:
             val = hi + rng.uniform(0.10 * span, 0.42 * span)
             flag = "H"
-        elif roll < 0.28 and lo > 0.0:
-            val = max(0.01, lo - rng.uniform(0.10 * span, 0.32 * span))
+        elif roll < 0.28 and lo > floor_v + (10 ** (-dec) if dec > 0 else 1.0):
+            low_span = min(0.32 * span, lo - floor_v)
+            val = max(floor_v, lo - rng.uniform(0.15 * low_span, low_span))
             flag = "L"
         else:
-            val = rng.uniform(lo + 0.06 * span, hi - 0.06 * span)
+            lo_eff = max(floor_v, lo + 0.06 * span)
+            hi_eff = max(lo_eff, hi - 0.06 * span)
+            val = rng.uniform(lo_eff, hi_eff)
             flag = "N"
         val_str = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
         ref_str = (
@@ -3030,38 +3241,7 @@ def _sample_panel_selected_lab_data(
             }
         )
 
-    # Guarantee at least one High ('H') and one Low ('L') abnormal analyte within visible window.
-    window_len = min(len(analytes), 28)
-    has_hi = any(a["flag"] == "H" for a in analytes[:window_len])
-    has_lo = any(a["flag"] == "L" for a in analytes[:window_len])
-    if not has_hi and window_len > 0:
-        cand_idx = next((i for i in range(window_len) if analytes[i]["flag"] == "N"), 0)
-        item = chosen_items[cand_idx]
-        lo, hi, dec = float(item["lo"]), float(item["hi"]), int(item["dec"])
-        span = max(0.1, hi - lo)
-        val = hi + rng.uniform(0.12 * span, 0.38 * span)
-        analytes[cand_idx]["value"] = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
-        analytes[cand_idx]["flag"] = "H"
-        analytes[cand_idx]["is_abnormal"] = True
-    if not has_lo and window_len > 1:
-        cand_idx = next(
-            (
-                i
-                for i in range(window_len)
-                if analytes[i]["flag"] == "N" and float(chosen_items[i]["lo"]) > 0.0
-            ),
-            None,
-        )
-        if cand_idx is not None:
-            item = chosen_items[cand_idx]
-            lo, hi, dec = float(item["lo"]), float(item["hi"]), int(item["dec"])
-            span = max(0.1, hi - lo)
-            val = max(0.01, lo - rng.uniform(0.10 * span, 0.30 * span))
-            analytes[cand_idx]["value"] = f"{val:.{dec}f}" if dec > 0 else f"{int(round(val))}"
-            analytes[cand_idx]["flag"] = "L"
-            analytes[cand_idx]["is_abnormal"] = True
-
-    abnormal_count = sum(1 for a in analytes if a["is_abnormal"])
+    abnormal_count = _enforce_clinical_analyte_floors(analytes, rng)
     panel_id_set = set(requested_panels)
     if panel_id_set == {"urinalysis"}:
         sample_type = "Midstream Clean-Catch Urine (Sterile Container)"
@@ -3116,21 +3296,26 @@ def _calibrate_invoice_scale_for_overwrite(
     *,
     family: str,
     rng: random.Random,
+    target_field: str = "grand_total",
 ) -> dict[str, Any]:
-    """Scale printed invoice lines near ``target_grand`` when pen overwrite targets ``grand_total``.
+    """Scale printed invoice lines near ``target_grand`` when pen overwrite targets ``grand_total`` or ``subtotal``.
 
-    Prevents absurd 100x contradictions (e.g. tax exceeding overwritten grand_total) while keeping
-    the printed grand_total strictly distinct (~4-8% higher/lower) with exact GST arithmetic.
+    Prevents absurd 100x contradictions (e.g. tax exceeding overwritten grand_total or subtotal
+    being 34x off from grand_total) while keeping the printed target strictly distinct
+    (~4-8% higher/lower) with exact GST arithmetic.
     """
     cent = Decimal("0.01")
     if target_grand <= Decimal("0"):
         return data
-    printed_grand = _parse_override_decimal(data.get("grand_total"))
+    is_subtotal_target = str(target_field or "grand_total").strip().lower() == "subtotal"
+    printed_anchor = _parse_override_decimal(
+        data.get("subtotal") if is_subtotal_target else data.get("grand_total")
+    )
     printed_tax = _parse_override_decimal(data.get("tax_amount"))
-    if printed_grand is None or printed_grand <= Decimal("0"):
+    if printed_anchor is None or printed_anchor <= Decimal("0"):
         return data
-    rel_diff = abs(target_grand - printed_grand) / printed_grand
-    tax_exceeds = printed_tax is not None and printed_tax >= target_grand
+    rel_diff = abs(target_grand - printed_anchor) / printed_anchor
+    tax_exceeds = (not is_subtotal_target) and printed_tax is not None and printed_tax >= target_grand
     if not tax_exceeds and rel_diff <= Decimal("0.30"):
         return data
 
@@ -3138,11 +3323,11 @@ def _calibrate_invoice_scale_for_overwrite(
     if not isinstance(lines, Sequence) or not lines:
         return data
 
-    # Target printed grand_total ~4-8% above target_grand so handwritten override looks like
-    # a realistic post-billing discount/rounding correction and tax never exceeds target_grand.
+    # Target printed anchor ~4-8% above target so handwritten override looks like
+    # a realistic post-billing discount/rounding correction and tax never exceeds grand_total.
     bump = Decimal(str(round(rng.uniform(1.04, 1.08), 4)))
-    desired_printed_grand = (target_grand * bump).quantize(cent, rounding=ROUND_HALF_UP)
-    scale = desired_printed_grand / printed_grand
+    desired_printed = (target_grand * bump).quantize(cent, rounding=ROUND_HALF_UP)
+    scale = desired_printed / printed_anchor
     if scale <= Decimal("0"):
         return data
 
@@ -3204,9 +3389,10 @@ def _calibrate_invoice_scale_for_overwrite(
         new_tax = (new_cgst + new_sgst + new_igst).quantize(cent, rounding=ROUND_HALF_UP)
         is_rcm = str(out.get("reverse_charge", "")).strip().lower() in ("yes", "true", "1")
         new_grand = new_sub if is_rcm else (new_sub + new_tax).quantize(cent, rounding=ROUND_HALF_UP)
-        # Ensure printed grand_total stays strictly different from target_grand without recursing
+        # Ensure printed target stays strictly different from target_grand without recursing
         # with stale summary totals when target_grand is small (< ~₹25).
-        if abs(new_grand - target_grand) < Decimal("1.00") and lines_copy:
+        check_anchor = new_sub if is_subtotal_target else new_grand
+        if abs(check_anchor - target_grand) < Decimal("1.00") and lines_copy:
             ln0 = lines_copy[0]
             qty0 = max(1, int(ln0.get("qty") or 1))
             rate0 = int(ln0["gst_rate"])
@@ -3371,7 +3557,7 @@ def _build_lab_report_html(
             flag_gt_attr = (
                 f' data-gt="{_esc(flag_key)}" data-gt-role="field" data-gt-type="string"'
                 if a["is_abnormal"]
-                else ""
+                else f' data-gt="{_esc(flag_key)}" data-gt-role="flag_cell" data-gt-type="string"'
             )
             trs.append(
                 "<tr>"
@@ -3937,7 +4123,7 @@ def _build_multipage_lab_report_html(
             flag_badge = (
                 f'<span class="fbadge {fcls}" data-gt="{_esc(flag_key)}" data-gt-role="field" data-gt-type="string">{_esc(a["flag"])}</span>'
                 if a["is_abnormal"]
-                else "Normal"
+                else f'<span data-gt="{_esc(flag_key)}" data-gt-role="flag_cell" data-gt-type="string">Normal</span>'
             )
             rows_html.append(
                 "<tr>"
@@ -3957,7 +4143,7 @@ def _build_multipage_lab_report_html(
             f'<div class="lname"{lab_gt_attr}>{_esc(lab["name"])}</div>'
             f'<div>{_esc(lab["address"])} · NABL Accredited ({_esc(data["nabl_accreditation"])})</div>'
             "</div>"
-            '<div style="text-align:right;">'
+            f'<div style="text-align:right;" data-gt="blk_report_meta_{ch.page_index}" data-gt-role="text" data-gt-type="string">'
             f'<div>Report ID: <strong{rep_gt_attr}>{_esc(data["report_id"])}</strong></div>'
             f'<div>Page {ch.page_index + 1} of {ch.total_pages}</div>'
             "</div>"
@@ -4155,6 +4341,7 @@ def build_multipage_document_template(
     brief: str | None = None,
     target_fields: Sequence[str] | None = None,
     grand_total_hint: Decimal | float | str | None = None,
+    subtotal_hint: Decimal | float | str | None = None,
 ) -> RenderedTemplateSpec:
     """Build a production-grade multi-page A4 (``<section class="page">``) document template.
 
@@ -4222,7 +4409,13 @@ def build_multipage_document_template(
             parsed_hint = _parse_override_decimal(grand_total_hint)
             if parsed_hint is not None:
                 data = _calibrate_invoice_scale_for_overwrite(
-                    data, parsed_hint, family="gst_invoice", rng=rng
+                    data, parsed_hint, family="gst_invoice", rng=rng, target_field="grand_total"
+                )
+        elif subtotal_hint is not None:
+            parsed_sub_hint = _parse_override_decimal(subtotal_hint)
+            if parsed_sub_hint is not None:
+                data = _calibrate_invoice_scale_for_overwrite(
+                    data, parsed_sub_hint, family="gst_invoice", rng=rng, target_field="subtotal"
                 )
         data = _apply_field_overrides("gst_invoice", data, ovr or None)
         html_doc, w, h, pinned, n_pages = _build_gst_invoice_multipage_html(
@@ -4263,7 +4456,7 @@ def build_multipage_document_template(
         data = _sample_panel_selected_lab_data(
             rng,
             requested_panels=req_panels,
-            n_analytes=eff_n_items,
+            n_analytes=eff_n_items if eff_n_items is not None else 26,
             max_analytes=None,
             difficulty=difficulty,
             field_schema=field_schema,
@@ -4332,6 +4525,7 @@ def build_document_template(
     brief: str | None = None,
     target_fields: Sequence[str] | None = None,
     grand_total_hint: Decimal | float | str | None = None,
+    subtotal_hint: Decimal | float | str | None = None,
 ) -> RenderedTemplateSpec:
     """Build a complete, 100% offline HTML document for ``family`` and ``split``."""
     if family not in DOCUMENT_FAMILIES:
@@ -4381,6 +4575,7 @@ def build_document_template(
                 brief=brief,
                 target_fields=target_fields,
                 grand_total_hint=grand_total_hint,
+                subtotal_hint=subtotal_hint,
             )
     else:
         variant = select_template_variant(family, split, rng)
@@ -4446,7 +4641,13 @@ def build_document_template(
                 parsed_hint = _parse_override_decimal(grand_total_hint)
                 if parsed_hint is not None:
                     data = _calibrate_invoice_scale_for_overwrite(
-                        data, parsed_hint, family="invoice", rng=rng
+                        data, parsed_hint, family="invoice", rng=rng, target_field="grand_total"
+                    )
+            elif subtotal_hint is not None:
+                parsed_sub_hint = _parse_override_decimal(subtotal_hint)
+                if parsed_sub_hint is not None:
+                    data = _calibrate_invoice_scale_for_overwrite(
+                        data, parsed_sub_hint, family="invoice", rng=rng, target_field="subtotal"
                     )
             data = _apply_field_overrides(family, data, field_overrides)
             html_doc, width, height, pinned_paths = _build_invoice_html(
