@@ -63,6 +63,42 @@ def test_readme_install_lines_name_the_extras_and_the_npm_package():
     assert f"npm install {package['name']}\n" in shell
 
 
+def test_migration_guide_names_the_keys_that_fi_evals_reads(tmp_path: Path):
+    """Each key pair in the guide works in a fresh process with the imports the guide gives for it."""
+    guide = (REPO_ROOT / "docs/reference/migration.md").read_text(encoding="utf-8")
+    entry = re.search(r"- \*\*Environment variables\*\*:(.*?)\n(?:- |\n)", guide, re.DOTALL)[1]
+    pairs = [
+        prefix
+        for prefix in re.findall(r"`(\w+)_API_KEY`", entry)
+        if f"`{prefix}_SECRET_KEY`" in entry
+    ]
+
+    def missing_keys(prefix: str, imports: str) -> bool:
+        proc = subprocess.run(
+            [sys.executable, "-c", f"{imports}from fi.evals import Evaluator\nEvaluator()\n"],
+            env={
+                "PYTHONPATH": str(SRC_DIR),
+                "PATH": "",
+                "HOME": str(tmp_path),
+                "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+                f"{prefix}_API_KEY": "k",
+                f"{prefix}_SECRET_KEY": "s",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0 or "MissingAuthError" in proc.stderr, proc.stderr
+        return proc.returncode != 0
+
+    assert pairs and pairs[0] == "FI"
+    assert not missing_keys("FI", "")
+    for prefix in pairs[1:]:
+        assert not missing_keys(prefix, "import fi.alk\n"), prefix
+        if missing_keys(prefix, ""):
+            assert "`import fi.alk`" in entry, f"{prefix}_ keys need this import"
+
+
 def test_coinstall_with_futureagi_namespace_both_path_orders(tmp_path: Path):
     """Co-existing with a futureagi fi/__init__.py + fi/utils works in either sys.path order."""
     fake_futureagi = tmp_path / "futureagi_site"
