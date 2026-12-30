@@ -560,7 +560,10 @@ class PromptSource(BaseModel):
 
 
 class DeclaredWorker(BaseModel):
-    """An agent the app hands work to, as its source declares it.
+    """An agent or orchestration node the app delegates or routes work through, as its source declares it.
+
+    A node that only routes work between other nodes, with no model, prompt, or tools, is still a worker:
+    record it with empty ``tools`` and ``instructions``, and with ``transitions`` naming its downstream nodes.
 
     Declared is not observed: a run shows whether the worker actually took part, from the spans the app exports.
     ``name`` is the name the app gives the agent, because that is the name its spans carry.
@@ -583,7 +586,7 @@ class DeclaredWorker(BaseModel):
     prompt_from: list[PromptSource] = Field(default_factory=list)
     # Optional parent worker id (empty or "main" for a direct child of the coordinator).
     parent: str = ""
-    # Optional downstream worker ids this worker delegates or transfers control to.
+    # Optional downstream worker/node ids this worker delegates, routes, or transfers control to.
     transitions: list[str] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
@@ -969,7 +972,7 @@ class RuntimeInterface(BaseModel):
         default="",
         description="Generated chat supports http, callable, command, or mcp. Use callable "
         "for a source-exported agent_callback or an explicit module:callable entrypoint "
-        "(e.g. pkg.mod:func or pkg.mod:Class.method), or for a langgraph.json that declares "
+        "(e.g. pkg.mod:func, pkg.mod:Class, or pkg.mod:Class.method), or for a langgraph.json that declares "
         "exactly one graph with runtime.command left empty. Use command only for a noninteractive "
         "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
         "({{new_message_content}}), a file path argument ({{input_file}}), or "
@@ -986,8 +989,10 @@ class RuntimeInterface(BaseModel):
     )
     entrypoint: str = Field(
         default="",
-        description="For callable only: optional 'module:function' or 'pkg.mod:Class.method' "
-        "Python import target. Omit to auto-discover a module-level agent_callback.",
+        description="For callable only: optional 'module:function', 'pkg.mod:Class' (preferred "
+        "for Hayhooks BasePipelineWrapper subclasses so multi-turn run_chat_completion* is "
+        "selected when fillable), or 'pkg.mod:Class.method' Python import target. Omit to "
+        "auto-discover a module-level agent_callback.",
     )
     mcp_tool: str = Field(
         default="",
@@ -1296,8 +1301,8 @@ class RuntimeInterface(BaseModel):
                 or not re.fullmatch(ident_chain, attr_part)
             ):
                 raise ValueError(
-                    "runtime_callable_entrypoint_invalid: expected module:callable "
-                    "or pkg.mod:Class.method"
+                    "runtime_callable_entrypoint_invalid: expected module:callable, "
+                    "pkg.mod:Class, or pkg.mod:Class.method"
                 )
             self.entrypoint = f"{module_part}:{attr_part}"
         if self.mcp_tool or self.mcp_arg_name:
@@ -1848,7 +1853,7 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
         "supports http with fi.alk, openai_chat, or json_template, and callable, command, "
         "or mcp with fi.alk. Callable supports a source-exported agent_callback or an explicit "
-        "module:function / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
+        "module:function / pkg.mod:Class / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
         "one graph with runtime.command left empty. Declare command only for a proven "
         "noninteractive entrypoint consuming JSON/text stdin, an argv prompt "
         "({{new_message_content}} with command_input.mode='argv'), a file path argument "

@@ -1310,7 +1310,7 @@ def _retell_usage(metadata: dict[str, Any]) -> TargetUsage | None:
                     usage = {"total_tokens": total}
     call_cost = metadata.get("cost") if isinstance(metadata.get("cost"), dict) else {}
     # Retell reports combined_cost already in cents.
-    cost_cents = _coerce_int_or_none(call_cost.get("combined_cost"))
+    cost_cents = _coerce_cents_or_none(call_cost.get("combined_cost"))
     latency = _retell_latency(metadata.get("latency"))
     call_id = str(metadata.get("call_id") or "") or None
     ended_reason = str(metadata.get("end_reason") or "") or None
@@ -1440,13 +1440,14 @@ def _coerce_int(value: Any) -> int:
         return 0
 
 
-def _coerce_int_or_none(value: Any) -> int | None:
+def _coerce_cents_or_none(value: Any) -> int | None:
     if value is None:
         return None
     try:
-        return int(round(float(value)))
-    except (TypeError, ValueError):
+        cents = int(round(float(value)))
+    except (OverflowError, TypeError, ValueError):
         return None
+    return cents if cents >= 0 else None
 
 
 def _coerce_float(value: Any) -> float | None:

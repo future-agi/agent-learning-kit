@@ -7790,3 +7790,85 @@ def test_effective_original_interface_handles_subfolder_not_found_and_path_looku
         runtime_repair._effective_original_interface(
             tmp_path, valid_contract, valid_contract.runtime, strict=True
         )
+
+
+@pytest.mark.parametrize(
+    ("source", "suggested"),
+    [
+        (
+            (
+                "def run_chat_completion(messages): return messages\n"
+                "def run_agent(message): return message\n"
+            ),
+            ["run_agent", "run_chat_completion"],
+        ),
+        (
+            (
+                "async def run_chat_completion_async(messages): return messages\n"
+                "def chat(message): return message\n"
+            ),
+            ["chat", "run_chat_completion_async"],
+        ),
+        (
+            (
+                "def hayhooks_wrapper(message): return message\n"
+                "def run_agent(message): return message\n"
+            ),
+            ["run_agent", "hayhooks_wrapper"],
+        ),
+        (
+            (
+                "class Agent:\n"
+                "    def run_chat_completion(self, messages): return messages\n"
+                "    def respond(self, message): return message\n"
+            ),
+            ["Agent.respond", "Agent.run_chat_completion"],
+        ),
+        (
+            (
+                "from hayhooks import BasePipelineWrapper\n"
+                "def run_agent(message): return message\n"
+                "def run_chat_completion(messages): return messages\n"
+                "class Wrapper(BasePipelineWrapper):\n"
+                "    def run_chat_completion(self, model, messages, body): return messages\n"
+            ),
+            ["Wrapper", "run_agent", "run_chat_completion"],
+        ),
+        (
+            (
+                "from hayhooks import BasePipelineWrapper\n"
+                "def run_agent(message): return message\n"
+                "def agent_callback(agent_input): return agent_input\n"
+                "class Wrapper(BasePipelineWrapper):\n"
+                "    def run_chat_completion(self, model, messages, body): pass\n"
+                "    async def run_chat_completion_async(self, model, messages, body): return messages\n"
+            ),
+            ["agent_callback", "Wrapper.run_chat_completion_async", "run_agent"],
+        ),
+    ],
+    ids=[
+        "plain-function",
+        "plain-async-function",
+        "function-named-hayhooks-wrapper",
+        "plain-class",
+        "hayhooks-class-first",
+        "hayhooks-pinned-chat-after-agent-callback",
+    ],
+)
+def test_command_not_cli_ranks_chat_completion_first_only_for_hayhooks(
+    source: str, suggested: list[str], tmp_path: Path
+) -> None:
+    from fi.alk.harness.runtime_repair import command_entrypoint_not_cli_problem
+
+    (tmp_path / "agent.py").write_text(source, encoding="utf-8")
+    problem = command_entrypoint_not_cli_problem(
+        Runtime(
+            language="python",
+            command=["python", "agent.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+        tmp_path,
+    )
+    listed = ", ".join(f"agent:{name}" for name in suggested)
+    assert f"exports Python callable(s): {listed}. " in problem
+    assert f"'entrypoint': 'agent:{suggested[0]}'" in problem

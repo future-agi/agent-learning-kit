@@ -90,7 +90,9 @@ Find, in roughly this order:
    `system_prompt_from` and only its delegated/child agents in `workers`; if all agents are peer
    handoff or crew members with no separate coordinator prompt, put each member in `workers` with
    its own `prompt_from` and avoid repeating those same lines in `system_prompt_from` (or tag each
-   repeated slice with its `worker_id`).
+   repeated slice with its `worker_id`). A node that only routes work between other nodes, with no
+   model, prompt, or tools, is still a worker: include it in `workers` with empty `tools`, no
+   `prompt_from`, and `transitions` naming the downstream nodes it routes to, rather than omitting it.
 
 2. **Argument names and types.** Read the signature. An argument declared as a list is a
    different tool from one declared as a single value, and an environment built on the wrong one
@@ -231,10 +233,15 @@ Find, in roughly this order:
    inherit chat headers). Never invent an origin, add it to a server with no such guard, or weaken
    the guard. Token-based CSRF (cookie plus `X-CSRF-Token`) is not supported; record it in `notes`.
 
-   Inspect the selected chat route's response producers for structured application failures,
-   including errors returned with HTTP 200. Declare `runtime.interface.failure_rule` using the
-   source-defined status field, failure or success values, and error message path. A readable
-   assistant message does not prove successful execution. Do not infer failure from prose alone.
+   Inspect the selected chat route's HTTP 2xx response producers for structured application
+   failures returned inside HTTP 2xx payloads. Declare `runtime.interface.failure_rule` ONLY
+   when the route encodes failures in HTTP 2xx responses AND `status_path` is guaranteed to exist
+   on every healthy HTTP 2xx response (using the source-defined status field, failure or success
+   values, and optional error message path). Do not declare `failure_rule` for HTTP 4xx/5xx error
+   envelopes (such as FastAPI's `{"detail": ...}` body for an `HTTPException`; non-2xx statuses
+   already fail automatically) or for optional error keys omitted from healthy 200 responses; leave
+   `failure_rule` null when healthy 2xx payloads carry no status field. A readable assistant
+   message does not prove successful execution. Do not infer failure from prose alone.
 
    Inspect whether the selected chat route returns pending tool requests for its caller to execute,
    or executes tools internally before replying. For internal execution, inspect the source response
@@ -405,12 +412,16 @@ Find, in roughly this order:
    the save asks once for an answer.
 
    **Python callable agents (`kind: "callable"`).** Whenever a Python repository exports an
-   importable chat function or method (for example `def run_agent(message: str) -> str`,
-   `def chat(...)`, or `Class.respond`) and has no HTTP server, Compose topology, or
-   noninteractive CLI entrypoint, declare `execution: "auto"`, `command: []`, and
+   importable chat function, class, or method (for example `def run_agent(message: str) -> str`,
+   `def chat(...)`, `module:Class`, or `Class.respond`) and has no HTTP server, Compose topology,
+   or noninteractive CLI entrypoint, declare `execution: "auto"`, `command: []`, and
    `interface: {"kind": "callable", "protocol": "fi.alk", "entrypoint": "module:callable"}`
    (omit `entrypoint` only when the repository defines a unique module-level agent callback or
-   a single-graph `langgraph.json` without `langgraph-cli`). Never declare `kind: "command"` on a
+   a single-graph `langgraph.json` without `langgraph-cli`). For Hayhooks `BasePipelineWrapper`
+   subclasses, target the class entrypoint (`module:Class`, e.g. `pipeline_wrapper:PipelineWrapper`)
+   rather than pinning `.run_api` or `.run_api_async`, so the callback adapter runs `setup()` and
+   selects a multi-turn `.run_chat_completion` or `.run_chat_completion_async` when fillable
+   (falling back to `.run_api` or `.run_api_async` otherwise). Never declare `kind: "command"` on a
    Python library module that has no `if __name__ == "__main__":` block or CLI/stdin handling.
 
    **Gradio 5 and `smolagents.GradioUI` apps.** When a Gradio 5 or `smolagents.GradioUI` app

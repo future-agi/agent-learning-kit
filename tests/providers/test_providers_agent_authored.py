@@ -1002,3 +1002,881 @@ def test_bug31_error_path_and_safe_agent_build_detail_closed_allowlist() -> None
     with pytest.raises(ValidationError) as terr:
         Agent.model_validate(bad_tool)
     assert _error_path(terr.value) == "unit_tool_unknown"
+
+
+# ---------------------------------------------------------------------------
+# Deterministic router graph topologies and dev behaviour/setup_hash parity
+# ---------------------------------------------------------------------------
+
+
+def _four_node_router_source(tmp_path: Path) -> Path:
+    (tmp_path / "graph.py").write_text(
+        'BILLING_PROMPT = (\n'
+        '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+        '    + _load_skill("refund-policy")\n'
+        '    + "\\nAlways check account status and 90-day credit limits before issuing credits."\n'
+        ')\n'
+        'INCIDENT_PROMPT = """You are an Incident Commander triaging P1 outages."""\n'
+        'COMPLIANCE_PROMPT = """You are a Compliance Reviewer auditing final responses."""\n',
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def _nine_tools() -> list[dict]:
+    return [
+        {"name": f"billing_tool_{i}"} for i in range(1, 4)
+    ] + [
+        {"name": f"incident_tool_{i}"} for i in range(1, 4)
+    ] + [
+        {"name": f"compliance_tool_{i}"} for i in range(1, 4)
+    ]
+
+
+def test_explicit_promptless_router_worker_preserves_four_nodes(tmp_path: Path) -> None:
+    """An explicit promptless/toolless router worker spanning all downstream workers keeps
+    all 4 nodes with no duplicate main unit when the root prompt is covered."""
+    from fi.alk.harness.tools import _copy_prompt
+
+    _four_node_router_source(tmp_path)
+    contract = AgentContract.model_validate(
+        {
+            "agent": "ops_graph",
+            "tools": _nine_tools(),
+            "system_prompt_from": [
+                {"path": "graph.py", "start_line": 1, "end_line": 5, "label": "billing"},
+                {"path": "graph.py", "start_line": 6, "end_line": 6, "label": "incident"},
+                {"path": "graph.py", "start_line": 7, "end_line": 7, "label": "compliance"},
+            ],
+            "workers": [
+                {
+                    "id": "supervisor",
+                    "name": "supervisor",
+                    "tools": [],
+                    "transitions": ["billing", "incident"],
+                },
+                {
+                    "id": "billing",
+                    "name": "billing",
+                    "tools": ["billing_tool_1", "billing_tool_2", "billing_tool_3"],
+                    "prompt_from": [{"path": "graph.py", "start_line": 1, "end_line": 5}],
+                    "transitions": ["compliance"],
+                },
+                {
+                    "id": "incident",
+                    "name": "incident",
+                    "tools": ["incident_tool_1", "incident_tool_2", "incident_tool_3"],
+                    "prompt_from": [{"path": "graph.py", "start_line": 6, "end_line": 6}],
+                    "transitions": ["compliance"],
+                },
+                {
+                    "id": "compliance",
+                    "name": "compliance",
+                    "tools": ["compliance_tool_1", "compliance_tool_2", "compliance_tool_3"],
+                    "prompt_from": [{"path": "graph.py", "start_line": 7, "end_line": 7}],
+                },
+            ],
+        }
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    agent = build_authored_agent(contract.model_dump(mode="json"))
+
+    assert agent["gaps"] == []
+    assert [u["id"] for u in agent["behaviour"]] == [
+        "supervisor",
+        "billing",
+        "incident",
+        "compliance",
+    ]
+    assert agent["behaviour"][0] == {
+        "id": "supervisor",
+        "shape": "flow_node",
+        "instructions": None,
+        "tools": [],
+        "transitions": ["billing", "incident"],
+    }
+    assert agent["behaviour"][1]["transitions"] == ["compliance"]
+    assert agent["behaviour"][1]["instructions"] == (
+        "You are a senior Billing & Revenue Operations specialist.\n"
+        "[Dynamic: _load_skill(refund-policy)]\n"
+        "Always check account status and 90-day credit limits before issuing credits."
+    )
+    assert agent["behaviour"][2]["transitions"] == ["compliance"]
+    assert agent["behaviour"][3]["transitions"] == []
+    assert agent["setup_hash"] == compute_setup_hash(agent)
+
+
+def test_omitted_router_preserves_root_router_to_entry_workers(tmp_path: Path) -> None:
+    """When workers form a multi-source DAG with covered root prompt and no explicit router,
+    _worker_units synthesizes main transitioning only to the entry workers."""
+    from fi.alk.harness.tools import _copy_prompt
+
+    _four_node_router_source(tmp_path)
+    contract = AgentContract.model_validate(
+        {
+            "agent": "ops_graph",
+            "tools": _nine_tools(),
+            "system_prompt_from": [
+                {"path": "graph.py", "start_line": 1, "end_line": 5, "label": "billing"},
+                {"path": "graph.py", "start_line": 6, "end_line": 6, "label": "incident"},
+                {"path": "graph.py", "start_line": 7, "end_line": 7, "label": "compliance"},
+            ],
+            "workers": [
+                {
+                    "id": "billing",
+                    "tools": ["billing_tool_1", "billing_tool_2", "billing_tool_3"],
+                    "prompt_from": [{"path": "graph.py", "start_line": 1, "end_line": 5}],
+                    "transitions": ["compliance"],
+                },
+                {
+                    "id": "incident",
+                    "tools": ["incident_tool_1", "incident_tool_2", "incident_tool_3"],
+                    "prompt_from": [{"path": "graph.py", "start_line": 6, "end_line": 6}],
+                    "transitions": ["compliance"],
+                },
+                {
+                    "id": "compliance",
+                    "tools": ["compliance_tool_1", "compliance_tool_2", "compliance_tool_3"],
+                    "prompt_from": [{"path": "graph.py", "start_line": 7, "end_line": 7}],
+                },
+            ],
+        }
+    )
+    assert _copy_prompt(contract, tmp_path, as_text=[]) == []
+    agent = build_authored_agent(contract.model_dump(mode="json"))
+
+    assert agent["gaps"] == []
+    assert [u["id"] for u in agent["behaviour"]] == [
+        "main",
+        "billing",
+        "incident",
+        "compliance",
+    ]
+    assert agent["behaviour"][0] == {
+        "id": "main",
+        "shape": "flow_node",
+        "instructions": None,
+        "tools": [],
+        "transitions": ["billing", "incident"],
+    }
+    assert agent["behaviour"][1]["transitions"] == ["compliance"]
+    assert agent["behaviour"][2]["transitions"] == ["compliance"]
+    assert agent["behaviour"][3]["transitions"] == []
+    assert agent["setup_hash"] == compute_setup_hash(agent)
+
+
+def test_handoff_back_to_main_with_covered_root_matches_dev_behaviour_and_hash() -> None:
+    """Workers transitioning back to main keep dev's main -> top_level and setup_hash."""
+    contract = _contract(
+        tools=[{"name": "t1"}, {"name": "t2"}],
+        system_prompt_from=[
+            {"path": "app.py", "start_line": 1, "end_line": 1, "text": "You triage incoming requests."},
+            {"path": "app.py", "start_line": 2, "end_line": 2, "text": "You process customer refunds."},
+        ],
+        workers=[
+            {
+                "id": "triage",
+                "tools": ["t1"],
+                "instructions": "You triage incoming requests.",
+                "prompt_from": [{"path": "app.py", "start_line": 1, "end_line": 1}],
+                "transitions": ["refund"],
+            },
+            {
+                "id": "refund",
+                "tools": ["t2"],
+                "instructions": "You process customer refunds.",
+                "prompt_from": [{"path": "app.py", "start_line": 2, "end_line": 2}],
+                "transitions": ["main"],
+            },
+        ],
+    )
+    agent = build_authored_agent(contract)
+
+    assert agent["gaps"] == []
+    assert agent["behaviour"] == [
+        {
+            "id": "main",
+            "shape": "flow_node",
+            "instructions": None,
+            "tools": [],
+            "transitions": ["triage", "refund"],
+        },
+        {
+            "id": "triage",
+            "shape": "flow_node",
+            "instructions": "You triage incoming requests.",
+            "tools": ["t1"],
+            "transitions": ["refund"],
+        },
+        {
+            "id": "refund",
+            "shape": "flow_node",
+            "instructions": "You process customer refunds.",
+            "tools": ["t2"],
+            "transitions": ["main"],
+        },
+    ]
+    assert (
+        agent["setup_hash"]
+        == "sh1:badcc42825a0e5623c7da185593af57a93f3caf7d1baee6467b7d002c862e615"
+    )
+
+
+@pytest.mark.parametrize(
+    ("contract_kwargs", "expected_behaviour", "expected_gaps", "expected_hash"),
+    [
+        pytest.param(
+            {
+                "tools": [{"name": "search"}, {"name": "verify"}],
+                "workers": [
+                    {"id": "a", "tools": ["search"], "instructions": "Step A.", "transitions": ["b"]},
+                    {"id": "b", "instructions": "Step B.", "transitions": ["c"]},
+                    {"id": "c", "tools": ["verify"], "instructions": "Step C."},
+                ],
+            },
+            [
+                {"id": "main", "shape": "flow_node", "instructions": None, "tools": [], "transitions": ["a", "b", "c"]},
+                {"id": "a", "shape": "flow_node", "instructions": "Step A.", "tools": ["search"], "transitions": ["b"]},
+                {"id": "b", "shape": "flow_node", "instructions": "Step B.", "tools": [], "transitions": ["c"]},
+                {"id": "c", "shape": "flow_node", "instructions": "Step C.", "tools": ["verify"], "transitions": []},
+            ],
+            [],
+            "sh1:e79fd5ccc97e9af9a78e3de9b1f89b0908a4b94c218b908d1c9a712a9d2c288b",
+            id="chain",
+        ),
+        pytest.param(
+            {
+                "tools": [{"name": "t1"}, {"name": "t2"}],
+                "workers": [
+                    {"id": "a", "tools": ["t1"], "instructions": "Agent A.", "transitions": ["b"]},
+                    {"id": "b", "tools": ["t2"], "instructions": "Agent B.", "transitions": ["a"]},
+                ],
+            },
+            [
+                {"id": "main", "shape": "flow_node", "instructions": None, "tools": [], "transitions": ["a", "b"]},
+                {"id": "a", "shape": "flow_node", "instructions": "Agent A.", "tools": ["t1"], "transitions": ["b"]},
+                {"id": "b", "shape": "flow_node", "instructions": "Agent B.", "tools": ["t2"], "transitions": ["a"]},
+            ],
+            [],
+            "sh1:7463ae693bfe41cc30951f2fda4e49e5674753cfae88ae3c743cea9724ec17df",
+            id="mesh",
+        ),
+        pytest.param(
+            {
+                "tools": [{"name": "t1"}],
+                "workers": [
+                    {"id": "solo", "tools": ["t1"], "instructions": "Solo agent."},
+                ],
+            },
+            [
+                {"id": "main", "shape": "flow_node", "instructions": None, "tools": [], "transitions": ["solo"]},
+                {"id": "solo", "shape": "flow_node", "instructions": "Solo agent.", "tools": ["t1"], "transitions": []},
+            ],
+            ["flow_not_described"],
+            "sh1:db00dd3a4ce4c206f0ed31d667a2c8d159430a27935b8e7ae296ff67c4baefe6",
+            id="single-worker",
+        ),
+        pytest.param(
+            {
+                "tools": [{"name": "t1"}, {"name": "t2"}],
+                "workers": [
+                    {"id": "lead", "tools": ["t1"], "instructions": "Lead agent."},
+                    {"id": "helper", "parent": "lead", "tools": ["t2"], "instructions": "Helper agent."},
+                ],
+            },
+            [
+                {"id": "main", "shape": "flow_node", "instructions": None, "tools": [], "transitions": ["lead"]},
+                {"id": "lead", "shape": "flow_node", "instructions": "Lead agent.", "tools": ["t1"], "transitions": ["helper"]},
+                {"id": "helper", "shape": "flow_node", "instructions": "Helper agent.", "tools": ["t2"], "transitions": []},
+            ],
+            [],
+            "sh1:fee60d9269b458eb0d99184ba9c564c6009ffe82e185672b11ba16c0e07e0954",
+            id="parent-tree",
+        ),
+        pytest.param(
+            {
+                "workers": [
+                    {"id": "a", "instructions": "Agent A.", "transitions": ["b"]},
+                    {"id": "b", "instructions": "Agent B.", "transitions": ["a"]},
+                    {"id": "c", "instructions": "Agent C.", "transitions": ["d"]},
+                    {"id": "d", "instructions": "Agent D.", "transitions": ["c"]},
+                ],
+            },
+            [
+                {"id": "main", "shape": "flow_node", "instructions": None, "tools": [], "transitions": ["a", "b", "c", "d"]},
+                {"id": "a", "shape": "flow_node", "instructions": "Agent A.", "tools": [], "transitions": ["b"]},
+                {"id": "b", "shape": "flow_node", "instructions": "Agent B.", "tools": [], "transitions": ["a"]},
+                {"id": "c", "shape": "flow_node", "instructions": "Agent C.", "tools": [], "transitions": ["d"]},
+                {"id": "d", "shape": "flow_node", "instructions": "Agent D.", "tools": [], "transitions": ["c"]},
+            ],
+            [],
+            "sh1:97e4328df9ce6aa0597fa17cd67678b74b643be786a2fb5173754427490fef21",
+            id="disconnected-cycles",
+        ),
+    ],
+)
+def test_workers_without_root_prompt_keep_dev_main_behaviour_and_hash(
+    contract_kwargs: dict,
+    expected_behaviour: list[dict],
+    expected_gaps: list[str],
+    expected_hash: str,
+) -> None:
+    """Contracts with workers and no root prompt keep dev's prompt-less main -> top_level
+    and exact setup_hash across chain, mesh, single worker, parent tree, and cycle shapes."""
+    agent = build_authored_agent(_contract(**contract_kwargs))
+
+    assert agent["gaps"] == expected_gaps
+    assert agent["behaviour"] == expected_behaviour
+    assert agent["setup_hash"] == expected_hash
+
+
+def test_peers_without_transitions_and_covered_root_match_dev_behaviour_and_hash() -> None:
+    """Peers with no transitions and a covered root prompt emit no main, matching dev."""
+    contract = _contract(
+        tools=[{"name": "t1"}, {"name": "t2"}, {"name": "t3"}],
+        system_prompt_from=[
+            {"path": "app.py", "start_line": 1, "end_line": 1, "text": "Billing specialist prompt text."},
+            {"path": "app.py", "start_line": 2, "end_line": 2, "text": "Incident specialist prompt text."},
+            {"path": "app.py", "start_line": 3, "end_line": 3, "text": "Compliance specialist prompt text."},
+        ],
+        workers=[
+            {
+                "id": "billing",
+                "tools": ["t1"],
+                "instructions": "Billing specialist prompt text.",
+                "prompt_from": [{"path": "app.py", "start_line": 1, "end_line": 1}],
+            },
+            {
+                "id": "incident",
+                "tools": ["t2"],
+                "instructions": "Incident specialist prompt text.",
+                "prompt_from": [{"path": "app.py", "start_line": 2, "end_line": 2}],
+            },
+            {
+                "id": "compliance",
+                "tools": ["t3"],
+                "instructions": "Compliance specialist prompt text.",
+                "prompt_from": [{"path": "app.py", "start_line": 3, "end_line": 3}],
+            },
+        ],
+    )
+    agent = build_authored_agent(contract)
+
+    assert agent["gaps"] == ["flow_not_described"]
+    assert agent["behaviour"] == [
+        {
+            "id": "billing",
+            "shape": "flow_node",
+            "instructions": "Billing specialist prompt text.",
+            "tools": ["t1"],
+            "transitions": [],
+        },
+        {
+            "id": "incident",
+            "shape": "flow_node",
+            "instructions": "Incident specialist prompt text.",
+            "tools": ["t2"],
+            "transitions": [],
+        },
+        {
+            "id": "compliance",
+            "shape": "flow_node",
+            "instructions": "Compliance specialist prompt text.",
+            "tools": ["t3"],
+            "transitions": [],
+        },
+    ]
+    assert (
+        agent["setup_hash"]
+        == "sh1:9293ae7e3bd114c837a978876ad999ddae7ada4f65cb4fdf6c2bc5b25bf12ee3"
+    )
+
+
+def test_chain_with_first_node_listed_last_preserves_dev_order_and_hash() -> None:
+    """A chain whose entry node is not listed first keeps input order and exact dev hash."""
+    contract = _contract(
+        tools=[{"name": "t1"}, {"name": "t2"}, {"name": "t3"}],
+        system_prompt_from=[
+            {"path": "app.py", "start_line": 1, "end_line": 1, "text": "Step A prompt instructions."},
+            {"path": "app.py", "start_line": 2, "end_line": 2, "text": "Step B prompt instructions."},
+            {"path": "app.py", "start_line": 3, "end_line": 3, "text": "Step C prompt instructions."},
+        ],
+        workers=[
+            {
+                "id": "b",
+                "tools": ["t2"],
+                "instructions": "Step B prompt instructions.",
+                "prompt_from": [{"path": "app.py", "start_line": 2, "end_line": 2}],
+                "transitions": ["c"],
+            },
+            {
+                "id": "c",
+                "tools": ["t3"],
+                "instructions": "Step C prompt instructions.",
+                "prompt_from": [{"path": "app.py", "start_line": 3, "end_line": 3}],
+            },
+            {
+                "id": "a",
+                "tools": ["t1"],
+                "instructions": "Step A prompt instructions.",
+                "prompt_from": [{"path": "app.py", "start_line": 1, "end_line": 1}],
+                "transitions": ["b"],
+            },
+        ],
+    )
+    agent = build_authored_agent(contract)
+
+    assert agent["gaps"] == []
+    assert agent["behaviour"] == [
+        {
+            "id": "b",
+            "shape": "flow_node",
+            "instructions": "Step B prompt instructions.",
+            "tools": ["t2"],
+            "transitions": ["c"],
+        },
+        {
+            "id": "c",
+            "shape": "flow_node",
+            "instructions": "Step C prompt instructions.",
+            "tools": ["t3"],
+            "transitions": [],
+        },
+        {
+            "id": "a",
+            "shape": "flow_node",
+            "instructions": "Step A prompt instructions.",
+            "tools": ["t1"],
+            "transitions": ["b"],
+        },
+    ]
+    assert (
+        agent["setup_hash"]
+        == "sh1:7c4a172e0ddf5a0bc666660deeb4453e558744994ae266fa7e8dd54444cd6285"
+    )
+
+
+def test_sequential_pipeline_with_covered_root_emits_no_synthetic_main(tmp_path: Path) -> None:
+    """A sequential chain with a covered root prompt has a single spanning root and emits no main."""
+    from fi.alk.harness.tools import _copy_prompt
+
+    (tmp_path / "chain.py").write_text(
+        'A = "Step A: gather facts."\nB = "Step B: draft answer."\nC = "Step C: review."\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract.model_validate(
+        {
+            "agent": "pipeline",
+            "tools": [{"name": "search"}, {"name": "verify"}],
+            "system_prompt_from": [
+                {"path": "chain.py", "start_line": 1, "end_line": 1},
+                {"path": "chain.py", "start_line": 2, "end_line": 2},
+                {"path": "chain.py", "start_line": 3, "end_line": 3},
+            ],
+            "workers": [
+                {
+                    "id": "researcher",
+                    "tools": ["search"],
+                    "prompt_from": [{"path": "chain.py", "start_line": 1, "end_line": 1}],
+                    "transitions": ["writer"],
+                },
+                {
+                    "id": "writer",
+                    "prompt_from": [{"path": "chain.py", "start_line": 2, "end_line": 2}],
+                    "transitions": ["reviewer"],
+                },
+                {
+                    "id": "reviewer",
+                    "tools": ["verify"],
+                    "prompt_from": [{"path": "chain.py", "start_line": 3, "end_line": 3}],
+                },
+            ],
+        }
+    )
+    assert _copy_prompt(contract, tmp_path, as_text=[]) == []
+    agent = build_authored_agent(contract.model_dump(mode="json"))
+
+    assert agent["gaps"] == []
+    assert [u["id"] for u in agent["behaviour"]] == ["researcher", "writer", "reviewer"]
+    assert agent["behaviour"][0]["transitions"] == ["writer"]
+    assert agent["behaviour"][1]["transitions"] == ["reviewer"]
+    assert agent["behaviour"][2]["transitions"] == []
+
+
+# ---------------------------------------------------------------------------
+# Clean extraction of Python string concatenations with dynamic calls
+# ---------------------------------------------------------------------------
+
+
+_EXPECTED_BILLING_PROMPT = (
+    "You are a senior Billing & Revenue Operations specialist.\n"
+    "[Dynamic: _load_skill(refund-policy)]\n"
+    "Always check account status and 90-day credit limits before issuing credits."
+)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            '"You are a senior Billing & Revenue Operations specialist.\\n" '
+            '+ _load_skill("refund-policy") '
+            '+ "\\nAlways check account status and 90-day credit limits before issuing credits."',
+            id="single-line-expr",
+        ),
+        pytest.param(
+            'BILLING_PROMPT = (\n'
+            '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+            '    + _load_skill("refund-policy")\n'
+            '    + "\\nAlways check account status and 90-day credit limits before issuing credits."\n'
+            ')',
+            id="parenthesized-assignment",
+        ),
+        pytest.param(
+            '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+            '    + _load_skill("refund-policy")\n'
+            '    + "\\nAlways check account status and 90-day credit limits before issuing credits."',
+            id="multiline-unparenthesized-leading-plus",
+        ),
+        pytest.param(
+            '    "You are a senior Billing & Revenue Operations specialist.\\n" +\n'
+            '    _load_skill("refund-policy") +\n'
+            '    "\\nAlways check account status and 90-day credit limits before issuing credits."',
+            id="multiline-unparenthesized-trailing-plus",
+        ),
+        pytest.param(
+            '    instructions="You are a senior Billing & Revenue Operations specialist.\\n"\n'
+            '    + _load_skill("refund-policy")\n'
+            '    + "\\nAlways check account status and 90-day credit limits before issuing credits.",',
+            id="multiline-unparenthesized-kwarg-with-comma",
+        ),
+        pytest.param(
+            'PROMPT = "\\n".join([\n'
+            '    "You are a senior Billing & Revenue Operations specialist.",\n'
+            '    _load_skill("refund-policy"),\n'
+            '    "Always check account status and 90-day credit limits before issuing credits.",\n'
+            '])',
+            id="newline-join-list",
+        ),
+        pytest.param(
+            'PROMPT = f"""You are a senior Billing & Revenue Operations specialist.\n'
+            '{_load_skill("refund-policy")}\n'
+            'Always check account status and 90-day credit limits before issuing credits."""',
+            id="fstring-with-call",
+        ),
+    ],
+)
+def test_mixed_python_concat_prompt_is_cleaned_and_idempotent(raw: str) -> None:
+    from fi.alk.providers.agent import clean_prompt_text
+
+    cleaned = clean_prompt_text(raw, from_source=True)
+    assert cleaned == _EXPECTED_BILLING_PROMPT
+    assert "\\n" not in cleaned
+    assert clean_prompt_text(cleaned, from_source=True) == cleaned
+
+    # Also verify through build_authored_agent on a source-backed worker unit.
+    agent = build_authored_agent(
+        _contract(
+            workers=[
+                {
+                    "id": "billing",
+                    "instructions": raw,
+                    "prompt_from": [{"path": "graph.py", "start_line": 1, "end_line": 3}],
+                }
+            ]
+        )
+    )
+    billing_unit = next(u for u in agent["behaviour"] if u["id"] == "billing")
+    assert billing_unit["instructions"] == _EXPECTED_BILLING_PROMPT
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param(
+            'PROMPT = "You are a specialist." + _load_skill("refund-policy") + "Always verify."',
+            "You are a specialist. [Dynamic: _load_skill(refund-policy)] Always verify.",
+            id="spacing-inserted-when-abutting",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist." + get_skill("refund-policy") + "Always verify."',
+            "You are a specialist. [Dynamic: get_skill(refund-policy)] Always verify.",
+            id="uniform-placeholder-across-callee-names",
+        ),
+        pytest.param(
+            'PROMPT = f"You are a specialist.\\n{_load_skill(\'refund-policy\')}\\nBe concise."',
+            "You are a specialist.\n[Dynamic: _load_skill(refund-policy)]\nBe concise.",
+            id="fstring-load-skill-uniform-placeholder",
+        ),
+        pytest.param(
+            'PROMPT = f"You are a specialist.\\n{get_skill(\'refund-policy\')}\\nBe concise."',
+            "You are a specialist.\n[Dynamic: get_skill(refund-policy)]\nBe concise.",
+            id="fstring-get-skill-uniform-placeholder",
+        ),
+        pytest.param(
+            'PROMPT = (\n'
+            '    "You are a specialist.\\n"\n'
+            '    + self._load_skill(name="refund-policy")\n'
+            '    + "\\nBe concise."\n'
+            ').strip()',
+            "You are a specialist.\n[Dynamic: self._load_skill(refund-policy)]\nBe concise.",
+            id="method-call-with-strip",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + get_policy("returns") + "\\nBe concise."',
+            "You are a specialist.\n[Dynamic: get_policy(returns)]\nBe concise.",
+            id="generic-helper-call-with-string-arg",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + load_runtime_rules() + "\\nBe concise."',
+            "You are a specialist.\n[Dynamic: load_runtime_rules]\nBe concise.",
+            id="generic-helper-call-no-args",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + EXTRA_RULES',
+            "You are a specialist.\n[Dynamic: EXTRA_RULES]",
+            id="concat-with-variable",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + config.prompts["billing"]',
+            "You are a specialist.\n[Dynamic: config.prompts.billing]",
+            id="concat-with-attribute-subscript",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + get_loader().load_skills("billing", "tax")',
+            "You are a specialist.\n[Dynamic: get_loader().load_skills(billing, tax)]",
+            id="chained-call-multiple-args",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + get_policy("refund-" + "policy")',
+            "You are a specialist.\n[Dynamic: get_policy(refund-policy)]",
+            id="call-with-static-plus-arg",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + get_policy("refund-" + DYNAMIC_SUFFIX)',
+            "You are a specialist.\n[Dynamic: get_policy]",
+            id="call-refuses-dynamic-arg-expression",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + get_policy(f"refund-{DYNAMIC_SUFFIX}")',
+            "You are a specialist.\n[Dynamic: get_policy]",
+            id="call-refuses-unresolved-fstring-arg",
+        ),
+        pytest.param(
+            'PROMPT = (\n    "Line one.\\n"\n    "Line two."\n)',
+            "Line one.\nLine two.",
+            id="multiline-implicit-string-concat",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist." + _load_skill("refund-policy").strip() + "Always verify."',
+            "You are a specialist. [Dynamic: _load_skill(refund-policy)] Always verify.",
+            id="stripped-call-preserves-spacing",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + get_policy("returns").strip() + "\\nBe concise."',
+            "You are a specialist.\n[Dynamic: get_policy(returns)]\nBe concise.",
+            id="stripped-generic-call-in-concat",
+        ),
+        pytest.param(
+            'PROMPT = "You are a specialist.\\n" + EXTRA_RULES.strip()',
+            "You are a specialist.\n[Dynamic: EXTRA_RULES]",
+            id="stripped-variable-in-concat",
+        ),
+    ],
+)
+def test_dynamic_concat_variants_clean_predictably(raw: str, expected: str) -> None:
+    from fi.alk.providers.agent import clean_prompt_text
+
+    assert clean_prompt_text(raw, from_source=True) == expected
+
+
+def test_dynamic_prompt_cleaning_applies_only_to_worker_prompt_from() -> None:
+    """Dynamic call placeholders, join(), and multiline parsing run only for worker
+    instructions backed by prompt_from; main prompts and reader-written worker instructions
+    keep exact dev text and setup_hash."""
+    cases = [
+        (
+            'PROMPT = f"You are {get_name()}."',
+            "You are {get_name()}.",
+            "You are [Dynamic: get_name].",
+            "sh1:58134a10c81f8958d5996a8057761d6865e9859516169761323769172228515d",
+            "sh1:07a2c2f566fbe119eb729154fbd5eb29b364659cc2e8db3a676f3eb274e657e4",
+            "sh1:05ce4a5932d25485d1d4a4e01d204a8833433399f48a7d945d397ea189a21249",
+        ),
+        (
+            'PROMPT = "You are a bot. " + load_rules("refund")',
+            'PROMPT = "You are a bot. " + load_rules("refund")',
+            "You are a bot. [Dynamic: load_rules(refund)]",
+            "sh1:1b955c089f0df537a05dace57f7bd633a57ff1b40d7867ae90c6f51cca5030e5",
+            "sh1:b39f54d0ae1347dca176ce68d51d76ac049f190abe48eef183c40447badb6059",
+            "sh1:ad7198c488ac13ccf56b42d44ae239aa4491a44bdbc42ead5ba39c27343ea511",
+        ),
+        (
+            'PROMPT = "\\n".join(["You are a bot.", "Be kind."])',
+            'PROMPT = "\\n".join(["You are a bot.", "Be kind."])',
+            "You are a bot.\nBe kind.",
+            "sh1:84f168d69d6e17107b8a8f077a7f6e4632443dca67a900e3fdc65daf2c25717e",
+            "sh1:484fdbb1e4404096f45209d8146d79a5763f00daad9953ba989dce1ecc95ab84",
+            "sh1:28841c9a9955c54d37ac7dbafa4cce82da95cf64767774177cb06e1d8b5454ac",
+        ),
+    ]
+    for raw, dev_text, cleaned_text, hash_no_src, hash_with_src, hash_worker_no_src in cases:
+        excerpt_only = build_authored_agent(_contract(system_prompt_excerpt=raw))
+        assert excerpt_only["behaviour"][0]["instructions"] == dev_text
+        assert excerpt_only["setup_hash"] == hash_no_src
+
+        excerpt_with_src = build_authored_agent(
+            _contract(
+                system_prompt_excerpt=raw,
+                system_prompt_from=[{"path": "app.py", "start_line": 1, "end_line": 3}],
+            )
+        )
+        assert excerpt_with_src["behaviour"][0]["instructions"] == dev_text
+        assert excerpt_with_src["setup_hash"] == hash_with_src
+
+        worker_reader_text = build_authored_agent(
+            _contract(
+                tools=[{"name": "t1"}],
+                workers=[{"id": "helper", "tools": ["t1"], "instructions": raw}],
+            )
+        )
+        assert worker_reader_text["behaviour"][1]["instructions"] == dev_text
+        assert worker_reader_text["setup_hash"] == hash_worker_no_src
+
+        worker_from_source = build_authored_agent(
+            _contract(
+                tools=[{"name": "t1"}],
+                workers=[
+                    {
+                        "id": "helper",
+                        "tools": ["t1"],
+                        "instructions": raw,
+                        "prompt_from": [{"path": "app.py", "start_line": 1, "end_line": 3}],
+                    }
+                ],
+            )
+        )
+        assert worker_from_source["behaviour"][1]["instructions"] == cleaned_text
+
+    # Bare adjacent quoted lines ("A"\n"B") are separate statements, not one string, so they
+    # stay untouched in every position including worker instructions backed by prompt_from.
+    quoted_lines = '"Be polite."\n"Never share account data."'
+    assert build_authored_agent(_contract(system_prompt_excerpt=quoted_lines))["setup_hash"] == (
+        "sh1:a9144f007a43b591e0f6555aff37b9da95660cd0ce2985119ccc2829811cdbcf"
+    )
+    assert (
+        build_authored_agent(
+            _contract(
+                system_prompt_excerpt=quoted_lines,
+                system_prompt_from=[{"path": "app.py", "start_line": 1, "end_line": 3}],
+            )
+        )["setup_hash"]
+        == "sh1:c7cb0dbcc92f039e1f7882119029fc74c1529aacd950cc8e5a2f08b07e0fe97e"
+    )
+    assert (
+        build_authored_agent(
+            _contract(
+                tools=[{"name": "t1"}],
+                workers=[{"id": "helper", "tools": ["t1"], "instructions": quoted_lines}],
+            )
+        )["setup_hash"]
+        == "sh1:8c7b459b6e6c84fed9fb0e9b587d26d4785ed0cc83d21d8ff4f6d7e27cb1166b"
+    )
+    quoted_with_src = build_authored_agent(
+        _contract(
+            tools=[{"name": "t1"}],
+            workers=[
+                {
+                    "id": "helper",
+                    "tools": ["t1"],
+                    "instructions": quoted_lines,
+                    "prompt_from": [{"path": "app.py", "start_line": 1, "end_line": 3}],
+                }
+            ],
+        )
+    )
+    assert quoted_with_src["behaviour"][1]["instructions"] == quoted_lines
+    assert (
+        quoted_with_src["setup_hash"]
+        == "sh1:b96c1c2773ed6f8953989f12aac20627c6884eef7250ecde557798fe7eed6863"
+    )
+
+
+def test_long_plus_chains_evaluate_iteratively_without_recursion_error() -> None:
+    import ast
+
+    from fi.alk.providers.agent import clean_prompt_text, string_value
+
+    # Left-nested 2000-term chain parsed directly from Python AST.
+    left_node: ast.AST = ast.Constant(value="a")
+    for _ in range(1999):
+        left_node = ast.BinOp(left=left_node, op=ast.Add(), right=ast.Constant(value="b"))
+    left_result = string_value(left_node)
+    assert left_result == "a" + "b" * 1999
+
+    # Right-nested 2000-term chain mixed with a call (would blow a left-only loop).
+    right_node: ast.AST = ast.Constant(value="z")
+    for _ in range(1999):
+        right_node = ast.BinOp(left=ast.Constant(value="x"), op=ast.Add(), right=right_node)
+    skill_call = ast.Call(
+        func=ast.Name(id="_load_skill", ctx=ast.Load()),
+        args=[ast.Constant(value="refund-policy")],
+        keywords=[],
+    )
+    mixed_right = ast.BinOp(
+        left=ast.BinOp(left=ast.Constant(value="Start\n"), op=ast.Add(), right=skill_call),
+        op=ast.Add(),
+        right=ast.BinOp(left=ast.Constant(value="\n"), op=ast.Add(), right=right_node),
+    )
+    mixed_result = string_value(mixed_right, allow_dynamic=True)
+    assert mixed_result == "Start\n[Dynamic: _load_skill(refund-policy)]\n" + "x" * 1999 + "z"
+
+    # Also verify a long parsed snippet via clean_prompt_text(from_source=True).
+    parsed_chain = "PROMPT = " + " + ".join(['"a"'] * 500) + ' + _load_skill("p")'
+    assert (
+        clean_prompt_text(parsed_chain, from_source=True)
+        == "a" * 500 + " [Dynamic: _load_skill(p)]"
+    )
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        pytest.param(
+            'You are a billing specialist. Always check "account status" + 90-day credit limits.',
+            id="prose-with-quotes-and-plus",
+        ),
+        pytest.param(
+            '+ "Always verify account status."\n+ "Never exceed 90-day credit limits."',
+            id="markdown-plus-bullet-quoted-list",
+        ),
+        pytest.param(
+            '"A"\n"B"',
+            id="bare-adjacent-quoted-lines",
+        ),
+        pytest.param(
+            '"First quoted paragraph."\n\n"Second quoted paragraph."',
+            id="blank-line-separated-quoted-paragraphs",
+        ),
+        pytest.param("a + b", id="bare-identifier-sum"),
+        pytest.param("1 + 2", id="arithmetic-sum"),
+        pytest.param("PROMPT = a + b", id="assigned-identifier-sum"),
+        pytest.param('PROMPT = "a" + 1', id="invalid-str-plus-int"),
+        pytest.param("PROMPT = build_prompt()", id="standalone-call"),
+        pytest.param('PROMPT = _load_skill("refund-policy")', id="standalone-load-skill-call"),
+        pytest.param('PROMPT = get_skill("refund-policy")', id="standalone-get-skill-call"),
+        pytest.param('PROMPT = _load_skill("refund-policy").strip()', id="standalone-stripped-call"),
+        pytest.param('{"role": "billing", "rule": "verify"}', id="json-prompt"),
+        pytest.param(
+            'You are a Python tutor.\n```python\nx = "a" + "b"\n```',
+            id="markdown-with-python-code-block",
+        ),
+    ],
+)
+def test_normal_prose_markdown_and_non_string_expressions_are_not_corrupted(
+    prose: str,
+) -> None:
+    from fi.alk.providers.agent import clean_prompt_text
+
+    assert clean_prompt_text(prose, from_source=True) == prose
