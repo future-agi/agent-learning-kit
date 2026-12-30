@@ -8,7 +8,7 @@ import pytest
 
 from fi.alk.harness.bundle_author_v2 import (
     BundleAuthorError,
-    _dockerfile_run,
+    dockerfile_run,
     _parse_dockerfile_spec,
 )
 
@@ -22,7 +22,7 @@ def test_shell_form_cmd_uses_sh_c(tmp_path: Path) -> None:
         tmp_path,
         "FROM python:3.12-slim\nCMD uvicorn app:app --host 0.0.0.0 --port $PORT\n",
     )
-    assert _dockerfile_run(tmp_path) == [
+    assert dockerfile_run(tmp_path) == [
         "sh",
         "-c",
         "uvicorn app:app --host 0.0.0.0 --port $PORT",
@@ -37,7 +37,7 @@ def test_entrypoint_without_cmd_exec_and_shell_form(tmp_path: Path) -> None:
         exec_dir,
         'FROM python:3.12-slim\nENTRYPOINT ["uvicorn", "server:app", "--port", "8080"]\n',
     )
-    assert _dockerfile_run(exec_dir) == [
+    assert dockerfile_run(exec_dir) == [
         ".venv/bin/uvicorn",
         "server:app",
         "--port",
@@ -50,7 +50,7 @@ def test_entrypoint_without_cmd_exec_and_shell_form(tmp_path: Path) -> None:
         shell_dir,
         "FROM node:20-slim\nENTRYPOINT node dist/server.js\n",
     )
-    assert _dockerfile_run(shell_dir) == ["sh", "-c", "node dist/server.js"]
+    assert dockerfile_run(shell_dir) == ["sh", "-c", "node dist/server.js"]
 
 
 def test_entrypoint_and_cmd_args_combine_per_docker_semantics(tmp_path: Path) -> None:
@@ -61,7 +61,7 @@ def test_entrypoint_and_cmd_args_combine_per_docker_semantics(tmp_path: Path) ->
         both_exec,
         'FROM python:3.12-slim\nENTRYPOINT ["python", "-m"]\nCMD ["app.server", "--port", "8000"]\n',
     )
-    assert _dockerfile_run(both_exec) == [
+    assert dockerfile_run(both_exec) == [
         ".venv/bin/python",
         "-m",
         "app.server",
@@ -75,7 +75,7 @@ def test_entrypoint_and_cmd_args_combine_per_docker_semantics(tmp_path: Path) ->
         shell_ep,
         'FROM python:3.12-slim\nENTRYPOINT python app.py\nCMD ["--ignored"]\n',
     )
-    assert _dockerfile_run(shell_ep) == ["sh", "-c", "python app.py"]
+    assert dockerfile_run(shell_ep) == ["sh", "-c", "python app.py"]
 
 
 def test_env_workdir_containment_and_unapplied_runs(tmp_path: Path) -> None:
@@ -138,7 +138,236 @@ CMD ["python", "main.py"]
     bad.mkdir()
     _write_dockerfile(bad, 'FROM python:3.12\nCMD ["unterminated\n')
     with pytest.raises(BundleAuthorError, match="dockerfile_command_invalid"):
-        _dockerfile_run(bad)
+        dockerfile_run(bad)
+
+
+def test_multistage_from_stage_inherits_cmd_and_entrypoint_until_overridden(
+    tmp_path: Path,
+) -> None:
+    inherit_cmd = tmp_path / "inherit_cmd"
+    inherit_cmd.mkdir()
+    _write_dockerfile(
+        inherit_cmd,
+        'FROM node:22 AS base\nCMD ["tsx", "src/agent.ts"]\nFROM base\nCOPY . .\n',
+    )
+    assert dockerfile_run(inherit_cmd) == ["tsx", "src/agent.ts"]
+
+    inherit_ep = tmp_path / "inherit_ep"
+    inherit_ep.mkdir()
+    _write_dockerfile(
+        inherit_ep,
+        'FROM node:22 AS base\nENTRYPOINT ["tsx"]\nFROM base AS run\nCMD ["src/agent.ts"]\n',
+    )
+    assert dockerfile_run(inherit_ep) == ["tsx", "src/agent.ts"]
+
+    transitive = tmp_path / "transitive"
+    transitive.mkdir()
+    _write_dockerfile(
+        transitive,
+        (
+            "FROM --platform=linux/amd64 node:22 AS Base\n"
+            'ENTRYPOINT ["tsx"]\n'
+            "FROM BASE AS mid\n"
+            'CMD ["src/agent.ts"]\n'
+            "FROM mid\n"
+            "COPY . .\n"
+        ),
+    )
+    assert dockerfile_run(transitive) == ["tsx", "src/agent.ts"]
+
+    override_cmd = tmp_path / "override_cmd"
+    override_cmd.mkdir()
+    _write_dockerfile(
+        override_cmd,
+        'FROM node:22 AS base\nCMD ["tsx", "src/agent.ts"]\nFROM base\nCMD ["node", "dist/agent.js"]\n',
+    )
+    assert dockerfile_run(override_cmd) == ["node", "dist/agent.js"]
+
+    override_ep = tmp_path / "override_ep"
+    override_ep.mkdir()
+    _write_dockerfile(
+        override_ep,
+        (
+            "FROM node:22 AS base\n"
+            'ENTRYPOINT ["tsx"]\n'
+            'CMD ["src/agent.ts"]\n'
+            "FROM base\n"
+            'ENTRYPOINT ["node", "dist/agent.js"]\n'
+        ),
+    )
+    assert dockerfile_run(override_ep) == ["node", "dist/agent.js"]
+
+    unrelated_final = tmp_path / "unrelated_final"
+    unrelated_final.mkdir()
+    _write_dockerfile(
+        unrelated_final,
+        'FROM node:22 AS base\nCMD ["tsx", "src/agent.ts"]\nFROM node:22-slim\nCOPY . .\n',
+    )
+    assert dockerfile_run(unrelated_final) is None
+
+
+def test_multistage_from_stage_inherits_workdir_and_env_without_mutating_base(
+    tmp_path: Path,
+) -> None:
+    # 1. Single-stage vs FROM base produces identical workdir, env, and command.
+    single = tmp_path / "single"
+    (single / "api").mkdir(parents=True)
+    _write_dockerfile(
+        single,
+        (
+            "FROM python:3.11\n"
+            "WORKDIR /api\n"
+            "ENV MODE=prod\n"
+            'CMD ["python", "server.py"]\n'
+        ),
+    )
+    derived = tmp_path / "derived"
+    (derived / "api").mkdir(parents=True)
+    _write_dockerfile(
+        derived,
+        (
+            "FROM python:3.11 AS base\n"
+            "WORKDIR /api\n"
+            "ENV MODE=prod\n"
+            'CMD ["python", "server.py"]\n'
+            "FROM base\n"
+        ),
+    )
+    single_spec = _parse_dockerfile_spec(single)
+    derived_spec = _parse_dockerfile_spec(derived)
+    assert derived_spec == single_spec
+    assert derived_spec.workdir == "api"
+    assert derived_spec.env == {"MODE": "prod"}
+    assert derived_spec.command == ["uv", "run", "--no-sync", "python", "server.py"]
+
+    # 2. 3-stage chain a -> b -> c preserves and accumulates inherited state.
+    chain = tmp_path / "chain"
+    (chain / "api" / "v2").mkdir(parents=True)
+    _write_dockerfile(
+        chain,
+        (
+            "FROM python:3.11 AS a\n"
+            "WORKDIR /api\n"
+            "ENV A=1 SHARED=from_a\n"
+            'ENTRYPOINT ["python"]\n'
+            "FROM a AS b\n"
+            "WORKDIR v2\n"
+            "ENV B=2 SHARED=from_b\n"
+            'CMD ["server.py"]\n'
+            "FROM b AS c\n"
+            "ENV C=3\n"
+        ),
+    )
+    chain_spec = _parse_dockerfile_spec(chain)
+    assert chain_spec.workdir == "api/v2"
+    assert chain_spec.env == {"A": "1", "B": "2", "C": "3", "SHARED": "from_b"}
+    assert chain_spec.command == ["uv", "run", "--no-sync", "python", "server.py"]
+
+    # 3. Overriding WORKDIR and ENV in a derived stage does not mutate base for later stages.
+    isolated = tmp_path / "isolated"
+    (isolated / "api").mkdir(parents=True)
+    (isolated / "other").mkdir(parents=True)
+    _write_dockerfile(
+        isolated,
+        (
+            "FROM python:3.11 AS base\n"
+            "WORKDIR /api\n"
+            "ENV MODE=prod ONLY_BASE=yes\n"
+            'CMD ["python", "server.py"]\n'
+            "FROM base AS mutated\n"
+            "WORKDIR /other\n"
+            "ENV MODE=dev EXTRA=1\n"
+            'CMD ["python", "other.py"]\n'
+            "FROM base AS clean_copy\n"
+        ),
+    )
+    isolated_spec = _parse_dockerfile_spec(isolated)
+    assert isolated_spec.workdir == "api"
+    assert isolated_spec.env == {"MODE": "prod", "ONLY_BASE": "yes"}
+    assert isolated_spec.command == ["uv", "run", "--no-sync", "python", "server.py"]
+
+    # 4. FROM an external image resets entrypoint, cmd, workdir, and env.
+    reset = tmp_path / "reset"
+    (reset / "api").mkdir(parents=True)
+    _write_dockerfile(
+        reset,
+        (
+            "FROM python:3.11 AS base\n"
+            "WORKDIR /api\n"
+            "ENV MODE=prod\n"
+            'ENTRYPOINT ["python"]\n'
+            'CMD ["server.py"]\n'
+            "FROM python:3.12-slim\n"
+        ),
+    )
+    reset_spec = _parse_dockerfile_spec(reset)
+    assert reset_spec.command is None
+    assert reset_spec.workdir is None
+    assert reset_spec.env == {}
+
+
+def test_multistage_inherited_bare_shell_or_interpreter_drops_command_only(
+    tmp_path: Path,
+) -> None:
+    for case_name, cmd_line in (
+        ("exec_bash", 'CMD ["bash"]'),
+        ("exec_bin_bash", 'CMD ["/bin/bash"]'),
+        ("exec_node", 'CMD ["node"]'),
+        ("exec_python", 'CMD ["python"]'),
+        ("exec_usr_python3", 'CMD ["/usr/bin/python3"]'),
+        ("shell_bash", "CMD bash"),
+        ("shell_python", "CMD python"),
+        ("exec_sh_c_bash", 'CMD ["/bin/sh", "-c", "bash"]'),
+    ):
+        case_dir = tmp_path / case_name
+        (case_dir / "api").mkdir(parents=True)
+        _write_dockerfile(
+            case_dir,
+            (
+                "FROM python:3.11 AS base\n"
+                "WORKDIR /api\n"
+                "ENV MODE=prod\n"
+                f"{cmd_line}\n"
+                "FROM base\n"
+                "COPY . .\n"
+            ),
+        )
+        spec = _parse_dockerfile_spec(case_dir)
+        assert spec.command is None, case_name
+        assert spec.workdir == "api"
+        assert spec.env == {"MODE": "prod"}
+
+    # Inherited non-bare command (exec or shell form) is still preserved.
+    keep_exec = tmp_path / "keep_exec"
+    (keep_exec / "api").mkdir(parents=True)
+    _write_dockerfile(
+        keep_exec,
+        (
+            "FROM python:3.11 AS base\n"
+            "WORKDIR /api\n"
+            "ENV MODE=prod\n"
+            'CMD ["python", "server.py"]\n'
+            "FROM base\n"
+        ),
+    )
+    keep_exec_spec = _parse_dockerfile_spec(keep_exec)
+    assert keep_exec_spec.command == ["uv", "run", "--no-sync", "python", "server.py"]
+    assert keep_exec_spec.workdir == "api"
+    assert keep_exec_spec.env == {"MODE": "prod"}
+
+    keep_shell = tmp_path / "keep_shell"
+    keep_shell.mkdir()
+    _write_dockerfile(
+        keep_shell,
+        "FROM python:3.11 AS base\nCMD python server.py\nFROM base\n",
+    )
+    assert _parse_dockerfile_spec(keep_shell).command == ["sh", "-c", "python server.py"]
+
+    # Single-stage CMD ["bash"] stays unchanged.
+    single_bash = tmp_path / "single_bash"
+    single_bash.mkdir()
+    _write_dockerfile(single_bash, 'FROM python:3.11\nCMD ["bash"]\n')
+    assert _parse_dockerfile_spec(single_bash).command == ["bash"]
 
 
 def _harness_job(job_id: str) -> object:

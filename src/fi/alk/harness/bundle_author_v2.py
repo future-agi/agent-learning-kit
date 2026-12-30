@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -24,7 +25,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 import yaml
@@ -41,18 +42,41 @@ from .actors import (
 )
 from .bundle import BUNDLE_SCHEMA_VERSION, CapabilityProtocol
 from .call_runner import write_worker_limits
+from .callback_http_adapter import (
+    HAYHOOKS_API_METHODS,
+    HAYHOOKS_CHAT_METHODS,
+    HAYHOOKS_RUN_METHODS,
+    PROBE_PAYLOAD,
+    is_stub_hayhooks_method,
+    plan_hayhooks_call,
+)
 from .catalogue import CATALOGUE
 from .scenario_tools import normalize_ip_or_host
 from .input_requests import env_read_patterns_for, strip_comments_preserving_lines
 from .source_model import LogicalType
-from .container_image.ddl_introspect import VENDOR_DIR_NAMES
+from .compose_discovery import (
+    COMPOSE_WALK_MAX_DIRS as _JS_MANIFEST_WALK_MAX_DIRS,
+    COMPOSE_WALK_SKIP_DIRS as _COMPOSE_WALK_SKIP_DIRS,
+    COMPOSE_YAML_MAX_TOTAL_BYTES as _JS_MANIFEST_YAML_MAX_TOTAL_BYTES,
+    WalkTruncated,
+    ancestor_dirs_within as _ancestor_dirs_within,
+    contained_compose_files as _contained_compose_files,
+    has_compose_file,
+    iter_contained_files as _iter_contained_files,
+)
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import (
     documented_ddl_statements as _documented_ddl_statements,
     safe_schema_name,
 )
 from .source_schema.postgres import _logical_scalar
-from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
+from .world_roles import (
+    KIT_SWITCHES,
+    SPLIT_DATABASE_NAMES,
+    SPLIT_DATABASE_SETTINGS,
+    WORLD_DATABASE_PARTS,
+    database_variable_kept,
+)
 from .browser_environment import remote_cua_surface
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -96,10 +120,14 @@ from .contract import (
     RuntimeConfigFile,
     RuntimeToolService,
     ToolEntry,
+    configured_variable,
     dependency_needs_connection_seam,
     runtime_public_environment,
 )
+from .source_tool_evidence import contract_search_bases, module_attribute_writes, python_module_never_binds
+from .tool_binding import Binding, tool_bindings
 from .framework_servers import (
+    NODE_CALLABLE_REFUSAL,
     adk_cli_chat_problem,
     server_app,
     server_command,
@@ -119,6 +147,8 @@ from .generated_runtime import (
     _uv_environment_filter,
     filter_declared_python_extras,
     framework_instrumentation_command,
+    is_hosted_sandbox_execution,
+    repo_admits_shipped_python,
     uv_run_project,
     _python_language_version,
     select_python_extras,
@@ -142,6 +172,7 @@ from .secrets import (
 from .source_discovery import parse_schema_from_entries
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
+    COMPOSE_MAX_BYTES,
     ComposeSelection,
     bounded_yaml_load,
     select_runtime,
@@ -185,9 +216,11 @@ from .diagnostics import DiagnosticLocation, HarnessDiagnostic, RepairOwner
 from .failure_reasons import (
     FailureReason,
     ReasonCode,
+    find_pyproject_line,
     normalize_unsupported_language,
     portable_candidates,
     refusal_of,
+    specifier_admits_minor,
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
 from .source_schema import live
@@ -1136,96 +1169,6 @@ def _compose_source_schema_paths(
                     if candidate.is_file() and _schema_like(candidate)
                 )
     return discovered
-
-
-_COMPOSE_WALK_SKIP_DIRS = VENDOR_DIR_NAMES | frozenset(
-    {".venv", "venv", ".tox", "dist", "build"}
-)
-
-
-class _WalkTruncated(Exception):
-    """Raised when ``_iter_contained_files`` exceeds its directory budget."""
-
-
-def _iter_contained_files(
-    source: Path,
-    *,
-    match: Callable[[Path], bool] | None = None,
-    skip_dirs: frozenset[str] = _COMPOSE_WALK_SKIP_DIRS,
-    keep_dirs: Iterable[Path] = (),
-    skip_hidden: bool = False,
-    allow_file_symlinks: bool = False,
-    max_dirs: int | None = None,
-) -> Iterator[tuple[Path, str]]:
-    """Yield ``(candidate, rel_posix)`` for matching regular files contained inside ``source``.
-
-    Skips directory symlinks, ``.git``, ``skip_dirs`` (and optionally dot-directories) except
-    resolved directories in ``keep_dirs``, and any file whose resolved path escapes ``source``
-    (or any file symlink unless ``allow_file_symlinks`` is True). Raises ``_WalkTruncated``
-    when ``max_dirs`` is exceeded.
-    """
-    if not source.is_dir() or source.is_symlink():
-        return
-    try:
-        resolved_root = source.resolve()
-    except OSError:
-        return
-    kept = frozenset(keep_dirs)
-    visited_dirs = 0
-    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-        visited_dirs += 1
-        if max_dirs is not None and visited_dirs > max_dirs:
-            raise _WalkTruncated
-        current = Path(dirpath)
-        dirnames[:] = [
-            name
-            for name in sorted(dirnames)
-            if name != ".git"
-            and not (current / name).is_symlink()
-            and (
-                (current / name) in kept
-                or (
-                    name not in skip_dirs
-                    and (not skip_hidden or not name.startswith("."))
-                )
-            )
-        ]
-        for filename in sorted(filenames):
-            candidate = current / filename
-            if match is not None and not match(candidate):
-                continue
-            if (
-                not allow_file_symlinks and candidate.is_symlink()
-            ) or not candidate.is_file():
-                continue
-            try:
-                resolved = candidate.resolve()
-            except OSError:
-                continue
-            if not resolved.is_relative_to(resolved_root):
-                continue
-            yield candidate, candidate.relative_to(resolved_root).as_posix()
-
-
-def _contained_compose_files(
-    source: Path,
-    *,
-    limit: int = 1024,
-    keep_dirs: Iterable[Path] = (),
-    max_dirs: int | None = None,
-) -> list[str]:
-    """Return sorted relative POSIX paths to non-symlink Compose files inside ``source``."""
-    found: list[str] = []
-    for _, rel in _iter_contained_files(
-        source,
-        match=lambda path: path.name in COMPOSE_FILE_NAMES,
-        keep_dirs=keep_dirs,
-        max_dirs=max_dirs,
-    ):
-        found.append(rel)
-        if len(found) >= limit:
-            return sorted(found)
-    return sorted(found)
 
 
 def _unselected_compose_schema_paths(
@@ -2193,6 +2136,7 @@ def _plan_python(
                 version,
                 interpreter_selector=True,
                 override=python_version_override,
+                source_root=source,
             )
             if not any(marker in python for marker in "<>=!~,*"):
                 python = f"python{python}"
@@ -2431,6 +2375,7 @@ def _plan_python(
         env_update = dict(process.environment)
         env_update.setdefault("UV_OFFLINE", "1")
         env_update.setdefault("UV_NO_SYNC", "1")
+        env_update["UV_PYTHON_DOWNLOADS"] = "never"
     run_component = member
     if run_folder is not None:
         run_component = run_folder.resolve().relative_to(root)
@@ -2644,7 +2589,7 @@ _NODE_SUPPORTED_LOCK_MANAGERS = {
 }
 _NODE_PARENT_LOCKS = (*_NODE_ALL_LOCKS, "pnpm-workspace.yaml")
 _NODE_BIN_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-_NODE_BIN_PREFIX = "./node_modules/.bin/"
+NODE_BIN_PREFIX = "./node_modules/.bin/"
 # Reject shells, interpreters, and package-manager/downloader wrappers early at plan time so
 # non-bin commands fail with runtime_node_command_required instead of rewriting to .bin/<name>.
 _NODE_BIN_DENYLIST = frozenset(
@@ -2888,8 +2833,6 @@ _OTHER_RUNNABLE_MANIFEST_NAMES = frozenset(
         "langgraph.json",
     }
 )
-_JS_MANIFEST_WALK_MAX_DIRS = 4096
-_JS_MANIFEST_YAML_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 
 
 def _is_other_runnable_manifest(path: Path) -> bool:
@@ -2898,61 +2841,6 @@ def _is_other_runnable_manifest(path: Path) -> bool:
         or is_python_manifest(path)
         or path.name.lower().endswith(".py")
     )
-
-
-def _is_yaml_file(path: Path) -> bool:
-    return path.suffix.lower() in {".yml", ".yaml"} and path.name != "pnpm-lock.yaml"
-
-
-def _is_compose_yaml_file(
-    path: Path, remaining_bytes: list[int] | None = None
-) -> bool:
-    """Return True when ``path`` is a YAML mapping with a top-level ``services`` mapping.
-
-    Ignores unreadable, non-UTF8, non-mapping, syntactically invalid, and oversized files.
-    Raises ``_WalkTruncated`` only when the cumulative YAML scan budget is exhausted.
-    """
-    if not _is_yaml_file(path):
-        return False
-    try:
-        with path.open("rb") as handle:
-            raw = handle.read(_LARGEST_RUNTIME_MANIFEST + 1)
-    except OSError:
-        return False
-    if len(raw) > _LARGEST_RUNTIME_MANIFEST:
-        return False
-    if remaining_bytes is not None:
-        remaining_bytes[0] -= len(raw)
-        if remaining_bytes[0] < 0:
-            raise _WalkTruncated
-    try:
-        text = raw.decode("utf-8").lstrip("\ufeff")
-        doc = bounded_yaml_load(text)
-    except (UnicodeError, ValueError, RecursionError, yaml.YAMLError):
-        return False
-    return isinstance(doc, Mapping) and isinstance(doc.get("services"), Mapping)
-
-
-def _ancestor_dirs_within(root: Path, targets: Iterable[Path]) -> frozenset[Path]:
-    """Return all target directories and their ancestors strictly inside ``root``."""
-    kept: set[Path] = set()
-    for target in targets:
-        cur = target
-        while cur != root and cur.is_relative_to(root):
-            kept.add(cur)
-            cur = cur.parent
-    return frozenset(kept)
-
-
-def _in_unkept_hidden_dir(
-    candidate: Path, root: Path, keep_dirs: frozenset[Path]
-) -> bool:
-    cur = candidate.parent
-    while cur != root and cur.is_relative_to(root):
-        if cur.name.startswith(".") and cur not in keep_dirs:
-            return True
-        cur = cur.parent
-    return False
 
 
 def _workspace_member_spec(
@@ -3035,40 +2923,33 @@ def _has_other_runnable_target(
         return True
     checked_resolved = frozenset(path.resolve() for path in checked_pkg_dirs)
     keep_dirs = _ancestor_dirs_within(resolved_root, checked_resolved)
+    if has_compose_file(
+        source_root,
+        keep_dirs=keep_dirs,
+        yaml_skip_dirs=_JS_MANIFEST_WALK_SKIP_DIRS,
+        max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
+        max_yaml_bytes=_JS_MANIFEST_YAML_MAX_TOTAL_BYTES,
+        max_file_bytes=COMPOSE_MAX_BYTES,
+    ):
+        return True
     try:
-        if _contained_compose_files(
-            source_root,
-            limit=1,
-            keep_dirs=keep_dirs,
-            max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
-        ):
-            return True
-        yaml_budget = [_JS_MANIFEST_YAML_MAX_TOTAL_BYTES]
         for candidate, _ in _iter_contained_files(
             source_root,
             match=lambda path: (
-                path.name == "package.json"
-                or _is_other_runnable_manifest(path)
-                or _is_yaml_file(path)
+                path.name == "package.json" or _is_other_runnable_manifest(path)
             ),
             skip_dirs=_JS_MANIFEST_WALK_SKIP_DIRS,
             keep_dirs=keep_dirs,
-            skip_hidden=False,
+            skip_hidden=True,
             allow_file_symlinks=True,
             max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
         ):
-            if _is_yaml_file(candidate):
-                if _is_compose_yaml_file(candidate, yaml_budget):
-                    return True
-                continue
-            if _in_unkept_hidden_dir(candidate, resolved_root, keep_dirs):
-                continue
             if candidate.name == "package.json":
                 if candidate.parent.resolve() not in checked_resolved:
                     return True
             else:
                 return True
-    except _WalkTruncated:
+    except WalkTruncated:
         return True
     return False
 
@@ -3794,7 +3675,7 @@ def _is_valid_node_bin(token: str) -> bool:
 
 def _node_local_bin_argv(command: Sequence[str]) -> list[str]:
     """Pin local package binaries to ./node_modules/.bin/<bin> so nothing resolves from system PATH."""
-    return [f"{_NODE_BIN_PREFIX}{command[0]}", *command[1:]]
+    return [f"{NODE_BIN_PREFIX}{command[0]}", *command[1:]]
 
 
 def _node_script_run_argv(
@@ -3825,8 +3706,8 @@ def _is_admitted_node_run_command(
     """Whether ``command`` is a rewritten script launcher, a workspace bin resolver, or a pinned ./node_modules/.bin binary."""
     if not command:
         return False
-    if command[0].startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(
-        command[0].removeprefix(_NODE_BIN_PREFIX)
+    if command[0].startswith(NODE_BIN_PREFIX) and _is_valid_node_bin(
+        command[0].removeprefix(NODE_BIN_PREFIX)
     ):
         return True
     ws_len = len(_NODE_WORKSPACE_BIN)
@@ -3864,19 +3745,6 @@ _NODE_DEPENDENCY_SECTIONS = (
     "optionalDependencies",
     "peerDependencies",
 )
-
-
-def node_declared_packages(*manifests: Mapping[str, Any]) -> set[str]:
-    """Return all package names declared in dependency sections across the given manifests."""
-    declared: set[str] = set()
-    for manifest in manifests:
-        for section in _NODE_DEPENDENCY_SECTIONS:
-            mapping = manifest.get(section)
-            if isinstance(mapping, dict):
-                declared.update(
-                    name for name in mapping if isinstance(name, str) and name
-                )
-    return declared
 
 
 def node_preload_packages(command: Sequence[str]) -> list[str]:
@@ -4047,8 +3915,8 @@ def _node_run_command(
             )
         return _node_local_bin_argv(rest)
 
-    if head.startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(
-        head.removeprefix(_NODE_BIN_PREFIX)
+    if head.startswith(NODE_BIN_PREFIX) and _is_valid_node_bin(
+        head.removeprefix(NODE_BIN_PREFIX)
     ):
         return list(command)
 
@@ -4752,10 +4620,10 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     elif (
         member != ws_root
         and run_command
-        and run_command[0].startswith(_NODE_BIN_PREFIX)
+        and run_command[0].startswith(NODE_BIN_PREFIX)
     ):
         member_depth = len(member.relative_to(ws_root).parts)
-        bin_name = run_command[0].removeprefix(_NODE_BIN_PREFIX)
+        bin_name = run_command[0].removeprefix(NODE_BIN_PREFIX)
         run_command = [
             *_NODE_WORKSPACE_BIN,
             "/".join([".."] * member_depth),
@@ -5123,13 +4991,48 @@ def _docker_python(root: Path, *, source_root: Path | None = None) -> str:
         specifier = SpecifierSet(requires)
     except InvalidSpecifier:
         specifier = SpecifierSet("")
-    _, supported = _uv_environment_filter(doc)
+    environments, supported = _uv_environment_filter(doc)
 
     def admitted(version: str) -> bool:
         return _minor_in_specifier(version, specifier) and supported(version)
 
     if not (candidate in _NATIVE_PYTHONS and admitted(candidate)):
-        candidate = next((v for v in _NATIVE_PYTHONS if admitted(v)), candidate)
+        admitted_native = next((v for v in _NATIVE_PYTHONS if admitted(v)), None)
+        if admitted_native is None and is_hosted_sandbox_execution():
+            if not any(
+                specifier_admits_minor(v, specifier) and supported(v)
+                for v in _NATIVE_PYTHONS
+            ):
+                reason: FailureReason | None = None
+                if (
+                    repo_admits_shipped_python(
+                        source_root if source_root is not None else root, root
+                    )
+                    is False
+                ):
+                    evidence: tuple[DiagnosticLocation, ...] = ()
+                    pyproject_path = root / "pyproject.toml"
+                    if pyproject_path.is_file() and (requires or environments):
+                        token = "requires-python" if requires else "environments"
+                        line = find_pyproject_line(pyproject_path, token) or 1
+                        evidence = (
+                            DiagnosticLocation(
+                                source_path="pyproject.toml", line=line
+                            ),
+                        )
+                    reason = FailureReason(
+                        code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                        owner=RepairOwner.SOURCE,
+                        evidence=evidence,
+                        evaluated_python_refusal=True,
+                    )
+                raise GeneratedRuntimeError(
+                    f"generated_runtime_python_version_unsupported: {requires or candidate}"
+                    f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments})",
+                    reason=reason,
+                )
+        if admitted_native is not None:
+            candidate = admitted_native
     return f"python{candidate}"
 
 
@@ -5326,6 +5229,75 @@ def _resolve_dockerfile_workdir(
     return candidate
 
 
+_DOCKERFILE_BARE_SHELLS_AND_INTERPRETERS = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "ash",
+        "zsh",
+        "ksh",
+        "csh",
+        "tcsh",
+        "fish",
+        "node",
+        "nodejs",
+        "bun",
+        "deno",
+        "python",
+        "python3",
+        "pypy",
+        "pypy3",
+        "ruby",
+        "perl",
+        "php",
+    }
+)
+_DOCKERFILE_PYTHON_BIN_RE = re.compile(r"^python\d*(?:\.\d+)*$")
+_DOCKERFILE_SH_WRAPPERS = frozenset({"sh", "bash", "dash", "ash", "zsh"})
+
+
+def _is_bare_shell_or_interpreter_name(token: str) -> bool:
+    name = PurePosixPath(token).name.casefold()
+    return name in _DOCKERFILE_BARE_SHELLS_AND_INTERPRETERS or bool(
+        _DOCKERFILE_PYTHON_BIN_RE.fullmatch(name)
+    )
+
+
+def _is_bare_shell_or_interpreter_command(argv: Sequence[str]) -> bool:
+    """Whether ``argv`` launches only an interactive shell or interpreter with no arguments."""
+    if not argv:
+        return False
+    if len(argv) == 1:
+        return _is_bare_shell_or_interpreter_name(argv[0])
+    if (
+        len(argv) == 3
+        and PurePosixPath(argv[0]).name.casefold() in _DOCKERFILE_SH_WRAPPERS
+        and argv[1] == "-c"
+    ):
+        try:
+            inner = shlex.split(argv[2])
+        except ValueError:
+            inner = argv[2].split()
+        return len(inner) == 1 and _is_bare_shell_or_interpreter_name(inner[0])
+    return False
+
+
+def _parse_dockerfile_from(rest: str) -> tuple[str, str | None]:
+    """Return ``(base_name, stage_alias)`` (both casefolded) from a Dockerfile ``FROM`` clause."""
+    tokens = rest.split()
+    idx = 0
+    while idx < len(tokens) and tokens[idx].startswith("--"):
+        idx += 1
+    if idx >= len(tokens):
+        return "", None
+    base = tokens[idx].casefold()
+    stage: str | None = None
+    if idx + 2 < len(tokens) and tokens[idx + 1].upper() == "AS":
+        stage = tokens[idx + 2].casefold()
+    return base, stage
+
+
 def _parse_dockerfile_spec(
     root: Path,
     project: Path | None = None,
@@ -5349,8 +5321,21 @@ def _parse_dockerfile_spec(
         return _DockerfileSpec(command=None, env={})
 
     root_resolved = root.resolve()
+    stages: dict[
+        str,
+        tuple[
+            tuple[bool, list[str], str] | None,
+            tuple[bool, list[str], str] | None,
+            dict[str, str],
+            Path,
+            bool,
+            bool,
+        ],
+    ] = {}
+    current_stage: str | None = None
     entrypoint: tuple[bool, list[str], str] | None = None
     cmd: tuple[bool, list[str], str] | None = None
+    command_inherited = False
     env: dict[str, str] = {}
     workdir_path: Path = root_resolved
     workdir_set = False
@@ -5363,18 +5348,44 @@ def _parse_dockerfile_spec(
             continue
         instr, rest = parts[0].upper(), parts[1].strip()
         if instr == "FROM":
-            entrypoint = None
-            cmd = None
-            env = {}
-            workdir_path = root_resolved
-            workdir_set = False
-            workdir_valid = True
+            if current_stage is not None:
+                stages[current_stage] = (
+                    entrypoint,
+                    cmd,
+                    dict(env),
+                    workdir_path,
+                    workdir_set,
+                    workdir_valid,
+                )
+            base_stage, current_stage = _parse_dockerfile_from(rest)
+            inherited = stages.get(base_stage)
+            if inherited is not None:
+                (
+                    entrypoint,
+                    cmd,
+                    inherited_env,
+                    workdir_path,
+                    workdir_set,
+                    workdir_valid,
+                ) = inherited
+                env = dict(inherited_env)
+                command_inherited = True
+            else:
+                entrypoint = None
+                cmd = None
+                command_inherited = False
+                env = {}
+                workdir_path = root_resolved
+                workdir_set = False
+                workdir_valid = True
             unapplied_runs = []
         elif instr == "ENTRYPOINT":
             entrypoint = _parse_dockerfile_command_arg(rest, dockerfile)
             cmd = None
+            command_inherited = False
         elif instr == "CMD":
             cmd = _parse_dockerfile_command_arg(rest, dockerfile)
+            command_inherited = False
         elif instr == "ENV":
             _parse_dockerfile_env(rest, env)
         elif instr == "WORKDIR":
@@ -5412,6 +5423,13 @@ def _parse_dockerfile_spec(
         cmd_exec, cmd_argv, _ = cmd
         argv = list(cmd_argv)
         is_shell_wrapper = not cmd_exec
+
+    if (
+        command_inherited
+        and argv is not None
+        and _is_bare_shell_or_interpreter_command(argv)
+    ):
+        argv = None
 
     if argv is not None and not is_shell_wrapper:
         argv = _starting_entry(argv, root, entry)
@@ -5459,9 +5477,6 @@ def dockerfile_run(
     ).command
 
 
-_dockerfile_run = dockerfile_run
-
-
 def _undeclared_node_dockerfile_run(
     root: Path, workdir: str, entry: Path | None = None
 ) -> list[str] | None:
@@ -5474,7 +5489,7 @@ def _undeclared_node_dockerfile_run(
     if folder == root or not folder.is_relative_to(root) or not folder.is_dir():
         return None
     try:
-        command = _dockerfile_run(folder, entry=entry, source_root=root)
+        command = dockerfile_run(folder, entry=entry, source_root=root)
     except BundleAuthorError:
         # Not proven Node: the plan goes on with no command, as before the Node lane.
         return None
@@ -5695,36 +5710,36 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
     return False
 
 
-def _iter_callable_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
+def iter_callable_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
     """Yield module-scope statements descending into runtime control-flow blocks, never defs/classes."""
     try_star = getattr(ast, "TryStar", ())
     for stmt in stmts:
         yield stmt
         if isinstance(stmt, ast.If):
             if not _is_type_checking_guard(stmt.test):
-                yield from _iter_callable_scope_stmts(stmt.body)
-            yield from _iter_callable_scope_stmts(stmt.orelse)
+                yield from iter_callable_scope_stmts(stmt.body)
+            yield from iter_callable_scope_stmts(stmt.orelse)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            yield from _iter_callable_scope_stmts(stmt.body)
+            yield from iter_callable_scope_stmts(stmt.body)
         elif isinstance(stmt, ast.Try) or (try_star and isinstance(stmt, try_star)):
-            yield from _iter_callable_scope_stmts(stmt.body)
+            yield from iter_callable_scope_stmts(stmt.body)
             for handler in stmt.handlers:
-                yield from _iter_callable_scope_stmts(handler.body)
-            yield from _iter_callable_scope_stmts(stmt.orelse)
-            yield from _iter_callable_scope_stmts(stmt.finalbody)
+                yield from iter_callable_scope_stmts(handler.body)
+            yield from iter_callable_scope_stmts(stmt.orelse)
+            yield from iter_callable_scope_stmts(stmt.finalbody)
 
 
-def _target_names(target: ast.expr) -> Iterator[str]:
+def assigned_names(target: ast.expr) -> Iterator[str]:
     if isinstance(target, ast.Name):
         yield target.id
     elif isinstance(target, (ast.Tuple, ast.List)):
         for elt in target.elts:
-            yield from _target_names(elt)
+            yield from assigned_names(elt)
     elif isinstance(target, ast.Starred):
-        yield from _target_names(target.value)
+        yield from assigned_names(target.value)
 
 
-def _callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
+def callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
     resolved_root = root.resolve()
     resolved_folder = run_folder.resolve()
     if not resolved_folder.is_relative_to(resolved_root) or not resolved_folder.is_dir():
@@ -5766,6 +5781,335 @@ def _callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
     return roots
 
 
+def _dotted_ast_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        parent = _dotted_ast_name(expr.value)
+        if parent:
+            return f"{parent}.{expr.attr}"
+    return None
+
+
+def _hayhooks_wrapper_mros(
+    tree: ast.Module,
+) -> dict[str, list[ast.ClassDef | None]]:
+    """Return ``{hayhooks_class_name: mro}``; ``None`` in an MRO is the Hayhooks base."""
+    hayhooks_base_aliases: set[str] = set()
+    hayhooks_module_aliases: set[str] = set()
+    classes_by_name: dict[str, ast.ClassDef] = {}
+    direct_stmts = set(tree.body)
+
+    for stmt in iter_callable_scope_stmts(tree.body):
+        is_direct = stmt in direct_stmts
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                if alias.name.partition(".")[0] == "hayhooks":
+                    hayhooks_module_aliases.add(local)
+                    hayhooks_base_aliases.discard(local)
+                    if is_direct:
+                        classes_by_name.pop(local, None)
+                elif is_direct:
+                    hayhooks_base_aliases.discard(local)
+                    hayhooks_module_aliases.discard(local)
+        elif isinstance(stmt, ast.ImportFrom):
+            is_hayhooks_mod = (
+                stmt.level == 0
+                and (stmt.module or "").partition(".")[0] == "hayhooks"
+            )
+            for alias in stmt.names:
+                if alias.name == "*":
+                    if is_hayhooks_mod:
+                        hayhooks_base_aliases.add("BasePipelineWrapper")
+                        hayhooks_module_aliases.discard("BasePipelineWrapper")
+                        if is_direct:
+                            classes_by_name.pop("BasePipelineWrapper", None)
+                    continue
+                local = alias.asname or alias.name
+                if is_hayhooks_mod:
+                    if alias.name == "BasePipelineWrapper":
+                        hayhooks_base_aliases.add(local)
+                        hayhooks_module_aliases.discard(local)
+                    else:
+                        hayhooks_module_aliases.add(local)
+                        hayhooks_base_aliases.discard(local)
+                    if is_direct:
+                        classes_by_name.pop(local, None)
+                elif is_direct:
+                    hayhooks_base_aliases.discard(local)
+                    hayhooks_module_aliases.discard(local)
+        elif isinstance(stmt, ast.ClassDef):
+            if is_direct or stmt.name not in hayhooks_base_aliases:
+                classes_by_name[stmt.name] = stmt
+            if is_direct:
+                hayhooks_base_aliases.discard(stmt.name)
+                hayhooks_module_aliases.discard(stmt.name)
+        elif is_direct:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                hayhooks_base_aliases.discard(stmt.name)
+                hayhooks_module_aliases.discard(stmt.name)
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    for name in assigned_names(target):
+                        hayhooks_base_aliases.discard(name)
+                        hayhooks_module_aliases.discard(name)
+            elif isinstance(stmt, ast.AnnAssign):
+                for name in assigned_names(stmt.target):
+                    hayhooks_base_aliases.discard(name)
+                    hayhooks_module_aliases.discard(name)
+
+    def _is_hayhooks_base(dotted: str) -> bool:
+        return dotted in hayhooks_base_aliases or (
+            dotted.endswith(".BasePipelineWrapper")
+            and dotted.split(".", 1)[0] in hayhooks_module_aliases
+        )
+
+    hayhooks_base = type("BasePipelineWrapper", (), {})
+    stand_ins: dict[str, type] = {}
+    class_defs: dict[type, ast.ClassDef | None] = {hayhooks_base: None}
+
+    def _stand_in(name: str, visiting: frozenset[str]) -> type:
+        if name in stand_ins:
+            return stand_ins[name]
+        bases: list[type] = []
+        for base in classes_by_name[name].bases:
+            dotted = _dotted_ast_name(base)
+            if not dotted:
+                continue
+            if _is_hayhooks_base(dotted):
+                bases.append(hayhooks_base)
+            elif dotted in classes_by_name and dotted not in visiting:
+                bases.append(_stand_in(dotted, visiting | {dotted}))
+        try:
+            stand_in = type(name, tuple(bases), {})
+        except TypeError:
+            stand_in = type(name, (), {})
+        stand_ins[name] = stand_in
+        class_defs[stand_in] = classes_by_name[name]
+        return stand_in
+
+    return {
+        name: [class_defs[cls] for cls in mro if cls in class_defs]
+        for name in classes_by_name
+        if hayhooks_base in (mro := _stand_in(name, frozenset({name})).__mro__)
+    }
+
+
+def _find_class_method(
+    mro: Sequence[ast.ClassDef | None], method_name: str
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """Return the run-method def that overrides the Hayhooks base in a local MRO, or None."""
+    for cls in mro:
+        if cls is None:
+            return None
+        for item in reversed(cls.body):
+            if (
+                isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and item.name == method_name
+            ):
+                return item
+            if isinstance(item, ast.Assign) and any(
+                name == method_name
+                for target in item.targets
+                for name in assigned_names(target)
+            ):
+                return None
+            if isinstance(item, ast.AnnAssign) and any(
+                name == method_name for name in assigned_names(item.target)
+            ):
+                return None
+    return None
+
+
+def _has_class_attr(mro: Sequence[ast.ClassDef | None], attr_name: str) -> bool:
+    for cls in mro:
+        if cls is None:
+            if attr_name in HAYHOOKS_RUN_METHODS:
+                return False
+            continue
+        for item in cls.body:
+            if (
+                isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and item.name == attr_name
+            ):
+                return True
+            if isinstance(item, ast.Assign) and any(
+                name == attr_name
+                for target in item.targets
+                for name in assigned_names(target)
+            ):
+                return True
+            if isinstance(item, ast.AnnAssign) and any(
+                name == attr_name for name in assigned_names(item.target)
+            ):
+                return True
+    return False
+
+
+def _is_plain_self_method(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """True for an undecorated instance method whose first parameter is named ``self``."""
+    if fn.decorator_list:
+        return False
+    all_pos = list(fn.args.posonlyargs) + list(fn.args.args)
+    return bool(all_pos) and all_pos[0].arg == "self"
+
+
+def _hayhooks_method_tier(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    """The callback adapter's planner tier for an instance method, or None when unfillable."""
+    args = fn.args
+    positional = [
+        *((arg, inspect.Parameter.POSITIONAL_ONLY) for arg in args.posonlyargs),
+        *((arg, inspect.Parameter.POSITIONAL_OR_KEYWORD) for arg in args.args),
+    ]
+    if not positional and args.vararg is None:
+        return None
+    no_default = [None] * (len(positional) - len(args.defaults))
+
+    def _parameter(
+        arg: ast.arg, kind: Any, default: ast.expr | None
+    ) -> inspect.Parameter:
+        value: Any = inspect.Parameter.empty
+        if default is not None:
+            value = default.value if isinstance(default, ast.Constant) else default
+        annotation: Any = inspect.Parameter.empty
+        if arg.annotation is not None:
+            annotation = ast.unparse(arg.annotation)
+        return inspect.Parameter(arg.arg, kind, default=value, annotation=annotation)
+
+    parameters = [
+        _parameter(arg, kind, default)
+        for (arg, kind), default in zip(positional, [*no_default, *args.defaults])
+    ][1:]
+    if args.vararg is not None:
+        parameters.append(
+            _parameter(args.vararg, inspect.Parameter.VAR_POSITIONAL, None)
+        )
+    parameters.extend(
+        _parameter(arg, inspect.Parameter.KEYWORD_ONLY, default)
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults)
+    )
+    if args.kwarg is not None:
+        parameters.append(_parameter(args.kwarg, inspect.Parameter.VAR_KEYWORD, None))
+
+    def _probe() -> None:
+        return None
+
+    try:
+        signature = inspect.Signature(parameters)
+    except ValueError:
+        return None
+    _probe.__signature__ = signature  # type: ignore[attr-defined]
+    plan = plan_hayhooks_call(_probe, PROBE_PAYLOAD, fn.name, probe=True)
+    return plan[2] if plan is not None else None
+
+
+def _hayhooks_loader_rank(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """Where ``fn`` falls in the order the callback adapter tries a wrapper's run methods."""
+    tier = _hayhooks_method_tier(fn)
+    if tier is None:
+        return 2 if fn.name in HAYHOOKS_API_METHODS else 4
+    return {"message": 0, "guess": 1, "none": 3}[tier]
+
+
+def _is_fillable_hayhooks_chat_method(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    """True when an undecorated Hayhooks ``run_chat_completion*`` instance method accepts ``messages``."""
+    if fn.decorator_list or is_stub_hayhooks_method(fn):
+        return False
+    named = [*fn.args.posonlyargs, *fn.args.args][1:] + fn.args.kwonlyargs
+    return (
+        any(arg.arg == "messages" for arg in named)
+        and _hayhooks_method_tier(fn) == "message"
+    )
+
+
+def hayhooks_class_candidates_from_tree(
+    tree: ast.Module,
+) -> tuple[set[str], list[tuple[str, str]]]:
+    """Return ``(wrapper_class_names, candidates)`` for Hayhooks wrappers defined in ``tree``.
+
+    A candidate is ``(entrypoint attribute, run method it calls)``.
+    """
+    mros = _hayhooks_wrapper_mros(tree)
+    wrappers = [
+        stmt
+        for stmt in tree.body
+        if isinstance(stmt, ast.ClassDef)
+        and not stmt.name.startswith("_")
+        and stmt.name in mros
+    ]
+    subclassed = {base for stmt in wrappers for base in mros[stmt.name][1:]}
+    handled: set[str] = set()
+    candidates: list[tuple[str, str]] = []
+    for stmt in wrappers:
+        if stmt in subclassed:
+            handled.add(stmt.name)
+            continue
+        mro = mros[stmt.name]
+        run_defs = sorted(
+            (
+                (name, fn)
+                for name in HAYHOOKS_RUN_METHODS
+                if (fn := _find_class_method(mro, name)) is not None
+                and not is_stub_hayhooks_method(fn)
+                and not fn.decorator_list
+            ),
+            key=lambda item: _hayhooks_loader_rank(item[1]),
+        )
+        if not run_defs:
+            inherited = next(
+                (name for name in HAYHOOKS_RUN_METHODS if _has_class_attr(mro, name)),
+                None,
+            )
+            if inherited and any(mro[1:]):
+                handled.add(stmt.name)
+                candidates.append((stmt.name, inherited))
+            continue
+        fillable_chats = [
+            (name, fn)
+            for name, fn in run_defs
+            if name in HAYHOOKS_CHAT_METHODS and _is_fillable_hayhooks_chat_method(fn)
+        ]
+        api_runs = [(name, fn) for name, fn in run_defs if name in HAYHOOKS_API_METHODS]
+        target_name, target_fn = (fillable_chats or run_defs)[0]
+        target_is_chat = bool(fillable_chats)
+        rivals = HAYHOOKS_RUN_METHODS
+        if _hayhooks_loader_rank(target_fn) == 0:
+            rivals = rivals[: rivals.index(target_name)]
+        class_unsafe = False
+        for rival in rivals:
+            if rival == target_name or not _has_class_attr(mro, rival):
+                continue
+            if target_is_chat and rival in HAYHOOKS_CHAT_METHODS:
+                class_unsafe = True
+                break
+            rival_fn = _find_class_method(mro, rival)
+            if (
+                rival_fn is None
+                or is_stub_hayhooks_method(rival_fn)
+                or bool(rival_fn.decorator_list)
+            ):
+                class_unsafe = True
+                break
+        if not _has_class_attr(mro, "__call__") and not class_unsafe:
+            handled.add(stmt.name)
+            candidates.append((stmt.name, target_name))
+            continue
+        class_candidates: list[tuple[str, str]] = []
+        for name, fn in fillable_chats:
+            if _is_plain_self_method(fn):
+                class_candidates.append((f"{stmt.name}.{name}", name))
+        for name, fn in api_runs:
+            if _is_plain_self_method(fn):
+                class_candidates.append((f"{stmt.name}.{name}", name))
+        if class_candidates:
+            handled.add(stmt.name)
+            candidates.extend(class_candidates)
+    return handled, candidates
+
+
 def verify_callable_entrypoint(
     run_folder: Path,
     entrypoint: str,
@@ -5793,7 +6137,7 @@ def verify_callable_entrypoint(
             f"callable-entrypoint-invalid: interface.entrypoint {raw!r} must use valid Python identifiers ('module:callable').",
         )
     resolved_root = root.resolve()
-    import_roots = _callable_import_roots(run_folder, resolved_root)
+    import_roots = callable_import_roots(run_folder, resolved_root)
     resolved_path: Path | None = None
     for base in import_roots:
         for candidate in (
@@ -5846,7 +6190,7 @@ def verify_callable_entrypoint(
     target_name = attr_parts[0]
     found_non_class = False
     found_classes: list[ast.ClassDef] = []
-    for stmt in _iter_callable_scope_stmts(tree.body):
+    for stmt in iter_callable_scope_stmts(tree.body):
         if isinstance(stmt, ast.ImportFrom) and any(
             alias.name == "*" for alias in stmt.names
         ):
@@ -5867,11 +6211,11 @@ def verify_callable_entrypoint(
             if any(
                 name == target_name
                 for target in stmt.targets
-                for name in _target_names(target)
+                for name in assigned_names(target)
             ):
                 found_non_class = True
         elif isinstance(stmt, ast.AnnAssign):
-            if any(name == target_name for name in _target_names(stmt.target)):
+            if any(name == target_name for name in assigned_names(stmt.target)):
                 found_non_class = True
         elif isinstance(stmt, ast.Import):
             if any(
@@ -5910,11 +6254,11 @@ def verify_callable_entrypoint(
             if isinstance(item, ast.Assign) and any(
                 name == member_name
                 for target in item.targets
-                for name in _target_names(target)
+                for name in assigned_names(target)
             ):
                 return resolved_path, None
             if isinstance(item, ast.AnnAssign) and any(
-                name == member_name for name in _target_names(item.target)
+                name == member_name for name in assigned_names(item.target)
             ):
                 return resolved_path, None
     return (
@@ -7202,6 +7546,7 @@ def run_bound_script_as_module(
 
 
 DOOR_UNREACHED_SCRIPT = "the agent is started as a script, so the world's door cannot reach the tools it defines"
+DOOR_UNREACHED_FACTORY = "it is created inside a function, so the world's door cannot reach it"
 DOOR_SCRIPT_LAUNCHER = "in_process_door_bootstrap"
 
 
@@ -7217,7 +7562,7 @@ def _launcher_wrapped_script_index(parts: Sequence[str]) -> int | None:
     return None
 
 
-_SAFE_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 
 
 def _python_flag_cursor(tokens: Sequence[str], start: int = 1) -> int | None:
@@ -7259,7 +7604,7 @@ def _python_bound_script_index(
     cursor = 0
     if Path(parts[0]).name == "env":
         cursor = 1
-        while cursor < len(parts) and _SAFE_ENV_ASSIGN_RE.fullmatch(parts[cursor]):
+        while cursor < len(parts) and ENV_ASSIGN_RE.fullmatch(parts[cursor]):
             if parts[cursor].split("=", 1)[0] == "PYTHONPATH":
                 return None
             cursor += 1
@@ -8040,11 +8385,61 @@ def _start_refusal(
     return f"compose can't tell how {program} starts the agent"
 
 
+def _entry_key(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+    return (str(entry.get("tool") or ""), str(entry.get("module") or ""), str(entry.get("callable") or ""))
+
+
+def _carried_factory_unreached(
+    sealed: Mapping[str, Any],
+    tool_entrypoints: list[dict[str, Any]] | None,
+) -> set[str]:
+    """Sealed factory-created tools that still name the same module and callable on reseal."""
+    prior = {
+        _entry_key(entry)
+        for entry in sealed.get("tool_entrypoints") or []
+        if isinstance(entry, Mapping) and entry.get("door_unreached") == DOOR_UNREACHED_FACTORY
+    }
+    return {
+        str(entry["tool"])
+        for entry in tool_entrypoints or []
+        if isinstance(entry, Mapping) and _entry_key(entry) in prior
+    }
+
+
+def factory_unreached_tools(contract_body: Mapping[str, Any], source: Path | None) -> list[str]:
+    """The tools the source proves are only ever made inside a function, so no import of their module gives the door
+    the object the agent calls. A tool is named only when its module provably never binds the callable's name when it
+    runs: where it may, the door may find that binding by attribute and hold it, whatever a same-named nested ``def``
+    suggests, and the tool is left unmarked as before. The mark is a build-time estimate that errs towards no mark.
+    Empty with no source."""
+    if source is None or not source.is_dir():
+        return []
+    contract = AgentContract.model_validate(contract_body)
+    factory = {
+        name for name, verdict in tool_bindings(contract, source).items() if verdict.code is Binding.FACTORY_CREATED
+    }
+    if not factory:
+        return []
+    bases = contract_search_bases(contract, source)
+    written = module_attribute_writes(source)
+    may_be_held = {
+        entry.tool
+        for entry in contract.tool_entrypoints
+        if entry.tool in factory
+        and not python_module_never_binds(
+            source, bases, entry.module, entry.callable.strip().partition(".")[0], written
+        )
+    }
+    return sorted(factory - may_be_held)
+
+
 def door_unreached_tools(
     processes: Sequence[Any],
     control_service: str,
     tool_entrypoints: list[dict[str, Any]] | None,
     language: str,
+    *,
+    factory: Iterable[str] = (),
 ) -> dict[str, str]:
     """The in-process tools the world's door is bound to but cannot reach, by tool name, with why. Empty when the
     bundle has no door."""
@@ -8053,17 +8448,22 @@ def door_unreached_tools(
     ):
         return {}
     bound = in_process_door_bindings(tool_entrypoints, language)
-    shared = dict.fromkeys(
-        sorted(tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))), DOOR_UNREACHED_SHARED
-    )
+    bound_names = {item["name"] for item in bound}
+    unreached = {
+        **dict.fromkeys(sorted(set(factory) & bound_names), DOOR_UNREACHED_FACTORY),
+        **dict.fromkeys(
+            sorted(tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))),
+            DOOR_UNREACHED_SHARED,
+        ),
+    }
     for process in processes:
         if isinstance(process, SourceProcess) and process.name == control_service:
             scripts = _modules_started_as_scripts(process.run_command, bound)
             return {
-                **shared,
+                **unreached,
                 **{item["name"]: DOOR_UNREACHED_SCRIPT for item in bound if item["module"] in scripts},
             }
-    return shared
+    return unreached
 
 
 def with_door_unreached(
@@ -8784,15 +9184,9 @@ def _agent_scope(
         raise BundleAuthorError(str(exc)) from exc
 
 
-_WORLD_DATABASE, _KIT_SWITCHES = (
-    "{{WORLD_DATABASE_URL}}",
-    {"OPENAI_AGENTS_DISABLE_TRACING", "READ_ACTIONS"},
-)
+_WORLD_DATABASE, _KIT_SWITCHES = ("{{WORLD_DATABASE_URL}}", KIT_SWITCHES)
 _WORLD_DATABASE_PART_TOKENS: tuple[str, str, str, str, str] = tuple(
     f"{{{{{part}}}}}" for part in WORLD_DATABASE_PARTS
-)
-_SPLIT_DATABASE_NAMES: frozenset[str] = frozenset(
-    name for family in SPLIT_DATABASE_SETTINGS for name in family
 )
 
 
@@ -8805,17 +9199,15 @@ def _reading_is_postgres(data_store: Any) -> bool:
 def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
     """The variable the reading names for the agent's own Postgres, "" where there is none or it is not ours to set."""
     store = data_store if isinstance(data_store, dict) else {}
-    name = store.get("configured_by")
+    # The structured configuration names the variable exactly; configured_by counts only as a bare name.
+    name = configured_variable(store) or store.get("configured_by")
     if not _reading_is_postgres(store):
         return ""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         return ""
-    if name in _SPLIT_DATABASE_NAMES:
+    if name in SPLIT_DATABASE_NAMES:
         return ""
-    if (
-        controller_name_reserved(name)
-        or name in CONTROLLER_CONNECTION_NAMES | kept | _KIT_SWITCHES
-    ):
+    if database_variable_kept(name, kept):
         logger.warning(
             "plan: %s is not set to the environment's database: the name is kept for another use",
             name,
@@ -8854,9 +9246,9 @@ def _split_database_families(
 def _named_split_families(
     data_store: Any, families: tuple[tuple[str, str, str, str, str], ...]
 ) -> tuple[tuple[str, str, str, str, str], ...]:
-    """Split families explicitly named by the reading's configured_by or password_from."""
+    """Split families explicitly named by the reading's configuration, configured_by or password_from."""
     store = data_store if isinstance(data_store, dict) else {}
-    tokens: set[str] = set()
+    tokens: set[str] = {configured_variable(store)}
     for field in ("configured_by", "password_from"):
         raw = store.get(field)
         if isinstance(raw, str):
@@ -9314,36 +9706,34 @@ def resolve_environment_plan(
             )
         except ValueError as exc:
             raise BundleAuthorError(str(exc)) from exc
-    kept_database_names = (
-        {local_auth.server_environment, local_auth.template_variable}
-        if local_auth
-        else set()
-    )
+    kept_database_names = set(local_auth.kept_names) if local_auth else set()
     database = _reading_database_variable(data_store, kept_database_names)
-    if not compose and runtime_model.dockerfile:
-        raise BundleAuthorError(
-            "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
-        )
-    if runtime_model.language.lower() not in {
-        "",
-        "python",
-        "py",
-        "bun",
-        *_NODE_LANGUAGES,
-    }:
-        lang = normalize_unsupported_language(runtime_model.language)
-        raise BundleAuthorError(
-            "runtime_language_unsupported: process lane supports Python, pinned Bun or pinned Node source",
-            reason=FailureReason(
-                code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
-                owner=RepairOwner.UNSUPPORTED,
-                candidates=(lang,) if lang else (),
-            ),
-        )
     provider_connect_only = (
         job.source.kind is SourceKind.PROVIDER
         and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
     )
+    is_remote_cua = remote_cua_surface(job) is not None
+    if not (provider_connect_only or is_remote_cua):
+        if not compose and runtime_model.dockerfile:
+            raise BundleAuthorError(
+                "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
+            )
+        if runtime_model.language.lower() not in {
+            "",
+            "python",
+            "py",
+            "bun",
+            *_NODE_LANGUAGES,
+        }:
+            lang = normalize_unsupported_language(runtime_model.language)
+            raise BundleAuthorError(
+                "runtime_language_unsupported: process lane supports Python, pinned Bun or pinned Node source",
+                reason=FailureReason(
+                    code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
+                    owner=RepairOwner.UNSUPPORTED,
+                    candidates=(lang,) if lang else (),
+                ),
+            )
     if compose is None and runtime_dependencies and not provider_connect_only:
         for dependency in runtime_dependencies:
             reached = dependency.get("reached") or {}
@@ -9386,7 +9776,7 @@ def resolve_environment_plan(
         language = runtime_model.language.lower()
         if subfolder:
             runtime_command = (
-                _dockerfile_run(
+                dockerfile_run(
                     run_folder,
                     project=_runtime_component(root, runtime_workdir),
                     entry=named_entry,
@@ -9397,7 +9787,7 @@ def resolve_environment_plan(
         elif language in _NODE_LANGUAGES:
             # A declared Node process launches in runtime.workdir, so that Dockerfile is the one.
             runtime_command = (
-                _dockerfile_run(
+                dockerfile_run(
                     _runtime_component(root, runtime_workdir, python_project=False),
                     entry=named_entry,
                     source_root=root,
@@ -9407,7 +9797,7 @@ def resolve_environment_plan(
         else:
             # The root Dockerfile first, as before the Node lane; a workdir `node` CMD only fills its gap.
             runtime_command = (
-                _dockerfile_run(run_folder, entry=named_entry, source_root=root)
+                dockerfile_run(run_folder, entry=named_entry, source_root=root)
                 or (
                     not language
                     and _undeclared_node_dockerfile_run(
@@ -9432,10 +9822,7 @@ def resolve_environment_plan(
     # customer process to discover or launch; the local runtime only owns the isolated world.
     # Keep repository-backed connect-only jobs on the normal path so uploaded tool/backend
     # implementations are still compiled and exercised.
-    if (
-        job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
-        and job.source.kind is SourceKind.PROVIDER
-    ):
+    if provider_connect_only:
         return EnvironmentPlanV2(
             packaging="provider_connect_only",
             control_service=None,
@@ -9444,7 +9831,7 @@ def resolve_environment_plan(
             readiness=tuple(readiness),
         )
 
-    if remote_cua_surface(job) is not None:
+    if is_remote_cua:
         # The harness drives the surface itself; there is no customer process to discover or launch.
         return EnvironmentPlanV2(
             packaging=REMOTE_CUA_PACKAGING,
@@ -11900,7 +12287,7 @@ def _author_bundle_v2_impl(
             raw_lang = str(runtime.get("language") or "").strip().lower()
             raw_cmd = [str(item) for item in (runtime.get("command") or [])]
             if _is_node(raw_lang, raw_cmd):
-                raise BundleAuthorError("runtime_node_http_interface_required")
+                raise BundleAuthorError(NODE_CALLABLE_REFUSAL)
         if (
             contract_modality == "chat"
             and contract_interface_kind == "callable"
@@ -12003,6 +12390,9 @@ def _author_bundle_v2_impl(
         authoring=authoring_root,
     )
     if contract_body:
+        # Only a plan with the door has anything to mark: the source is not read for a build without one.
+        has_door = any(process.name == WORLD_DOOR_PROCESS for process in plan.processes)
+        factory_tools = factory_unreached_tools(contract_body, source_root) if has_door else []
         contract_body = with_door_unreached(
             contract_body,
             door_unreached_tools(
@@ -12013,6 +12403,7 @@ def _author_bundle_v2_impl(
                     (runtime if isinstance(runtime, dict) else {}).get("language")
                     or "python"
                 ),
+                factory=factory_tools,
             ),
         )
     provided_environment = {
@@ -12867,7 +13258,11 @@ def _carry_contract(
     body = with_door_unreached(
         body,
         door_unreached_tools(
-            door_bound, control_service, body.get("tool_entrypoints"), language
+            door_bound,
+            control_service,
+            body.get("tool_entrypoints"),
+            language,
+            factory=_carried_factory_unreached(sealed, body.get("tool_entrypoints")),
         ),
     )
     sealed_path.write_text(

@@ -198,6 +198,46 @@ def test_stdin_text_mode_pipes_raw_utterance(tmp_path: Path, monkeypatch) -> Non
         payload2 = json.loads(body2["content"])
         assert payload2["stdin"] == "already terminated\n"
         assert payload2["env_msg"] == "already terminated\n"
+
+        status3, body3 = _post_invoke(server, "")
+        assert status3 == 200
+        payload3 = json.loads(body3["content"])
+        assert payload3["stdin"] == ""
+        assert payload3["env_msg"] == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_stdin_text_mode_empty_utterance_sends_eof_to_line_loop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cli_script = tmp_path / "line_loop.py"
+    cli_script.write_text(
+        "import json\n"
+        "lines = []\n"
+        "while True:\n"
+        "    try:\n"
+        "        lines.append(input())\n"
+        "    except EOFError:\n"
+        "        break\n"
+        "print(json.dumps({'lines': lines}))\n",
+        encoding="utf-8",
+    )
+    server, thread = _start_adapter(
+        monkeypatch,
+        command=[sys.executable, str(cli_script)],
+        input_spec={"mode": "stdin_text"},
+    )
+    try:
+        status_empty, body_empty = _post_invoke(server, "")
+        assert status_empty == 200
+        assert json.loads(body_empty["content"]) == {"lines": []}
+
+        status_text, body_text = _post_invoke(server, "check order 42")
+        assert status_text == 200
+        assert json.loads(body_text["content"]) == {"lines": ["check order 42"]}
     finally:
         server.shutdown()
         server.server_close()

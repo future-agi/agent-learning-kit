@@ -30,9 +30,12 @@ from .backends import SessionSpec, tool, tool_server
 from .backends.base import ToolSpec
 from .backends.files import file_tools, secret_text
 from .bundle_author_v2 import (
+    ENV_ASSIGN_RE,
+    HAYHOOKS_CHAT_METHODS,
+    NODE_BIN_PREFIX,
     BundleAuthorError,
     dockerfile_run,
-    node_declared_packages,
+    hayhooks_class_candidates_from_tree,
     node_preload_packages,
 )
 from .contract import (
@@ -47,13 +50,14 @@ from .contract import (
     write_contract,
 )
 from .diagnostics import (
+    FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
     HarnessDiagnostic,
     UnsupportedTargetRefusal,
     normalize_portable_evidence,
 )
-from .instrumentation_evidence import package_manifest
+from .instrumentation_evidence import package_dependencies, package_manifest
 from .runtime_selection import COMPOSE_FILE_NAMES
 from .session import DONE, RESULT, TOOL, Event, Stage
 from .source_folder import SubfolderNotFound, bind_runtime, contract_folder, recorded_root
@@ -87,16 +91,17 @@ _PACKAGE_RUNNER_SUBCOMMANDS = {
 }
 _PACKAGE_RUNNERS = {"npx"}
 _TS_RUNNER_PACKAGES = {"tsx": "tsx", "ts-node": "ts-node", "ts-node-esm": "ts-node"}
+# yarn exec runs only local workspace/node_modules binaries (not forbidden as
+# registry execution), but still wraps a Node runner command that must be checked.
 _NODE_RUNNER_WRAPPER_SUBCOMMANDS = {
-    "bun": {"x"},
-    "npm": {"exec"},
-    "pnpm": {"dlx", "exec"},
-    "yarn": {"dlx", "exec"},
+    **_PACKAGE_RUNNER_SUBCOMMANDS,
+    "yarn": _PACKAGE_RUNNER_SUBCOMMANDS["yarn"] | {"exec"},
 }
-_NODE_COMMAND_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_NODE_ENTRYPOINT_WRAPPERS = frozenset({"tini", "dumb-init", "docker-entrypoint.sh"})
+_TINI_VALUE_OPTIONS = frozenset({"-e", "-p"})
+_NODE_ENTRYPOINT_WRAPPERS = frozenset({"tini", "tini-static", "dumb-init"})
 _NODE_ENTRYPOINT_WRAPPER_VALUE_OPTIONS = {
-    "tini": frozenset({"-e", "-p"}),
+    "tini": _TINI_VALUE_OPTIONS,
+    "tini-static": _TINI_VALUE_OPTIONS,
     "dumb-init": frozenset({"-r", "--rewrite"}),
 }
 _SAFE_RUNNER_FLAGS = frozenset({"--no-sync", "--frozen", "--offline", "--quiet", "-q"})
@@ -175,7 +180,7 @@ _MODULE_INIT_CALL_NAMES = frozenset(
         "setLevel",
     }
 )
-_STDLIB_CONFIG_MODULES = frozenset(
+STDLIB_CONFIG_MODULES = frozenset(
     {
         "os",
         "sys",
@@ -199,7 +204,7 @@ _STDLIB_CONFIG_MODULES = frozenset(
     }
 )
 _CLI_RUNNER_CALL_NAMES = frozenset({"main", "cli", "app", "run", "start", "serve"})
-_BUILTIN_NAMES = frozenset(dir(builtins))
+BUILTIN_NAMES = frozenset(dir(builtins))
 _CHAT_CALLABLE_RANK = {
     name: idx
     for idx, name in enumerate(
@@ -215,7 +220,7 @@ _CHAT_CALLABLE_RANK = {
         )
     )
 }
-_REPL_SKIPPED_DIRS = frozenset(
+REPL_SKIPPED_DIRS = frozenset(
     {
         "venv",
         "__pycache__",
@@ -253,7 +258,7 @@ def _nested_dict(mapping: object, *keys: str) -> dict[str, object]:
     return current if isinstance(current, dict) else {}
 
 
-def _chat_ingress_scope(root: Path, runtime: Runtime | None) -> tuple[Path, Path]:
+def chat_ingress_scope(root: Path, runtime: Runtime | None) -> tuple[Path, Path]:
     agent_root = (
         recorded_root(root, runtime.model_dump()).resolve()
         if runtime is not None
@@ -1225,7 +1230,7 @@ def _scan_provider_sources(
     root: Path, runtime: Runtime, launcher_token: str
 ) -> tuple[list[tuple[Path, str]], list[_ProviderSelector], str | None] | None:
     """Walk the process's source scope for provider selectors and launcher evidence (fail closed at cap)."""
-    agent_root, _callable_folder = _chat_ingress_scope(root, runtime)
+    agent_root, _callable_folder = chat_ingress_scope(root, runtime)
     safe_workdir = _safe_workdir(root, runtime)
     if safe_workdir is None:
         return None
@@ -1243,7 +1248,7 @@ def _scan_provider_sources(
     for dirpath, dirnames, filenames in os.walk(scan_root):
         pruned: list[str] = []
         for d in sorted(dirnames):
-            if d in _REPL_SKIPPED_DIRS or d.startswith("."):
+            if d in REPL_SKIPPED_DIRS or d.startswith("."):
                 continue
             if (Path(dirpath) / d).is_symlink():
                 continue
@@ -1816,7 +1821,7 @@ def _split_database_candidate(
         dirnames[:] = sorted(
             d
             for d in dirnames
-            if d not in _REPL_SKIPPED_DIRS
+            if d not in REPL_SKIPPED_DIRS
             and not d.startswith(".")
             and not (Path(dirpath) / d).is_symlink()
         )
@@ -2466,7 +2471,7 @@ def _is_main_guard(node: ast.If) -> bool:
     return _is_main_guard_expr(node.test)
 
 
-def _has_cli_or_input_handling(tree: ast.AST) -> bool:
+def has_cli_or_input_handling(tree: ast.AST) -> bool:
     sys_aliases = {"sys"}
     io_aliases = {"io"}
     os_aliases = {"os"}
@@ -2623,14 +2628,14 @@ def _contains_non_init_imported_call(
             is_camel_ctor = bool(callee_name) and callee_name[0].isupper()
             if not (
                 allow_constructors_and_config
-                and (is_camel_ctor or mod_top in _STDLIB_CONFIG_MODULES)
+                and (is_camel_ctor or mod_top in STDLIB_CONFIG_MODULES)
             ):
                 return True
         if (
             has_star_import
             and isinstance(expr.func, ast.Name)
             and expr.func.id not in local_defs
-            and expr.func.id not in _BUILTIN_NAMES
+            and expr.func.id not in BUILTIN_NAMES
         ):
             is_camel_ctor = bool(callee_name) and callee_name[0].isupper()
             if not (allow_constructors_and_config and is_camel_ctor):
@@ -2695,12 +2700,12 @@ def _param_count(args: ast.arguments) -> int:
 
 
 def _module_name_for_entry(entry: Path, callable_folder: Path, root: Path) -> str:
-    from .bundle_author_v2 import _callable_import_roots
+    from .bundle_author_v2 import callable_import_roots
 
     # Prefer the most specific (deepest) matching import root so src/pkg/mod.py resolves to
     # pkg.mod rather than src.pkg.mod, while sharing the single import-root discovery helper.
     import_roots = sorted(
-        _callable_import_roots(callable_folder, root),
+        callable_import_roots(callable_folder, root),
         key=lambda p: len(p.parts),
         reverse=True,
     )
@@ -2829,11 +2834,12 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
     if any(isinstance(stmt, ast.If) and _is_main_guard(stmt) for stmt in module_stmts):
         return None
     # Condition 2: no CLI/stdin/argv/ALK-env input handling anywhere in file
-    if _has_cli_or_input_handling(tree):
+    if has_cli_or_input_handling(tree):
         return None
 
     # Condition 4 (computed ahead of Condition 3 so module-level invocation of a public callable is detected)
-    raw_candidates: list[tuple[str, str]] = []
+    hayhooks_handled, hayhooks_candidates = hayhooks_class_candidates_from_tree(tree)
+    raw_candidates: list[tuple[str, str]] = list(hayhooks_candidates)
     public_fn_names: set[str] = set()
     for stmt in tree.body:
         if (
@@ -2844,7 +2850,11 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
         ):
             raw_candidates.append((stmt.name, stmt.name))
             public_fn_names.add(stmt.name)
-        elif isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_"):
+        elif (
+            isinstance(stmt, ast.ClassDef)
+            and not stmt.name.startswith("_")
+            and stmt.name not in hayhooks_handled
+        ):
             for item in stmt.body:
                 if (
                     isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -2903,16 +2913,23 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
     ):
         return None
 
-    _, callable_folder = _chat_ingress_scope(root, runtime)
+    _, callable_folder = chat_ingress_scope(root, runtime)
     module_name = _module_name_for_entry(entry, callable_folder, root)
-    ranked = sorted(
-        enumerate(raw_candidates),
-        key=lambda pair: (
-            0 if pair[1][1] in _CHAT_CALLABLE_RANK else 1,
-            _CHAT_CALLABLE_RANK.get(pair[1][1], 999),
-            pair[0],
-        ),
-    )
+
+    def _callable_rank(pair: tuple[int, tuple[str, str]]) -> tuple[int, int, int]:
+        index, (attr, name) = pair
+        if index < len(hayhooks_candidates):
+            if "." not in attr:
+                name = "agent_callback"
+            elif name in HAYHOOKS_CHAT_METHODS:
+                name = "run_agent"
+        return (
+            0 if name in _CHAT_CALLABLE_RANK else 1,
+            _CHAT_CALLABLE_RANK.get(name, 999),
+            index,
+        )
+
+    ranked = sorted(enumerate(raw_candidates), key=_callable_rank)
     formatted = [f"{module_name}:{attr}" for _, (attr, _) in ranked]
     rel_path = entry.relative_to(root).as_posix()
     return (
@@ -2952,7 +2969,7 @@ def _validate_ingress_callable(
         explicit_workdir = (root / runtime.workdir).resolve()
         if not explicit_workdir.is_relative_to(root) or not explicit_workdir.is_dir():
             raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
-    _, callable_folder = _chat_ingress_scope(root, runtime)
+    _, callable_folder = chat_ingress_scope(root, runtime)
     evidence = set(evidence_files)
     explicit_ep = (runtime.interface.entrypoint or "").strip()
     if explicit_ep:
@@ -3161,6 +3178,29 @@ def _effective_original_interface(
     )
 
 
+def diagnostics_allow_failure_rule_repair(
+    diagnostics: Sequence[HarnessDiagnostic],
+) -> bool:
+    """Whether diagnostics prove ``interface.failure_rule.status_path`` itself failed traversal."""
+    return bool(diagnostics) and any(
+        item.code == "chat_ingress_failed"
+        and item.component == "chat_ingress"
+        and FAILURE_RULE_STATUS_PATH_EVIDENCE_REF in item.evidence_refs
+        for item in diagnostics
+    )
+
+
+def _failure_rule_is_repairable(
+    interface: RuntimeInterface | None, allow_failure_rule_repair: bool
+) -> bool:
+    return (
+        allow_failure_rule_repair
+        and interface is not None
+        and interface.kind == "http"
+        and interface.failure_rule is not None
+    )
+
+
 def _validate_ingress_repair(
     root,
     contract,
@@ -3169,6 +3209,7 @@ def _validate_ingress_repair(
     *,
     available_secret_aliases: frozenset[str] = frozenset(),
     declared: str | None = None,
+    allow_failure_rule_repair: bool = False,
 ):
     from .contract import _runtime_template_names
 
@@ -3246,11 +3287,16 @@ def _validate_ingress_repair(
             _validate_ingress_callable(root, runtime, evidence_files)
     elif runtime.command != original.command:
         _validate_ingress_command(root, runtime, evidence_files, declared=declared)
+    ingress_fields = (
+        _CHAT_INGRESS_INTERFACE_FIELDS | {"failure_rule"}
+        if _failure_rule_is_repairable(before, allow_failure_rule_repair)
+        else _CHAT_INGRESS_INTERFACE_FIELDS
+    )
     if (
         before is None
         or after is None
-        or before.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
-        != after.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+        or before.model_dump(exclude=ingress_fields)
+        != after.model_dump(exclude=ingress_fields)
     ):
         after_framework_interface = (
             _derived_framework_server_interface(root, contract, runtime, strict=True)
@@ -3923,15 +3969,28 @@ def _validate_observed_change(
     return observed_command_grounded, observed_http_only
 
 
+def _is_entrypoint_shell_script(name: str) -> bool:
+    """Whether ``name`` is a container entrypoint shell script (e.g. ``entrypoint.sh``)."""
+    return name == "entrypoint.sh" or name.endswith(
+        ("-entrypoint.sh", "_entrypoint.sh")
+    )
+
+
 def _node_command_packages(command: Sequence[str]) -> list[str]:
     """Node preload packages and TypeScript runner packages required by ``command``."""
     tokens = list(command)
     while tokens:
         head = Path(tokens[0]).name.casefold()
-        if _NODE_COMMAND_ENV_RE.match(tokens[0]):
+        if ENV_ASSIGN_RE.fullmatch(tokens[0]):
             tokens = tokens[1:]
         elif head in {"env", "cross-env", "exec", "corepack"}:
             tokens = tokens[1:]
+        elif _is_entrypoint_shell_script(head):
+            tokens = (
+                tokens[2:]
+                if len(tokens) > 1 and tokens[1] == "--"
+                else tokens[1:]
+            )
         elif head in _NODE_ENTRYPOINT_WRAPPERS:
             value_options = _NODE_ENTRYPOINT_WRAPPER_VALUE_OPTIONS.get(
                 head, frozenset()
@@ -4089,7 +4148,7 @@ def _refuse_undeclared_node_packages(
     manifests = [package_manifest(folder / "package.json") for folder in folders]
     if not any(manifests):
         return set()
-    allowed = node_declared_packages(*manifests)
+    allowed = package_dependencies(*manifests, include_peer=True)
     for manifest in manifests:
         scripts = manifest.get("scripts")
         if isinstance(scripts, dict):
@@ -4117,6 +4176,7 @@ def validate_runtime_plan_patch(
     allowed_diagnostic_codes: set[str],
     available_secret_aliases: frozenset[str] = frozenset(),
     allow_ingress_repair: bool = False,
+    allow_failure_rule_repair: bool = False,
     check_secret_list: bool = True,
     observed: ObservedChange | None = None,
     diagnostics: Sequence[HarnessDiagnostic] = (),
@@ -4145,6 +4205,9 @@ def validate_runtime_plan_patch(
     if patch.mode not in {RuntimeRepairMode.RUNTIME_PLAN, RuntimeRepairMode.CHAT_INGRESS}:
         raise ValueError("runtime_repair_mode_invalid")
     ingress_repair = patch.mode is RuntimeRepairMode.CHAT_INGRESS
+    allow_failure_rule_repair = (
+        allow_failure_rule_repair and allowed_diagnostic_codes == {"chat_ingress_failed"}
+    )
     command_ingress_seal = _command_tool_evidence_ingress_repair_allowed(
         contract,
         patch.runtime,
@@ -4237,6 +4300,7 @@ def validate_runtime_plan_patch(
             evidence_files,
             available_secret_aliases=available_secret_aliases,
             declared=declared,
+            allow_failure_rule_repair=allow_failure_rule_repair,
         )
         if command_ingress_seal and (
             contract.runtime is None
@@ -4507,6 +4571,13 @@ def validate_runtime_plan_patch(
             and _is_allowed_ingress_execution(root, original, runtime)
             else {"command", "interface"}
         )
+        ingress_hint_fields = (
+            _CHAT_INGRESS_INTERFACE_FIELDS | {"failure_rule"}
+            if _failure_rule_is_repairable(
+                original_interface, allow_failure_rule_repair
+            )
+            else _CHAT_INGRESS_INTERFACE_FIELDS
+        )
         ingress_hint = (
             ": correcting command, execution='auto' (when converting a native command to "
             "kind='callable'), interface kind/protocol/entrypoint, port/path/health_path, "
@@ -4521,8 +4592,8 @@ def validate_runtime_plan_patch(
                 and framework_interface is None
                 and runtime.model_dump(exclude=ingress_exclude)
                 == original.model_dump(exclude=ingress_exclude)
-                and runtime.interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
-                == original_interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+                and runtime.interface.model_dump(exclude=ingress_hint_fields)
+                == original_interface.model_dump(exclude=ingress_hint_fields)
             )
             else ""
         )
@@ -4567,6 +4638,10 @@ def validate_runtime_plan_patch(
                 mutable_interface.update({"response_path", "refusal_path"})
                 if framework_interface is not None:
                     mutable_interface.add("failure_rule")
+            if _failure_rule_is_repairable(
+                original_interface, allow_failure_rule_repair
+            ):
+                mutable_interface.add("failure_rule")
             if allowed_diagnostic_codes in (
                 {"chat_ingress_failed"},
                 {"chat_ingress_timeout"},
@@ -4749,7 +4824,7 @@ def validate_runtime_plan_patch(
             and not adk_server_evidenced(root, list(runtime.command), runtime.workdir, declared)
             and not langgraphjs_server_evidenced(root, runtime.model_dump(), evidence_files)
             and not _whole_word(
-                runtime.command[0].removeprefix("./node_modules/.bin/"), declared
+                runtime.command[0].removeprefix(NODE_BIN_PREFIX), declared
             )
         ):
             raise ValueError("runtime_repair_launcher_not_source_evidenced")
@@ -4947,7 +5022,7 @@ def validate_runtime_plan_patch(
             and candidate.runtime.interface is not None
             and candidate.runtime.interface.kind == "callable"
         ):
-            _, callable_folder = _chat_ingress_scope(root, candidate.runtime)
+            _, callable_folder = chat_ingress_scope(root, candidate.runtime)
             declared_node = (
                 candidate.runtime.language or ""
             ).strip().lower() in _NODE_LANGUAGES
@@ -4991,6 +5066,7 @@ def apply_runtime_plan_patch(
     allowed_diagnostic_codes: set[str],
     available_secret_aliases: frozenset[str] = frozenset(),
     allow_ingress_repair: bool = False,
+    allow_failure_rule_repair: bool = False,
     diagnostics: Sequence[HarnessDiagnostic] = (),
 ) -> AgentContract:
     """Atomically apply only a validated runtime metadata replacement."""
@@ -5006,6 +5082,7 @@ def apply_runtime_plan_patch(
         allowed_diagnostic_codes=allowed_diagnostic_codes,
         available_secret_aliases=available_secret_aliases,
         allow_ingress_repair=allow_ingress_repair,
+        allow_failure_rule_repair=allow_failure_rule_repair,
         check_secret_list=True if observed is not None else not patch._kit_made,
         observed=observed,
         diagnostics=diagnostics,
@@ -5515,7 +5592,7 @@ def _is_interactive_repl_module(path: Path) -> bool:
     return False
 
 
-def _repo_has_alternative_chat_ingress(
+def repo_has_alternative_chat_ingress(
     root: Path, agent_root: Path, callable_folder: Path, entrypoint_path: Path
 ) -> bool:
     from .bundle_author_v2 import (
@@ -5550,7 +5627,7 @@ def _repo_has_alternative_chat_ingress(
         subdirectories[:] = sorted(
             name
             for name in subdirectories
-            if name not in _REPL_SKIPPED_DIRS
+            if name not in REPL_SKIPPED_DIRS
             and not name.startswith(".")
             and not (Path(directory) / name).is_symlink()
         )
@@ -5642,7 +5719,7 @@ def detect_unsupported_chat_ingress(
     ):
         return None
     root = source_root.resolve()
-    agent_root, callable_folder = _chat_ingress_scope(root, runtime)
+    agent_root, callable_folder = chat_ingress_scope(root, runtime)
     if not agent_root.is_relative_to(root) or not agent_root.is_dir():
         return None
     entrypoint_path = _resolve_python_command_entrypoint(root, runtime)
@@ -5654,7 +5731,7 @@ def detect_unsupported_chat_ingress(
         return None
     if not _is_interactive_repl_module(entrypoint_path):
         return None
-    if _repo_has_alternative_chat_ingress(root, agent_root, callable_folder, entrypoint_path):
+    if repo_has_alternative_chat_ingress(root, agent_root, callable_folder, entrypoint_path):
         return None
     relative_path = entrypoint_path.relative_to(root).as_posix()
     return UnsupportedChatIngressRefusal(
@@ -5685,7 +5762,7 @@ def validate_unsupported_chat_ingress_refusal(
     )
     if not evidence_files or len(evidence_files) != len(refusal.evidence_paths):
         raise ValueError("runtime_repair_ingress_source_evidence_required")
-    agent_root, callable_folder = _chat_ingress_scope(root, contract.runtime)
+    agent_root, callable_folder = chat_ingress_scope(root, contract.runtime)
     if not agent_root.is_relative_to(root) or not agent_root.is_dir():
         raise ValueError("runtime_repair_subfolder_not_found")
     if any(not evidence_file.is_relative_to(agent_root) for evidence_file in evidence_files):
@@ -5698,7 +5775,7 @@ def validate_unsupported_chat_ingress_refusal(
     if not repl_files:
         raise ValueError("runtime_repair_repl_evidence_required")
     if any(
-        _repo_has_alternative_chat_ingress(
+        repo_has_alternative_chat_ingress(
             root, agent_root, callable_folder, repl_file
         )
         for repl_file in repl_files
@@ -5719,6 +5796,7 @@ async def request_runtime_plan_patch(
     """Inspect an unfamiliar repository and submit one constrained runtime-plan revision."""
 
     allowed = {item.code for item in diagnostics}
+    allow_failure_rule_repair = diagnostics_allow_failure_rule_repair(diagnostics)
     setup_investigation = allowed in (
         {"chat_ingress_failed"},
         {"chat_ingress_timeout"},
@@ -5835,6 +5913,7 @@ async def request_runtime_plan_patch(
                 allowed_diagnostic_codes=allowed,
                 available_secret_aliases=available_secret_aliases,
                 allow_ingress_repair=allow_ingress_repair,
+                allow_failure_rule_repair=allow_failure_rule_repair,
                 diagnostics=diagnostics,
             )
         except Exception as exc:
@@ -5944,6 +6023,13 @@ required component input is bound. Configure the requested target provider/model
 repository's supported component or setting; changing templates without binding a model is not a
 repair.
 The identical chat request and reset must pass after rebuilding before readiness is established."""
+    if allow_failure_rule_repair:
+        system_prompt += """ The current interface.failure_rule.status_path could not be resolved
+on the HTTP 2xx response. Inspect the selected route's healthy HTTP 2xx response producer in
+source: if healthy 2xx responses use a different status field, correct interface.failure_rule;
+if errors are returned only via HTTP 4xx/5xx status codes and healthy 2xx responses carry no
+status field, set interface.failure_rule to null (citing the route handler). Keep all other
+policy fields unchanged."""
     if allow_ingress_repair and allowed in (
         {"chat_ingress_failed"},
         {"chat_ingress_timeout"},
@@ -6257,6 +6343,7 @@ __all__ = [
     "UnsupportedChatIngressRefusal",
     "apply_runtime_plan_patch",
     "detect_unsupported_chat_ingress",
+    "diagnostics_allow_failure_rule_repair",
     "request_runtime_plan_patch",
     "validate_runtime_plan_patch",
     "validate_unsupported_chat_ingress_refusal",

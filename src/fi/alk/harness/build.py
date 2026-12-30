@@ -28,7 +28,12 @@ from .config import (
 from .contract import AgentContract, runtime_owns_tools
 from .session import Stage
 from .world.snapshot import saved as world_saved
-from .world.tools import WORLD_SERVER, _requires_simulated_site, world_tools
+from .world.tools import (
+    WORLD_SERVER,
+    _requires_simulated_site,
+    ignored_filesystem_base_data_note,
+    world_tools,
+)
 
 SKILL = "build-environment"
 
@@ -449,6 +454,8 @@ def open_stage(
                 "database state via `world.state()` or author `judged` sub-goals (per-scenario "
                 "URL/DOM/DB/file verifiers are attached via `surface_task` in the scenario stage)."
             )
+    if ignored_fs_note := ignored_filesystem_base_data_note(contract):
+        environment_note += f"\n\n{ignored_fs_note}"
     server, _world = world_tools(
         contract,
         destination,

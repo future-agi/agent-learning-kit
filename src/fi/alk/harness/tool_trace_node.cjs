@@ -33,6 +33,11 @@ if (!globalThis[INSTALLED_KEY]) {
   const path = require("node:path");
   const nodeUrl = require("node:url");
   const { familyForSpecifier } = require("./tool_trace_node_family.cjs");
+  const {
+    isPackageManagerFile,
+    isSystemShell,
+    isToolchainName,
+  } = require("./node_hook_programs.cjs");
 
   const createHmac = crypto.createHmac;
   const appendFileSync = fs.appendFileSync;
@@ -50,40 +55,6 @@ if (!globalThis[INSTALLED_KEY]) {
   const MAX_DEPTH = 32;
   const MAX_NODES = 256;
   const MAX_LIST_ITEMS = 64;
-
-  const PKG_MANAGER_FILES = new Set([
-    "pnpm",
-    "pnpm.cjs",
-    "pnpm.js",
-    "npm",
-    "npm-cli.js",
-    "yarn",
-    "yarn.js",
-    "yarn.cjs",
-    "npx",
-    "npx-cli.js",
-    "corepack",
-    "corepack.js",
-  ]);
-  const TOOLCHAIN_NAMES = new Set([
-    "node",
-    "nodejs",
-    "npm",
-    "npx",
-    "pnpm",
-    "yarn",
-    "tsx",
-    "ts-node",
-    "bun",
-  ]);
-  const SYSTEM_SHELLS = new Set([
-    "/bin/sh",
-    "/usr/bin/sh",
-    "/bin/bash",
-    "/usr/bin/bash",
-    "/bin/dash",
-    "/usr/bin/dash",
-  ]);
 
   let failedReported = false;
   function reportFailureOnce() {
@@ -121,15 +92,7 @@ if (!globalThis[INSTALLED_KEY]) {
     const resolved = safeRealpath(argv1);
     if (!resolved) return false;
     if (isInsideDir(resolved, STARTUP_CWD_REAL)) return false;
-    const base = path.basename(resolved).toLowerCase();
-    if (PKG_MANAGER_FILES.has(base)) return true;
-    const normalized = resolved.replace(/\\/g, "/").toLowerCase();
-    return (
-      normalized.includes("/pnpm/") ||
-      normalized.includes("/npm/") ||
-      normalized.includes("/yarn/") ||
-      normalized.includes("/corepack/")
-    );
+    return isPackageManagerFile(resolved);
   }
 
   const IS_PKG_MANAGER_LAUNCHER = detectPkgManagerLauncher();
@@ -578,7 +541,7 @@ if (!globalThis[INSTALLED_KEY]) {
         if (resolvedForkExec === SELF_EXEC) return true;
         const forkBase = path.basename(options.execPath).toLowerCase();
         const forkResolvedBase = path.basename(resolvedForkExec).toLowerCase();
-        return TOOLCHAIN_NAMES.has(forkBase) || TOOLCHAIN_NAMES.has(forkResolvedBase);
+        return isToolchainName(forkBase) || isToolchainName(forkResolvedBase);
       }
       return true;
     }
@@ -589,7 +552,7 @@ if (!globalThis[INSTALLED_KEY]) {
     if (useShell) {
       if (typeof options.shell === "string") {
         const resolvedShell = resolveExecutablePath(options.shell, childEnv.PATH);
-        return Boolean(resolvedShell && SYSTEM_SHELLS.has(resolvedShell));
+        return Boolean(resolvedShell && isSystemShell(resolvedShell));
       }
       return true;
     }
@@ -598,10 +561,10 @@ if (!globalThis[INSTALLED_KEY]) {
     if (resolved === SELF_EXEC) return true;
     const base = path.basename(file).toLowerCase();
     const resolvedBase = path.basename(resolved).toLowerCase();
-    if (TOOLCHAIN_NAMES.has(base) || TOOLCHAIN_NAMES.has(resolvedBase)) {
+    if (isToolchainName(base) || isToolchainName(resolvedBase)) {
       return true;
     }
-    if (SYSTEM_SHELLS.has(file) || SYSTEM_SHELLS.has(resolved)) {
+    if (isSystemShell(file) || isSystemShell(resolved)) {
       return true;
     }
     return false;

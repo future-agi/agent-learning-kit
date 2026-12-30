@@ -48,7 +48,7 @@ from .backends import tool, tool_server
 from .backends.files import secret_text
 from .source_discovery import parse_schema_from_entries
 
-from ..providers.agent import _redact
+from ..providers.agent import _redact, clean_prompt_text
 from .contract import (
     conversational_flag,
     field_value,
@@ -506,15 +506,13 @@ def _callable_entrypoint_problem(
 
     if _is_node(runtime.language, runtime.command):
         if (
-            node_only
-            and (runtime.language or "").strip().lower() not in _NODE_LANGUAGES
-            and _callable_graph_without_callback(
+            (runtime.language or "").strip().lower() in _NODE_LANGUAGES
+            or _callable_graph_without_callback(
                 root, run_folder, runtime.model_dump()
             )
-            is not None
+            is None
         ):
-            return None
-        return NODE_CALLABLE_REFUSAL
+            return NODE_CALLABLE_REFUSAL
 
     explicit_ep = (
         (runtime.interface.entrypoint if runtime.interface is not None else "") or ""
@@ -1503,6 +1501,7 @@ class _PromptReader:
     # Each Python file's AST, plain strings, and static bindings, walked once for all parts.
     trees_of: dict[Path, Any] = field(default_factory=dict)
     strings_of: dict[Path, Any] = field(default_factory=dict)
+    dynamic_strings_of: dict[Path, Any] = field(default_factory=dict)
     bindings_of: dict[Path, dict[str, Any]] = field(default_factory=dict)
     read_bytes: int = 0
     copied_bytes: int = 0
@@ -1513,6 +1512,8 @@ class _PromptReader:
         sources: list[Any],
         field_prefix: str,
         texts: list[str | None] | None = None,
+        *,
+        allow_dynamic_concat: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Each part's lines as written. When ``texts`` is given, each part's text is put in it
         too (see ``prompt_text``), or None for a part kept as written."""
@@ -1578,7 +1579,13 @@ class _PromptReader:
                 break
             parts.append(excerpt)
             if texts is not None:
-                resolved_text = self._text(path, lines, where, excerpt)
+                resolved_text = self._text(
+                    path,
+                    lines,
+                    where,
+                    excerpt,
+                    allow_dynamic_concat=allow_dynamic_concat,
+                )
                 if resolved_text is not None:
                     resolved_size = utf8_size(resolved_text)
                     if self.resolved_bytes + resolved_size > _LARGEST_PROMPT_FILE:
@@ -1589,7 +1596,13 @@ class _PromptReader:
         return parts, problems
 
     def _text(
-        self, path: Path, lines: list[str], where: Any, excerpt: str
+        self,
+        path: Path,
+        lines: list[str],
+        where: Any,
+        excerpt: str,
+        *,
+        allow_dynamic_concat: bool = False,
     ) -> str | None:
         """The part's text, or None to keep it as written."""
         from .prompt_text import module_bindings, plain_strings, prompt_text, python_tree
@@ -1611,11 +1624,26 @@ class _PromptReader:
             strings = self.strings_of[path]
             if strings is None:
                 return None
-            return prompt_text(lines, where.start_line, where.end_line, strings)
+            extracted = prompt_text(lines, where.start_line, where.end_line, strings)
+            if extracted is not None or not allow_dynamic_concat:
+                return extracted
+            tree = self.trees_of.get(path)
+            if tree is None:
+                return None
+            if path not in self.dynamic_strings_of:
+                self.dynamic_strings_of[path] = plain_strings(
+                    tree,
+                    bindings=self.bindings_of.get(path) or {},
+                    allow_dynamic_concat=True,
+                )
+            return prompt_text(
+                lines, where.start_line, where.end_line, self.dynamic_strings_of[path]
+            )
         except Exception as error:  # noqa: BLE001 - text is a nicety; the lines as written stand
             # Whatever reading the text fails on, the lines as written are saved, as before.
             self.trees_of[path] = None
             self.strings_of[path] = None
+            self.dynamic_strings_of[path] = None
             self.bindings_of[path] = {}
             _LOG.warning("prompt copy: kept as written (%s)", type(error).__name__)
             return None
@@ -1786,6 +1814,14 @@ def _apply_rule_bindings(
                     source.rule = mapping[source.rule]
 
 
+def _worker_part_needs_resolved_text(raw: str, plain: str) -> bool:
+    """Whether ``plain`` resolves something beyond what strict prompt cleaning already extracts."""
+    if raw == plain:
+        return False
+    normalized_plain = textwrap.dedent(plain).strip() or None
+    return clean_prompt_text(raw) != normalized_plain
+
+
 def _copy_prompt(
     contract: AgentContract,
     source_root: Path,
@@ -1839,12 +1875,39 @@ def _copy_prompt(
     for w_index, worker in enumerate(contract.workers):
         if not worker.prompt_from:
             continue
+        w_texts: list[str | None] | None = None if as_text is None else []
         w_parts, w_problems = reader.copy(
-            worker.prompt_from, f"workers[{w_index}].prompt_from"
+            worker.prompt_from,
+            f"workers[{w_index}].prompt_from",
+            texts=w_texts,
+            allow_dynamic_concat=True,
         )
         problems.extend(w_problems)
         if w_parts and not w_problems:
             worker.instructions = "\n\n".join(w_parts)
+            if (
+                w_texts
+                and all(text is not None for text in w_texts)
+                and _redact(list(w_parts)) == list(w_parts)
+            ):
+                w_plain = [text for text in w_texts if text is not None]
+                if (
+                    any(
+                        _worker_part_needs_resolved_text(raw, plain)
+                        for raw, plain in zip(w_parts, w_plain)
+                    )
+                    and _redact(list(w_plain)) == list(w_plain)
+                ):
+                    resolved_parts = [
+                        cleaned
+                        for text in w_plain
+                        if (cleaned := textwrap.dedent(text).strip())
+                    ]
+                    if (
+                        resolved_parts
+                        and _redact(list(resolved_parts)) == list(resolved_parts)
+                    ):
+                        worker.instructions = "\n\n".join(resolved_parts)
             copied_sources.extend(worker.prompt_from)
 
     if copied_sources and not problems and contract.hard_constraints:
@@ -1902,7 +1965,7 @@ def _launch_command(
     planner's manifests decide, not the next folder's CMD."""
     if runtime.command or runtime.language.strip():
         return list(runtime.command)
-    from .bundle_author_v2 import BundleAuthorError, DockerfileUnread, _dockerfile_run
+    from .bundle_author_v2 import BundleAuthorError, DockerfileUnread, dockerfile_run
 
     root = source_root.resolve()
     workdir = (
@@ -1912,7 +1975,7 @@ def _launch_command(
         if not folder.is_relative_to(root) or not folder.is_dir():
             continue
         try:
-            command = _dockerfile_run(folder, largest=_SAVE_DOCKERFILE_BYTES)
+            command = dockerfile_run(folder, largest=_SAVE_DOCKERFILE_BYTES)
         except DockerfileUnread:
             return []
         except BundleAuthorError:
@@ -2492,15 +2555,18 @@ def contract_tools(
                         },
                         "required": ["id"],
                     },
-                    "description": "Agents this one hands work to, if any: an id no other worker has, the name the app "
-                    "gives the agent (its spans carry it), the names of the tools above that it holds, "
-                    "separate when its tools run through code of their own, with address_env naming the "
-                    "environment variable that code reads for its tools' base address, allowed_tools when it "
-                    "may use fewer tools than its code holds, process naming the environment process that runs "
-                    "it alone when the app serves it as its own service, prompt_from (file and line range where "
-                    "its prompt is written) or instructions (if built dynamically), parent (the parent worker id "
-                    "for nested sub-agents; omit for direct children of the coordinator), and transitions (ids of "
-                    "downstream workers it delegates or hands off to). Leave out for an agent that hands no work on.",
+                    "description": "Agents or orchestration nodes this app delegates or routes work through, if any: "
+                    "an id no other worker has, the name the app gives the node or agent (its spans carry it), the "
+                    "names of the tools above that it holds, separate when its tools run through code of their own, "
+                    "with address_env naming the environment variable that code reads for its tools' base address, "
+                    "allowed_tools when it may use fewer tools than its code holds, process naming the environment "
+                    "process that runs it alone when the app serves it as its own service, prompt_from (file and line "
+                    "range where its prompt is written) or instructions (if built dynamically), parent (the parent "
+                    "worker id for nested sub-agents; omit for direct children of the coordinator), and transitions "
+                    "(ids of downstream workers or nodes it delegates, routes, or hands off to). A node that only "
+                    "routes work between other nodes, with no model, prompt, or tools, is still a worker: include it "
+                    "with empty tools and instructions and transitions naming its downstream nodes. Leave out for a "
+                    "single agent that hands no work on.",
                 },
                 "data_schema": {
                     "type": "object",
@@ -2674,7 +2740,44 @@ def contract_tools(
                             "description": "How the code chooses its connection: the environment "
                             "variable it reads, the config file, or the constructor argument. "
                             "This is what makes substituting a store possible without editing "
-                            "the agent, so say if it is hardcoded.",
+                            "the agent, so say if it is hardcoded. This is the sentence for "
+                            "people; when the code reads an environment variable or a file, "
+                            "also record it exactly in configuration.",
+                        },
+                        "configuration": {
+                            "type": "object",
+                            "description": "The same seam named exactly, so it can be set without "
+                            "reading a name out of configured_by's sentence. Give it whenever the "
+                            "code reads its connection or location from an environment variable "
+                            "or a file; leave it out when it is hardcoded.",
+                            "properties": {
+                                "source": {
+                                    "type": "string",
+                                    "enum": [
+                                        "environment",
+                                        "file",
+                                        "provider_field",
+                                        "system_prompt",
+                                    ],
+                                    "description": "`environment` when the code reads an "
+                                    "environment variable, `file` when it reads a config file. "
+                                    "`provider_field` when a hosted provider's agent settings "
+                                    "hold it under a field. "
+                                    "`system_prompt` when it is written into the agent's prompt.",
+                                },
+                                "ref": {
+                                    "type": "string",
+                                    "description": "For `environment`, the variable's exact name "
+                                    "and nothing else, e.g. DATABASE_URL. For `file`, the path. "
+                                    "For `provider_field`, the field's name. For `system_prompt`, "
+                                    "the line of the prompt that states it.",
+                                },
+                                "section": {
+                                    "type": "string",
+                                    "description": "The key or section inside a file, if any.",
+                                },
+                            },
+                            "required": ["source", "ref"],
                         },
                         "schema_from": {
                             "anyOf": [
@@ -3041,7 +3144,7 @@ def contract_tools(
                                         {"required": ["failure_values"]},
                                         {"required": ["success_values"]},
                                     ],
-                                    "description": "Optional source-declared application failure envelope. Never infer failures from an arbitrary error field.",
+                                    "description": "Optional source-declared application failure envelope for HTTP 2xx responses only. Only set when status_path is present on every healthy HTTP 2xx response; leave null for HTTP 4xx/5xx error bodies (e.g. FastAPI detail) or optional keys absent on healthy 200 responses. Never infer failures from an arbitrary error field.",
                                     "properties": {
                                         "status_path": {
                                             "type": "string",

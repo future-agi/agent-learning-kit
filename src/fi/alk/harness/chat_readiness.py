@@ -24,11 +24,13 @@ from fi.simulate.agent.wrappers.http import (
 
 from .chat_transport import create_chat_wrapper, filter_request_variables
 from .diagnostics import (
+    FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
     DiagnosticLocation,
     HarnessDiagnostic,
     RepairOwner,
+    UnfillableCallable,
     is_local_companion_connection_error,
 )
 from .egress_failure import (
@@ -238,6 +240,10 @@ def _tool_not_bound_failure(
 
     parts: list[str] = []
     for name, call, verdict in effective[:5]:
+        # Avoid `name: detail` when a tool's name matches `_SECRET_FIELD` (e.g. `get_secret`,
+        # `verify_token`), otherwise `sanitize_diagnostic`'s `_FIELD` regex mistakes the tool name
+        # for a credential key-value pair and wipes out the error detail and trailing guidance.
+        sep = " -> " if _SECRET_FIELD.search(name) else ": "
         if verdict.code is Binding.FACTORY_CREATED:
             entry = contract.entry_for(name)
             factory = (
@@ -251,14 +257,14 @@ def _tool_not_bound_failure(
                 site = f" in {verdict.path}"
             else:
                 site = ""
-            line = f"{name}: factory-created ({factory}{site} builds it each conversation)"
+            line = f"{name}{sep}factory-created ({factory}{site} builds it each conversation)"
         elif verdict.code is Binding.NOT_MODULE_LEVEL:
             site = f" in {verdict.path}" if verdict.path else ""
-            line = f"{name}: not defined at module level{site}"
+            line = f"{name}{sep}not defined at module level{site}"
         elif verdict.code is Binding.NO_ENTRYPOINT:
-            line = f"{name}: no implementation entrypoint was found"
+            line = f"{name}{sep}no implementation entrypoint was found"
         elif verdict.code is Binding.STARTED_AS_SCRIPT:
-            line = f"{name}: agent started as a script, so the world's door cannot reach it"
+            line = f"{name}{sep}agent started as a script, so the world's door cannot reach it"
         elif verdict.code is Binding.IMPORT_FAILED:
             # Shared Platform/docs vocabulary; reserved for future build-time import classification.
             site = (
@@ -266,10 +272,10 @@ def _tool_not_bound_failure(
                 if verdict.path and verdict.line
                 else ""
             )
-            line = f"{name}: module failed to import{site}"
+            line = f"{name}{sep}module failed to import{site}"
         else:
             detail = call.refusal_code or call.error or NO_ERROR_GIVEN
-            line = f"{name}: {detail}"
+            line = f"{name}{sep}{detail}"
         parts.append(line[:200])
 
     has_unbindable = any(
@@ -454,6 +460,40 @@ def _failure_code(trace, *, excluded_ports: Iterable[int] = ()):
     if stage == "tool_events":
         return "chat_tool_evidence_unverified"
     return "chat_ingress_failed"
+
+
+def _repair_evidence_refs(interface, trace) -> tuple[str, ...]:
+    """What the transport or the kit's own callback adapter reported about a failed request."""
+    refs = []
+    if trace.get("failure_rule_status_path_error") is True:
+        refs.append(FAILURE_RULE_STATUS_PATH_EVIDENCE_REF)
+    if (unfillable := _unfillable_callable(interface, trace)) is not None:
+        refs.append(unfillable.evidence_ref())
+    return tuple(refs)
+
+
+def _unfillable_callable(interface, trace) -> UnfillableCallable | None:
+    if (
+        interface is None
+        or interface.kind != "callable"
+        or trace.get("failure_stage") != "http"
+        or trace.get("status_code") != 500
+    ):
+        return None
+    try:
+        body = json.loads(trace.get("response_excerpt") or "")
+    except ValueError:
+        return None
+    report = body.get("unfillable_callable") if isinstance(body, dict) else None
+    if not isinstance(report, dict):
+        return None
+    name, missing = report.get("callable"), report.get("missing")
+    if not isinstance(missing, list) or not all(
+        isinstance(item, str) and item.isidentifier() for item in (name, *missing)
+    ):
+        return None
+    owner = (interface.entrypoint or "").removesuffix(f".{name}")
+    return UnfillableCallable(owner, name, tuple(missing))
 
 
 # A worker's call the world's door refused for that worker's own limits came through its channel to the door.
@@ -651,11 +691,17 @@ async def probe_chat_ingress(
                     max_length=4000,
                 )
                 receipt["blocked_egress_note_hosts"] = list(detection.note_hosts)
+            evidence_refs = (
+                _repair_evidence_refs(interface, trace)
+                if code == "chat_ingress_failed" and not trace.get("success")
+                else ()
+            )
             diagnostic = HarnessDiagnostic.create(
                 stage=HarnessStage.CONNECTING_AGENT,
                 component="chat_ingress",
                 code=code,
                 message=diagnostic_message,
+                evidence_refs=evidence_refs,
             )
             receipt["diagnostic"] = diagnostic.model_dump(mode="json")
             raise RuntimeValidationError(
@@ -887,6 +933,7 @@ async def probe_chat_workflow(
         *,
         retryable_probe_candidate=False,
         reason=None,
+        evidence_refs=(),
     ):
         if confirmed_blocked_hosts:
             egress_failure = egress_blocked_failure(
@@ -953,6 +1000,7 @@ async def probe_chat_workflow(
             component="chat_ingress",
             code=code,
             message=detail,
+            evidence_refs=evidence_refs,
         )
         receipt["diagnostic"] = diagnostic.model_dump(mode="json")
         return RuntimeValidationError(
@@ -1131,18 +1179,19 @@ async def probe_chat_workflow(
             observed_calls = tuple(exc.partial.calls)
             receipt["tool_call_count"] = len(graded_calls(exc.partial.calls))
             receipt["turns"] = exc.partial.turns
-        raise failure(
-            _failure_code(
-                artifacts.trace,
-                excluded_ports=_runtime_harness_loopback_ports(
-                    runtime,
-                    interface=getattr(
-                        getattr(getattr(runner, "_contract", None), "runtime", None),
-                        "interface",
-                        None,
-                    ),
-                ),
+        contract = getattr(runner, "_contract", None)
+        interface = (
+            contract.runtime.interface if contract and contract.runtime else None
+        )
+        failure_code = _failure_code(
+            artifacts.trace,
+            excluded_ports=_runtime_harness_loopback_ports(
+                runtime,
+                interface=interface,
             ),
+        )
+        raise failure(
+            failure_code,
             str(exc),
             cause=_chat_target_cause(artifacts.trace),
             confirmed_blocked_hosts=(
@@ -1151,6 +1200,11 @@ async def probe_chat_workflow(
                 else ()
             ),
             noted_blocked_hosts=getattr(exc, "blocked_egress_notes", ()),
+            evidence_refs=(
+                _repair_evidence_refs(interface, artifacts.trace)
+                if artifacts.trace and failure_code == "chat_ingress_failed"
+                else ()
+            ),
         ) from exc
     except asyncio.CancelledError as exc:
         receipt["status"] = "cancelled"

@@ -674,6 +674,7 @@ jobs:
               tests/harness/test_claude_workers.py \
               tests/test_harness.py \
               tests/harness/test_runtime_repair.py \
+              tests/harness/test_repair_failfast_and_failure_rule.py \
               tests/harness/test_runtime_builder_regressions.py \
               tests/harness/test_runtime_selection_admission.py \
               tests/harness/test_dockerfile_spec_parsing.py \
@@ -809,6 +810,7 @@ jobs:
               tests/harness/test_failure_reasons.py \
               tests/harness/test_failure_reasons_contract.py \
               tests/harness/test_build_overrides.py \
+              tests/harness/test_python_version_unsupported.py \
               tests/harness/test_hosted_authoring_exit76.py \
               tests/harness/test_input_requests.py \
               tests/harness/test_repair_controller_ask.py \

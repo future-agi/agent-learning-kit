@@ -2618,6 +2618,65 @@ export function createTools(backend: unknown, state: unknown) {
     assert typed.candidates == ("src/tools.ts",)
 
 
+def test_secret_named_tool_error_is_not_swallowed_by_field_redactor():
+    """Bug #37: a tool whose name contains a _SECRET_FIELD keyword (e.g. get_secret, verify_token)
+    must not trigger _FIELD in sanitize_diagnostic and wipe out its error detail and trailing
+    guidance, while still redacting real secrets inside the error text."""
+    from fi._diagnostics import sanitize_diagnostic
+    from fi.alk.harness.chat_readiness import _tool_not_bound_failure
+    from fi.alk.harness.contract import AgentContract, Runtime, ToolEntry, ToolSpec
+    from fi.alk.harness.world.runtime import Call
+
+    contract = AgentContract(
+        agent="password-agent",
+        one_liner="Password game",
+        modality="chat",
+        tools=[
+            ToolSpec(name="get_secret", args=["password"], description="Return secret word"),
+            ToolSpec(name="verify_token", args=["token"], description="Verify token"),
+        ],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="get_secret",
+                mode="import",
+                module="server_agents.password_agent",
+                callable="get_secret",
+            ),
+        ],
+        runtime=Runtime(language="python", command=["python", "agent_server.py"]),
+    )
+
+    # Branch 1: CALL_FAILED (detail contains both real error and a secret value that must still redact).
+    raw_call_failed, _ = _tool_not_bound_failure(
+        contract,
+        [
+            Call(
+                name="get_secret",
+                arguments={"password": "apple"},
+                ok=False,
+                error="ValueError: Incorrect password (token sk-secret-value-9999 rejected)",
+            )
+        ],
+        source=None,
+    )
+    sanitized_call_failed = sanitize_diagnostic(
+        raw_call_failed, {"OPENAI_API_KEY": "sk-secret-value-9999"}
+    )
+    assert "get_secret -> ValueError: Incorrect password" in sanitized_call_failed
+    assert "Inspect how the agent's tools are bound to the world." in sanitized_call_failed
+    assert "sk-secret-value-9999" not in sanitized_call_failed
+
+    # Branch 2: NO_ENTRYPOINT (no entrypoint declared for verify_token).
+    raw_no_entry, _ = _tool_not_bound_failure(
+        contract,
+        [Call(name="verify_token", arguments={}, ok=False, error="unreached")],
+        source=None,
+    )
+    sanitized_no_entry = sanitize_diagnostic(raw_no_entry, {})
+    assert "verify_token -> no implementation entrypoint was found" in sanitized_no_entry
+    assert "The world binds a Python agent's tools" in sanitized_no_entry
+
+
 def test_private_workflow_bound_tool_failure_keeps_cause_none_and_surfaces_error(
     tmp_path, profile_app, monkeypatch
 ):

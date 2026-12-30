@@ -642,6 +642,34 @@ def test_build_process_tree_sets_uv_dynamic_versioning_bypass_for_workspace_memb
     assert "SETUPTOOLS_SCM_PRETEND_VERSION" not in captured_envs[0]
 
 
+def test_build_process_tree_defaults_uv_python_downloads_never_on_hosted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #36: hosted builds default UV_PYTHON_DOWNLOADS=never to prevent egress-blocked CPython downloads."""
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    monkeypatch.delenv("UV_PYTHON_DOWNLOADS", raising=False)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    proc = SourceProcess(
+        name="agent",
+        user=ProcessUser.SVC_AGENT,
+        working_directory=".",
+        build_commands=[["uv", "sync", "--no-cache"]],
+        run_command=["python", "app.py"],
+    )
+    captured_envs: list[dict[str, str]] = []
+    build_process_tree(
+        proc,
+        source_root=source,
+        build_root=tmp_path / "build",
+        run=lambda cmd, **kw: captured_envs.append(dict(kw["env"])) or _completed(cmd, returncode=0),
+    )
+    assert len(captured_envs) == 1
+    assert captured_envs[0]["UV_PYTHON_DOWNLOADS"] == "never"
+
+
 def test_build_process_tree_ignores_examples_and_survives_malformed_workspace_toml(
     tmp_path: Path,
 ) -> None:

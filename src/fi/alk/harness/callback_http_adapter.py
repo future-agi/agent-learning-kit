@@ -10,6 +10,7 @@ private copy of it, not an import.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import concurrent.futures
 import copy
@@ -20,12 +21,13 @@ import json
 import math
 import os
 import sys
+import textwrap
 import threading
 import time
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from typing import Any, get_args
+from typing import Any, Literal, get_args
 
 # Main thread only: with livekit installed this import registers plugins.
 try:
@@ -44,19 +46,21 @@ _PROMPT_PARAMS = (
     "goal",
     "input",
     "text",
-    "user_prompt",
 )
+_FALLBACK_PROMPT_PARAMS = ("user_prompt",)
 _MESSAGES_PARAMS = ("messages", "history", "conversation")
 _THREAD_PARAMS = ("thread_id", "session_id", "conversation_id")
 _PAYLOAD_PARAMS = ("payload", "request", "state", "data")
 
 
-_HAYHOOKS_RUN_METHODS = (
-    "run_api",
-    "run_api_async",
+HAYHOOKS_RUN_METHODS = (
     "run_chat_completion",
     "run_chat_completion_async",
+    "run_api",
+    "run_api_async",
 )
+HAYHOOKS_API_METHODS = frozenset({"run_api", "run_api_async"})
+HAYHOOKS_CHAT_METHODS = frozenset({"run_chat_completion", "run_chat_completion_async"})
 _HAYHOOKS_MODEL = "default"
 
 
@@ -78,7 +82,7 @@ def _hayhooks_run_methods(cls: type) -> tuple[str, ...]:
         return ()
     return tuple(
         name
-        for name in _HAYHOOKS_RUN_METHODS
+        for name in HAYHOOKS_RUN_METHODS
         if getattr(cls, name, None) is not getattr(base, name, None)
     )
 
@@ -150,6 +154,16 @@ def _read_hayhooks_result(result: Any) -> Any:
     return result
 
 
+class _UnfillableCallableError(TypeError):
+    """Raised before the call, when the payload cannot fill a callable's required parameters."""
+
+    def __init__(
+        self, message: str, callable_name: str, missing: tuple[str, ...] = ()
+    ) -> None:
+        super().__init__(message)
+        self.report = {"callable": callable_name, "missing": list(missing)}
+
+
 async def _await_hayhooks_result(result: Any) -> Any:
     while inspect.isawaitable(result):
         result = await result
@@ -160,33 +174,206 @@ async def _await_hayhooks_result(result: Any) -> Any:
     return result
 
 
-def _call_hayhooks_method(method: Any, payload: dict[str, Any]) -> Any:
-    """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
+def _hayhooks_method_name(method: Any, method_name: str | None = None) -> str:
+    """Resolve the Hayhooks run-method name, preferring an explicit lookup name."""
+    if method_name in HAYHOOKS_RUN_METHODS:
+        return method_name
+    raw = getattr(method, "__name__", None)
+    return raw if isinstance(raw, str) else ""
+
+
+_HAYHOOKS_CHAT_META_PARAMS = ("model", "body")
+
+
+def plan_hayhooks_call(
+    method: Any,
+    payload: dict[str, Any],
+    method_name: str | None = None,
+    *,
+    probe: bool = False,
+    strict: bool = False,
+) -> tuple[list[Any], dict[str, Any], Literal["message", "guess", "none"]] | None:
+    """Build ``(pos_args, kw_args, tier)`` for a Hayhooks method, or ``None``.
+
+    ``tier`` is ``"message"`` when a recognised slot (``messages`` in the chat branch,
+    ``AgentInput``, or a parameter matched by ``_match_introspection_params``) receives
+    the user's message, ``"guess"`` when an unrecognised first positional parameter
+    outside ``model``/``body``/``_THREAD_PARAMS`` receives it, and ``"none"`` otherwise.
+    Non-chat methods always return ``"message"``.
+    """
+    name = _hayhooks_method_name(method, method_name)
+    is_chat = name in HAYHOOKS_CHAT_METHODS
     try:
-        params = inspect.signature(method).parameters
+        sig = inspect.signature(method)
     except (TypeError, ValueError):
-        return _call_with_introspection(method, payload)
-    if "chat_completion" not in method.__name__ or "messages" not in params:
-        return _call_with_introspection(method, payload)
-    _, messages, _ = _utterance_and_messages(payload)
-    arguments: dict[str, Any] = {"model": _HAYHOOKS_MODEL, "messages": messages}
-    arguments["body"] = {**arguments, "stream": False}
-    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-    return method(
-        **{name: arguments[name] for name in arguments if takes_any or name in params}
+        utterance, _, _ = _utterance_and_messages(payload)
+        arg = (
+            None
+            if probe
+            else (_build_agent_input(payload) if AgentInput is not None else utterance)
+        )
+        return [arg], {}, "none" if is_chat else "message"
+    params = sig.parameters
+    param_list = list(params.values())
+    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in param_list)
+    if is_chat and "messages" in params:
+        _, messages, _ = _utterance_and_messages(payload)
+        arguments: dict[str, Any] = {"model": _HAYHOOKS_MODEL, "messages": messages}
+        arguments["body"] = {**arguments, "stream": False}
+        pos_args: list[Any] = []
+        kw_args = {
+            arg: arguments[arg] for arg in arguments if takes_any or arg in params
+        }
+        use_chat_branch = True
+    else:
+        pos_args, kw_args = _plan_introspection_call(sig, method, payload, probe=probe)
+        use_chat_branch = False
+    try:
+        bound = sig.bind(*pos_args, **kw_args)
+    except TypeError as exc:
+        if not strict:
+            return None
+        label = repr(name) if name else repr(method)
+        missing: list[str] = []
+        try:
+            partial = sig.bind_partial(*pos_args, **kw_args)
+        except TypeError:
+            detail = str(exc)
+        else:
+            missing = [
+                p.name
+                for p in param_list
+                if _is_required_param(p) and p.name not in partial.arguments
+            ]
+            detail = ", ".join(repr(n) for n in missing) if missing else str(exc)
+        raise _UnfillableCallableError(
+            f"cannot satisfy required parameters of {label}: {detail}",
+            name,
+            tuple(missing),
+        ) from None
+    tier: Literal["message", "guess", "none"]
+    if not is_chat or use_chat_branch:
+        tier = "message"
+    elif (
+        _wants_agent_input(method, param_list)
+        or _match_introspection_params(param_list)[1]
+    ):
+        tier = "message"
+    elif pos_args and len(bound.arguments) == 1:
+        first_name = next(iter(bound.arguments))
+        if (
+            params[first_name].kind is inspect.Parameter.VAR_POSITIONAL
+            or first_name in _HAYHOOKS_CHAT_META_PARAMS
+            or first_name in _THREAD_PARAMS
+        ):
+            tier = "none"
+        else:
+            tier = "guess"
+    else:
+        tier = "none"
+    return pos_args, kw_args, tier
+
+
+def _ast_leaf_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return expr.id if isinstance(expr, ast.Name) else None
+
+
+def is_stub_hayhooks_method(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether a method's source only refuses or does nothing: abstract, empty, or NotImplementedError."""
+    if any(_ast_leaf_name(dec) == "abstractmethod" for dec in fn.decorator_list):
+        return True
+    body = list(fn.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    if not body:
+        return True
+    if all(
+        isinstance(stmt, ast.Pass)
+        or (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value is Ellipsis
+        )
+        for stmt in body
+    ):
+        return True
+    if len(body) == 1 and isinstance(body[0], ast.Raise) and body[0].exc is not None:
+        exc = body[0].exc
+        target = exc.func if isinstance(exc, ast.Call) else exc
+        return _ast_leaf_name(target) == "NotImplementedError"
+    return False
+
+
+def _has_stub_source(method: Any) -> bool:
+    try:
+        body = ast.parse(textwrap.dedent(inspect.getsource(method))).body
+    except (OSError, SyntaxError, TypeError):
+        return False
+    return (
+        bool(body)
+        and isinstance(body[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+        and is_stub_hayhooks_method(body[0])
     )
 
 
-def _adapt_hayhooks_method(method: Any) -> Any:
+def _hayhooks_history_method(instance: Any) -> str | None:
+    """The first overridden chat method, bound to ``instance``, that takes ``messages``, or None."""
+    for name in _hayhooks_run_methods(type(instance)):
+        method = getattr(instance, name, None)
+        if (
+            name not in HAYHOOKS_CHAT_METHODS
+            or getattr(method, "__self__", None) is not instance
+        ):
+            continue
+        try:
+            takes_messages = "messages" in inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            continue
+        if (
+            takes_messages
+            and not _has_stub_source(method)
+            and plan_hayhooks_call(method, PROBE_PAYLOAD, name, probe=True)
+            is not None
+        ):
+            return name
+    return None
+
+
+def _call_hayhooks_method(
+    method: Any, payload: dict[str, Any], method_name: str | None = None
+) -> Any:
+    """Call a run method; a chat one gets Hayhooks' ``model``, ``messages`` and ``body``."""
+    plan = plan_hayhooks_call(method, payload, method_name, strict=True)
+    if plan is None:
+        label = _hayhooks_method_name(method, method_name)
+        raise _UnfillableCallableError(
+            f"cannot satisfy required parameters of {repr(label) if label else repr(method)}",
+            label,
+        )
+    pos_args, kw_args, _ = plan
+    return method(*pos_args, **kw_args)
+
+
+def _adapt_hayhooks_method(method: Any, method_name: str | None = None) -> Any:
     """A bound Hayhooks run method as a one-payload callable; anything else unchanged."""
+    name = _hayhooks_method_name(method, method_name)
     if (
-        getattr(method, "__name__", None) not in _HAYHOOKS_RUN_METHODS
+        name not in HAYHOOKS_RUN_METHODS
         or _hayhooks_base(type(getattr(method, "__self__", None))) is None
     ):
         return method
 
     def _invoke_hayhooks_method(payload: dict[str, Any]) -> Any:
-        return _read_hayhooks_result(_call_hayhooks_method(method, payload))
+        return _read_hayhooks_result(
+            _call_hayhooks_method(method, payload, method_name=name)
+        )
 
     return _invoke_hayhooks_method
 
@@ -634,7 +821,37 @@ def _is_pydantic_ai_agent(obj: Any) -> bool:
     ) or _is_loaded_instance(obj, "pydantic_ai", "Agent")
 
 
-def _pydantic_ai_history(agent: Any, said: list[dict[str, str]]) -> dict[str, Any]:
+def _is_pydantic_ai_framework_method(obj: Any, method_name: str) -> bool:
+    """Whether ``method_name`` on ``obj`` comes from a ``pydantic_ai`` class."""
+    if method_name in getattr(obj, "__dict__", ()):
+        return False
+    for cls in type(obj).__mro__:
+        if method_name in cls.__dict__:
+            return cls.__module__.partition(".")[0] == "pydantic_ai"
+    return False
+
+
+def _pydantic_ai_method_accepts_history(method: Any) -> bool:
+    """Whether ``method`` accepts a positional prompt and keyword ``message_history``."""
+    if not callable(method):
+        return False
+    try:
+        inspect.signature(method).bind("x", message_history=[])
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _is_framework_pydantic_ai_run(agent: Any, method_name: str = "run") -> bool:
+    """Whether ``agent.<method_name>`` is Pydantic AI's own method or binds ``("x", message_history=[])``."""
+    if _is_pydantic_ai_framework_method(agent, method_name):
+        return True
+    return _pydantic_ai_method_accepts_history(getattr(agent, method_name, None))
+
+
+def _pydantic_ai_history(
+    agent: Any, said: list[dict[str, str]], target: Any = None
+) -> dict[str, Any]:
     """The run arguments that continue what was said.
 
     Pydantic AI leaves the agent's ``system_prompt`` out of a run that is given a history, so it
@@ -642,14 +859,22 @@ def _pydantic_ai_history(agent: Any, said: list[dict[str, str]]) -> dict[str, An
     """
     if not said:
         return {}
-    messages = importlib.import_module("pydantic_ai.messages")
+    try:
+        messages = importlib.import_module("pydantic_ai.messages")
+    except ImportError:
+        return {}
     history: list[Any] = [
         messages.ModelRequest(parts=[messages.UserPromptPart(content=turn["content"])])
         if turn["role"] == "user"
         else messages.ModelResponse(parts=[messages.TextPart(content=turn["content"])])
         for turn in said
     ]
-    if "capabilities" in inspect.signature(agent.run).parameters:
+    run_method = agent.run if target is None else target
+    try:
+        has_capabilities = "capabilities" in inspect.signature(run_method).parameters
+    except (TypeError, ValueError):
+        has_capabilities = False
+    if has_capabilities:
         try:
             reinject = importlib.import_module(
                 "pydantic_ai.capabilities"
@@ -672,31 +897,71 @@ def _pydantic_ai_history(agent: Any, said: list[dict[str, str]]) -> dict[str, An
     return {"message_history": history}
 
 
-def _wrap_pydantic_ai_agent(agent: Any) -> Any:
+def _wrap_pydantic_ai_agent(agent: Any, method_name: str = "run") -> Any:
     """Serve a Pydantic AI ``Agent``: each turn runs it on the conversation so far."""
-    accepts_conversation_id = (
-        "conversation_id" in inspect.signature(agent.run).parameters
+    target = getattr(agent, method_name)
+    try:
+        run_params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        run_params = {}
+    accepts_conversation_id = "conversation_id" in run_params
+    accepts_deps = "deps" in run_params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in run_params.values()
     )
     threads = _ThreadStates()
 
-    async def _run_pydantic_ai_agent(payload: dict[str, Any]) -> dict[str, Any]:
+    def _prepare(
+        payload: dict[str, Any],
+    ) -> tuple[str, list[dict[str, str]], str, dict[str, Any], Any]:
         utterance, said, thread_id = _split_turn(payload)
         state = threads.after(thread_id, said)
         if state is None:
-            kwargs = _pydantic_ai_history(agent, said)
+            kwargs = _pydantic_ai_history(agent, said, target=target)
             deps = _default_schema_instance(getattr(agent, "deps_type", None))
         else:
             kwargs = {"message_history": list(state[0])}
             deps = copy.copy(state[1])
-        if deps is not None:
+        if deps is not None and accepts_deps:
             kwargs["deps"] = deps
         if thread_id and accepts_conversation_id:
             kwargs["conversation_id"] = thread_id
-        result = await agent.run(utterance, **kwargs)
+        return utterance, said, thread_id, kwargs, deps
+
+    def _finish(
+        result: Any,
+        utterance: str,
+        said: list[dict[str, str]],
+        thread_id: str,
+        deps: Any,
+    ) -> dict[str, Any]:
         body = _json_body(result)
-        state = (list(result.all_messages()), deps)
-        threads.save(thread_id, said, utterance, body["content"], state)
+        all_messages = getattr(result, "all_messages", None)
+        if callable(all_messages):
+            state = (list(all_messages()), deps)
+            threads.save(thread_id, said, utterance, body["content"], state)
         return body
+
+    if method_name == "run_sync" and not inspect.iscoroutinefunction(target):
+
+        def _run_pydantic_ai_sync(payload: dict[str, Any]) -> Any:
+            utterance, said, thread_id, kwargs, deps = _prepare(payload)
+            result = target(utterance, **kwargs)
+            if inspect.isawaitable(result):
+
+                async def _await_result() -> dict[str, Any]:
+                    return _finish(await result, utterance, said, thread_id, deps)
+
+                return _await_result()
+            return _finish(result, utterance, said, thread_id, deps)
+
+        return _run_pydantic_ai_sync
+
+    async def _run_pydantic_ai_agent(payload: dict[str, Any]) -> dict[str, Any]:
+        utterance, said, thread_id, kwargs, deps = _prepare(payload)
+        result = target(utterance, **kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        return _finish(result, utterance, said, thread_id, deps)
 
     return _run_pydantic_ai_agent
 
@@ -751,12 +1016,27 @@ def _adapt_entrypoint(obj: Any) -> Any:
     """Serve a framework's agent object, or its bound ``run`` or ``run_sync``; else ``obj``."""
     if callable(obj):
         owner = getattr(obj, "__self__", None)
-        is_run = getattr(obj, "__name__", None) in ("run", "run_sync")
-        if is_run and _is_pydantic_ai_agent(owner):
-            return _wrap_pydantic_ai_agent(owner)
+        method_name = getattr(obj, "__name__", None)
+        if method_name == "run" and _is_pydantic_ai_agent(owner):
+            if _is_framework_pydantic_ai_run(owner, "run"):
+                return _wrap_pydantic_ai_agent(owner, method_name="run")
+            return obj
+        if method_name == "run_sync" and _is_pydantic_ai_agent(owner):
+            if _is_pydantic_ai_framework_method(
+                owner, "run_sync"
+            ) and _is_framework_pydantic_ai_run(owner, "run"):
+                return _wrap_pydantic_ai_agent(owner, method_name="run")
+            if _pydantic_ai_method_accepts_history(obj):
+                return _wrap_pydantic_ai_agent(owner, method_name="run_sync")
+            return obj
         return obj
     if _is_pydantic_ai_agent(obj):
-        return _wrap_pydantic_ai_agent(obj)
+        if _is_framework_pydantic_ai_run(obj, "run"):
+            return _wrap_pydantic_ai_agent(obj, method_name="run")
+        run_method = getattr(obj, "run", None)
+        if callable(run_method):
+            return run_method
+        return obj
     if _is_loaded_instance(obj, "agents", "Agent"):
         return _wrap_openai_agent(obj)
     return obj
@@ -783,6 +1063,7 @@ def _load_callback() -> Any:
     if parsed is None:
         raise RuntimeError(f"invalid ALK_CALLBACK_ENTRYPOINT: {target!r}")
     module_name, parts = parsed
+    bound_name: str | None = parts[-1]
     try:
         obj: Any = importlib.import_module(module_name)
         parent: Any = None
@@ -794,8 +1075,11 @@ def _load_callback() -> Any:
             params = list(inspect.signature(obj).parameters.values())
             if params and params[0].name == "self":
                 instance = _instantiate_class(parent, target)
-                obj = getattr(instance, parts[-1])
+                if bound_name in HAYHOOKS_API_METHODS:
+                    bound_name = _hayhooks_history_method(instance) or bound_name
+                obj = getattr(instance, bound_name)
         elif inspect.isclass(obj):
+            bound_name = None
             if any(
                 "__call__" in cls.__dict__
                 for cls in obj.__mro__
@@ -804,9 +1088,9 @@ def _load_callback() -> Any:
                 obj = _instantiate_class(obj, target)
             else:
                 instance = _instantiate_class(obj, target)
-                bound = None
-                for method_name in (
-                    *_hayhooks_run_methods(obj),
+                hayhooks_methods = _hayhooks_run_methods(obj)
+                method_names = (
+                    *hayhooks_methods,
                     "run",
                     "arun",
                     "ainvoke",
@@ -816,11 +1100,65 @@ def _load_callback() -> Any:
                     "execute",
                     "process",
                     "handle",
-                ):
-                    candidate = getattr(instance, method_name, None)
-                    if callable(candidate):
+                )
+                bound: Any = None
+                if hayhooks_methods:
+                    first_callable: Any = None
+                    first_name: str | None = None
+                    deferred_guess: tuple[Any, str] | None = None
+                    unfillable_api: tuple[Any, str] | None = None
+                    deferred_none: tuple[Any, str] | None = None
+                    for method_name in method_names:
+                        if (
+                            method_name not in HAYHOOKS_RUN_METHODS
+                            and deferred_guess is not None
+                        ):
+                            bound, bound_name = deferred_guess
+                            break
+                        candidate = getattr(instance, method_name, None)
+                        if not callable(candidate):
+                            continue
+                        if first_callable is None:
+                            first_callable = candidate
+                            first_name = method_name
+                        plan = plan_hayhooks_call(
+                            candidate, PROBE_PAYLOAD, method_name, probe=True
+                        )
+                        if plan is None:
+                            if (
+                                method_name in HAYHOOKS_API_METHODS
+                                and unfillable_api is None
+                            ):
+                                unfillable_api = (candidate, method_name)
+                            continue
+                        tier = plan[2]
+                        if tier == "guess":
+                            if deferred_guess is None:
+                                deferred_guess = (candidate, method_name)
+                            continue
+                        if tier == "none":
+                            if deferred_none is None:
+                                deferred_none = (candidate, method_name)
+                            continue
                         bound = candidate
+                        bound_name = method_name
                         break
+                    if bound is None and deferred_guess is not None:
+                        bound, bound_name = deferred_guess
+                    if bound is None and unfillable_api is not None:
+                        bound, bound_name = unfillable_api
+                    if bound is None and deferred_none is not None:
+                        bound, bound_name = deferred_none
+                    if bound is None:
+                        bound = first_callable
+                        bound_name = first_name
+                else:
+                    for method_name in method_names:
+                        candidate = getattr(instance, method_name, None)
+                        if callable(candidate):
+                            bound = candidate
+                            bound_name = method_name
+                            break
                 if bound is None:
                     methods = sorted(
                         m
@@ -843,7 +1181,7 @@ def _load_callback() -> Any:
         raise _CallbackNotCallableError(
             f"callback entrypoint is not callable: {target!r}"
         )
-    return _adapt_hayhooks_method(obj)
+    return _adapt_hayhooks_method(obj, method_name=bound_name)
 
 
 # Set by main(): the callback is loaded after the loop exists, and every coroutine runs
@@ -1287,48 +1625,100 @@ def _wants_agent_input(callback: Any, params: list[inspect.Parameter]) -> bool:
     return name == "agent_callback" and len(positional) == 1
 
 
-def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
-    utterance, messages, thread_id = _utterance_and_messages(payload)
-    try:
-        sig = inspect.signature(callback)
-    except (TypeError, ValueError):
-        return callback(
-            _build_agent_input(payload) if AgentInput is not None else utterance
-        )
+def _is_required_param(param: inspect.Parameter) -> bool:
+    return (
+        param.kind
+        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        and param.default is inspect.Parameter.empty
+    )
 
-    params = list(sig.parameters.values())
-    if not params:
-        return callback()
 
-    if _wants_agent_input(callback, params):
-        return callback(_build_agent_input(payload))
-
+def _match_introspection_params(
+    params: list[inspect.Parameter],
+) -> tuple[dict[str, str], bool]:
+    """Map parameter names to input slots ('utterance', 'messages', 'thread_id', 'payload')."""
     param_map = {p.name: p for p in params}
-    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
-    has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
-
-    bound_kwargs: dict[str, Any] = {}
+    bound: dict[str, str] = {}
+    has_prompt = False
     matched = False
     for name in _PROMPT_PARAMS:
         if name in param_map:
-            bound_kwargs[name] = utterance
+            bound[name] = "utterance"
+            has_prompt = True
             matched = True
             break
     for name in _MESSAGES_PARAMS:
         if name in param_map:
-            bound_kwargs[name] = messages
+            bound[name] = "messages"
             matched = True
             break
     for name in _THREAD_PARAMS:
         if name in param_map:
-            bound_kwargs[name] = thread_id
+            bound[name] = "thread_id"
+            break
+    if not has_prompt:
+        for name in _FALLBACK_PROMPT_PARAMS:
+            if name not in param_map:
+                continue
+            has_other_required = any(
+                _is_required_param(p) and p.name not in bound
+                for p in params
+                if p.name != name
+            )
+            if has_other_required:
+                continue
+            param = param_map[name]
+            if (
+                _is_required_param(param)
+                or param.default is None
+                or (isinstance(param.default, str) and not param.default.strip())
+            ):
+                bound[name] = "utterance"
+                matched = True
             break
     if not matched:
         for name in _PAYLOAD_PARAMS:
             if name in param_map:
-                bound_kwargs[name] = payload
+                bound[name] = "payload"
                 matched = True
                 break
+    return bound, matched
+
+
+PROBE_PAYLOAD: dict[str, Any] = {
+    "thread_id": "",
+    "messages": [{"role": "user", "content": ""}],
+    "new_message": {"role": "user", "content": ""},
+}
+
+
+def _plan_introspection_call(
+    sig: inspect.Signature,
+    callback: Any,
+    payload: dict[str, Any],
+    *,
+    probe: bool = False,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Build ``(pos_args, kw_args)`` for calling ``callback`` with ``payload``."""
+    utterance, messages, thread_id = _utterance_and_messages(payload)
+    params = list(sig.parameters.values())
+    if not params:
+        return [], {}
+
+    if _wants_agent_input(callback, params):
+        return [None if probe else _build_agent_input(payload)], {}
+
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+
+    slots = {
+        "utterance": utterance,
+        "messages": messages,
+        "thread_id": thread_id,
+        "payload": payload,
+    }
+    bound_slots, matched = _match_introspection_params(params)
+    bound_kwargs = {name: slots[slot] for name, slot in bound_slots.items()}
 
     if matched:
         pos_args: list[Any] = []
@@ -1339,7 +1729,7 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
                     pos_args.append(bound_kwargs[p.name])
                 else:
                     kw_args[p.name] = bound_kwargs[p.name]
-        return callback(*pos_args, **kw_args)
+        return pos_args, kw_args
 
     positional = [
         p
@@ -1351,18 +1741,46 @@ def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
         p for p in positional if p.default is inspect.Parameter.empty
     ]
     if not required_positional and has_var_kw:
-        return callback(
-            prompt=utterance,
-            message=utterance,
-            query=utterance,
-            task=utterance,
-            input=utterance,
-            messages=messages,
-            thread_id=thread_id,
-        )
+        return [], {
+            "prompt": utterance,
+            "message": utterance,
+            "query": utterance,
+            "task": utterance,
+            "input": utterance,
+            "messages": messages,
+            "thread_id": thread_id,
+        }
     if positional or has_var_pos:
-        return callback(utterance)
-    return callback()
+        return [utterance], {}
+    return [], {}
+
+
+def _can_fill_with_introspection(callback: Any) -> bool:
+    """Whether ``_call_with_introspection`` can bind every required parameter of ``callback``."""
+    try:
+        sig = inspect.signature(callback)
+    except (TypeError, ValueError):
+        return True
+    pos_args, kw_args = _plan_introspection_call(
+        sig, callback, PROBE_PAYLOAD, probe=True
+    )
+    try:
+        sig.bind(*pos_args, **kw_args)
+    except TypeError:
+        return False
+    return True
+
+
+def _call_with_introspection(callback: Any, payload: dict[str, Any]) -> Any:
+    try:
+        sig = inspect.signature(callback)
+    except (TypeError, ValueError):
+        utterance, _, _ = _utterance_and_messages(payload)
+        return callback(
+            _build_agent_input(payload) if AgentInput is not None else utterance
+        )
+    pos_args, kw_args = _plan_introspection_call(sig, callback, payload)
+    return callback(*pos_args, **kw_args)
 
 
 async def _drain_async_gen(gen: Any) -> Any:
@@ -1522,6 +1940,16 @@ class Handler(BaseHTTPRequestHandler):
                         "CLI command instead of kind='callable'"
                     ),
                     "content": "",
+                },
+            )
+        except _UnfillableCallableError as exc:
+            error_type = "TypeError"
+            self._respond(
+                500,
+                {
+                    "error": f"TypeError: {exc}",
+                    "content": "",
+                    "unfillable_callable": exc.report,
                 },
             )
         except Exception as exc:  # noqa: BLE001 - target errors cross the HTTP seam

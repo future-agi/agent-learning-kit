@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -621,6 +622,764 @@ def test_a_mark_from_an_earlier_seal_is_cleared_when_the_door_reaches_the_tool()
 
     contract = {"tool_entrypoints": [{"tool": "issue_refund", "mode": "import", "door_unreached": "old"}]}
     assert "door_unreached" not in with_door_unreached(contract, {})["tool_entrypoints"][0]
+
+
+def test_closure_made_tools_are_marked_door_unreached_and_not_held(tmp_path: Path):
+    """Closure-made tools classified as FACTORY_CREATED are marked DOOR_UNREACHED_FACTORY,
+    excluded from in_process_tools, and do not emit evidence_incomplete notices."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_FACTORY,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import evidence_notices, in_process_tools
+    from fi.alk.harness.world.runtime import Call
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    (agent_dir / "graph.py").write_text(
+        "def make_db_tools(db):\n"
+        "    def describe_schema() -> str: return 'tables'\n"
+        "    def run_sql(query: str) -> str: return query\n"
+        "    return [describe_schema, run_sql]\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "notes.py").write_text("def send_note(body: str) -> str: return body\n", encoding="utf-8")
+
+    entries = [
+        {"tool": "describe_schema", "mode": "import", "module": "agent.graph", "callable": "describe_schema"},
+        {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "run_sql"},
+        {"tool": "send_note", "mode": "import", "module": "agent.notes", "callable": "send_note"},
+    ]
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": e["tool"]} for e in entries],
+        "tool_entrypoints": entries,
+    }
+    factory = factory_unreached_tools(contract_body, tmp_path)
+    # With no source to read, nothing is called a factory tool.
+    assert factory_unreached_tools(contract_body, None) == []
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+
+    found = door_unreached_tools([agent, door], "agent", entries, "python", factory=factory)
+    assert found == {"describe_schema": DOOR_UNREACHED_FACTORY, "run_sql": DOOR_UNREACHED_FACTORY}
+
+    held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
+    assert held == {"send_note": {"action": "send_note"}}
+    calls = [Call(name=n, arguments={}, ok=True) for n in ("describe_schema", "run_sql", "send_note")]
+    log = [{"name": "send_note", "ok": True, "outcome": "committed", "arguments": {}}]
+    assert evidence_notices(log, calls, held) == []
+
+
+@pytest.mark.parametrize(
+    ("files", "entries"),
+    [
+        pytest.param(
+            {
+                "tools.py": (
+                    "def issue_refund(order_id: str): return order_id\n"
+                    "class Orders:\n"
+                    "    def lookup_order(self, order_id: str): return order_id\n"
+                ),
+            },
+            [
+                {"tool": "issue_refund", "mode": "import", "module": "agent.tools", "callable": "issue_refund"},
+                {
+                    "tool": "lookup_order",
+                    "mode": "construct",
+                    "module": "agent.tools",
+                    "callable": "Orders.lookup_order",
+                },
+            ],
+            id="top-level-and-class-method",
+        ),
+        pytest.param(
+            {
+                "impl.py": (
+                    "class Orders:\n    def lookup(self, oid: str): return oid\n"
+                    "class Toolkit:\n    def search(self, q: str): return [q]\n"
+                ),
+                "tools.py": (
+                    "from agent.impl import Orders, Toolkit\n"
+                    "toolkit = Toolkit()\n"
+                    "if (walrus_tool := (lambda x: x)): pass\n"
+                    "for _ in (1,):\n    def loop_tool(x: str): return x\n"
+                    "globals()['dyn_tool'] = lambda x: x\n"
+                ),
+            },
+            [
+                {"tool": "lookup", "mode": "construct", "module": "agent.tools", "callable": "Orders.lookup"},
+                {"tool": "search", "mode": "import", "module": "agent.tools", "callable": "toolkit.search"},
+                {"tool": "walrus_tool", "mode": "import", "module": "agent.tools", "callable": "walrus_tool"},
+                {"tool": "loop_tool", "mode": "import", "module": "agent.tools", "callable": "loop_tool"},
+                {"tool": "dyn_tool", "mode": "import", "module": "agent.tools", "callable": "dyn_tool"},
+            ],
+            id="non-factory-not-module-level-shapes",
+        ),
+        # The module binds the name when it runs, so the door reaches it by attribute; a same-named def nested in
+        # another function does not make it a factory tool.
+        pytest.param(
+            {
+                "tools.py": (
+                    "def _unused_factory():\n    def loop_tool(x): return x\n    return loop_tool\n"
+                    "for _ in (1,):\n    def loop_tool(x): return x\n"
+                ),
+            },
+            [{"tool": "loop_tool", "mode": "import", "module": "agent.tools", "callable": "loop_tool"}],
+            id="loop-def-with-same-named-nested-def",
+        ),
+        pytest.param(
+            {
+                "tools.py": (
+                    "def _unused_factory():\n    def dyn_tool(x): return x\n    return dyn_tool\n"
+                    "globals()['dyn_tool'] = lambda x: x\n"
+                ),
+            },
+            [{"tool": "dyn_tool", "mode": "import", "module": "agent.tools", "callable": "dyn_tool"}],
+            id="globals-write-with-same-named-nested-def",
+        ),
+        pytest.param(
+            {
+                "tools.py": (
+                    "def _unused_factory():\n"
+                    "    def declared(x): return x\n"
+                    "    def walrus(x): return x\n"
+                    "    def target(x): return x\n"
+                    "    class Owner:\n        def lookup(self, x): return x\n"
+                    "    return declared, walrus, target, Owner\n"
+                    "def _register():\n    global declared\n    declared = lambda x: x\n"
+                    "_register()\n"
+                    "if (walrus := (lambda x: x)): pass\n"
+                    "for target in (lambda x: x,): pass\n"
+                    "while True:\n    class Owner:\n        def lookup(self, x): return x\n    break\n"
+                ),
+            },
+            [
+                {"tool": "declared", "mode": "import", "module": "agent.tools", "callable": "declared"},
+                {"tool": "walrus", "mode": "import", "module": "agent.tools", "callable": "walrus"},
+                {"tool": "target", "mode": "import", "module": "agent.tools", "callable": "target"},
+                {"tool": "lookup", "mode": "construct", "module": "agent.tools", "callable": "Owner.lookup"},
+            ],
+            id="other-module-level-bindings-with-same-named-nested-defs",
+        ),
+    ],
+)
+def test_reachable_tools_stay_held_when_classified_from_source(
+    tmp_path: Path, files: dict[str, str], entries: list[dict]
+):
+    """Top-level tools and reachable non-factory NOT_MODULE_LEVEL shapes stay held by the door."""
+    from fi.alk.harness.bundle_author_v2 import (
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import in_process_tools
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    for name, content in files.items():
+        (agent_dir / name).write_text(content, encoding="utf-8")
+
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": e["tool"]} for e in entries],
+        "tool_entrypoints": entries,
+    }
+    factory = factory_unreached_tools(contract_body, tmp_path)
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+
+    assert factory == []
+    found = door_unreached_tools([agent, door], "agent", entries, "python", factory=factory)
+    assert found == {}
+    held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
+    assert set(held) == {e["tool"] for e in entries}
+
+
+_NESTED_TWIN = "def _unused_factory():\n    def twin(x): return x\n    return twin\n"
+_FACTORY = "def make():\n    def run_sql(q): return q\n    return run_sql\n"
+_TWIN = [("twin", "import", "twin")]
+_RUN_SQL = [("run_sql", "import", "run_sql")]
+# (module source, other files, [(tool, mode, callable)], {tool: static verdict}, tools the door cannot reach).
+# The verdicts are what `tool_bindings` gives without this mark: the marking must not move them.
+_SET_ON_M = "for _k, _v in [('twin', lambda x: x)]:\n    setattr(_m, _k, _v)\n"
+_HELD_TWIN = _NESTED_TWIN + "def _impl(x): return x\n"
+# Another file of the agent that hands out module objects and sets attributes on them.
+_HELPER = {
+    "helper.py": "import sys\ndef me(name): return sys.modules[name]\n"
+    "def expose(name, k, v): setattr(sys.modules[name], k, v)\n"
+    "def deco(f):\n    setattr(sys.modules[f.__module__], 'twin', f)\n    return f\n"
+}
+_FROM_HELPER = _HELD_TWIN + "from agent import helper\n"
+_IMPL2 = {"impl2.py": "def impl(x): return x\n"}
+_REGISTRAR_COMPUTED = (
+    "import sys\nfrom agent.impl2 import impl\n_k = 'twin'\n"
+    "def put(m, k, v): setattr(m, k, v)\nput(sys.modules['agent.tools'], _k, impl)\n"
+)
+_REGISTRAR_LITERAL = "import sys\nfrom agent.impl2 import impl\nsetattr(sys.modules['agent.tools'], 'twin', impl)\n"
+_DOOR_REACH_SHAPES = {
+    "for-loop-def-with-nested-twin": (
+        _NESTED_TWIN + "for _ in (1,):\n    def twin(x): return x\n", {}, _TWIN, {"twin": "factory_created"}, set()
+    ),
+    "globals-literal-write-with-nested-twin": (
+        _NESTED_TWIN + "globals()['twin'] = lambda x: x\n", {}, _TWIN, {"twin": "factory_created"}, set()
+    ),
+    # Known gap, as before: the door wraps the top-level copy, the agent calls the factory's.
+    "same-name-top-level-and-in-factory": (
+        "def run_sql(q): return q\n" + _FACTORY, {}, _RUN_SQL, {"run_sql": "bound"}, set()
+    ),
+    "factory-tool-beside-top-level-tool": (
+        "def make_db_tools(db):\n    def run_sql(q): return q\n    return [run_sql]\ndef send_note(b): return b\n",
+        {},
+        [*_RUN_SQL, ("send_note", "import", "send_note")],
+        {"run_sql": "factory_created", "send_note": "bound"},
+        {"run_sql"},
+    ),
+    "factory-method-on-top-level-class": (
+        "class Agent:\n    def build(self):\n        def run_sql(q): return q\n        return run_sql\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "factory-beside-a-globals-read": (
+        "def make_db_tools(db):\n    def run_sql(q): return q\n    return [run_sql]\n"
+        "def lookup(name): return globals().get(name)\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "nested-class-beside-a-globals-read": (
+        "def make():\n    class Owner:\n        def run_sql(self, q): return q\n    return Owner()\n"
+        "def lookup(name): return globals().get(name)\n",
+        {},
+        [("run_sql", "construct", "Owner.run_sql")],
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "for-loop-def-without-twin": (
+        "for _ in (1,):\n    def twin(x): return x\n", {}, _TWIN, {"twin": "not_module_level"}, set()
+    ),
+    "while-loop-def-with-nested-twin": (
+        _NESTED_TWIN + "_n = 0\nwhile _n < 1:\n    def twin(x): return x\n    _n += 1\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "with-block-def-with-nested-twin": (
+        "import contextlib\n" + _NESTED_TWIN + "with contextlib.nullcontext():\n    def twin(x): return x\n",
+        {},
+        _TWIN,
+        {"twin": "bound"},
+        set(),
+    ),
+    "try-except-def-with-nested-twin": (
+        _NESTED_TWIN + "try:\n    import not_a_real_module_xyz\nexcept ImportError:\n    def twin(x): return x\n",
+        {},
+        _TWIN,
+        {"twin": "bound"},
+        set(),
+    ),
+    "if-block-def-with-nested-twin": (
+        _NESTED_TWIN + "if True:\n    def twin(x): return x\n", {}, _TWIN, {"twin": "bound"}, set()
+    ),
+    "setattr-on-this-module-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "setattr(sys.modules[__name__], 'twin', lambda x: x)\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "module-level-exec-with-nested-twin": (
+        _NESTED_TWIN + "exec('def twin(x): return x')\n", {}, _TWIN, {"twin": "factory_created"}, set()
+    ),
+    "star-import-with-nested-twin": (
+        "from agent.impl import *\n" + _NESTED_TWIN,
+        {"impl.py": "def twin(x): return x\n"},
+        _TWIN,
+        {"twin": "bound"},
+        set(),
+    ),
+    "decorator-writes-globals-with-nested-twin": (
+        "def register(f):\n    globals()[f.__name__ + '_tool'] = f\n    return f\n"
+        "def _unused_factory():\n    def r_tool(x): return x\n    return r_tool\n"
+        "@register\ndef r(x): return x\n",
+        {},
+        [("r_tool", "import", "r_tool")],
+        {"r_tool": "factory_created"},
+        set(),
+    ),
+    "vars-write-with-nested-twin": (
+        _NESTED_TWIN + "vars()['twin'] = lambda x: x\n", {}, _TWIN, {"twin": "factory_created"}, set()
+    ),
+    "global-declared-in-a-function-run-at-import": (
+        "def init():\n    global twin\n    def twin(x): return x\ninit()\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "factory-beside-a-comprehension-variable": (
+        _FACTORY + "_names = [run_sql for run_sql in ('a',)]\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "factory-beside-an-except-as-name": (
+        _FACTORY + "try:\n    pass\nexcept Exception as run_sql:\n    pass\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "factory-beside-a-walrus-set-to-a-literal": (
+        _FACTORY + "if (run_sql := None):\n    pass\n", {}, _RUN_SQL, {"run_sql": "factory_created"}, {"run_sql"}
+    ),
+    # Forms the rule does not follow in detail: each may bind the name, so the tool is left unmarked.
+    "match-capture-with-nested-twin": (
+        _NESTED_TWIN + "def _impl(x): return x\nmatch _impl:\n    case twin:\n        pass\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "match-sequence-capture-with-nested-twin": (
+        _NESTED_TWIN + "def _impl(x): return x\nmatch [_impl]:\n    case [twin]:\n        pass\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "attribute-store-on-this-module-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "sys.modules[__name__].twin = lambda x: x\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "setattr-on-a-variable-holding-this-module-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "_m = sys.modules[__name__]\nsetattr(_m, 'twin', lambda x: x)\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    # A computed name set on anything that may be this module: still may bind, so the tool is left unmarked.
+    "computed-setattr-on-a-variable-holding-this-module-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "_m = sys.modules[__name__]\n" + _SET_ON_M,
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "computed-setattr-on-a-self-import-alias-with-nested-twin": (
+        _NESTED_TWIN + "import agent.tools as _m\n" + _SET_ON_M,
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "computed-setattr-on-an-import-call-result-with-nested-twin": (
+        "import importlib\n" + _NESTED_TWIN + "_m = importlib.import_module(__name__)\n" + _SET_ON_M,
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "computed-setattr-on-a-modules-lookup-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "_m = sys.modules.get(__name__)\n" + _SET_ON_M,
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "computed-setattr-on-a-module-passed-into-a-function-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "def _reg(m, k, v):\n    setattr(m, k, v)\n"
+        "_reg(sys.modules[__name__], 'twin', lambda x: x)\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    # The module object reached from another file, or the write handed on as a value: left unmarked.
+    "another-file-sets-the-attribute-by-module-name": (
+        _FROM_HELPER + "helper.expose(__name__, 'twin', _impl)\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "decorator-from-another-file-sets-the-attribute": (
+        _HELD_TWIN + "from agent.helper import deco\n@deco\ndef _x(x): return x\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "local-setattr-on-a-module-from-another-file": (
+        _FROM_HELPER + "def put(m, k, v): setattr(m, k, v)\nput(helper.me(__name__), 'twin', _impl)\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "setattr-handed-to-partial": (
+        _HELD_TWIN + "import sys, functools\nfunctools.partial(setattr, sys.modules[__name__])('twin', _impl)\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "dict-attribute-through-getattr": (
+        _HELD_TWIN + "import sys\ngetattr(sys.modules[__name__], '__dict__')['twin'] = _impl\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "vars-of-a-module-from-another-file": (
+        _FROM_HELPER + "vars(helper.me(__name__))['twin'] = _impl\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "dict-attribute-of-a-module-from-another-file": (
+        _FROM_HELPER + "helper.me(__name__).__dict__['twin'] = _impl\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "dunder-setattr-on-a-module-from-another-file": (
+        _FROM_HELPER + "helper.me(__name__).__setattr__('twin', _impl)\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "computed-setattr-on-a-module-from-another-file": (
+        _FROM_HELPER + "_k = 'twin'\nsetattr(helper.me(__name__), _k, _impl)\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "dict-update-on-a-module-from-another-file": (
+        _FROM_HELPER + "helper.me(__name__).__dict__.update({'twin': _impl})\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "another-file-sets-a-computed-name-during-this-import": (
+        _NESTED_TWIN + "import agent.registrar  # noqa\n",
+        {"registrar.py": _REGISTRAR_COMPUTED, **_IMPL2},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "another-file-sets-the-literal-name-during-this-import": (
+        _NESTED_TWIN + "import agent.registrar  # noqa\n",
+        {"registrar.py": _REGISTRAR_LITERAL, **_IMPL2},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "test-directory-file-sets-a-computed-name-during-this-import": (
+        _NESTED_TWIN + "import agent.tests.registrar  # noqa\n",
+        {"tests/__init__.py": "", "tests/registrar.py": _REGISTRAR_COMPUTED, **_IMPL2},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    # Common forms that touch no module: a factory tool beside them keeps its mark.
+    "factory-beside-vars-of-an-object": (
+        _FACTORY + "import argparse\ndef opts():\n    return vars(argparse.Namespace(a=1))\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "factory-beside-a-dict-attribute-read": (
+        _FACTORY + "def dump(o):\n    return dict(o.__dict__)\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "factory-beside-setattr-with-a-computed-name-on-an-object": (
+        _FACTORY + "def load(cfg, d):\n    for k, v in d.items():\n        setattr(cfg, k, v)\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "self-import-sets-the-attribute-with-nested-twin": (
+        _NESTED_TWIN + "import agent.tools as _self\n_self.twin = lambda x: x\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_DOOR_REACH_SHAPES))
+def test_the_factory_mark_lands_only_on_tools_the_door_cannot_reach(tmp_path: Path, shape: str):
+    """A tool the module binds when it runs is held by the door and gets no mark, even with a same-named def nested
+    elsewhere; a tool only ever made inside a function is marked, whatever else the module mentions its name in."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_FACTORY,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.tool_binding import tool_bindings
+
+    source, others, tools, verdicts, unreached = _DOOR_REACH_SHAPES[shape]
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    for name, content in {"__init__.py": "", "tools.py": source, **others}.items():
+        (agent_dir / name).parent.mkdir(exist_ok=True)
+        (agent_dir / name).write_text(content, encoding="utf-8")
+    entries = [{"tool": tool, "mode": mode, "module": "agent.tools", "callable": name} for tool, mode, name in tools]
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": entry["tool"]} for entry in entries],
+        "tool_entrypoints": entries,
+    }
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+
+    found = tool_bindings(AgentContract.model_validate(contract_body), tmp_path)
+    assert {tool: verdict.code.value for tool, verdict in found.items()} == verdicts
+    marks = door_unreached_tools(
+        [agent, door], "agent", entries, "python", factory=factory_unreached_tools(contract_body, tmp_path)
+    )
+    assert marks == dict.fromkeys(unreached, DOOR_UNREACHED_FACTORY)
+
+
+def test_shared_callable_and_script_reasons_unchanged_with_factory():
+    """DOOR_UNREACHED_SHARED and DOOR_UNREACHED_SCRIPT take precedence over factory marks."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_SCRIPT,
+        DOOR_UNREACHED_SHARED,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    entries = [
+        {"tool": "describe_records", "mode": "construct", "module": "app", "callable": "make_tools"},
+        {"tool": "query_records", "mode": "construct", "module": "app", "callable": "make_tools"},
+        {"tool": "issue_refund", "mode": "import", "module": "app", "callable": "issue_refund"},
+    ]
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "app.py"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    assert door_unreached_tools(
+        [agent, door], "agent", entries, "python", factory=["describe_records", "issue_refund"]
+    ) == {
+        "describe_records": DOOR_UNREACHED_SHARED,
+        "query_records": DOOR_UNREACHED_SHARED,
+        "issue_refund": DOOR_UNREACHED_SCRIPT,
+    }
+
+
+def test_reseal_preserves_factory_mark_and_clears_when_callable_changes(tmp_path: Path):
+    """Reseal carries DOOR_UNREACHED_FACTORY for unchanged (tool, module, callable) without agent source
+    and clears it when the entry moves to a different module/callable."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_author_v2 import DOOR_UNREACHED_FACTORY, WORLD_DOOR_PROCESS, _carry_contract
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    authoring, staging = tmp_path / "authoring", tmp_path / "staging"
+    authoring.mkdir()
+    staging.mkdir()
+    manifest = SimpleNamespace(
+        processes=[
+            SourceProcess(
+                name="agent",
+                working_directory="source",
+                run_command=["python", "-m", "agent.server"],
+                user=ProcessUser.SVC_AGENT,
+            ),
+            SourceProcess(
+                name=WORLD_DOOR_PROCESS,
+                working_directory="d",
+                run_command=["python", "server.py"],
+                user=ProcessUser.SVC_TOOLS,
+            ),
+        ],
+        metadata={},
+        runtime=SimpleNamespace(control_service="agent"),
+    )
+    describe = {"tool": "describe_schema", "mode": "import", "module": "agent.graph", "callable": "describe_schema"}
+    note = {"tool": "send_note", "mode": "import", "module": "agent.notes", "callable": "send_note"}
+    base = {"agent": "analyst", "runtime": {"language": "python"}}
+
+    def sealed_by_tool() -> dict[str, dict]:
+        sealed = json.loads((staging / "contract.json").read_text(encoding="utf-8"))
+        return {e["tool"]: e for e in sealed["tool_entrypoints"]}
+
+    (staging / "contract.json").write_text(
+        json.dumps({**base, "tool_entrypoints": [{**describe, "door_unreached": DOOR_UNREACHED_FACTORY}, note]}),
+        encoding="utf-8",
+    )
+    # Unrelated edit: factory mark is carried across reseal without source in staging.
+    (authoring / "contract.json").write_text(
+        json.dumps({**base, "notes": "edited", "tool_entrypoints": [describe, note]}),
+        encoding="utf-8",
+    )
+    assert _carry_contract(authoring, staging, manifest)[0] is True
+    by_tool = sealed_by_tool()
+    assert by_tool["describe_schema"].get("door_unreached") == DOOR_UNREACHED_FACTORY
+    assert "door_unreached" not in by_tool["send_note"]
+
+    # Moved to a new top-level module: old factory mark is cleared.
+    (authoring / "contract.json").write_text(
+        json.dumps({**base, "notes": "edited", "tool_entrypoints": [{**describe, "module": "agent.tools"}, note]}),
+        encoding="utf-8",
+    )
+    assert _carry_contract(authoring, staging, manifest)[0] is True
+    assert "door_unreached" not in sealed_by_tool()["describe_schema"]
+
+
+def _build_closure_tools_agent(tmp_path: Path, *, in_process: bool = True):
+    """A real build of an agent with two tools made inside a function and one at module level: the manifest and
+    the sealed contract. With `in_process` off the contract names no tool entry, so no door is planned."""
+    import sqlite3
+
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.job import HarnessJob
+
+    agent_dir = tmp_path / "source" / "agent"
+    agent_dir.mkdir(parents=True)
+    (tmp_path / "source" / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    (agent_dir / "graph.py").write_text(
+        "def make_db_tools(db):\n"
+        "    def describe_schema() -> str: return 'tables'\n"
+        "    def run_sql(query: str) -> str: return query\n"
+        "    return [describe_schema, run_sql]\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "notes.py").write_text("def send_note(body: str) -> str: return body\n", encoding="utf-8")
+    (agent_dir / "server.py").write_text(
+        "from agent.graph import make_db_tools\nfrom agent.notes import send_note\n", encoding="utf-8"
+    )
+
+    authoring = tmp_path / "authoring"
+    scenario = authoring / "scenarios" / "one"
+    (scenario / "checks").mkdir(parents=True)
+    (scenario / "scenario.json").write_text(
+        json.dumps({"name": "one", "instruction": "Test one", "sub_goals": ["works"]}), encoding="utf-8"
+    )
+    (scenario / "setup.py").write_text("def setup(world):\n    return None\n", encoding="utf-8")
+    (scenario / "ready.py").write_text("def ready(world):\n    return None\n", encoding="utf-8")
+    (scenario / "checks" / "works.py").write_text("def check(world, calls):\n    return None\n", encoding="utf-8")
+    modules = {"describe_schema": "agent.graph", "run_sql": "agent.graph", "send_note": "agent.notes"}
+    contract = {
+        "modality": "chat",
+        "data_store": {"kind": "none"},
+        "runtime": {
+            "language": "python",
+            "command": ["python", "-m", "agent.server"],
+            "workdir": ".",
+            "interface": {
+                "kind": "http",
+                "protocol": "openai_chat",
+                "port": 8080,
+                "path": "/v1/chat/completions",
+                "health_path": "/health",
+            },
+        },
+        "tools": [{"name": name, "args": [], "description": name} for name in modules],
+        "tool_entrypoints": [
+            {"tool": name, "mode": "import", "module": module, "callable": name}
+            for name, module in modules.items()
+            if in_process
+        ],
+    }
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-v2",
+            "run_id": "run-v2",
+            "execution": "hosted",
+            "source": {"kind": "archive", "archive_artifact_id": "source-1"},
+            "agent": {"connector": "auto", "secret_refs": {}},
+            "scenario_count": 1,
+            "metadata": {"generic_harness_v1": True},
+            "runtime": {"isolation": "dedicated_vm", "cpu_units": 2, "memory_mb": 4096, "parallelism": 1},
+        }
+    )
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(source=tmp_path / "source", job=job, authoring=authoring, output=output)
+    return manifest, json.loads((output / "contract.json").read_text(encoding="utf-8"))
+
+
+def test_a_build_seals_the_factory_mark_on_closure_made_tools(tmp_path: Path):
+    """Through the real build: an agent whose tools are made inside a function is sealed with those tools marked
+    door_unreached, and its module-level tool unmarked. Fails if the build stops passing its factory tools."""
+    from fi.alk.harness.bundle_author_v2 import DOOR_UNREACHED_FACTORY, WORLD_DOOR_PROCESS
+
+    manifest, sealed = _build_closure_tools_agent(tmp_path)
+
+    assert WORLD_DOOR_PROCESS in {process.name for process in manifest.processes}
+    assert {entry["tool"]: entry.get("door_unreached") for entry in sealed["tool_entrypoints"]} == {
+        "describe_schema": DOOR_UNREACHED_FACTORY,
+        "run_sql": DOOR_UNREACHED_FACTORY,
+        "send_note": None,
+    }
+
+
+def test_a_build_with_no_door_does_not_read_the_source_for_factory_tools(tmp_path: Path, monkeypatch):
+    """The factory list only feeds the door's marks, so a build that plans no door never computes it."""
+    from fi.alk.harness import bundle_author_v2
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("a build with no door read the source for factory tools")
+
+    monkeypatch.setattr(bundle_author_v2, "factory_unreached_tools", unexpected)
+
+    manifest, _sealed = _build_closure_tools_agent(tmp_path, in_process=False)
+
+    assert WORLD_DOOR_PROCESS not in {process.name for process in manifest.processes}
 
 
 _ROUTE_BOUND = [{"name": "lookup_order", "module": "app", "callable": "lookup_order"}]
