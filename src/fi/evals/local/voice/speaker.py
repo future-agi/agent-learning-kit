@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
+import numpy as np
 from pydantic import Field
 
 from fi.evals.metrics.base_metric import BaseMetric
 from fi.evals.types import BaseMetricInput
 
 from ._models import get_speaker_encoder, load_audio_waveform
+
+# The SpeechBrain ECAPA-TDNN encoders are trained on 16 kHz audio.
+_ENCODER_SAMPLE_RATE = 16000
 
 
 @dataclass(frozen=True)
@@ -66,10 +71,20 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
 
 
+def _as_batch(samples: list[float]) -> Any:
+    """One float32 waveform with shape ``[1, time]``: a torch tensor when torch is installed."""
+    batch = np.asarray([samples], dtype=np.float32)
+    try:
+        torch = importlib.import_module("torch")
+    except ImportError:
+        return batch
+    return torch.from_numpy(batch)
+
+
 def _encode_audio(audio_path: str, encoder: Any) -> list[float]:
-    samples, _ = load_audio_waveform(audio_path)
+    samples, _ = load_audio_waveform(audio_path, sample_rate=_ENCODER_SAMPLE_RATE)
     if hasattr(encoder, "encode_batch"):
-        raw = encoder.encode_batch([samples])
+        raw = encoder.encode_batch(_as_batch(samples))
     elif callable(encoder):
         raw = encoder(samples)
     else:
