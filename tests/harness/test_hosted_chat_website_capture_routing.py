@@ -10,14 +10,31 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from starlette.testclient import TestClient
+from test_cli_website_source import _materialized_blueprint
 
 from fi.alk.harness import browser_environment
 from fi.alk.harness import hosted_chat_entrypoint as hce
+from fi.alk.harness.bindings import BoundResult
+from fi.alk.harness.cua_certification import CertificationCheckResult
 from fi.alk.harness.failure_file import FAILURE_FILE
 from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
 from fi.alk.harness.job import SourceKind
+from fi.alk.harness.releases import ORIGINAL_HOST_HEADER, SITE_KEY_HEADER
+from fi.alk.harness.site_server import build_app
 from fi.alk.harness.url_gym import pipeline as url_gym_pipeline
-from fi.alk.harness.url_gym.blueprint import CaptureFailureCode, CaptureFailureError
+from fi.alk.harness.url_gym.blueprint import (
+    CaptureFailureCode,
+    CaptureFailureError,
+    MutationProbe,
+)
+from fi.alk.harness.url_gym.clone_integrity import (
+    CloneIntegrityContext,
+    check_clone_integrity,
+)
+from fi.alk.harness.url_gym.replay_archive import ReplayArchive
+from fi.alk.harness.world.snapshot import restore
+from fi.alk.harness.world.tools import WORLD_SERVER
 
 
 def _make_runtime(tmp_path: Path, job: dict) -> HostedChatRuntime:
@@ -121,7 +138,14 @@ def test_open_builder_runs_website_capture_pipeline_before_opening_builder(
     synthesized_contract = SimpleNamespace(name="demo-site", modality="browser")
     opened_with_contract: list[object] = []
 
-    async def fake_pipeline(job_spec, destination, *, emit, secrets_path=None):
+    async def fake_pipeline(
+        job_spec,
+        destination,
+        *,
+        emit,
+        secrets_path=None,
+        builder_adds_write_overlay=False,
+    ):
         captured_calls.append((job_spec, destination))
         emit("harness.stage.started", "capturing_site")
         job_spec.metadata["url_gym"] = {"track": "replay", "mode": "auto"}
@@ -236,3 +260,159 @@ def test_run_website_capture_failure_writes_failure_file_emits_message_and_stops
     assert call_args.args[0] == "assistant_message"
     assert call_args.kwargs["stage"] == "capturing_site"
     assert call_args.kwargs["payload"]["error"] == "website_capture_failed"
+
+
+class _ServedWorld:
+    """The builder's saved world behind the interface the site server calls."""
+
+    database_url = ""
+
+    def __init__(self, world: Any) -> None:
+        self.built = world
+        self.handlers = world.handlers
+
+    def call(self, tool: str, arguments: dict[str, Any]) -> BoundResult:
+        call = self.built.call(tool, arguments)
+        return BoundResult("ok" if call.ok else "fault", "", call.result, call.error)
+
+    def close(self) -> None:
+        self.built.close()
+
+
+def _clone_integrity(runtime: HostedChatRuntime) -> CertificationCheckResult:
+    metadata = runtime.job["metadata"]["url_gym"]
+    return check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=runtime.workspace,
+            track=metadata["track"],
+            metadata=metadata,
+            reference_renders=[
+                {
+                    "url": "https://docs.example.com/start",
+                    "console_errors": [],
+                    "page_errors": [],
+                    "csp_violations": [],
+                    "api_requests": 1,
+                    "reference_dhash": "0f0f0f0f0f0f0f0f",
+                    "actual_dhash": "0f0f0f0f0f0f0f0f",
+                    "reference_ax_tree": [{"role": "heading", "name": "Docs"}],
+                    "actual_ax_tree": [{"role": "heading", "name": "Docs"}],
+                }
+            ],
+        )
+    )
+
+
+@pytest.mark.parametrize("mode", ["auto", "hybrid"])
+def test_site_with_one_write_is_built_by_adding_a_write_overlay(
+    tmp_path: Path, mode: str
+) -> None:
+    """Every step from capture to serving is real except the remote browser and the model."""
+    job = _website_job("https://docs.example.com/start")
+    job["source"]["website"]["mode"] = mode
+    runtime = _make_runtime(tmp_path, job)
+    runtime._hosted_prompt = lambda: ""
+
+    async def capture(_website, destination: Path, _job, **_kwargs):
+        capture_dir = destination / "url-gym-capture"
+        write = MutationProbe(
+            method="POST",
+            url="https://docs.example.com/api/cart",
+            origin="https://docs.example.com",
+            path="/api/cart",
+        )
+        return _materialized_blueprint(capture_dir, mutations=(write,)), capture_dir
+
+    with patch.object(url_gym_pipeline, "capture_website", side_effect=capture):
+        outcome = asyncio.run(runtime._run_website_capture())
+
+    assert outcome["provenance"]["track"] == "hybrid"
+    assert runtime.job["metadata"]["simulated_sites"][0]["host"] == "docs-example.test"
+
+    stage = runtime._open_for_building(outcome["contract"])
+    builder = {tool.name: tool.handler for tool in stage.spec.servers[WORLD_SERVER].tools}
+
+    def use(tool: str, /, **arguments: Any) -> None:
+        reply = asyncio.run(builder[tool](arguments))
+        assert not reply.get("is_error"), reply
+
+    use("save_site")
+    unfinished = _clone_integrity(runtime)
+    assert unfinished.evidence["failed_sub_checks"] == ["route_aliases_and_overlay"]
+
+    use(
+        "create_schema",
+        sql="CREATE TABLE cart_items (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)",
+    )
+    use(
+        "write_site_handler",
+        name="add_to_cart",
+        parameters={"sku": {"type": "string"}},
+        code=(
+            "def handle(args, db):\n"
+            "    db.execute('INSERT INTO cart_items (sku) VALUES (?)', (args['sku'],))\n"
+            "    return {'sku': args['sku']}\n"
+        ),
+    )
+    use(
+        "save_route_aliases",
+        routes=[
+            {
+                "method": "POST",
+                "path_template": "/api/cart",
+                "tool": "add_to_cart",
+                "args": {"sku": {"kind": "json", "ref": "sku"}},
+                "status_ok": 201,
+            }
+        ],
+    )
+    use("save_site")
+    finished = _clone_integrity(runtime)
+    assert finished.passed, finished.to_dict()
+
+    use(
+        "write_simulator_prompt",
+        prompt="You are {{ persona }}. Your task: {{ instruction }}. " + "Stay in character. " * 20,
+    )
+    use(
+        "add_world_check",
+        name="cart_starts_empty",
+        code=(
+            "def check(world):\n"
+            "    return 'cart_items is missing' if 'cart_items' not in world.state() else None\n"
+        ),
+    )
+    use(
+        "add_sub_goal",
+        name="item_added",
+        what="The requested item is in the cart.",
+        check=(
+            "def check(world, calls):\n"
+            "    return None if world.state().get('cart_items') else 'the cart is empty'\n"
+        ),
+    )
+    use("save_world")
+
+    world = restore(runtime.workspace)
+    misses: list[dict[str, Any]] = []
+    with ReplayArchive.open(runtime.workspace / "replay") as archive:
+        app = build_app(
+            _ServedWorld(world),  # type: ignore[arg-type]
+            site_dir=runtime.workspace / "site",
+            site_key="site-key",
+            on_direct_access=lambda *_: None,
+            replay=archive,
+            replay_cursors={},
+            on_replay_miss=misses.append,
+        )
+        headers = {SITE_KEY_HEADER: "site-key", ORIGINAL_HOST_HEADER: "docs.example.com"}
+        with TestClient(app) as client:
+            page = client.get("/start", headers=headers)
+            added = client.post("/api/cart", headers=headers, json={"sku": "SKU-1"})
+            cart = world.state()["cart_items"]
+
+    assert page.status_code == 200
+    assert "Docs" in page.text
+    assert (added.status_code, added.json()) == (201, {"sku": "SKU-1"})
+    assert [row["sku"] for row in cart] == ["SKU-1"]
+    assert misses == []

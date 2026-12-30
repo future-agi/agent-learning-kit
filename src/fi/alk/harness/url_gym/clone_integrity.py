@@ -8,8 +8,9 @@ Verifies sealed offline bundle integrity across ``replay``, ``hybrid``, and
 3. API miss rate ``< 2%`` (``replay`` and ``hybrid`` tracks only), excluding
    static assets and telemetry/beacon stubs.
 4. Route aliases / write overlay validation against ``tools.json`` (``hybrid``
-   and ``clone`` tracks only), optional response-shape conformance, and
-   browser-action-only solutions on ``hybrid``.
+   and ``clone`` tracks only), optional response-shape conformance, and on
+   ``hybrid`` a write route when capture saw write endpoints and
+   browser-action-only solutions.
 5. Structural fidelity: AX-landmark recall ``>= 0.7`` and dHash Hamming
    distance ``<= 18`` on ``>= 80%`` of reference routes (when reference data
    is present).
@@ -26,12 +27,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from ..certification import CheckStatus
 from ..cua_certification import CertificationCheckResult, URL_GYM_PRE_CHECK_NAMES
 from ..releases import ReleaseError
 from ..visual_evidence import compute_dhash, hamming_distance
 from . import scrub
-from .blueprint import UrlGymTrack
+from .blueprint import SiteBlueprint, UrlGymTrack
+from .classify import _collect_mutation_endpoints
 from .replay_matcher import STATIC_ASSET_EXTENSIONS
 from .route_aliases import RouteAliasError, parse_route_aliases
 
@@ -1104,6 +1108,45 @@ def _scenario_solution_steps(scenario: Any) -> tuple[str, list[str]]:
     return key, tools
 
 
+def _captured_write_endpoints(ctx: CloneIntegrityContext) -> list[str] | None:
+    """Write endpoints seen during capture; ``None`` when neither record of them is readable."""
+    endpoints: set[str] = set()
+    recorded = False
+    declared = ctx.metadata.get("mutation_endpoints")
+    if isinstance(declared, (list, tuple)):
+        recorded = True
+        endpoints.update(str(item) for item in declared)
+    bp_dir = _resolve_blueprint_dir(ctx)
+    if bp_dir is not None:
+        try:
+            blueprint = SiteBlueprint.model_validate(
+                _load_json_file(bp_dir / "blueprint.json")
+            )
+        except ValidationError:
+            # A missing or partial blueprint says nothing about writes; the metadata still may.
+            pass
+        else:
+            recorded = True
+            endpoints.update(_collect_mutation_endpoints(blueprint))
+    return sorted(endpoints) if recorded else None
+
+
+def _missing_write_overlay_error(ctx: CloneIntegrityContext) -> str | None:
+    """Why a hybrid bundle without a write route is unfinished; ``None`` when the site has no writes."""
+    endpoints = _captured_write_endpoints(ctx)
+    if endpoints is None:
+        return (
+            "hybrid bundle has no write_overlay write route and no record of the captured "
+            "write endpoints"
+        )
+    if not endpoints:
+        return None
+    return (
+        "hybrid bundle has no write_overlay route for its captured write endpoints "
+        f"({', '.join(endpoints[:8])}); bind each to a handler with save_route_aliases"
+    )
+
+
 def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, Any]:
     if ctx.track == UrlGymTrack.REPLAY.value:
         return {
@@ -1117,6 +1160,7 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
     total_aliases = 0
     checked_sources: list[str] = []
     has_write_overlay_routes = False
+    has_write_route = False
 
     # 1. Check site_routes.json if present
     for routes_path in _site_routes_candidates(ctx.bundle_root):
@@ -1160,6 +1204,7 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
         try:
             table = parse_route_aliases(write_overlay, known_tools=known_tools)
             total_aliases += len(table.routes)
+            has_write_route |= any(alias.method != "GET" for alias in table.routes)
         except RouteAliasError as exc:
             alias_errors.append(f"write_overlay: {exc}")
 
@@ -1171,6 +1216,13 @@ def _check_route_aliases_and_overlay(ctx: CloneIntegrityContext) -> dict[str, An
         alias_errors.append(
             "hybrid bundle declares write_overlay routes but tools.json has 0 registered tools"
         )
+    if (
+        ctx.track == UrlGymTrack.HYBRID.value
+        and not alias_errors
+        and not has_write_route
+        and (missing_overlay := _missing_write_overlay_error(ctx))
+    ):
+        alias_errors.append(missing_overlay)
 
     # 3. Optional overlay response-shape conformance (actual keys >= captured keys, recursively)
     shape_errors: list[str] = []
@@ -1568,6 +1620,10 @@ def check_clone_integrity(
             "track": resolved.track,
             "sub_checks": sub_checks,
             "failed_sub_checks": failed_sub_checks,
+            # Repair feedback quotes `failures`, so the builder reads what to change.
+            "failures": list(
+                sub_checks["route_aliases_and_overlay"].get("alias_errors", ())
+            ),
         },
     )
 

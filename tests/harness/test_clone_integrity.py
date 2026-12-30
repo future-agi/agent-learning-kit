@@ -24,6 +24,7 @@ from fi.alk.harness.authoring_runtime_validation import (
     RepairProblem,
     _certify_surface,
     _cua_certification_repair_phase,
+    _format_cua_cert_detail,
     _resolve_url_gym_blueprint_root,
     _resolve_url_gym_secret_values,
 )
@@ -39,6 +40,7 @@ from fi.alk.harness.cua_certification import (
 from fi.alk.harness.job import SourceKind
 from fi.alk.harness.releases import ReleaseError
 from fi.alk.harness.scenario import Persona, Scenario, Step, SurfaceTask
+from fi.alk.harness.url_gym.blueprint import MutationProbe, SiteBlueprint
 from fi.alk.harness.url_gym.clone_integrity import (
     CloneIntegrityContext,
     check_clone_integrity,
@@ -650,6 +652,78 @@ def test_clone_integrity_fails_on_unknown_overlay_tool_and_hybrid_direct_tool_so
         "direct_tool_violations"
     ]
     assert violations == [{"scenario": "direct-tool-cheat", "direct_tools": ["add_to_cart"]}]
+
+
+_CART_READ = {"method": "GET", "path_template": "/api/cart", "tool": "get_cart"}
+_CART_WRITE = {"method": "POST", "path_template": "/api/cart", "tool": "add_to_cart"}
+
+
+@pytest.mark.parametrize(
+    ("overlay", "metadata", "error"),
+    [
+        ([], {"mutation_endpoints": ["POST /api/cart"]}, "POST /api/cart"),
+        ([_CART_READ], {"mutation_endpoints": ["POST /api/cart"]}, "save_route_aliases"),
+        ([], {}, "no record of the captured write endpoints"),
+        ([_CART_WRITE], {"mutation_endpoints": ["POST /api/cart"]}, None),
+        ([], {"mutation_endpoints": []}, None),
+    ],
+    ids=["empty", "read-only", "unknown-writes", "write-route", "site-without-writes"],
+)
+def test_clone_integrity_needs_a_write_route_for_captured_writes(
+    tmp_path: Path, overlay: list[dict[str, Any]], metadata: dict[str, Any], error: str | None
+) -> None:
+    _write_tools_json(tmp_path, ["add_to_cart", "get_cart"])
+    _write_replay_manifest(tmp_path, write_overlay=overlay)
+    result = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=tmp_path,
+            track="hybrid",
+            metadata=metadata,
+            reference_renders=[_clean_render("https://docs.acme.com/")],
+            replay_misses=[],
+            total_api_requests=10,
+        )
+    )
+    if error is None:
+        assert result.passed, result.to_dict()
+        return
+    assert result.evidence["failed_sub_checks"] == ["route_aliases_and_overlay"]
+    assert error in _format_cua_cert_detail(result)
+
+
+def test_clone_integrity_reads_captured_writes_from_the_bundled_blueprint(
+    tmp_path: Path,
+) -> None:
+    _write_replay_manifest(tmp_path, write_overlay=[])
+    blueprint = SiteBlueprint(
+        target_url="https://docs.acme.com/",
+        canonical_slug="docs-acme",
+        capture_epoch_ms=1_733_700_000_000,
+        prng_seed=1,
+        mutations=(
+            MutationProbe(
+                method="POST",
+                url="https://docs.acme.com/api/cart",
+                origin="https://docs.acme.com",
+                path="/api/cart",
+            ),
+        ),
+    )
+    (tmp_path / "blueprint").mkdir()
+    (tmp_path / "blueprint" / "blueprint.json").write_text(
+        blueprint.model_dump_json(), encoding="utf-8"
+    )
+    result = check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=tmp_path,
+            track="hybrid",
+            metadata={"mutation_endpoints": []},
+            reference_renders=[_clean_render("https://docs.acme.com/")],
+            replay_misses=[],
+            total_api_requests=10,
+        )
+    )
+    assert "POST /api/cart" in result.evidence["failures"][0]
 
 
 def test_clone_integrity_structural_recall_and_dhash_thresholds(tmp_path: Path) -> None:
