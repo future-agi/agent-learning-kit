@@ -1758,11 +1758,9 @@ async def _auto_stages(
                     # scenarios, but must not start customer Compose/Docker resources on the control
                     # plane worker merely to describe them.
                     skip_source_provision=authoring_only or is_website_job,
-                    # A source-free provider or website build has no local agent source entrypoint.
-                    external_runtime=(
-                        (authoring_only and session_kind == "provider")
-                        or is_website_job
-                    ),
+                    # Only a source-free provider keeps its tools and data elsewhere. A captured
+                    # website runs from this world, so its tables and solutions belong here.
+                    external_runtime=authoring_only and session_kind == "provider",
                     reviewed=reviewed,
                 ),
             ),

@@ -1777,6 +1777,12 @@ def _infer_site_handler_mutates(code: str) -> bool:
     )
 
 
+def _is_replay_site(contract: AgentContract) -> bool:
+    """Whether the world only serves a website's captured pages, so it has no data to hold."""
+    url_gym = contract.base_environment.get("url_gym")
+    return isinstance(url_gym, dict) and url_gym.get("track") == "replay"
+
+
 _MAX_WORLD_CHECK_REWRITES = 4
 _BLIND_SAVE_STUCK_THRESHOLD = 3
 
@@ -3403,6 +3409,7 @@ def world_tools(
         """Whether this world is empty because the agent has nothing for it to hold."""
         return (
             holds_no_business_state(contract)
+            or _is_replay_site(contract)
             or external_runtime
             or native_runtime
             or _runtime_only()
