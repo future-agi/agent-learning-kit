@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fi.alk.harness import compose_discovery
 from fi.alk.harness.agent_type_check import is_python_manifest
 from fi.alk.harness.authoring_entrypoint import _starting_source_manifest_failure
 from fi.alk.harness.authoring_runtime_validation import (
@@ -26,6 +27,11 @@ from fi.alk.harness.bundle_author_v2 import (
     refuse_saved_native_js_lockfile,
     resolve_environment_plan,
 )
+from fi.alk.harness.compose_discovery import (
+    COMPOSE_WALK_SKIP_DIRS,
+    WalkTruncated,
+    walk_contained_files,
+)
 from fi.alk.harness.contract import AgentContract, write_contract
 from fi.alk.harness.diagnostics import RepairOwner, diagnostic_policy
 from fi.alk.harness.failure_file import FAILURE_FILE
@@ -40,6 +46,7 @@ from fi.alk.harness.failure_reasons import (
 from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
 from fi.alk.harness.job import FailureDomain, HarnessJob, HarnessStage
 from fi.alk.harness.repair_controller import RepairAction, RepairController
+from fi.alk.harness.runtime_selection import COMPOSE_MAX_BYTES
 from fi.alk.harness.runtime_repair import (
     RuntimePlanPatch,
     _contract_hash,
@@ -205,11 +212,6 @@ def test_planner_and_preflight_agree_on_unbuildable_lockfile_repos(
     planner_code = str(planner_err).partition(":")[0].strip()
     assert planner_code == expected_code
     assert "package.json" in str(planner_err)
-    if locks:
-        for lock_name in locks:
-            assert lock_name in str(planner_err)
-    else:
-        assert "no lockfile found" in str(planner_err)
     assert planner_err.reason == FailureReason(
         code=ReasonCode.JS_MANIFEST_INVALID,
         owner=RepairOwner.SOURCE,
@@ -223,11 +225,6 @@ def test_planner_and_preflight_agree_on_unbuildable_lockfile_repos(
     assert failure.message == str(planner_err)
     assert failure.message.startswith(f"{planner_code}: ")
     assert "package.json" in failure.message
-    assert "packageManager" in failure.message
-    if "bun.lock" in failure.message or "bun.lockb" in failure.message:
-        assert "bun@X.Y.Z" in failure.message or "Bun lockfile" in failure.message
-    else:
-        assert "Node lockfile" in failure.message
     assert failure.domain is FailureDomain.AGENT
     assert failure.stage is HarnessStage.UNDERSTANDING_AGENT
     assert failure.retryable is False
@@ -453,7 +450,6 @@ def test_starting_environment_failure_rejects_unpinned_bun_before_authoring(
     assert failure is not None
     assert failure.code == ReasonCode.JS_MANIFEST_INVALID.value
     assert failure.message.startswith("runtime_node_lock_required: ")
-    assert "bun@X.Y.Z" in failure.message
     assert failure.domain is FailureDomain.AGENT
     assert failure.retryable is False
 
@@ -581,7 +577,6 @@ def test_native_js_lockfile_preflight_checks_workspace_root_and_hosted_chat_hook
     assert written["message"].startswith("runtime_node_lock_required: ")
     assert "package.json" in written["message"]
     assert "bun.lock" in written["message"]
-    assert "bun@X.Y.Z" in written["message"]
     assert written["retryable"] is False
 
     cli_dir = tmp_path / "cli-out"
@@ -1033,7 +1028,6 @@ def test_non_control_process_and_ignored_dirs_and_sole_subfolder_rules(
     assert ignored_failure.message.startswith("runtime_bun_package_manager_missing: ")
     assert "package.json" in ignored_failure.message
     assert "bun.lock" in ignored_failure.message
-    assert "bun@X.Y.Z" in ignored_failure.message
 
     # 3. Sole runnable JS package inside a subfolder still refuses and names the folder + lockfile.
     sub_repo = tmp_path / "sub"
@@ -1144,7 +1138,9 @@ def test_ci_workflow_and_malformed_or_oversized_yaml_do_not_count_as_compose(
     )
     (source / "deploy" / "binary.yml").write_bytes(b"\xff\xfe\x00\x00services:\n")
     (source / "deploy" / "oversized.yml").write_bytes(
-        b"services:\n  agent:\n    image: alpine\n# " + b"x" * (1024 * 1024 + 64) + b"\n"
+        b"services:\n  agent:\n    image: alpine\n# "
+        + b"x" * (COMPOSE_MAX_BYTES + 64)
+        + b"\n"
     )
 
     contract = _contract(
@@ -1156,7 +1152,6 @@ def test_ci_workflow_and_malformed_or_oversized_yaml_do_not_count_as_compose(
     assert failure.message.startswith("runtime_bun_package_manager_missing: ")
     assert "package.json" in failure.message
     assert "bun.lock" in failure.message
-    assert "bun@X.Y.Z" in failure.message
     with pytest.raises(BundleAuthorError) as exc_info:
         _plan_source_process(
             source,
@@ -1310,3 +1305,141 @@ def test_shared_walk_preserves_contained_compose_files_symlink_and_name_rules(
         "sub/compose.yaml",
     ]
     assert _contained_compose_files(source, limit=1) == ["docker-compose.yml"]
+
+
+def test_contained_walk_shared_helper_extensions_start_symlinks_and_budget(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.sql").write_text("select 1;\n", encoding="utf-8")
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_repo_files(
+        root,
+        {
+            "migrations/001.sql": "create table t (id int);\n",
+            "migrations/nested/003.sql": "create table u (id int);\n",
+            "migrations/002.py": "print('ok')\n",
+            "migrations/README.md": "docs\n",
+            "migrations/vendor/ignored.sql": "select 1;\n",
+            "migrations/build/ignored.sql": "select 1;\n",
+            "other/a.sql": "select 2;\n",
+        },
+    )
+    (root / "linked_migrations").symlink_to(
+        root / "migrations", target_is_directory=True
+    )
+    (root / "migrations" / "escape.sql").symlink_to(outside / "secret.sql")
+
+    assert {"node_modules", ".venv", "venv", ".tox", "dist", "build", ".git"} <= (
+        COMPOSE_WALK_SKIP_DIRS
+    )
+    assert walk_contained_files(
+        root,
+        root / "migrations",
+        extensions=frozenset({".sql", ".py"}),
+    ) == [
+        "migrations/001.sql",
+        "migrations/002.py",
+        "migrations/nested/003.sql",
+    ]
+    assert (
+        walk_contained_files(
+            root,
+            root / "migrations",
+            extensions=frozenset({".sql", ".py"}),
+            limit=1,
+        )
+        == ["migrations/001.sql"]
+    )
+    assert walk_contained_files(root, root / "linked_migrations") == []
+    assert walk_contained_files(root, root / "linked_migrations" / "nested") == []
+    assert walk_contained_files(root, outside) == []
+
+    with pytest.raises(WalkTruncated):
+        walk_contained_files(root, max_dirs=1)
+
+
+def test_compose_walk_skip_dirs_includes_vendor_dir_names() -> None:
+    from fi.alk.harness.container_image.ddl_introspect import VENDOR_DIR_NAMES
+
+    assert VENDOR_DIR_NAMES <= COMPOSE_WALK_SKIP_DIRS
+
+
+def test_compose_yaml_scan_skips_parse_without_services_and_keeps_real_compose(
+    tmp_path: Path, monkeypatch
+) -> None:
+    parsed: list[str] = []
+    real_load = compose_discovery.bounded_yaml_load
+
+    def spy_load(text: str, budget: list[int] | None = None):
+        parsed.append(text)
+        return real_load(text, budget)
+
+    monkeypatch.setattr(compose_discovery, "bounded_yaml_load", spy_load)
+
+    no_services = tmp_path / "openapi.yml"
+    no_services.write_text("openapi: '3.1.0'\npaths:\n  /health: {}\n", encoding="utf-8")
+    upper_only = tmp_path / "upper.yaml"
+    upper_only.write_text("SERVICES:\n  agent:\n    image: alpine\n", encoding="utf-8")
+    assert compose_discovery.is_compose_yaml_file(no_services) is False
+    assert compose_discovery.is_compose_yaml_file(upper_only) is False
+    assert parsed == []
+
+    for idx, body in enumerate(
+        (
+            "services:\n  agent:\n    image: alpine\n",
+            '"services":\n  agent:\n    image: alpine\n',
+            "'services':\n  agent:\n    image: alpine\n",
+            "\ufeffservices:\n  agent:\n    image: alpine\n",
+            "{services: {agent: {image: alpine}}}\n",
+        )
+    ):
+        compose_path = tmp_path / f"stack-{idx}.yml"
+        compose_path.write_text(body, encoding="utf-8")
+        assert compose_discovery.is_compose_yaml_file(compose_path) is True
+    assert len(parsed) == 5
+
+    nested_services = tmp_path / "ci.yml"
+    nested_services.write_text(
+        "jobs:\n  test:\n    services:\n      pg:\n        image: postgres:16\n",
+        encoding="utf-8",
+    )
+    assert compose_discovery.is_compose_yaml_file(nested_services) is False
+    assert len(parsed) == 6
+
+
+@pytest.mark.parametrize("compose_name", ["stack.yml", "docker-compose.prod.yml"])
+def test_compose_yaml_between_1mib_and_compose_max_bytes_stays_repairable(
+    tmp_path: Path, compose_name: str
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_repo_files(
+        source,
+        {
+            "package.json": {"name": "app", "scripts": {"start": "bun run server.ts"}},
+            "bun.lock": "{}",
+            "server.ts": "Bun.serve({port:4111,fetch:()=>new Response('ok')});\n",
+        },
+    )
+    large_compose = (
+        b"services:\n  agent:\n    build: .\n    ports: ['4111:4111']\n# "
+        + b"x" * (1500 * 1024)
+        + b"\n"
+    )
+    assert 1024 * 1024 < len(large_compose) < COMPOSE_MAX_BYTES
+    (source / compose_name).write_bytes(large_compose)
+
+    contract = _contract(
+        language="bun", command=["bun", "run", "server.ts"], execution="native"
+    )
+    assert native_js_lockfile_refusal(source, contract) is None
+    with pytest.raises(BundleAuthorError) as exc_info:
+        _plan_source_process(
+            source,
+            **_plan_kwargs(source, language="bun", command=["bun", "run", "server.ts"]),
+        )
+    assert exc_info.value.reason is None

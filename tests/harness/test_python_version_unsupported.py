@@ -2098,28 +2098,138 @@ def test_hosted_truncated_escape_hatch_walk_fails_open_as_repairable(
     assert _source_has_python_escape_hatch(repo, repo, max_dirs=5) is False
     assert _source_has_python_escape_hatch(repo, repo, max_dirs=3) is True
 
-    # End-to-end hosted plan stays repairable when the default walk budget is exceeded.
+    # With COMPOSE_WALK_MAX_DIRS (4096), a 600-dir hosted 3.15-only repo is refused early
+    # instead of truncating at the old 500-dir limit.
     monkeypatch.undo()
     _set_hosted_env(monkeypatch)
-    large_repo = tmp_path / "large"
-    large_repo.mkdir()
-    (large_repo / "agent.py").write_text("print(1)\n", encoding="utf-8")
-    (large_repo / "pyproject.toml").write_text(
+    repo_600 = tmp_path / "repo_600"
+    repo_600.mkdir()
+    (repo_600 / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (repo_600 / "pyproject.toml").write_text(
         '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.15.*"\n',
         encoding="utf-8",
     )
-    (large_repo / ".python-version").write_text("3.15\n", encoding="utf-8")
-    for idx in range(505):
-        (large_repo / f"sub_{idx:03d}").mkdir()
+    (repo_600 / ".python-version").write_text("3.15\n", encoding="utf-8")
+    for idx in range(600):
+        (repo_600 / f"sub_{idx:03d}").mkdir()
 
-    assert repo_admits_shipped_python(large_repo, large_repo) is True
+    assert _source_has_python_escape_hatch(repo_600, repo_600, max_dirs=500) is True
+    assert _source_has_python_escape_hatch(repo_600, repo_600) is False
+    assert repo_admits_shipped_python(repo_600, repo_600) is False
+    with pytest.raises(BundleAuthorError) as refused_exc:
+        _plan_python(
+            repo_600,
+            name="agent",
+            root=repo_600,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert refused_exc.value.reason is not None
+    assert refused_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+    # End-to-end hosted plan stays repairable when the configured walk budget is exceeded.
+    monkeypatch.setattr(gr, "COMPOSE_WALK_MAX_DIRS", 5)
+    truncated_repo = tmp_path / "truncated"
+    truncated_repo.mkdir()
+    (truncated_repo / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (truncated_repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.15.*"\n',
+        encoding="utf-8",
+    )
+    (truncated_repo / ".python-version").write_text("3.15\n", encoding="utf-8")
+    for idx in range(10):
+        (truncated_repo / f"sub_{idx:02d}").mkdir()
+
+    assert repo_admits_shipped_python(truncated_repo, truncated_repo) is True
     with pytest.raises(BundleAuthorError) as plan_exc:
         _plan_python(
-            large_repo,
+            truncated_repo,
             name="agent",
-            root=large_repo,
+            root=truncated_repo,
             entry="agent.py",
             control=True,
             needs_secrets=False,
         )
     assert plan_exc.value.reason is None
+
+
+@pytest.mark.parametrize(
+    ("poetry_python", "expected_admits"),
+    [
+        ("^3.15", False),
+        (">=3.15", False),
+        ("~3.10", False),
+        ("~3.10.4", False),
+        ("^3.10,<3.11", False),
+        ("3.15.*", False),
+        ("3.15", False),
+        ("^3.12", True),
+        ("^3.10", True),
+        ("~3.12", True),
+        (">=3.11,<3.14", True),
+        ("3.12.*", True),
+        ("3.12", True),
+        ("*", None),
+        ("^3.10 || ^3.12", None),
+        ({"version": "^3.15"}, None),
+    ],
+)
+def test_poetry_python_constraint_admissibility_matrix(
+    poetry_python: object,
+    expected_admits: bool | None,
+) -> None:
+    doc = {"tool": {"poetry": {"name": "sib", "dependencies": {"python": poetry_python}}}}
+    assert _pyproject_admits_native_python(doc) is expected_admits
+
+
+@pytest.mark.parametrize(
+    ("sibling_python", "expect_repairable"),
+    [
+        ("^3.15", False),
+        ("~3.10", False),
+        ("^3.12", True),
+        (">=3.11,<3.14", True),
+        ("^3.10 || ^3.15", True),
+    ],
+)
+def test_hosted_poetry_sibling_escape_hatch_respects_poetry_python_constraint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sibling_python: str,
+    expect_repairable: bool,
+) -> None:
+    _set_hosted_env(monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.15.*"\n',
+        encoding="utf-8",
+    )
+    (repo / ".python-version").write_text("3.15\n", encoding="utf-8")
+
+    sibling = repo / "worker"
+    sibling.mkdir()
+    (sibling / "pyproject.toml").write_text(
+        '[tool.poetry]\nname = "worker"\nversion = "0.1.0"\n'
+        f'[tool.poetry.dependencies]\npython = "{sibling_python}"\n',
+        encoding="utf-8",
+    )
+    (sibling / "poetry.lock").write_text("# lock\n", encoding="utf-8")
+
+    assert repo_admits_shipped_python(repo, repo) is expect_repairable
+    with pytest.raises(BundleAuthorError) as plan_exc:
+        _plan_python(
+            repo,
+            name="agent",
+            root=repo,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    if expect_repairable:
+        assert plan_exc.value.reason is None
+    else:
+        assert plan_exc.value.reason is not None
+        assert plan_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED

@@ -144,8 +144,20 @@ _JSONRPC_ERROR_FIELD_KEYS = frozenset({"code", "message", "data"})
 _JSONRPC_NOTIFICATION_KEYS = frozenset({"jsonrpc", "method", "params"})
 
 
-def _jsonrpc_error_object_detail(obj: Any) -> str | None:
-    """Return a concise description when ``obj`` is a strict JSON-RPC 2.0 Section 5 error object."""
+class JsonRpcErrorEnvelopeError(RuntimeError):
+    """Raised when a command outputs only JSON-RPC 2.0 error envelope(s)."""
+
+    def __init__(self, code: int, detail: str) -> None:
+        self.code = code
+        super().__init__(
+            "submitted command returned a JSON-RPC 2.0 error envelope instead of a chat "
+            f"response ({detail}); stdio JSON-RPC/ACP/MCP servers cannot be driven "
+            "as plain-text command chat interfaces"
+        )
+
+
+def _jsonrpc_error_object_detail(obj: Any) -> tuple[int, str] | None:
+    """Return ``(code, detail)`` when ``obj`` is a strict JSON-RPC 2.0 Section 5 error object."""
     if not isinstance(obj, dict) or obj.keys() != _JSONRPC_ERROR_KEYS:
         return None
     if obj["jsonrpc"] != "2.0":
@@ -166,7 +178,7 @@ def _jsonrpc_error_object_detail(obj: Any) -> str | None:
     data = error.get("data")
     if isinstance(data, str) and data.strip():
         detail += f": {data.strip()[:200]}"
-    return detail
+    return code, detail
 
 
 def _is_jsonrpc_notification(obj: Any) -> bool:
@@ -180,15 +192,17 @@ def _is_jsonrpc_notification(obj: Any) -> bool:
     )
 
 
-def _jsonrpc_error_value_detail(parsed: Any) -> tuple[bool, str | None]:
-    """Return ``(valid_frame, first_error_detail)`` for a parsed JSON-RPC frame or batch."""
+def _jsonrpc_error_value_detail(
+    parsed: Any,
+) -> tuple[bool, tuple[int, str] | None]:
+    """Return ``(valid_frame, first_error)`` for a parsed JSON-RPC frame or batch."""
     single = _jsonrpc_error_object_detail(parsed)
     if single is not None:
         return True, single
     if _is_jsonrpc_notification(parsed):
         return True, None
     if isinstance(parsed, list) and parsed:
-        first_detail: str | None = None
+        first_detail: tuple[int, str] | None = None
         for elem in parsed:
             elem_detail = _jsonrpc_error_object_detail(elem)
             if elem_detail is not None:
@@ -201,8 +215,8 @@ def _jsonrpc_error_value_detail(parsed: Any) -> tuple[bool, str | None]:
     return False, None
 
 
-def _jsonrpc_error_detail(text: str) -> str | None:
-    """Return a detail string when the entire reply consists strictly of JSON-RPC 2.0 error
+def _jsonrpc_error_info(text: str) -> tuple[int, str] | None:
+    """Return ``(code, detail)`` when the entire reply consists strictly of JSON-RPC 2.0 error
     envelope object(s) (optionally preceded by npm/yarn/pnpm ``> pkg@ver start`` script banner
     lines or accompanied by JSON-RPC notifications, across a single object, batch array, or
     NDJSON lines)."""
@@ -226,7 +240,7 @@ def _jsonrpc_error_detail(text: str) -> str | None:
         non_empty = [line.strip() for line in payload.splitlines() if line.strip()]
         if len(non_empty) < 2:
             return None
-        first_detail: str | None = None
+        first_detail: tuple[int, str] | None = None
         for line in non_empty:
             if not line.startswith(("{", "[")):
                 return None
@@ -244,6 +258,13 @@ def _jsonrpc_error_detail(text: str) -> str | None:
     return detail if valid else None
 
 
+def _jsonrpc_error_detail(text: str) -> str | None:
+    """Return a detail string when the entire reply consists strictly of JSON-RPC 2.0 error
+    envelope object(s), matching ``chat_readiness._jsonrpc_error_detail``."""
+    info = _jsonrpc_error_info(text)
+    return info[1] if info is not None else None
+
+
 def _response_text(stdout: str, stderr: str) -> str:
     cleaned = _ANSI.sub("", stdout).strip()
     if cleaned:
@@ -252,13 +273,10 @@ def _response_text(stdout: str, stderr: str) -> str:
             raise RuntimeError(
                 "submitted command produced only an OpenTelemetry tracing startup banner and no chat response"
             )
-        jsonrpc_error = _jsonrpc_error_detail(reply)
+        jsonrpc_error = _jsonrpc_error_info(reply)
         if jsonrpc_error is not None:
-            raise RuntimeError(
-                "submitted command returned a JSON-RPC 2.0 error envelope instead of a chat "
-                f"response ({jsonrpc_error}); stdio JSON-RPC/ACP/MCP servers cannot be driven "
-                "as plain-text command chat interfaces"
-            )
+            code, detail = jsonrpc_error
+            raise JsonRpcErrorEnvelopeError(code, detail)
         return reply[-20_000:]
     detail = _ANSI.sub("", stderr).strip()
     if detail:
@@ -408,7 +426,11 @@ def _invoke(
             stdin_data = ""
         elif mode is InputMode.STDIN_TEXT:
             argv, _ = _expand_command(COMMAND, utterance, environment)
-            stdin_data = utterance if utterance.endswith("\n") else utterance + "\n"
+            stdin_data = (
+                utterance
+                if (not utterance or utterance.endswith("\n"))
+                else utterance + "\n"
+            )
         else:
             argv, _ = _expand_command(COMMAND, utterance, environment)
             stdin_mode = os.environ.get("ALK_SUBPROCESS_STDIN_MODE", "").strip().lower()

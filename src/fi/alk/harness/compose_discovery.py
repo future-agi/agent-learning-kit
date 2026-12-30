@@ -1,11 +1,13 @@
-"""Shared bounded Compose-file discovery for repository preflight and runtime planning.
+"""Shared bounded Compose-file discovery and contained file walker.
 
-Neutral module imported at top level by both ``bundle_author_v2`` and ``generated_runtime``
-so both callers apply identical Compose-file detection rules without circular imports:
-standard Compose filenames (without skipping dot-folders such as ``.docker`` or
-``.devcontainer``), plus any contained ``.yml``/``.yaml`` file (except ``pnpm-lock.yaml``)
-whose parsed YAML document has a top-level ``services`` mapping within bounded per-file
-and cumulative byte budgets, failing open when the directory or YAML budget is exhausted.
+Neutral module imported at top level by ``bundle_author_v2``, ``generated_runtime``, and
+``source_schema.live`` without circular imports. Provides a bounded contained-file walker
+plus identical Compose-file detection rules: standard Compose filenames (without skipping
+dot-folders such as ``.docker`` or ``.devcontainer``), plus any contained ``.yml``/``.yaml``
+file (except ``pnpm-lock.yaml``) whose parsed YAML document has a top-level ``services``
+mapping within bounded per-file (``COMPOSE_MAX_BYTES``) and cumulative byte budgets,
+short-circuiting files without ``services`` and failing open when the directory or YAML
+budget is exhausted.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from pathlib import Path
 
 import yaml
 
-from .runtime_selection import COMPOSE_FILE_NAMES, bounded_yaml_load
+from .runtime_selection import COMPOSE_FILE_NAMES, COMPOSE_MAX_BYTES, bounded_yaml_load
 
 # Matches container_image.ddl_introspect.VENDOR_DIR_NAMES plus local virtual-env/build trees,
 # defined without importing container_image.__init__ (which pulls in prove -> tools ->
@@ -37,7 +39,7 @@ COMPOSE_WALK_SKIP_DIRS = frozenset(
     }
 )
 COMPOSE_WALK_MAX_DIRS = 4096
-COMPOSE_YAML_MAX_FILE_BYTES = 1024 * 1024
+COMPOSE_YAML_MAX_FILE_BYTES = COMPOSE_MAX_BYTES
 COMPOSE_YAML_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 
 
@@ -46,31 +48,61 @@ class WalkTruncated(Exception):
 
 
 def iter_contained_files(
-    source: Path,
+    root: Path,
+    start: Path | None = None,
     *,
     match: Callable[[Path], bool] | None = None,
+    extensions: frozenset[str] | None = None,
     skip_dirs: frozenset[str] = COMPOSE_WALK_SKIP_DIRS,
     keep_dirs: Iterable[Path] = (),
     skip_hidden: bool = False,
     allow_file_symlinks: bool = False,
     max_dirs: int | None = None,
 ) -> Iterator[tuple[Path, str]]:
-    """Yield ``(candidate, rel_posix)`` for matching regular files contained inside ``source``.
+    """Yield ``(candidate, rel_posix)`` for matching regular files contained inside ``root``.
 
-    Skips directory symlinks, ``.git``, ``skip_dirs`` (and optionally dot-directories) except
-    resolved directories in ``keep_dirs``, and any file whose resolved path escapes ``source``
-    (or any file symlink unless ``allow_file_symlinks`` is True). Raises ``WalkTruncated``
-    when ``max_dirs`` is exceeded.
+    Starts walking at ``start`` (defaulting to ``root``). Skips directory symlinks, ``.git``,
+    ``skip_dirs`` (and optionally dot-directories) except resolved directories in ``keep_dirs``,
+    and any file whose resolved path escapes ``root`` (or any file symlink unless
+    ``allow_file_symlinks`` is True). Raises ``WalkTruncated`` when ``max_dirs`` is exceeded.
     """
-    if not source.is_dir() or source.is_symlink():
+    walk_start = root if start is None else start
+    if not walk_start.is_dir() or walk_start.is_symlink():
         return
     try:
-        resolved_root = source.resolve()
+        resolved_root = root.resolve()
+        resolved_start = walk_start.resolve()
     except OSError:
         return
-    kept = frozenset(keep_dirs)
+    if not resolved_start.is_relative_to(resolved_root):
+        return
+    if start is not None:
+        try:
+            rel_start = walk_start.relative_to(root)
+            ancestor = root
+        except ValueError:
+            try:
+                rel_start = walk_start.relative_to(resolved_root)
+                ancestor = resolved_root
+            except ValueError:
+                rel_start = resolved_start.relative_to(resolved_root)
+                ancestor = resolved_root
+        for part in rel_start.parts:
+            ancestor = ancestor / part
+            try:
+                if ancestor.is_symlink():
+                    return
+            except OSError:
+                return
+    kept_resolved: list[Path] = []
+    for item in keep_dirs:
+        try:
+            kept_resolved.append(item.resolve())
+        except OSError:
+            continue
+    kept = frozenset(kept_resolved)
     visited_dirs = 0
-    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(resolved_start, followlinks=False):
         visited_dirs += 1
         if max_dirs is not None and visited_dirs > max_dirs:
             raise WalkTruncated
@@ -90,6 +122,8 @@ def iter_contained_files(
         ]
         for filename in sorted(filenames):
             candidate = current / filename
+            if extensions is not None and candidate.suffix.lower() not in extensions:
+                continue
             if match is not None and not match(candidate):
                 continue
             if (
@@ -105,6 +139,40 @@ def iter_contained_files(
             yield candidate, candidate.relative_to(resolved_root).as_posix()
 
 
+def walk_contained_files(
+    root: Path,
+    start: Path | None = None,
+    *,
+    match: Callable[[Path], bool] | None = None,
+    extensions: frozenset[str] | None = None,
+    skip_dirs: frozenset[str] = COMPOSE_WALK_SKIP_DIRS,
+    keep_dirs: Iterable[Path] = (),
+    skip_hidden: bool = False,
+    allow_file_symlinks: bool = False,
+    limit: int = 1024,
+    max_dirs: int | None = None,
+) -> list[str]:
+    """Return sorted relative POSIX paths for up to ``limit`` contained regular files."""
+    if limit <= 0:
+        return []
+    found: list[str] = []
+    for _, rel in iter_contained_files(
+        root,
+        start,
+        match=match,
+        extensions=extensions,
+        skip_dirs=skip_dirs,
+        keep_dirs=keep_dirs,
+        skip_hidden=skip_hidden,
+        allow_file_symlinks=allow_file_symlinks,
+        max_dirs=max_dirs,
+    ):
+        found.append(rel)
+        if len(found) >= limit:
+            return sorted(found)
+    return sorted(found)
+
+
 def contained_compose_files(
     source: Path,
     *,
@@ -113,17 +181,13 @@ def contained_compose_files(
     max_dirs: int | None = None,
 ) -> list[str]:
     """Return sorted relative POSIX paths to non-symlink Compose files inside ``source``."""
-    found: list[str] = []
-    for _, rel in iter_contained_files(
+    return walk_contained_files(
         source,
         match=lambda path: path.name in COMPOSE_FILE_NAMES,
         keep_dirs=keep_dirs,
+        limit=limit,
         max_dirs=max_dirs,
-    ):
-        found.append(rel)
-        if len(found) >= limit:
-            return sorted(found)
-    return sorted(found)
+    )
 
 
 def is_yaml_file(path: Path) -> bool:
@@ -155,6 +219,8 @@ def is_compose_yaml_file(
         remaining_bytes[0] -= len(raw)
         if remaining_bytes[0] < 0:
             raise WalkTruncated
+    if b"services" not in raw:
+        return False
     try:
         text = raw.decode("utf-8").lstrip("\ufeff")
         doc = bounded_yaml_load(text)

@@ -2641,3 +2641,84 @@ def test_call_runner_fatal_error_preserves_target_default_model_before_target_pr
     assert 'model "claude-3-opus-20240229" not found' in err.detail
     assert "sk-ant-secret1234567890" not in err.detail
     assert "sim-secret-model-token" not in err.detail
+
+
+def test_filter_harness_diagnostic_redactions_preserves_non_secret_target_config_and_blocks_bypasses():
+    """Bug #37: non-secret target config (LLM ID/family, local bind host, port, booleans,
+    log levels, tuning timeouts) must not shred diagnostic logs, while real secrets, private
+    hosts, PINs, simulator vars, and platform-reserved vars stay strictly redacted."""
+    from fi._diagnostics import sanitize_diagnostic
+    from fi.alk.harness.process_diagnostics import filter_harness_diagnostic_redactions
+
+    target_env = {
+        "OPENAI_API_KEY": "sk-proj-supersecretkey123456",
+        "DEFAULT_LLM": "gpt-4o-mini",
+        "DEFAULT_LLM_FAMILY": "unknown",
+        "SERVER_HOST": "0.0.0.0",
+        "BIND_HOST": "127.0.0.1",
+        "LOCAL_HOST": "localhost",
+        "SERVER_PORT": "11435",
+        "DEBUG": "false",
+        "AUTO_RELOAD": "0",
+        "HEADLESS": "1",
+        "LOG_LEVEL": "info",
+        "BACKEND_REQUEST_TIMEOUT": "60",
+        "MAX_TURNS": "20",
+        "TEMPERATURE": "0.2",
+    }
+    purposes = {k: "target_provider" for k in target_env}
+    filtered = filter_harness_diagnostic_redactions(target_env, purposes=purposes)
+    assert filtered == {"OPENAI_API_KEY": "sk-proj-supersecretkey123456"}
+
+    # Replicate i04387ldkszvspnp4gmaf Uvicorn + world_actors diagnostics:
+    sample_log = (
+        "INFO: default_llm: gpt-4o-mini\n"
+        "INFO: default_llm_family: unknown\n"
+        "INFO: server_host: 0.0.0.0\n"
+        "INFO: server_port: 11435\n"
+        "INFO: Uvicorn running on http://0.0.0.0:11435 (Press CTRL+C to quit)\n"
+        '{"door": "unknown", "no_change": "unknown", '
+        '"note": "so what they changed is unknown.", '
+        '"leak": "sk-proj-supersecretkey123456"}\n'
+    )
+    cleaned = sanitize_diagnostic(sample_log, filtered)
+    assert "sk-proj-supersecretkey123456" not in cleaned
+    assert "http://0.0.0.0:11435" in cleaned
+    assert "default_llm: gpt-4o-mini" in cleaned
+    assert "default_llm_family: unknown" in cleaned
+    assert '"door": "unknown"' in cleaned
+    assert '"no_change": "unknown"' in cleaned
+    assert "so what they changed is unknown." in cleaned
+
+    # Adversarial bypasses MUST all stay strictly redacted.
+    must_keep = {
+        "BANK_PIN": "12345",
+        "VERIFY_OTP": "84729",
+        "HOST": "api.example.com",
+        "SERVER_HOST": "10.0.1.5",
+        "SERVER_PORT": "99999",
+        "ZERO_PORT": "0",
+        "SECRET_PORT": "8000",
+        "AUTH_LLM": "gpt-4o",
+        "SIM_PORT": "8000",
+        "SIMULATOR_PORT": "8000",
+        "ALK_PORT": "8000",
+        "TOKEN_DEBUG": "1",
+        "API_KEY": "true",
+        "AUTH_HOST": "localhost",
+        "ADMIN_PASSPHRASE": "true",
+        "MAX_TOKENS": "4096",
+        "SOME_ARBITRARY_NUMBER": "11435",
+        "UNICODE_PORT": "٨٠٠٠",
+        "UNICODE_TIMEOUT": "٦٠",
+        "WHITESPACE_PORT": "8000 ",
+        "CONTROL_BOOL": "true\x00",
+    }
+    must_keep_purposes = {
+        k: ("simulator_provider" if k == "SIM_PORT" else "target_provider")
+        for k in must_keep
+    }
+    assert (
+        filter_harness_diagnostic_redactions(must_keep, purposes=must_keep_purposes)
+        == must_keep
+    )

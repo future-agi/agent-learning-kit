@@ -31,7 +31,11 @@ from packaging.utils import canonicalize_name
 if TYPE_CHECKING:
     from packaging.specifiers import SpecifierSet
 
-from .compose_discovery import ancestor_dirs_within, has_compose_file
+from .compose_discovery import (
+    COMPOSE_WALK_MAX_DIRS,
+    ancestor_dirs_within,
+    has_compose_file,
+)
 from .diagnostics import DiagnosticLocation, RepairOwner
 from .failure_reasons import (
     FailureReason,
@@ -560,7 +564,7 @@ def _source_has_python_escape_hatch(
     current_root: Path,
     *,
     max_depth: int = 4,
-    max_dirs: int = 500,
+    max_dirs: int | None = None,
 ) -> bool:
     """Return True when the repository has a Compose file or another runnable Python package
     (outside ``current_root``) that admits at least one shipped Python minor, or when the
@@ -580,11 +584,12 @@ def _source_has_python_escape_hatch(
     if not repo_root.is_dir():
         return False
 
+    effective_max_dirs = COMPOSE_WALK_MAX_DIRS if max_dirs is None else max_dirs
     keep_dirs = ancestor_dirs_within(repo_root, (active_root,))
     if has_compose_file(
         repo_root,
         keep_dirs=keep_dirs,
-        max_dirs=max_dirs,
+        max_dirs=effective_max_dirs,
     ):
         return True
 
@@ -592,7 +597,7 @@ def _source_has_python_escape_hatch(
     queue: deque[tuple[Path, int]] = deque([(repo_root, 0)])
     visited = 0
     while queue:
-        if visited >= max_dirs:
+        if visited >= effective_max_dirs:
             return True
         folder, depth = queue.popleft()
         visited += 1
@@ -702,14 +707,82 @@ def _uv_environment_filter(
     return environments, supported
 
 
+_POETRY_CARET_TILDE_RE = re.compile(r"^([~^])(\d+)(?:\.(\d+))?(?:\.(\d+))?$")
+_POETRY_BARE_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,2}$")
+_POETRY_WILDCARD_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*\.\*$")
+_PEP440_OPERATOR_PREFIXES = ("===", "~=", "==", "!=", ">=", "<=", ">", "<")
+
+
+def _poetry_python_specifier(document: dict[str, Any]) -> SpecifierSet | None:
+    """Translate a simple ``[tool.poetry.dependencies].python`` string to a PEP 440 ``SpecifierSet``.
+
+    Returns ``None`` (failing open) when absent, unconstrained (``*``), structured as a table/list,
+    or using complex Poetry expressions such as ``||`` unions or pre-release tags.
+    """
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+    tool = document.get("tool")
+    poetry = tool.get("poetry") if isinstance(tool, dict) else None
+    deps = poetry.get("dependencies") if isinstance(poetry, dict) else None
+    raw = deps.get("python") if isinstance(deps, dict) else None
+    if not isinstance(raw, str):
+        return None
+    spec_text = raw.strip()
+    if not spec_text or spec_text == "*" or "||" in spec_text:
+        return None
+    translated: list[str] = []
+    for raw_part in spec_text.split(","):
+        part = raw_part.strip()
+        if not part:
+            return None
+        if part == "*":
+            continue
+        if part.startswith(_PEP440_OPERATOR_PREFIXES):
+            translated.append(part)
+            continue
+        if match := _POETRY_CARET_TILDE_RE.fullmatch(part):
+            op, major_s, minor_s, patch_s = match.groups()
+            major = int(major_s)
+            minor = int(minor_s) if minor_s is not None else None
+            patch = int(patch_s) if patch_s is not None else None
+            lower = f"{major}.{minor or 0}.{patch or 0}"
+            if op == "^":
+                if major > 0 or minor is None:
+                    upper = f"{major + 1}.0.0"
+                elif minor > 0 or patch is None:
+                    upper = f"0.{minor + 1}.0"
+                else:
+                    upper = f"0.0.{patch + 1}"
+            else:
+                upper = (
+                    f"{major + 1}.0.0"
+                    if minor is None
+                    else f"{major}.{minor + 1}.0"
+                )
+            translated.append(f">={lower},<{upper}")
+            continue
+        if _POETRY_WILDCARD_VERSION_RE.fullmatch(part) or _POETRY_BARE_VERSION_RE.fullmatch(
+            part
+        ):
+            translated.append(f"=={part}")
+            continue
+        return None
+    if not translated:
+        return None
+    try:
+        return SpecifierSet(",".join(translated))
+    except InvalidSpecifier:
+        return None
+
+
 def _pyproject_admits_native_python(document: dict[str, Any]) -> bool | None:
     """Return whether ``pyproject.toml`` Python constraints admit any shipped interpreter.
 
-    Returns ``False`` when ``project.requires-python`` and/or Python-only
-    ``[tool.uv].environments`` exclude every minor in ``_NATIVE_PYTHONS``, ``True``
-    when those project constraints are present and admit at least one shipped minor,
-    or ``None`` when no constraining Python metadata is declared or ``requires-python``
-    cannot be parsed.
+    Returns ``False`` when ``project.requires-python``, ``[tool.poetry.dependencies].python``,
+    and/or Python-only ``[tool.uv].environments`` exclude every minor in ``_NATIVE_PYTHONS``,
+    ``True`` when those project constraints are present and admit at least one shipped minor,
+    or ``None`` when no constraining Python metadata is declared or the constraint cannot be
+    parsed unambiguously.
     """
     from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
@@ -729,6 +802,12 @@ def _pyproject_admits_native_python(document: dict[str, Any]) -> bool | None:
             return None
         return any(
             specifier_admits_minor(candidate, project) and supported(candidate)
+            for candidate in _NATIVE_PYTHONS
+        )
+    poetry_spec = _poetry_python_specifier(document)
+    if poetry_spec is not None:
+        return any(
+            specifier_admits_minor(candidate, poetry_spec) and supported(candidate)
             for candidate in _NATIVE_PYTHONS
         )
     if environments and not all(
@@ -824,6 +903,7 @@ def _python_language_version(
         if (
             re.fullmatch(r"3\.\d+", declared)
             and supported(declared)
+            and (not interpreter_selector or specifier_admits_minor(declared, project))
             and (not hosted_native or declared in _NATIVE_PYTHONS)
         ):
             if interpreter_selector:

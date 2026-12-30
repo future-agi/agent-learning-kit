@@ -1075,11 +1075,15 @@ def test_runtime_patch_allows_hoisted_runner_launched_by_source_or_installed_bin
     [
         'ENTRYPOINT ["/sbin/tini", "--"]\nCMD ["tsx", "src/agent.ts"]\n',
         'ENTRYPOINT ["/sbin/tini", "-g", "-e", "143", "--"]\nCMD tsx src/agent.ts\n',
+        'ENTRYPOINT ["/tini-static", "--"]\nCMD ["tsx", "src/agent.ts"]\n',
+        'ENTRYPOINT ["/tini-static", "-g", "-p", "SIGTERM", "--"]\nCMD ["node", "--import", "tsx", "src/agent.ts"]\n',
         'ENTRYPOINT ["/usr/bin/dumb-init", "--"]\nCMD ["node", "--import", "tsx", "src/agent.ts"]\n',
         'ENTRYPOINT ["dumb-init", "--rewrite", "15:2", "--"]\nCMD ["tsx", "src/agent.ts"]\n',
         'CMD ["dumb-init", "tsx", "src/agent.ts"]\n',
         'ENTRYPOINT ["docker-entrypoint.sh"]\nCMD ["tsx", "src/agent.ts"]\n',
         'ENTRYPOINT ["./docker-entrypoint.sh", "--"]\nCMD ["node", "--import", "tsx", "src/agent.ts"]\n',
+        'ENTRYPOINT ["./entrypoint.sh"]\nCMD ["tsx", "src/agent.ts"]\n',
+        'ENTRYPOINT ["/app/custom-entrypoint.sh", "--"]\nCMD ["node", "--import", "tsx", "src/agent.ts"]\n',
     ],
 )
 @pytest.mark.parametrize(
@@ -1138,9 +1142,88 @@ def test_runtime_patch_allows_hoisted_runner_behind_dockerfile_entrypoint_wrappe
     "dockerfile_text",
     [
         (
+            "FROM node:22 AS base\n"
+            'CMD ["tsx", "src/agent.ts"]\n'
+            "FROM base\n"
+            "COPY . .\n"
+        ),
+        (
+            "FROM node:22 AS base\n"
+            'ENTRYPOINT ["tsx"]\n'
+            "FROM base AS run\n"
+            'CMD ["src/agent.ts"]\n'
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "repaired_command",
+    [
+        ["tsx", "src/agent.ts"],
+        ["./node_modules/.bin/tsx", "src/agent.ts"],
+        ["node", "--import", "tsx", "src/agent.ts"],
+    ],
+)
+def test_runtime_patch_allows_hoisted_runner_inherited_from_base_stage(
+    tmp_path: Path, dockerfile_text: str, repaired_command: list[str]
+) -> None:
+    """A final stage inheriting CMD or ENTRYPOINT via FROM <stage> authorizes that runner."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "agent.ts").write_text(
+        "console.log('ready');\n", encoding="utf-8"
+    )
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "inherited-stage-agent",
+                "dependencies": {"@langchain/langgraph-cli": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
+    http_iface = RuntimeInterface(kind="http", port=3000, path="/chat")
+    contract = AgentContract(
+        agent="inherited-stage-agent",
+        runtime=Runtime(
+            language="node", command=["node", "dist/agent.js"], interface=http_iface
+        ),
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=Runtime(language="node", command=repaired_command, interface=http_iface),
+        evidence_paths=("package.json", "Dockerfile", "src/agent.ts"),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Use the runner inherited by the final Dockerfile stage.",
+    )
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+    )
+    assert repaired.runtime is not None
+    assert repaired.runtime.command == repaired_command
+
+
+@pytest.mark.parametrize(
+    "dockerfile_text",
+    [
+        (
             "FROM node:22 AS build\n"
             "CMD tsx src/agent.ts\n"
             "FROM node:22-slim\n"
+            'CMD ["node", "dist/agent.js"]\n'
+        ),
+        (
+            "FROM node:22 AS base\n"
+            'CMD ["tsx", "src/agent.ts"]\n'
+            "FROM node:22-slim\n"
+            "COPY . .\n"
+        ),
+        (
+            "FROM node:22 AS base\n"
+            'CMD ["tsx", "src/agent.ts"]\n'
+            "FROM base\n"
             'CMD ["node", "dist/agent.js"]\n'
         ),
         (
@@ -1154,6 +1237,25 @@ def test_runtime_patch_allows_hoisted_runner_behind_dockerfile_entrypoint_wrappe
             "FROM node:22\n"
             'ENTRYPOINT ["/sbin/tini", "-e", "tsx"]\n'
             'CMD ["node", "dist/agent.js"]\n'
+        ),
+        (
+            "FROM node:22\n"
+            'ENTRYPOINT ["/tini-static", "-e", "tsx", "--"]\n'
+            'CMD ["node", "dist/agent.js"]\n'
+        ),
+        (
+            "FROM node:22\n"
+            'ENTRYPOINT ["./entrypoint.sh"]\n'
+            'CMD ["node", "dist/agent.js"]\n'
+        ),
+        (
+            "FROM node:22\n"
+            'ENTRYPOINT ["./entrypoint.sh", "--mode", "tsx"]\n'
+            'CMD ["node", "dist/agent.js"]\n'
+        ),
+        (
+            "FROM node:22\n"
+            'CMD ["./helper.sh", "tsx"]\n'
         ),
     ],
 )
@@ -1197,13 +1299,14 @@ def test_runtime_patch_ignores_earlier_dockerfile_build_stage_runner(
         diagnostic_codes=("generated_runtime_plan_invalid",),
         summary="Switch to tsx from the build stage.",
     )
-    with pytest.raises(ValueError, match="^runtime_repair_node_package_not_declared:"):
+    with pytest.raises(ValueError) as exc_info:
         validate_runtime_plan_patch(
             tmp_path,
             contract,
             patch,
             allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
         )
+    assert exc_info.value.args[0].partition(":")[0] == "runtime_repair_node_package_not_declared"
 
 
 @pytest.mark.parametrize(
@@ -1216,8 +1319,10 @@ def test_runtime_patch_ignores_earlier_dockerfile_build_stage_runner(
         ["./node_modules/.bin/tsx", "src/agent.ts"],
         ["node", "--import", "tsx", "src/agent.ts"],
         ["/sbin/tini", "--", "tsx", "src/agent.ts"],
+        ["/tini-static", "--", "tsx", "src/agent.ts"],
         ["dumb-init", "--", "node", "--import", "tsx", "src/agent.ts"],
         ["docker-entrypoint.sh", "tsx", "src/agent.ts"],
+        ["./entrypoint.sh", "tsx", "src/agent.ts"],
     ],
 )
 def test_node_runner_guard_treats_npx_tsx_and_tsx_identically(

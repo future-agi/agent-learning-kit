@@ -56,6 +56,13 @@ const path = require("node:path");
 const util = require("node:util");
 const workerThreads = require("node:worker_threads");
 const zlib = require("node:zlib");
+const {
+  SCRIPT_START_BYTES,
+  isNodeProgram,
+  isPackageManagerFile,
+  isPackageManagerProgram,
+  isSystemShell,
+} = require("./node_hook_programs.cjs");
 
 const CALL_FILE = "FI_SIMULATION_CALL_FILE";
 const CALL_KEY = "fi.simulator.call_execution_id";
@@ -1696,35 +1703,6 @@ function takeIngestPair(env) {
   return pair;
 }
 
-// The program lists of `tool_trace_node.cjs`, which hands on its own token by the same rules. A
-// test keeps them equal. bun is left out: it does not load this hook, so it would keep the key.
-const NODE_PROGRAMS = new Set(["node", "nodejs", "tsx", "ts-node"]);
-const PACKAGE_MANAGER_PROGRAMS = new Set(["npm", "npx", "pnpm", "yarn"]);
-const PACKAGE_MANAGER_FILES = new Set([
-  "pnpm",
-  "pnpm.cjs",
-  "pnpm.js",
-  "npm",
-  "npm-cli.js",
-  "yarn",
-  "yarn.js",
-  "yarn.cjs",
-  "npx",
-  "npx-cli.js",
-  "corepack",
-  "corepack.js",
-]);
-// Enough of a script to hold its first line and the whole of pnpm's shell form.
-const SCRIPT_START_BYTES = 16384;
-const SYSTEM_SHELLS = new Set([
-  "/bin/sh",
-  "/usr/bin/sh",
-  "/bin/bash",
-  "/usr/bin/bash",
-  "/bin/dash",
-  "/usr/bin/dash",
-]);
-
 /**
  * Hand the ingest pair to the Node processes and workers this one starts, whose own copy of the
  * hook takes it out of their environment in turn. The child must name this file in NODE_OPTIONS
@@ -1748,10 +1726,7 @@ function passToNodeChildren({ apiKey, secretKey }) {
   const nodeFile = real(process.execPath);
   const project = real(process.cwd());
   const mainFile = real(process.argv[1] || "");
-  const ofPackageManager = (file) =>
-    PACKAGE_MANAGER_FILES.has(path.basename(file).toLowerCase()) ||
-    /[\\/](?:pnpm|npm|yarn|corepack)[\\/]/i.test(file);
-  const isPackageManager = mainFile !== null && !inside(mainFile, project) && ofPackageManager(mainFile);
+  const isPackageManager = mainFile !== null && !inside(mainFile, project) && isPackageManagerFile(mainFile);
 
   function loadsThisHook(nodeOptions) {
     const words = String(nodeOptions || "").match(/(?:[^\s"]|"(?:\\.|[^"\\])*")+/g) || [];
@@ -1794,7 +1769,7 @@ function passToNodeChildren({ apiKey, secretKey }) {
 
   const namesOf = (asked, program) => [asked, program].map((one) => path.basename(one).toLowerCase());
   const isNode = (asked, program) =>
-    program === nodeFile || namesOf(asked, program).some((name) => NODE_PROGRAMS.has(name));
+    program === nodeFile || namesOf(asked, program).some((name) => isNodeProgram(name));
 
   /** The start of the file as text, or nothing when it cannot be read. */
   function startOf(file) {
@@ -1817,13 +1792,13 @@ function passToNodeChildren({ apiKey, secretKey }) {
    * Python hook's `_is_node_script` reads a script by the same rule.
    */
   function isNodeScript(file, options, env) {
-    if (ofPackageManager(file)) return false;
+    if (isPackageManagerFile(file)) return false;
     const text = startOf(file);
     const [, line = ""] = /^#!(.*)/.exec(text) || [];
     let [interpreter = "", ...rest] = line.trim().split(/\s+/);
     if (path.basename(interpreter) === "env") {
       interpreter = rest.find((word) => !word.startsWith("-") && !word.includes("=")) || "";
-    } else if (SYSTEM_SHELLS.has(interpreter)) {
+    } else if (isSystemShell(interpreter)) {
       const dir = path.dirname(file);
       const ofPnpm = path.basename(dir) === ".bin" && !existsSync(path.join(dir, "node"));
       interpreter = ofPnpm && /^\s*exec node\s/m.test(text) ? "node" : "";
@@ -1838,7 +1813,7 @@ function passToNodeChildren({ apiKey, secretKey }) {
     if (forked && !options.execPath) return true;
     if (options.shell && !forked) {
       if (!isPackageManager) return false;
-      return options.shell === true || SYSTEM_SHELLS.has(programOf(String(options.shell), options, env));
+      return options.shell === true || isSystemShell(programOf(String(options.shell), options, env));
     }
     const asked = String(forked ? options.execPath : file);
     const found = fileOf(asked, options, env);
@@ -1847,7 +1822,7 @@ function passToNodeChildren({ apiKey, secretKey }) {
     if (!own && isNode(asked, program)) return true;
     if (!own && isPackageManager) {
       const names = namesOf(asked, program);
-      if (SYSTEM_SHELLS.has(program) || names.some((name) => PACKAGE_MANAGER_PROGRAMS.has(name))) return true;
+      if (isSystemShell(program) || names.some((name) => isPackageManagerProgram(name))) return true;
     }
     return isNodeScript(program, options, env);
   }

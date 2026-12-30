@@ -8966,7 +8966,7 @@ def test_tool_trace_unwraps_mcp_streamable_http_tools_call_rows(monkeypatch) -> 
             "mcp",
             None,
             {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "missing"}}},
-            sse_tool_error,
+            sse_tool_error.replace('"id":5', '"id":8'),
             True,
             "",
             8.0,
@@ -9124,3 +9124,250 @@ def test_mcp_world_row_and_otel_span_merge_into_one_attributed_call(monkeypatch,
     assert call.ok is True
     assert call.worker_id == "assistant"
     assert call.runtime_ids["event_id"] == "0000000000000002"
+
+
+def test_extract_mcp_jsonrpc_response_requires_matching_id_when_known() -> None:
+    sse_other_id = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":999,"result":{"content":[{"type":"text","text":"other answer"}],"isError":false}}\r\n\r\n'
+    )
+    sse_multiple = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":77,"result":{"content":[{"type":"text","text":"own answer"}],"isError":false}}\r\n\r\n'
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":999,"result":{"content":[{"type":"text","text":"later other answer"}],"isError":false}}\r\n\r\n'
+    )
+    dict_other_id = {
+        "jsonrpc": "2.0",
+        "id": 999,
+        "result": {"content": [{"type": "text", "text": "other dict"}], "isError": False},
+    }
+
+    assert cr._extract_mcp_jsonrpc_response(sse_other_id, 77) is None
+    assert cr._extract_mcp_jsonrpc_response(dict_other_id, 77) is None
+    assert cr._extract_mcp_jsonrpc_response(json.dumps(dict_other_id), 77) is None
+
+    # Unknown/absent request id keeps returning the last response.
+    unknown_sse = cr._extract_mcp_jsonrpc_response(sse_other_id, None)
+    assert unknown_sse is not None and unknown_sse["id"] == 999
+    unknown_dict = cr._extract_mcp_jsonrpc_response(dict_other_id, None)
+    assert unknown_dict == dict_other_id
+
+    # Matching id wins even when a later event belongs to another call.
+    matched = cr._extract_mcp_jsonrpc_response(sse_multiple, 77)
+    assert matched is not None and matched["id"] == 77
+
+    # Matching result wins over a null-id or missing-id error in the same stream.
+    null_id_error = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "parse failed"},
+    }
+    missing_id_error = {
+        "jsonrpc": "2.0",
+        "error": {"code": -32600, "message": "invalid request"},
+    }
+    own_result = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {"content": [{"type": "text", "text": "matched"}], "isError": False},
+    }
+    sse_match_and_null_err = (
+        f"event: message\r\ndata: {json.dumps(own_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(null_id_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_match_and_null_err, 5) == own_result
+
+    # String/int equivalent id matches when exact type is absent, without treating bool as int.
+    str_id_result = {
+        "jsonrpc": "2.0",
+        "id": "5",
+        "result": {"content": [{"type": "text", "text": "str five"}], "isError": False},
+    }
+    int_id_result = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {"content": [{"type": "text", "text": "int five"}], "isError": False},
+    }
+    bool_id_result = {
+        "jsonrpc": "2.0",
+        "id": True,
+        "result": {"content": [{"type": "text", "text": "bool one"}], "isError": False},
+    }
+    assert cr._extract_mcp_jsonrpc_response(str_id_result, 5) == str_id_result
+    assert cr._extract_mcp_jsonrpc_response(int_id_result, "5") == int_id_result
+    assert cr._extract_mcp_jsonrpc_response(bool_id_result, 1) is None
+    assert cr._extract_mcp_jsonrpc_response(int_id_result, True) is None
+    # Exact type match beats coerced match when both appear in the same stream.
+    sse_exact_and_coerced = (
+        f"event: message\r\ndata: {json.dumps(int_id_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(str_id_result)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_exact_and_coerced, 5) == int_id_result
+
+    # Null-id and missing-id errors and results are accepted as fallback when no matching id exists.
+    null_id_result = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "result": {"content": [{"type": "text", "text": "null id ok"}], "isError": False},
+    }
+    missing_id_result = {
+        "jsonrpc": "2.0",
+        "result": {"content": [{"type": "text", "text": "missing id ok"}], "isError": False},
+    }
+    assert cr._extract_mcp_jsonrpc_response(null_id_error, 5) == null_id_error
+    assert cr._extract_mcp_jsonrpc_response(missing_id_error, 5) == missing_id_error
+    assert cr._extract_mcp_jsonrpc_response(null_id_result, 5) == null_id_result
+    assert cr._extract_mcp_jsonrpc_response(missing_id_result, 5) == missing_id_result
+
+    # Unwrapping a null-id JSON-RPC error marks the call failed; a different non-null id leaves raw_result intact.
+    _, err_res, err_ok, err_msg = cr._unwrap_mcp_tool_call(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+        },
+        null_id_error,
+        True,
+        "",
+    )
+    assert (err_res, err_ok, err_msg) == (None, False, "parse failed")
+
+    # Official MCP Python SDK uses "id": "server-error" for general errors (never for results).
+    sdk_server_error = {
+        "jsonrpc": "2.0",
+        "id": "server-error",
+        "error": {"code": -32600, "message": "Bad Request: Missing session ID"},
+    }
+    sdk_server_error_result = {
+        "jsonrpc": "2.0",
+        "id": "server-error",
+        "result": {"content": [{"type": "text", "text": "not an error"}], "isError": False},
+    }
+    assert cr._extract_mcp_jsonrpc_response(sdk_server_error, 5) == sdk_server_error
+    assert cr._extract_mcp_jsonrpc_response(sdk_server_error_result, 5) is None
+    sse_match_and_sdk_err = (
+        f"event: message\r\ndata: {json.dumps(own_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(sdk_server_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_match_and_sdk_err, 5) == own_result
+    _, sdk_res, sdk_ok, sdk_msg = cr._unwrap_mcp_tool_call(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+        },
+        sdk_server_error,
+        True,
+        "",
+    )
+    assert (sdk_res, sdk_ok, sdk_msg) == (None, False, "Bad Request: Missing session ID")
+
+    # When no response matches the request id, return the last unmatched error even when unmatched
+    # results are in the same stream, while a matching result or unidentified error still takes
+    # priority and unmatched results alone are never borrowed.
+    other_id_error = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "error": {"code": -32000, "message": "boom"},
+    }
+    second_other_id_error = {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "error": {"code": -32001, "message": "later boom"},
+    }
+    other_id_result = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {"content": [{"type": "text", "text": "wrong call"}], "isError": False},
+    }
+    other_id_eight_result = {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {"content": [{"type": "text", "text": "also wrong call"}], "isError": False},
+    }
+    own_three_result = {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {"content": [{"type": "text", "text": "call three"}], "isError": False},
+    }
+    call_three_req = {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+    }
+    assert cr._extract_mcp_jsonrpc_response(other_id_error, 3) == other_id_error
+    _, boom_res, boom_ok, boom_msg = cr._unwrap_mcp_tool_call(
+        call_three_req,
+        other_id_error,
+        True,
+        "",
+    )
+    assert (boom_res, boom_ok, boom_msg) == (None, False, "boom")
+    assert cr._extract_mcp_jsonrpc_response(other_id_result, 3) is None
+    sse_three_and_other_err = (
+        f"event: message\r\ndata: {json.dumps(own_three_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(other_id_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_three_and_other_err, 3) == own_three_result
+    sse_unid_and_other_err = (
+        f"event: message\r\ndata: {json.dumps(null_id_error)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(other_id_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_unid_and_other_err, 3) == null_id_error
+    sse_mixed_other = (
+        f"event: message\r\ndata: {json.dumps(other_id_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(other_id_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_mixed_other, 3) == other_id_error
+    assert cr._unwrap_mcp_tool_call(call_three_req, sse_mixed_other, True, "") == (
+        {"topic": "billing"},
+        None,
+        False,
+        "boom",
+    )
+    sse_err_then_other_result = (
+        f"event: message\r\ndata: {json.dumps(other_id_error)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(other_id_eight_result)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_err_then_other_result, 3) == other_id_error
+    assert cr._unwrap_mcp_tool_call(call_three_req, sse_err_then_other_result, True, "") == (
+        {"topic": "billing"},
+        None,
+        False,
+        "boom",
+    )
+    sse_two_errs_and_other_result = (
+        f"event: message\r\ndata: {json.dumps(other_id_error)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(second_other_id_error)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(other_id_eight_result)}\r\n\r\n"
+    )
+    assert (
+        cr._extract_mcp_jsonrpc_response(sse_two_errs_and_other_result, 3)
+        == second_other_id_error
+    )
+    assert cr._unwrap_mcp_tool_call(
+        call_three_req, sse_two_errs_and_other_result, True, ""
+    ) == (
+        {"topic": "billing"},
+        None,
+        False,
+        "later boom",
+    )
+
+    # Unwrapping a call whose request id is missing from the SSE body leaves raw_result intact.
+    tool_args, result, ok, error = cr._unwrap_mcp_tool_call(
+        {
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+        },
+        sse_other_id,
+        True,
+        "",
+    )
+    assert (tool_args, result, ok, error) == ({"topic": "billing"}, sse_other_id, True, "")

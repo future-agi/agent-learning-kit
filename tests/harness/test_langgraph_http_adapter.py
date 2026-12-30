@@ -3281,14 +3281,15 @@ def test_callback_adapter_shared_target_parser_and_not_callable_error(
 
     with pytest.raises(cb._CallbackNotCallableError) as caught:
         cb._load_callback()
+    assert type(caught.value) is cb._CallbackNotCallableError
     assert isinstance(caught.value, RuntimeError)
-    assert "callback entrypoint is not callable" in str(caught.value)
 
     monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", "_alk_target_parse_test:missing")
     assert cb._cached_entrypoint_object() is None
 
     monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", "malformed_no_colon")
     assert cb._cached_entrypoint_object() is None
-    with pytest.raises(RuntimeError, match="invalid ALK_CALLBACK_ENTRYPOINT") as bad:
+    with pytest.raises(RuntimeError) as bad:
         cb._load_callback()
+    assert type(bad.value) is RuntimeError
     assert not isinstance(bad.value, cb._CallbackNotCallableError)

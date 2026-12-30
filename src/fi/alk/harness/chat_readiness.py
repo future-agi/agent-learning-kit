@@ -236,6 +236,10 @@ def _tool_not_bound_failure(
 
     parts: list[str] = []
     for name, call, verdict in effective[:5]:
+        # Avoid `name: detail` when a tool's name matches `_SECRET_FIELD` (e.g. `get_secret`,
+        # `verify_token`), otherwise `sanitize_diagnostic`'s `_FIELD` regex mistakes the tool name
+        # for a credential key-value pair and wipes out the error detail and trailing guidance.
+        sep = " -> " if _SECRET_FIELD.search(name) else ": "
         if verdict.code is Binding.FACTORY_CREATED:
             entry = contract.entry_for(name)
             factory = (
@@ -249,14 +253,14 @@ def _tool_not_bound_failure(
                 site = f" in {verdict.path}"
             else:
                 site = ""
-            line = f"{name}: factory-created ({factory}{site} builds it each conversation)"
+            line = f"{name}{sep}factory-created ({factory}{site} builds it each conversation)"
         elif verdict.code is Binding.NOT_MODULE_LEVEL:
             site = f" in {verdict.path}" if verdict.path else ""
-            line = f"{name}: not defined at module level{site}"
+            line = f"{name}{sep}not defined at module level{site}"
         elif verdict.code is Binding.NO_ENTRYPOINT:
-            line = f"{name}: no implementation entrypoint was found"
+            line = f"{name}{sep}no implementation entrypoint was found"
         elif verdict.code is Binding.STARTED_AS_SCRIPT:
-            line = f"{name}: agent started as a script, so the world's door cannot reach it"
+            line = f"{name}{sep}agent started as a script, so the world's door cannot reach it"
         elif verdict.code is Binding.IMPORT_FAILED:
             # Shared Platform/docs vocabulary; reserved for future build-time import classification.
             site = (
@@ -264,10 +268,10 @@ def _tool_not_bound_failure(
                 if verdict.path and verdict.line
                 else ""
             )
-            line = f"{name}: module failed to import{site}"
+            line = f"{name}{sep}module failed to import{site}"
         else:
             detail = call.refusal_code or call.error or NO_ERROR_GIVEN
-            line = f"{name}: {detail}"
+            line = f"{name}{sep}{detail}"
         parts.append(line[:200])
 
     has_unbindable = any(

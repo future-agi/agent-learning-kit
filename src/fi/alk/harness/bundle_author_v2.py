@@ -49,7 +49,7 @@ from .compose_discovery import (
     COMPOSE_WALK_MAX_DIRS as _JS_MANIFEST_WALK_MAX_DIRS,
     COMPOSE_WALK_SKIP_DIRS as _COMPOSE_WALK_SKIP_DIRS,
     COMPOSE_YAML_MAX_TOTAL_BYTES as _JS_MANIFEST_YAML_MAX_TOTAL_BYTES,
-    WalkTruncated as _WalkTruncated,
+    WalkTruncated,
     ancestor_dirs_within as _ancestor_dirs_within,
     contained_compose_files as _contained_compose_files,
     has_compose_file,
@@ -109,6 +109,7 @@ from .contract import (
     runtime_public_environment,
 )
 from .framework_servers import (
+    NODE_CALLABLE_REFUSAL,
     adk_cli_chat_problem,
     server_app,
     server_command,
@@ -128,6 +129,8 @@ from .generated_runtime import (
     _uv_environment_filter,
     filter_declared_python_extras,
     framework_instrumentation_command,
+    is_hosted_sandbox_execution,
+    repo_admits_shipped_python,
     uv_run_project,
     _python_language_version,
     select_python_extras,
@@ -151,6 +154,7 @@ from .secrets import (
 from .source_discovery import parse_schema_from_entries
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
+    COMPOSE_MAX_BYTES,
     ComposeSelection,
     bounded_yaml_load,
     select_runtime,
@@ -194,9 +198,11 @@ from .diagnostics import DiagnosticLocation, HarnessDiagnostic, RepairOwner
 from .failure_reasons import (
     FailureReason,
     ReasonCode,
+    find_pyproject_line,
     normalize_unsupported_language,
     portable_candidates,
     refusal_of,
+    specifier_admits_minor,
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
 from .source_schema import live
@@ -2351,6 +2357,7 @@ def _plan_python(
         env_update = dict(process.environment)
         env_update.setdefault("UV_OFFLINE", "1")
         env_update.setdefault("UV_NO_SYNC", "1")
+        env_update["UV_PYTHON_DOWNLOADS"] = "never"
     run_component = member
     if run_folder is not None:
         run_component = run_folder.resolve().relative_to(root)
@@ -2564,7 +2571,7 @@ _NODE_SUPPORTED_LOCK_MANAGERS = {
 }
 _NODE_PARENT_LOCKS = (*_NODE_ALL_LOCKS, "pnpm-workspace.yaml")
 _NODE_BIN_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-_NODE_BIN_PREFIX = "./node_modules/.bin/"
+NODE_BIN_PREFIX = "./node_modules/.bin/"
 # Reject shells, interpreters, and package-manager/downloader wrappers early at plan time so
 # non-bin commands fail with runtime_node_command_required instead of rewriting to .bin/<name>.
 _NODE_BIN_DENYLIST = frozenset(
@@ -2904,7 +2911,7 @@ def _has_other_runnable_target(
         yaml_skip_dirs=_JS_MANIFEST_WALK_SKIP_DIRS,
         max_dirs=_JS_MANIFEST_WALK_MAX_DIRS,
         max_yaml_bytes=_JS_MANIFEST_YAML_MAX_TOTAL_BYTES,
-        max_file_bytes=_LARGEST_RUNTIME_MANIFEST,
+        max_file_bytes=COMPOSE_MAX_BYTES,
     ):
         return True
     try:
@@ -2924,7 +2931,7 @@ def _has_other_runnable_target(
                     return True
             else:
                 return True
-    except _WalkTruncated:
+    except WalkTruncated:
         return True
     return False
 
@@ -3650,7 +3657,7 @@ def _is_valid_node_bin(token: str) -> bool:
 
 def _node_local_bin_argv(command: Sequence[str]) -> list[str]:
     """Pin local package binaries to ./node_modules/.bin/<bin> so nothing resolves from system PATH."""
-    return [f"{_NODE_BIN_PREFIX}{command[0]}", *command[1:]]
+    return [f"{NODE_BIN_PREFIX}{command[0]}", *command[1:]]
 
 
 def _node_script_run_argv(
@@ -3681,8 +3688,8 @@ def _is_admitted_node_run_command(
     """Whether ``command`` is a rewritten script launcher, a workspace bin resolver, or a pinned ./node_modules/.bin binary."""
     if not command:
         return False
-    if command[0].startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(
-        command[0].removeprefix(_NODE_BIN_PREFIX)
+    if command[0].startswith(NODE_BIN_PREFIX) and _is_valid_node_bin(
+        command[0].removeprefix(NODE_BIN_PREFIX)
     ):
         return True
     ws_len = len(_NODE_WORKSPACE_BIN)
@@ -3720,19 +3727,6 @@ _NODE_DEPENDENCY_SECTIONS = (
     "optionalDependencies",
     "peerDependencies",
 )
-
-
-def node_declared_packages(*manifests: Mapping[str, Any]) -> set[str]:
-    """Return all package names declared in dependency sections across the given manifests."""
-    declared: set[str] = set()
-    for manifest in manifests:
-        for section in _NODE_DEPENDENCY_SECTIONS:
-            mapping = manifest.get(section)
-            if isinstance(mapping, dict):
-                declared.update(
-                    name for name in mapping if isinstance(name, str) and name
-                )
-    return declared
 
 
 def node_preload_packages(command: Sequence[str]) -> list[str]:
@@ -3903,8 +3897,8 @@ def _node_run_command(
             )
         return _node_local_bin_argv(rest)
 
-    if head.startswith(_NODE_BIN_PREFIX) and _is_valid_node_bin(
-        head.removeprefix(_NODE_BIN_PREFIX)
+    if head.startswith(NODE_BIN_PREFIX) and _is_valid_node_bin(
+        head.removeprefix(NODE_BIN_PREFIX)
     ):
         return list(command)
 
@@ -4608,10 +4602,10 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     elif (
         member != ws_root
         and run_command
-        and run_command[0].startswith(_NODE_BIN_PREFIX)
+        and run_command[0].startswith(NODE_BIN_PREFIX)
     ):
         member_depth = len(member.relative_to(ws_root).parts)
-        bin_name = run_command[0].removeprefix(_NODE_BIN_PREFIX)
+        bin_name = run_command[0].removeprefix(NODE_BIN_PREFIX)
         run_command = [
             *_NODE_WORKSPACE_BIN,
             "/".join([".."] * member_depth),
@@ -4979,13 +4973,48 @@ def _docker_python(root: Path, *, source_root: Path | None = None) -> str:
         specifier = SpecifierSet(requires)
     except InvalidSpecifier:
         specifier = SpecifierSet("")
-    _, supported = _uv_environment_filter(doc)
+    environments, supported = _uv_environment_filter(doc)
 
     def admitted(version: str) -> bool:
         return _minor_in_specifier(version, specifier) and supported(version)
 
     if not (candidate in _NATIVE_PYTHONS and admitted(candidate)):
-        candidate = next((v for v in _NATIVE_PYTHONS if admitted(v)), candidate)
+        admitted_native = next((v for v in _NATIVE_PYTHONS if admitted(v)), None)
+        if admitted_native is None and is_hosted_sandbox_execution():
+            if not any(
+                specifier_admits_minor(v, specifier) and supported(v)
+                for v in _NATIVE_PYTHONS
+            ):
+                reason: FailureReason | None = None
+                if (
+                    repo_admits_shipped_python(
+                        source_root if source_root is not None else root, root
+                    )
+                    is False
+                ):
+                    evidence: tuple[DiagnosticLocation, ...] = ()
+                    pyproject_path = root / "pyproject.toml"
+                    if pyproject_path.is_file() and (requires or environments):
+                        token = "requires-python" if requires else "environments"
+                        line = find_pyproject_line(pyproject_path, token) or 1
+                        evidence = (
+                            DiagnosticLocation(
+                                source_path="pyproject.toml", line=line
+                            ),
+                        )
+                    reason = FailureReason(
+                        code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                        owner=RepairOwner.SOURCE,
+                        evidence=evidence,
+                        evaluated_python_refusal=True,
+                    )
+                raise GeneratedRuntimeError(
+                    f"generated_runtime_python_version_unsupported: {requires or candidate}"
+                    f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments})",
+                    reason=reason,
+                )
+        if admitted_native is not None:
+            candidate = admitted_native
     return f"python{candidate}"
 
 
@@ -5182,6 +5211,75 @@ def _resolve_dockerfile_workdir(
     return candidate
 
 
+_DOCKERFILE_BARE_SHELLS_AND_INTERPRETERS = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "ash",
+        "zsh",
+        "ksh",
+        "csh",
+        "tcsh",
+        "fish",
+        "node",
+        "nodejs",
+        "bun",
+        "deno",
+        "python",
+        "python3",
+        "pypy",
+        "pypy3",
+        "ruby",
+        "perl",
+        "php",
+    }
+)
+_DOCKERFILE_PYTHON_BIN_RE = re.compile(r"^python\d*(?:\.\d+)*$")
+_DOCKERFILE_SH_WRAPPERS = frozenset({"sh", "bash", "dash", "ash", "zsh"})
+
+
+def _is_bare_shell_or_interpreter_name(token: str) -> bool:
+    name = PurePosixPath(token).name.casefold()
+    return name in _DOCKERFILE_BARE_SHELLS_AND_INTERPRETERS or bool(
+        _DOCKERFILE_PYTHON_BIN_RE.fullmatch(name)
+    )
+
+
+def _is_bare_shell_or_interpreter_command(argv: Sequence[str]) -> bool:
+    """Whether ``argv`` launches only an interactive shell or interpreter with no arguments."""
+    if not argv:
+        return False
+    if len(argv) == 1:
+        return _is_bare_shell_or_interpreter_name(argv[0])
+    if (
+        len(argv) == 3
+        and PurePosixPath(argv[0]).name.casefold() in _DOCKERFILE_SH_WRAPPERS
+        and argv[1] == "-c"
+    ):
+        try:
+            inner = shlex.split(argv[2])
+        except ValueError:
+            inner = argv[2].split()
+        return len(inner) == 1 and _is_bare_shell_or_interpreter_name(inner[0])
+    return False
+
+
+def _parse_dockerfile_from(rest: str) -> tuple[str, str | None]:
+    """Return ``(base_name, stage_alias)`` (both casefolded) from a Dockerfile ``FROM`` clause."""
+    tokens = rest.split()
+    idx = 0
+    while idx < len(tokens) and tokens[idx].startswith("--"):
+        idx += 1
+    if idx >= len(tokens):
+        return "", None
+    base = tokens[idx].casefold()
+    stage: str | None = None
+    if idx + 2 < len(tokens) and tokens[idx + 1].upper() == "AS":
+        stage = tokens[idx + 2].casefold()
+    return base, stage
+
+
 def _parse_dockerfile_spec(
     root: Path,
     project: Path | None = None,
@@ -5205,8 +5303,21 @@ def _parse_dockerfile_spec(
         return _DockerfileSpec(command=None, env={})
 
     root_resolved = root.resolve()
+    stages: dict[
+        str,
+        tuple[
+            tuple[bool, list[str], str] | None,
+            tuple[bool, list[str], str] | None,
+            dict[str, str],
+            Path,
+            bool,
+            bool,
+        ],
+    ] = {}
+    current_stage: str | None = None
     entrypoint: tuple[bool, list[str], str] | None = None
     cmd: tuple[bool, list[str], str] | None = None
+    command_inherited = False
     env: dict[str, str] = {}
     workdir_path: Path = root_resolved
     workdir_set = False
@@ -5219,18 +5330,44 @@ def _parse_dockerfile_spec(
             continue
         instr, rest = parts[0].upper(), parts[1].strip()
         if instr == "FROM":
-            entrypoint = None
-            cmd = None
-            env = {}
-            workdir_path = root_resolved
-            workdir_set = False
-            workdir_valid = True
+            if current_stage is not None:
+                stages[current_stage] = (
+                    entrypoint,
+                    cmd,
+                    dict(env),
+                    workdir_path,
+                    workdir_set,
+                    workdir_valid,
+                )
+            base_stage, current_stage = _parse_dockerfile_from(rest)
+            inherited = stages.get(base_stage)
+            if inherited is not None:
+                (
+                    entrypoint,
+                    cmd,
+                    inherited_env,
+                    workdir_path,
+                    workdir_set,
+                    workdir_valid,
+                ) = inherited
+                env = dict(inherited_env)
+                command_inherited = True
+            else:
+                entrypoint = None
+                cmd = None
+                command_inherited = False
+                env = {}
+                workdir_path = root_resolved
+                workdir_set = False
+                workdir_valid = True
             unapplied_runs = []
         elif instr == "ENTRYPOINT":
             entrypoint = _parse_dockerfile_command_arg(rest, dockerfile)
             cmd = None
+            command_inherited = False
         elif instr == "CMD":
             cmd = _parse_dockerfile_command_arg(rest, dockerfile)
+            command_inherited = False
         elif instr == "ENV":
             _parse_dockerfile_env(rest, env)
         elif instr == "WORKDIR":
@@ -5268,6 +5405,13 @@ def _parse_dockerfile_spec(
         cmd_exec, cmd_argv, _ = cmd
         argv = list(cmd_argv)
         is_shell_wrapper = not cmd_exec
+
+    if (
+        command_inherited
+        and argv is not None
+        and _is_bare_shell_or_interpreter_command(argv)
+    ):
+        argv = None
 
     if argv is not None and not is_shell_wrapper:
         argv = _starting_entry(argv, root, entry)
@@ -5315,9 +5459,6 @@ def dockerfile_run(
     ).command
 
 
-_dockerfile_run = dockerfile_run
-
-
 def _undeclared_node_dockerfile_run(
     root: Path, workdir: str, entry: Path | None = None
 ) -> list[str] | None:
@@ -5330,7 +5471,7 @@ def _undeclared_node_dockerfile_run(
     if folder == root or not folder.is_relative_to(root) or not folder.is_dir():
         return None
     try:
-        command = _dockerfile_run(folder, entry=entry, source_root=root)
+        command = dockerfile_run(folder, entry=entry, source_root=root)
     except BundleAuthorError:
         # Not proven Node: the plan goes on with no command, as before the Node lane.
         return None
@@ -7073,7 +7214,7 @@ def _launcher_wrapped_script_index(parts: Sequence[str]) -> int | None:
     return None
 
 
-_SAFE_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 
 
 def _python_flag_cursor(tokens: Sequence[str], start: int = 1) -> int | None:
@@ -7115,7 +7256,7 @@ def _python_bound_script_index(
     cursor = 0
     if Path(parts[0]).name == "env":
         cursor = 1
-        while cursor < len(parts) and _SAFE_ENV_ASSIGN_RE.fullmatch(parts[cursor]):
+        while cursor < len(parts) and ENV_ASSIGN_RE.fullmatch(parts[cursor]):
             if parts[cursor].split("=", 1)[0] == "PYTHONPATH":
                 return None
             cursor += 1
@@ -9176,30 +9317,32 @@ def resolve_environment_plan(
         else set()
     )
     database = _reading_database_variable(data_store, kept_database_names)
-    if not compose and runtime_model.dockerfile:
-        raise BundleAuthorError(
-            "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
-        )
-    if runtime_model.language.lower() not in {
-        "",
-        "python",
-        "py",
-        "bun",
-        *_NODE_LANGUAGES,
-    }:
-        lang = normalize_unsupported_language(runtime_model.language)
-        raise BundleAuthorError(
-            "runtime_language_unsupported: process lane supports Python, pinned Bun or pinned Node source",
-            reason=FailureReason(
-                code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
-                owner=RepairOwner.UNSUPPORTED,
-                candidates=(lang,) if lang else (),
-            ),
-        )
     provider_connect_only = (
         job.source.kind is SourceKind.PROVIDER
         and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
     )
+    is_remote_cua = remote_cua_surface(job) is not None
+    if not (provider_connect_only or is_remote_cua):
+        if not compose and runtime_model.dockerfile:
+            raise BundleAuthorError(
+                "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
+            )
+        if runtime_model.language.lower() not in {
+            "",
+            "python",
+            "py",
+            "bun",
+            *_NODE_LANGUAGES,
+        }:
+            lang = normalize_unsupported_language(runtime_model.language)
+            raise BundleAuthorError(
+                "runtime_language_unsupported: process lane supports Python, pinned Bun or pinned Node source",
+                reason=FailureReason(
+                    code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
+                    owner=RepairOwner.UNSUPPORTED,
+                    candidates=(lang,) if lang else (),
+                ),
+            )
     if compose is None and runtime_dependencies and not provider_connect_only:
         for dependency in runtime_dependencies:
             reached = dependency.get("reached") or {}
@@ -9242,7 +9385,7 @@ def resolve_environment_plan(
         language = runtime_model.language.lower()
         if subfolder:
             runtime_command = (
-                _dockerfile_run(
+                dockerfile_run(
                     run_folder,
                     project=_runtime_component(root, runtime_workdir),
                     entry=named_entry,
@@ -9253,7 +9396,7 @@ def resolve_environment_plan(
         elif language in _NODE_LANGUAGES:
             # A declared Node process launches in runtime.workdir, so that Dockerfile is the one.
             runtime_command = (
-                _dockerfile_run(
+                dockerfile_run(
                     _runtime_component(root, runtime_workdir, python_project=False),
                     entry=named_entry,
                     source_root=root,
@@ -9263,7 +9406,7 @@ def resolve_environment_plan(
         else:
             # The root Dockerfile first, as before the Node lane; a workdir `node` CMD only fills its gap.
             runtime_command = (
-                _dockerfile_run(run_folder, entry=named_entry, source_root=root)
+                dockerfile_run(run_folder, entry=named_entry, source_root=root)
                 or (
                     not language
                     and _undeclared_node_dockerfile_run(
@@ -9288,10 +9431,7 @@ def resolve_environment_plan(
     # customer process to discover or launch; the local runtime only owns the isolated world.
     # Keep repository-backed connect-only jobs on the normal path so uploaded tool/backend
     # implementations are still compiled and exercised.
-    if (
-        job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
-        and job.source.kind is SourceKind.PROVIDER
-    ):
+    if provider_connect_only:
         return EnvironmentPlanV2(
             packaging="provider_connect_only",
             control_service=None,
@@ -9300,7 +9440,7 @@ def resolve_environment_plan(
             readiness=tuple(readiness),
         )
 
-    if remote_cua_surface(job) is not None:
+    if is_remote_cua:
         # The harness drives the surface itself; there is no customer process to discover or launch.
         return EnvironmentPlanV2(
             packaging=REMOTE_CUA_PACKAGING,
@@ -11756,7 +11896,7 @@ def _author_bundle_v2_impl(
             raw_lang = str(runtime.get("language") or "").strip().lower()
             raw_cmd = [str(item) for item in (runtime.get("command") or [])]
             if _is_node(raw_lang, raw_cmd):
-                raise BundleAuthorError("runtime_node_http_interface_required")
+                raise BundleAuthorError(NODE_CALLABLE_REFUSAL)
         if (
             contract_modality == "chat"
             and contract_interface_kind == "callable"

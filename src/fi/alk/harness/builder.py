@@ -944,6 +944,20 @@ def environment_brief(contract: AgentContract, out: Path, overview: dict[str, An
     return "\n".join(lines)
 
 
+def _read_hint_roots(source_root: Path | None, folder: str = "") -> tuple[str, ...]:
+    """Candidate source directories to hint when a relative Read misses in the authoring cwd."""
+    if source_root is None:
+        return ()
+    candidates: list[str] = []
+    if folder:
+        sub = source_root / folder
+        if sub.is_dir():
+            candidates.append(str(sub))
+    if source_root.is_dir():
+        candidates.append(str(source_root))
+    return tuple(dict.fromkeys(candidates))
+
+
 def open_for_building(
     contract: AgentContract | None,
     *,
@@ -992,6 +1006,12 @@ def open_for_building(
         )
         roots = tuple(dict.fromkeys((*inherited, str(out))))
         read_root = roots[0] if len(roots) == 1 else (roots or None)
+    source_path = (
+        Path(source.workdir())
+        if source is not None and source.workdir()
+        else None
+    )
+    folder = contract_folder(contract) if contract is not None else ""
     spec = SessionSpec(
         system_prompt=(
             load_skill(BUILDER)
@@ -1012,6 +1032,7 @@ def open_for_building(
         model=chosen_model(),
         ask=ask,
         read_root=read_root,
+        read_hint_roots=_read_hint_roots(source_path, folder),
     )
     return Stage(spec, name=BUILDER)
 
@@ -1214,6 +1235,7 @@ def open_builder(
         max_turns=BUILDER_TURNS,
         model=chosen_model(),
         ask=ask,
+        read_hint_roots=_read_hint_roots(source_root, folder),
     )
     stage = Stage(spec, name=BUILDER)
     stage.health_at_open = health
