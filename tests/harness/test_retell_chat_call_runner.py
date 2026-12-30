@@ -1,7 +1,11 @@
 import asyncio
 import json
+import socket
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any
 
@@ -252,6 +256,200 @@ def test_retell_chat_wrapper_close_is_idempotent_after_provider_ended_chat(
     asyncio.run(wrapper.aclose())
 
     assert wrapper._chat_id is None
+
+
+@contextmanager
+def _retell_server(*reads, close_drops=False):
+    """A local Retell whose successive chat reads get `reads`: a dict is answered, None drops the connection, an Event
+    holds the read until it is set, and an int is an HTTP error. The last one repeats. `close_drops` drops the
+    connection of the request that ends the chat."""
+    seen: list[str] = []
+    left = list(reads)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            del format, args
+
+        def _answer(self, value, status=200):
+            encoded = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def _drop(self):
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+
+        def _chat(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            seen.append(f"{self.command} {self.path}")
+            if self.path == "/create-chat":
+                self._answer({"chat_id": "chat-1"})
+            elif self.path == "/create-chat-completion":
+                self._answer({"messages": [{"role": "agent", "content": "Done"}]})
+            elif close_drops:
+                self._drop()
+            else:
+                self._answer({})
+
+        do_POST = do_PATCH = _chat
+
+        def do_GET(self):
+            seen.append(f"GET {self.path}")
+            read = left.pop(0) if len(left) > 1 else left[0]
+            if read is None:
+                self._drop()
+            elif isinstance(read, threading.Event):
+                read.wait(10)
+                self.close_connection = True
+            elif isinstance(read, int):
+                self._answer({"error": "refused"}, read)
+            else:
+                self._answer(read)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", seen
+    finally:
+        for read in reads:
+            if isinstance(read, threading.Event):
+                read.set()
+        server.shutdown()
+        server.server_close()
+
+
+def _finished_chat_outcome(tmp_path, monkeypatch, base):
+    """The outcome of a chat that finished on the Retell at `base`, through the real wrapper and transport."""
+
+    async def drive(target, *_args, **_kwargs):
+        await target.say("Refund order 1043")
+        return _a_full_exchange()
+
+    monkeypatch.setattr(retell, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(retell, "_drive_conversation", drive)
+    monkeypatch.setattr(retell, "_COST_RETRY_SECONDS", 0)
+    context = _context(tmp_path)
+    job = context.job.model_copy(
+        update={
+            "agent": context.job.agent.model_copy(
+                update={"config": {"agent_id": "agent-1", "provider_api_base_url": base}}
+            )
+        }
+    )
+    context = replace(
+        context,
+        job=job,
+        target_provider_secret_values={retell.RETELL_API_KEY_ALIAS: "secret"},
+    )
+    return asyncio.run(
+        retell.RetellChatCallRunner(_Adapter(), context).run(
+            SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), _stop_runtime()
+        )
+    )
+
+
+def test_a_finished_retell_chat_reports_what_retell_billed_in_cents(tmp_path, monkeypatch) -> None:
+    with _retell_server({"chat_status": "ended"}, {"chat_cost": {"combined_cost": 3.6}}) as (base, seen):
+        outcome = _finished_chat_outcome(tmp_path, monkeypatch, base)
+
+    assert outcome.target_metrics == {
+        "provider": "retell",
+        "provider_call_id": "chat-1",
+        "cost_cents": 4,
+    }
+    assert seen[-3:] == ["PATCH /end-chat/chat-1", "GET /get-chat/chat-1", "GET /get-chat/chat-1"]
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        None,
+        500,
+        {},
+        {"chat_cost": {"combined_cost": None}},
+        {"chat_cost": {"combined_cost": -4}},
+        {"chat_cost": {"combined_cost": float("inf")}},
+    ],
+    ids=["dropped", "http_error", "no_cost", "null_cost", "negative", "infinite"],
+)
+def test_a_cost_that_cannot_be_read_never_fails_a_finished_retell_chat(tmp_path, monkeypatch, read) -> None:
+    with _retell_server(read) as (base, seen):
+        outcome = _finished_chat_outcome(tmp_path, monkeypatch, base)
+
+    assert "GET /get-chat/chat-1" in seen
+    assert outcome.turns == 4
+    assert outcome.target_metrics == {"provider": "retell", "provider_call_id": "chat-1"}
+
+
+def test_a_dropped_close_never_fails_a_finished_retell_chat(tmp_path, monkeypatch) -> None:
+    with _retell_server({"chat_cost": {"combined_cost": 3.6}}, close_drops=True) as (base, seen):
+        outcome = _finished_chat_outcome(tmp_path, monkeypatch, base)
+
+    assert "PATCH /end-chat/chat-1" in seen
+    assert outcome.turns == 4
+    assert outcome.target_metrics["cost_cents"] == 4
+
+
+def test_a_slow_cost_read_ends_with_its_bound(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(retell, "_COST_TIMEOUT_SECONDS", 0.3)
+    started = time.monotonic()
+    with _retell_server(threading.Event()) as (base, _seen):
+        # asyncio.run waits for the executor's threads, so a request that outlives the bound shows in the time.
+        outcome = _finished_chat_outcome(tmp_path, monkeypatch, base)
+        took = time.monotonic() - started
+
+    assert outcome.target_metrics == {"provider": "retell", "provider_call_id": "chat-1"}
+    assert took < 5
+
+
+def test_a_cancelled_cost_read_is_not_swallowed(monkeypatch) -> None:
+    wrapper = RetellChatWrapper(api_key="secret", agent_id="agent-1")
+    wrapper._closed_chat_id = "chat-1"
+
+    async def cancelled() -> None:
+        reading = asyncio.Event()
+
+        async def read():
+            reading.set()
+            await asyncio.sleep(30)
+
+        monkeypatch.setattr(wrapper, "_billed_metrics", read)
+        task = asyncio.create_task(wrapper.target_metrics())
+        await reading.wait()
+        task.cancel()
+        await task
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(cancelled())
+
+
+@pytest.mark.parametrize("cost", [{"combined_cost": 3.6}, {"combined_cost": "3.6"}, {"combined_cost": 0}, {}, None])
+def test_a_retell_chat_and_call_report_the_same_cost(cost) -> None:
+    from fi.alk.harness.call_runner import _target_metrics
+    from fi.simulate.evidence.providers.retell import RetellEvidenceSource
+
+    source = RetellEvidenceSource.__new__(RetellEvidenceSource)
+    source._context = SimpleNamespace(caller_phone=None, test_case_id="case")
+    source._source_id = "retell"
+    call = source._summarize({"call_id": "chat-1", "call_cost": cost}, [])
+    wrapper = RetellChatWrapper(api_key="secret", agent_id="agent-1")
+    wrapper._closed_chat_id = "chat-1"
+
+    assert wrapper._metrics(cost) == _target_metrics(SimpleNamespace(evidence=[call]))
+
+
+@pytest.mark.parametrize("cost", [-1, "-3.6", float("inf"), float("nan")])
+def test_a_retell_cost_that_is_not_an_amount_is_left_out(cost) -> None:
+    from fi.alk.harness.call_runner import _target_metrics
+
+    metadata = {"provider": "retell", "call_id": "call-1", "cost": {"combined_cost": cost}}
+
+    metrics = _target_metrics(SimpleNamespace(evidence=[{"metadata": metadata}]))
+
+    assert metrics["provider_call_id"] == "call-1"
+    assert metrics.get("cost_cents") is None
 
 
 def test_retell_chat_uses_authored_scenario_document_for_selected_trial(

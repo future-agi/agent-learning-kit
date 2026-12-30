@@ -6,6 +6,7 @@ import asyncio
 import json
 import shutil
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from typing import Any
 import pytest
 
 from _provider_drift_helpers import stub_postgres_proof
+from test_chat_call_runner import _context
 from fi.alk import environments
 from fi.alk.environments import designed
 from fi.alk.harness.adaptation import auto
@@ -36,7 +38,7 @@ from fi.alk.harness.http_chat_call_runner import HttpChatCallRunner
 from fi.alk.harness.job import HarnessJob
 from fi.alk.harness.outbound import ArtifactKind
 from fi.alk.harness.process_preflight import preflight_bundle
-from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
 from fi.alk.harness.provider_import import provider_profile_digest
 from fi.alk.harness.releases import (
     CHAT_CONNECTORS,
@@ -662,3 +664,86 @@ def test_http_chat_call_runner_sanitizes_secrets_on_http_error(
         )
     assert caught.value.code == "call_failed"
     assert secret not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "code", "reported"),
+    [
+        (404, "no route for key {key}", "target_agent_failed", "status 404: no route for key <redacted>"),
+        (404, "", "target_agent_failed", "status 404"),
+        (422, "invalid key {key}", "target_agent_failed", "status 422: invalid key <redacted>"),
+        (503, '{"error": "try later"}', "call_failed", "status 503: try later"),
+    ],
+)
+def test_both_http_chat_runners_report_the_endpoint_error_once_without_its_key(
+    tmp_path: Path, monkeypatch, status: int, body: str, code: str, reported: str
+) -> None:
+    import fi.alk.harness.chat_call_runner as hosted_mod
+    import fi.alk.harness.http_chat_call_runner as runner_mod
+
+    secret = "tok-super-secret-999"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            encoded = body.replace("{key}", secret).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    async def _drive_once(target, *_args, **_kwargs):
+        await target.say("Hi")
+
+    for module in (runner_mod, hosted_mod):
+        monkeypatch.setattr(module, "tool_world", lambda *_args: _FakeWorld())
+        monkeypatch.setattr(module, "_drive_conversation", _drive_once)
+    context = replace(
+        _context(tmp_path),
+        target_provider_secret_values={"ALK_RUNNER_TARGET_API_KEY": secret},
+    )
+    scenario = SimpleNamespace(scenario_key="one", source_scenario_key="one", scenario_id="scenario-1")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    endpoint_job = HarnessJob.model_validate(
+        {
+            "job_id": "job-error",
+            "run_id": "run-error",
+            "execution": "hosted",
+            "source": {"kind": "provider"},
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {
+                "connector": "chat_endpoint",
+                "config": {"url": f"{base}/v1/chat/completions"},
+            },
+        }
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-error",
+        world_index=0,
+        bundle_digest="sha256:" + "d" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "target_http": RuntimeEndpoint(capability="target_http", protocol="http", address=base)
+        },
+    )
+    try:
+        for prefix, runner_class, run_context in (
+            ("http_chat_target_failed", HttpChatCallRunner, replace(context, job=endpoint_job)),
+            ("chat_target_failed", hosted_mod.HostedChatCallRunner, context),
+        ):
+            adapter = _MemoryAdapter()
+            with pytest.raises(CallAborted) as caught:
+                asyncio.run(runner_class(adapter, run_context).run(scenario, runtime))
+            assert caught.value.code == code
+            assert str(caught.value) == f"{prefix}: HTTPCallFailure: HTTP target returned {reported}"
+            (trace,) = [data.decode() for kind, data in adapter.uploads if kind is ArtifactKind.TRACE]
+            assert json.loads(trace)["error"] == f"HTTP target returned {reported}"
+            assert secret not in trace
+    finally:
+        server.shutdown()
+        server.server_close()
