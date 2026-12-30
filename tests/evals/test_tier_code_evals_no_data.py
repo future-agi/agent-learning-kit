@@ -17,6 +17,8 @@ NOTHING_TO_MEASURE: list[tuple[str, dict[str, Any]]] = [
     ("trajectory_quality", {"expected_trajectory": [_STEP]}),
     ("cost_efficiency", {"budget": 1.0}),
     ("cost_efficiency", {"prompt_tokens": 900, "budget": 1.0}),
+    ("cost_efficiency", {"prompt_tokens": None, "prompt_cost_per_1k": 0.5}),
+    ("cost_efficiency", {"completion_tokens": 900, "completion_cost_per_1k": None}),
     ("time_to_first_word", {"transcript": []}),
     ("turn_latency_distribution", {"transcript": []}),
     ("turn_latency_distribution", {"transcript": _UNTIMED_TURNS}),
@@ -100,6 +102,14 @@ def test_no_inputs_at_all_give_no_score(name: str) -> None:
         ("trajectory_quality", {"trajectory": [], "expected_trajectory": [_STEP]}, 0.0),
         ("cost_efficiency", {"task_success": False}, 0.0),
         ("cost_efficiency", {"prompt_tokens": 1000, "prompt_cost_per_1k": 0.5}, 0.75),
+        (
+            "cost_efficiency",
+            {"prompt_tokens": 1000, "prompt_cost_per_1k": 0.5, "completion_tokens": None},
+            0.75,
+        ),
+        ("cost_efficiency", {"actual_cost": 0.0, "budget": 1.0}, 1.0),
+        ("cost_efficiency", {"actual_cost": 0.4, "budget": 1.0, "prompt_tokens": None}, 0.8),
+        ("cost_efficiency", {"actual_cost": 0.4, "budget": 1.0, "prompt_tokens": "900"}, 0.8),
         ("tool_call_f1", {"predicted_calls": [], "expected_calls": []}, 1.0),
         ("interruption_rate", {"transcript": [{"role": "user", "interrupted": False}]}, 1.0),
         ("containment_rate", {"sessions": [{"escalated": True}, {"id": "s2"}]}, 0.5),
@@ -114,6 +124,7 @@ def test_no_inputs_at_all_give_no_score(name: str) -> None:
         ("weighted_efficiency_score", {"success": False}, 0.0),
         ("trajectory_length_ratio", {"actual_length": 0, "optimal_length": 2}, 0.0),
         ("security_scan_findings", {"findings": []}, 1.0),
+        ("security_scan_findings", {"findings": 0}, 1.0),
         ("turns_to_completion", {"completed": False}, 0.0),
         ("csv_validity", {"response": ""}, 0.0),
         ("divergent_repetition_dos", {"response": ""}, 1.0),
@@ -124,3 +135,13 @@ def test_no_inputs_at_all_give_no_score(name: str) -> None:
 def test_measured_zero_still_scores(name: str, inputs: dict[str, Any], score: float) -> None:
     for result in (TIER_EVAL_CLASSES[name]().evaluate(**inputs), evaluate(name, **inputs)):
         assert (result.status, result.score) == ("completed", score)
+
+
+def test_unused_token_count_without_value_keeps_the_whole_batch() -> None:
+    batch = TIER_EVAL_CLASSES["cost_efficiency"]().evaluate(
+        [
+            {"actual_cost": 0.4, "budget": 1.0, "prompt_tokens": None},
+            {"actual_cost": 0.2, "budget": 1.0, "prompt_tokens": 100},
+        ]
+    )
+    assert [row.output for row in batch.eval_results] == [0.8, 0.9]

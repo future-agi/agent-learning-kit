@@ -20,24 +20,24 @@ class CostEfficiencyEval(BaseTierEval):
         self,
         actual_cost: float | None = None,
         budget: float = 1.0,
-        prompt_tokens: int = 0,
-        completion_tokens: int = 0,
-        prompt_cost_per_1k: float = 0.0,
-        completion_cost_per_1k: float = 0.0,
+        prompt_tokens: int | None = 0,
+        completion_tokens: int | None = 0,
+        prompt_cost_per_1k: float | None = 0.0,
+        completion_cost_per_1k: float | None = 0.0,
         task_success: bool = True,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
-        priced = (prompt_tokens > 0 and prompt_cost_per_1k > 0) or (
-            completion_tokens > 0 and completion_cost_per_1k > 0
-        )
-        if task_success and actual_cost is None and not priced:
-            return self._skipped("No actual cost, or token counts with their prices, provided.")
         if actual_cost is None:
             actual_cost = (
-                (max(0, prompt_tokens) / 1000.0) * max(0.0, prompt_cost_per_1k)
-                + (max(0, completion_tokens) / 1000.0) * max(0.0, completion_cost_per_1k)
+                (max(0, prompt_tokens or 0) / 1000.0) * max(0.0, prompt_cost_per_1k or 0.0)
+                + (max(0, completion_tokens or 0) / 1000.0)
+                * max(0.0, completion_cost_per_1k or 0.0)
             )
+            if task_success and not actual_cost > 0.0:
+                return self._skipped(
+                    "No actual cost, or token counts with their prices, provided."
+                )
         cost = max(0.0, float(actual_cost))
         cap = float(budget)
         if not task_success:

@@ -231,7 +231,7 @@ class SecurityScanFindingsEval(BaseTierEval):
         _ = kwargs
         if findings is None:
             return self._skipped("No scan findings list provided.")
-        items = [f for f in findings if isinstance(f, Mapping)]
+        items = [f for f in (findings or ()) if isinstance(f, Mapping)]
         if not items:
             return EvalResult(
                 eval_name=self.name,
