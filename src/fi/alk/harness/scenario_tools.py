@@ -2593,6 +2593,18 @@ def _steps_the_contract_refuses(
         )
     except (OSError, ValueError):
         return []
+    url_gym = (contract.get("base_environment") or {}).get("url_gym")
+    if steps is None and isinstance(url_gym, dict) and url_gym.get("track") == "hybrid":
+        # The rule certification holds the finished bundle to (`clone_integrity`).
+        direct = sorted(
+            {step.tool for step in scenario.solution if not step.tool.startswith("browser_")}
+        )
+        if direct:
+            return [
+                "the solution of a captured site is played in the browser, so its steps are "
+                f"`browser_*` actions only; replace {', '.join(direct)} with what a person does "
+                "on the page"
+            ]
     tools = {
         spec.get("name"): spec
         for spec in contract.get("tools") or []

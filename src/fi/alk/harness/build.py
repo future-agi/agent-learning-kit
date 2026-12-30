@@ -428,7 +428,7 @@ def open_stage(
             "(`summary`, `states`, `flows`) to see the captured pages, write the simulator prompt "
             "and the sub-goals, then call `save_site` and `save_world`."
         )
-    elif has_simulated_site:
+    elif has_simulated_site and _website_track(contract) != "hybrid":
         environment_note += (
             "\n\nThis browser agent targets a simulated site declared in contract.surface.sites. "
             "Create realistic domain database tables with create_schema and seed varied baseline "
@@ -455,7 +455,9 @@ def open_stage(
         environment_note += (
             "\n\n## URL-to-Gym Hybrid Overlay World\n\n"
             "This environment serves the captured site from `replay/` with a Postgres-backed "
-            "write overlay for mutating routes and read-after-write GET routes. Follow these steps:\n"
+            "write overlay for mutating routes and read-after-write GET routes. The site is already "
+            "built: do not call scaffold_site, write_site_file or build_site_bundle, because they "
+            "replace the captured site. Follow these steps:\n"
             "1. Use `inspect_blueprint` (`summary`, `endpoints`, `mutations`, `exchanges`, `flows`) "
             "to inspect captured mutation endpoints, `overlay_reads`, and exact captured JSON "
             "response shapes without guessing.\n"
@@ -464,7 +466,9 @@ def open_stage(
             "and prices match the replayed UI.\n"
             "3. Call `write_site_handler` for every mutation endpoint AND every `overlay_reads` "
             "GET endpoint (so read-after-write reflects Postgres state instead of stale replay), "
-            'returning the exact captured JSON response key shape (`response="tool_result"`).\n'
+            'returning the exact captured JSON response key shape (`response="tool_result"`). '
+            + _OWN_ROW_IDS
+            + "\n"
             "4. Call `save_route_aliases` to bind each overlay route to its handler in "
             "`replay/manifest.json` `write_overlay` (excluding CSRF/session headers from `args`), "
             "then call `save_site` and `save_world`.\n"
