@@ -225,9 +225,9 @@ def setup_writes(source: str, carried: Collection[str]) -> tuple[str, ...]:
 def collections_used(source: str, collections: Collection[str], hosted: Collection[str] = ()) -> tuple[str, ...]:
     """The ``collections``, none of them a ``hosted`` table, that setup or ready ``source`` cannot do without.
 
-    A scenario counted here is not repaired, so only what the code says outright counts: a collection it looks up by
-    name in ``world.state()``, or writes (`setup_writes`). When the source names a hosted table too, the failure may be
-    that table's, so a lookup that allows for a missing collection (``get``, ``in``) or may not run does not count.
+    Repair is told to take these out, so only what the code says outright counts: a collection it looks up by name in
+    ``world.state()``, or writes (`setup_writes`). When the source names a hosted table too, the failure may be that
+    table's, so a lookup that allows for a missing collection (``get``, ``in``) or may not run does not count.
 
     A world with no hosted tables cannot answer ``world.state()`` at all. There, when the state is handed on or looked
     up by a computed key, a collection named by any string in ``source`` counts, and code that goes through the whole
@@ -332,14 +332,14 @@ def _names_any(strings: Iterable[str], tables: Iterable[str]) -> bool:
 
 
 def not_carried_message(names: Sequence[str]) -> str:
-    """Why a scenario that depends on ``names`` cannot pass on a hosted world."""
+    """Why a scenario that depends on ``names`` fails on a hosted world and what to change, for repair and the user."""
     listed = ", ".join(name[:40] for name in names[:10])
     if len(names) > 10:
         listed += f" and {len(names) - 10} more"
     return (
         f"{NOT_HOSTED}: the scenario uses {listed}, which the agent keeps in its own state and not in the world's "
-        "database. A hosted world holds only the database, so changing the scenario cannot fix this. Load that data "
-        "into database tables, or leave the scenario out."
+        "database. A hosted world holds only the database. Write the scenario's setup and ready code without that "
+        "data, or keep the data in database tables."
     )
 
 

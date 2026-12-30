@@ -2473,7 +2473,11 @@ _MISSING_DATA_CODES = frozenset(
 async def _adopted_state_error(
     world, authoring: Path, scenario: Scenario, *, phase: str, code: str, detail: str
 ) -> RuntimeValidationError | None:
-    """The refusal for a failed setup or ready that uses data only the agent's own state holds, else None."""
+    """The error for a failed setup or ready that uses data only the agent's own state holds, else None.
+
+    Its diagnostic is the one any failed setup or ready has, so it gets the same repair turns. The failure code is what
+    the build stops with when a repaired scenario still needs that data.
+    """
     from .diagnostics import HarnessDiagnostic
     from .job import FailureDomain, HarnessFailure, HarnessStage
 
@@ -2501,7 +2505,7 @@ async def _adopted_state_error(
             HarnessDiagnostic.create(
                 stage=HarnessStage.VALIDATING_SCENARIOS,
                 component="runtime_validation",
-                code=adopted_state.NOT_HOSTED,
+                code="generated_setup_invalid" if phase == "setup" else "ready_condition_invalid",
                 message=message,
             ),
         ),
@@ -3864,7 +3868,7 @@ async def validate_once(
                         from .diagnostics import HarnessDiagnostic
                         from .job import FailureDomain, HarnessFailure, HarnessStage
 
-                        refused = await _adopted_state_error(
+                        not_hosted = await _adopted_state_error(
                             world,
                             authoring,
                             scenario,
@@ -3872,8 +3876,8 @@ async def validate_once(
                             code=result.failure.code,
                             detail=f"{name}: {result.failure.message}",
                         )
-                        if refused is not None:
-                            raise refused
+                        if not_hosted is not None:
+                            raise not_hosted
                         detail = f"{scenario.scenario_key}: {name}: {result.failure}"
                         try:
                             domain = FailureDomain(result.failure.domain)
@@ -3956,7 +3960,7 @@ async def validate_once(
                             from .diagnostics import HarnessDiagnostic
                             from .job import FailureDomain, HarnessFailure, HarnessStage
 
-                            refused = await _adopted_state_error(
+                            not_hosted = await _adopted_state_error(
                                 world,
                                 authoring,
                                 scenario,
@@ -3964,8 +3968,8 @@ async def validate_once(
                                 code="ready_not_ready",
                                 detail="ready precondition did not hold",
                             )
-                            if refused is not None:
-                                raise refused
+                            if not_hosted is not None:
+                                raise not_hosted
                             detail = (
                                 f"{scenario.scenario_key}: ready precondition did not hold"
                             )
@@ -6463,7 +6467,11 @@ async def _validate_and_repair(
                                 # the input to another repair attempt.
                                 write_scenarios(scenarios_before, authoring)
                                 if correction == budgets.scenario_patches:
-                                    if not readiness_only and _is_soft_only_error(exc):
+                                    # The build then ends with the validation failure, not with the repair's.
+                                    if (not readiness_only and _is_soft_only_error(exc)) or (
+                                        exc.failure is not None
+                                        and exc.failure.code == adopted_state.NOT_HOSTED
+                                    ):
                                         status = 1
                                         break
                                     raise
@@ -6733,11 +6741,7 @@ async def _validate_and_repair(
             print(f"runtime validation: {exc.phase}: {exc}", flush=True)
             failure_record.record(exc.phase, exc)
             _active_soft_cua_certification = _is_cua_certification_soft_error(exc)
-            if (
-                exc.phase not in repairs
-                or repairs[exc.phase] >= 2
-                or (exc.failure is not None and exc.failure.code == adopted_state.NOT_HOSTED)
-            ):
+            if exc.phase not in repairs or repairs[exc.phase] >= 2:
                 if _is_soft_only_error(exc):
                     return _seal_soft_cua_outcome(
                         job=job,
