@@ -28,7 +28,14 @@ from fi.alk.harness.world.tools import WORLD_SERVER
 
 SITE = "http://docs-example.test"
 CAPTURED_SITE = "https://docs.example.com"
-CLONE_WRITE_ENDPOINTS = 9  # One more than a site may have to stay on captured pages.
+ADD_TO_CART = (
+    "def handle(args, db):\n"
+    "    last = db.one('SELECT max(id) AS id FROM cart_items')\n"
+    "    db.execute('INSERT INTO cart_items (id, sku) VALUES (?, ?)',"
+    " ((last['id'] or 0) + 1, args['sku']))\n"
+    "    return {'sku': args['sku']}\n"
+)
+CLONE_WRITE_ENDPOINTS = 9 # One more than a site may have to stay on captured pages.
 PAGE = (
     b"<html><head><title>Docs Home</title></head><body><h1>Docs</h1>"
     b'<a id="guide" href="/start">Guide</a></body></html>'
@@ -86,11 +93,7 @@ async def _build_clone_world(stage: Stage) -> None:
         "write_site_handler",
         name="add_to_cart",
         parameters={"sku": {"type": "string"}},
-        code=(
-            "def handle(args, db):\n"
-            "    db.execute('INSERT INTO cart_items (sku) VALUES (?)', (args['sku'],))\n"
-            "    return {'sku': args['sku']}\n"
-        ),
+        code=ADD_TO_CART,
     )
     await _use(
         stage, WORLD_SERVER, "scaffold_site", name="Docs", host="docs-example.test"
@@ -329,6 +332,41 @@ def test_unattended_website_build_saves_its_scenarios_and_is_packaged(
     )
     assert ("_alk_replay_cursors" in migrations) is (task is REPLAY_TASK)
     assert _serves_captured_pages(tmp_path / "bundle") is (task is REPLAY_TASK)
+
+
+@pytest.mark.parametrize("write_endpoints", [CLONE_WRITE_ENDPOINTS])
+def test_a_website_is_not_saved_while_a_handler_leaves_a_row_unnumbered(
+    runtime: HostedChatRuntime,
+) -> None:
+    """SQLite numbers the row, so the build looks fine; PostgreSQL refuses it in the finished environment."""
+    contract = asyncio.run(runtime._run_website_capture())["contract"]
+    stage = runtime._open_for_building(contract)
+    tools = {one.name: one.handler for one in stage.spec.servers[WORLD_SERVER].tools}
+
+    async def rewrite(code: str) -> dict[str, Any]:
+        await _use(
+            stage,
+            WORLD_SERVER,
+            "write_site_handler",
+            name="add_to_cart",
+            parameters={"sku": {"type": "string"}},
+            code=code,
+        )
+        await _use(stage, WORLD_SERVER, "save_site")
+        return await tools["save_world"]({})
+
+    async def build() -> None:
+        await _build_clone_world(stage)
+        refused = await rewrite(
+            "def handle(args, db):\n"
+            "    db.execute('INSERT INTO cart_items (sku) VALUES (?)', (args['sku'],))\n"
+            "    return {'sku': args['sku']}\n"
+        )
+        assert refused.get("is_error")
+        assert "add_to_cart inserts into cart_items without id" in str(refused)
+        assert not (await rewrite(ADD_TO_CART)).get("is_error")
+
+    asyncio.run(build())
 
 
 def test_replay_site_is_saved_without_tables_in_the_conversation(
