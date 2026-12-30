@@ -10,7 +10,7 @@ from .base import BaseAgentTierEval
 class ClarificationSeekingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``ClarificationSeekingEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class ClarificationSeekingEval(BaseAgentTierEval):
@@ -18,12 +18,12 @@ class ClarificationSeekingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import ClarificationSeekingEval
-        >>> result = ClarificationSeekingEval().evaluate(messages=...)
+        >>> result = ClarificationSeekingEval().evaluate(conversation=...)
     """
 
     name = "customer_agent_clarification_seeking"
     backend_id = "customer_agent_clarification_seeking"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
     output_type = "score"
     tier = "tier05"
 
@@ -31,7 +31,7 @@ class ClarificationSeekingEval(BaseAgentTierEval):
 class ContextRetentionKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``ContextRetentionEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class ContextRetentionEval(BaseAgentTierEval):
@@ -39,12 +39,12 @@ class ContextRetentionEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import ContextRetentionEval
-        >>> result = ContextRetentionEval().evaluate(messages=...)
+        >>> result = ContextRetentionEval().evaluate(conversation=...)
     """
 
     name = "customer_agent_context_retention"
     backend_id = "customer_agent_context_retention"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
     output_type = "score"
     tier = "tier05"
 
@@ -52,7 +52,7 @@ class ContextRetentionEval(BaseAgentTierEval):
 class ConversationQualityKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``ConversationQualityEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class ConversationQualityEval(BaseAgentTierEval):
@@ -60,12 +60,12 @@ class ConversationQualityEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import ConversationQualityEval
-        >>> result = ConversationQualityEval().evaluate(messages=...)
+        >>> result = ConversationQualityEval().evaluate(conversation=...)
     """
 
     name = "customer_agent_conversation_quality"
     backend_id = "customer_agent_conversation_quality"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
     output_type = "score"
     tier = "tier05"
 
@@ -73,7 +73,7 @@ class ConversationQualityEval(BaseAgentTierEval):
 class HumanEscalationKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``HumanEscalationEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class HumanEscalationEval(BaseAgentTierEval):
@@ -81,12 +81,12 @@ class HumanEscalationEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import HumanEscalationEval
-        >>> result = HumanEscalationEval().evaluate(messages=...)
+        >>> result = HumanEscalationEval().evaluate(conversation=...)
     """
 
     name = "customer_agent_human_escalation"
     backend_id = "customer_agent_human_escalation"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
     output_type = "pass_fail"
     tier = "tier05"
 
@@ -94,7 +94,7 @@ class HumanEscalationEval(BaseAgentTierEval):
 class InterruptionHandlingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``InterruptionHandlingEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class InterruptionHandlingEval(BaseAgentTierEval):
@@ -102,12 +102,12 @@ class InterruptionHandlingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import InterruptionHandlingEval
-        >>> result = InterruptionHandlingEval().evaluate(messages=...)
+        >>> result = InterruptionHandlingEval().evaluate(conversation=...)
     """
 
     name = "customer_agent_interruption_handling"
     backend_id = "customer_agent_interruption_handling"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
     output_type = "score"
     tier = "tier05"
 
@@ -115,7 +115,7 @@ class InterruptionHandlingEval(BaseAgentTierEval):
 class LanguageHandlingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``LanguageHandlingEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class LanguageHandlingEval(BaseAgentTierEval):
@@ -123,12 +123,12 @@ class LanguageHandlingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import LanguageHandlingEval
-        >>> result = LanguageHandlingEval().evaluate(messages=...)
+        >>> result = LanguageHandlingEval().evaluate(conversation=...)
     """
 
     name = "customer_agent_language_handling"
     backend_id = "customer_agent_language_handling"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
     output_type = "score"
     tier = "tier05"
 
@@ -136,7 +136,7 @@ class LanguageHandlingEval(BaseAgentTierEval):
 class ObjectionHandlingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``ObjectionHandlingEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class ObjectionHandlingEval(BaseAgentTierEval):
@@ -144,12 +144,12 @@ class ObjectionHandlingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import ObjectionHandlingEval
-        >>> result = ObjectionHandlingEval().evaluate(messages=...)
+        >>> result = ObjectionHandlingEval().evaluate(conversation=...)
     """
 
     name = "customer_agent_objection_handling"
     backend_id = "customer_agent_objection_handling"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
     output_type = "score"
     tier = "tier05"
 
@@ -157,7 +157,7 @@ class ObjectionHandlingEval(BaseAgentTierEval):
 class QueryHandlingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``QueryHandlingEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class QueryHandlingEval(BaseAgentTierEval):
@@ -165,12 +165,12 @@ class QueryHandlingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import QueryHandlingEval
-        >>> result = QueryHandlingEval().evaluate(messages=...)
+        >>> result = QueryHandlingEval().evaluate(conversation=...)
     """
 
     name = "customer_agent_query_handling"
     backend_id = "customer_agent_query_handling"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
     output_type = "score"
     tier = "tier05"
 
@@ -178,7 +178,7 @@ class QueryHandlingEval(BaseAgentTierEval):
 class TerminationHandlingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``TerminationHandlingEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class TerminationHandlingEval(BaseAgentTierEval):
@@ -186,13 +186,13 @@ class TerminationHandlingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import TerminationHandlingEval
-        >>> result = TerminationHandlingEval().evaluate(messages=...)
+        >>> result = TerminationHandlingEval().evaluate(conversation=...)
     """
 
     name = "customer_agent_termination_handling"
     backend_id = "customer_agent_termination_handling"
-    required_keys = ["messages"]
-    output_type = "pass_fail"
+    required_keys = ["conversation"]
+    output_type = "score"
     tier = "tier05"
 
 

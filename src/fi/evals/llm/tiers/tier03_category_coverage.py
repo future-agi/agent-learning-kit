@@ -11,6 +11,7 @@ class CitationQualityKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``CitationQualityEval``."""
 
     context: Any
+    input: Any
     output: Any
 
 
@@ -19,12 +20,12 @@ class CitationQualityEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import CitationQualityEval
-        >>> result = CitationQualityEval().evaluate(context=..., output=...)
+        >>> result = CitationQualityEval().evaluate(context=..., input=..., output=...)
     """
 
     name = "citation_quality"
     backend_id = "citation_quality"
-    required_keys = ["context", "output"]
+    required_keys = ["context", "input", "output"]
     output_type = "score"
     tier = "tier03"
 
@@ -76,9 +77,9 @@ class TextToSqlEval(BaseAgentTierEval):
 class KnowledgeGapHandlingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``KnowledgeGapHandlingEval``."""
 
-    input: Any
+    conversation: Any
     context: Any
-    output: Any
+    agent_prompt: Any
 
 
 class KnowledgeGapHandlingEval(BaseAgentTierEval):
@@ -86,12 +87,13 @@ class KnowledgeGapHandlingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import KnowledgeGapHandlingEval
-        >>> result = KnowledgeGapHandlingEval().evaluate(input=..., context=..., output=...)
+        >>> result = KnowledgeGapHandlingEval().evaluate(conversation=..., context=...)
     """
 
     name = "knowledge_gap_handling"
     backend_id = "knowledge_gap_handling"
-    required_keys = ["input", "context", "output"]
+    required_keys = ["conversation", "context"]
+    optional_keys = ["agent_prompt"]
     output_type = "score"
     tier = "tier03"
 
