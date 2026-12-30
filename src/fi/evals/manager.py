@@ -11,7 +11,7 @@ themselves.
 import logging
 import threading
 import uuid
-from typing import Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 from requests import Response
 
@@ -1021,12 +1021,20 @@ class EvalTemplateManager(APIKeyAuth):
 # ---------------------------------------------------------------------------
 # Unified Tier Evaluation Registry (Code + Agent + Hybrid)
 # ---------------------------------------------------------------------------
+# The local Code evaluations are imported inside the functions: their package loads
+# litellm and nltk, which takes seconds, and fi.evals imports this module.
 from fi.evals.llm.tiers import AGENT_TIER_EVAL_CLASSES, BaseAgentTierEval  # noqa: E402
-from fi.evals.metrics.tiers import TIER_EVAL_CLASSES, BaseTierEval  # noqa: E402
+
+if TYPE_CHECKING:
+    from fi.evals.metrics.tiers import BaseTierEval
+
+    _EVAL_REGISTRY: Dict[str, type]
 
 
 def _build_eval_registry() -> Dict[str, type]:
     """Build the unified slug -> class registry across local Code, Agent, and Hybrid evals."""
+    from fi.evals.metrics.tiers import TIER_EVAL_CLASSES
+
     registry: Dict[str, type] = {}
     registry.update(TIER_EVAL_CLASSES)
     registry.update(AGENT_TIER_EVAL_CLASSES)
@@ -1039,17 +1047,27 @@ def _build_eval_registry() -> Dict[str, type]:
     return registry
 
 
-_EVAL_REGISTRY: Dict[str, type] = _build_eval_registry()
+def _registry() -> Dict[str, type]:
+    """The registry, built on first use and kept as ``_EVAL_REGISTRY``."""
+    if "_EVAL_REGISTRY" not in globals():
+        globals().setdefault("_EVAL_REGISTRY", _build_eval_registry())
+    return _EVAL_REGISTRY
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_EVAL_REGISTRY":
+        return _registry()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def get(name: str) -> Optional[type]:
     """Look up any registered Code, Agent, or Hybrid tier evaluation class by slug name."""
-    return _EVAL_REGISTRY.get(name.strip().lower())
+    return _registry().get(name.strip().lower())
 
 
 def list_registered_evals() -> list[str]:
     """Return sorted slug names of all registered tier evaluation classes."""
-    return sorted(_EVAL_REGISTRY)
+    return sorted(_registry())
 
 
 def list_agent_tier_evals() -> list[str]:
@@ -1064,9 +1082,13 @@ def get_agent_tier_eval(name: str) -> Optional[type[BaseAgentTierEval]]:
 
 def list_code_tier_evals() -> list[str]:
     """Return sorted names of all registered local Code tier evaluation classes."""
+    from fi.evals.metrics.tiers import TIER_EVAL_CLASSES
+
     return sorted(TIER_EVAL_CLASSES)
 
 
-def get_code_tier_eval(name: str) -> Optional[type[BaseTierEval]]:
+def get_code_tier_eval(name: str) -> Optional["type[BaseTierEval]"]:
     """Look up a registered local Code tier evaluation class by slug name."""
+    from fi.evals.metrics.tiers import TIER_EVAL_CLASSES
+
     return TIER_EVAL_CLASSES.get(name.strip().lower())
