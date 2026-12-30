@@ -10,6 +10,7 @@ private copy of it, not an import.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import concurrent.futures
 import copy
@@ -20,6 +21,7 @@ import json
 import math
 import os
 import sys
+import textwrap
 import threading
 import time
 from collections.abc import Mapping
@@ -255,6 +257,78 @@ def _plan_hayhooks_call(
     else:
         tier = "none"
     return pos_args, kw_args, tier
+
+
+def _ast_leaf_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return expr.id if isinstance(expr, ast.Name) else None
+
+
+def is_stub_hayhooks_method(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether a method's source only refuses or does nothing: abstract, empty, or NotImplementedError."""
+    if any(_ast_leaf_name(dec) == "abstractmethod" for dec in fn.decorator_list):
+        return True
+    body = list(fn.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    if not body:
+        return True
+    if all(
+        isinstance(stmt, ast.Pass)
+        or (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value is Ellipsis
+        )
+        for stmt in body
+    ):
+        return True
+    if len(body) == 1 and isinstance(body[0], ast.Raise) and body[0].exc is not None:
+        exc = body[0].exc
+        target = exc.func if isinstance(exc, ast.Call) else exc
+        return _ast_leaf_name(target) == "NotImplementedError"
+    return False
+
+
+def _has_stub_source(method: Any) -> bool:
+    try:
+        body = ast.parse(textwrap.dedent(inspect.getsource(method))).body
+    except (OSError, SyntaxError, TypeError):
+        return False
+    return (
+        bool(body)
+        and isinstance(body[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+        and is_stub_hayhooks_method(body[0])
+    )
+
+
+def _hayhooks_history_method(instance: Any) -> str | None:
+    """The first overridden chat method, bound to ``instance``, that takes ``messages``, or None."""
+    for name in _hayhooks_run_methods(type(instance)):
+        method = getattr(instance, name, None)
+        if (
+            "chat_completion" not in name
+            or getattr(method, "__self__", None) is not instance
+        ):
+            continue
+        try:
+            takes_messages = "messages" in inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            continue
+        if (
+            takes_messages
+            and not _has_stub_source(method)
+            and _plan_hayhooks_call(method, _PROBE_PAYLOAD, name, probe=True)
+            is not None
+        ):
+            return name
+    return None
 
 
 def _call_hayhooks_method(
@@ -985,7 +1059,9 @@ def _load_callback() -> Any:
             params = list(inspect.signature(obj).parameters.values())
             if params and params[0].name == "self":
                 instance = _instantiate_class(parent, target)
-                obj = getattr(instance, parts[-1])
+                if bound_name in ("run_api", "run_api_async"):
+                    bound_name = _hayhooks_history_method(instance) or bound_name
+                obj = getattr(instance, bound_name)
         elif inspect.isclass(obj):
             bound_name = None
             if any(
@@ -1598,6 +1674,10 @@ _PROBE_PAYLOAD: dict[str, Any] = {
     "messages": [{"role": "user", "content": ""}],
     "new_message": {"role": "user", "content": ""},
 }
+
+HAYHOOKS_RUN_METHODS = _HAYHOOKS_RUN_METHODS
+PROBE_PAYLOAD = _PROBE_PAYLOAD
+plan_hayhooks_call = _plan_hayhooks_call
 
 
 def _plan_introspection_call(

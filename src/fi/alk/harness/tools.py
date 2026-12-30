@@ -488,7 +488,6 @@ def _callable_entrypoint_problem(
         _is_langgraphjs_config,
         _is_node,
         _langgraph_entrypoint,
-        hayhooks_single_turn_entrypoint_problem,
         verify_callable_entrypoint,
     )
     from .framework_servers import NODE_CALLABLE_REFUSAL
@@ -547,11 +546,7 @@ def _callable_entrypoint_problem(
         _resolved, err = verify_callable_entrypoint(
             run_folder, explicit_ep, root=root
         )
-        if err is not None:
-            return err
-        return hayhooks_single_turn_entrypoint_problem(
-            run_folder, explicit_ep, root=root
-        )
+        return err
 
     try:
         callback_entrypoint = _discover_callback_entrypoint(run_folder)

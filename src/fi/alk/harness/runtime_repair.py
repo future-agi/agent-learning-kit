@@ -31,9 +31,11 @@ from .backends.base import ToolSpec
 from .backends.files import file_tools, secret_text
 from .bundle_author_v2 import (
     ENV_ASSIGN_RE,
+    HAYHOOKS_CHAT_METHODS,
     NODE_BIN_PREFIX,
     BundleAuthorError,
     dockerfile_run,
+    hayhooks_class_candidates_from_tree,
     node_preload_packages,
 )
 from .contract import (
@@ -2833,11 +2835,6 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
         return None
 
     # Condition 4 (computed ahead of Condition 3 so module-level invocation of a public callable is detected)
-    from .bundle_author_v2 import (
-        _HAYHOOKS_CHAT_METHODS,
-        hayhooks_class_candidates_from_tree,
-    )
-
     hayhooks_handled, hayhooks_candidates = hayhooks_class_candidates_from_tree(tree)
     raw_candidates: list[tuple[str, str]] = list(hayhooks_candidates)
     public_fn_names: set[str] = set()
@@ -2921,7 +2918,7 @@ def command_entrypoint_not_cli_problem(runtime: Runtime, source_root: Path) -> s
         if index < len(hayhooks_candidates):
             if "." not in attr:
                 name = "agent_callback"
-            elif name in _HAYHOOKS_CHAT_METHODS:
+            elif name in HAYHOOKS_CHAT_METHODS:
                 name = "run_agent"
         return (
             0 if name in _CHAT_CALLABLE_RANK else 1,

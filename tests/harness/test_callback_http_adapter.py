@@ -2838,7 +2838,11 @@ def test_a_hayhooks_wrapper_is_set_up_once_and_runs_the_method_it_overrides(
             "chat:setup=1:second",
             "chat:setup=1:first|reply|second",
         ),
-        ("ApiAndChatWrapper.run_api", "api:setup=1:second", "api:setup=1:second"),
+        (
+            "ApiAndChatWrapper.run_api",
+            "chat:setup=1:second",
+            "chat:setup=1:first|reply|second",
+        ),
     ],
 )
 def test_a_hayhooks_wrapper_overriding_chat_and_api_prefers_chat_and_keeps_history(
@@ -3077,7 +3081,7 @@ def _hayhooks_fillable_turn(
         ("UnfillableApiAndChatWrapper", "chat:setup=1:weather in Paris"),
         ("FillableApiAndUnfillableChatWrapper", "api:setup=1:weather in Paris"),
         ("ApiOnlyFillableWrapper", "api-only:setup=1:weather in Paris"),
-        ("FillableApiAndChatWrapper.run_api", "api:setup=1:weather in Paris"),
+        ("FillableApiAndChatWrapper.run_api", "chat:setup=1:weather in Paris"),
     ],
 )
 def test_hayhooks_wrapper_prefers_fillable_run_method(

@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -18191,11 +18192,10 @@ def test_node_preload_packages_reads_only_bare_preloads(
     assert node_preload_packages(command) == packages
 
 
-def test_bundle_promotes_hayhooks_run_api_to_class_when_multiturn_chat_exists(
+def test_a_sealed_hayhooks_run_api_is_served_by_its_multiturn_chat(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Sealing a Hayhooks BasePipelineWrapper contract promotes .run_api to class-level dispatch."""
     import asyncio
     import importlib.util
     import sys
@@ -18251,7 +18251,7 @@ def test_bundle_promotes_hayhooks_run_api_to_class_when_multiturn_chat_exists(
     )
     control = next(p for p in plan.processes if p.name == plan.control_service)
     sealed_ep = control.environment.get("ALK_CALLBACK_ENTRYPOINT")
-    assert sealed_ep == "pipeline_wrapper:PipelineWrapper"
+    assert sealed_ep == "pipeline_wrapper:PipelineWrapper.run_api"
 
     # End-to-end check: loading the sealed entrypoint through callback_http_adapter retains Turn 2 city.
     monkeypatch.syspath_prepend(str(sub))
@@ -18289,7 +18289,7 @@ def test_bundle_preserves_hayhooks_run_api_when_chat_unfillable_stub_or_plain(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Variant A/C, unfillable/stub chat, api-only, and plain classes keep explicit .run_api."""
+    """A pinned .run_api is sealed as written, and still runs when no chat can take the conversation."""
     import asyncio
     import importlib.util
     import sys
@@ -18327,7 +18327,7 @@ def test_bundle_preserves_hayhooks_run_api_when_chat_unfillable_stub_or_plain(
         "stub_chat": (
             "from hayhooks import BasePipelineWrapper\n"
             "class PipelineWrapper(BasePipelineWrapper):\n"
-            "    def run_api(self, query: str) -> str: return query\n"
+            "    def run_api(self, query: str) -> str: return f'api:{query}'\n"
             "    def run_chat_completion(self, model, messages, body):\n"
             "        raise NotImplementedError('unsupported')\n"
         ),
@@ -18414,15 +18414,12 @@ def test_bundle_preserves_hayhooks_run_api_when_chat_unfillable_stub_or_plain(
             _invoke_wrapper(tmp_path / "variant_c", ep)
         assert "'run_api'" in str(exc_info.value) and "'question'" in str(exc_info.value)
 
-    # @staticmethod and @classmethod chat wrappers keep .run_api and execute cleanly at runtime.
-    for case_name in ("staticmethod_chat", "classmethod_chat"):
+    for case_name in ("staticmethod_chat", "classmethod_chat", "stub_chat"):
         assert (
             _invoke_wrapper(tmp_path / case_name, "pipeline_wrapper:PipelineWrapper.run_api")
             == "api:hello"
         )
 
-    # Stub run_chat_completion + real run_chat_completion_async promotes to explicit
-    # Class.run_chat_completion_async so runtime never hits the stub's NotImplementedError.
     stub_sync_repo = tmp_path / "stub_sync_real_async"
     stub_sync_repo.mkdir()
     (stub_sync_repo / "hayhooks.py").write_text(
@@ -18463,7 +18460,7 @@ def test_bundle_preserves_hayhooks_run_api_when_chat_unfillable_stub_or_plain(
         p for p in stub_plan.processes if p.name == stub_plan.control_service
     )
     stub_ep = stub_control.environment.get("ALK_CALLBACK_ENTRYPOINT")
-    assert stub_ep == "pipeline_wrapper:PipelineWrapper.run_chat_completion_async"
+    assert stub_ep == "pipeline_wrapper:PipelineWrapper.run_api"
     assert _invoke_wrapper(stub_sync_repo, stub_ep) == "async-chat:hello"
 
 
@@ -18498,42 +18495,38 @@ _HH_CHAT_STUB = "    def run_chat_completion(self, model, messages, body): raise
 _HH_CHAT_PROMPT = "    def run_chat_completion(self, prompt): return prompt\n"
 
 
+def _hayhooks_load(
+    monkeypatch: pytest.MonkeyPatch, attribute: str, module: str = "pipeline_wrapper"
+) -> Callable[[dict[str, object]], object]:
+    from fi.alk.harness import callback_http_adapter as adapter
+
+    for name in ("hayhooks", "pipeline_wrapper", "shared", "pkg", "pkg.wrapper"):
+        monkeypatch.setitem(sys.modules, name, None)
+        del sys.modules[name]
+    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", f"{module}:{attribute}")
+    return adapter._load_callback()
+
+
 def _hayhooks_loader_pick(monkeypatch: pytest.MonkeyPatch, attribute: str) -> str:
     """The method the callback adapter's own loader binds for ``pipeline_wrapper:attribute``."""
     from fi.alk.harness import callback_http_adapter as adapter
 
-    for name in ("hayhooks", "pipeline_wrapper"):
-        monkeypatch.setitem(sys.modules, name, None)
-        del sys.modules[name]
-    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", f"pipeline_wrapper:{attribute}")
     monkeypatch.setattr(
         adapter,
         "_adapt_hayhooks_method",
         lambda _bound, method_name=None: method_name or "__call__",
     )
-    return adapter._load_callback()
+    return _hayhooks_load(monkeypatch, attribute)
 
 
-def _hayhooks_static_picks(
-    source: str,
-) -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
-    """The static rule's ``(suggested, promoted from .run_api)`` picks for class ``W``."""
+def _hayhooks_suggestion(source: str) -> tuple[str, str] | None:
+    """The static rule's ``(entrypoint attribute, method)`` for class ``W``."""
     import ast
 
-    from fi.alk.harness.bundle_author_v2 import (
-        _hayhooks_preferred_entrypoint_from_tree,
-        hayhooks_class_candidates_from_tree,
-    )
+    from fi.alk.harness.bundle_author_v2 import hayhooks_class_candidates_from_tree
 
-    tree = ast.parse(source)
-    _handled, candidates = hayhooks_class_candidates_from_tree(tree)
-    suggested = next((c for c in candidates if c[0].split(".")[0] == "W"), None)
-    promoted = _hayhooks_preferred_entrypoint_from_tree(
-        tree, "pipeline_wrapper", ["W", "run_api"]
-    )
-    if promoted is not None:
-        promoted = (promoted[0].partition(":")[2], promoted[1])
-    return suggested, promoted
+    _handled, candidates = hayhooks_class_candidates_from_tree(ast.parse(source))
+    return next((c for c in candidates if c[0].split(".")[0] == "W"), None)
 
 
 @pytest.mark.parametrize(
@@ -18664,10 +18657,11 @@ def test_hayhooks_static_rule_picks_the_method_the_loader_binds(
     (tmp_path / "pipeline_wrapper.py").write_text(source, encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
 
-    suggested, promoted = _hayhooks_static_picks(source)
-    assert suggested == ("W", method)
-    assert promoted == (suggested if "chat" in method else None)
+    assert _hayhooks_suggestion(source) == ("W", method)
     assert _hayhooks_loader_pick(monkeypatch, "W") == method
+    assert _hayhooks_loader_pick(monkeypatch, "W.run_api") == (
+        method if "chat" in method else "run_api"
+    )
 
 
 @pytest.mark.parametrize(
@@ -18686,33 +18680,177 @@ def test_hayhooks_static_rule_and_loader_both_refuse_other_classes(
     (tmp_path / "pipeline_wrapper.py").write_text(source, encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
 
-    assert _hayhooks_static_picks(source) == (None, None)
+    assert _hayhooks_suggestion(source) is None
+    assert _hayhooks_loader_pick(monkeypatch, "W.run_api") == "run_api"
     with pytest.raises(RuntimeError, match="no runnable method"):
         _hayhooks_loader_pick(monkeypatch, "W")
 
 
+_HH_CHAT_JOIN = (
+    "    def run_chat_completion(self, model, messages, body): "
+    "return '|'.join(m['content'] for m in messages)\n"
+)
+_HH_SHARED = f"{_HH_IMPORT}class Shared(BasePipelineWrapper):\n{_HH_SETUP}{_HH_CHAT_JOIN}"
+_HH_TRACED = (
+    "import functools\n"
+    "def traced(fn):\n"
+    "    @functools.wraps(fn)\n"
+    "    def inner(*args, **kwargs): return fn(*args, **kwargs)\n"
+    "    return inner\n"
+)
+_HH_ANSWER = (
+    "def answer(self, model, messages, body):\n"
+    "    return '|'.join(m['content'] for m in messages)\n"
+)
+
+
 @pytest.mark.parametrize(
-    ("source", "class_pick", "suggested", "promoted"),
+    "files",
+    [
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_TRACED}{_HH_WRAPPER}{_HH_API}    @traced\n{_HH_CHAT_JOIN}"
+            },
+            id="wraps-decorated-chat",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_TRACED}{_HH_WRAPPER}    @traced\n{_HH_API}    @traced\n{_HH_CHAT_JOIN}"
+            },
+            id="wraps-decorated-api-and-chat",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_ANSWER}{_HH_WRAPPER}{_HH_API}    run_chat_completion = answer\n"
+            },
+            id="assigned-chat",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_ANSWER}{_HH_WRAPPER}{_HH_API}W.run_chat_completion = answer\n"
+            },
+            id="chat-assigned-after-the-class",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"import functools\n{_HH_WRAPPER}{_HH_API}"
+                "    def _chat(self, model, messages, body, sep):\n"
+                "        return sep.join(m['content'] for m in messages)\n"
+                "    run_chat_completion = functools.partialmethod(_chat, sep='|')\n"
+            },
+            id="partialmethod-chat",
+        ),
+        pytest.param(
+            {"pipeline_wrapper.py": f"{_HH_WRAPPER}{_HH_API}    if True:\n    {_HH_CHAT_JOIN}"},
+            id="chat-inside-an-if",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_IMPORT}Base = BasePipelineWrapper\n"
+                f"class W(Base):\n{_HH_SETUP}{_HH_API}{_HH_CHAT_JOIN}"
+            },
+            id="base-renamed-by-assignment",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_IMPORT}class Inner(BasePipelineWrapper):\n"
+                f"{_HH_SETUP}{_HH_API}{_HH_CHAT_JOIN}W = Inner\n"
+            },
+            id="class-alias",
+        ),
+        pytest.param(
+            {
+                "shared.py": _HH_SHARED,
+                "pipeline_wrapper.py": f"from shared import Shared\nclass W(Shared):\n{_HH_API}",
+            },
+            id="base-in-another-file",
+        ),
+        pytest.param(
+            {
+                "shared.py": _HH_SHARED,
+                "pipeline_wrapper.py": f"from shared import *\nclass W(Shared):\n{_HH_API}",
+            },
+            id="base-from-a-star-import",
+        ),
+        pytest.param(
+            {
+                "shared.py": f"class Mixin:\n{_HH_CHAT_JOIN}",
+                "pipeline_wrapper.py": f"{_HH_IMPORT}from shared import Mixin\n"
+                f"class W(Mixin, BasePipelineWrapper):\n{_HH_SETUP}{_HH_API}",
+            },
+            id="mixin-in-another-file",
+        ),
+        pytest.param(
+            {
+                "pkg/__init__.py": "from .wrapper import W\n",
+                "pkg/wrapper.py": _HH_WRAPPER + _HH_API + _HH_CHAT_JOIN,
+            },
+            id="package-re-export",
+        ),
+    ],
+)
+def test_a_sealed_hayhooks_run_api_answers_with_the_chat_the_class_does(
+    files: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import bundle_author_v2 as author
+
+    for name, source in {"hayhooks.py": _HAYHOOKS_PARITY_BASE, **files}.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = "pipeline_wrapper" if "pipeline_wrapper.py" in files else "pkg"
+
+    plan = author.resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_interface_kind="callable",
+        contract_modality="chat",
+        contract_runtime={
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": f"{module}:W.run_api",
+            },
+        },
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    sealed = control.environment["ALK_CALLBACK_ENTRYPOINT"]
+    assert sealed == f"{module}:W.run_api"
+    attributes = {"W", sealed.partition(":")[2]}
+    if module == "pipeline_wrapper":
+        suggestion = _hayhooks_suggestion(files["pipeline_wrapper.py"])
+        attributes |= {suggestion[0]} if suggestion else set()
+    conversation = [{"role": "user", "content": text} for text in ("first", "second")]
+    for attribute in attributes:
+        callback = _hayhooks_load(monkeypatch, attribute, module)
+        reply = callback({"messages": conversation, "new_message": conversation[-1]})
+        assert reply == "first|second", attribute
+
+
+@pytest.mark.parametrize(
+    ("source", "class_pick", "suggested", "pinned"),
     [
         pytest.param(
             _HH_WRAPPER + _HH_CHAT_STUB + _HH_API,
             "run_chat_completion",
             ("W.run_api", "run_api"),
-            None,
+            "run_api",
             id="loader-binds-a-stub-so-the-method-is-pinned",
         ),
         pytest.param(
             _HH_WRAPPER + _HH_CHAT_STUB + _HH_API_UNFILLABLE + _HH_API_ASYNC,
             "run_chat_completion",
             ("W.run_api_async", "run_api_async"),
-            None,
+            "run_api",
             id="pinned-api-is-the-fillable-one",
         ),
         pytest.param(
             _HH_WRAPPER + _HH_CHAT_STUB + _HH_CHAT_ASYNC + _HH_API,
             "run_chat_completion",
             ("W.run_chat_completion_async", "run_chat_completion_async"),
-            ("W.run_chat_completion_async", "run_chat_completion_async"),
+            "run_chat_completion_async",
             id="stub-before-a-real-async-chat",
         ),
         pytest.param(
@@ -18722,44 +18860,29 @@ def test_hayhooks_static_rule_and_loader_both_refuse_other_classes(
             + _HH_API,
             "run_chat_completion",
             ("W.run_api", "run_api"),
-            None,
-            id="decorated-chat-is-not-judged",
+            "run_api",
+            id="staticmethod-chat-is-not-bound-to-the-wrapper",
         ),
         pytest.param(
             _HH_WRAPPER + _HH_CHAT + "    def __call__(self, query): return query\n",
             "__call__",
             ("W.run_chat_completion", "run_chat_completion"),
-            ("W.run_chat_completion", "run_chat_completion"),
+            "run_chat_completion",
             id="call-hides-the-run-methods",
         ),
         pytest.param(
             _HH_WRAPPER + _HH_CHAT_PROMPT + _HH_API,
             "run_chat_completion",
             ("W", "run_chat_completion"),
-            None,
+            "run_api",
             id="chat-without-messages-does-not-replace-a-pinned-api",
         ),
         pytest.param(
             _HH_WRAPPER + _HH_CHAT_PROMPT + _HH_CHAT_ASYNC + _HH_API,
             "run_chat_completion",
             ("W.run_chat_completion_async", "run_chat_completion_async"),
-            ("W.run_chat_completion_async", "run_chat_completion_async"),
+            "run_chat_completion_async",
             id="chat-with-messages-beats-one-without",
-        ),
-        pytest.param(
-            f"{_HH_IMPORT}Base = BasePipelineWrapper\n"
-            f"class W(Base):\n{_HH_SETUP}{_HH_API}{_HH_CHAT}",
-            "run_chat_completion",
-            None,
-            None,
-            id="base-renamed-by-assignment-is-not-followed",
-        ),
-        pytest.param(
-            _HH_WRAPPER + _HH_API + "    if True:\n    " + _HH_CHAT,
-            "run_chat_completion",
-            ("W", "run_api"),
-            None,
-            id="method-inside-an-if-is-not-read",
         ),
         pytest.param(
             _HH_WRAPPER
@@ -18767,7 +18890,7 @@ def test_hayhooks_static_rule_and_loader_both_refuse_other_classes(
             + "    def run(self, query): return query\n",
             "run",
             ("W", "run_chat_completion"),
-            None,
+            "run_api",
             id="plain-run-fallback-is-not-read",
         ),
     ],
@@ -18775,8 +18898,8 @@ def test_hayhooks_static_rule_and_loader_both_refuse_other_classes(
 def test_hayhooks_static_rule_differs_from_the_loader_only_here(
     source: str,
     class_pick: str,
-    suggested: tuple[str, str] | None,
-    promoted: tuple[str, str] | None,
+    suggested: tuple[str, str],
+    pinned: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -18784,8 +18907,8 @@ def test_hayhooks_static_rule_differs_from_the_loader_only_here(
     (tmp_path / "pipeline_wrapper.py").write_text(source, encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
 
-    assert _hayhooks_static_picks(source) == (suggested, promoted)
+    assert _hayhooks_suggestion(source) == suggested
     assert _hayhooks_loader_pick(monkeypatch, "W") == class_pick
-    for pick in (suggested, promoted):
-        if pick is not None and "." in pick[0]:
-            assert _hayhooks_loader_pick(monkeypatch, pick[0]) == pick[1]
+    assert _hayhooks_loader_pick(monkeypatch, "W.run_api") == pinned
+    if "." in suggested[0]:
+        assert _hayhooks_loader_pick(monkeypatch, suggested[0]) == suggested[1]
