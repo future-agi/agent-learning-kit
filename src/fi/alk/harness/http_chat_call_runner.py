@@ -214,6 +214,7 @@ class HttpChatCallRunner:
             timeout=timeout,
             include_tools=include_tools,
             system_prompt=system_prompt,
+            secret_values=self._context.target_provider_secret_values,
             metadata={
                 "target": "http_chat_endpoint",
                 "scenario": scenario.scenario_key,
@@ -272,6 +273,8 @@ class HttpChatCallRunner:
                 else None
             )
             detail = sanitize_diagnostic(str(exc), secrets)
+            if isinstance(status, int) and status >= 400:
+                detail = f"HTTP {status}: {detail}"
             wrapped = CallAborted(
                 f"http_chat_target_failed: {type(exc).__name__}: {detail}",
                 code=(

@@ -662,3 +662,93 @@ def test_http_chat_call_runner_sanitizes_secrets_on_http_error(
         )
     assert caught.value.code == "call_failed"
     assert secret not in str(caught.value)
+
+
+def test_http_chat_call_runner_reports_the_endpoint_error_without_its_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import fi.alk.harness.http_chat_call_runner as runner_mod
+
+    secret = "tok-super-secret-999"
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            encoded = f"no route for {self.headers['Authorization']}".encode()
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    async def _drive_once(target, _scenario, _contract, _bundle):
+        await target.say("Hi")
+
+    bundle_dir = tmp_path / "bundle"
+    (bundle_dir / "scenarios" / "err").mkdir(parents=True)
+    (bundle_dir / "contract.json").write_text(
+        json.dumps({"agent": "chat", "one_liner": "HTTP chat agent", "modality": "chat", "tools": []}),
+        encoding="utf-8",
+    )
+    (bundle_dir / "scenarios" / "err" / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "err",
+                "scenario_id": "s-1",
+                "instruction": "Hi",
+                "expected_outcome": "Done",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runner_mod, "tool_world", lambda *_args: _FakeWorld())
+    monkeypatch.setattr(runner_mod, "_drive_conversation", _drive_once)
+    adapter = _MemoryAdapter()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        context = CallRunnerContext(
+            job=HarnessJob.model_validate(
+                {
+                    "job_id": "job-404",
+                    "run_id": "run-404",
+                    "execution": "hosted",
+                    "source": {"kind": "provider"},
+                    "runtime": {"isolation": "dedicated_vm"},
+                    "agent": {
+                        "connector": "chat_endpoint",
+                        "config": {
+                            "url": f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+                        },
+                    },
+                }
+            ),
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path / "work",
+            evidence_seam=None,
+            target_provider_secret_values={"ALK_RUNNER_TARGET_API_KEY": secret},
+            attempt_number=1,
+        )
+        with pytest.raises(CallAborted) as caught:
+            asyncio.run(
+                HttpChatCallRunner(adapter, context).run(
+                    SimpleNamespace(scenario_key="err", source_scenario_key="err", scenario_id="s-1"),
+                    EnvironmentRuntime(
+                        runtime_id="rt-404",
+                        world_index=0,
+                        bundle_digest="sha256:" + "d" * 64,
+                        state=RuntimeState.READY,
+                    ),
+                )
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert caught.value.code == "target_agent_failed"
+    assert "HTTP 404: no route for" in str(caught.value)
+    assert secret not in str(caught.value)
+    traces = [data.decode() for kind, data in adapter.uploads if kind is ArtifactKind.TRACE]
+    assert traces and all(secret not in trace for trace in traces)
