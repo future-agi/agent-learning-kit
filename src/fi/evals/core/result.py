@@ -5,74 +5,69 @@ EvalResult is the ONE result type returned by evaluate() and all engines.
 BatchResult wraps multiple EvalResults when running several evals at once.
 """
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional
+from dataclasses import InitVar, dataclass, field
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ..llm.usage import aggregate_usage
 
 
-_UNSET: Any = object()
+class _VerdictSource:
+    """Marks for where a verdict came from. As slots they stay out of vars() and asdict()."""
+
+    __slots__ = ("_by_cutoff", "_verdict_copied")
 
 
-@dataclass(init=False)
-class EvalResult:
+@dataclass
+class EvalResult(_VerdictSource):
     """The unified result type returned by evaluate() and all engines."""
 
-    # Positional matches follow the public constructor, not the internal verdict fields.
-    __match_args__ = ("eval_name", "score", "passed", "reason", "latency_ms", "status", "error", "metadata")
-
+    # Not a field of the result: replace() reads it here and hands it to the copy.
+    # It has to stand before ``passed``, see __new__.
+    _explicit_passed: InitVar[Optional[bool]] = field(
+        default=property(lambda self: self.explicit_passed), kw_only=True
+    )
     eval_name: str
     score: Optional[float] = None
-    _passed: Optional[bool] = field(init=False)
+    passed: Optional[bool] = None
     reason: str = ""
     latency_ms: float = 0.0
     status: str = "completed"
     error: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     usage: Optional[Dict[str, Any]] = None
-    # replace() forwards init fields: copy the input verdict, not the derived cutoff.
-    _explicit_passed: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)
 
-    def __init__(
-        self,
-        eval_name: str,
-        score: Optional[float] = None,
-        passed: Optional[bool] = _UNSET,
-        reason: str = "",
-        latency_ms: float = 0.0,
-        status: str = "completed",
-        error: Optional[str] = None,
-        metadata: Dict[str, Any] = _UNSET,
-        usage: Optional[Dict[str, Any]] = None,
-        *,
-        _explicit_passed: Optional[bool] = None,
-    ) -> None:
-        self.eval_name = eval_name
-        self.score = score
-        self.reason = reason
-        self.latency_ms = latency_ms
-        self.status = status
-        self.error = error
-        self.metadata = {} if metadata is _UNSET else metadata
-        self.usage = usage
-        # An explicit replace(..., passed=...) wins over the forwarded input,
-        # including passed=None to go back to deriving the verdict from the score.
-        self.passed = _explicit_passed if passed is _UNSET else passed
-        if self.passed is None and score is not None:
-            self._passed = score >= 0.5
+    def __new__(cls, *args: Any, **kwargs: Any) -> "EvalResult":
+        self = super().__new__(cls)
+        # replace() names the changed fields first and then the others in field order.
+        # A ``passed`` after ``_explicit_passed`` is therefore the old verdict, not a new one.
+        names = list(kwargs)
+        self._verdict_copied = "_explicit_passed" in names and (
+            "passed" in names[names.index("_explicit_passed"):]
+        )
+        return self
 
-    @property
-    def passed(self) -> Optional[bool]:
-        return self._passed
+    def __post_init__(self, _explicit_passed: Optional[bool]) -> None:
+        if self._verdict_copied:
+            self.passed = _explicit_passed
+        # Auto-derive passed from score if not explicitly set
+        if self.passed is None and self.score is not None:
+            self.passed = self.score >= 0.5
+            self._by_cutoff = True
 
-    @passed.setter
-    def passed(self, value: Optional[bool]) -> None:
-        self._explicit_passed = self._passed = value
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "passed":
+            self._by_cutoff = False
+        super().__setattr__(name, value)
+
+    def __getstate__(self) -> Tuple[Dict[str, Any], Dict[str, bool]]:
+        # Pickle protocols 0 and 1 refuse slots without this method.
+        return self.__dict__, {"_by_cutoff": getattr(self, "_by_cutoff", False)}
 
     @property
     def explicit_passed(self) -> Optional[bool]:
         """Verdict supplied by the evaluator, before the default score cutoff."""
-        return self._explicit_passed
+        # The mark is missing on a result that an older version saved with pickle.
+        return None if getattr(self, "_by_cutoff", False) else self.passed
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize result to a dictionary, preserving usage when present."""
