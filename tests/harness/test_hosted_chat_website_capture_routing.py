@@ -344,7 +344,9 @@ async def _build_all_but_the_write_route(stage: Stage) -> None:
         parameters={"sku": {"type": "string"}},
         code=(
             "def handle(args, db):\n"
-            "    db.execute('INSERT INTO cart_items (sku) VALUES (?)', (args['sku'],))\n"
+            "    last = db.one('SELECT max(id) AS id FROM cart_items')\n"
+            "    db.execute('INSERT INTO cart_items (id, sku) VALUES (?, ?)',"
+            " ((last['id'] or 0) + 1, args['sku']))\n"
             "    return {'sku': args['sku']}\n"
         ),
     )
