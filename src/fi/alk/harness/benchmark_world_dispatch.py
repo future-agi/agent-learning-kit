@@ -698,6 +698,7 @@ def _compute_official_benchmark_verdict(
     *,
     nl_judge: Callable[..., Any] | None = None,
     grader_user: str | None = None,
+    verifier_source: Path | None = None,
 ) -> dict[str, Any]:
     """Compute the official benchmark verdict inside the trusted E2B controller AFTER agent exit.
 
@@ -1179,16 +1180,22 @@ def _compute_official_benchmark_verdict(
     grade_trial_fn = getattr(runner, "grade_trial", None)
     if callable(grade_trial_fn):
         grade_kwargs: dict[str, Any] = {}
-        if grader_user is not None:
-            try:
-                sig = inspect.signature(grade_trial_fn)
-                if "grader_user" in sig.parameters or any(
-                    p.kind is inspect.Parameter.VAR_KEYWORD
-                    for p in sig.parameters.values()
-                ):
-                    grade_kwargs["grader_user"] = grader_user
-            except (TypeError, ValueError):
-                pass
+        try:
+            sig = inspect.signature(grade_trial_fn)
+            has_var_kw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+            if grader_user is not None and (
+                "grader_user" in sig.parameters or has_var_kw
+            ):
+                grade_kwargs["grader_user"] = grader_user
+            if verifier_source is not None and (
+                "verifier_source" in sig.parameters or has_var_kw
+            ):
+                grade_kwargs["verifier_source"] = verifier_source
+        except (TypeError, ValueError):
+            pass
         raw_verdict = grade_trial_fn(raw_artifacts, verifier_spec, **grade_kwargs)
         if not isinstance(raw_verdict, Mapping):
             raise BenchError(
@@ -1737,6 +1744,7 @@ def dispatch_benchmark_world_trial(
                                     verifier_spec,
                                     nl_judge=nl_judge,
                                     grader_user=effective_grader_user,
+                                    verifier_source=verifier_source,
                                 )
                         except Exception as grading_exc:
                             logger.exception(

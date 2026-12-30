@@ -1152,11 +1152,16 @@ class PackageTaskRunner:
         self._has_events: bool = bool(entrypoints is not None and entrypoints.events)
         self._task_tools_cache: dict[str, tuple[dict[str, Any], ...]] = {}
         self._open_episodes: set[PackageEpisode] = set()
+        self._active_episode: PackageEpisode | None = None
+        self._current_task_id: str | None = None
+        self._agent_messages: list[str] = []
+        self._tool_calls: list[dict[str, Any]] = []
+        self._terminated: bool = False
         self._turns_used: int = 0
 
-    def _new_host(self) -> PackageHost:
+    def _new_host(self, *, payload: PackagePayload | None = None) -> PackageHost:
         return PackageHost(
-            self._payload,
+            self._payload if payload is None else payload,
             hosted=self._hosted,
             environ=self._environ,
             verify_timeout=DEFAULT_VERIFY_TIMEOUT_SECONDS,
@@ -1464,6 +1469,8 @@ class PackageTaskRunner:
         task: BenchmarkTaskSpec | str | None = None,
     ) -> list[dict[str, Any]]:
         if task is None:
+            if self._active_episode is not None and not self._active_episode._closed:
+                return self._active_episode.list_tools()
             return self._with_speech_tool(self._world_tools_list())
 
         agent_task = self._resolve_agent_task(task)
@@ -1478,6 +1485,206 @@ class PackageTaskRunner:
         with_speech = tuple(self._with_speech_tool(converted, taken_names=all_names))
         self._task_tools_cache[agent_task.id] = with_speech
         return [copy.deepcopy(tool) for tool in with_speech]
+
+    def reset(self, task_id: str, *, seed: int = 0) -> dict[str, Any]:
+        """Reset single-trial state for hosted benchmark dispatch (strictly agent-visible)."""
+        if self._active_episode is not None:
+            try:
+                self._active_episode.close()
+            finally:
+                self._active_episode = None
+        episode = self.open_episode(task_id, seed=seed)
+        self._active_episode = episode
+        self._current_task_id = episode.task.task_id
+        self._agent_messages = []
+        self._tool_calls = []
+        self._turns_used = 0
+        self._terminated = False
+        return {
+            "task_id": episode.task.task_id,
+            "benchmark_id": self.benchmark_id,
+            "domain": self.domain,
+            "world_runtime": self.world_runtime,
+            "prompt": episode.get_prompt(),
+            "tools": episode.list_tools(),
+            "max_turns": episode._max_turns,
+            "has_persona": self._has_persona,
+            "mode": "multi_turn" if self._has_persona else "single_turn",
+        }
+
+    def call_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if self._active_episode is None or self._current_task_id is None:
+            raise BenchError("runner.reset(task_id) must be called before call_tool()")
+        if arguments is not None and not isinstance(arguments, Mapping):
+            raise BenchError(
+                f"tool arguments for {tool_name!r} must be a mapping, got {type(arguments).__name__}"
+            )
+        args = copy.deepcopy(dict(arguments or {}))
+        step = self._active_episode.call_tool(tool_name, args)
+        self._turns_used = self._active_episode._turns_used
+        self._terminated = bool(step.finished)
+        self._tool_calls.append(
+            {
+                "turn": self._turns_used,
+                "name": str(tool_name),
+                "arguments": args,
+                "result": step.output,
+                "error": bool(step.error),
+            }
+        )
+        return {
+            "tool_name": str(tool_name),
+            "result": step.output,
+            "error": bool(step.error),
+            "done": bool(step.finished),
+            "turns_used": self._turns_used,
+            "max_turns": self._active_episode._max_turns,
+        }
+
+    def record_agent_message(self, content: str) -> None:
+        self._agent_messages.append(str(content))
+
+    def step_respond(self, content: str) -> dict[str, Any]:
+        if self._active_episode is None or self._current_task_id is None:
+            raise BenchError("runner.reset(task_id) must be called before step_respond()")
+        text = str(content)
+        self._agent_messages.append(text)
+        return {
+            "recorded": True,
+            "content": text,
+            "turns_used": self._turns_used,
+            "done": self._terminated,
+        }
+
+    def finalize(self, agent_messages: Sequence[str] | None = None) -> dict[str, Any]:
+        """Freeze the active episode, terminate the world child, and return trial artifacts."""
+        if self._active_episode is None or self._current_task_id is None:
+            raise BenchError("runner.reset(task_id) must be called before finalize()")
+        ep_artifacts = self._active_episode.finalize()
+        outputs = list(self._agent_messages)
+        if agent_messages:
+            outputs.extend(str(m) for m in agent_messages)
+
+        messages: list[dict[str, str]] = [
+            dict(msg)
+            for msg in (ep_artifacts.get("messages") or ())
+            if isinstance(msg, Mapping)
+        ]
+        existing_assistant = [
+            msg.get("content", "")
+            for msg in messages
+            if str(msg.get("role") or "").lower() == "assistant"
+        ]
+        for msg_text in outputs:
+            if msg_text not in existing_assistant:
+                messages.append(
+                    {"role": MessageRole.ASSISTANT.value, "content": msg_text}
+                )
+
+        turns_used = max(
+            int(ep_artifacts.get("turns_used") or 0),
+            1 if outputs else 0,
+        )
+        self._turns_used = turns_used
+        world_errored = bool(ep_artifacts.get("world_errored", False))
+        out: dict[str, Any] = {
+            "task_id": str(ep_artifacts.get("task_id") or self._current_task_id),
+            "benchmark_id": self.benchmark_id,
+            "domain": self.domain,
+            "world_runtime": self.world_runtime,
+            "upstream_revision": self.upstream_revision,
+            "state": copy.deepcopy(ep_artifacts.get("state")),
+            "calls": list(ep_artifacts.get("calls") or ()),
+            "messages": messages,
+            "outputs": outputs,
+            "tool_calls": copy.deepcopy(self._tool_calls),
+            "turns_used": turns_used,
+            "turns": turns_used,
+            "max_turns": ep_artifacts.get("max_turns"),
+            "terminated": self._terminated or bool(outputs),
+            "world_errored": world_errored,
+            "world_timed_out": bool(ep_artifacts.get("world_timed_out", False)),
+            "world_error_reason": ep_artifacts.get("world_error_reason"),
+        }
+        return out
+
+    def _load_verifier_payload_from_source(
+        self, verifier_source: str | Path
+    ) -> PackagePayload:
+        """Load verified held-out ``verifier/package`` strictly after world-child exit."""
+        raw_source = Path(verifier_source).expanduser().resolve()
+        if raw_source.is_symlink() or not raw_source.exists():
+            raise BenchError(f"invalid verifier_source: {verifier_source}")
+
+        temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        try:
+            if raw_source.is_dir():
+                direct_pkg = raw_source / "verifier" / "package"
+                if direct_pkg.is_dir() and not direct_pkg.is_symlink():
+                    verifier_pkg_dir = direct_pkg
+                else:
+                    sibling_tar = raw_source / "suite_release.tar.gz"
+                    if not sibling_tar.is_file() or sibling_tar.is_symlink():
+                        raise BenchError(
+                            f"verifier/package not found under verifier_source: {raw_source}"
+                        )
+                    _, suite_root, temp_dir = _resolve_unpacked_release_dirs(
+                        raw_source,
+                        suite_archive=sibling_tar,
+                        unpack_suite=True,
+                        auto_discover_suite=False,
+                    )
+                    if suite_root is None:
+                        raise BenchError(
+                            f"failed to unpack suite archive: {sibling_tar}"
+                        )
+                    verifier_pkg_dir = suite_root / "verifier" / "package"
+            else:
+                from fi.alk.bench.tau_world_sealing import safe_extract_tar_gz
+
+                temp_dir = tempfile.TemporaryDirectory(prefix="alk_envpkg_verify_")
+                extract_root = Path(temp_dir.name)
+                safe_extract_tar_gz(raw_source, extract_root)
+                verifier_pkg_dir = extract_root / "verifier" / "package"
+
+            verifier_files = _read_package_tree(
+                verifier_pkg_dir,
+                label="verifier/package",
+            )
+            verifier_manifest_bytes = verifier_files.get(MANIFEST_FILENAME)
+            if verifier_manifest_bytes is None:
+                raise BenchError(
+                    f"sealed verifier/package is missing required {MANIFEST_FILENAME}"
+                )
+            try:
+                verifier_manifest = load_manifest_toml(
+                    verifier_manifest_bytes.decode("utf-8")
+                )
+            except (UnicodeDecodeError, ManifestError, ValidationError) as exc:
+                raise BenchError(
+                    f"invalid {MANIFEST_FILENAME} in verifier/package: {exc}"
+                ) from exc
+            if verifier_manifest.model_dump(
+                mode="json", by_alias=True
+            ) != self._manifest.model_dump(mode="json", by_alias=True):
+                raise BenchError(
+                    "verifier/package manifest disagrees with world/package manifest"
+                )
+            try:
+                return PackagePayload(
+                    manifest=self._manifest,
+                    world_files=self._payload.world_files,
+                    verifier_files=verifier_files,
+                )
+            except (PackageHostError, PackageSizeError) as exc:
+                raise BenchError(f"invalid verifier package payload: {exc}") from exc
+        finally:
+            if temp_dir is not None:
+                temp_dir.cleanup()
 
     def open_episode(
         self,
@@ -1568,6 +1775,7 @@ class PackageTaskRunner:
         verifier_spec: Mapping[str, Any] | None = None,
         *,
         task_id: str | None = None,
+        verifier_source: str | Path | None = None,
         _host: PackageHost | None = None,
     ) -> dict[str, Any]:
         resolved_task_id = task_id or (
@@ -1627,23 +1835,29 @@ class PackageTaskRunner:
                 call_count=len(calls),
             )
 
+        grading_payload: PackagePayload | None = None
         if not self._verifier_loaded:
-            outcome = VerificationOutcome(
-                grading_status=GradingStatus.UNGRADED,
-                passed=None,
-                reward=None,
-                evidence=None,
-                reason="verifier package is not loaded for this sealed release",
-                timed_out=False,
-                errored=False,
-            )
-            return self._build_verdict_from_outcome(
-                task_id=agent_task.id,
-                outcome=outcome,
-                turns_used=turns_used,
-                max_turns=effective_max_turns,
-                call_count=len(calls),
-            )
+            if verifier_source is not None:
+                grading_payload = self._load_verifier_payload_from_source(
+                    verifier_source
+                )
+            else:
+                outcome = VerificationOutcome(
+                    grading_status=GradingStatus.UNGRADED,
+                    passed=None,
+                    reward=None,
+                    evidence=None,
+                    reason="verifier package is not loaded for this sealed release",
+                    timed_out=False,
+                    errored=False,
+                )
+                return self._build_verdict_from_outcome(
+                    task_id=agent_task.id,
+                    outcome=outcome,
+                    turns_used=turns_used,
+                    max_turns=effective_max_turns,
+                    call_count=len(calls),
+                )
 
         if verifier_spec is not None and isinstance(verifier_spec.get("private"), Mapping):
             private_data = copy.deepcopy(dict(verifier_spec["private"]))
@@ -1671,7 +1885,9 @@ class PackageTaskRunner:
         )
 
         owns_host = _host is None
-        active_host = self._new_host() if owns_host else _host
+        active_host = (
+            self._new_host(payload=grading_payload) if owns_host else _host
+        )
         try:
             outcome = active_host.verify_episode(finished_run)
         except (IsolationError, LifecycleError, PackageSizeError):
@@ -1890,6 +2106,11 @@ class PackageTaskRunner:
         }
 
     def close(self) -> None:
+        if self._active_episode is not None:
+            try:
+                self._active_episode.close()
+            finally:
+                self._active_episode = None
         for episode in list(self._open_episodes):
             episode.close()
         self._open_episodes.clear()

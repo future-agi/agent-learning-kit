@@ -3872,7 +3872,7 @@ def _compose_benchmark_bundle(
                 _restrict_tree_permissions(dest_dir)
 
         # Stage auxiliary metadata docs
-        for env_doc in (TOOLS, POLICY, "grader.json", "benchmark.json"):
+        for env_doc in (TOOLS, POLICY, "grader.json", "benchmark.json", "NOTICE"):
             if (env_root / env_doc).is_file():
                 shutil.copyfile(env_root / env_doc, staging / env_doc)
         for suite_doc in (PROVISION, PROOFS):

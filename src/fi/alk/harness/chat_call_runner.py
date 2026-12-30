@@ -1943,6 +1943,7 @@ class HostedChatCallRunner:
             direct_benchmark_runtimes = {
                 "verifiable_reasoning_world",
                 "function_calling_world",
+                "env_package_world",
             }
             is_direct_benchmark = (
                 bench_world_runtime in direct_benchmark_runtimes

@@ -332,11 +332,13 @@ class McpAgent:
     async def say(self, utterance: str) -> str:
         self._messages.append({"role": "user", "content": utterance})
         for _round in range(MAX_TOOL_ROUNDS + 1):
-            response = await self._client.chat.completions.create(
-                model=self._spec.model,
-                messages=self._messages,
-                tools=self._tools,
-            )
+            create_kwargs: dict[str, Any] = {
+                "model": self._spec.model,
+                "messages": self._messages,
+            }
+            if self._tools:
+                create_kwargs["tools"] = self._tools
+            response = await self._client.chat.completions.create(**create_kwargs)
             if response.usage is not None:
                 self.tokens += (response.usage.prompt_tokens or 0) + (
                     response.usage.completion_tokens or 0
@@ -483,13 +485,54 @@ class HostedAgentCallRunner:
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
-        try:
-            transcript = await converse(
-                agent,
-                conversation_scenario,
-                self._contract,
-                world_root=self._context.bundle_dir,
+        runtime_meta = runtime.metadata or {}
+        bench_world_runtime = str(runtime_meta.get("world_runtime") or "")
+        bench_obs = runtime_meta.get("benchmark_observation")
+        direct_benchmark_runtimes = {
+            "verifiable_reasoning_world",
+            "function_calling_world",
+            "env_package_world",
+        }
+        is_direct_benchmark = (
+            is_benchmark_world
+            and bench_world_runtime in direct_benchmark_runtimes
+            and not (
+                isinstance(bench_obs, Mapping)
+                and str(bench_obs.get("mode") or "") == "multi_turn"
             )
+        )
+        try:
+            if is_direct_benchmark:
+                import time
+
+                from .run.conversation import Exchange
+
+                direct_prompt = conversation_scenario.instruction
+                await agent.open()
+                try:
+                    t_user = time.time()
+                    reply_text = await agent.say(direct_prompt)
+                    t_agent = time.time()
+                finally:
+                    await agent.close()
+                transcript = Transcript(
+                    exchanges=[
+                        Exchange(speaker="user", text=direct_prompt, at=t_user),
+                        Exchange(
+                            speaker="agent",
+                            text=str(reply_text or ""),
+                            at=t_agent,
+                        ),
+                    ],
+                    ended="benchmark_single_turn",
+                )
+            else:
+                transcript = await converse(
+                    agent,
+                    conversation_scenario,
+                    self._contract,
+                    world_root=self._context.bundle_dir,
+                )
         except CallAborted as exc:
             # The call started: seal what it kept below, then raise.
             failure = exc

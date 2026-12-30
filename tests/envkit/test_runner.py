@@ -807,3 +807,107 @@ def test_integrity_load_verifier_false_isolation_and_roundtrip(
             isolated_runner.open_episode("train-000")
     finally:
         isolated_runner.close()
+
+
+def test_hosted_e2b_dispatch_and_scenario_source_end_to_end(
+    certified_bundle: Path,
+    tmp_path: Path,
+) -> None:
+    """Sealed env_package releases load in scenario_source and grade via dispatch_benchmark_world_trial."""
+    import urllib.request
+
+    from fi.alk.harness.benchmark_world_dispatch import (
+        _compute_verifier_source_digest,
+        dispatch_benchmark_world_trial,
+        is_benchmark_world_release,
+    )
+    from fi.alk.harness.scenario_source import load_scenarios
+
+    # Assemble a combined /work/bundle directory mirroring releases.py E2B staging.
+    staged = tmp_path / "staged_bundle"
+    staged.mkdir()
+    with tarfile.open(certified_bundle / ENVIRONMENT_RELEASE_ARCHIVE, "r:gz") as tf:
+        tf.extractall(staged)
+    with tarfile.open(certified_bundle / SUITE_RELEASE_ARCHIVE, "r:gz") as tf:
+        tf.extractall(staged)
+
+    assert is_benchmark_world_release(staged) is True
+
+    # 1. Hosted scenario_source must load every scenario with a non-empty scenario_key.
+    loaded = load_scenarios(staged, defer_execution=True)
+    loaded_keys = {sc.scenario_key for sc in loaded}
+    assert "train-000" in loaded_keys
+    assert all(sc.scenario_key for sc in loaded)
+
+    suite_digest = _compute_verifier_source_digest(staged)
+
+    # 2. Passing agent via loopback TauWorldToolServer Agent Door.
+    def _passing_agent(
+        facade: Any,
+        observation: dict[str, Any],
+        *,
+        tool_server_url: str | None = None,
+    ) -> dict[str, Any]:
+        assert not hasattr(facade, "_runner")
+        assert observation["world_runtime"] == "env_package_world"
+        assert observation["task_id"] == "train-000"
+        assert tool_server_url
+        with urllib.request.urlopen(f"{tool_server_url}/tools") as resp:
+            tools_payload = json.loads(resp.read().decode("utf-8"))
+        tool_names = {
+            (t.get("function") or {}).get("name") for t in tools_payload["tools"]
+        }
+        assert "reroute" in tool_names
+
+        req = urllib.request.Request(
+            f"{tool_server_url}/tools/reroute",
+            data=json.dumps({"parcel_id": "P0", "address": "100 Elm Street"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            call_out = json.loads(resp.read().decode("utf-8"))
+        assert call_out["error"] is False
+        return {"agent_messages": ["Rerouted parcel P0 to 100 Elm Street."]}
+
+    pass_res = dispatch_benchmark_world_trial(
+        staged,
+        "train-000",
+        _passing_agent,
+        suite_path=staged,
+        expected_suite_digest=suite_digest,
+        expose_http_tool_door=True,
+        scenario_id="sc-000",
+        receipt_scenario_key="train-000",
+    )
+    assert pass_res["errored"] is False
+    assert pass_res["benchmark_verdict"] is not None
+    assert pass_res["benchmark_verdict"]["grading_status"] == "graded"
+    assert pass_res["benchmark_verdict"]["passed"] is True
+    assert pass_res["receipt"].status == "passed"
+
+    # 3. Failing no-op agent returns honest graded failure.
+    def _failing_agent(
+        facade: Any,
+        observation: dict[str, Any],
+        *,
+        tool_server_url: str | None = None,
+    ) -> dict[str, Any]:
+        del facade, observation, tool_server_url
+        return {"agent_messages": ["I did nothing."]}
+
+    fail_res = dispatch_benchmark_world_trial(
+        staged,
+        "train-000",
+        _failing_agent,
+        suite_path=staged,
+        expected_suite_digest=suite_digest,
+        expose_http_tool_door=True,
+        scenario_id="sc-000",
+        receipt_scenario_key="train-000",
+    )
+    assert fail_res["errored"] is False
+    assert fail_res["benchmark_verdict"] is not None
+    assert fail_res["benchmark_verdict"]["grading_status"] == "graded"
+    assert fail_res["benchmark_verdict"]["passed"] is False
+    assert fail_res["receipt"].status == "failed"

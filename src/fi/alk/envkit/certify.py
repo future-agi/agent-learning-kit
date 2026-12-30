@@ -2585,6 +2585,8 @@ def _seal_python_wheel_releases(
             json.dumps(
                 {
                     "id": task.id,
+                    "scenario_key": task.id,
+                    "task_id": task.id,
                     "split": task.split,
                     "prompt": task.prompt,
                     "data": dict(task.data),
@@ -2603,6 +2605,7 @@ def _seal_python_wheel_releases(
             json.dumps(
                 {
                     "id": task.id,
+                    "task_id": task.id,
                     "split": task.split,
                     "private": dict(task.private),
                 },
@@ -2735,6 +2738,8 @@ def _seal_python_wheel_releases(
                 json.dumps(
                     {
                         "id": task.id,
+                        "scenario_key": task.id,
+                        "task_id": task.id,
                         "split": TRAIN,
                         "prompt": task.prompt,
                         "data": dict(task.data),
@@ -6045,6 +6050,8 @@ def _seal_harbor_releases(
 
         raw_sc = json.loads(scenario_files[sc_rel].decode("utf-8"))
         raw_sc["split"] = assigned_split
+        raw_sc.setdefault("scenario_key", tid)
+        raw_sc.setdefault("task_id", tid)
         sc_bytes = (
             json.dumps(raw_sc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         ).encode("utf-8")
