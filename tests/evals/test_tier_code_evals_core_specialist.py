@@ -140,7 +140,7 @@ def test_all_exports_present_and_non_finite_guards() -> None:
     # Non-finite logprobs/token_probs are filtered rather than poisoning perplexity.
     res_ppl = PerplexityScoreEval().evaluate(logprobs=[float("nan"), float("inf"), 0.0])
     assert res_ppl.score == 1.0
-    assert PerplexityScoreEval().evaluate(logprobs=[float("nan")]).score == 0.0
+    assert PerplexityScoreEval().evaluate(logprobs=[float("nan")]).score is None
 
     # Non-finite numbers are rejected by JSON Schema number validation.
     schemas = {

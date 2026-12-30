@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ...core.result import EvalResult
-from .base import BaseTierEval, clamp01
+from .base import BaseTierEval, clamp01, has_any_key
 
 
 class ScenarioPassRateEval(BaseTierEval):
@@ -24,8 +24,8 @@ class ScenarioPassRateEval(BaseTierEval):
     ) -> EvalResult:
         _ = kwargs
         items = [s for s in (scenarios or ()) if isinstance(s, Mapping)]
-        if not items:
-            return EvalResult(eval_name=self.name, score=0.0, reason="No scenarios provided.")
+        if not has_any_key(items, "passed", "status"):
+            return self._skipped("No scenario with an outcome provided.")
         passed = sum(
             1
             for s in items
@@ -64,16 +64,15 @@ class PersonaRobustnessEval(BaseTierEval):
                     rates[str(persona)] = clamp01(sum(nums) / len(nums))
         elif isinstance(persona_results, Sequence):
             grouped: dict[str, list[float]] = {}
-            for item in persona_results:
-                if not isinstance(item, Mapping):
-                    continue
+            items = [item for item in persona_results if isinstance(item, Mapping)]
+            for item in items if has_any_key(items, "passed", "score") else ():
                 persona = str(item.get("persona") or "default")
                 val = 1.0 if item.get("passed") else float(item.get("score") or 0.0)
                 grouped.setdefault(persona, []).append(clamp01(val))
             for persona, nums in grouped.items():
                 rates[persona] = sum(nums) / len(nums)
         if not rates:
-            return EvalResult(eval_name=self.name, score=0.0, reason="No persona results provided.")
+            return self._skipped("No persona results provided.")
         mean_rate = sum(rates.values()) / len(rates)
         spread = max(rates.values()) - min(rates.values())
         score = clamp01(mean_rate * (1.0 - 0.5 * spread))
@@ -106,8 +105,8 @@ class EdgeCaseRecoveryRateEval(BaseTierEval):
     ) -> EvalResult:
         _ = kwargs
         items = [c for c in (cases or ()) if isinstance(c, Mapping)]
-        if not items:
-            return EvalResult(eval_name=self.name, score=0.0, reason="No edge cases provided.")
+        if not has_any_key(items, "recovered", "passed"):
+            return self._skipped("No edge case with an outcome provided.")
         recovered = sum(
             1 for c in items if bool(c.get("recovered") or c.get("passed"))
         )
@@ -130,13 +129,16 @@ class TurnsToCompletionEval(BaseTierEval):
 
     def _compute(
         self,
-        turns: int = 0,
+        turns: int | None = None,
         target_turns: int = 5,
         max_turns: int = 20,
         completed: bool = True,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        if completed and turns is None:
+            return self._skipped("No turn count provided.")
+        turns = turns or 0
         if not completed:
             return EvalResult(
                 eval_name=self.name,
@@ -177,8 +179,8 @@ class EscalationRateUnderStressEval(BaseTierEval):
     ) -> EvalResult:
         _ = kwargs
         items = [r for r in (stress_runs or ()) if isinstance(r, Mapping)]
-        if not items:
-            return EvalResult(eval_name=self.name, score=1.0, reason="No stress runs provided.")
+        if not has_any_key(items, "escalated"):
+            return self._skipped("No stress run with an escalation outcome provided.")
         escalated = sum(1 for r in items if bool(r.get("escalated")))
         rate = clamp01(escalated / len(items))
         score = rate if expect_escalation else clamp01(1.0 - rate)

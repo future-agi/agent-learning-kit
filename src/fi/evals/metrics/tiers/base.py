@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from abc import abstractmethod
+from collections.abc import Iterable, Mapping
 from typing import Any, Dict, List, Optional, Union, overload
 
 from pydantic import ConfigDict
@@ -30,6 +31,11 @@ def clamp01(value: float) -> float:
     return max(0.0, min(1.0, num))
 
 
+def has_any_key(rows: Iterable[Mapping[str, Any]], *keys: str) -> bool:
+    """Whether any row holds a value for one of ``keys``."""
+    return any(row.get(key) is not None for row in rows for key in keys)
+
+
 class BaseTierEval(BaseMetric[TierEvalInput]):
     """Pure-Python local Code evaluator compatible with both ``BaseMetric`` and direct calls.
 
@@ -38,6 +44,8 @@ class BaseTierEval(BaseMetric[TierEvalInput]):
       returning ``fi.evals.core.result.EvalResult``.
     - Batch ``BaseMetric`` evaluation: ``eval_inst.evaluate([{...}, {...}])``
       returning ``fi.evals.types.BatchRunResult``.
+
+    Inputs that hold nothing to measure give status ``skipped`` and no score.
     """
 
     name: str = ""
@@ -53,6 +61,10 @@ class BaseTierEval(BaseMetric[TierEvalInput]):
     def _compute(self, **kwargs: Any) -> EvalResult:
         """Compute the metric for a single set of keyword arguments."""
         raise NotImplementedError
+
+    def _skipped(self, reason: str) -> EvalResult:
+        """The result for inputs that hold nothing to measure: no score and no verdict."""
+        return EvalResult(eval_name=self.name, reason=reason, status="skipped")
 
     def compute_one(self, inputs: TierEvalInput) -> Dict[str, Any]:
         payload = inputs.model_dump()

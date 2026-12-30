@@ -51,6 +51,8 @@ class ToolCallF1Eval(BaseTierEval):
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        if predicted_calls is None and expected_calls is None:
+            return self._skipped("No predicted or expected tool calls provided.")
         preds = [c for c in (predicted_calls or ()) if isinstance(c, Mapping)]
         exps = [c for c in (expected_calls or ()) if isinstance(c, Mapping)]
         if not preds and not exps:

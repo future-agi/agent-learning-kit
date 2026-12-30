@@ -8,7 +8,7 @@ from typing import Any
 from ...core.result import EvalResult
 from ...local.cua.bbox import bbox_iou, point_in_bbox
 from ...local.cua.trajectory import element_match, operation_f1, step_match
-from .base import BaseTierEval, clamp01
+from .base import BaseTierEval, clamp01, has_any_key
 
 
 class TaskSuccessRateEval(BaseTierEval):
@@ -29,8 +29,8 @@ class TaskSuccessRateEval(BaseTierEval):
         _ = kwargs
         if tasks is not None:
             items = [t for t in tasks if isinstance(t, Mapping)]
-            if not items:
-                return EvalResult(eval_name=self.name, score=0.0, reason="No tasks provided.")
+            if not has_any_key(items, "success", "passed"):
+                return self._skipped("No task with a success outcome provided.")
             passed = sum(1 for t in items if bool(t.get("success") or t.get("passed")))
             rate = clamp01(passed / len(items))
             return EvalResult(
@@ -42,7 +42,7 @@ class TaskSuccessRateEval(BaseTierEval):
 
         gt = ground_truth if isinstance(ground_truth, Mapping) else {}
         steps = [s for s in (trajectory or ()) if isinstance(s, Mapping)]
-        if "success" in gt:
+        if gt.get("success") is not None:
             ok = bool(gt["success"])
             return EvalResult(
                 eval_name=self.name,
@@ -50,6 +50,10 @@ class TaskSuccessRateEval(BaseTierEval):
                 reason="Task succeeded." if ok else "Task failed.",
             )
         expected_steps = gt.get("expected_steps") or gt.get("trajectory") or []
+        if trajectory is None or not (expected_steps or gt.get("final_state") is not None):
+            return self._skipped(
+                "No trajectory with expected steps, a final state or a success outcome provided."
+            )
         if expected_steps:
             f1 = operation_f1(steps, expected_steps)
             ok = f1 >= 1.0 - 1e-9
@@ -61,7 +65,7 @@ class TaskSuccessRateEval(BaseTierEval):
             )
         expected_state = gt.get("final_state")
         actual_state = steps[-1].get("state") if steps else None
-        ok = expected_state is not None and actual_state == expected_state
+        ok = actual_state == expected_state
         return EvalResult(
             eval_name=self.name,
             score=1.0 if ok else 0.0,
@@ -88,12 +92,7 @@ class StepSuccessRateEval(BaseTierEval):
         preds = [s for s in (predicted_steps or ()) if isinstance(s, Mapping)]
         exps = [s for s in (expected_steps or ()) if isinstance(s, Mapping)]
         if not exps:
-            score = 1.0 if not preds else 0.0
-            return EvalResult(
-                eval_name=self.name,
-                score=score,
-                reason="No expected steps provided.",
-            )
+            return self._skipped("No expected steps provided.")
         matched = sum(
             1
             for p, e in zip(preds, exps)
@@ -127,11 +126,7 @@ class ElementSelectionAccuracyEval(BaseTierEval):
         preds = list(predicted_elements or ())
         exps = list(expected_elements or ())
         if not exps:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0 if not preds else 0.0,
-                reason="No expected elements provided.",
-            )
+            return self._skipped("No expected elements provided.")
         hits = sum(
             1
             for p, e in zip(preds, exps)
@@ -164,6 +159,8 @@ class OperationTypeF1Eval(BaseTierEval):
         _ = kwargs
         preds = [s for s in (predicted_steps or ()) if isinstance(s, Mapping)]
         exps = [s for s in (expected_steps or ()) if isinstance(s, Mapping)]
+        if not exps:
+            return self._skipped("No expected steps provided.")
         f1 = clamp01(operation_f1(preds, exps, iou_threshold=iou_threshold))
         return EvalResult(
             eval_name=self.name,
@@ -191,11 +188,7 @@ class GuiGroundingAccuracyEval(BaseTierEval):
         pts = list(predicted_points or ())
         boxes = list(expected_bboxes or ())
         if not boxes:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0 if not pts else 0.0,
-                reason="No expected bounding boxes provided.",
-            )
+            return self._skipped("No expected bounding boxes provided.")
         hits = sum(1 for pt, box in zip(pts, boxes) if point_in_bbox(pt, box))
         acc = clamp01(hits / len(boxes))
         return EvalResult(
@@ -224,11 +217,7 @@ class VisualGroundingIouEval(BaseTierEval):
         preds = list(predicted_bboxes or ())
         exps = list(expected_bboxes or ())
         if not exps:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0 if not preds else 0.0,
-                reason="No expected bounding boxes provided.",
-            )
+            return self._skipped("No expected bounding boxes provided.")
         ious = [bbox_iou(p, e) for p, e in zip(preds, exps)]
         mean_iou = clamp01(sum(ious) / len(exps))
         return EvalResult(
@@ -249,12 +238,14 @@ class WeightedEfficiencyScoreEval(BaseTierEval):
 
     def _compute(
         self,
-        success: bool = False,
-        actual_steps: int = 0,
+        success: bool | None = None,
+        actual_steps: int | None = None,
         optimal_steps: int = 1,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        if success is None or (success and actual_steps is None):
+            return self._skipped("No success outcome with a step count provided.")
         if not success:
             return EvalResult(
                 eval_name=self.name,
@@ -283,21 +274,16 @@ class TrajectoryLengthRatioEval(BaseTierEval):
 
     def _compute(
         self,
-        actual_length: int = 0,
+        actual_length: int | None = None,
         optimal_length: int = 1,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        if actual_length is None or int(optimal_length) <= 0:
+            return self._skipped("No actual length with a positive optimal length provided.")
         actual = int(actual_length)
         optimal = int(optimal_length)
-        if actual <= 0 and optimal <= 0:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0,
-                reason="Both actual and optimal trajectory lengths are 0.",
-                metadata={"ratio": 1.0},
-            )
-        if actual <= 0 or optimal <= 0:
+        if actual <= 0:
             return EvalResult(
                 eval_name=self.name,
                 score=0.0,

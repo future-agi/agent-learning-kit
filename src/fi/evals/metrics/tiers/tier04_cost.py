@@ -28,6 +28,11 @@ class CostEfficiencyEval(BaseTierEval):
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        priced = (prompt_tokens > 0 and prompt_cost_per_1k > 0) or (
+            completion_tokens > 0 and completion_cost_per_1k > 0
+        )
+        if task_success and actual_cost is None and not priced:
+            return self._skipped("No actual cost, or token counts with their prices, provided.")
         if actual_cost is None:
             actual_cost = (
                 (max(0, prompt_tokens) / 1000.0) * max(0.0, prompt_cost_per_1k)

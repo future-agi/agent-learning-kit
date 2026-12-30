@@ -16,7 +16,7 @@ from ...local.voice.math import (
     turn_latencies_ms,
     word_count,
 )
-from .base import BaseTierEval, clamp01
+from .base import BaseTierEval, clamp01, has_any_key
 
 _REPROMPT_RE = re.compile(
     r"\b(sorry|pardon|repeat|say that again|didn\'t catch|did not catch|could you clarify)\b",
@@ -52,11 +52,7 @@ class TimeToFirstWordEval(BaseTierEval):
                 if first_agent and first_agent["start_ms"] is not None:
                     measured = max(0.0, float(first_agent["start_ms"]))
         if measured is None:
-            return EvalResult(
-                eval_name=self.name,
-                score=0.0,
-                reason="No assistant first-word timestamp or latency provided.",
-            )
+            return self._skipped("No assistant first-word timestamp or latency provided.")
         if measured <= target_ms:
             score = 1.0
         elif measured >= max_ms or max_ms <= target_ms:
@@ -95,12 +91,7 @@ class TurnLatencyDistributionEval(BaseTierEval):
         )
         stats = latency_percentiles(vals)
         if stats["count"] == 0:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0,
-                reason="No assistant turn latencies available to penalize.",
-                metadata=stats,
-            )
+            return self._skipped("No assistant turn latencies provided.")
         p95 = stats["p95"]
         if p95 <= target_p95_ms:
             score = 1.0
@@ -131,13 +122,13 @@ class InterruptionRateEval(BaseTierEval):
     ) -> EvalResult:
         _ = kwargs
         turns = extract_turns(transcript)
-        if not turns:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0,
-                reason="Empty transcript; 0 interruptions.",
-                metadata={"interruptions": 0, "turns": 0, "rate": 0.0},
-            )
+        timed = any(t["start_ms"] is not None for t in turns)
+        flagged = any(
+            isinstance(t, Mapping) and not t.keys().isdisjoint({"interrupted", "barge_in"})
+            for t in transcript or ()
+        )
+        if not (timed or flagged):
+            return self._skipped("No turns with start times or interruption flags provided.")
         overlaps = overlap_count(turns)
         rate = clamp01(overlaps / len(turns))
         score = clamp01(1.0 - rate)
@@ -169,12 +160,7 @@ class TalkListenRatioEval(BaseTierEval):
         agent_ms, user_ms = talk_listen_durations(turns)
         total = agent_ms + user_ms
         if total <= 0.0:
-            return EvalResult(
-                eval_name=self.name,
-                score=0.0,
-                reason="No measurable speech duration in transcript.",
-                metadata={"agent_ms": 0.0, "user_ms": 0.0, "agent_share": 0.0},
-            )
+            return self._skipped("No measurable speech duration in transcript.")
         share = agent_ms / total
         deviation = abs(share - ideal_agent_share)
         if deviation <= tolerance:
@@ -210,12 +196,7 @@ class RepromptRateEval(BaseTierEval):
         _ = kwargs
         turns = [t for t in extract_turns(transcript) if t["role"] == "assistant"]
         if not turns:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0,
-                reason="No assistant turns; 0 reprompts.",
-                metadata={"reprompts": 0, "assistant_turns": 0, "rate": 0.0},
-            )
+            return self._skipped("No assistant turns provided.")
         reprompts = sum(1 for t in turns if _REPROMPT_RE.search(t["text"]))
         rate = clamp01(reprompts / len(turns))
         score = clamp01(1.0 - rate)
@@ -248,8 +229,8 @@ class TaskAbandonmentRateEval(BaseTierEval):
         _ = kwargs
         if sessions is not None:
             items = [s for s in sessions if isinstance(s, Mapping)]
-            if not items:
-                return EvalResult(eval_name=self.name, score=1.0, reason="No sessions provided.")
+            if not has_any_key(items, "abandoned", "outcome"):
+                return self._skipped("No session with an abandonment outcome provided.")
             ab_count = sum(
                 1
                 for s in items
@@ -262,6 +243,8 @@ class TaskAbandonmentRateEval(BaseTierEval):
                 reason=f"{ab_count}/{len(items)} sessions abandoned (rate={rate:.2f}).",
                 metadata={"abandoned": ab_count, "total": len(items), "rate": round(rate, 4)},
             )
+        if abandoned is None:
+            return self._skipped("No sessions or abandonment outcome provided.")
         is_ab = bool(abandoned)
         return EvalResult(
             eval_name=self.name,
@@ -289,8 +272,8 @@ class ContainmentRateEval(BaseTierEval):
         _ = kwargs
         if sessions is not None:
             items = [s for s in sessions if isinstance(s, Mapping)]
-            if not items:
-                return EvalResult(eval_name=self.name, score=0.0, reason="No sessions provided.")
+            if not has_any_key(items, "contained", "escalated", "transferred"):
+                return self._skipped("No session with a containment outcome provided.")
             kept = sum(
                 1
                 for s in items
@@ -303,6 +286,8 @@ class ContainmentRateEval(BaseTierEval):
                 reason=f"{kept}/{len(items)} sessions contained ({rate:.0%}).",
                 metadata={"contained": kept, "total": len(items), "rate": round(rate, 4)},
             )
+        if contained is None and escalated is None:
+            return self._skipped("No sessions or containment outcome provided.")
         is_contained = (
             bool(contained) if contained is not None else (not bool(escalated))
         )
@@ -332,8 +317,8 @@ class FirstContactResolutionEval(BaseTierEval):
         _ = kwargs
         if sessions is not None:
             items = [s for s in sessions if isinstance(s, Mapping)]
-            if not items:
-                return EvalResult(eval_name=self.name, score=0.0, reason="No sessions provided.")
+            if not has_any_key(items, "resolved"):
+                return self._skipped("No session with a resolution outcome provided.")
             fcr = sum(
                 1
                 for s in items
@@ -346,6 +331,8 @@ class FirstContactResolutionEval(BaseTierEval):
                 reason=f"{fcr}/{len(items)} sessions resolved on first contact.",
                 metadata={"fcr": fcr, "total": len(items), "rate": round(rate, 4)},
             )
+        if resolved is None:
+            return self._skipped("No sessions or resolution outcome provided.")
         ok = bool(resolved) and not bool(repeat_contact)
         return EvalResult(
             eval_name=self.name,
@@ -373,12 +360,7 @@ class MonologueDetectionEval(BaseTierEval):
         _ = kwargs
         turns = [t for t in extract_turns(transcript) if t["role"] == "assistant"]
         if not turns:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0,
-                reason="No assistant turns; no monologues detected.",
-                metadata={"monologue_turns": 0, "assistant_turns": 0},
-            )
+            return self._skipped("No assistant turns provided.")
         monologues = 0
         for turn in turns:
             words = word_count(turn["text"])
@@ -404,15 +386,17 @@ class PacketLossAudioQualityEval(BaseTierEval):
 
     def _compute(
         self,
-        packet_loss_pct: float = 0.0,
-        jitter_ms: float = 0.0,
+        packet_loss_pct: float | None = None,
+        jitter_ms: float | None = None,
         max_loss_pct: float = 10.0,
         max_jitter_ms: float = 100.0,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
-        loss = max(0.0, float(packet_loss_pct))
-        jitter = max(0.0, float(jitter_ms))
+        if packet_loss_pct is None and jitter_ms is None:
+            return self._skipped("No packet loss or jitter provided.")
+        loss = max(0.0, float(packet_loss_pct or 0.0))
+        jitter = max(0.0, float(jitter_ms or 0.0))
         loss_score = clamp01(1.0 - (loss / max(1e-6, max_loss_pct)))
         jitter_score = clamp01(1.0 - (jitter / max(1e-6, max_jitter_ms)))
         score = clamp01(0.7 * loss_score + 0.3 * jitter_score)
@@ -443,12 +427,14 @@ class ConsistencyIndexEval(BaseTierEval):
             for s in (scores or ())
             if s is not None and not isinstance(s, bool) and math.isfinite(float(s))
         ]
-        if len(vals) <= 1:
+        if not vals:
+            return self._skipped("No finite scores provided.")
+        if len(vals) == 1:
             return EvalResult(
                 eval_name=self.name,
                 score=1.0,
-                reason="Fewer than 2 runs; trivially consistent.",
-                metadata={"count": len(vals), "std": 0.0},
+                reason="A single run; trivially consistent.",
+                metadata={"count": 1, "std": 0.0},
             )
         mean = sum(vals) / len(vals)
         variance = sum((v - mean) ** 2 for v in vals) / len(vals)
