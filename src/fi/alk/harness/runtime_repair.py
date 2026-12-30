@@ -2128,7 +2128,12 @@ def _validate_ingress_command(root, runtime, evidence_files, *, declared: str | 
     )
     if adk_server_evidenced(root, command, runtime.workdir, evidence_text):
         return
-    if langgraphjs_server_evidenced(root, runtime.model_dump(), evidence_files):
+    runtime_payload = (
+        runtime.model_dump()
+        if hasattr(runtime, "model_dump")
+        else {"command": list(runtime.command), "workdir": runtime.workdir}
+    )
+    if langgraphjs_server_evidenced(root, runtime_payload, evidence_files):
         return
     for path in evidence_files:
         if path.stat().st_size > 1_000_000:
