@@ -3874,7 +3874,7 @@ async def validate_once(
                             scenario,
                             phase=name,
                             code=result.failure.code,
-                            detail=f"{name}: {result.failure.message}",
+                            detail=f"{name}: {result.failure.code}: {result.failure.message}",
                         )
                         if not_hosted is not None:
                             raise not_hosted
@@ -6467,11 +6467,7 @@ async def _validate_and_repair(
                                 # the input to another repair attempt.
                                 write_scenarios(scenarios_before, authoring)
                                 if correction == budgets.scenario_patches:
-                                    # The build then ends with the validation failure, not with the repair's.
-                                    if (not readiness_only and _is_soft_only_error(exc)) or (
-                                        exc.failure is not None
-                                        and exc.failure.code == adopted_state.NOT_HOSTED
-                                    ):
+                                    if not readiness_only and _is_soft_only_error(exc):
                                         status = 1
                                         break
                                     raise

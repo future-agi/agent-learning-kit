@@ -6743,7 +6743,7 @@ def validate_scenarios(tmp_path, monkeypatch):
         job = SimpleNamespace(metadata={"generic_harness_v1": generic}, scenario_count=len(scenarios))
         try:
             asyncio.run(validate_and_repair(job, source, authoring, validate=validate, repair=repair))
-        except RuntimeValidationError as error:
+        except (RuntimeValidationError, ValueError) as error:  # a rejected repair is a ValueError
             return error, repairs
         return None, repairs
 
@@ -6752,28 +6752,33 @@ def validate_scenarios(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("generic", [True, False])
 @pytest.mark.parametrize(
-    ("setup", "ready", "hosted"),
+    ("setup", "ready", "hosted", "cause"),
     [
-        pytest.param("", READY_CUSTOMERS, {"tickets": []}, id="ready-is-false"),
+        pytest.param(
+            "", READY_CUSTOMERS, {"tickets": []}, "(ready precondition did not hold)", id="ready-is-false"
+        ),
         pytest.param(
             "",
             "def ready(world):\n    return None if world.state()['customers']['C-1'] else 'missing'\n",
             {"tickets": []},
+            "(ready: ready_broken: ",
             id="ready-raises",
         ),
         pytest.param(
             "def setup(world):\n    world.put('customers', {'name': 'Bo'}, key='C-2')\n",
             "",
             {"tickets": []},
+            "(setup: world_usage: ",
             id="setup-raises",
         ),
-        pytest.param("", READY_CUSTOMERS, {}, id="no-tables-at-all"),
+        pytest.param("", READY_CUSTOMERS, {}, "(ready: world_unavailable: ", id="no-tables-at-all"),
         pytest.param(
             "",
             "def ready(world):\n"
             "    s = world.state() or {}\n"
             "    return None if s['customers']['C-1'] and s['tickets'] else 'missing'\n",
             {"tickets": []},
+            "(ready: ready_broken: ",
             id="ready-needs-a-table-too",
         ),
         pytest.param(
@@ -6783,12 +6788,13 @@ def validate_scenarios(tmp_path, monkeypatch):
             "    s = s['customers']\n"
             "    return None if 'C-1' in s else 'missing'\n",
             {},
+            "(ready: world_unavailable: ",
             id="no-tables-and-the-name-is-used-again",
         ),
     ],
 )
 def test_a_scenario_that_still_needs_the_agents_own_state_after_repair_stops_the_build(
-    validate_scenarios, generic, setup, ready, hosted
+    validate_scenarios, generic, setup, ready, hosted, cause
 ):
     rewritten = [{"refund": tuple(code and f"{code}# try {turn}\n" for code in (setup, ready))} for turn in (1, 2)]
     error, repairs = validate_scenarios(
@@ -6796,8 +6802,8 @@ def test_a_scenario_that_still_needs_the_agents_own_state_after_repair_stops_the
     )
 
     why = "refund: adopted_state_not_hosted: the scenario uses customers, which the agent keeps in its own state"
-    assert [why in guidance for guidance in repairs] == [True, True]
-    assert why in str(error)
+    assert [why in guidance and cause in guidance for guidance in repairs] == [True, True]
+    assert why in str(error) and cause in str(error)
     assert error.failure.code == "adopted_state_not_hosted"
     assert error.failure.domain.value == "environment"
     assert error.failure.retryable is False
@@ -6831,12 +6837,24 @@ def test_a_repair_that_takes_the_agents_own_state_out_of_ready_lets_the_build_fi
     assert len(repairs) == len(repaired)
 
 
-def test_a_repair_that_changes_nothing_ends_with_the_reason_the_scenario_fails(validate_scenarios):
-    error, repairs = validate_scenarios({"refund": ("", READY_CUSTOMERS)}, state=CUSTOMERS, repaired=[{}, {}, {}])
+@pytest.mark.parametrize(
+    ("turn", "rejected"),
+    [
+        pytest.param({}, "scenario_repair_no_material_change", id="nothing-changed"),
+        pytest.param({"other": NEEDS_NOTHING}, "scenario_repair_count_mismatch", id="a-scenario-too-many"),
+    ],
+)
+def test_a_repair_that_is_rejected_each_time_ends_the_build_with_the_rejection(
+    validate_scenarios, capsys, turn, rejected
+):
+    """Not with a `RuntimeValidationError`: that ends the build for good, and a second attempt can still finish it."""
+    error, repairs = validate_scenarios({"refund": ("", READY_CUSTOMERS)}, state=CUSTOMERS, repaired=[turn] * 3)
 
     assert len(repairs) == 3
-    assert "scenario_repair_no_material_change" in repairs[-1]
-    assert error.failure.code == "adopted_state_not_hosted"
+    assert "adopted_state_not_hosted: the scenario uses customers" in repairs[0]
+    assert "adopted_state_not_hosted: the scenario uses customers" in capsys.readouterr().out
+    assert type(error) is ValueError
+    assert str(error) == rejected
 
 
 @pytest.mark.parametrize(
