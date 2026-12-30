@@ -2227,7 +2227,6 @@ def _derive_occluded_field_value(
     - ``tax_amount`` / ``total_tax`` / ``gst_total`` == ``cgst + sgst + igst`` or ``grand_total - subtotal`` (non-RCM)
     - ``cgst_*`` / ``sgst_*`` / ``igst_*`` from total tax minus visible siblings (or 50/50 intra-state split)
     - Bank balances: ``closing_balance`` / ``opening_balance`` / ``total_credits`` / ``total_debits``
-    - Clinical lab deltas: ``analyte_ibil`` (TBIL - DBIL), ``analyte_glob`` (TPROT - ALB), ``analyte_nhdl`` (TCHOL - HDL)
     """
     m_line = _LINE_TOTAL_KEY_RE.fullmatch(key)
     if m_line:
@@ -2266,9 +2265,9 @@ def _derive_occluded_field_value(
                     return dec
         return None
 
+    rcm_unknown = "reverse_charge" in occluded_keys
+
     def _is_rcm_visible() -> bool:
-        if "reverse_charge" in occluded_keys:
-            return True
         rcm_raw = visible_ref.get("reverse_charge")
         if isinstance(rcm_raw, bool):
             return rcm_raw
@@ -2299,7 +2298,7 @@ def _derive_occluded_field_value(
         single = _vis_dec("tax_amount", "total_tax", "gst_total")
         if single is not None:
             return single
-        if not _is_rcm_visible():
+        if not rcm_unknown and not _is_rcm_visible():
             gt_dec = _vis_dec("grand_total")
             sub_dec = _vis_dec("subtotal", "taxable_subtotal", "sub_total")
             if gt_dec is not None and sub_dec is not None and gt_dec >= sub_dec:
@@ -2307,6 +2306,8 @@ def _derive_occluded_field_value(
         return None
 
     if key == "grand_total":
+        if rcm_unknown:
+            return None
         sub_dec = _vis_dec("subtotal", "taxable_subtotal", "sub_total")
         tax_dec = _visible_tax_sum()
         if sub_dec is not None and tax_dec is not None:
@@ -2319,6 +2320,8 @@ def _derive_occluded_field_value(
             line_vals = [_parse_decimal(visible_ref.get(k), allow_currency=True) for k in line_keys]
             if all(v is not None for v in line_vals):
                 return sum((v for v in line_vals if v is not None), Decimal("0"))
+        if rcm_unknown:
+            return None
         gt_dec = _vis_dec("grand_total")
         if gt_dec is not None:
             if _is_rcm_visible():
@@ -2332,7 +2335,7 @@ def _derive_occluded_field_value(
         comp_sum = _visible_tax_components_sum()
         if comp_sum is not None:
             return comp_sum
-        if not _is_rcm_visible():
+        if not rcm_unknown and not _is_rcm_visible():
             gt_dec = _vis_dec("grand_total")
             sub_dec = _vis_dec("subtotal", "taxable_subtotal", "sub_total")
             if gt_dec is not None and sub_dec is not None and gt_dec >= sub_dec:

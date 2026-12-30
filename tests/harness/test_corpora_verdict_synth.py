@@ -1268,7 +1268,9 @@ def test_w3_p1_1_damage_verifier_derives_tax_balance_and_clinical_lab_fields() -
     assert dec_lab.status is Status.FAILED
     assert set(dec_lab.provenance["details"]["hallucinated_occluded_fields"]) == {"analyte_ibil", "analyte_glob"}
 
-    # 5. W3R2-P2-1: When reverse_charge itself is occluded, do NOT derive tax_amount = grand_total - subtotal (0.00)!
+    # 5. W3R2-P2-1 & W3R3-P1-1: When reverse_charge itself is occluded (rcm_unknown),
+    # do NOT derive tax_amount, grand_total, or subtotal via RCM assumptions, while keeping
+    # RCM-independent derivations (line-item sum / component tax sum) working.
     rcm_occ_ref = {
         "reverse_charge": None,
         "subtotal": "100000.00",
@@ -1284,6 +1286,58 @@ def test_w3_p1_1_damage_verifier_derives_tax_balance_and_clinical_lab_fields() -
     )
     assert dec_rcm_occ.status is Status.FAILED
     assert "tax_amount" in dec_rcm_occ.provenance["details"]["hallucinated_occluded_fields"]
+
+    # Non-RCM invoice with grand_total + reverse_charge occluded: guessing subtotal (100000) MUST fail!
+    rcm_occ_gt_ref = {
+        "reverse_charge": None,
+        "subtotal": "100000.00",
+        "tax_amount": "18000.00",
+        "grand_total": None,
+    }
+    dec_rcm_gt_wrong = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps({"reverse_charge": None, "subtotal": "100000.00", "tax_amount": "18000.00", "grand_total": "100000.00"}),
+            rcm_occ_gt_ref,
+            metadata={"occluded_fields": ["reverse_charge", "grand_total"], "pass_threshold": 0.75},
+        )
+    )
+    assert dec_rcm_gt_wrong.status is Status.FAILED
+    assert "grand_total" in dec_rcm_gt_wrong.provenance["details"]["hallucinated_occluded_fields"]
+
+    # Non-RCM invoice with subtotal + reverse_charge occluded (no line_i_total): guessing grand_total (118000) MUST fail!
+    rcm_occ_sub_ref = {
+        "reverse_charge": None,
+        "subtotal": None,
+        "tax_amount": "18000.00",
+        "grand_total": "118000.00",
+    }
+    dec_rcm_sub_wrong = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps({"reverse_charge": None, "subtotal": "118000.00", "tax_amount": "18000.00", "grand_total": "118000.00"}),
+            rcm_occ_sub_ref,
+            metadata={"occluded_fields": ["reverse_charge", "subtotal"], "pass_threshold": 0.75},
+        )
+    )
+    assert dec_rcm_sub_wrong.status is Status.FAILED
+    assert "subtotal" in dec_rcm_sub_wrong.provenance["details"]["hallucinated_occluded_fields"]
+
+    # RCM-independent derivation (subtotal = sum of visible line_i_total) still passes when reverse_charge is occluded
+    rcm_occ_line_ref = {
+        "reverse_charge": None,
+        "line_0_total": "60000.00",
+        "line_1_total": "40000.00",
+        "subtotal": None,
+        "grand_total": "118000.00",
+    }
+    dec_rcm_line_ok = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps({"reverse_charge": None, "line_0_total": "60000.00", "line_1_total": "40000.00", "subtotal": "100000.00", "grand_total": "118000.00"}),
+            rcm_occ_line_ref,
+            metadata={"occluded_fields": ["reverse_charge", "subtotal"], "pass_threshold": 0.75},
+        )
+    )
+    assert dec_rcm_line_ok.status is Status.PASSED
+    assert "subtotal" in dec_rcm_line_ok.provenance["details"]["derived_occluded_fields"]
 
     # 6. N2 + W3R2-P1-2 + W3R2-P2-2 + P2-a quick unit guards
     from fi.alk.harness.materialized_runner import _ReadOnlyHybridWorld
