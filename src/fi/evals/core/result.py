@@ -6,7 +6,7 @@ BatchResult wraps multiple EvalResults when running several evals at once.
 """
 
 from dataclasses import InitVar, dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional
 
 from ..llm.usage import aggregate_usage
 
@@ -59,7 +59,7 @@ class EvalResult(_VerdictSource):
             self._by_cutoff = False
         super().__setattr__(name, value)
 
-    def __getstate__(self) -> Tuple[Dict[str, Any], Dict[str, bool]]:
+    def __getstate__(self) -> tuple:
         # Pickle protocols 0 and 1 refuse slots without this method.
         return self.__dict__, {"_by_cutoff": getattr(self, "_by_cutoff", False)}
 
