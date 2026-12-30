@@ -119,8 +119,15 @@ class _ResponseFailure(RuntimeError):
         self.stage, self.status = stage, status
 
 
+class _FailureRuleStatusPathError(ValueError):
+    """Raised when ``failure_rule.status_path`` itself cannot be traversed on a 2xx payload."""
+
+
 def _raise_for_application_failure(payload, rule, status_code):
-    status = _select_response_value(payload, rule["status_path"])
+    try:
+        status = _select_response_value(payload, rule["status_path"])
+    except ValueError as exc:
+        raise _FailureRuleStatusPathError(f"failure_rule.status_path: {exc}") from exc
     success_values = rule.get("success_values")
     failure_values = rule.get("failure_values")
     if (success_values is None) == (failure_values is None):
@@ -323,6 +330,7 @@ class HTTPAgentWrapper(AgentWrapper):
         failure_stage = None
         network_error = False
         timeout_error = False
+        failure_rule_status_path_error = False
         response = AgentResponse(content="")
         self._response_text = ""
         self._response_status = 0
@@ -505,6 +513,9 @@ class HTTPAgentWrapper(AgentWrapper):
                 if stage in {"setup", "tool_events"}
                 else getattr(exc, "stage", stage)
             )
+            failure_rule_status_path_error = (
+                isinstance(exc, _FailureRuleStatusPathError) and stage == "application"
+            )
             if stage == "tool_events":
                 self._response_text = ""
                 reason = str(exc)
@@ -562,6 +573,8 @@ class HTTPAgentWrapper(AgentWrapper):
             else "",
             **self._stream_trace,
         }
+        if failure_rule_status_path_error:
+            trace["failure_rule_status_path_error"] = True
         response.events.append(
             SimulationEvent(
                 type="external_agent",

@@ -3144,7 +3144,7 @@ def contract_tools(
                                         {"required": ["failure_values"]},
                                         {"required": ["success_values"]},
                                     ],
-                                    "description": "Optional source-declared application failure envelope. Never infer failures from an arbitrary error field.",
+                                    "description": "Optional source-declared application failure envelope for HTTP 2xx responses only. Only set when status_path is present on every healthy HTTP 2xx response; leave null for HTTP 4xx/5xx error bodies (e.g. FastAPI detail) or optional keys absent on healthy 200 responses. Never infer failures from an arbitrary error field.",
                                     "properties": {
                                         "status_path": {
                                             "type": "string",

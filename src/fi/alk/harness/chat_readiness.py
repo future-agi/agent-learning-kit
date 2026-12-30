@@ -23,11 +23,13 @@ from fi.simulate.agent.wrappers.http import (
 
 from .chat_transport import create_chat_wrapper, filter_request_variables
 from .diagnostics import (
+    FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
     DiagnosticLocation,
     HarnessDiagnostic,
     RepairOwner,
+    UnfillableCallable,
 )
 from .egress_failure import (
     EGRESS_BLOCKED,
@@ -395,6 +397,40 @@ def _failure_code(trace):
     return "chat_ingress_failed"
 
 
+def _repair_evidence_refs(interface, trace) -> tuple[str, ...]:
+    """What the transport or the kit's own callback adapter reported about a failed request."""
+    refs = []
+    if trace.get("failure_rule_status_path_error") is True:
+        refs.append(FAILURE_RULE_STATUS_PATH_EVIDENCE_REF)
+    if (unfillable := _unfillable_callable(interface, trace)) is not None:
+        refs.append(unfillable.evidence_ref())
+    return tuple(refs)
+
+
+def _unfillable_callable(interface, trace) -> UnfillableCallable | None:
+    if (
+        interface is None
+        or interface.kind != "callable"
+        or trace.get("failure_stage") != "http"
+        or trace.get("status_code") != 500
+    ):
+        return None
+    try:
+        body = json.loads(trace.get("response_excerpt") or "")
+    except ValueError:
+        return None
+    report = body.get("unfillable_callable") if isinstance(body, dict) else None
+    if not isinstance(report, dict):
+        return None
+    name, missing = report.get("callable"), report.get("missing")
+    if not isinstance(missing, list) or not all(
+        isinstance(item, str) and item.isidentifier() for item in (name, *missing)
+    ):
+        return None
+    owner = (interface.entrypoint or "").removesuffix(f".{name}")
+    return UnfillableCallable(owner, name, tuple(missing))
+
+
 # A worker's call the world's door refused for that worker's own limits came through its channel to the door.
 _WORKER_LIMIT_REFUSALS = frozenset({"not_permitted", "deadline_passed"})
 
@@ -585,11 +621,17 @@ async def probe_chat_ingress(
                     max_length=4000,
                 )
                 receipt["blocked_egress_note_hosts"] = list(detection.note_hosts)
+            evidence_refs = (
+                _repair_evidence_refs(interface, trace)
+                if code == "chat_ingress_failed" and not trace.get("success")
+                else ()
+            )
             diagnostic = HarnessDiagnostic.create(
                 stage=HarnessStage.CONNECTING_AGENT,
                 component="chat_ingress",
                 code=code,
                 message=diagnostic_message,
+                evidence_refs=evidence_refs,
             )
             receipt["diagnostic"] = diagnostic.model_dump(mode="json")
             raise RuntimeValidationError(
@@ -821,6 +863,7 @@ async def probe_chat_workflow(
         *,
         retryable_probe_candidate=False,
         reason=None,
+        evidence_refs=(),
     ):
         if confirmed_blocked_hosts:
             egress_failure = egress_blocked_failure(
@@ -887,6 +930,7 @@ async def probe_chat_workflow(
             component="chat_ingress",
             code=code,
             message=detail,
+            evidence_refs=evidence_refs,
         )
         receipt["diagnostic"] = diagnostic.model_dump(mode="json")
         return RuntimeValidationError(
@@ -1064,8 +1108,13 @@ async def probe_chat_workflow(
             observed_calls = tuple(exc.partial.calls)
             receipt["tool_call_count"] = len(graded_calls(exc.partial.calls))
             receipt["turns"] = exc.partial.turns
+        failure_code = _failure_code(artifacts.trace)
+        contract = getattr(runner, "_contract", None) if artifacts.trace else None
+        interface = (
+            contract.runtime.interface if contract and contract.runtime else None
+        )
         raise failure(
-            _failure_code(artifacts.trace),
+            failure_code,
             str(exc),
             cause=_chat_target_cause(artifacts.trace),
             confirmed_blocked_hosts=(
@@ -1074,6 +1123,11 @@ async def probe_chat_workflow(
                 else ()
             ),
             noted_blocked_hosts=getattr(exc, "blocked_egress_notes", ()),
+            evidence_refs=(
+                _repair_evidence_refs(interface, artifacts.trace)
+                if failure_code == "chat_ingress_failed"
+                else ()
+            ),
         ) from exc
     except asyncio.CancelledError as exc:
         receipt["status"] = "cancelled"

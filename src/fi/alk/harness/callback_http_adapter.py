@@ -154,6 +154,16 @@ def _read_hayhooks_result(result: Any) -> Any:
     return result
 
 
+class _UnfillableCallableError(TypeError):
+    """Raised before the call, when the payload cannot fill a callable's required parameters."""
+
+    def __init__(
+        self, message: str, callable_name: str, missing: tuple[str, ...] = ()
+    ) -> None:
+        super().__init__(message)
+        self.report = {"callable": callable_name, "missing": list(missing)}
+
+
 async def _await_hayhooks_result(result: Any) -> Any:
     while inspect.isawaitable(result):
         result = await result
@@ -224,6 +234,7 @@ def plan_hayhooks_call(
         if not strict:
             return None
         label = repr(name) if name else repr(method)
+        missing: list[str] = []
         try:
             partial = sig.bind_partial(*pos_args, **kw_args)
         except TypeError:
@@ -235,8 +246,10 @@ def plan_hayhooks_call(
                 if _is_required_param(p) and p.name not in partial.arguments
             ]
             detail = ", ".join(repr(n) for n in missing) if missing else str(exc)
-        raise TypeError(
-            f"cannot satisfy required parameters of {label}: {detail}"
+        raise _UnfillableCallableError(
+            f"cannot satisfy required parameters of {label}: {detail}",
+            name,
+            tuple(missing),
         ) from None
     tier: Literal["message", "guess", "none"]
     if not is_chat or use_chat_branch:
@@ -340,8 +353,9 @@ def _call_hayhooks_method(
     plan = plan_hayhooks_call(method, payload, method_name, strict=True)
     if plan is None:
         label = _hayhooks_method_name(method, method_name)
-        raise TypeError(
-            f"cannot satisfy required parameters of {repr(label) if label else repr(method)}"
+        raise _UnfillableCallableError(
+            f"cannot satisfy required parameters of {repr(label) if label else repr(method)}",
+            label,
         )
     pos_args, kw_args, _ = plan
     return method(*pos_args, **kw_args)
@@ -1926,6 +1940,16 @@ class Handler(BaseHTTPRequestHandler):
                         "CLI command instead of kind='callable'"
                     ),
                     "content": "",
+                },
+            )
+        except _UnfillableCallableError as exc:
+            error_type = "TypeError"
+            self._respond(
+                500,
+                {
+                    "error": f"TypeError: {exc}",
+                    "content": "",
+                    "unfillable_callable": exc.report,
                 },
             )
         except Exception as exc:  # noqa: BLE001 - target errors cross the HTTP seam

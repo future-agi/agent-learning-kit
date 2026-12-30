@@ -50,8 +50,14 @@ from .egress_failure import (
     strip_egress_blocked_note,
 )
 from .browser_environment import remote_cua_surface
+from .chat_ingress_scan import has_alternative_ingress_for_unfillable_callable
 from .contract import AgentContract
-from .diagnostics import DiagnosticLocation, RepairOwner
+from .diagnostics import (
+    DiagnosticLocation,
+    RepairOwner,
+    UnfillableCallable,
+    unfillable_callables,
+)
 from .failure_reasons import (
     REASON_OWNERS,
     FailureReason,
@@ -954,6 +960,25 @@ def missing_module_names(detail: str) -> set[str]:
         for python_name, node_name in _MISSING_MODULE_RE.findall(detail)
         if not (python_name or node_name).startswith((".", "/"))
     }
+
+
+def _unfillable_callable_has_alternative_ingress(
+    source: Path, authoring: Path, failed_methods: frozenset[str]
+) -> bool:
+    try:
+        saved = AgentContract.model_validate_json(
+            (authoring / "contract.json").read_text(encoding="utf-8")
+        )
+        return has_alternative_ingress_for_unfillable_callable(
+            source, saved, failed_methods=failed_methods
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            "runtime validation: could not check the source for another chat entry "
+            f"({type(exc).__name__}); the unfillable callable goes to repair",
+            flush=True,
+        )
+        return True
 
 
 def unexcludable_secret_files(detail: str) -> list[str]:
@@ -5868,6 +5893,7 @@ async def _validate_and_repair(
         last_validation = 0.0
         last_drivable: dict[str, str | None] | None = None
         unresolved_modules: set[str] = set()
+        unresolved_unfillable_callables: set[UnfillableCallable] = set()
         last_error: RuntimeValidationError | None = None
         ask_loop_headroom = MAX_QUESTIONS_PER_BUILD if policy.enabled else 0
         attempt = 0
@@ -5963,6 +5989,27 @@ async def _validate_and_repair(
                     )
                     raise
                 unresolved_modules |= missing_module_names(str(exc))
+                if current_unfillable := unfillable_callables(diagnostics):
+                    if repeated := current_unfillable & unresolved_unfillable_callables:
+                        print(
+                            "runtime validation: a repair did not resolve the unfillable "
+                            f"callable parameters ({', '.join(sorted(map(str, repeated)))}); not repairable",
+                            flush=True,
+                        )
+                        raise
+                    if not _unfillable_callable_has_alternative_ingress(
+                        source,
+                        authoring,
+                        frozenset(item.name for item in current_unfillable),
+                    ):
+                        print(
+                            "runtime validation: callable has unfillable required parameters "
+                            f"({', '.join(sorted(map(str, current_unfillable)))}) and no alternative "
+                            "chat ingress exists; not repairable",
+                            flush=True,
+                        )
+                        raise
+                    unresolved_unfillable_callables |= current_unfillable
                 _active_soft_cua_certification = _is_cua_certification_soft_error(exc)
                 phase = (
                     RepairPhase.SCENARIOS
@@ -6198,6 +6245,7 @@ async def _validate_and_repair(
                             RuntimePlanPatch,
                             UnsupportedChatIngressRefusal,
                             apply_runtime_plan_patch,
+                            diagnostics_allow_failure_rule_repair,
                             validate_unsupported_chat_ingress_refusal,
                         )
 
@@ -6291,6 +6339,9 @@ async def _validate_and_repair(
                                     },
                                     available_secret_aliases=available_secret_aliases,
                                     allow_ingress_repair=readiness_only,
+                                    allow_failure_rule_repair=diagnostics_allow_failure_rule_repair(
+                                        _active_repair_diagnostics
+                                    ),
                                 )
                             except ContractCredentialRefused as refused:
                                 # A failed repair, as a rejected world patch is: the field is

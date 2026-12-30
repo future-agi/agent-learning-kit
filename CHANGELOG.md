@@ -61,6 +61,14 @@ All notable release changes for Agent Learning Kit are tracked here.
     pre-check that skips non-Compose YAML parses); align `_source_has_python_escape_hatch` to
     `COMPOSE_WALK_MAX_DIRS`; and read simple `[tool.poetry.dependencies].python` constraints in
     `_pyproject_admits_native_python`.
+- End a build at once when the declared callable has required parameters the callback adapter cannot fill and the
+  repository has no other chat entry (`fi.alk.harness.authoring_runtime_validation`,
+  `fi.alk.harness.chat_ingress_scan`): the adapter's own planner decides what is fillable, and a fillable entry in any
+  scanned file, or source that cannot be judged, still goes to repair. The adapter names the callable in an
+  `unfillable_callable` field of its error reply (`fi.alk.harness.callback_http_adapter`), and a second failure ends
+  the build only for the same callable. A `failure_rule` whose `status_path` is missing from an HTTP 2xx reply can now
+  be corrected or removed by the repair (`fi.alk.harness.chat_readiness`, `fi.alk.harness.runtime_repair`,
+  `fi.simulate.agent.wrappers.http`).
 - Reject unprovisioned Python minors in hosted runs without repair loops
   (`fi.alk.harness.compose_discovery`, `fi.alk.harness.generated_runtime`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`,

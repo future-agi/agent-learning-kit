@@ -5739,7 +5739,7 @@ def assigned_names(target: ast.expr) -> Iterator[str]:
         yield from assigned_names(target.value)
 
 
-def _callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
+def callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
     resolved_root = root.resolve()
     resolved_folder = run_folder.resolve()
     if not resolved_folder.is_relative_to(resolved_root) or not resolved_folder.is_dir():
@@ -6137,7 +6137,7 @@ def verify_callable_entrypoint(
             f"callable-entrypoint-invalid: interface.entrypoint {raw!r} must use valid Python identifiers ('module:callable').",
         )
     resolved_root = root.resolve()
-    import_roots = _callable_import_roots(run_folder, resolved_root)
+    import_roots = callable_import_roots(run_folder, resolved_root)
     resolved_path: Path | None = None
     for base in import_roots:
         for candidate in (
