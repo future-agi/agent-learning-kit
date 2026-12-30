@@ -413,9 +413,9 @@ Find, in roughly this order:
    a single-graph `langgraph.json` without `langgraph-cli`). For Hayhooks `BasePipelineWrapper`
    subclasses, target the class entrypoint (`module:Class`, e.g. `pipeline_wrapper:PipelineWrapper`)
    rather than pinning `.run_api` or `.run_api_async`, so the callback adapter runs `setup()` and
-   selects multi-turn `run_chat_completion` / `run_chat_completion_async` when fillable (falling
-   back to `run_api` / `run_api_async` otherwise). Never declare `kind: "command"` on a Python
-   library module that has no `if __name__ == "__main__":` block or CLI/stdin handling.
+   selects a multi-turn `.run_chat_completion` or `.run_chat_completion_async` when fillable
+   (falling back to `.run_api` or `.run_api_async` otherwise). Never declare `kind: "command"` on a
+   Python library module that has no `if __name__ == "__main__":` block or CLI/stdin handling.
 
    **Gradio 5 and `smolagents.GradioUI` apps.** When a Gradio 5 or `smolagents.GradioUI` app
    wraps an in-process Python agent, prefer `interface.kind: "callable"` (`execution: "auto"`,

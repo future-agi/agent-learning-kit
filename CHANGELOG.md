@@ -4,6 +4,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Hayhooks wrappers are served through their class entrypoint (`fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.runtime_repair`, `fi.alk.harness.tools`): when a `BasePipelineWrapper` subclass has a chat
+  method that takes `messages`, a pinned `module:Class.run_api` is refused at contract save and promoted at
+  bundle time, so later turns keep the conversation.
 - Callback adapter regression fixes and round follow-ups (`fi.alk.harness.callback_http_adapter`,
   `fi.alk.harness.call_runner`, `fi.alk.harness.subprocess_http_adapter`, `fi.alk.harness.world.tools`,
   `fi.alk.harness.build`, `fi.alk.harness.node_hook_programs`, `fi.alk.harness.process_runtime`,

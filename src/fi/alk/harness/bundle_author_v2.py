@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -5731,7 +5732,6 @@ _HAYHOOKS_RUN_METHODS = (
     "run_api",
     "run_api_async",
 )
-_HAYHOOKS_CHAT_PARAMS = frozenset({"model", "messages", "body"})
 
 
 def _dotted_ast_name(expr: ast.expr) -> str | None:
@@ -5744,10 +5744,10 @@ def _dotted_ast_name(expr: ast.expr) -> str | None:
     return None
 
 
-def _hayhooks_wrapper_classes(
+def _hayhooks_wrapper_mros(
     tree: ast.Module,
-) -> tuple[dict[str, ast.ClassDef], set[str]]:
-    """Return ``(classes_by_name, hayhooks_class_names)`` for a parsed Python module."""
+) -> dict[str, list[ast.ClassDef | None]]:
+    """Return ``{hayhooks_class_name: mro}``; ``None`` in an MRO is the Hayhooks base."""
     hayhooks_base_aliases: set[str] = set()
     hayhooks_module_aliases: set[str] = set()
     classes_by_name: dict[str, ast.ClassDef] = {}
@@ -5812,61 +5812,50 @@ def _hayhooks_wrapper_classes(
                     hayhooks_base_aliases.discard(name)
                     hayhooks_module_aliases.discard(name)
 
-    def _is_hayhooks(name: str, visiting: set[str]) -> bool:
-        cls = classes_by_name.get(name)
-        if cls is None:
-            return False
-        for base in cls.bases:
+    def _is_hayhooks_base(dotted: str) -> bool:
+        return dotted in hayhooks_base_aliases or (
+            dotted.endswith(".BasePipelineWrapper")
+            and dotted.split(".", 1)[0] in hayhooks_module_aliases
+        )
+
+    hayhooks_base = type("BasePipelineWrapper", (), {})
+    stand_ins: dict[str, type] = {}
+    class_defs: dict[type, ast.ClassDef | None] = {hayhooks_base: None}
+
+    def _stand_in(name: str, visiting: frozenset[str]) -> type:
+        if name in stand_ins:
+            return stand_ins[name]
+        bases: list[type] = []
+        for base in classes_by_name[name].bases:
             dotted = _dotted_ast_name(base)
             if not dotted:
                 continue
-            if dotted in hayhooks_base_aliases:
-                return True
-            if (
-                "." in dotted
-                and dotted.endswith(".BasePipelineWrapper")
-                and dotted.split(".", 1)[0] in hayhooks_module_aliases
-            ):
-                return True
-            if dotted in classes_by_name and dotted not in visiting:
-                if _is_hayhooks(dotted, visiting | {dotted}):
-                    return True
-        return False
+            if _is_hayhooks_base(dotted):
+                bases.append(hayhooks_base)
+            elif dotted in classes_by_name and dotted not in visiting:
+                bases.append(_stand_in(dotted, visiting | {dotted}))
+        try:
+            stand_in = type(name, tuple(bases), {})
+        except TypeError:
+            stand_in = type(name, (), {})
+        stand_ins[name] = stand_in
+        class_defs[stand_in] = classes_by_name[name]
+        return stand_in
 
-    hayhooks_classes = {
-        name for name in classes_by_name if _is_hayhooks(name, {name})
+    return {
+        name: [class_defs[cls] for cls in mro if cls in class_defs]
+        for name in classes_by_name
+        if hayhooks_base in (mro := _stand_in(name, frozenset({name})).__mro__)
     }
-    return classes_by_name, hayhooks_classes
-
-
-def _local_class_mro(
-    cls_name: str, classes_by_name: dict[str, ast.ClassDef]
-) -> list[ast.ClassDef]:
-    """Walk ``cls_name`` and any locally-defined bases in left-to-right order."""
-    ordered: list[ast.ClassDef] = []
-    seen: set[str] = set()
-
-    def _visit(name: str) -> None:
-        if name in seen:
-            return
-        cls = classes_by_name.get(name)
-        if cls is None:
-            return
-        seen.add(name)
-        ordered.append(cls)
-        for base in cls.bases:
-            if isinstance(base, ast.Name) and base.id in classes_by_name:
-                _visit(base.id)
-
-    _visit(cls_name)
-    return ordered
 
 
 def _find_class_method(
-    mro: Sequence[ast.ClassDef], method_name: str
+    mro: Sequence[ast.ClassDef | None], method_name: str
 ) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
-    """Return the winning method def for ``method_name`` across a local MRO, or None."""
+    """Return the run-method def that overrides the Hayhooks base in a local MRO, or None."""
     for cls in mro:
+        if cls is None:
+            return None
         for item in reversed(cls.body):
             if (
                 isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -5886,8 +5875,12 @@ def _find_class_method(
     return None
 
 
-def _has_class_attr(mro: Sequence[ast.ClassDef], attr_name: str) -> bool:
+def _has_class_attr(mro: Sequence[ast.ClassDef | None], attr_name: str) -> bool:
     for cls in mro:
+        if cls is None:
+            if attr_name in _HAYHOOKS_RUN_METHODS:
+                return False
+            continue
         for item in cls.body:
             if (
                 isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -5957,40 +5950,76 @@ def _is_stub_hayhooks_method(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
     return False
 
 
+def _hayhooks_method_tier(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    """The callback adapter's planner tier for an instance method, or None when unfillable."""
+    from .callback_http_adapter import _PROBE_PAYLOAD, _plan_hayhooks_call
+
+    args = fn.args
+    positional = [
+        *((arg, inspect.Parameter.POSITIONAL_ONLY) for arg in args.posonlyargs),
+        *((arg, inspect.Parameter.POSITIONAL_OR_KEYWORD) for arg in args.args),
+    ]
+    if not positional and args.vararg is None:
+        return None
+    no_default = [None] * (len(positional) - len(args.defaults))
+
+    def _parameter(
+        arg: ast.arg, kind: Any, default: ast.expr | None
+    ) -> inspect.Parameter:
+        value: Any = inspect.Parameter.empty
+        if default is not None:
+            value = default.value if isinstance(default, ast.Constant) else default
+        annotation: Any = inspect.Parameter.empty
+        if arg.annotation is not None:
+            annotation = ast.unparse(arg.annotation)
+        return inspect.Parameter(arg.arg, kind, default=value, annotation=annotation)
+
+    parameters = [
+        _parameter(arg, kind, default)
+        for (arg, kind), default in zip(positional, [*no_default, *args.defaults])
+    ][1:]
+    if args.vararg is not None:
+        parameters.append(
+            _parameter(args.vararg, inspect.Parameter.VAR_POSITIONAL, None)
+        )
+    parameters.extend(
+        _parameter(arg, inspect.Parameter.KEYWORD_ONLY, default)
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults)
+    )
+    if args.kwarg is not None:
+        parameters.append(_parameter(args.kwarg, inspect.Parameter.VAR_KEYWORD, None))
+
+    def _probe() -> None:
+        return None
+
+    try:
+        signature = inspect.Signature(parameters)
+    except ValueError:
+        return None
+    _probe.__signature__ = signature  # type: ignore[attr-defined]
+    plan = _plan_hayhooks_call(_probe, _PROBE_PAYLOAD, fn.name, probe=True)
+    return plan[2] if plan is not None else None
+
+
+def _hayhooks_loader_rank(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """Where ``fn`` falls in the order the callback adapter tries a wrapper's run methods."""
+    tier = _hayhooks_method_tier(fn)
+    if tier is None:
+        return 2 if fn.name in _HAYHOOKS_API_METHODS else 4
+    return {"message": 0, "guess": 1, "none": 3}[tier]
+
+
 def _is_fillable_hayhooks_chat_method(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> bool:
     """True when an undecorated Hayhooks ``run_chat_completion*`` instance method accepts ``messages``."""
     if fn.decorator_list or _is_stub_hayhooks_method(fn):
         return False
-    all_pos = list(fn.args.posonlyargs) + list(fn.args.args)
-    if not all_pos:
-        return False
-    required_pos_count = len(all_pos) - len(fn.args.defaults)
-    pos_is_required = [idx < required_pos_count for idx in range(len(all_pos))]
-    all_pos = all_pos[1:]
-    pos_is_required = pos_is_required[1:]
-    remaining_posonly = max(0, len(fn.args.posonlyargs) - 1)
-    if any(pos_is_required[:remaining_posonly]):
-        return False
-    if fn.args.kwarg is None and any(
-        param.arg in _HAYHOOKS_CHAT_PARAMS for param in all_pos[:remaining_posonly]
-    ):
-        return False
-    kw_bindable_pos = all_pos[remaining_posonly:]
-    kw_bindable_pos_req = pos_is_required[remaining_posonly:]
-    kwonly = list(fn.args.kwonlyargs)
-    kwonly_req = [default is None for default in fn.args.kw_defaults]
-    kw_param_names = {p.arg for p in kw_bindable_pos} | {p.arg for p in kwonly}
-    if "messages" not in kw_param_names:
-        return False
-    for param, is_req in zip(kw_bindable_pos, kw_bindable_pos_req):
-        if is_req and param.arg not in _HAYHOOKS_CHAT_PARAMS:
-            return False
-    for param, is_req in zip(kwonly, kwonly_req):
-        if is_req and param.arg not in _HAYHOOKS_CHAT_PARAMS:
-            return False
-    return True
+    named = [*fn.args.posonlyargs, *fn.args.args][1:] + fn.args.kwonlyargs
+    return (
+        any(arg.arg == "messages" for arg in named)
+        and _hayhooks_method_tier(fn) == "message"
+    )
 
 
 def _hayhooks_preferred_entrypoint_from_tree(
@@ -6003,10 +6032,9 @@ def _hayhooks_preferred_entrypoint_from_tree(
     if len(attr_parts) != 2 or attr_parts[1] not in _HAYHOOKS_API_METHODS:
         return None
     cls_name = attr_parts[0]
-    classes_by_name, hayhooks_classes = _hayhooks_wrapper_classes(tree)
-    if cls_name not in hayhooks_classes:
+    mro = _hayhooks_wrapper_mros(tree).get(cls_name)
+    if mro is None:
         return None
-    mro = _local_class_mro(cls_name, classes_by_name)
     has_dunder_call = _has_class_attr(mro, "__call__")
     for idx, chat_name in enumerate(_HAYHOOKS_CHAT_METHODS):
         fn = _find_class_method(mro, chat_name)
@@ -6026,23 +6054,29 @@ def _hayhooks_preferred_entrypoint_from_tree(
 def hayhooks_class_candidates_from_tree(
     tree: ast.Module,
 ) -> tuple[set[str], list[tuple[str, str]]]:
-    """Return ``(wrapper_class_names, candidates)`` for Hayhooks wrappers defined in ``tree``."""
-    classes_by_name, hayhooks_classes = _hayhooks_wrapper_classes(tree)
+    """Return ``(wrapper_class_names, candidates)`` for Hayhooks wrappers defined in ``tree``.
+
+    A candidate is ``(entrypoint attribute, run method it calls)``.
+    """
+    mros = _hayhooks_wrapper_mros(tree)
     handled: set[str] = set()
     candidates: list[tuple[str, str]] = []
     for stmt in tree.body:
         if not isinstance(stmt, ast.ClassDef) or stmt.name.startswith("_"):
             continue
-        if stmt.name not in hayhooks_classes:
+        if stmt.name not in mros:
             continue
-        mro = _local_class_mro(stmt.name, classes_by_name)
-        run_defs = [
-            (name, fn)
-            for name in _HAYHOOKS_RUN_METHODS
-            if (fn := _find_class_method(mro, name)) is not None
-            and not _is_stub_hayhooks_method(fn)
-            and not fn.decorator_list
-        ]
+        mro = mros[stmt.name]
+        run_defs = sorted(
+            (
+                (name, fn)
+                for name in _HAYHOOKS_RUN_METHODS
+                if (fn := _find_class_method(mro, name)) is not None
+                and not _is_stub_hayhooks_method(fn)
+                and not fn.decorator_list
+            ),
+            key=lambda item: _hayhooks_loader_rank(item[1]),
+        )
         if not run_defs:
             continue
         fillable_chats = [
@@ -6051,34 +6085,29 @@ def hayhooks_class_candidates_from_tree(
             if name in _HAYHOOKS_CHAT_METHODS and _is_fillable_hayhooks_chat_method(fn)
         ]
         api_runs = [(name, fn) for name, fn in run_defs if name in _HAYHOOKS_API_METHODS]
-        if fillable_chats:
-            target_name = fillable_chats[0][0]
-            target_is_chat = True
-        elif api_runs:
-            target_name = api_runs[0][0]
-            target_is_chat = False
-        else:
-            target_name = run_defs[0][0]
-            target_is_chat = False
-        target_idx = _HAYHOOKS_RUN_METHODS.index(target_name)
-        earlier_unsafe = False
-        for earlier in _HAYHOOKS_RUN_METHODS[:target_idx]:
-            if not _has_class_attr(mro, earlier):
+        target_name, target_fn = (fillable_chats or run_defs)[0]
+        target_is_chat = bool(fillable_chats)
+        rivals = _HAYHOOKS_RUN_METHODS
+        if _hayhooks_loader_rank(target_fn) == 0:
+            rivals = rivals[: rivals.index(target_name)]
+        class_unsafe = False
+        for rival in rivals:
+            if rival == target_name or not _has_class_attr(mro, rival):
                 continue
-            if target_is_chat and earlier in _HAYHOOKS_CHAT_METHODS:
-                earlier_unsafe = True
+            if target_is_chat and rival in _HAYHOOKS_CHAT_METHODS:
+                class_unsafe = True
                 break
-            earlier_fn = _find_class_method(mro, earlier)
+            rival_fn = _find_class_method(mro, rival)
             if (
-                earlier_fn is None
-                or _is_stub_hayhooks_method(earlier_fn)
-                or bool(earlier_fn.decorator_list)
+                rival_fn is None
+                or _is_stub_hayhooks_method(rival_fn)
+                or bool(rival_fn.decorator_list)
             ):
-                earlier_unsafe = True
+                class_unsafe = True
                 break
-        if not _has_class_attr(mro, "__call__") and not earlier_unsafe:
+        if not _has_class_attr(mro, "__call__") and not class_unsafe:
             handled.add(stmt.name)
-            candidates.append((stmt.name, "hayhooks_wrapper"))
+            candidates.append((stmt.name, target_name))
             continue
         class_candidates: list[tuple[str, str]] = []
         for name, fn in fillable_chats:
