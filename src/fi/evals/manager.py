@@ -1028,8 +1028,6 @@ from fi.evals.llm.tiers import AGENT_TIER_EVAL_CLASSES, BaseAgentTierEval  # noq
 if TYPE_CHECKING:
     from fi.evals.metrics.tiers import BaseTierEval
 
-    _EVAL_REGISTRY: Dict[str, type]
-
 
 def _build_eval_registry() -> Dict[str, type]:
     """Build the unified slug -> class registry across local Code, Agent, and Hybrid evals."""
@@ -1049,9 +1047,10 @@ def _build_eval_registry() -> Dict[str, type]:
 
 def _registry() -> Dict[str, type]:
     """The registry, built on first use and kept as ``_EVAL_REGISTRY``."""
-    if "_EVAL_REGISTRY" not in globals():
-        globals().setdefault("_EVAL_REGISTRY", _build_eval_registry())
-    return _EVAL_REGISTRY
+    registry = globals().get("_EVAL_REGISTRY")
+    if registry is None:
+        registry = globals().setdefault("_EVAL_REGISTRY", _build_eval_registry())
+    return registry
 
 
 def __getattr__(name: str) -> Any:

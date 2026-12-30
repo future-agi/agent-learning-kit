@@ -23,7 +23,7 @@ print(json.dumps({{"loaded": [m for m in {heavy!r} if m in sys.modules], "hosts"
 def _run(statement: str) -> str:
     done = subprocess.run(
         [sys.executable, "-W", "ignore", "-c", PROBE.format(statement=statement, heavy=HEAVY)],
-        capture_output=True, text=True, timeout=120,
+        capture_output=True, text=True, timeout=120, check=False,
     )
     assert done.returncode == 0, done.stderr
     return done.stdout.splitlines()[-1]
