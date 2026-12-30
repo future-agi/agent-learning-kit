@@ -76,6 +76,7 @@ from .bundle_v2 import (
     SourceProcess,
     StoreEntry,
 )
+from .diagnostic_adapters.postgres import extract_sqlstates
 from .diagnostics import DiagnosticLocation, HarnessDiagnostic, RepairOwner
 from .failure_reasons import (
     FailureReason,
@@ -5866,11 +5867,6 @@ _SCHEMA_PERMISSION_DENIED_RE = re.compile(
     r"|must be owner of (?:table|index|sequence|view|materialized view|type)\b",
     re.IGNORECASE,
 )
-_SQLSTATE_42501_RE = re.compile(
-    r"\bsqlstate\s*[\[:(=]?\s*['\"]?42501['\"]?"
-    r"|\bpgcode\s*[:=]\s*['\"]?42501['\"]?",
-    re.IGNORECASE,
-)
 _SCHEMA_DDL_CONTEXT_RE = re.compile(
     r"\b(?:create\s+(?:temp(?:orary)?\s+)?table|alter\s+table|drop\s+table"
     r"|truncate\b|create\s+(?:unique\s+)?index|create\s+schema|create_all\b)",
@@ -5926,7 +5922,7 @@ def _is_world_db_schema_change_error(output: str) -> bool:
     if _SCHEMA_PERMISSION_DENIED_RE.search(tail):
         return True
     return any(
-        _SQLSTATE_42501_RE.search(line) and _SCHEMA_DDL_CONTEXT_RE.search(line)
+        "42501" in extract_sqlstates(line) and _SCHEMA_DDL_CONTEXT_RE.search(line)
         for line in tail.splitlines()
     )
 

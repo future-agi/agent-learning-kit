@@ -98,7 +98,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
-from .diagnostic_adapters.postgres import is_agent_sqlstate
+from .diagnostic_adapters.postgres import is_agent_db_error_result, is_agent_sqlstate
 from .failure_reasons import NO_ERROR_GIVEN
 from .in_process_door import clean_tool_names
 from .world_door import (
@@ -2146,11 +2146,12 @@ def collect_tool_trace_calls(
             arguments, result, ok, error = _unwrap_mcp_tool_call(arguments, result, ok, error)
         row_sqlstate = str(record.get("sqlstate") or "").strip()
         row_call_id = _clean_call_execution_id(record.get("call_execution_id")) or active_call_id or ""
+        structured_result = _structured(result)
         calls.append(
             Call(
                 name=name,
                 arguments=arguments,
-                result=_structured(result),
+                result=structured_result,
                 ok=ok,
                 error=_truncate(error),
                 refused=refused,
@@ -2162,7 +2163,14 @@ def collect_tool_trace_calls(
                 channel=str(record["worker_id"] or "") if "worker_id" in record else None,
                 call_execution_id=row_call_id,
                 sqlstate=row_sqlstate,
-                db_error=is_agent_sqlstate(row_sqlstate),
+                db_error=(
+                    is_agent_sqlstate(row_sqlstate)
+                    or is_agent_db_error_result(
+                        structured_result,
+                        is_error=not ok,
+                        error_text=error,
+                    )
+                ),
             )
         )
     return tuple(calls)
@@ -4991,6 +4999,16 @@ def _read_file_tool_calls(
             output_text = str(output).strip() if output is not None else ""
             span_error = str(record.get("error") or "").strip()
             raw_error = output_text or span_error or NO_ERROR_GIVEN
+        inspected_result: Any = result
+        if _framework_message(result):
+            written = result["output"]
+            _, unwrapped = (
+                _message_text.__wrapped__(written)
+                if len(written) > _MESSAGE_CACHED_CHARS
+                else _message_text(written)
+            )
+            if unwrapped is not None:
+                inspected_result = unwrapped
         call = Call(
             name=name,
             arguments=arguments,
@@ -5002,6 +5020,11 @@ def _read_file_tool_calls(
             handoff=record.get("kind") == "handoff",
             at=float(raw_at) if isinstance(raw_at, (int, float)) else 0.0,
             call_execution_id=line_call_id or active_call_id or "",
+            db_error=is_agent_db_error_result(
+                inspected_result,
+                is_error=is_error,
+                error_text=raw_error,
+            ),
         )
         ended = record.get("ended_at")
         call.ended_at = float(ended) if isinstance(ended, (int, float)) else 0.0
@@ -6102,15 +6125,22 @@ def _collect_provider_tool_calls(case: Any) -> tuple[Call, ...]:
             ok = logged_ok(raw.get("ok", True))
             raw_at = raw.get("at")
             at = float(raw_at) if isinstance(raw_at, (int, float)) else 0.0
+            structured_result = _structured(raw.get("result")) if ok else None
+            error_text = str(raw.get("error") or "")
             calls.append(
                 Call(
                     name=name,
                     arguments=arguments,
-                    result=_structured(raw.get("result")) if ok else None,
+                    result=structured_result,
                     ok=ok,
-                    error=str(raw.get("error") or ""),
+                    error=error_text,
                     refused=not ok,
                     at=at,
+                    db_error=is_agent_db_error_result(
+                        structured_result,
+                        is_error=not ok,
+                        error_text=error_text,
+                    ),
                 )
             )
     return tuple(calls)

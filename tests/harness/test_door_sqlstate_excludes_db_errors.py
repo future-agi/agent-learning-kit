@@ -12,9 +12,14 @@ from typing import Any
 import pytest
 
 from fi.alk.harness import call_runner as cr
+from fi.alk.harness import chat_call_runner as ccr
 from fi.alk.harness.bundle_author_v2 import _TOOL_TRACE_DDL
 from fi.alk.harness.chat_readiness import _reached_world
-from fi.alk.harness.diagnostic_adapters.postgres import is_agent_sqlstate
+from fi.alk.harness.diagnostic_adapters.postgres import (
+    extract_sqlstates,
+    is_agent_db_error_result,
+    is_agent_sqlstate,
+)
 from fi.alk.harness.in_process_door import InProcessDoor, _AgentRuns
 from fi.alk.harness.in_process_door_bootstrap import _end_error_payload, _exc_sqlstate
 from fi.alk.harness.in_process_door_js import render_js_door_preload
@@ -167,3 +172,153 @@ def test_js_preload_node_behavior_extractor_parity_and_postgres_log() -> None:
     pg_log.write({"name": "run_sql", "arguments": {}, "ok": False, "error": "err", "at": 1.0,
                   "actor_id": "agent", "outcome": "faulted", "sqlstate": "42704"})
     assert pg_log.rows()[0]["sqlstate"] == "42704"
+
+
+def _file_trace_calls(monkeypatch: Any, tmp_path: Any, records: list[dict[str, Any]]) -> list[Call]:
+    trace_path = tmp_path / "tool_trace.jsonl"
+    trace_path.write_text("\n".join(json.dumps(rec) for rec in records) + "\n", encoding="utf-8")
+    monkeypatch.setattr(cr, "_tool_trace_file", lambda _rt: trace_path)
+    monkeypatch.setattr(cr, "_hook_auth_token", lambda _rt: None)
+    monkeypatch.setattr(cr, "_trial_trace_text", lambda _rt, p: p.read_text(encoding="utf-8"))
+    calls, spans = cr._read_file_tool_calls(SimpleNamespace())
+    return calls + spans
+
+
+def test_trace_recorded_langchain_tool_message_span_marks_db_error(monkeypatch: Any, tmp_path: Any) -> None:
+    # Verbatim LangChain ToolMessage output repr from a real door-unreached run_sql span.
+    verbatim_output = (
+        'content=\'{"ok": false, "error": "role \\\\"analyst_ro\\\\" does not exist"}\' '
+        "name='run_sql' tool_call_id='toolu_01WCtQQ4RxqPfogKK1int2L9'"
+    )
+    span_record = {
+        "name": "run_sql",
+        "arguments": json.dumps({"sql": "SELECT outcome, count(*) AS calls FROM analytics.calls GROUP BY outcome"}),
+        "output": {"output": verbatim_output},
+        "is_error": False,
+        "at": 1798613281.54091,
+        "ended_at": 1798613281.555755,
+        "source": cr._SPAN_SOURCE,
+        "span_id": "4b40d9a78b33325a",
+    }
+    calls = _file_trace_calls(monkeypatch, tmp_path, [span_record])
+    assert len(calls) == 1
+    call = calls[0]
+    assert call.ok is True
+    assert call.db_error is True
+    # Call.result keeps the unmutated LangChain ToolMessage dict for span-merge equality.
+    assert call.result == {"output": verbatim_output}
+    assert _reached_world(call) is True
+    assert answered(calls, "run_sql") == []
+    assert succeeded(calls, "run_sql") == []
+
+
+def test_caught_pg_error_parity_across_all_four_call_builders(monkeypatch: Any, tmp_path: Any) -> None:
+    payload = {"ok": False, "error": 'role "analyst_ro" does not exist'}
+
+    door_calls = _calls_from_rows(
+        monkeypatch,
+        [{"name": "run_sql", "arguments": {"sql": "SELECT 1"}, "result": payload, "ok": True,
+          "error": "", "at": 1.0, "outcome": "answered", "sqlstate": ""}],
+    )
+    trace_calls = _file_trace_calls(
+        monkeypatch,
+        tmp_path,
+        [{"name": "run_sql", "arguments": {"sql": "SELECT 1"}, "output": payload, "is_error": False, "at": 1.0}],
+    )
+    provider_case = SimpleNamespace(
+        evidence=[{"metadata": {"tool_calls": [
+            {"name": "run_sql", "arguments": {"sql": "SELECT 1"}, "result": payload, "ok": True, "at": 1.0},
+        ]}}],
+        result=None,
+    )
+    provider_calls = cr._collect_provider_tool_calls(provider_case)
+    chat_world = SimpleNamespace(calls=[])
+    ccr._record_completed_tool_call(
+        chat_world,
+        name="run_sql",
+        arguments={"sql": "SELECT 1"},
+        response={"ok": True, "result": payload},
+        call_id="call_1",
+    )
+
+    for built in (door_calls, trace_calls, provider_calls, tuple(chat_world.calls)):
+        assert len(built) == 1
+        call = built[0]
+        assert call.ok is True
+        assert call.db_error is True
+        assert _reached_world(call) is True
+        assert answered(built, "run_sql") == []
+        assert succeeded(built, "run_sql") == []
+
+
+def test_door_recorded_caught_pg_error_templates_mcp_and_sqlstate_tokens(monkeypatch: Any) -> None:
+    caught_payloads: tuple[Any, ...] = (
+        {"ok": False, "error": 'role "analyst_ro" does not exist'},
+        {"ok": False, "error": 'invalid value for parameter "role": "analyst_ro"'},
+        {"ok": False, "error": 'relation "analytics.orders" does not exist'},
+        {"ok": False, "error": 'syntax error at or near "FROM"'},
+        {"ok": False, "error": "syntax error at end of input"},
+        {"ok": False, "error": "permission denied for table query_log"},
+        {"ok": False, "error": 'permission denied to set role "analyst_ro"'},
+        {"ok": False, "error": 'must be member of role "analyst_ro"'},
+        {"status": "error", "message": 'column "foo" does not exist'},
+        {"status": "error", "message": "function analytics.foo(integer) does not exist"},
+        {"isError": True, "content": [{"type": "text", "text": 'schema "analytics" does not exist'}]},
+        {"ok": False, "error": "SQLSTATE 42704: undefined object"},
+        {"ok": False, "error": "SQLSTATE[42P01]"},
+        {"ok": False, "error": "pgcode=42501"},
+        {"ok": False, "sqlstate": "42703", "error": "query failed"},
+        {"ok": False, "pgcode": "3f000", "error": "query failed"},
+        json.dumps({"ok": False, "error": 'role "analyst_ro" does not exist'}),
+    )
+    for payload in caught_payloads:
+        calls = _calls_from_rows(
+            monkeypatch,
+            [{"name": "run_sql", "arguments": {"sql": "SELECT 1"}, "result": payload, "ok": True,
+              "error": "", "at": 1.0, "outcome": "answered", "sqlstate": ""}],
+        )
+        assert len(calls) == 1
+        assert calls[0].db_error is True, f"expected db_error=True for {payload!r}"
+        assert _reached_world(calls[0]) is True
+        assert answered(calls, "run_sql") == []
+        assert succeeded(calls, "run_sql") == []
+
+
+def test_extract_sqlstates_matches_all_supported_token_formats() -> None:
+    assert extract_sqlstates("SQLSTATE 42501: permission denied") == ("42501",)
+    assert extract_sqlstates("SQLSTATE[42p01]") == ("42P01",)
+    assert extract_sqlstates("sqlstate='42704'") == ("42704",)
+    assert extract_sqlstates('sqlstate("22023")') == ("22023",)
+    assert extract_sqlstates("pgcode=42501 and SQLSTATE: 3F000") == ("42501", "3F000")
+    assert extract_sqlstates("no sqlstate here") == ()
+    assert extract_sqlstates("") == ()
+    assert extract_sqlstates(None) == ()
+
+
+def test_fail_open_and_non_pg_probe_cases_stay_passing(monkeypatch: Any) -> None:
+    non_db_error_payloads: tuple[Any, ...] = (
+        {"ok": False, "message": "No order"},
+        {"ok": False, "error": "card_declined"},
+        {"entries": 3, "error": "TimeoutError"},
+        {"entries": 3, "error": 'role "analyst_ro" does not exist'},
+        {"ok": False, "error": "column foo does not exist"},
+        {"ok": False, "error": "function fetchUser does not exist"},
+        {"ok": False, "error": "Table 'db.orders' doesn't exist"},
+        {"ok": False, "error": "no such table: orders"},
+        {"ok": False, "error": 'duplicate key value violates unique constraint "orders_pkey" (SQLSTATE 23505)'},
+        {"ok": False, "error": "terminating connection due to administrator command (57P01)"},
+        {"ok": False, "error": "connection refused"},
+        {"ok": "f", "error": 'relation "x" does not exist'},
+    )
+    for payload in non_db_error_payloads:
+        assert is_agent_db_error_result(payload) is False, f"expected False for {payload!r}"
+        calls = _calls_from_rows(
+            monkeypatch,
+            [{"name": "run_sql", "arguments": {"sql": "SELECT 1"}, "result": payload, "ok": True,
+              "error": "", "at": 1.0, "outcome": "answered", "sqlstate": ""}],
+        )
+        assert len(calls) == 1
+        assert calls[0].db_error is False
+        assert _reached_world(calls[0]) is True
+        assert len(answered(calls, "run_sql")) == 1
+        assert len(succeeded(calls, "run_sql")) == 1

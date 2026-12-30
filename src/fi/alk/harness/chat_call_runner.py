@@ -22,6 +22,7 @@ from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, HTTPCallFailure
 
 from .actor_dispatch import PreRunWriteFailed
 from .actors import as_played
+from .diagnostic_adapters.postgres import is_agent_db_error_result
 from .egress_failure import (
     EGRESS_BLOCKED,
     analyze_blocked_egress,
@@ -1046,6 +1047,11 @@ def _record_completed_tool_call(
             at=time.time(),
             runtime_ids={"call_id": call_id} if call_id else {},
             source=evidence.AGENT,
+            db_error=is_agent_db_error_result(
+                result,
+                is_error=not ok,
+                error_text=error,
+            ),
         )
     )
 
