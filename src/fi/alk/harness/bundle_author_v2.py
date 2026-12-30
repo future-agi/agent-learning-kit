@@ -129,6 +129,8 @@ from .generated_runtime import (
     _uv_environment_filter,
     filter_declared_python_extras,
     framework_instrumentation_command,
+    is_hosted_sandbox_execution,
+    repo_admits_shipped_python,
     uv_run_project,
     _python_language_version,
     select_python_extras,
@@ -196,9 +198,11 @@ from .diagnostics import DiagnosticLocation, HarnessDiagnostic, RepairOwner
 from .failure_reasons import (
     FailureReason,
     ReasonCode,
+    find_pyproject_line,
     normalize_unsupported_language,
     portable_candidates,
     refusal_of,
+    specifier_admits_minor,
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
 from .source_schema import live
@@ -2353,6 +2357,7 @@ def _plan_python(
         env_update = dict(process.environment)
         env_update.setdefault("UV_OFFLINE", "1")
         env_update.setdefault("UV_NO_SYNC", "1")
+        env_update["UV_PYTHON_DOWNLOADS"] = "never"
     run_component = member
     if run_folder is not None:
         run_component = run_folder.resolve().relative_to(root)
@@ -4968,13 +4973,48 @@ def _docker_python(root: Path, *, source_root: Path | None = None) -> str:
         specifier = SpecifierSet(requires)
     except InvalidSpecifier:
         specifier = SpecifierSet("")
-    _, supported = _uv_environment_filter(doc)
+    environments, supported = _uv_environment_filter(doc)
 
     def admitted(version: str) -> bool:
         return _minor_in_specifier(version, specifier) and supported(version)
 
     if not (candidate in _NATIVE_PYTHONS and admitted(candidate)):
-        candidate = next((v for v in _NATIVE_PYTHONS if admitted(v)), candidate)
+        admitted_native = next((v for v in _NATIVE_PYTHONS if admitted(v)), None)
+        if admitted_native is None and is_hosted_sandbox_execution():
+            if not any(
+                specifier_admits_minor(v, specifier) and supported(v)
+                for v in _NATIVE_PYTHONS
+            ):
+                reason: FailureReason | None = None
+                if (
+                    repo_admits_shipped_python(
+                        source_root if source_root is not None else root, root
+                    )
+                    is False
+                ):
+                    evidence: tuple[DiagnosticLocation, ...] = ()
+                    pyproject_path = root / "pyproject.toml"
+                    if pyproject_path.is_file() and (requires or environments):
+                        token = "requires-python" if requires else "environments"
+                        line = find_pyproject_line(pyproject_path, token) or 1
+                        evidence = (
+                            DiagnosticLocation(
+                                source_path="pyproject.toml", line=line
+                            ),
+                        )
+                    reason = FailureReason(
+                        code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                        owner=RepairOwner.SOURCE,
+                        evidence=evidence,
+                        evaluated_python_refusal=True,
+                    )
+                raise GeneratedRuntimeError(
+                    f"generated_runtime_python_version_unsupported: {requires or candidate}"
+                    f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments})",
+                    reason=reason,
+                )
+        if admitted_native is not None:
+            candidate = admitted_native
     return f"python{candidate}"
 
 
@@ -9277,30 +9317,32 @@ def resolve_environment_plan(
         else set()
     )
     database = _reading_database_variable(data_store, kept_database_names)
-    if not compose and runtime_model.dockerfile:
-        raise BundleAuthorError(
-            "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
-        )
-    if runtime_model.language.lower() not in {
-        "",
-        "python",
-        "py",
-        "bun",
-        *_NODE_LANGUAGES,
-    }:
-        lang = normalize_unsupported_language(runtime_model.language)
-        raise BundleAuthorError(
-            "runtime_language_unsupported: process lane supports Python, pinned Bun or pinned Node source",
-            reason=FailureReason(
-                code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
-                owner=RepairOwner.UNSUPPORTED,
-                candidates=(lang,) if lang else (),
-            ),
-        )
     provider_connect_only = (
         job.source.kind is SourceKind.PROVIDER
         and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
     )
+    is_remote_cua = remote_cua_surface(job) is not None
+    if not (provider_connect_only or is_remote_cua):
+        if not compose and runtime_model.dockerfile:
+            raise BundleAuthorError(
+                "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
+            )
+        if runtime_model.language.lower() not in {
+            "",
+            "python",
+            "py",
+            "bun",
+            *_NODE_LANGUAGES,
+        }:
+            lang = normalize_unsupported_language(runtime_model.language)
+            raise BundleAuthorError(
+                "runtime_language_unsupported: process lane supports Python, pinned Bun or pinned Node source",
+                reason=FailureReason(
+                    code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
+                    owner=RepairOwner.UNSUPPORTED,
+                    candidates=(lang,) if lang else (),
+                ),
+            )
     if compose is None and runtime_dependencies and not provider_connect_only:
         for dependency in runtime_dependencies:
             reached = dependency.get("reached") or {}
@@ -9389,10 +9431,7 @@ def resolve_environment_plan(
     # customer process to discover or launch; the local runtime only owns the isolated world.
     # Keep repository-backed connect-only jobs on the normal path so uploaded tool/backend
     # implementations are still compiled and exercised.
-    if (
-        job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
-        and job.source.kind is SourceKind.PROVIDER
-    ):
+    if provider_connect_only:
         return EnvironmentPlanV2(
             packaging="provider_connect_only",
             control_service=None,
@@ -9401,7 +9440,7 @@ def resolve_environment_plan(
             readiness=tuple(readiness),
         )
 
-    if remote_cua_surface(job) is not None:
+    if is_remote_cua:
         # The harness drives the surface itself; there is no customer process to discover or launch.
         return EnvironmentPlanV2(
             packaging=REMOTE_CUA_PACKAGING,

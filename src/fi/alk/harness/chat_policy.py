@@ -110,6 +110,7 @@ def apply_chat_policy(
             # No workers either: each brings its own tools, so the stage could still act.
             workers={},
             read_root=spec.read_root,
+            read_hint_roots=spec.read_hint_roots,
         )
     builtins = tuple(
         name
@@ -132,4 +133,5 @@ def apply_chat_policy(
         conversation=spec.conversation,
         workers=dict(spec.workers),
         read_root=spec.read_root,
+        read_hint_roots=spec.read_hint_roots,
     )

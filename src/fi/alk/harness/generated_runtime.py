@@ -903,6 +903,7 @@ def _python_language_version(
         if (
             re.fullmatch(r"3\.\d+", declared)
             and supported(declared)
+            and (not interpreter_selector or specifier_admits_minor(declared, project))
             and (not hosted_native or declared in _NATIVE_PYTHONS)
         ):
             if interpreter_selector:
