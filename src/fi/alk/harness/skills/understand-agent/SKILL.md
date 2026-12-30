@@ -231,10 +231,15 @@ Find, in roughly this order:
    inherit chat headers). Never invent an origin, add it to a server with no such guard, or weaken
    the guard. Token-based CSRF (cookie plus `X-CSRF-Token`) is not supported; record it in `notes`.
 
-   Inspect the selected chat route's response producers for structured application failures,
-   including errors returned with HTTP 200. Declare `runtime.interface.failure_rule` using the
-   source-defined status field, failure or success values, and error message path. A readable
-   assistant message does not prove successful execution. Do not infer failure from prose alone.
+   Inspect the selected chat route's HTTP 2xx response producers for structured application
+   failures returned inside HTTP 2xx payloads. Declare `runtime.interface.failure_rule` ONLY
+   when the route encodes failures in HTTP 2xx responses AND `status_path` is guaranteed to exist
+   on every healthy HTTP 2xx response (using the source-defined status field, failure or success
+   values, and optional error message path). Do not declare `failure_rule` for HTTP 4xx/5xx error
+   envelopes (such as FastAPI `HTTPException` `detail` bodies — non-2xx statuses already fail
+   automatically) or for optional error keys omitted from healthy 200 responses; leave
+   `failure_rule` null when healthy 2xx payloads carry no status field. A readable assistant
+   message does not prove successful execution. Do not infer failure from prose alone.
 
    Inspect whether the selected chat route returns pending tool requests for its caller to execute,
    or executes tools internally before replying. For internal execution, inspect the source response

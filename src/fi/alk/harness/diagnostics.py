@@ -21,6 +21,7 @@ from .job import FailureDomain, HarnessStage
 from .outbound import redact_outbound_text
 
 HARNESS_DIAGNOSTIC_SCHEMA_VERSION = "futureagi.harness-diagnostic.v1"
+FAILURE_RULE_STATUS_PATH_EVIDENCE_REF = "contract://runtime.interface.failure_rule.status_path"
 
 # Closed patterns indicating local provider selection / missing local credentials (not an upstream outage).
 PROVIDER_UNCONFIGURED = re.compile(

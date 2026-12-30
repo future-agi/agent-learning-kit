@@ -48,6 +48,7 @@ from .contract import (
     write_contract,
 )
 from .diagnostics import (
+    FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
     HarnessDiagnostic,
@@ -3104,6 +3105,18 @@ def _effective_original_interface(
     )
 
 
+def diagnostics_allow_failure_rule_repair(
+    diagnostics: Sequence[HarnessDiagnostic],
+) -> bool:
+    """Whether diagnostics prove ``interface.failure_rule.status_path`` itself failed traversal."""
+    return bool(diagnostics) and any(
+        item.code == "chat_ingress_failed"
+        and item.component == "chat_ingress"
+        and FAILURE_RULE_STATUS_PATH_EVIDENCE_REF in item.evidence_refs
+        for item in diagnostics
+    )
+
+
 def _validate_ingress_repair(
     root,
     contract,
@@ -3112,6 +3125,7 @@ def _validate_ingress_repair(
     *,
     available_secret_aliases: frozenset[str] = frozenset(),
     declared: str | None = None,
+    allow_failure_rule_repair: bool = False,
 ):
     from .contract import _runtime_template_names
 
@@ -3189,11 +3203,21 @@ def _validate_ingress_repair(
             _validate_ingress_callable(root, runtime, evidence_files)
     elif runtime.command != original.command:
         _validate_ingress_command(root, runtime, evidence_files, declared=declared)
+    ingress_fields = (
+        _CHAT_INGRESS_INTERFACE_FIELDS | {"failure_rule"}
+        if (
+            allow_failure_rule_repair
+            and before is not None
+            and before.kind == "http"
+            and before.failure_rule is not None
+        )
+        else _CHAT_INGRESS_INTERFACE_FIELDS
+    )
     if (
         before is None
         or after is None
-        or before.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
-        != after.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+        or before.model_dump(exclude=ingress_fields)
+        != after.model_dump(exclude=ingress_fields)
     ):
         raise ValueError("runtime_repair_ingress_policy_changed")
     if after.kind == "command" and not runtime.command:
@@ -4040,6 +4064,7 @@ def validate_runtime_plan_patch(
     allowed_diagnostic_codes: set[str],
     available_secret_aliases: frozenset[str] = frozenset(),
     allow_ingress_repair: bool = False,
+    allow_failure_rule_repair: bool = False,
     check_secret_list: bool = True,
     observed: ObservedChange | None = None,
 ) -> AgentContract:
@@ -4151,6 +4176,7 @@ def validate_runtime_plan_patch(
             evidence_files,
             available_secret_aliases=available_secret_aliases,
             declared=declared,
+            allow_failure_rule_repair=allow_failure_rule_repair,
         )
         if command_to_callable_seal and (
             contract.runtime is None
@@ -4410,6 +4436,16 @@ def validate_runtime_plan_patch(
             and _is_allowed_ingress_execution(root, original, runtime)
             else {"command", "interface"}
         )
+        ingress_hint_fields = (
+            _CHAT_INGRESS_INTERFACE_FIELDS | {"failure_rule"}
+            if (
+                allow_failure_rule_repair
+                and original_interface is not None
+                and original_interface.kind == "http"
+                and original_interface.failure_rule is not None
+            )
+            else _CHAT_INGRESS_INTERFACE_FIELDS
+        )
         ingress_hint = (
             ": correcting command, execution='auto' (when converting a native command to "
             "kind='callable'), interface kind/protocol/entrypoint, port/path/health_path, "
@@ -4424,8 +4460,8 @@ def validate_runtime_plan_patch(
                 and framework_interface is None
                 and runtime.model_dump(exclude=ingress_exclude)
                 == original.model_dump(exclude=ingress_exclude)
-                and runtime.interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
-                == original_interface.model_dump(exclude=_CHAT_INGRESS_INTERFACE_FIELDS)
+                and runtime.interface.model_dump(exclude=ingress_hint_fields)
+                == original_interface.model_dump(exclude=ingress_hint_fields)
             )
             else ""
         )
@@ -4466,6 +4502,13 @@ def validate_runtime_plan_patch(
                 mutable_interface.update({"response_path", "refusal_path"})
                 if framework_interface is not None:
                     mutable_interface.add("failure_rule")
+            if (
+                allow_failure_rule_repair
+                and allowed_diagnostic_codes == {"chat_ingress_failed"}
+                and original_interface.kind == "http"
+                and original_interface.failure_rule is not None
+            ):
+                mutable_interface.add("failure_rule")
             if allowed_diagnostic_codes in (
                 {"chat_ingress_failed"},
                 {"chat_ingress_timeout"},
@@ -4888,6 +4931,7 @@ def apply_runtime_plan_patch(
     allowed_diagnostic_codes: set[str],
     available_secret_aliases: frozenset[str] = frozenset(),
     allow_ingress_repair: bool = False,
+    allow_failure_rule_repair: bool = False,
 ) -> AgentContract:
     """Atomically apply only a validated runtime metadata replacement."""
 
@@ -4902,6 +4946,7 @@ def apply_runtime_plan_patch(
         allowed_diagnostic_codes=allowed_diagnostic_codes,
         available_secret_aliases=available_secret_aliases,
         allow_ingress_repair=allow_ingress_repair,
+        allow_failure_rule_repair=allow_failure_rule_repair,
         check_secret_list=True if observed is not None else not patch._kit_made,
         observed=observed,
     )
@@ -5512,6 +5557,319 @@ def _repo_has_alternative_chat_ingress(
     return False
 
 
+_CALLABLE_PROMPT_PARAMS = frozenset(
+    {
+        "prompt",
+        "message",
+        "task",
+        "query",
+        "user_message",
+        "instruction",
+        "goal",
+        "input",
+        "text",
+        "user_prompt",
+    }
+)
+_CALLABLE_MESSAGES_PARAMS = frozenset({"messages", "history", "conversation"})
+_CALLABLE_THREAD_PARAMS = frozenset({"thread_id", "session_id", "conversation_id"})
+_CALLABLE_PAYLOAD_PARAMS = frozenset(
+    {"payload", "request", "state", "data", "agent_input"}
+)
+_CALLABLE_KNOWN_PARAMS = (
+    _CALLABLE_PROMPT_PARAMS
+    | _CALLABLE_MESSAGES_PARAMS
+    | _CALLABLE_THREAD_PARAMS
+    | _CALLABLE_PAYLOAD_PARAMS
+)
+_HAYHOOKS_RUN_METHOD_NAMES = frozenset(
+    {
+        "run_chat_completion",
+        "run_chat_completion_async",
+        "run_api",
+        "run_api_async",
+    }
+)
+_HAYHOOKS_CHAT_METHOD_NAMES = frozenset(
+    {"run_chat_completion", "run_chat_completion_async"}
+)
+_HAYHOOKS_CHAT_META_PARAMS = frozenset({"model", "body"})
+_STANDARD_CALLABLE_METHODS = frozenset(
+    {
+        "run",
+        "arun",
+        "ainvoke",
+        "invoke",
+        "chat",
+        "respond",
+        "execute",
+        "process",
+        "handle",
+    }
+)
+_TRIVIAL_WRAPPER_BASES = frozenset({"BasePipelineWrapper", "object", "ABC"})
+
+
+def _ast_base_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return None
+
+
+def _is_staticmethod(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for decorator in fn.decorator_list:
+        if isinstance(decorator, ast.Name) and decorator.id == "staticmethod":
+            return True
+        if isinstance(decorator, ast.Attribute) and decorator.attr == "staticmethod":
+            return True
+    return False
+
+
+def _is_property(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for decorator in fn.decorator_list:
+        if isinstance(decorator, ast.Name) and decorator.id == "property":
+            return True
+        if isinstance(decorator, ast.Attribute) and decorator.attr == "property":
+            return True
+    return False
+
+
+def _ast_callable_statically_fillable(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef, *, is_method: bool
+) -> bool:
+    """Conservative check for whether ``callback_http_adapter`` could satisfy ``fn``."""
+    if is_method and _is_property(fn):
+        return False
+    all_pos = [*fn.args.posonlyargs, *fn.args.args]
+    if is_method and all_pos and not _is_staticmethod(fn):
+        all_pos = all_pos[1:]
+    if (
+        not all_pos
+        and not fn.args.kwonlyargs
+        and fn.args.vararg is None
+        and fn.args.kwarg is None
+    ):
+        return False
+    num_defaults = len(fn.args.defaults)
+    required_pos = [a.arg for a in all_pos[: max(0, len(all_pos) - num_defaults)]]
+    required_kwonly = [
+        a.arg
+        for a, default in zip(fn.args.kwonlyargs, fn.args.kw_defaults)
+        if default is None
+    ]
+    all_param_names = {a.arg for a in all_pos} | {a.arg for a in fn.args.kwonlyargs}
+    has_kwarg = fn.args.kwarg is not None
+
+    if is_method and fn.name in _HAYHOOKS_CHAT_METHOD_NAMES:
+        if "messages" in all_param_names:
+            chat_args = {"model", "messages", "body"}
+            return all(name in chat_args for name in (*required_pos, *required_kwonly))
+        if not set(required_kwonly).issubset(_CALLABLE_KNOWN_PARAMS):
+            return False
+        if (
+            all_param_names
+            & (_CALLABLE_PROMPT_PARAMS | _CALLABLE_MESSAGES_PARAMS | _CALLABLE_PAYLOAD_PARAMS)
+        ) and all(name in _CALLABLE_KNOWN_PARAMS for name in required_pos):
+            return True
+        if (
+            len(required_pos) == 1
+            and not required_kwonly
+            and required_pos[0] not in (_HAYHOOKS_CHAT_META_PARAMS | _CALLABLE_THREAD_PARAMS)
+        ):
+            return True
+        return not required_pos and not required_kwonly and has_kwarg
+
+    if any(name not in _CALLABLE_KNOWN_PARAMS for name in required_kwonly):
+        return False
+    unknown_req_pos = [name for name in required_pos if name not in _CALLABLE_KNOWN_PARAMS]
+    if not unknown_req_pos:
+        return True
+    return len(unknown_req_pos) == 1 and len(required_pos) == 1
+
+
+def has_alternative_ingress_for_unfillable_callable(
+    source_root: Path,
+    contract: AgentContract,
+    *,
+    failed_methods: frozenset[str] = frozenset(),
+) -> bool:
+    """Return False only when static inspection proves no alternative chat ingress exists.
+
+    Fails open (returns True) whenever the contract is not an explicit in-repo Python
+    callable or when any alternative HTTP/CLI/Compose/LangGraph/callable entrypoint or
+    fillable class method exists so genuine repairable errors still reach runtime repair.
+    """
+    from .bundle_author_v2 import verify_callable_entrypoint
+
+    runtime = contract.runtime
+    if (
+        contract.modality != "chat"
+        or runtime is None
+        or runtime.interface is None
+        or runtime.interface.kind != "callable"
+    ):
+        return True
+    entrypoint = (runtime.interface.entrypoint or "").strip()
+    if ":" not in entrypoint:
+        return True
+    root = source_root.resolve()
+    agent_root, callable_folder = _chat_ingress_scope(root, runtime)
+    if not agent_root.is_relative_to(root) or not agent_root.is_dir():
+        return True
+    entrypoint_path, err = verify_callable_entrypoint(
+        callable_folder, entrypoint, root=root
+    )
+    if (
+        err is not None
+        or entrypoint_path is None
+        or not entrypoint_path.is_relative_to(agent_root)
+        or secret_text(entrypoint_path.relative_to(root).as_posix())
+    ):
+        return True
+    if _repo_has_alternative_chat_ingress(
+        root, agent_root, callable_folder, entrypoint_path
+    ):
+        return True
+    try:
+        if not entrypoint_path.is_file() or entrypoint_path.stat().st_size > 1_000_000:
+            return True
+        tree = ast.parse(entrypoint_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError, ValueError):
+        return True
+
+    _, attr_part = entrypoint.split(":", 1)
+    attr_parts = attr_part.split(".")
+    target_name = attr_parts[0]
+    explicit_method = attr_parts[1] if len(attr_parts) > 1 else None
+    target_class: ast.ClassDef | None = None
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and any(
+            alias.name == "*" for alias in stmt.names
+        ):
+            return True
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name == "__getattr__":
+                return True
+            if (
+                not stmt.name.startswith("_")
+                and stmt.name != target_name
+                and _ast_callable_statically_fillable(stmt, is_method=False)
+            ):
+                return True
+        elif isinstance(stmt, ast.ClassDef):
+            if stmt.name == target_name:
+                target_class = stmt
+            elif not stmt.name.startswith("_"):
+                return True
+
+    if target_class is None:
+        return True
+
+    if explicit_method is not None:
+        base_names = [_ast_base_name(base) for base in target_class.bases]
+        if any(name is None or name not in _TRIVIAL_WRAPPER_BASES for name in base_names):
+            return True
+        skipped = {"setup", explicit_method, *failed_methods}
+        for member in target_class.body:
+            if (
+                isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and not member.name.startswith("_")
+                and member.name not in skipped
+                and _ast_callable_statically_fillable(member, is_method=True)
+            ):
+                return True
+    else:
+        # Class-level loading already evaluated every Hayhooks and standard fallback method
+        # across the class MRO and found none fillable; check only custom public methods.
+        already_checked = (
+            {"setup"}
+            | _HAYHOOKS_RUN_METHOD_NAMES
+            | _STANDARD_CALLABLE_METHODS
+            | set(failed_methods)
+        )
+        for member in target_class.body:
+            if (
+                isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and not member.name.startswith("_")
+                and member.name not in already_checked
+                and _ast_callable_statically_fillable(member, is_method=True)
+            ):
+                return True
+
+    # Scan other non-test Python modules in agent_root for alternative agent callables/classes.
+    chat_signal_params = (
+        _CALLABLE_PROMPT_PARAMS | _CALLABLE_MESSAGES_PARAMS | {"agent_input"}
+    )
+    for directory, subdirectories, filenames in os.walk(agent_root):
+        subdirectories[:] = sorted(
+            name
+            for name in subdirectories
+            if name not in _REPL_SKIPPED_DIRS
+            and not name.startswith(".")
+            and not (Path(directory) / name).is_symlink()
+        )
+        for filename in sorted(filenames):
+            if (
+                not filename.endswith(".py")
+                or filename.startswith("test_")
+                or filename.endswith("_test.py")
+                or filename == "conftest.py"
+            ):
+                continue
+            candidate = (Path(directory) / filename).resolve()
+            if (
+                candidate == entrypoint_path
+                or not candidate.is_relative_to(agent_root)
+                or not candidate.is_relative_to(root)
+                or secret_text(candidate.relative_to(root).as_posix())
+            ):
+                continue
+            try:
+                if not candidate.is_file() or candidate.stat().st_size > 1_000_000:
+                    continue
+                other_tree = ast.parse(
+                    candidate.read_text(encoding="utf-8", errors="replace")
+                )
+            except (OSError, SyntaxError, ValueError):
+                continue
+            for stmt in other_tree.body:
+                if isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_"):
+                    other_bases = {_ast_base_name(base) for base in stmt.bases}
+                    if "BasePipelineWrapper" in other_bases:
+                        return True
+                    for member in stmt.body:
+                        if (
+                            isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and (
+                                member.name == "__call__"
+                                or member.name in _STANDARD_CALLABLE_METHODS
+                                or member.name in _HAYHOOKS_RUN_METHOD_NAMES
+                            )
+                            and _ast_callable_statically_fillable(member, is_method=True)
+                        ):
+                            return True
+                elif (
+                    isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and not stmt.name.startswith("_")
+                ):
+                    param_names = {
+                        a.arg
+                        for a in (
+                            *stmt.args.posonlyargs,
+                            *stmt.args.args,
+                            *stmt.args.kwonlyargs,
+                        )
+                    }
+                    if param_names & chat_signal_params and _ast_callable_statically_fillable(
+                        stmt, is_method=False
+                    ):
+                        return True
+    return False
+
+
 def detect_unsupported_chat_ingress(
     source_root: Path,
     contract: AgentContract,
@@ -5614,6 +5972,7 @@ async def request_runtime_plan_patch(
     """Inspect an unfamiliar repository and submit one constrained runtime-plan revision."""
 
     allowed = {item.code for item in diagnostics}
+    allow_failure_rule_repair = diagnostics_allow_failure_rule_repair(diagnostics)
     setup_investigation = allowed in (
         {"chat_ingress_failed"},
         {"chat_ingress_timeout"},
@@ -5724,6 +6083,7 @@ async def request_runtime_plan_patch(
                 allowed_diagnostic_codes=allowed,
                 available_secret_aliases=available_secret_aliases,
                 allow_ingress_repair=allow_ingress_repair,
+                allow_failure_rule_repair=allow_failure_rule_repair,
             )
         except Exception as exc:
             return {
@@ -5832,6 +6192,13 @@ required component input is bound. Configure the requested target provider/model
 repository's supported component or setting; changing templates without binding a model is not a
 repair.
 The identical chat request and reset must pass after rebuilding before readiness is established."""
+    if allow_failure_rule_repair:
+        system_prompt += """ The current interface.failure_rule.status_path could not be resolved
+on the HTTP 2xx response. Inspect the selected route's healthy HTTP 2xx response producer in
+source: if healthy 2xx responses use a different status field, correct interface.failure_rule;
+if errors are returned only via HTTP 4xx/5xx status codes and healthy 2xx responses carry no
+status field, set interface.failure_rule to null (citing the route handler). Keep all other
+policy fields unchanged."""
     if allow_ingress_repair and allowed in (
         {"chat_ingress_failed"},
         {"chat_ingress_timeout"},
@@ -6109,6 +6476,8 @@ __all__ = [
     "UnsupportedChatIngressRefusal",
     "apply_runtime_plan_patch",
     "detect_unsupported_chat_ingress",
+    "diagnostics_allow_failure_rule_repair",
+    "has_alternative_ingress_for_unfillable_callable",
     "request_runtime_plan_patch",
     "validate_runtime_plan_patch",
     "validate_unsupported_chat_ingress_refusal",

@@ -1,0 +1,1017 @@
+"""Regression tests for unfillable callable fail-fast (c2709fdc) and broken failure_rule repair (032df8c8)."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from fi.alk.harness.authoring_runtime_validation import (
+    RuntimeValidationError,
+    validate_and_repair,
+)
+from fi.alk.harness.contract import (
+    AgentContract,
+    Runtime,
+    RuntimeConfigFile,
+    RuntimeHttpFailureRule,
+    RuntimeInterface,
+)
+from fi.alk.harness.diagnostics import HarnessDiagnostic
+from fi.alk.harness.job import HarnessJob, HarnessStage
+from fi.alk.harness.repair_controller import RepairBudgets, RepairController
+from fi.alk.harness.runtime_repair import (
+    RuntimePlanPatch,
+    RuntimeRepairMode,
+    _contract_hash,
+    apply_runtime_plan_patch,
+    validate_runtime_plan_patch,
+)
+from fi.simulate.agent.wrapper import AgentInput
+from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
+
+VARIANT_C_SOURCE = """\
+import os
+from hayhooks import BasePipelineWrapper
+
+
+class PipelineWrapper(BasePipelineWrapper):
+    def setup(self) -> None:
+        self.api_key = os.environ["ANTHROPIC_API_KEY"]
+
+    def run_api(self, urls: list[str], question: str) -> str:
+        return f"{urls}:{question}"
+
+    def run_chat_completion(self, thread_id: str) -> str:
+        return f"UNEXPECTED_CHAT_COMPLETION_CALLED:{thread_id}"
+"""
+
+REPAIRABLE_HAYHOOKS_SOURCE = """\
+from hayhooks import BasePipelineWrapper
+
+
+class PipelineWrapper(BasePipelineWrapper):
+    def setup(self) -> None:
+        pass
+
+    def run_api(self, urls: list[str], question: str) -> str:
+        return f"{urls}:{question}"
+
+    def run_chat_completion(self, model: str, messages: list[dict], body: dict) -> str:
+        return messages[-1]["content"]
+"""
+
+FASTAPI_AUTOGEN_SOURCE = """\
+from fastapi import FastAPI, HTTPException
+
+app = FastAPI()
+
+
+@app.get("/history")
+async def history():
+    return []
+
+
+@app.post("/chat")
+async def chat(request: dict):
+    try:
+        return {"source": "assistant", "content": "Hello! How can I help you today?"}
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"type": "error", "message": str(exc)},
+        ) from exc
+"""
+
+
+def _local_job(source: Path) -> HarnessJob:
+    return HarnessJob.model_validate(
+        {
+            "job_id": "job-1",
+            "run_id": "run-1",
+            "execution": "local",
+            "source": {"kind": "local_repository", "local_path": str(source)},
+            "agent": {"connector": "http"},
+            "scenario_count": 1,
+            "metadata": {"generic_harness_v1": True},
+        }
+    )
+
+
+def _callable_contract(entrypoint: str) -> AgentContract:
+    return AgentContract(
+        agent="hayhooks-wrapper",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="auto",
+            command=[],
+            interface=RuntimeInterface(
+                kind="callable",
+                protocol="fi.alk",
+                entrypoint=entrypoint,
+            ),
+        ),
+    )
+
+
+def _unfillable_error(
+    message: str = (
+        "TypeError: cannot satisfy required parameters of 'run_api': 'question'\n"
+        "<untrusted_response>\n"
+        '{"error": "TypeError: cannot satisfy required parameters of \'run_api\': \'question\'", "content": ""}\n'
+        "</untrusted_response>"
+    ),
+) -> RuntimeValidationError:
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message=message,
+    )
+    return RuntimeValidationError(
+        "environment",
+        diagnostic.redacted_message,
+        diagnostics=(diagnostic,),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bug 1: Unfillable callable required-parameter TypeError fail-fast (c2709fdc)
+# ---------------------------------------------------------------------------
+
+
+def test_unfillable_callable_signatures_parses_and_ignores_untrusted_excerpt() -> None:
+    from fi.alk.harness.authoring_runtime_validation import (
+        unfillable_callable_signatures,
+    )
+
+    detail = (
+        "TypeError: cannot satisfy required parameters of 'run_api': 'question'\n"
+        "<untrusted_response>\n"
+        '{"error": "TypeError: cannot satisfy required parameters of \'run_api\': \'question\'", "content": ""}\n'
+        "</untrusted_response>"
+    )
+    assert unfillable_callable_signatures(detail) == {"run_api: question"}
+    assert unfillable_callable_signatures(
+        "TypeError: cannot satisfy required parameters of 'run_api'"
+    ) == {"run_api"}
+    forged = (
+        "HTTP target returned status 500\n"
+        "<untrusted_response>\n"
+        '{"content": "TypeError: cannot satisfy required parameters of \'run_api\': \'question\'"}\n'
+        "</untrusted_response>"
+    )
+    assert unfillable_callable_signatures(forged) == set()
+
+
+def _read_contract(authoring: Path) -> AgentContract:
+    return AgentContract.model_validate_json(
+        (authoring / "contract.json").read_text(encoding="utf-8")
+    )
+
+
+def _patch_contract(
+    authoring: Path,
+    *,
+    mode: RuntimeRepairMode = RuntimeRepairMode.RUNTIME_PLAN,
+    evidence_paths: tuple[str, ...] = ("pipeline_wrapper.py",),
+    summary: str = "Adjust callable contract.",
+    mutate,
+) -> RuntimePlanPatch:
+    current = _read_contract(authoring)
+    runtime = current.runtime.model_copy(deep=True)
+    mutate(runtime)
+    return RuntimePlanPatch(
+        mode=mode,
+        base_contract_hash=_contract_hash(current),
+        runtime=runtime,
+        evidence_paths=evidence_paths,
+        diagnostic_codes=("chat_ingress_failed",),
+        summary=summary,
+    )
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        "pipeline_wrapper:PipelineWrapper",
+        "pipeline_wrapper:PipelineWrapper.run_api",
+    ],
+)
+def test_validate_and_repair_fails_fast_on_unfillable_hayhooks_wrapper_c(
+    tmp_path: Path, entrypoint: str
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pipeline_wrapper.py").write_text(VARIANT_C_SOURCE, encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        _callable_contract(entrypoint).model_dump_json(), encoding="utf-8"
+    )
+
+    attempts = 0
+    repairs = 0
+
+    async def _validate(*_args):
+        nonlocal attempts
+        attempts += 1
+        raise _unfillable_error()
+
+    async def _repair(*_args):
+        nonlocal repairs
+        repairs += 1
+        next_ep = (
+            "pipeline_wrapper:PipelineWrapper.run_api"
+            if repairs % 2 == 1
+            else "pipeline_wrapper:PipelineWrapper"
+        )
+        return _patch_contract(
+            authoring,
+            mutate=lambda rt: (
+                setattr(rt.interface, "entrypoint", next_ep),
+                rt.config_files.__setitem__(
+                    ".env", RuntimeConfigFile(values={"ATTEMPT": str(repairs)})
+                ),
+            ),
+        )
+
+    with pytest.raises(
+        RuntimeValidationError,
+        match="cannot satisfy required parameters of 'run_api': 'question'",
+    ):
+        asyncio.run(
+            validate_and_repair(
+                _local_job(source),
+                source,
+                authoring,
+                validate=_validate,
+                repair=_repair,
+                controller=RepairController(
+                    RepairBudgets(
+                        runtime_patches=4, environment_patches=4, held_case_rounds=0
+                    )
+                ),
+            )
+        )
+
+    assert attempts == 1
+    assert repairs == 0
+
+
+def test_validate_and_repair_allows_repair_when_hayhooks_class_has_fillable_chat_method(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pipeline_wrapper.py").write_text(
+        REPAIRABLE_HAYHOOKS_SOURCE, encoding="utf-8"
+    )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        _callable_contract("pipeline_wrapper:PipelineWrapper.run_api").model_dump_json(),
+        encoding="utf-8",
+    )
+
+    attempts = 0
+    repairs = 0
+
+    async def _validate(*_args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _unfillable_error()
+        return 1
+
+    async def _repair(*_args):
+        nonlocal repairs
+        repairs += 1
+        return _patch_contract(
+            authoring,
+            mutate=lambda rt: setattr(
+                rt.interface, "entrypoint", "pipeline_wrapper:PipelineWrapper"
+            ),
+        )
+
+    asyncio.run(
+        validate_and_repair(
+            _local_job(source),
+            source,
+            authoring,
+            validate=_validate,
+            repair=_repair,
+            controller=RepairController(
+                RepairBudgets(
+                    runtime_patches=4, environment_patches=4, held_case_rounds=0
+                )
+            ),
+        )
+    )
+    assert attempts == 2
+    assert repairs == 1
+
+
+def test_validate_and_repair_allows_alternative_ingress_but_stops_on_repeated_unfillable(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pipeline_wrapper.py").write_text(VARIANT_C_SOURCE, encoding="utf-8")
+    (source / "server.py").write_text(FASTAPI_AUTOGEN_SOURCE, encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        _callable_contract("pipeline_wrapper:PipelineWrapper").model_dump_json(),
+        encoding="utf-8",
+    )
+
+    # Subcase A: repair switches to alternative ingress and succeeds on attempt 2.
+    attempts = 0
+    repairs = 0
+
+    async def _validate_recovers(*_args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _unfillable_error()
+        return 1
+
+    async def _repair_recovers(*_args):
+        nonlocal repairs
+        repairs += 1
+        return _patch_contract(
+            authoring,
+            mutate=lambda rt: rt.config_files.__setitem__(
+                ".env", RuntimeConfigFile(values={"ATTEMPT": str(repairs)})
+            ),
+        )
+
+    asyncio.run(
+        validate_and_repair(
+            _local_job(source),
+            source,
+            authoring,
+            validate=_validate_recovers,
+            repair=_repair_recovers,
+            controller=RepairController(
+                RepairBudgets(
+                    runtime_patches=4, environment_patches=4, held_case_rounds=0
+                )
+            ),
+        )
+    )
+    assert attempts == 2
+    assert repairs == 1
+
+    # Subcase B: repair mutates contract without resolving the TypeError -> stops before round 2.
+    (authoring / "contract.json").write_text(
+        _callable_contract("pipeline_wrapper:PipelineWrapper").model_dump_json(),
+        encoding="utf-8",
+    )
+    repeat_attempts = 0
+    repeat_repairs = 0
+
+    async def _validate_repeats(*_args):
+        nonlocal repeat_attempts
+        repeat_attempts += 1
+        raise _unfillable_error()
+
+    async def _repair_useless(*_args):
+        nonlocal repeat_repairs
+        repeat_repairs += 1
+        return _patch_contract(
+            authoring,
+            mutate=lambda rt: rt.config_files.__setitem__(
+                ".env", RuntimeConfigFile(values={"ATTEMPT": str(repeat_repairs)})
+            ),
+        )
+
+    with pytest.raises(
+        RuntimeValidationError,
+        match="cannot satisfy required parameters of 'run_api': 'question'",
+    ):
+        asyncio.run(
+            validate_and_repair(
+                _local_job(source),
+                source,
+                authoring,
+                validate=_validate_repeats,
+                repair=_repair_useless,
+                controller=RepairController(
+                    RepairBudgets(
+                        runtime_patches=4, environment_patches=4, held_case_rounds=0
+                    )
+                ),
+            )
+        )
+    assert repeat_attempts == 2
+    assert repeat_repairs == 1
+
+
+def test_validate_and_repair_still_repairs_callable_entrypoint_typo(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pipeline_wrapper.py").write_text(
+        REPAIRABLE_HAYHOOKS_SOURCE, encoding="utf-8"
+    )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        _callable_contract("pipeline_wrapper:TypoWrapper").model_dump_json(),
+        encoding="utf-8",
+    )
+
+    attempts = 0
+    repairs = 0
+
+    async def _validate(*_args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            diag = HarnessDiagnostic.create(
+                stage=HarnessStage.CONNECTING_AGENT,
+                component="chat_ingress",
+                code="chat_ingress_failed",
+                message="AttributeError: module 'pipeline_wrapper' has no attribute 'TypoWrapper'",
+            )
+            raise RuntimeValidationError(
+                "environment", diag.redacted_message, diagnostics=(diag,)
+            )
+        return 1
+
+    async def _repair(*_args):
+        nonlocal repairs
+        repairs += 1
+        return _patch_contract(
+            authoring,
+            mutate=lambda rt: setattr(
+                rt.interface, "entrypoint", "pipeline_wrapper:PipelineWrapper"
+            ),
+        )
+
+    asyncio.run(
+        validate_and_repair(
+            _local_job(source),
+            source,
+            authoring,
+            validate=_validate,
+            repair=_repair,
+            controller=RepairController(
+                RepairBudgets(
+                    runtime_patches=4, environment_patches=4, held_case_rounds=0
+                )
+            ),
+        )
+    )
+    assert attempts == 2
+    assert repairs == 1
+
+
+# ---------------------------------------------------------------------------
+# Bug 3: Speculative failure_rule guidance & bounded repair (032df8c8)
+# ---------------------------------------------------------------------------
+
+
+def _autogen_contract(
+    *,
+    failure_rule: RuntimeHttpFailureRule | None = None,
+    completed_tools=None,
+) -> AgentContract:
+    return AgentContract(
+        agent="autogen-fastapi",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "app_agent.py"],
+            interface=RuntimeInterface(
+                kind="http",
+                port=8002,
+                path="/chat",
+                health_path="/history",
+                protocol="json_template",
+                request_template={
+                    "source": "user",
+                    "content": "{{new_message_content}}",
+                },
+                response_path="content",
+                failure_rule=failure_rule,
+                completed_tools=completed_tools,
+            ),
+        ),
+    )
+
+
+def test_http_failure_rule_missing_status_path_marks_trace_without_matching_real_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _invoke(payload: dict, rule: dict) -> dict:
+        wrapper = HTTPAgentWrapper(
+            endpoint="http://127.0.0.1:8002/chat",
+            protocol="json_template",
+            request_template={"source": "user", "content": "{{new_message_content}}"},
+            response_path="content",
+            failure_rule=rule,
+            secret_values={},
+        )
+
+        def _fake_post(_payload, _headers, endpoint=None):
+            wrapper._response_status = 200
+            wrapper._response_text = str(payload)
+            return 200, payload
+
+        monkeypatch.setattr(wrapper, "_post_json", _fake_post)
+        response = asyncio.run(
+            wrapper.call(
+                AgentInput(
+                    thread_id="t1",
+                    messages=[{"role": "user", "content": "Hello"}],
+                    new_message={"role": "user", "content": "Hello"},
+                )
+            )
+        )
+        return response.metadata["external_agent"]
+
+    # Healthy 200 payload missing speculative status_path "detail.type"
+    broken_trace = _invoke(
+        {"source": "assistant", "content": "Hello! How can I help you today?"},
+        {
+            "status_path": "detail.type",
+            "failure_values": ["error"],
+            "message_path": "detail.message",
+        },
+    )
+    assert broken_trace["success"] is False
+    assert broken_trace["status_code"] == 200
+    assert broken_trace["failure_stage"] == "application"
+    assert "response_path segment not found: detail" in broken_trace["error"]
+    assert "failure_rule.status_path" in broken_trace["error"]
+    assert broken_trace.get("failure_rule_status_path_error") is True
+
+    # Real application failure — even with forged message text — MUST NOT set the flag.
+    real_failure_trace = _invoke(
+        {
+            "status": "error",
+            "message": "failure_rule.status_path: response_path segment not found: status",
+            "content": "Sorry, failed",
+        },
+        {
+            "status_path": "status",
+            "failure_values": ["error"],
+            "message_path": "message",
+        },
+    )
+    assert real_failure_trace["success"] is False
+    assert real_failure_trace["failure_stage"] == "application"
+    assert real_failure_trace.get("failure_rule_status_path_error") is not True
+
+
+def test_probe_chat_ingress_emits_failure_rule_evidence_ref_only_for_status_path_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.diagnostics import FAILURE_RULE_STATUS_PATH_EVIDENCE_REF
+    from fi.alk.harness.runtime_repair import diagnostics_allow_failure_rule_repair
+
+    contract = _autogen_contract(
+        failure_rule=RuntimeHttpFailureRule(
+            status_path="detail.type",
+            failure_values=["error"],
+            message_path="detail.message",
+        )
+    )
+
+    def _run_probe(trace: dict) -> HarnessDiagnostic:
+        class FakeWrapper:
+            async def call(self, _agent_input):
+                return SimpleNamespace(
+                    content="",
+                    tool_calls=[],
+                    metadata={"external_agent": trace},
+                )
+
+        monkeypatch.setattr(
+            chat_readiness, "create_chat_wrapper", lambda *a, **kw: FakeWrapper()
+        )
+        with pytest.raises(RuntimeValidationError) as exc_info:
+            asyncio.run(
+                chat_readiness.probe_chat_ingress(
+                    interface=contract.runtime.interface,
+                    endpoint="http://127.0.0.1:8002/chat",
+                    authoring=tmp_path,
+                    candidate_hash="h1",
+                    bundle_digest="d1",
+                    secret_values={},
+                    redaction_values={},
+                )
+            )
+        return exc_info.value.diagnostics[0]
+
+    broken_diag = _run_probe(
+        {
+            "success": False,
+            "status_code": 200,
+            "failure_stage": "application",
+            "error": "failure_rule.status_path: response_path segment not found: detail",
+            "failure_rule_status_path_error": True,
+            "response_excerpt": '{"source": "assistant", "content": "Hello!"}',
+        }
+    )
+    assert broken_diag.code == "chat_ingress_failed"
+    assert FAILURE_RULE_STATUS_PATH_EVIDENCE_REF in broken_diag.evidence_refs
+    assert diagnostics_allow_failure_rule_repair((broken_diag,)) is True
+
+    real_diag = _run_probe(
+        {
+            "success": False,
+            "status_code": 200,
+            "failure_stage": "application",
+            "error": "failure_rule.status_path: response_path segment not found: detail",
+            "response_excerpt": '{"status": "error", "message": "Upstream failed"}',
+        }
+    )
+    assert real_diag.code == "chat_ingress_failed"
+    assert FAILURE_RULE_STATUS_PATH_EVIDENCE_REF not in real_diag.evidence_refs
+    assert diagnostics_allow_failure_rule_repair((real_diag,)) is False
+
+
+@pytest.mark.parametrize(
+    ("mode", "allow_ingress"),
+    [
+        (RuntimeRepairMode.CHAT_INGRESS, True),
+        (RuntimeRepairMode.RUNTIME_PLAN, False),
+    ],
+)
+def test_runtime_repair_allows_clearing_or_fixing_broken_failure_rule_in_both_modes(
+    tmp_path: Path, mode: RuntimeRepairMode, allow_ingress: bool
+) -> None:
+    (tmp_path / "app_agent.py").write_text(FASTAPI_AUTOGEN_SOURCE, encoding="utf-8")
+    contract = _autogen_contract(
+        failure_rule=RuntimeHttpFailureRule(
+            status_path="detail.type",
+            failure_values=["error"],
+            message_path="detail.message",
+        )
+    )
+
+    # 1. Clearing bogus failure_rule succeeds ONLY when allow_failure_rule_repair=True.
+    cleared_runtime = contract.runtime.model_copy(deep=True)
+    cleared_runtime.interface.failure_rule = None
+    clear_patch = RuntimePlanPatch(
+        mode=mode,
+        base_contract_hash=_contract_hash(contract),
+        runtime=cleared_runtime,
+        evidence_paths=("app_agent.py",),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Remove failure_rule targeting HTTP 500 detail.type absent on healthy 200 responses.",
+    )
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        clear_patch,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=allow_ingress,
+        allow_failure_rule_repair=True,
+    )
+    assert repaired.runtime.interface.failure_rule is None
+
+    # 2. Fixing status_path to a valid field also succeeds when allow_failure_rule_repair=True.
+    fixed_runtime = contract.runtime.model_copy(deep=True)
+    fixed_runtime.interface.failure_rule = RuntimeHttpFailureRule(
+        status_path="source",
+        failure_values=["error"],
+    )
+    fix_patch = clear_patch.model_copy(update={"runtime": fixed_runtime})
+    fixed = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        fix_patch,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=allow_ingress,
+        allow_failure_rule_repair=True,
+    )
+    assert fixed.runtime.interface.failure_rule.status_path == "source"
+
+    # 3. Real application failure (allow_failure_rule_repair=False) STILL refuses removing failure_rule!
+    expected_err = (
+        "runtime_repair_ingress_policy_changed"
+        if mode is RuntimeRepairMode.CHAT_INGRESS
+        else "runtime_repair_readiness_interface_changed"
+    )
+    with pytest.raises(ValueError, match=expected_err):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            clear_patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=allow_ingress,
+            allow_failure_rule_repair=False,
+        )
+
+    # 4. Unrelated policy fields (include_tools, headers_template) remain locked even when
+    # allow_failure_rule_repair=True!
+    policy_runtime = cleared_runtime.model_copy(deep=True)
+    policy_runtime.interface.include_tools = False
+    policy_patch = clear_patch.model_copy(update={"runtime": policy_runtime})
+    with pytest.raises(ValueError, match=expected_err):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            policy_patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=allow_ingress,
+            allow_failure_rule_repair=True,
+        )
+
+    # 5. Source evidence is still mandatory.
+    no_evidence_patch = clear_patch.model_copy(update={"evidence_paths": ()})
+    with pytest.raises(ValueError, match="evidence_required"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            no_evidence_patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=allow_ingress,
+            allow_failure_rule_repair=True,
+        )
+
+
+def test_request_runtime_plan_patch_unlocks_broken_failure_rule_repair_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import FAILURE_RULE_STATUS_PATH_EVIDENCE_REF
+
+    (tmp_path / "app_agent.py").write_text(FASTAPI_AUTOGEN_SOURCE, encoding="utf-8")
+    contract = _autogen_contract(
+        failure_rule=RuntimeHttpFailureRule(
+            status_path="detail.type",
+            failure_values=["error"],
+            message_path="detail.message",
+        )
+    )
+    cleared_runtime = contract.runtime.model_copy(deep=True)
+    cleared_runtime.interface.failure_rule = None
+    submission = {
+        "mode": "chat_ingress",
+        "runtime": cleared_runtime.model_dump(mode="json"),
+        "evidence_paths": ["app_agent.py"],
+        "summary": "Clear bogus failure_rule referencing HTTP 500 detail.type.",
+    }
+
+    responses: list[dict] = []
+    prompts: list[str] = []
+
+    class FakeStage:
+        def __init__(self, spec, **kwargs):
+            self.spec = spec
+            prompts.append(spec.system_prompt)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def say(self, _briefing, **kwargs):
+            submit = next(
+                t
+                for t in self.spec.servers["runtime_repair"].tools
+                if t.name == "submit_runtime_plan_patch"
+            )
+            responses.append(await submit.handler(submission))
+
+    monkeypatch.setattr(runtime_repair, "Stage", FakeStage)
+
+    # Broken failure_rule.status_path diagnostic -> accepted and prompt mentions failure_rule fix.
+    broken_diag = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="failure_rule.status_path: response_path segment not found: detail",
+        evidence_refs=(FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,),
+    )
+    patch = asyncio.run(
+        runtime_repair.request_runtime_plan_patch(
+            tmp_path,
+            contract,
+            (broken_diag,),
+            allow_ingress_repair=True,
+        )
+    )
+    assert patch is not None
+    assert patch.runtime.interface.failure_rule is None
+    assert "failure_rule.status_path" in prompts[-1]
+    assert responses[-1].get("is_error") is not True
+
+    contract_path = tmp_path / "contract.json"
+    contract_path.write_text(contract.model_dump_json(), encoding="utf-8")
+    applied = apply_runtime_plan_patch(
+        tmp_path,
+        contract_path,
+        patch,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+        allow_failure_rule_repair=True,
+    )
+    assert applied.runtime.interface.failure_rule is None
+
+    # Real application failure diagnostic (no evidence ref) -> rejected with ingress_policy_changed!
+    real_diag = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="Upstream model error",
+    )
+    rejected = asyncio.run(
+        runtime_repair.request_runtime_plan_patch(
+            tmp_path,
+            contract,
+            (real_diag,),
+            allow_ingress_repair=True,
+        )
+    )
+    assert rejected is None
+    assert responses[-1].get("is_error") is True
+    assert "runtime_repair_ingress_policy_changed" in responses[-1]["content"][0]["text"]
+
+
+def test_validate_and_repair_applies_broken_failure_rule_patch_and_rejects_real_failure_removal(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.diagnostics import FAILURE_RULE_STATUS_PATH_EVIDENCE_REF
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app_agent.py").write_text(FASTAPI_AUTOGEN_SOURCE, encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    contract = _autogen_contract(
+        failure_rule=RuntimeHttpFailureRule(
+            status_path="detail.type",
+            failure_values=["error"],
+            message_path="detail.message",
+        )
+    )
+    (authoring / "contract.json").write_text(
+        contract.model_dump_json(), encoding="utf-8"
+    )
+
+    attempts = 0
+
+    async def _validate_broken(*_args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            diag = HarnessDiagnostic.create(
+                stage=HarnessStage.CONNECTING_AGENT,
+                component="chat_ingress",
+                code="chat_ingress_failed",
+                message="failure_rule.status_path: response_path segment not found: detail",
+                evidence_refs=(FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,),
+            )
+            raise RuntimeValidationError(
+                "environment", diag.redacted_message, diagnostics=(diag,)
+            )
+        return 1
+
+    async def _repair_clear(*_args):
+        return _patch_contract(
+            authoring,
+            mode=RuntimeRepairMode.CHAT_INGRESS,
+            evidence_paths=("app_agent.py",),
+            summary="Clear bogus failure_rule.",
+            mutate=lambda rt: setattr(rt.interface, "failure_rule", None),
+        )
+
+    asyncio.run(
+        validate_and_repair(
+            _local_job(source),
+            source,
+            authoring,
+            validate=_validate_broken,
+            repair=_repair_clear,
+            readiness_only=True,
+            controller=RepairController(
+                RepairBudgets(
+                    runtime_patches=2, environment_patches=2, held_case_rounds=0
+                )
+            ),
+        )
+    )
+    assert attempts == 2
+    assert _read_contract(authoring).runtime.interface.failure_rule is None
+
+
+def test_unfillable_wrapper_with_zero_arg_helpers_and_properties_still_fails_fast(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pipeline_wrapper.py").write_text(
+        """\
+from hayhooks import BasePipelineWrapper
+
+
+def get_default_model() -> str:
+    return "claude"
+
+
+class PipelineWrapper(BasePipelineWrapper):
+    @property
+    def ready(self) -> bool:
+        return True
+
+    def get_status(self) -> str:
+        return "ok"
+
+    def run_api(self, urls: list[str], question: str) -> str:
+        return f"{urls}:{question}"
+
+    def run_chat_completion(self, thread_id: str) -> str:
+        return thread_id
+""",
+        encoding="utf-8",
+    )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        _callable_contract("pipeline_wrapper:PipelineWrapper").model_dump_json(),
+        encoding="utf-8",
+    )
+
+    attempts = 0
+    repairs = 0
+
+    async def _validate(*_args):
+        nonlocal attempts
+        attempts += 1
+        raise _unfillable_error()
+
+    async def _repair(*_args):
+        nonlocal repairs
+        repairs += 1
+        return _patch_contract(
+            authoring,
+            mutate=lambda rt: rt.config_files.__setitem__(
+                ".env", RuntimeConfigFile(values={"A": str(repairs)})
+            ),
+        )
+
+    with pytest.raises(
+        RuntimeValidationError,
+        match="cannot satisfy required parameters of 'run_api': 'question'",
+    ):
+        asyncio.run(
+            validate_and_repair(
+                _local_job(source),
+                source,
+                authoring,
+                validate=_validate,
+                repair=_repair,
+                controller=RepairController(
+                    RepairBudgets(
+                        runtime_patches=4, environment_patches=4, held_case_rounds=0
+                    )
+                ),
+            )
+        )
+    assert attempts == 1
+    assert repairs == 0
+
+
+def test_authoring_skill_and_schema_warn_against_non_2xx_failure_rule_paths(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.tools import contract_tools
+
+    skill_path = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "fi"
+        / "alk"
+        / "harness"
+        / "skills"
+        / "understand-agent"
+        / "SKILL.md"
+    )
+    skill_text = skill_path.read_text(encoding="utf-8")
+    assert "HTTP 2xx" in skill_text
+    assert "4xx/5xx" in skill_text
+
+    submit = next(
+        tool
+        for tool in contract_tools(tmp_path).tools
+        if tool.name == "submit_contract"
+    )
+    desc = submit.input_schema["properties"]["runtime"]["properties"]["interface"][
+        "properties"
+    ]["failure_rule"]["description"]
+    assert "2xx" in desc
+    assert "4xx/5xx" in desc

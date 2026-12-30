@@ -945,6 +945,9 @@ _MISSING_MODULE_RE = re.compile(
     r"No module named ['\"]([\w.\-]+)['\"]"
     r"|Cannot find (?:module|package) ['\"]([@\w./\-]+)['\"]"
 )
+_UNFILLABLE_CALLABLE_RE = re.compile(
+    r"cannot satisfy required parameters of\s+['\"]([^'\"\n]+)['\"](?::\s*([^\n\"}\]]+))?"
+)
 
 
 def missing_module_names(detail: str) -> set[str]:
@@ -954,6 +957,45 @@ def missing_module_names(detail: str) -> set[str]:
         for python_name, node_name in _MISSING_MODULE_RE.findall(detail)
         if not (python_name or node_name).startswith((".", "/"))
     }
+
+
+def unfillable_callable_signatures(detail: str) -> set[str]:
+    """Signatures of callables whose required parameters the callback adapter cannot satisfy."""
+    trusted = detail.split("<untrusted_", 1)[0]
+    found: set[str] = set()
+    for target, params in _UNFILLABLE_CALLABLE_RE.findall(trusted):
+        target_name = target.strip()
+        if not target_name:
+            continue
+        cleaned_params = ", ".join(
+            part.strip().strip("'\"")
+            for part in (params or "").split(",")
+            if part.strip().strip("'\"")
+        )
+        found.add(f"{target_name}: {cleaned_params}" if cleaned_params else target_name)
+    return found
+
+
+def _unfillable_callable_has_alternative_ingress(
+    source: Path, authoring: Path, signatures: set[str]
+) -> bool:
+    contract_path = authoring / "contract.json"
+    if not contract_path.is_file():
+        return True
+    try:
+        saved = AgentContract.model_validate_json(
+            contract_path.read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return True
+    from .runtime_repair import has_alternative_ingress_for_unfillable_callable
+
+    failed_methods = frozenset(
+        sig.split(":", 1)[0].strip() for sig in signatures if sig.split(":", 1)[0].strip()
+    )
+    return has_alternative_ingress_for_unfillable_callable(
+        source, saved, failed_methods=failed_methods
+    )
 
 
 def unexcludable_secret_files(detail: str) -> list[str]:
@@ -5861,6 +5903,7 @@ async def _validate_and_repair(
         last_validation = 0.0
         last_drivable: dict[str, str | None] | None = None
         unresolved_modules: set[str] = set()
+        unresolved_unfillable_callables: set[str] = set()
         last_error: RuntimeValidationError | None = None
         ask_loop_headroom = MAX_QUESTIONS_PER_BUILD if policy.enabled else 0
         attempt = 0
@@ -5956,6 +5999,30 @@ async def _validate_and_repair(
                     )
                     raise
                 unresolved_modules |= missing_module_names(str(exc))
+                current_unfillable = unfillable_callable_signatures(str(exc))
+                for item in diagnostics:
+                    current_unfillable |= unfillable_callable_signatures(
+                        item.redacted_message
+                    )
+                if current_unfillable:
+                    if repeated := current_unfillable & unresolved_unfillable_callables:
+                        print(
+                            "runtime validation: a repair did not resolve the unfillable "
+                            f"callable parameters ({', '.join(sorted(repeated))}); not repairable",
+                            flush=True,
+                        )
+                        raise
+                    if not _unfillable_callable_has_alternative_ingress(
+                        source, authoring, current_unfillable
+                    ):
+                        print(
+                            "runtime validation: callable has unfillable required parameters "
+                            f"({', '.join(sorted(current_unfillable))}) and no alternative "
+                            "chat ingress exists; not repairable",
+                            flush=True,
+                        )
+                        raise
+                    unresolved_unfillable_callables |= current_unfillable
                 _active_soft_cua_certification = _is_cua_certification_soft_error(exc)
                 phase = (
                     RepairPhase.SCENARIOS
@@ -6191,6 +6258,7 @@ async def _validate_and_repair(
                             RuntimePlanPatch,
                             UnsupportedChatIngressRefusal,
                             apply_runtime_plan_patch,
+                            diagnostics_allow_failure_rule_repair,
                             validate_unsupported_chat_ingress_refusal,
                         )
 
@@ -6284,6 +6352,9 @@ async def _validate_and_repair(
                                     },
                                     available_secret_aliases=available_secret_aliases,
                                     allow_ingress_repair=readiness_only,
+                                    allow_failure_rule_repair=diagnostics_allow_failure_rule_repair(
+                                        _active_repair_diagnostics
+                                    ),
                                 )
                             except ContractCredentialRefused as refused:
                                 # A failed repair, as a rejected world patch is: the field is

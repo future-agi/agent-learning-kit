@@ -23,6 +23,7 @@ from fi.simulate.agent.wrappers.http import (
 
 from .chat_transport import create_chat_wrapper, filter_request_variables
 from .diagnostics import (
+    FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
     DiagnosticLocation,
@@ -581,11 +582,21 @@ async def probe_chat_ingress(
                     max_length=4000,
                 )
                 receipt["blocked_egress_note_hosts"] = list(detection.note_hosts)
+            evidence_refs = (
+                (FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,)
+                if (
+                    code == "chat_ingress_failed"
+                    and not trace.get("success")
+                    and trace.get("failure_rule_status_path_error") is True
+                )
+                else ()
+            )
             diagnostic = HarnessDiagnostic.create(
                 stage=HarnessStage.CONNECTING_AGENT,
                 component="chat_ingress",
                 code=code,
                 message=diagnostic_message,
+                evidence_refs=evidence_refs,
             )
             receipt["diagnostic"] = diagnostic.model_dump(mode="json")
             raise RuntimeValidationError(
@@ -817,6 +828,7 @@ async def probe_chat_workflow(
         *,
         retryable_probe_candidate=False,
         reason=None,
+        evidence_refs=(),
     ):
         if confirmed_blocked_hosts:
             egress_failure = egress_blocked_failure(
@@ -883,6 +895,7 @@ async def probe_chat_workflow(
             component="chat_ingress",
             code=code,
             message=detail,
+            evidence_refs=evidence_refs,
         )
         receipt["diagnostic"] = diagnostic.model_dump(mode="json")
         return RuntimeValidationError(
@@ -1060,8 +1073,9 @@ async def probe_chat_workflow(
             observed_calls = tuple(exc.partial.calls)
             receipt["tool_call_count"] = len(graded_calls(exc.partial.calls))
             receipt["turns"] = exc.partial.turns
+        failure_code = _failure_code(artifacts.trace)
         raise failure(
-            _failure_code(artifacts.trace),
+            failure_code,
             str(exc),
             cause=_chat_target_cause(artifacts.trace),
             confirmed_blocked_hosts=(
@@ -1070,6 +1084,14 @@ async def probe_chat_workflow(
                 else ()
             ),
             noted_blocked_hosts=getattr(exc, "blocked_egress_notes", ()),
+            evidence_refs=(
+                (FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,)
+                if (
+                    failure_code == "chat_ingress_failed"
+                    and artifacts.trace.get("failure_rule_status_path_error") is True
+                )
+                else ()
+            ),
         ) from exc
     except asyncio.CancelledError as exc:
         receipt["status"] = "cancelled"
