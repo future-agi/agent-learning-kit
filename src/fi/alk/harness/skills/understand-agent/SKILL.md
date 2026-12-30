@@ -90,7 +90,9 @@ Find, in roughly this order:
    `system_prompt_from` and only its delegated/child agents in `workers`; if all agents are peer
    handoff or crew members with no separate coordinator prompt, put each member in `workers` with
    its own `prompt_from` and avoid repeating those same lines in `system_prompt_from` (or tag each
-   repeated slice with its `worker_id`).
+   repeated slice with its `worker_id`). A node that only routes work between other nodes, with no
+   model, prompt, or tools, is still a worker: include it in `workers` with empty `tools`, no
+   `prompt_from`, and `transitions` naming the downstream nodes it routes to, rather than omitting it.
 
 2. **Argument names and types.** Read the signature. An argument declared as a list is a
    different tool from one declared as a single value, and an environment built on the wrong one
@@ -491,7 +493,10 @@ Find, in roughly this order:
 13. **Its data store, and how the connection is chosen.** Which kind it is, and whether the
     connection comes from an environment variable, a config file, or a constructor argument. Say
     so if it is hardcoded: that is the difference between substituting a store cleanly and having
-    to change the agent's code, which is a decision for the person, not for you.
+    to change the agent's code, which is a decision for the person, not for you. When the code
+    reads an environment variable or a file, also record it exactly in `data_store.configuration`
+    as `{source, ref}`, where `ref` is the variable's name or the file's path and nothing else;
+    `configured_by` stays the sentence for people.
 
 14. **The data.** Where it lives, its shape, and its contents. Record the **shape** completely:
     every field of every kind of record, and any values a field is constrained to.

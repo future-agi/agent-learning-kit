@@ -96,6 +96,7 @@ from ..simulator import (
 )
 from ..tools import brief as _brief
 from ..tools import schema
+from ..world_roles import configuration_variable, local_auth_names
 from .kinds import for_contract
 from .mutate import UNDAMAGED, blind, unnoticed, unnoticed_in_place
 from .probe import ProbeReport, dirty_state, handler_crashes, probe
@@ -673,7 +674,9 @@ def ignored_filesystem_base_data(contract: Any) -> tuple[str, tuple[str, ...]] |
     kind = str(getattr(store, "kind", "") or "").strip().lower()
     if kind != "filesystem":
         return None
-    configured_by = str(getattr(store, "configured_by", "") or "").strip()
+    configured_by = configuration_variable(store, local_auth_names(contract))
+    if configured_by is None:
+        configured_by = str(getattr(store, "configured_by", "") or "").strip()
     if not _ENV_VAR_NAME_RE.fullmatch(configured_by):
         return None
     base_env = getattr(contract, "base_environment", None)

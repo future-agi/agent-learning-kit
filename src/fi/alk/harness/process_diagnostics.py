@@ -15,7 +15,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from fi._diagnostics import (
     filter_diagnostic_redaction_values,
-    is_non_secret_model_config,
+    is_non_secret_target_config,
     sanitize_diagnostic,
 )
 
@@ -206,7 +206,7 @@ def _line_values(line: str, *, only_secrets: bool = False) -> set[str]:
         only_secrets
         and parsed_scalar is not None
         and not _secret_name(name)
-        and is_non_secret_model_config(name, parsed_scalar)
+        and is_non_secret_target_config(name, parsed_scalar)
     ):
         return set()
     if only_secrets and not (

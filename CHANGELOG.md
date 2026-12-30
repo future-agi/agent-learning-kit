@@ -4,14 +4,19 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
-- End a build at once when the declared callable has required parameters the callback adapter cannot fill and the
-  repository has no other chat entry (`fi.alk.harness.authoring_runtime_validation`,
-  `fi.alk.harness.chat_ingress_scan`): the adapter's own planner decides what is fillable, and a fillable entry in any
-  scanned file, or source that cannot be judged, still goes to repair. The adapter names the callable in an
-  `unfillable_callable` field of its error reply (`fi.alk.harness.callback_http_adapter`), and a second failure ends
-  the build only for the same callable. A `failure_rule` whose `status_path` is missing from an HTTP 2xx reply can now
-  be corrected or removed by the repair (`fi.alk.harness.chat_readiness`, `fi.alk.harness.runtime_repair`,
-  `fi.simulate.agent.wrappers.http`).
+- Preserve omitted router entry nodes and clean worker prompt concatenations
+  (`fi.alk.providers.agent`, `fi.alk.harness.prompt_text`, `fi.alk.harness.tools`,
+  `fi.alk.harness.contract`): when a multi-worker contract has multiple source workers with
+  declared edges, no spanning root, and no coordinator prompt or tools, `_worker_units` now
+  synthesizes a `main` router transitioning to the entry workers while keeping existing
+  `behaviour` and `setup_hash` identical for all other topologies. Dynamic prompt evaluation
+  (uniform `[Dynamic: ...]` call placeholders, `join()`, multiline concatenation parsing, and
+  shared budgeted binding resolution) applies only to worker prompts copied from source
+  (`worker.prompt_from`) whose text could not already be read by prior prompt cleaning; only
+  those prompts re-hash on the next read, while plain literals, triple-quoted strings,
+  parenthesised literals, plain text files, YAML values, reader-written
+  `worker.instructions`, and all main prompts keep identical saved text, behaviour text, and
+  `setup_hash`.
 - Callback adapter regression fixes and round follow-ups (`fi.alk.harness.callback_http_adapter`,
   `fi.alk.harness.call_runner`, `fi.alk.harness.subprocess_http_adapter`, `fi.alk.harness.world.tools`,
   `fi.alk.harness.build`, `fi.alk.harness.node_hook_programs`, `fi.alk.harness.process_runtime`,
@@ -56,6 +61,14 @@ All notable release changes for Agent Learning Kit are tracked here.
     pre-check that skips non-Compose YAML parses); align `_source_has_python_escape_hatch` to
     `COMPOSE_WALK_MAX_DIRS`; and read simple `[tool.poetry.dependencies].python` constraints in
     `_pyproject_admits_native_python`.
+- End a build at once when the declared callable has required parameters the callback adapter cannot fill and the
+  repository has no other chat entry (`fi.alk.harness.authoring_runtime_validation`,
+  `fi.alk.harness.chat_ingress_scan`): the adapter's own planner decides what is fillable, and a fillable entry in any
+  scanned file, or source that cannot be judged, still goes to repair. The adapter names the callable in an
+  `unfillable_callable` field of its error reply (`fi.alk.harness.callback_http_adapter`), and a second failure ends
+  the build only for the same callable. A `failure_rule` whose `status_path` is missing from an HTTP 2xx reply can now
+  be corrected or removed by the repair (`fi.alk.harness.chat_readiness`, `fi.alk.harness.runtime_repair`,
+  `fi.simulate.agent.wrappers.http`).
 - Reject unprovisioned Python minors in hosted runs without repair loops
   (`fi.alk.harness.compose_discovery`, `fi.alk.harness.generated_runtime`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`,

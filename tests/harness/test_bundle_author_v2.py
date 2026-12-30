@@ -724,6 +724,160 @@ def test_connect_only_provider_source_needs_no_agent_process(tmp_path: Path) -> 
     )
 
 
+def test_provider_connect_only_chat_ignores_json_runtime_language_and_dockerfile(
+    tmp_path,
+):
+    """Bug #33: connect-only provider jobs run no local source code, so runtime.language='json'
+    (and runtime.dockerfile) from provider_definition.json must not fail process-lane gates."""
+    source = tmp_path / "source"
+    source.mkdir()
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-retell-chat-json",
+            "run_id": "run-retell-chat-json",
+            "execution": "hosted",
+            "source": {"kind": "provider", "visibility": "public"},
+            "agent": {
+                "connector": "retell_chat",
+                "mode": "connect_only",
+                "config": {"agent_id": "agent_retell_chat_1"},
+                "secret_refs": {
+                    "RETELL_API_KEY": {
+                        "manager": "platform-vault",
+                        "key": "retell-key",
+                        "purpose": "target_provider",
+                    }
+                },
+            },
+            "scenario_count": 1,
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+
+    plan = resolve_environment_plan(
+        source,
+        job,
+        contract_modality="chat",
+        contract_runtime={"language": "json", "dockerfile": "Dockerfile"},
+    )
+    assert plan.packaging == "provider_connect_only"
+    assert plan.control_service is None
+    assert [process.name for process in plan.processes] == ["world-db"]
+
+
+def test_remote_cua_ignores_json_runtime_language(tmp_path):
+    """Remote CUA jobs run no local customer source process and skip the source-language gate."""
+    source = tmp_path / "source"
+    source.mkdir()
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-remote-cua-json",
+            "run_id": "run-remote-cua-json",
+            "execution": "hosted",
+            "source": {
+                "kind": "remote",
+                "endpoint": "https://agent.example.com/turn",
+            },
+            "agent": {
+                "connector": "cua_endpoint",
+                "config": {},
+                "secret_refs": {
+                    "CUA_ENDPOINT_TOKEN": {
+                        "manager": "platform-vault",
+                        "key": "cua-token",
+                        "purpose": "target_provider",
+                    }
+                },
+            },
+            "scenario_count": 1,
+            "metadata": {
+                "generic_harness_v1": True,
+                "surface_works_by": "page",
+                "browser_local_world": True,
+            },
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+
+    from fi.alk.harness.bundle_author_v2 import REMOTE_CUA_PACKAGING
+
+    plan = resolve_environment_plan(
+        source,
+        job,
+        contract_modality="chat",
+        contract_runtime={"language": "json"},
+    )
+    assert plan.packaging == REMOTE_CUA_PACKAGING
+    assert plan.control_service is None
+
+
+def test_non_connect_only_provider_and_repo_still_reject_json_runtime_language(
+    tmp_path,
+):
+    """Repo-backed jobs and PROVIDER_IMPORT jobs still enforce the process-lane language gate."""
+    from fi.alk.harness.failure_reasons import ReasonCode
+
+    source = tmp_path / "source"
+    source.mkdir()
+    repo_job = _job(connector="auto")
+    with pytest.raises(BundleAuthorError, match="runtime_language_unsupported") as repo_exc:
+        resolve_environment_plan(
+            source,
+            repo_job,
+            contract_modality="chat",
+            contract_runtime={"language": "json"},
+        )
+    assert repo_exc.value.reason is not None
+    assert repo_exc.value.reason.code is ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED
+
+    provider_import_job = HarnessJob.model_validate(
+        {
+            "job_id": "job-provider-import-json",
+            "run_id": "run-provider-import-json",
+            "execution": "hosted",
+            "source": {"kind": "provider", "visibility": "public"},
+            "agent": {
+                "connector": "retell",
+                "mode": "provider_import",
+                "config": {"agent_id": "agent_retell_import_1"},
+                "secret_refs": {
+                    "RETELL_API_KEY": {
+                        "manager": "platform-vault",
+                        "key": "retell-key",
+                        "purpose": "target_provider",
+                    }
+                },
+            },
+            "scenario_count": 1,
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_language_unsupported") as imp_exc:
+        resolve_environment_plan(
+            source,
+            provider_import_job,
+            contract_modality="voice",
+            contract_runtime={"language": "json"},
+        )
+    assert imp_exc.value.reason is not None
+    assert imp_exc.value.reason.code is ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED
+
+
 @pytest.mark.parametrize(
     ("surface", "metadata", "env_needs", "with_site"),
     [
@@ -3959,7 +4113,7 @@ def test_uv_workspace_and_package_sync_keep_plain_sync(
         ("3.10", None, ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
         ("3.10.12", None, ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
         ("", "3.10", ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
-        ("3.10", None, ">=3.10,<3.11", None, "<3.11,==3.10.*,>=3.10"),
+        ("3.15", None, ">=3.10", None, "==3.12.*,>=3.10"),
         (
             "3.10",
             None,
@@ -3972,7 +4126,7 @@ def test_uv_workspace_and_package_sync_keep_plain_sync(
         "minor_310",
         "patch_310",
         "dot_python_version_310",
-        "only_310_allowed",
+        "unshipped_315_with_broad_floor",
         "uv_environments_excludes_312",
     ],
 )
@@ -4009,7 +4163,65 @@ def test_native_python_never_requests_unprovisioned_minor(
     assert build_cmd[py_idx + 1] == expected_selector
 
     # Docker image-tag path (interpreter_selector=False) remains unchanged when environments admit 3.10.
-    if uv_environments is None:
+    if uv_environments is None and requires.startswith(">=3.10"):
+        assert _python_language_version(tmp_path, "3.10") == "3.10"
+
+
+@pytest.mark.parametrize(
+    ("declared", "requires", "expect_source_refusal"),
+    [
+        ("3.10", ">=3.10,<3.11", True),
+        ("3.15", "==3.15.*", True),
+        ("3.12", "==3.15.*", True),
+        ("3.15.3", "==3.15.*", True),
+        ("3.10", ">=3.11", False),
+        ("3.12", ">=3.13", False),
+    ],
+    ids=[
+        "only_310_allowed",
+        "unshipped_315",
+        "native_312_with_unshipped_315_requires",
+        "exact_patch_315",
+        "unshipped_310_below_311_floor",
+        "native_312_below_313_floor",
+    ],
+)
+def test_native_python_refuses_unprovisioned_only_projects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    declared: str,
+    requires: str,
+    expect_source_refusal: bool,
+) -> None:
+    """Bug #36: hosted projects whose requires-python admits no preinstalled native Python refuse
+    cleanly at plan time instead of emitting ==3.15.* or contradictory ==3.12.*,==3.15.* to uv sync."""
+    from fi.alk.harness.bundle_author_v2 import _plan_python
+    from fi.alk.harness.failure_reasons import ReasonCode
+    from fi.alk.harness.generated_runtime import _python_language_version
+
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError) as exc_info:
+        _plan_python(
+            tmp_path,
+            name="agent",
+            root=tmp_path,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+            version=declared,
+        )
+    if expect_source_refusal:
+        assert exc_info.value.reason is not None
+        assert exc_info.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+    else:
+        assert exc_info.value.reason is None
+    if declared == "3.10":
+        # Docker image-tag path (interpreter_selector=False) still accepts 3.10.
         assert _python_language_version(tmp_path, "3.10") == "3.10"
 
 
@@ -4020,11 +4232,6 @@ def test_native_python_never_requests_unprovisioned_minor(
             "FROM python:3.10-slim\n",
             '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n',
             "python3.12",
-        ),
-        (
-            "FROM python:3.10-slim\n",
-            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.11"\n',
-            "python3.10",
         ),
         (
             "FROM python:3.10-slim\n",
@@ -4040,7 +4247,6 @@ def test_native_python_never_requests_unprovisioned_minor(
     ],
     ids=[
         "dockerfile_310_admits_312",
-        "dockerfile_310_only_310_allowed",
         "dockerfile_310_uv_environments_313",
         "dockerfile_310_without_pyproject",
     ],
@@ -4070,6 +4276,77 @@ def test_native_plan_without_declared_version_substitutes_unprovisioned_dockerfi
         )
         build_cmd = process.build_commands[0]
         assert build_cmd[build_cmd.index("--python") + 1] == expected_python
+
+
+@pytest.mark.parametrize(
+    ("dockerfile_text", "requires"),
+    [
+        ("FROM python:3.10-slim\n", ">=3.10,<3.11"),
+        ("", "==3.15.*"),
+        ("FROM python:3.15-slim\n", "==3.15.*"),
+    ],
+    ids=[
+        "dockerfile_310_only_310_allowed",
+        "no_dockerfile_requires_315",
+        "dockerfile_315_requires_315",
+    ],
+)
+def test_docker_python_refuses_when_no_native_python_is_admitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dockerfile_text: str,
+    requires: str,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_python
+    from fi.alk.harness.failure_reasons import ReasonCode
+    from fi.alk.harness.generated_runtime import GeneratedRuntimeError
+
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    if dockerfile_text:
+        (tmp_path / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(GeneratedRuntimeError) as gr_exc:
+        _docker_python(tmp_path)
+    assert gr_exc.value.reason is not None
+    assert gr_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+    with pytest.raises(BundleAuthorError) as ba_exc:
+        _plan_python(
+            tmp_path,
+            name="agent",
+            root=tmp_path,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert ba_exc.value.reason is not None
+    assert ba_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+
+def test_uv_run_process_sets_uv_python_downloads_never(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_python
+
+    (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    process = _plan_python(
+        tmp_path,
+        name="agent",
+        root=tmp_path,
+        entry="agent.py",
+        control=True,
+        needs_secrets=False,
+        run_override=["uv", "run", "python", "agent.py"],
+    )
+    assert process.environment["UV_OFFLINE"] == "1"
+    assert process.environment["UV_NO_SYNC"] == "1"
+    assert process.environment["UV_PYTHON_DOWNLOADS"] == "never"
 
 
 def test_native_pythons_match_hosted_image() -> None:

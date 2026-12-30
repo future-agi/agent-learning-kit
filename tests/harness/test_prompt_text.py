@@ -1489,3 +1489,500 @@ def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
         "Use the ENG team unless told otherwise.",
         "Escalate to {TEAM_SLUG}.",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Worker prompt_from static + mixed concatenation extraction
+# ---------------------------------------------------------------------------
+
+
+def test_copy_prompt_extracts_clean_text_for_worker_prompt_from(tmp_path) -> None:
+    source = (
+        'TEAM_NAME = "Billing & Revenue Operations"\n'
+        'LIMIT_DAYS = "90"\n'
+        'STATIC_WORKER = f"You serve {TEAM_NAME}."\n'
+        'PLUS_CONST_WORKER = TEAM_NAME + " specialist."\n'
+        'MIXED_WORKER = (\n'
+        '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+        '    + _load_skill("refund-policy")\n'
+        '    + f"\\nAlways check account status and {LIMIT_DAYS}-day credit limits before issuing credits."\n'
+        ')\n'
+        'ALT_MIXED_WORKER = (\n'
+        '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+        '    + get_skill("refund-policy")\n'
+        '    + f"\\nAlways check account status and {LIMIT_DAYS}-day credit limits before issuing credits."\n'
+        ')\n'
+    )
+    (tmp_path / "workers.py").write_text(source, encoding="utf-8", newline="")
+    contract = AgentContract(
+        agent="ops",
+        workers=[
+            DeclaredWorker(
+                id="static_fstring",
+                prompt_from=[PromptSource(path="workers.py", start_line=3, end_line=3)],
+            ),
+            DeclaredWorker(
+                id="plus_const",
+                prompt_from=[PromptSource(path="workers.py", start_line=4, end_line=4)],
+            ),
+            DeclaredWorker(
+                id="billing_full",
+                prompt_from=[PromptSource(path="workers.py", start_line=5, end_line=9)],
+            ),
+            DeclaredWorker(
+                id="billing_tight",
+                prompt_from=[PromptSource(path="workers.py", start_line=6, end_line=8)],
+            ),
+            DeclaredWorker(
+                id="billing_alt",
+                prompt_from=[PromptSource(path="workers.py", start_line=10, end_line=14)],
+            ),
+        ],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert contract.workers[0].instructions == "You serve Billing & Revenue Operations."
+    assert contract.workers[1].instructions == "Billing & Revenue Operations specialist."
+    expected_mixed = (
+        "You are a senior Billing & Revenue Operations specialist.\n"
+        "[Dynamic: _load_skill(refund-policy)]\n"
+        "Always check account status and 90-day credit limits before issuing credits."
+    )
+    expected_alt = (
+        "You are a senior Billing & Revenue Operations specialist.\n"
+        "[Dynamic: get_skill(refund-policy)]\n"
+        "Always check account status and 90-day credit limits before issuing credits."
+    )
+    assert contract.workers[2].instructions == expected_mixed
+    assert contract.workers[3].instructions == expected_mixed
+    assert contract.workers[4].instructions == expected_alt
+
+
+def test_copy_prompt_keeps_plain_literal_worker_prompt_as_written_with_dev_hash(
+    tmp_path,
+) -> None:
+    """Plain worker prompt_from copies (literals, indented triple-quoted strings, code-like
+    strings, parenthesised literals, bare statements, plain text files, and YAML values) stay
+    as written so saved worker.instructions, behaviour text, and setup_hash match dev exactly,
+    while prompts built with calls, joins, or + CONST save dedented/stripped resolved text."""
+    (tmp_path / "prompts.py").write_text(
+        'F = "Hi"\n'
+        'class A:\n'
+        '    P = """\n'
+        '    You are a bot.\n'
+        '      Be kind.\n'
+        '    """\n'
+        'CODE = "x = \'1\'"\n'
+        'PAREN = (\n'
+        '    "You are a bot. "\n'
+        '    "Be kind."\n'
+        ')\n'
+        '"A."\n'
+        '"B."\n'
+        'PLUS = "You are a bot. " + "Be brief."\n'
+        'FSTR = f"Today is {today}."\n'
+        'RULE = "Be kind."\n'
+        'DYN_CALL = "You are a bot. " + load_rules("refund")\n'
+        'DYN_JOIN = "\\n".join(["Hi.", rules()])\n'
+        'DYN_CONST = "Hi " + RULE\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "p.txt").write_text(
+        '"Be polite."\n"Never share."\n', encoding="utf-8", newline=""
+    )
+    (tmp_path / "p.yml").write_text(
+        "instructions: |\n  You are a bot.\n  Be kind.\n", encoding="utf-8", newline=""
+    )
+
+    plain_cases = [
+        (
+            "prompts.py",
+            1,
+            1,
+            'F = "Hi"',
+            "Hi",
+            "sh1:4274069e007363d1f24f57865636f28efb91aa45433976ada795697cfb0cf32f",
+        ),
+        (
+            "prompts.py",
+            3,
+            6,
+            '    P = """\n    You are a bot.\n      Be kind.\n    """',
+            "You are a bot.\n  Be kind.",
+            "sh1:098faeda0251ec261a2c515afabc9c047ec58fb187b6aedfbccd0b0684c96869",
+        ),
+        (
+            "prompts.py",
+            7,
+            7,
+            'CODE = "x = \'1\'"',
+            "x = '1'",
+            "sh1:93ab1240437de1325972a485837d5eb4cc2d434b32a63e072805746b60fb1b09",
+        ),
+        (
+            "prompts.py",
+            8,
+            11,
+            'PAREN = (\n    "You are a bot. "\n    "Be kind."\n)',
+            "You are a bot. Be kind.",
+            "sh1:3951e0119823a2af84bddcbedd1034bba3d976f9d549b10eaa275e55f448082b",
+        ),
+        (
+            "prompts.py",
+            12,
+            13,
+            '"A."\n"B."',
+            '"A."\n"B."',
+            "sh1:b2bef55c80b0a2f04fcb2e189309813bb809cca6f408d6dd3ace9761e3594948",
+        ),
+        (
+            "prompts.py",
+            14,
+            14,
+            'PLUS = "You are a bot. " + "Be brief."',
+            "You are a bot. Be brief.",
+            "sh1:29cae643c231c14bbc3abba952cb58613dc82877f3ef74be222f8da2b398d471",
+        ),
+        (
+            "prompts.py",
+            15,
+            15,
+            'FSTR = f"Today is {today}."',
+            "Today is {today}.",
+            "sh1:d99350d10b5194ed2aeb680465c9d9e064d587c80a023e1fd0206579decfee66",
+        ),
+        (
+            "p.txt",
+            1,
+            2,
+            '"Be polite."\n"Never share."',
+            '"Be polite."\n"Never share."',
+            "sh1:9a213f58844842c9c372285ba6f619688e962d9105bd8f643e634074ce55f093",
+        ),
+        (
+            "p.yml",
+            1,
+            3,
+            "instructions: |\n  You are a bot.\n  Be kind.",
+            "You are a bot.\nBe kind.",
+            "sh1:4efe2eb973d005a0c2015a9d509b2f199b8d50ffb3c30bab4ff5908188a457df",
+        ),
+    ]
+    for path, start_line, end_line, expected_saved, expected_unit, expected_hash in plain_cases:
+        contract = AgentContract(
+            agent="ops",
+            workers=[
+                DeclaredWorker(
+                    id="w",
+                    prompt_from=[
+                        PromptSource(path=path, start_line=start_line, end_line=end_line)
+                    ],
+                )
+            ],
+        )
+        assert _copy_prompt(contract, tmp_path, as_text=[]) == []
+        assert contract.workers[0].instructions == expected_saved
+        agent = build_authored_agent(contract.model_dump(mode="json"))
+        assert agent["behaviour"][1]["instructions"] == expected_unit
+        assert agent["setup_hash"] == expected_hash
+
+    dynamic_cases = [
+        (17, 17, "You are a bot. [Dynamic: load_rules(refund)]"),
+        (18, 18, "Hi.\n[Dynamic: rules]"),
+        (19, 19, "Hi Be kind."),
+    ]
+    for start_line, end_line, expected_text in dynamic_cases:
+        dynamic_contract = AgentContract(
+            agent="ops",
+            workers=[
+                DeclaredWorker(
+                    id="w",
+                    prompt_from=[
+                        PromptSource(
+                            path="prompts.py", start_line=start_line, end_line=end_line
+                        )
+                    ],
+                )
+            ],
+        )
+        assert _copy_prompt(dynamic_contract, tmp_path, as_text=[]) == []
+        assert dynamic_contract.workers[0].instructions == expected_text
+        dynamic_agent = build_authored_agent(dynamic_contract.model_dump(mode="json"))
+        assert dynamic_agent["behaviour"][1]["instructions"] == expected_text
+
+    # Multi-part worker prompt combining an indented triple-quoted part with a dynamic part
+    # dedents and strips each resolved part before joining.
+    multi_contract = AgentContract(
+        agent="ops",
+        workers=[
+            DeclaredWorker(
+                id="w",
+                prompt_from=[
+                    PromptSource(path="prompts.py", start_line=3, end_line=6),
+                    PromptSource(path="prompts.py", start_line=17, end_line=17),
+                ],
+            )
+        ],
+    )
+    assert _copy_prompt(multi_contract, tmp_path, as_text=[]) == []
+    expected_multi = (
+        "You are a bot.\n  Be kind.\n\nYou are a bot. [Dynamic: load_rules(refund)]"
+    )
+    assert multi_contract.workers[0].instructions == expected_multi
+    multi_agent = build_authored_agent(multi_contract.model_dump(mode="json"))
+    assert multi_agent["behaviour"][1]["instructions"] == expected_multi
+
+
+def test_copy_prompt_keeps_main_plus_constant_as_written_with_dev_hash(tmp_path) -> None:
+    """Main prompts written as text + CONST, CONST + text or A + B stay as written with no as_text and
+    exact dev setup_hash (both single-agent and multi-worker), while worker prompt_from
+    with + CONST still resolves."""
+    (tmp_path / "app.py").write_text(
+        'RULES = "Never refund above 100 dollars."\n'
+        'SYSTEM_PROMPT = "You are a support bot. " + RULES\n'
+        'A = "One. "\n'
+        'B = "Two."\n'
+        'BOTH = A + B\n'
+        'CONST_FIRST = RULES + " Be brief."\n',
+        encoding="utf-8",
+        newline="",
+    )
+
+    main_cases = [
+        (
+            AgentContract(
+                agent="support",
+                system_prompt_from=[PromptSource(path="app.py", start_line=2, end_line=2)],
+            ),
+            'SYSTEM_PROMPT = "You are a support bot. " + RULES',
+            "sh1:cd907fb86a6d409f3469c705396aa425be6b535d890215765a0ed4e8c1ce60b9",
+        ),
+        (
+            AgentContract(
+                agent="support",
+                system_prompt_from=[PromptSource(path="app.py", start_line=5, end_line=5)],
+            ),
+            "BOTH = A + B",
+            "sh1:664f16711f985ad035d9f0a730b6834dd539e248615a2e8e60efce813b94e89e",
+        ),
+        (
+            AgentContract(
+                agent="support",
+                system_prompt_from=[PromptSource(path="app.py", start_line=6, end_line=6)],
+            ),
+            'CONST_FIRST = RULES + " Be brief."',
+            "sh1:fe0b3fd049478743a2be9dd4f93af1234e50ad5871bc1d89c0668b563064695e",
+        ),
+        (
+            AgentContract(
+                agent="support",
+                system_prompt_from=[PromptSource(path="app.py", start_line=2, end_line=2)],
+                workers=[
+                    DeclaredWorker(id="billing", instructions="Handle billing."),
+                    DeclaredWorker(id="shipping", instructions="Handle shipping."),
+                ],
+            ),
+            'SYSTEM_PROMPT = "You are a support bot. " + RULES',
+            "sh1:14bbb541582ceb7af3e237b8f4fe28c20d33015937e14363c5c601945671454d",
+        ),
+    ]
+    for contract, expected_saved, expected_hash in main_cases:
+        as_text: list[str] = []
+        assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+        assert contract.system_prompt_excerpt == expected_saved
+        assert as_text == []
+        agent = build_authored_agent(contract.model_dump(mode="json"))
+        assert agent["setup_hash"] == expected_hash
+
+    worker_contract = AgentContract(
+        agent="support",
+        workers=[
+            DeclaredWorker(
+                id="w",
+                prompt_from=[PromptSource(path="app.py", start_line=2, end_line=2)],
+            )
+        ],
+    )
+    assert _copy_prompt(worker_contract, tmp_path, as_text=[]) == []
+    assert worker_contract.workers[0].instructions == (
+        "You are a support bot. Never refund above 100 dollars."
+    )
+
+
+def test_plain_strings_dynamic_concat_mode_and_control_char_rejection() -> None:
+    source = (
+        'BILLING_PROMPT = (\n'
+        '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+        '    + _load_skill("refund-policy")\n'
+        '    + "\\nAlways check account status and 90-day credit limits before issuing credits."\n'
+        ')\n'
+        'BAD = "Hi\\x00" + _load_skill("refund-policy")\n'
+    )
+    lines = source.split("\n")
+    tree = prompt_text_mod.python_tree(lines)
+    assert tree is not None
+
+    # Default strict mode keeps dynamic call concatenation as None.
+    strict = prompt_text_mod.plain_strings(tree)
+    assert prompt_text_mod.prompt_text(lines, 1, 5, strict) is None
+
+    # Dynamic concat mode renders the full expression and tight inner lines cleanly.
+    dynamic = prompt_text_mod.plain_strings(tree, allow_dynamic_concat=True)
+    expected = (
+        "You are a senior Billing & Revenue Operations specialist.\n"
+        "[Dynamic: _load_skill(refund-policy)]\n"
+        "Always check account status and 90-day credit limits before issuing credits."
+    )
+    assert prompt_text_mod.prompt_text(lines, 1, 5, dynamic) == expected
+    assert prompt_text_mod.prompt_text(lines, 2, 4, dynamic) == expected
+    # Partial slice inside the + chain must still stay None.
+    assert prompt_text_mod.prompt_text(lines, 2, 2, dynamic) is None
+    # Control characters are still rejected in dynamic mode.
+    assert prompt_text_mod.prompt_text(lines, 6, 6, dynamic) is None
+
+
+def test_shared_binding_lookup_enforces_shadowing_and_budget_in_dynamic_concat() -> None:
+    big = "x" * 10_000
+    over_cap_expr = " + ".join(["BIG"] * 110) + ' + get_policy("a")'
+    source = (
+        f'BIG = "{big}"\n'
+        'TEAM = "Ops"\n'
+        'def build(TEAM):\n'
+        '    prompt = "Team: " + TEAM + get_policy("a")\n'
+        f'OVER_CAP = {over_cap_expr}\n'
+    )
+    lines = source.split("\n")
+    tree = prompt_text_mod.python_tree(lines)
+    assert tree is not None
+    bindings = prompt_text_mod.module_bindings(tree)
+    dynamic = prompt_text_mod.plain_strings(
+        tree, bindings=bindings, allow_dynamic_concat=True
+    )
+    # Shadowed TEAM inside build(TEAM) must remain a dynamic reference, not resolve to "Ops".
+    assert prompt_text_mod.prompt_text(lines, 4, 4, dynamic) == (
+        "Team: [Dynamic: TEAM] [Dynamic: get_policy(a)]"
+    )
+    # Over-budget binding expansion stops at the shared cap.
+    assert prompt_text_mod.prompt_text(lines, 5, 5, dynamic) is None
+
+
+def test_worker_prompt_masked_beside_secret_name_is_never_saved_as_bare_text(
+    tmp_path,
+) -> None:
+    secret = "blue-hunter-42"
+    (tmp_path / "door.py").write_text(
+        f'DOOR_PASSWORD = "{secret}"\n', encoding="utf-8", newline=""
+    )
+    contract = AgentContract(
+        agent="a",
+        workers=[
+            DeclaredWorker(
+                id="door",
+                prompt_from=[PromptSource(path="door.py", start_line=1, end_line=1)],
+            )
+        ],
+    )
+    assert _copy_prompt(contract, tmp_path, as_text=[]) == []
+    assert contract.workers[0].instructions == f'DOOR_PASSWORD = "{secret}"'
+
+
+def test_submit_contract_end_to_end_router_and_worker_prompt_concat(
+    tmp_path,
+) -> None:
+    """End-to-end submit_contract -> saved contract.json -> build_authored_agent
+    preserves an explicit router node and cleans mixed worker prompt concatenations."""
+    (tmp_path / "graph.py").write_text(
+        'BILLING_PROMPT = (\n'
+        '    "You are a senior Billing & Revenue Operations specialist.\\n"\n'
+        '    + _load_skill("refund-policy")\n'
+        '    + "\\nAlways check account status and 90-day credit limits before issuing credits."\n'
+        ')\n'
+        'INCIDENT_PROMPT = "Handle P1 production incidents."\n'
+        'COMPLIANCE_PROMPT = "Review responses for regulatory compliance."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+    result = asyncio.run(
+        submit.handler(
+            {
+                "agent": "enterprise_ops",
+                "modality": "chat",
+                "real_use_cases": ["issue billing credit", "triage outage"],
+                "hard_constraints": ["Always check 90-day credit limits."],
+                "tools": [
+                    {"name": "issue_credit", "args": ["account_id", "amount"]},
+                    {"name": "page_oncall", "args": ["service"]},
+                    {"name": "log_audit", "args": ["summary"]},
+                ],
+                "system_prompt_excerpt": (
+                    "You are a senior Billing & Revenue Operations specialist."
+                ),
+                "system_prompt_from": [
+                    {"path": "graph.py", "start_line": 1, "end_line": 5},
+                    {"path": "graph.py", "start_line": 6, "end_line": 6},
+                    {"path": "graph.py", "start_line": 7, "end_line": 7},
+                ],
+                "workers": [
+                    {
+                        "id": "supervisor",
+                        "name": "supervisor",
+                        "tools": [],
+                        "transitions": ["billing", "incident"],
+                    },
+                    {
+                        "id": "billing",
+                        "name": "billing",
+                        "tools": ["issue_credit"],
+                        "prompt_from": [
+                            {"path": "graph.py", "start_line": 1, "end_line": 5}
+                        ],
+                        "transitions": ["compliance"],
+                    },
+                    {
+                        "id": "incident",
+                        "name": "incident",
+                        "tools": ["page_oncall"],
+                        "prompt_from": [
+                            {"path": "graph.py", "start_line": 6, "end_line": 6}
+                        ],
+                        "transitions": ["compliance"],
+                    },
+                    {
+                        "id": "compliance",
+                        "name": "compliance",
+                        "tools": ["log_audit"],
+                        "prompt_from": [
+                            {"path": "graph.py", "start_line": 7, "end_line": 7}
+                        ],
+                    },
+                ],
+            }
+        )
+    )
+    assert not result.get("is_error"), result
+    saved = json.loads((destination / "contract.json").read_text(encoding="utf-8"))
+    expected_billing = (
+        "You are a senior Billing & Revenue Operations specialist.\n"
+        "[Dynamic: _load_skill(refund-policy)]\n"
+        "Always check account status and 90-day credit limits before issuing credits."
+    )
+    billing_saved = next(w for w in saved["workers"] if w["id"] == "billing")
+    assert billing_saved["instructions"] == expected_billing
+
+    agent = build_authored_agent(saved)
+    assert agent["gaps"] == []
+    assert [u["id"] for u in agent["behaviour"]] == [
+        "supervisor",
+        "billing",
+        "incident",
+        "compliance",
+    ]
+    assert agent["behaviour"][0]["transitions"] == ["billing", "incident"]
+    assert agent["behaviour"][1]["instructions"] == expected_billing
+    assert agent["behaviour"][1]["transitions"] == ["compliance"]
+    assert agent["behaviour"][2]["instructions"] == "Handle P1 production incidents."
+    assert agent["behaviour"][3]["instructions"] == "Review responses for regulatory compliance."

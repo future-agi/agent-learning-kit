@@ -3300,18 +3300,24 @@ async def validate_once(
         work = Path(root)
         from . import input_requests
 
+        from .process_diagnostics import filter_harness_diagnostic_redactions
+
         build_input_values = input_requests.sync_non_secret_build_inputs(job, authoring)
-        redactable_build_inputs = {
-            key: value
-            for key, value in build_input_values.items()
-            if len(value) >= outbound._SHORTEST_REDACTABLE_SECRET
-        }
+        redactable_build_inputs = (
+            filter_harness_diagnostic_redactions(
+                {
+                    key: value
+                    for key, value in build_input_values.items()
+                    if len(value) >= outbound._SHORTEST_REDACTABLE_SECRET
+                },
+                target_only=True,
+            )
+            or {}
+        )
         secrets = _prepare_runtime_work(
             job, work, secrets_path, local_runtime=local_runtime
         )
         raw_secrets = json.loads(secrets.read_text())
-        from .process_diagnostics import filter_harness_diagnostic_redactions
-
         purposes = job_secret_purposes(job)
         filtered_raw_secrets = (
             filter_harness_diagnostic_redactions(raw_secrets, purposes=purposes) or {}
@@ -3319,8 +3325,9 @@ async def validate_once(
         # Redact both secrets and non-secret build inputs long enough not to be short config
         # values (e.g. "3") so user-supplied values never leak into LLM repair prompts without
         # mangling timestamps and ordinary log text. Real secrets remain unfiltered at any length;
-        # only verified plain target_provider model-ID settings (e.g. DEFAULT_MODEL) are exempt
-        # from diagnostic redaction while redactable_build_inputs stays untouched.
+        # verified non-secret target config shapes (e.g. DEFAULT_MODEL, DEFAULT_LLM_FAMILY, local
+        # bind HOST/PORT, plain toggles) are exempt from diagnostic redaction on target_provider
+        # secrets and non-secret build inputs alike.
         redaction_values = {**redactable_build_inputs, **filtered_raw_secrets}
         process_logs = authoring / "generic-harness" / "process-logs"
         logs_before = set(process_logs.glob("*.log"))
