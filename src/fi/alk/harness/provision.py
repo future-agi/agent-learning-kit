@@ -47,6 +47,7 @@ from .compose_security import (
     _env_file_paths,
     _folders_shown_on_docker_host,
     _inside_source,
+    _move_built_images_under_project,
     _validate_compose_security,
 )
 from .generated_runtime import (
@@ -1157,13 +1158,16 @@ def _write_port_override(
     destination: Path,
     environment: ProvisionedEnvironment,
     config: dict[str, Any],
+    images: dict[str, str] | None = None,
 ) -> None:
-    """Replace every fixed published port with a job-owned port.
+    """Replace every fixed published port with a job-owned port, and each service's image with
+    its name in ``images`` (``_move_built_images_under_project``).
 
     Environment variables cover only repositories that deliberately parameterise their Compose
     ports.  Most repositories publish constants, which collide as soon as two jobs overlap.  A
     generated Compose override makes isolation universal while leaving container ports intact.
     """
+    images = images or {}
     services: list[tuple[str, list[dict[str, Any]], bool]] = []
     inferred_ports: dict[str, list[int]] = {}
     image_inferred_ports: dict[str, list[int]] = {}
@@ -1251,13 +1255,15 @@ def _write_port_override(
     environment.inferred_service_ports = inferred_ports
     environment.image_inferred_service_ports = image_inferred_ports
     reset_env_files = _missing_env_file_services(Path(environment.compose_file))
-    if not services and not reset_env_files:
+    if not services and not reset_env_files and not images:
         return
     lines = ["services:"]
     by_name = {name: (ports, fixed) for name, ports, fixed in services}
-    for name in sorted({*reset_env_files, *by_name}):
+    for name in sorted({*reset_env_files, *by_name, *images}):
         ports, fixed_container_name = by_name.get(name, ([], False))
         lines.append(f"  {json.dumps(name)}:")
+        if name in images:
+            lines.append(f"    image: {json.dumps(images[name])}")
         if name in reset_env_files:
             lines.append("    env_file: !reset []")
         if fixed_container_name:
@@ -1336,10 +1342,11 @@ def _refresh_compose_ports(
     environment.compose_override_file = None
     _write_initial_env_file_override(destination, environment)
     config = _config(environment)
+    images = _move_built_images_under_project(config, environment.project)
     _validate_compose_security(
         config, source=_source_roots(environment), project=environment.project
     )
-    _write_port_override(destination, environment, config)
+    _write_port_override(destination, environment, config, images)
     if environment.compose_override_file:
         config = _config(environment)
         _validate_compose_security(
@@ -2891,10 +2898,11 @@ def provision(
     # half-built stack down. The reuse and replace checks only act on a running environment.
     environment.save(destination)
     config = _config(environment)
+    images = _move_built_images_under_project(config, environment.project)
     _validate_compose_security(
         config, source=_source_roots(environment), project=environment.project
     )
-    _write_port_override(destination, environment, config)
+    _write_port_override(destination, environment, config, images)
     if environment.compose_override_file:
         config = _config(environment)
         _validate_compose_security(

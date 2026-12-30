@@ -638,6 +638,37 @@ def _named_inside_project(image: Any, project: str | None) -> bool:
     return repository.startswith((f"{project}-", f"{project}/"))
 
 
+def _image_under_project(image: Any, project: str) -> str:
+    """``my-app`` as ``<project>/my-app:latest``."""
+    registry, slash, path = str(image).split("@")[0].partition("/")
+    # Only a registry may carry a port, and only at the front of a name.
+    name = f"{registry.replace(':', '-')}/{path}" if slash else registry
+    if ":" not in name.rpartition("/")[2]:
+        name += ":latest"
+    return f"{project}/{name}"
+
+
+def _move_built_images_under_project(
+    config: dict[str, Any], project: str
+) -> dict[str, str]:
+    """Rename, in ``config``, each image a build would name outside the project, and return the
+    new name by service. A service that only runs such an image follows it: the old name would
+    make the daemon use whatever else has that name."""
+    services = config["services"]
+    moved = {
+        name: _image_under_project(service["image"], project)
+        for name, service in services.items()
+        if service.get("image") and not _named_inside_project(service["image"], project)
+    }
+    built = {
+        image for name, image in moved.items() if services[name].get("build") is not None
+    }
+    moved = {name: image for name, image in moved.items() if image in built}
+    for name, image in moved.items():
+        services[name]["image"] = image
+    return moved
+
+
 def _ulimits_are_modest(ulimits: Any) -> bool:
     """Open files and processes, each a positive number up to a ceiling."""
     if not ulimits:
