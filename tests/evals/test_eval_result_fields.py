@@ -102,6 +102,30 @@ def test_a_dataclass_built_on_the_result_takes_and_derives_passed():
     assert dataclasses.asdict(TeamResult("x", passed=True, team="a"))["team"] == "a"
 
 
+def test_a_class_built_on_the_result_keeps_its_own_post_init():
+    @dataclasses.dataclass
+    class Noted(EvalResult):
+        note: str = ""
+
+        def __post_init__(self):
+            super().__post_init__()
+            self.note = f"{self.eval_name}: {self.passed}"
+
+    @dataclasses.dataclass
+    class Scaled(Noted):
+        percent: dataclasses.InitVar[int] = 0
+
+        def __post_init__(self, percent):
+            self.score = percent / 100
+            super().__post_init__()
+
+    assert Noted("x", score=0.9).note == "x: True"
+    copied = dataclasses.replace(Noted("x", score=0.9), score=0.2)
+    assert (copied.passed, copied.explicit_passed, copied.note) == (False, None, "x: False")
+    assert dataclasses.replace(Noted("x", score=0.9, passed=True), score=0.2).passed is True
+    assert Scaled("x", percent=20).note == "x: False"
+
+
 def test_match_reads_the_fields_in_constructor_order():
     match EvalResult("x", 0.9, False, "why"):
         case EvalResult(name, score, passed, reason):

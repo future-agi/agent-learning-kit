@@ -14,7 +14,7 @@ from ..llm.usage import aggregate_usage
 class _VerdictSource:
     """Marks for where a verdict came from. As slots they stay out of vars() and asdict()."""
 
-    __slots__ = ("_by_cutoff", "_verdict_copied")
+    __slots__ = ("_by_cutoff", "_copied_verdict")
 
 
 @dataclass
@@ -41,14 +41,25 @@ class EvalResult(_VerdictSource):
         # replace() names the changed fields first and then the others in field order.
         # A ``passed`` after ``_explicit_passed`` is therefore the old verdict, not a new one.
         names = list(kwargs)
-        self._verdict_copied = "_explicit_passed" in names and (
-            "passed" in names[names.index("_explicit_passed"):]
-        )
+        self._copied_verdict = ()
+        if "_explicit_passed" in names and "passed" in names[names.index("_explicit_passed"):]:
+            self._copied_verdict = (kwargs["_explicit_passed"],)
         return self
 
-    def __post_init__(self, _explicit_passed: Optional[bool]) -> None:
-        if self._verdict_copied:
-            self.passed = _explicit_passed
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        own = cls.__dict__.get("__post_init__")
+        if own is not None:
+            # dataclass hands ``_explicit_passed`` to __post_init__ as the first argument.
+            # A class built on the result does not have to know about it.
+            def __post_init__(self: Any, *init_vars: Any) -> None:
+                own(self, *init_vars[1:])
+
+            cls.__post_init__ = __post_init__
+
+    def __post_init__(self, _explicit_passed: Any = None) -> None:
+        if self._copied_verdict:
+            self.passed = self._copied_verdict[0]
         # Auto-derive passed from score if not explicitly set
         if self.passed is None and self.score is not None:
             self.passed = self.score >= 0.5
