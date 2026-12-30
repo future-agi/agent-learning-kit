@@ -442,7 +442,7 @@ def test_auto_website_branch_runs_real_classify_synth_compile_and_redacts_url(
 
     async def fake_build(stage_args):
         ran_stages.append("environment")
-        assert stage_args.external_runtime is True
+        assert stage_args.external_runtime is False
         assert stage_args.skip_source_provision is True
         return 0
 

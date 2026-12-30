@@ -30,6 +30,7 @@ from .session import Stage
 from .world.snapshot import saved as world_saved
 from .world.tools import (
     WORLD_SERVER,
+    _is_replay_site,
     _requires_simulated_site,
     ignored_filesystem_base_data_note,
     world_tools,
@@ -410,7 +411,17 @@ def open_stage(
             for site in contract.surface.sites
         )
     )
-    if has_simulated_site:
+    if _is_replay_site(contract):
+        environment_note += (
+            "\n\n## URL-to-Gym Replay World\n\n"
+            "This environment serves the captured site from `replay/` as it is, and the site is "
+            "already built. It has no backend, so keep the world empty: do not create tables, "
+            "seed records or write site handlers. Do not call scaffold_site, write_site_file or "
+            "build_site_bundle, because they replace the captured site. Use `inspect_blueprint` "
+            "(`summary`, `states`, `flows`) to see the captured pages, write the simulator prompt "
+            "and the sub-goals, then call `save_site` and `save_world`."
+        )
+    elif has_simulated_site:
         environment_note += (
             "\n\nThis browser agent targets a simulated site declared in contract.surface.sites. "
             "Create realistic domain database tables with create_schema and seed varied baseline "
