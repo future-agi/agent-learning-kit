@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +24,21 @@ WARNING = (
     "warning: ALK_HANDLER_ISOLATION=process: handler, setup, ready and check code runs without "
     "a sandbox. It can read your files and use the network. Use it only for code you trust.\n"
 )
+# What `unshare` does for a user with subordinate ids when the kernel refuses the namespace: it
+# exits, and the process it forked to map the ids stays, with the streams of its parent open.
+REFUSING_UNSHARE = """
+import fcntl, os, sys, time
+ready, started = os.pipe()
+if os.fork() == 0:
+    held = open(sys.argv[1], "w")
+    fcntl.flock(held, fcntl.LOCK_EX)
+    os.write(started, b"x")
+    time.sleep(60)
+    os._exit(0)
+os.close(started)
+os.read(ready, 1)
+sys.exit("unshare: unshare failed: Operation not permitted")
+"""
 
 
 @pytest.fixture(autouse=True)
@@ -80,6 +99,64 @@ def test_without_the_setting_the_run_stops_before_it_starts(
 
     with pytest.raises(SystemExit, match="set ALK_HANDLER_ISOLATION=process"):
         _auto(tmp_path, *flags)
+    assert modes == []
+
+
+def test_without_the_setting_the_run_goes_on_where_the_namespace_works(
+    tmp_path, monkeypatch, modes, capsys
+):
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION")
+    monkeypatch.setattr(handler_host, "namespace_command", lambda python, **_options: python)
+
+    assert _auto(tmp_path) == 0
+    assert modes == [("namespace", True)]
+    assert capsys.readouterr().err == ""
+
+
+def test_a_refused_namespace_that_leaves_a_process_behind_stops_the_run(
+    tmp_path, monkeypatch, modes
+):
+    held = tmp_path / "held"
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION")
+    monkeypatch.setattr(
+        handler_host,
+        "namespace_command",
+        lambda _python, **_options: [sys.executable, "-I", "-c", REFUSING_UNSHARE, str(held)],
+    )
+    stopped = []
+
+    def run():
+        with pytest.raises(SystemExit) as stop:
+            _auto(tmp_path)
+        stopped.append(str(stop.value))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=20)
+
+    assert len(stopped) == 1, "the run waits for the process that was left behind"
+    assert "unshare failed" in stopped[0]
+    assert "set ALK_HANDLER_ISOLATION=process" in stopped[0]
+    assert modes == []
+    with held.open() as file:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                assert time.monotonic() < deadline, "the process left behind still runs"
+                time.sleep(0.05)
+
+
+@pytest.mark.parametrize("setting", ["off", "Process"])
+def test_an_unknown_setting_stops_the_run_with_the_values_it_can_have(
+    tmp_path, monkeypatch, modes, setting
+):
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", setting)
+
+    with pytest.raises(SystemExit, match="use one of namespace, process, in-process"):
+        _auto(tmp_path)
     assert modes == []
 
 

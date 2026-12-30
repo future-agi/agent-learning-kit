@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import functools
 import json
 import logging
@@ -1309,8 +1310,9 @@ async def _run_own_agent(executor: Any, job: Any, **options: Any) -> Any:
     submitted to a server goes to the executor directly and never gets this trust."""
     from .world.handler_host import HandlerHostError, own_code_run, require_isolation
 
-    with own_code_run():
+    with contextlib.ExitStack() as trust:
         try:
+            trust.enter_context(own_code_run())
             require_isolation()
         except HandlerHostError as exc:
             raise SystemExit(str(exc)) from exc

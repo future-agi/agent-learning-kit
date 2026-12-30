@@ -44,6 +44,7 @@ import json
 import os
 import pwd
 import selectors
+import signal
 import stat
 import subprocess
 import sys
@@ -89,9 +90,9 @@ _NO_NAMESPACE_HINT = (
     "ALK_HANDLER_ISOLATION=process is only an option for trusted local runs."
 )
 _LOCAL_NO_NAMESPACE_HINT = (
-    "This computer cannot isolate scenario code. If you trust this agent and its scenarios, "
-    "set ALK_HANDLER_ISOLATION=process in your shell to run that code without a sandbox. "
-    "The agent's own .env cannot set it."
+    "This computer cannot isolate scenario code. If you trust that code, set "
+    "ALK_HANDLER_ISOLATION=process in your shell to run it without a sandbox. "
+    "A .env in an agent's folder cannot set it."
 )
 _PROCESS_MODE_WARNING = (
     "warning: ALK_HANDLER_ISOLATION=process: handler, setup, ready and check code runs without "
@@ -171,9 +172,42 @@ def require_isolation() -> None:
     stop before it pays for a model. `in-process` is for test suites, which have no namespace."""
     if _allow_local_process_mode() or isolation_mode() is None:
         return
-    run_authored(
-        "def ready(world):\n    pass\n", None, kind="ready", name="ready", mode="namespace"
-    )
+    command = namespace_command([sys.executable, "-I", "-c", "pass"])
+    # When the kernel refuses the namespace, `unshare` can exit and leave the process it forked to
+    # map the ids, which keeps every stream it was given open. So nothing here waits on a pipe, and
+    # the whole group is ended.
+    with tempfile.TemporaryFile() as output:
+        try:
+            probe = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=output,
+                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                cwd="/",
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise HandlerHostError(
+                f"could not start the isolated handler process (namespace): {exc}; "
+                f"{_no_namespace_hint()}"
+            ) from exc
+        try:
+            failed = probe.wait(DEFAULT_TIMEOUT_SECONDS) != 0
+        except subprocess.TimeoutExpired:
+            failed = True
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(probe.pid, signal.SIGKILL)
+        if failed:
+            output.seek(0)
+            said = output.read().decode("utf-8", "replace")[-600:].strip()
+            raise HandlerHostError(
+                "the isolated handler process (namespace) "
+                + ("did not start" if probe.returncode is None else "exited")
+                + (f"; {said}" if said else "")
+                + f"; {_no_namespace_hint()}"
+            )
 
 
 def _no_namespace_hint() -> str:
