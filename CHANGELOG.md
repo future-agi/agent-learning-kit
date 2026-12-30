@@ -4,6 +4,19 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Preserve omitted router entry nodes and clean worker prompt concatenations
+  (`fi.alk.providers.agent`, `fi.alk.harness.prompt_text`, `fi.alk.harness.tools`,
+  `fi.alk.harness.contract`): when a multi-worker contract has multiple source workers with
+  declared edges, no spanning root, and no coordinator prompt or tools, `_worker_units` now
+  synthesizes a `main` router transitioning to the entry workers while keeping existing
+  `behaviour` and `setup_hash` identical for all other topologies. Dynamic prompt evaluation
+  (uniform `[Dynamic: ...]` call placeholders, `join()`, multiline concatenation parsing, and
+  shared budgeted binding resolution) applies only to worker prompts copied from source
+  (`worker.prompt_from`) whose text could not already be read by prior prompt cleaning; only
+  those prompts re-hash on the next read, while plain literals, triple-quoted strings,
+  parenthesised literals, plain text files, YAML values, reader-written
+  `worker.instructions`, and all main prompts keep identical saved text, behaviour text, and
+  `setup_hash`.
 - Callback adapter regression fixes and round follow-ups (`fi.alk.harness.callback_http_adapter`,
   `fi.alk.harness.call_runner`, `fi.alk.harness.subprocess_http_adapter`, `fi.alk.harness.world.tools`,
   `fi.alk.harness.build`, `fi.alk.harness.node_hook_programs`, `fi.alk.harness.process_runtime`,
