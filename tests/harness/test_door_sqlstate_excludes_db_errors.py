@@ -15,6 +15,7 @@ from fi.alk.harness import call_runner as cr
 from fi.alk.harness import chat_call_runner as ccr
 from fi.alk.harness.bundle_author_v2 import _TOOL_TRACE_DDL
 from fi.alk.harness.chat_readiness import _reached_world
+from fi.alk.harness.checks import run_check
 from fi.alk.harness.diagnostic_adapters.postgres import (
     extract_sqlstates,
     is_agent_db_error_result,
@@ -23,6 +24,7 @@ from fi.alk.harness.diagnostic_adapters.postgres import (
 from fi.alk.harness.in_process_door import InProcessDoor, _AgentRuns
 from fi.alk.harness.in_process_door_bootstrap import _end_error_payload, _exc_sqlstate
 from fi.alk.harness.in_process_door_js import render_js_door_preload
+from fi.alk.harness.run.conversation import Transcript
 from fi.alk.harness.world.handler_child import answered, succeeded
 from fi.alk.harness.world.runtime import Call
 from fi.alk.harness.world_door import (
@@ -73,6 +75,7 @@ def test_agent_sqlstate_excluded_from_checks_while_readiness_still_reaches_world
         assert row["sqlstate"] == code and logged_outcome(row) == "refused"
         calls = _calls_from_rows(monkeypatch, [row])
         assert calls[0].refused is True and calls[0].refusal_code == "world_rule"
+        assert calls[0].ok is False and bool(calls[0].error)
         assert calls[0].sqlstate == code and calls[0].db_error is True
         assert _reached_world(calls[0]) is True
         assert answered(calls, "run_sql") == [] and succeeded(calls, "run_sql") == []
@@ -203,7 +206,8 @@ def test_trace_recorded_langchain_tool_message_span_marks_db_error(monkeypatch: 
     calls = _file_trace_calls(monkeypatch, tmp_path, [span_record])
     assert len(calls) == 1
     call = calls[0]
-    assert call.ok is True
+    assert call.ok is False
+    assert 'role "analyst_ro" does not exist' in (call.error or "")
     assert call.db_error is True
     # Call.result keeps the unmutated LangChain ToolMessage dict for span-merge equality.
     assert call.result == {"output": verbatim_output}
@@ -244,7 +248,8 @@ def test_caught_pg_error_parity_across_all_four_call_builders(monkeypatch: Any, 
     for built in (door_calls, trace_calls, provider_calls, tuple(chat_world.calls)):
         assert len(built) == 1
         call = built[0]
-        assert call.ok is True
+        assert call.ok is False
+        assert 'role "analyst_ro" does not exist' in (call.error or "")
         assert call.db_error is True
         assert _reached_world(call) is True
         assert answered(built, "run_sql") == []
@@ -278,6 +283,8 @@ def test_door_recorded_caught_pg_error_templates_mcp_and_sqlstate_tokens(monkeyp
               "error": "", "at": 1.0, "outcome": "answered", "sqlstate": ""}],
         )
         assert len(calls) == 1
+        assert calls[0].ok is False
+        assert bool(calls[0].error)
         assert calls[0].db_error is True, f"expected db_error=True for {payload!r}"
         assert _reached_world(calls[0]) is True
         assert answered(calls, "run_sql") == []
@@ -443,7 +450,8 @@ def test_nested_langchain_tool_message_output_classified_across_all_builders(
     for built in (door_calls, trace_calls, provider_calls, tuple(chat_world.calls)):
         assert len(built) == 1
         call = built[0]
-        assert call.ok is True
+        assert call.ok is False
+        assert 'role "analyst_ro" does not exist' in (call.error or "")
         assert call.db_error is True
         assert _reached_world(call) is True
         assert answered(built, "run_sql") == []
@@ -514,4 +522,124 @@ def test_clean_control_run_sql_and_factory_records_stay_passing(
     assert trace_calls[0].db_error is False
     assert len(answered(trace_calls, "run_sql")) == 1
     assert len(succeeded(trace_calls, "run_sql")) == 1
+
+
+def test_sealed_call_ok_check_fails_on_db_error_and_passes_on_clean_control(
+    monkeypatch: Any, tmp_path: Any
+) -> None:
+    sealed_check = (
+        "def check(world, calls):\n"
+        '    made = [c for c in calls if c.name == "run_sql" and c.ok]\n'
+        "    if not made:\n"
+        '        return "run_sql never succeeded"\n'
+        "    return None\n"
+    )
+    err_payload: dict[str, Any] = {
+        "output": (
+            'content=\'{"ok": false, "error": "role \\\\"analyst_ro\\\\" does not exist"}\' '
+            "name='run_sql' tool_call_id='call_11fc5cc89bbe447d-sig-AY89a183VI'"
+        )
+    }
+    clean_payload = {
+        "ok": True,
+        "sql": "SELECT plan_tier, COUNT(*) AS count FROM analytics.orgs GROUP BY plan_tier ORDER BY count DESC LIMIT 200",
+        "rows": [["pro", 2], ["enterprise", 1], ["free", 1]],
+        "columns": ["plan_tier", "count"],
+        "row_count": 3,
+    }
+    wrapped_clean_payload = {
+        "output": f"content={json.dumps(clean_payload)!r} name='run_sql' tool_call_id='call_clean_1'"
+    }
+
+    err_door = _calls_from_rows(
+        monkeypatch,
+        [
+            {
+                "name": "run_sql",
+                "arguments": {"sql": "SELECT COUNT(*) FROM analytics.orgs"},
+                "result": err_payload,
+                "ok": True,
+                "error": "",
+                "at": 1.0,
+                "outcome": "answered",
+                "sqlstate": "",
+            }
+        ],
+    )
+    err_trace = _file_trace_calls(
+        monkeypatch,
+        tmp_path,
+        [
+            {
+                "name": "run_sql",
+                "arguments": json.dumps({"sql": "SELECT COUNT(*) FROM analytics.orgs"}),
+                "output": err_payload,
+                "is_error": False,
+                "at": 1.0,
+                "source": cr._SPAN_SOURCE,
+            }
+        ],
+    )
+    err_provider = cr._collect_provider_tool_calls(
+        SimpleNamespace(
+            evidence=[
+                {
+                    "metadata": {
+                        "tool_calls": [
+                            {
+                                "name": "run_sql",
+                                "arguments": {"sql": "SELECT COUNT(*) FROM analytics.orgs"},
+                                "result": err_payload,
+                                "ok": True,
+                                "at": 1.0,
+                            }
+                        ]
+                    }
+                }
+            ],
+            result=None,
+        )
+    )
+    err_chat_world = SimpleNamespace(calls=[])
+    ccr._record_completed_tool_call(
+        err_chat_world,
+        name="run_sql",
+        arguments={"sql": "SELECT COUNT(*) FROM analytics.orgs"},
+        response={"ok": True, "result": err_payload},
+        call_id="call_11fc5cc89bbe447d",
+    )
+
+    for built in (err_door, err_trace, err_provider, tuple(err_chat_world.calls)):
+        outcome = run_check(sealed_check, None, built, name="ran_sql_ok")
+        assert outcome.held is False
+        assert outcome.broken is False
+        assert outcome.said == "run_sql never succeeded"
+        # Agent-class DB errors must not be misclassified as harness crashes (world_failed).
+        assert Transcript(calls=list(built)).crashed() == []
+
+    clean_trace = _file_trace_calls(
+        monkeypatch,
+        tmp_path,
+        [
+            {
+                "name": "run_sql",
+                "arguments": json.dumps({"sql": clean_payload["sql"]}),
+                "output": wrapped_clean_payload,
+                "is_error": False,
+                "at": 1.0,
+                "source": cr._SPAN_SOURCE,
+            }
+        ],
+    )
+    clean_outcome = run_check(sealed_check, None, clean_trace, name="ran_sql_ok")
+    assert clean_outcome.held is True
+    assert clean_outcome.broken is False
+
+    # Call.__post_init__ preserves an explicit error and falls back cleanly when result has no text.
+    preserved = Call(name="run_sql", arguments={}, ok=True, error="explicit err", db_error=True)
+    assert preserved.ok is False and preserved.error == "explicit err"
+    with_sqlstate = Call(name="run_sql", arguments={}, ok=True, error="", sqlstate="42704", db_error=True)
+    assert with_sqlstate.ok is False and with_sqlstate.error == "database error (SQLSTATE 42704)"
+    fallback = Call(name="run_sql", arguments={}, ok=True, error="", db_error=True)
+    assert fallback.ok is False and fallback.error == "database error"
 

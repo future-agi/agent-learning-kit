@@ -265,6 +265,14 @@ class Call:
     sqlstate: str = ""
     db_error: bool = False
 
+    def __post_init__(self) -> None:
+        if self.db_error:
+            self.ok = False
+            if not (isinstance(self.error, str) and self.error.strip()):
+                from ..diagnostic_adapters.postgres import db_error_reason
+
+                self.error = db_error_reason(self.result, self.sqlstate)
+
 
 def tool_call_attribution(record: Mapping[str, Any]) -> dict[str, Any]:
     def text(key: str) -> str:

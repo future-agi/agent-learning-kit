@@ -5004,6 +5004,16 @@ def _read_file_tool_calls(
             output_text = str(output).strip() if output is not None else ""
             span_error = str(record.get("error") or "").strip()
             raw_error = output_text or span_error or NO_ERROR_GIVEN
+        inspected_result: Any = result
+        if _framework_message(result):
+            written = result["output"]
+            _, unwrapped = (
+                _message_text.__wrapped__(written)
+                if len(written) > _MESSAGE_CACHED_CHARS
+                else _message_text(written)
+            )
+            if unwrapped is not None:
+                inspected_result = unwrapped
         call = Call(
             name=name,
             arguments=arguments,
@@ -5016,7 +5026,7 @@ def _read_file_tool_calls(
             at=float(raw_at) if isinstance(raw_at, (int, float)) else 0.0,
             call_execution_id=line_call_id or active_call_id or "",
             db_error=is_agent_db_error_result(
-                result,
+                inspected_result,
                 is_error=is_error,
                 error_text=raw_error,
             ),

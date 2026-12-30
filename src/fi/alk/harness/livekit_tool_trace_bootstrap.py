@@ -817,8 +817,10 @@ def _install_declared_python_tools() -> None:
     if not isinstance(bindings, list):
         return
     declared: dict[tuple[str, str], str] = {}
+    declared_collisions: set[tuple[str, str]] = set()
     # A binding that carries its full callable (`qualname`) matches only that callable.
     qualified: dict[tuple[str, str, str], str] = {}
+    qualified_collisions: set[tuple[str, str, str]] = set()
     for item in bindings:
         if not isinstance(item, dict):
             continue
@@ -834,9 +836,23 @@ def _install_declared_python_tools() -> None:
         leaf = callable_name.rsplit(".", 1)[-1]
         full_name = item.get("qualname")
         if isinstance(full_name, str) and full_name:
-            qualified[(module, leaf, full_name)] = name
+            qkey = (module, leaf, full_name)
+            existing = qualified.get(qkey)
+            if existing is not None and existing != name:
+                qualified_collisions.add(qkey)
+            else:
+                qualified[qkey] = name
         else:
-            declared[(module, leaf)] = name
+            dkey = (module, leaf)
+            existing = declared.get(dkey)
+            if existing is not None and existing != name:
+                declared_collisions.add(dkey)
+            else:
+                declared[dkey] = name
+    for dkey in declared_collisions:
+        declared.pop(dkey, None)
+    for qkey in qualified_collisions:
+        qualified.pop(qkey, None)
     if not declared and not qualified:
         return
     function_names = {function for _, function in declared} | {

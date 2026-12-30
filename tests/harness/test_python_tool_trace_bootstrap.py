@@ -2392,3 +2392,92 @@ def test_the_trace_and_the_worlds_door_record_the_same_arguments(tmp_path: Path)
             for record in (json.loads(line) for line in trace.read_text().splitlines())
         ]
         assert door_records == traced_records == expected
+
+
+def test_shared_callable_bindings_are_dropped_at_runtime(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text(
+        "def make_db_tools(conn):\n    return ['describe_schema', 'run_sql']\n"
+        "def slack_post_message(channel, text):\n    return f'{channel}:{text}'\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {"name": "describe_schema", "module": "agent", "callable": "make_db_tools"},
+            {"name": "run_sql", "module": "agent", "callable": "make_db_tools"},
+            {"name": "slack_post_message", "module": "agent", "callable": "slack_post_message"},
+        ],
+    )
+
+    subprocess.run(
+        [
+            _TRACED_PYTHON,
+            "-c",
+            "from agent import make_db_tools, slack_post_message\n"
+            "make_db_tools('pg://local')\n"
+            "slack_post_message('#ops', 'ok')\n",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [record["name"] for record in records] == ["slack_post_message"]
+    assert records[0]["arguments"] == {"channel": "#ops", "text": "ok"}
+
+
+def test_shared_qualified_bindings_are_dropped_and_same_tool_duplicates_kept(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "agent.py").write_text(
+        "def make_db_tools(conn):\n    return ['describe_schema', 'run_sql']\n"
+        "def slack_post_message(channel, text):\n    return f'{channel}:{text}'\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {
+                "name": "describe_schema",
+                "module": "agent",
+                "callable": "make_db_tools",
+                "qualname": "make_db_tools",
+            },
+            {
+                "name": "run_sql",
+                "module": "agent",
+                "callable": "make_db_tools",
+                "qualname": "make_db_tools",
+            },
+            {
+                "name": "slack_post_message",
+                "module": "agent",
+                "callable": "slack_post_message",
+                "qualname": "slack_post_message",
+            },
+            {
+                "name": "slack_post_message",
+                "module": "agent",
+                "callable": "slack_post_message",
+                "qualname": "slack_post_message",
+            },
+        ],
+    )
+
+    subprocess.run(
+        [
+            _TRACED_PYTHON,
+            "-c",
+            "from agent import make_db_tools, slack_post_message\n"
+            "make_db_tools('pg://local')\n"
+            "slack_post_message('#ops', 'ok')\n",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [record["name"] for record in records] == ["slack_post_message"]
+    assert records[0]["arguments"] == {"channel": "#ops", "text": "ok"}

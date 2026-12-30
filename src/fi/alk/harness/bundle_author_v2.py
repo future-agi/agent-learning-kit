@@ -11388,6 +11388,9 @@ def _source_tool_trace_environment(
             )
         elif entry.mode == "unreachable":
             declared.extend(traced_framework_tool_bindings(entry, source))
+    shared = tools_sharing_a_callable(declared)
+    if shared:
+        declared = [item for item in declared if item["name"] not in shared]
     # Every Python agent's framework spans are read for its tool calls and the agent that made
     # each, so any multi-agent source is observed without changes to it.
     environment = {
@@ -11922,6 +11925,9 @@ def _source_tool_trace_bindings(
                 # a same-named method is one call.
                 binding["qualname"] = entry.callable
             bindings.append(binding)
+    shared = tools_sharing_a_callable(bindings)
+    if shared:
+        bindings = [item for item in bindings if item["name"] not in shared]
     return bindings
 
 

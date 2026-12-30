@@ -436,9 +436,10 @@ _WORKER_LIMIT_REFUSALS = frozenset({"not_permitted", "deadline_passed"})
 
 
 def _reached_world(call):
-    """Whether a recorded call reached the world: it succeeded, the world's own rule refused it, or the door refused a
-    worker's call for that worker's limits (its channel is bound; its permitted tools are the environment's design)."""
-    if call.ok:
+    """Whether a recorded call reached the world: it succeeded, PostgreSQL answered it with an agent-class database
+    error, the world's own rule refused it, or the door refused a worker's call for that worker's limits (its channel
+    is bound; its permitted tools are the environment's design)."""
+    if call.ok or getattr(call, "db_error", False):
         return True
     code = getattr(call, "refusal_code", "") if call.refused else ""
     return code == "world_rule" or (code in _WORKER_LIMIT_REFUSALS and bool(getattr(call, "worker_id", "")))

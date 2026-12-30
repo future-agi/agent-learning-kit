@@ -184,6 +184,23 @@ def _unwrap_result_for_db_error(result: Any) -> Any:
     return current
 
 
+def db_error_reason(result: Any, sqlstate: str = "") -> str:
+    """Derive a concise non-empty error reason from an agent-class DB error result or SQLSTATE."""
+    unwrapped = _unwrap_result_for_db_error(result)
+    mapping = unwrapped if isinstance(unwrapped, Mapping) else None
+    texts = _structured_error_texts(mapping, is_error=False, error_text="")
+    if texts:
+        return texts[0].strip()[:500]
+    code = sqlstate.strip().upper() if isinstance(sqlstate, str) else ""
+    if not code and mapping is not None:
+        for key in ("sqlstate", "pgcode"):
+            raw = mapping.get(key)
+            if isinstance(raw, str) and raw.strip():
+                code = raw.strip().upper()
+                break
+    return f"database error (SQLSTATE {code})" if code else "database error"
+
+
 def is_agent_db_error_result(
     result: Any,
     *,
@@ -338,6 +355,7 @@ def diagnose_postgres_error(
 __all__ = [
     "AGENT_SQLSTATE_CLASSES",
     "AGENT_SQLSTATE_CODES",
+    "db_error_reason",
     "diagnose_postgres_error",
     "extract_sqlstates",
     "is_agent_db_error_result",
