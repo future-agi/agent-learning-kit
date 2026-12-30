@@ -8161,7 +8161,9 @@ def declared_read_tools(tool_entrypoints: list[dict[str, Any]] | None) -> list[s
     )
 
 
-def _world_door_process(read_tools: list[str]) -> SourceProcess:
+def _world_door_process(
+    read_tools: list[str], bound_tools: Sequence[str] = ()
+) -> SourceProcess:
     environment = {
         "PORT": "{{PORT_world-door}}",
         "DATABASE_URL": "{{WORLD_DOOR_DATABASE_URL}}",
@@ -8169,6 +8171,8 @@ def _world_door_process(read_tools: list[str]) -> SourceProcess:
     }
     if read_tools:
         environment["READ_ACTIONS"] = ",".join(read_tools)
+    if bound_tools:
+        environment["BOUND_ACTIONS"] = ",".join(sorted(set(bound_tools)))
     return SourceProcess(
         name=WORLD_DOOR_PROCESS,
         working_directory="generated/world-door",
@@ -8237,7 +8241,9 @@ def with_in_process_door(
                 }
             )
         processes.append(process)
-    processes.append(_world_door_process(declared_read_tools(tool_entrypoints)))
+    processes.append(
+        _world_door_process(declared_read_tools(tool_entrypoints), [item["name"] for item in bound])
+    )
     return replace(
         plan,
         processes=tuple(processes),
@@ -11617,10 +11623,12 @@ def _with_door_bindings(
             environment = {
                 key: value
                 for key, value in process.environment.items()
-                if key != "READ_ACTIONS"
+                if key not in {"READ_ACTIONS", "BOUND_ACTIONS"}
             }
             if read_tools:
                 environment["READ_ACTIONS"] = ",".join(read_tools)
+            if bound:
+                environment["BOUND_ACTIONS"] = ",".join(sorted({item["name"] for item in bound}))
             process = process.model_copy(update={"environment": environment})
         updated.append(process)
     return updated

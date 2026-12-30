@@ -46,6 +46,7 @@ from .call_runner import (
     collect_seam_calls,
     contract_worker_names,
     declared_worker_ids,
+    door_unreached_notices,
     no_call_is_a_result,
 )
 from .contract import AgentContract
@@ -2158,7 +2159,12 @@ class HostedChatCallRunner:
             world_record = dict(NOT_RECORDED)
         unenforced: list[dict[str, str]] = []
         stopped_notices: list[dict[str, Any]] = []
+        door_unreached: list[dict[str, Any]] = []
         if proxied:
+            # Read before read_worker_stops seals _alk_trial_faults (which bumps xmin).
+            door_unreached = await asyncio.to_thread(
+                door_unreached_notices, runtime, transcript.calls
+            )
             # Off the loop: the seal may wait on a worker's stop under way, and other calls share this loop.
             stops = await asyncio.to_thread(read_worker_stops, runtime, trial_started)
             stopped = [
@@ -2313,7 +2319,7 @@ class HostedChatCallRunner:
         )
         # Whether the environment's browser was started, and used. Said, not graded: a task may need no browsing, so
         # an unused browser does not change the trial's reading, only what it reports.
-        said += browser_notices(runtime)
+        said += browser_notices(runtime) + door_unreached
         if mcp_driver_kind is not None:
             mcp_notice: dict[str, Any] = {
                 "code": "mcp_driver",

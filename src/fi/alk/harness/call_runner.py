@@ -56,6 +56,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Iterable, Mapping, Protocol, Sequence
+from urllib import parse as urlparse
+from urllib import request as urlrequest
 
 from fi import agentcc, simulate
 from fi._diagnostics import sanitize_diagnostic
@@ -97,6 +99,7 @@ from .egress_failure import (
     runtime_proxy_blocked_hosts,
 )
 from .failure_reasons import NO_ERROR_GIVEN
+from .in_process_door import clean_tool_names
 from .world_door import (
     logged_ok,
     logged_outcome,
@@ -3244,6 +3247,32 @@ UNMEASURED_NOTICES = (
 def world_failure_reasons(notices: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
     """Why the door failed on the agent's calls by its own fault, one reason per `world_failed` notice."""
     return tuple(str(one.get("message")) for one in notices if one.get("code") == "world_failed")
+
+
+DOOR_UNREACHED_NOTICE = "door_unreached_tools"
+
+
+def door_unreached_notices(runtime: Any, calls: Sequence[Any] = ()) -> list[dict[str, Any]]:
+    """Read the door's per-trial receipt and report called bound tools it never reached."""
+    ep = (getattr(runtime, "endpoints", None) or {}).get("world_door")
+    address = str(getattr(ep, "address", "") or "").rstrip("/")
+    called = sorted(clean_tool_names([getattr(c, "name", "") for c in calls]))
+    if not address or not called:
+        return []
+    url = f"{address}/receipt?{urlparse.urlencode({'called': ','.join(called)})}"
+    try:
+        with urlrequest.urlopen(url, timeout=2.0) as resp:
+            payload = json.loads(resp.read() or b"{}")
+    except Exception:  # noqa: BLE001 - older doors answer 404; never fail a trial
+        return []
+    if not isinstance(payload, Mapping) or payload.get("trial_known") is False:
+        return []
+    bound, reached = clean_tool_names(payload.get("bound")), clean_tool_names(payload.get("reached"))
+    unreached = sorted((bound & set(called)) - reached)
+    if not unreached:
+        return []
+    return [{"code": DOOR_UNREACHED_NOTICE, "tools": unreached, "bound": sorted(bound), "reached": sorted(reached),
+             "message": f"The world's door never reached these bound tools during this trial: {', '.join(unreached)}."}]
 
 
 def world_failure_notices(log: Sequence[Mapping[str, Any]] | None) -> list[dict[str, str]]:
@@ -7431,6 +7460,7 @@ class CallRunnerImpl:
             + hand_off_notices(runtime)
             + tool_span_notices(runtime, calls, silent=False)
             + world_failure_notices(action_log)
+            + await asyncio.to_thread(door_unreached_notices, runtime, calls)
         )
         # Hand-off records are not the world's actions: marks pair the graded calls with the action log.
         # Nor are the platform's own actions, which have no row there: one would leave
