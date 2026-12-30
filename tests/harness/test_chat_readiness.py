@@ -3583,3 +3583,294 @@ def test_bug26_probe_chat_ingress_rejects_raw_jsonrpc_error_and_allows_prose(
         }
     )
     assert chat_readiness._jsonrpc_protocol_workflow_error(good_transcript) is None
+
+
+@pytest.mark.parametrize(
+    ("status", "excerpt", "expected"),
+    [
+        # Exact fastapi-with-fatmcp-agent Bug #42 incident payload
+        (
+            503,
+            '{"detail": "无法连接到MCP SSE服务器: Failed to connect using <SSE(url=\'http://localhost:8001/sse\')>: unhandled errors in a TaskGroup (1 sub-exception)"}',
+            "local_companion_service_unavailable",
+        ),
+        (
+            502,
+            "httpx.ConnectError: All connection attempts failed (http://127.0.0.1:8001/sse)",
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            "ConnectionError: Failed to connect to http://127.0.1.1:8001/mcp",
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            "Failed to connect using <SSE(url='http://[::1]:8001/sse')>",
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            "Error: connect ECONNREFUSED ::1:8001",
+            "local_companion_service_unavailable",
+        ),
+        (
+            504,
+            "Unable to connect to http://0.0.0.0:8001/sse",
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            "Connection refused: http://host.docker.internal:8001/sse",
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            'connection to server at "127.0.0.1", port 8001 failed: Connection refused',
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            "Connect call failed ('127.0.0.1', 8001)",
+            "local_companion_service_unavailable",
+        ),
+        # Real external hosts and spoofed loopback-prefix domains MUST remain external_service_unavailable
+        (
+            503,
+            "Failed to connect using <SSE(url='https://api.example.com/sse')>",
+            "external_service_unavailable",
+        ),
+        (
+            503,
+            "Failed to connect to https://localhost.example.com/sse",
+            "external_service_unavailable",
+        ),
+        (
+            503,
+            "Failed to connect to https://evil-localhost.com/sse",
+            "external_service_unavailable",
+        ),
+        (
+            503,
+            "Failed to connect to http://127.0.0.1.evil.com:8001/sse",
+            "external_service_unavailable",
+        ),
+        (
+            503,
+            "Connection refused: 2001:db8::1",
+            "external_service_unavailable",
+        ),
+        (
+            503,
+            "Connection refused: ::1:abcd",
+            "external_service_unavailable",
+        ),
+        # Proxy errors through ALK's loopback egress proxy MUST remain external_service_unavailable
+        (
+            502,
+            "ProxyError: Cannot connect to proxy http://127.0.0.1:41234",
+            "external_service_unavailable",
+        ),
+        (
+            502,
+            "Tunnel connection failed: 502 via 127.0.0.1:41234",
+            "external_service_unavailable",
+        ),
+        # Unrelated loopback mention on a different line from an external failure MUST remain external_service_unavailable
+        (
+            503,
+            "Failed to connect to https://api.openai.com/v1\nListening on http://127.0.0.1:8080",
+            "external_service_unavailable",
+        ),
+    ],
+)
+def test_failure_code_classifies_local_companion_vs_external_outage(
+    status: int, excerpt: str, expected: str
+) -> None:
+    trace = {
+        "status_code": status,
+        "failure_stage": "http",
+        "network_error": False,
+        "error": f"HTTP {status}",
+        "response_excerpt": excerpt,
+    }
+    assert _failure_code(trace) == expected
+
+
+def test_failure_code_excludes_harness_owned_loopback_ports() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.process_runtime import (
+        EnvironmentRuntime,
+        RuntimeEndpoint,
+        RuntimeState,
+    )
+
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-1",
+        world_index=0,
+        bundle_digest="d" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "postgres": RuntimeEndpoint(
+                capability="postgres",
+                protocol="tcp",
+                address="postgresql://postgres:pw@127.0.0.1:14002/world",
+                tool_address="postgresql://tool:pw@127.0.0.1:14002/world",
+                door_address="postgresql://door:pw@127.0.0.1:14003/world",
+            ),
+            "door": RuntimeEndpoint(
+                capability="door",
+                protocol="http",
+                address="http://127.0.0.1:15010",
+            ),
+            "mock_api": RuntimeEndpoint(
+                capability="mock_api",
+                protocol="http",
+                address="http://127.0.0.1:15011",
+            ),
+            "agent": RuntimeEndpoint(
+                capability="agent",
+                protocol="http",
+                address="http://127.0.0.1:15001",
+            ),
+        },
+    )
+    runtime._egress_proxy = SimpleNamespace(
+        server=SimpleNamespace(server_address=("127.0.0.1", 41234))
+    )
+
+    excluded = chat_readiness._runtime_harness_loopback_ports(
+        runtime,
+        endpoint="http://127.0.0.1:15001/api/agent/process",
+        interface=SimpleNamespace(port=8080),
+    )
+    assert {14002, 14003, 15010, 15011, 15001, 41234, 8080} <= excluded
+
+    # Harness-owned Postgres (psycopg & asyncpg formats), door, proxy, and agent ports stay retryable.
+    for excerpt in (
+        'connection to server at "127.0.0.1", port 14002 failed: Connection refused',
+        "Connect call failed ('127.0.0.1', 14002)",
+        "Connection refused: http://127.0.0.1:15010/call",
+        "Cannot connect to host 127.0.0.1:41234",
+        "Connection refused to 127.0.0.1",  # portless ambiguous error fails safe when excluded non-empty
+    ):
+        trace = {
+            "status_code": 503,
+            "failure_stage": "http",
+            "network_error": False,
+            "response_excerpt": excerpt,
+        }
+        assert _failure_code(trace, excluded_ports=excluded) == "external_service_unavailable", (
+            excerpt
+        )
+
+    # Unmanaged companion MCP server on port 8001 routes to local_companion_service_unavailable
+    # (retried first for slow-starting companions, then escalated to runtime repair!).
+    companion_trace = {
+        "status_code": 503,
+        "failure_stage": "http",
+        "network_error": False,
+        "response_excerpt": (
+            "Failed to connect using <SSE(url='http://localhost:8001/sse')>: "
+            "unhandled errors in a TaskGroup"
+        ),
+    }
+    assert (
+        _failure_code(companion_trace, excluded_ports=excluded)
+        == "local_companion_service_unavailable"
+    )
+
+    # network_error=True and stage='tool_events' remain external_service_unavailable even for port 8001.
+    assert (
+        _failure_code(
+            {**companion_trace, "network_error": True}, excluded_ports=excluded
+        )
+        == "external_service_unavailable"
+    )
+    assert (
+        _failure_code(
+            {**companion_trace, "failure_stage": "tool_events"}, excluded_ports=excluded
+        )
+        == "external_service_unavailable"
+    )
+
+
+def test_local_companion_service_unavailable_retries_then_escalates_to_runtime_repair() -> None:
+    """Bug #42 P1-2: slow-starting companion retries first, then escalates to runtime repair."""
+    from fi.alk.harness.authoring_runtime_validation import _needs_runtime_plan_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+    from fi.alk.harness.repair_controller import (
+        CandidateObservation,
+        RepairAction,
+        RepairBudgets,
+        RepairController,
+        RepairPhase,
+    )
+
+    diag = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="local_companion_service_unavailable",
+        message="Failed to connect using <SSE(url='http://localhost:8001/sse')>",
+    )
+    assert diag.retryable is True
+    assert _needs_runtime_plan_repair((diag,)) is True
+
+    controller = RepairController(
+        RepairBudgets(infrastructure_retries_per_candidate=2, environment_patches=4)
+    )
+    obs = CandidateObservation(
+        candidate_hash="cand-companion",
+        phase=RepairPhase.ENVIRONMENT,
+        diagnostics=(diag,),
+    )
+    # First two failures retry infrastructure (allows a slow-starting companion to boot).
+    assert controller.decide(obs).action is RepairAction.RETRY_INFRASTRUCTURE
+    assert controller.decide(obs).action is RepairAction.RETRY_INFRASTRUCTURE
+    # Third failure (retries exhausted) escalates to runtime repair instead of rejecting.
+    decision = controller.decide(obs)
+    assert decision.action is RepairAction.PATCH_ENVIRONMENT
+
+
+def test_probe_chat_workflow_handler_child_abort_before_runner_assignment_no_unbound_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #42 P1-1: CallAborted from handler_child_for before runner init raises RuntimeValidationError."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.call_runner import CallAborted
+
+    def _boom(*_a, **_kw):
+        raise CallAborted("handler child could not start", code="handler_world_unscoped")
+
+    monkeypatch.setattr("fi.alk.harness.chat_call_runner.handler_child_for", _boom)
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    scenario = SimpleNamespace(scenario_key="sc-1", name="sc-1")
+    job = SimpleNamespace(require_tool_workflow=False)
+    runtime = SimpleNamespace(endpoints={}, _egress_proxy=None)
+
+    with pytest.raises(RuntimeValidationError, match="handler child could not start"):
+        asyncio.run(
+            chat_readiness.probe_chat_workflow(
+                job=job,
+                source=tmp_path,
+                bundle=bundle,
+                authoring=authoring,
+                work_directory=tmp_path,
+                scenario=scenario,
+                runtime=runtime,
+                candidate_hash="cand-1",
+                bundle_digest="bundle-1",
+                secret_values={},
+                redaction_values={},
+            )
+        )

@@ -2018,7 +2018,7 @@ def _validate_ingress_command(root, runtime, evidence_files, *, declared: str | 
     else:
         from ._toml import tomllib
 
-    from .framework_servers import adk_server_evidenced
+    from .framework_servers import adk_server_evidenced, langgraphjs_server_evidenced
 
     command = _strip_runner_prefix(list(runtime.command))
     if not command:
@@ -2127,6 +2127,13 @@ def _validate_ingress_command(root, runtime, evidence_files, *, declared: str | 
         )
     )
     if adk_server_evidenced(root, command, runtime.workdir, evidence_text):
+        return
+    runtime_payload = (
+        runtime.model_dump()
+        if hasattr(runtime, "model_dump")
+        else {"command": list(runtime.command), "workdir": runtime.workdir}
+    )
+    if langgraphjs_server_evidenced(root, runtime_payload, evidence_files):
         return
     for path in evidence_files:
         if path.stat().st_size > 1_000_000:
@@ -3025,6 +3032,44 @@ def _is_allowed_ingress_execution(
     return False
 
 
+_GAVE_UP_ENDED_RE = re.compile(r'"ended"\s*:\s*"gave-up"')
+_MESSAGES_KEY_RE = re.compile(r'"messages"\s*:')
+
+
+def _diagnostic_indicates_broken_command_ingress(
+    diagnostics: Sequence[HarnessDiagnostic],
+) -> bool:
+    """Return True when a ``chat_tool_evidence_unverified`` diagnostic shows ``ended == 'gave-up'``.
+
+    Reads the last ``<untrusted_transcript>`` payload so untrusted error text before the harness
+    transcript block cannot spoof the signal. Parses JSON when untruncated, and when truncated at
+    6000 chars inspects only the prefix preceding ``"messages":`` (``sort_keys=True`` places
+    ``"ended"`` before ``"messages"``, even when ``"call_actors"`` is present).
+    """
+    for item in diagnostics:
+        if item.code != "chat_tool_evidence_unverified":
+            continue
+        message = item.redacted_message or ""
+        if "<untrusted_transcript>" not in message:
+            continue
+        payload = message.rsplit("<untrusted_transcript>", 1)[-1]
+        payload = payload.split("</untrusted_transcript>", 1)[0].strip()
+        if not payload:
+            continue
+        try:
+            parsed = json.loads(payload)
+        except ValueError:
+            # Truncated transcript: only inspect top-level header before `"messages":`.
+            match = _MESSAGES_KEY_RE.search(payload)
+            prefix = payload[: match.start()] if match is not None else payload
+            if _GAVE_UP_ENDED_RE.search(prefix):
+                return True
+        else:
+            if isinstance(parsed, dict) and parsed.get("ended") == "gave-up":
+                return True
+    return False
+
+
 def _command_can_offer_callable_repair(
     contract: AgentContract, allowed_diagnostic_codes: set[str]
 ) -> bool:
@@ -3037,18 +3082,37 @@ def _command_can_offer_callable_repair(
     )
 
 
-def _command_to_callable_tool_evidence_repair_allowed(
+def _command_tool_evidence_ingress_repair_allowed(
     contract: AgentContract,
     patch_runtime: Runtime | None,
     allowed_diagnostic_codes: set[str],
+    *,
+    diagnostics: Sequence[HarnessDiagnostic] = (),
 ) -> bool:
-    return (
-        _command_can_offer_callable_repair(contract, allowed_diagnostic_codes)
-        and patch_runtime is not None
-        and patch_runtime.interface is not None
-        and patch_runtime.interface.kind == "callable"
+    if (
+        not _command_can_offer_callable_repair(contract, allowed_diagnostic_codes)
+        or patch_runtime is None
+        or patch_runtime.interface is None
+    ):
+        return False
+    # Path A: existing Python command -> callable switch.
+    if (
+        patch_runtime.interface.kind == "callable"
         and bool((patch_runtime.interface.entrypoint or "").strip())
         and not patch_runtime.command
+    ):
+        return True
+    # Path B: broken command ingress -> http server or corrected interactive command.
+    # Node kind="command" cannot use kind="callable" (NODE_CALLABLE_REFUSAL) or mode=runtime_plan
+    # (HTTP-only observation repair), so it gets this path symmetrically with Python's callable
+    # switch. Python kind="command" gets Path B specifically when the transcript ended "gave-up".
+    return (
+        patch_runtime.interface.kind in {"http", "command"}
+        and bool(patch_runtime.command)
+        and (
+            _is_node_runtime(contract.runtime)
+            or _diagnostic_indicates_broken_command_ingress(diagnostics)
+        )
     )
 
 
@@ -3239,7 +3303,40 @@ def _validate_ingress_repair(
         or before.model_dump(exclude=ingress_fields)
         != after.model_dump(exclude=ingress_fields)
     ):
-        raise ValueError("runtime_repair_ingress_policy_changed")
+        after_framework_interface = (
+            _derived_framework_server_interface(root, contract, runtime, strict=True)
+            if (
+                framework_interface is None
+                and before is not None
+                and before.kind == "command"
+                and after is not None
+                and after.kind == "http"
+            )
+            else None
+        )
+        if after_framework_interface is None:
+            raise ValueError("runtime_repair_ingress_policy_changed")
+        # Switching from a non-framework ingress (e.g. broken command) to a canonical framework
+        # server (e.g. langgraphjs dev) that requires canonical setup_requests / include_tools=False:
+        # enforce exact match against the canonical derived interface (blocking spoofed
+        # completed_tools or arbitrary setup_requests) and ensure no prior custom auth/policy is dropped.
+        compare_exclude = (
+            _FRAMEWORK_SERVER_REPAIR_INTERFACE_FIELDS | {"model"}
+            if after_framework_interface.model is None and after.model is not None
+            else _FRAMEWORK_SERVER_REPAIR_INTERFACE_FIELDS
+        )
+        if after.model_dump(exclude=compare_exclude) != after_framework_interface.model_dump(
+            exclude=compare_exclude
+        ):
+            raise ValueError("runtime_repair_framework_server_interface_immutable")
+        if (
+            before.local_auth is not None
+            or before.setup_secrets
+            or before.headers_template
+            or before.completed_tools is not None
+            or before.completed_tool_events is not None
+        ):
+            raise ValueError("runtime_repair_ingress_policy_changed")
     if after.kind == "command" and not runtime.command:
         raise ValueError("runtime_repair_ingress_entrypoint_evidence_required")
     if (
@@ -4087,6 +4184,7 @@ def validate_runtime_plan_patch(
     allow_failure_rule_repair: bool = False,
     check_secret_list: bool = True,
     observed: ObservedChange | None = None,
+    diagnostics: Sequence[HarnessDiagnostic] = (),
 ) -> AgentContract:
     """Validate a proposed plan without executing or changing submitted source.
 
@@ -4115,16 +4213,23 @@ def validate_runtime_plan_patch(
     allow_failure_rule_repair = (
         allow_failure_rule_repair and allowed_diagnostic_codes == {"chat_ingress_failed"}
     )
-    command_to_callable_seal = _command_to_callable_tool_evidence_repair_allowed(
-        contract, patch.runtime, allowed_diagnostic_codes
+    command_ingress_seal = _command_tool_evidence_ingress_repair_allowed(
+        contract,
+        patch.runtime,
+        allowed_diagnostic_codes,
+        diagnostics=diagnostics,
     )
     if ingress_repair and not (
         (
             allow_ingress_repair
             and allowed_diagnostic_codes
-            in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
+            in (
+                {"chat_ingress_failed"},
+                {"chat_ingress_timeout"},
+                {"local_companion_service_unavailable"},
+            )
         )
-        or command_to_callable_seal
+        or command_ingress_seal
     ):
         raise ValueError("runtime_repair_ingress_repair_not_allowed")
     if patch.base_contract_hash != _contract_hash(contract):
@@ -4134,6 +4239,7 @@ def validate_runtime_plan_patch(
         adk_server_evidenced,
         langgraph_config_problem,
         langgraphjs_cli_command_problem,
+        langgraphjs_server_evidenced,
     )
 
     # A `langgraph dev` server reads only a LangGraph JSON config: any other file is never the fix.
@@ -4201,7 +4307,7 @@ def validate_runtime_plan_patch(
             declared=declared,
             allow_failure_rule_repair=allow_failure_rule_repair,
         )
-        if command_to_callable_seal and (
+        if command_ingress_seal and (
             contract.runtime is None
             or patch.runtime.model_dump(exclude={"command", "execution", "interface"})
             != contract.runtime.model_dump(
@@ -4280,7 +4386,7 @@ def validate_runtime_plan_patch(
     if (
         allowed_diagnostic_codes == {"chat_tool_evidence_unverified"}
         and not provider_selector_repair
-        and not (ingress_repair and command_to_callable_seal)
+        and not (ingress_repair and command_ingress_seal)
     ):
         original = contract.runtime
         transport_fields = {
@@ -4307,11 +4413,16 @@ def validate_runtime_plan_patch(
             != original.interface.model_dump(exclude=mutable)
         ):
             if _command_can_offer_callable_repair(contract, allowed_diagnostic_codes):
+                if _is_node_runtime(original):
+                    raise ValueError(
+                        "runtime_repair_only_tool_observation_allowed: to switch a broken "
+                        "Node kind='command' ingress to an HTTP/framework server or working "
+                        "interactive CLI command, use mode=chat_ingress"
+                    )
                 raise ValueError(
                     "runtime_repair_only_tool_observation_allowed: to switch a kind='command' "
-                    "agent to a Python callable, use mode=chat_ingress with "
-                    "interface.kind='callable', interface.entrypoint='module:callable', "
-                    "execution='auto', and command=[]"
+                    "agent to a Python callable (or a working HTTP/command ingress after "
+                    "gave-up), use mode=chat_ingress"
                 )
             raise ValueError("runtime_repair_only_tool_observation_allowed")
         if not evidence_files or runtime.interface == original.interface:
@@ -4394,7 +4505,12 @@ def validate_runtime_plan_patch(
         and not observed_http_only
         and bool(
             allowed_diagnostic_codes
-            & {"credential_missing", "chat_ingress_failed", "chat_ingress_timeout"}
+            & {
+                "credential_missing",
+                "chat_ingress_failed",
+                "chat_ingress_timeout",
+                "local_companion_service_unavailable",
+            }
         )
         and _source_origin_header_patch(contract.runtime, runtime, evidence_files)
     )
@@ -4423,6 +4539,7 @@ def validate_runtime_plan_patch(
         & {
             "chat_ingress_failed",
             "chat_ingress_timeout",
+            "local_companion_service_unavailable",
             "credential_missing",
         }
     ):
@@ -4515,7 +4632,11 @@ def validate_runtime_plan_patch(
             }
             if (
                 allowed_diagnostic_codes
-                in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
+                in (
+                    {"chat_ingress_failed"},
+                    {"chat_ingress_timeout"},
+                    {"local_companion_service_unavailable"},
+                )
                 and original_interface.kind == "http"
                 and original_interface.protocol == "json_template"
             ):
@@ -4529,6 +4650,7 @@ def validate_runtime_plan_patch(
             if allowed_diagnostic_codes in (
                 {"chat_ingress_failed"},
                 {"chat_ingress_timeout"},
+                {"local_companion_service_unavailable"},
             ) and original_interface.kind in {"mcp", "callable"}:
                 mutable_interface.update({"entrypoint", "mcp_tool", "mcp_arg_name"})
             if runtime.interface.model_dump(
@@ -4705,6 +4827,7 @@ def validate_runtime_plan_patch(
             and launcher not in _SAFE_RUNTIME_LAUNCHERS
             and _TS_RUNNER_PACKAGES.get(launcher) not in allowed_node_packages
             and not adk_server_evidenced(root, list(runtime.command), runtime.workdir, declared)
+            and not langgraphjs_server_evidenced(root, runtime.model_dump(), evidence_files)
             and not _whole_word(
                 runtime.command[0].removeprefix(NODE_BIN_PREFIX), declared
             )
@@ -4949,6 +5072,7 @@ def apply_runtime_plan_patch(
     available_secret_aliases: frozenset[str] = frozenset(),
     allow_ingress_repair: bool = False,
     allow_failure_rule_repair: bool = False,
+    diagnostics: Sequence[HarnessDiagnostic] = (),
 ) -> AgentContract:
     """Atomically apply only a validated runtime metadata replacement."""
 
@@ -4966,6 +5090,7 @@ def apply_runtime_plan_patch(
         allow_failure_rule_repair=allow_failure_rule_repair,
         check_secret_list=True if observed is not None else not patch._kit_made,
         observed=observed,
+        diagnostics=diagnostics,
     )
     # write_contract writes beside the file, syncs it and moves it into place.
     return write_contract(repaired, contract_path.parent)
@@ -5680,6 +5805,7 @@ async def request_runtime_plan_patch(
     setup_investigation = allowed in (
         {"chat_ingress_failed"},
         {"chat_ingress_timeout"},
+        {"local_companion_service_unavailable"},
         {"credential_missing"},
     )
     if allow_ingress_repair and allowed == {"chat_ingress_failed"}:
@@ -5743,7 +5869,12 @@ async def request_runtime_plan_patch(
     if not (
         (
             allow_ingress_repair
-            and allowed in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
+            and allowed
+            in (
+                {"chat_ingress_failed"},
+                {"chat_ingress_timeout"},
+                {"local_companion_service_unavailable"},
+            )
         )
         or offer_command_to_callable
     ):
@@ -5788,6 +5919,7 @@ async def request_runtime_plan_patch(
                 available_secret_aliases=available_secret_aliases,
                 allow_ingress_repair=allow_ingress_repair,
                 allow_failure_rule_repair=allow_failure_rule_repair,
+                diagnostics=diagnostics,
             )
         except Exception as exc:
             return {
@@ -5906,6 +6038,7 @@ policy fields unchanged."""
     if allow_ingress_repair and allowed in (
         {"chat_ingress_failed"},
         {"chat_ingress_timeout"},
+        {"local_companion_service_unavailable"},
     ):
         system_prompt += """ Before certification only, you may instead select mode=chat_ingress
 when the generated connection declaration itself is wrong. This is separate from runtime_plan
@@ -5947,7 +6080,42 @@ Python callable should you target path='/gradio_api/call/<api_name>' (never '/' 
 health_path='/gradio_api/info' (or '/'), and response_path='data.0...'."""
     if allowed == {"chat_tool_evidence_unverified"}:
         if offer_command_to_callable:
-            system_prompt += """ A private tool-workflow conversation captured no completed tool
+            if _is_node_runtime(contract.runtime):
+                system_prompt += """ A private tool-workflow conversation captured no completed tool
+execution while running a Node/JS kind='command' runtime (for example, a non-interactive demo
+script that ignores user messages). Inspect the repository for either:
+1. A source-evidenced HTTP or framework server (for LangGraph.js when langgraph.json and
+   @langchain/langgraph-cli exist in package.json, use mode=chat_ingress with
+   command=['./node_modules/.bin/langgraphjs', 'dev'] and the canonical LangGraph interface:
+   kind='http', protocol='json_template', port=2024,
+   path='/threads/{{langgraph_thread_id}}/runs/wait', health_path='/ok', include_tools=False,
+   setup_requests=[{'method': 'POST', 'path': '/threads', 'body_template': {},
+   'accepted_statuses': [200], 'capture': {'langgraph_thread_id': 'thread_id'}}],
+   request_template={'assistant_id': '<graph_name>', 'input': {'messages': [{'role': 'user',
+   'content': '{{new_message_content}}'}]}}, response_path='messages.-1.content'; cite both
+   langgraph.json and package.json), OR
+2. A working interactive CLI command (mode=chat_ingress, interface.kind='command' with a
+   source-evidenced package.json script such as ['pnpm', 'run', '<script>', '{{new_message_content}}']
+   or ['node', '<script>.js', '{{new_message_content}}'] and matching command_input).
+Do NOT use interface.kind='callable' for Node/JS. Keep every other runtime field
+(required_environment, install, extras, workdir, dependencies, config) identical, and never
+add completed_tools or completed_tool_events here. If no working HTTP or CLI entrypoint exists,
+stop without submitting a patch."""
+            elif _diagnostic_indicates_broken_command_ingress(diagnostics):
+                system_prompt += """ A private tool-workflow conversation ended with the customer
+giving up while running a kind='command' runtime (for example, a non-interactive demo script or
+library module). Inspect the repository and select mode=chat_ingress to switch to:
+- an importable Python chat callable (interface.kind='callable', entrypoint='module:callable',
+  protocol='fi.alk', command_input=None, execution='auto', command=[]), OR
+- a source-evidenced HTTP server (interface.kind='http' with real server command, port, path,
+  request_template, response_path), OR
+- a corrected interactive CLI command (interface.kind='command' with working command/command_input).
+Cite the source files defining the target entrypoint and keep every other runtime field
+(required_environment, install, extras, workdir, dependencies, config) identical. Never add
+completed_tools or completed_tool_events here. If no working entrypoint exists, stop without
+submitting a patch."""
+            else:
+                system_prompt += """ A private tool-workflow conversation captured no completed tool
 execution while running a kind='command' runtime. Inspect the target Python module to check
 whether the submitted command failed to invoke the agent because the file is a library module
 exporting a Python chat callable (e.g. module:run_agent or pkg.mod:Agent.chat). When source

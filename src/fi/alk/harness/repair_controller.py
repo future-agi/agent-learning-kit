@@ -428,7 +428,11 @@ class RepairController:
                     diagnostic.code
                     in {"process_dependency_timeout", "tool_endpoint_unreachable"}
                     or (
-                        diagnostic.code == "chat_ingress_timeout"
+                        diagnostic.code
+                        in {
+                            "chat_ingress_timeout",
+                            "local_companion_service_unavailable",
+                        }
                         and diagnostic.component == "chat_ingress"
                         and diagnostic.stage is HarnessStage.CONNECTING_AGENT
                     )
