@@ -1555,7 +1555,6 @@ class HostedChatRuntime:
                 self.workspace,
                 emit=emit,
                 secrets_path=secrets_path,
-                builder_adds_write_overlay=True,
             )
         except (CaptureFailureError, ReleaseError, ValueError, RuntimeError) as exc:
             safe_msg = redact_outbound_text(str(exc))

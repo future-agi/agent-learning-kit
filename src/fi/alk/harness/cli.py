@@ -491,8 +491,13 @@ async def _build(args: argparse.Namespace) -> int:
     print(f"out:   {destination}\n")
 
     source_root = _source_root(destination, args.path or "")
-    external_runtime = bool(getattr(args, "external_runtime", False))
-    from .build import uses_native_runtime
+    from .build import _is_hybrid_overlay_world, uses_native_runtime
+
+    # A hybrid website keeps the data its write overlay changes in this world. An external
+    # runtime's world refuses tables, records and reference solutions.
+    external_runtime = bool(
+        getattr(args, "external_runtime", False)
+    ) and not _is_hybrid_overlay_world(contract, destination)
 
     native_runtime = uses_native_runtime(contract, source_root)
     try:

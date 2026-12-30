@@ -551,14 +551,8 @@ async def run_website_capture_pipeline(
     secrets_path: Path | None = None,
     environment: Mapping[str, str] | None = None,
     write_overlay: Sequence[Mapping[str, Any]] | None = None,
-    builder_adds_write_overlay: bool = False,
 ) -> dict[str, Any]:
-    """Run the source-less URL-to-Gym capture -> classify -> replay-compile pipeline.
-
-    A hybrid site needs a write overlay. Without ``write_overlay`` it is refused, unless
-    ``builder_adds_write_overlay`` says the next stage can create tables and save the routes;
-    ``clone_integrity`` then fails the bundle until they are saved.
-    """
+    """Run the source-less URL-to-Gym capture -> classify -> replay-compile pipeline."""
     website = getattr(getattr(job, "source", None), "website", None)
     if website is None:
         raise ValueError("source_locator_missing: website")
@@ -640,15 +634,6 @@ async def run_website_capture_pipeline(
             else UrlGymTrack(str(decision.track))
         )
 
-        # The contract tells the agent to use the captured write endpoints, so a world where
-        # nothing will ever answer them is refused here instead of compiled as plain replay.
-        if (
-            track is UrlGymTrack.HYBRID
-            and not write_overlay
-            and not builder_adds_write_overlay
-        ):
-            raise ValueError("url_gym_mode_infeasible:hybrid_overlay_unavailable")
-
         if contract_synthesizer is not None:
             contract = await _await_if_needed(contract_synthesizer(blueprint, decision))
         else:
@@ -689,7 +674,8 @@ async def run_website_capture_pipeline(
                 root_provenance_path.unlink(missing_ok=True)
                 raise
 
-    # 3. compiling_replay (when REPLAY or HYBRID)
+    # 3. compiling_replay (when REPLAY or HYBRID). A hybrid world may start with an empty write
+    # overlay: the world builder fills it, and clone_integrity fails the bundle until it does.
     compile_result: Any = None
     if needs_replay_compile:
         emit(
