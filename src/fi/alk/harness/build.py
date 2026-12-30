@@ -32,11 +32,18 @@ from .world.tools import (
     WORLD_SERVER,
     _is_replay_site,
     _requires_simulated_site,
+    _website_track,
     ignored_filesystem_base_data_note,
     world_tools,
 )
 
 SKILL = "build-environment"
+
+# A site handler is written and tried on SQLite, which numbers rows by itself, and runs on PostgreSQL.
+_OWN_ROW_IDS = (
+    "A handler gives every row it inserts its own key, for example the highest id plus one: the "
+    "database the finished environment runs on does not number rows by itself."
+)
 
 
 def uses_native_runtime(contract: AgentContract, source_root: str) -> bool:
@@ -382,7 +389,7 @@ def open_stage(
             "observable conversation and provider tool events. The real calls, not a local "
             "stand-in, exercise the provider tools."
         )
-    elif deferred_runtime:
+    elif deferred_runtime and not _website_track(contract):
         environment_note = (
             "\n\n## Runtime deferred to hosted execution\n\n"
             "The submitted repository processes and declared services will be built, started "
@@ -434,6 +441,15 @@ def open_stage(
             "empty placeholders). Remember: site_server ONLY accepts POST /api/<tool> with JSON "
             'body and returns {"ok": true, "result": <handler_dict>} (always unwrap data.result, '
             "never use GET /api/<tool>). Call save_site before save_world."
+        )
+    if _website_track(contract) == "clone":
+        environment_note += (
+            "\n\n## URL-to-Gym Clone World\n\n"
+            "This environment is a rebuilt copy of a captured website. Read the captured pages with "
+            "`inspect_blueprint` (`summary`, `states`, `flows`, `endpoints`, `mutations`) and write "
+            "each captured route as its own page with write_site_file (`/products` is "
+            "`products/index.html`), with the headings, links, buttons and layout of the capture: the "
+            "finished environment is compared with the captured pages. " + _OWN_ROW_IDS
         )
     if _is_hybrid_overlay_world(contract, destination):
         environment_note += (
@@ -552,6 +568,13 @@ def opening(
             "Do not seed a shadow database or replay provider tools here. Add shared judged "
             "conversation/tool-observation sub-goals, write the simulator prompt, check the "
             "empty world, and save it."
+        )
+    if deferred_runtime and _website_track(contract):
+        return (
+            f"Build the {_website_track(contract)} environment of the captured website for "
+            f"{contract.agent!r}.\n\n"
+            "Follow the URL-to-Gym steps in your instructions. Write the simulator prompt, the "
+            "shared sub-goals and any world checks, then call save_site, check_world and save_world."
         )
     if deferred_runtime:
         return (

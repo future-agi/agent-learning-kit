@@ -179,6 +179,7 @@ def test_static_files_spa_fallback_and_path_traversal_refusal(tmp_path: Path) ->
         r_css = client.get("/styles.css", headers=headers)
         r_js = client.get("/app.js", headers=headers)
         r_missing_asset = client.get("/missing.js", headers=headers)
+        r_favicon = client.get("/favicon.ico", headers=headers)
         r_encoded_escape = client.get("/%2e%2e/outside.txt", headers=headers)
         r_slash_escape = client.get("/..%2Foutside.txt", headers=headers)
         r_nested_escape = client.get("/sub/%2e%2e/%2e%2e/outside.txt", headers=headers)
@@ -190,6 +191,7 @@ def test_static_files_spa_fallback_and_path_traversal_refusal(tmp_path: Path) ->
     assert r_css.status_code == 200 and "text/css" in r_css.headers["content-type"]
     assert r_js.status_code == 200 and "javascript" in r_js.headers["content-type"]
     assert r_missing_asset.status_code == 404
+    assert r_favicon.status_code == 204
     for resp in (r_encoded_escape, r_slash_escape, r_nested_escape, r_symlink_escape):
         assert resp.status_code == 404
         assert "secret" not in resp.text

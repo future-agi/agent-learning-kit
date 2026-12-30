@@ -49,7 +49,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     strip_egress_blocked_note,
 )
-from .browser_environment import remote_cua_surface
+from .browser_environment import is_website_job, remote_cua_surface
 from .chat_ingress_scan import has_alternative_ingress_for_unfillable_callable
 from .contract import AgentContract
 from .diagnostics import (
@@ -360,7 +360,9 @@ def _write_runtime_evidence(
         )
     if chat_ingress is CheckStatus.NOT_APPLICABLE:
         limitations.append(
-            "chat ingress is not applicable to voice or external connect-only runtimes"
+            "chat ingress is not applicable: a website environment has no agent of its own"
+            if is_website_job(job)
+            else "chat ingress is not applicable to voice or external connect-only runtimes"
         )
     if external_provider or native_observation:
         source_schema_hash = manifest.provenance.source_digest
@@ -399,7 +401,9 @@ def _write_runtime_evidence(
         )
         if isinstance(invariant_doc, dict) and invariant_doc.get("status") == "not_applicable":
             source_invariants = CheckStatus.NOT_APPLICABLE
-            if remote_cua_surface(job) is not None and invariant_doc.get("reason"):
+            if (
+                remote_cua_surface(job) is not None or is_website_job(job)
+            ) and invariant_doc.get("reason"):
                 limitations.append(str(invariant_doc["reason"]))
             else:
                 limitations.append(
@@ -1566,19 +1570,8 @@ def _bind_certification_world_tools(
             for root in (bundle / "tool-server", authoring):
                 if root.is_dir():
                     site_tool_names.update(_load_site_handler_specs(root).keys())
-            if site_tool_names:
-                world.bind_site_tools(site_addr, site_key, sorted(site_tool_names))
-
-
-def _is_website_source(job: Any) -> bool:
-    """Whether ``job.source.kind`` is ``SourceKind.WEBSITE`` (or ``"website"``)."""
-    from .job import SourceKind
-
-    kind = getattr(getattr(job, "source", None), "kind", None)
-    if kind is SourceKind.WEBSITE:
-        return True
-    val = getattr(kind, "value", kind)
-    return isinstance(val, str) and val.strip().lower() == SourceKind.WEBSITE.value
+            # Bound without tools too: the checks find the site's address through the world.
+            world.bind_site_tools(site_addr, site_key, sorted(site_tool_names))
 
 
 def _extract_url_gym_metadata(job: Any, manifest: Any) -> Mapping[str, Any] | None:
@@ -2249,7 +2242,7 @@ async def _certify_surface(
             surface_executor.desktop = live_desktop
 
     pre_checks: tuple[Callable[..., Any], ...] = ()
-    is_website = _is_website_source(job)
+    is_website = is_website_job(job)
     url_gym_meta = _extract_url_gym_metadata(job, manifest)
     if is_website and url_gym_meta is None:
         # Fail closed: a SourceKind.WEBSITE build MUST NEVER skip clone_integrity
@@ -3982,6 +3975,9 @@ async def validate_once(
 
                 chat_ingress = CheckStatus.NOT_APPLICABLE
                 interface = contract.runtime.interface if contract.runtime else None
+                if is_website_job(job):
+                    # No agent to ask: certification plays each reference solution in the browser.
+                    return chat_ingress
                 if remote_cua_surface(job) is not None:
                     chat_ingress = await _probe_remote_cua_endpoint(
                         job=job,
@@ -4205,6 +4201,7 @@ async def validate_once(
                         reuse_only=reuse_invariants_only,
                         allow_empty_on_reuse=warn_on_source_invariants,
                         remote_surface=remote_cua_surface(job),
+                        website=is_website_job(job),
                     )
                 except SourceInvariantReviewEmptyError as exc:
                     if warn_on_source_invariants:

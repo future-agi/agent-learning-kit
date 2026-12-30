@@ -1777,10 +1777,15 @@ def _infer_site_handler_mutates(code: str) -> bool:
     )
 
 
+def _website_track(contract: AgentContract) -> str:
+    """How a website's environment is built (`replay`, `hybrid` or `clone`); "" for every other agent."""
+    url_gym = contract.base_environment.get("url_gym")
+    return str(url_gym.get("track") or "") if isinstance(url_gym, dict) else ""
+
+
 def _is_replay_site(contract: AgentContract) -> bool:
     """Whether the world only serves a website's captured pages, so it has no data to hold."""
-    url_gym = contract.base_environment.get("url_gym")
-    return isinstance(url_gym, dict) and url_gym.get("track") == "replay"
+    return _website_track(contract) == "replay"
 
 
 _MAX_WORLD_CHECK_REWRITES = 4

@@ -49,6 +49,9 @@ BUNDLE_V2_SCHEMA_VERSION = "futureagi.environment-bundle.v2"
 BUNDLE_V2_MANIFEST = "manifest.json"
 SCENARIO_INVARIANT_FAILURES = "scenario_invariant_failures"
 REMOTE_CUA_PACKAGING = "remote_cua_endpoint"
+WEBSITE_PACKAGING = "website"
+# Bundles without an agent process of their own: the harness starts each world's browser or desktop.
+HARNESS_SURFACE_PACKAGINGS = frozenset({REMOTE_CUA_PACKAGING, WEBSITE_PACKAGING})
 
 
 class BundleV2Error(RuntimeError):

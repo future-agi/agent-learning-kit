@@ -14,7 +14,10 @@ from test_cli_website_source import _materialized_blueprint
 from test_hosted_chat_website_capture_routing import _make_runtime, _website_job
 
 from fi.alk.harness import cli, scenarios
+from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+from fi.alk.harness.bundle_v2 import WEBSITE_PACKAGING
 from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
+from fi.alk.harness.process_runtime import _serves_captured_pages
 from fi.alk.harness.scenario_tools import SCENARIO_SERVER
 from fi.alk.harness.session import Stage
 from fi.alk.harness.url_gym import pipeline as url_gym_pipeline
@@ -24,6 +27,7 @@ from fi.alk.harness.world.snapshot import saved as world_saved
 from fi.alk.harness.world.tools import WORLD_SERVER
 
 SITE = "http://docs-example.test"
+CAPTURED_SITE = "https://docs.example.com"
 CLONE_WRITE_ENDPOINTS = 9  # One more than a site may have to stay on captured pages.
 PAGE = (
     b"<html><head><title>Docs Home</title></head><body><h1>Docs</h1>"
@@ -102,6 +106,18 @@ async def _build_clone_world(stage: Stage) -> None:
             "    return None if any(r['sku'] == 'SKU-0' for r in rows) else 'SKU-0 is missing'\n"
         ),
     )
+    await _use(
+        stage,
+        WORLD_SERVER,
+        "add_sub_goal",
+        name="item_added",
+        what="The item is in the cart.",
+        check=(
+            "def check(world, calls):\n"
+            "    rows = world.state().get('cart_items') or []\n"
+            "    return None if any(r['sku'] == 'SKU-1' for r in rows) else 'SKU-1 is missing'\n"
+        ),
+    )
     await _write_prompt_and_sub_goal(stage)
     await _use(stage, WORLD_SERVER, "save_site")
     await _use(stage, WORLD_SERVER, "save_world")
@@ -110,12 +126,12 @@ async def _build_clone_world(stage: Stage) -> None:
 REPLAY_TASK = {
     "instruction": "Open the Docs Guide page and confirm it.",
     "solution": [
-        {"tool": "browser_navigate", "arguments": {"url": f"{SITE}/start"}},
+        {"tool": "browser_navigate", "arguments": {"url": f"{CAPTURED_SITE}/start"}},
         {"tool": "browser_click", "arguments": {"selector": "#guide"}},
     ],
     "surface_task": {
         "category": "core_workflow",
-        "start_url": f"{SITE}/",
+        "start_url": f"{CAPTURED_SITE}/start",
         "verifiers": ["dom"],
         "verifier_specs": [
             {"name": "on_guide", "kind": "url", "url_contains": "/start"},
@@ -145,19 +161,35 @@ CLONE_TASK = {
         ],
     },
 }
+# Graded by code, with a solution only a browser can play.
+CLONE_BROWSER_TASK = {
+    **CLONE_TASK,
+    "instruction": "Put the printed guide in the cart.",
+    "solution": [
+        {"tool": "browser_navigate", "arguments": {"url": f"{SITE}/"}},
+        {"tool": "browser_click", "arguments": {"selector": "#add"}},
+    ],
+    "sub_goals": ["item_added"],
+    "negative_controls": [
+        {
+            "name": "only_looks",
+            "why": "opens the page and presses nothing",
+            "steps": [{"tool": "browser_navigate", "arguments": {"url": f"{SITE}/"}}],
+            "must_fail": ["item_added"],
+        }
+    ],
+}
 
 
-async def _write_scenario(stage: Stage, task: dict[str, Any]) -> None:
-    await _use(
-        stage,
-        SCENARIO_SERVER,
-        "submit_scenario",
-        name="visitor-task",
-        use_case="Navigate to /start (Docs Home) and inspect page content",
-        branch="signed out visitor",
-        tests="Whether the agent finishes the task through the page",
-        keywords=["guide"],
-        persona={
+async def _submit(stage: Stage, task: dict[str, Any]) -> dict[str, Any]:
+    tools = {one.name: one.handler for one in stage.spec.servers[SCENARIO_SERVER].tools}
+    scenario = {
+        "name": "visitor-task",
+        "use_case": "Navigate to /start (Docs Home) and inspect page content",
+        "branch": "signed out visitor",
+        "tests": "Whether the agent finishes the task through the page",
+        "keywords": ["guide"],
+        "persona": {
             "name": "Maya Patel",
             "personality": "Detail-oriented",
             "occupation": "developer",
@@ -166,12 +198,17 @@ async def _write_scenario(stage: Stage, task: dict[str, Any]) -> None:
             "initial_message": "Hi, I need help on the docs site.",
             "languages": ["English"],
         },
-        fixture={"origin": "seed", "page": "/start"},
-        sub_goals=["task_done"],
-        setup_code="def setup(world):\n    pass\n",
-        ready_code="def ready(world):\n    return None\n",
-        **task,
-    )
+        "fixture": {"origin": "seed", "page": "/start"},
+        "sub_goals": ["task_done"],
+        "setup_code": "def setup(world):\n    pass\n",
+        "ready_code": "def ready(world):\n    return None\n",
+    }
+    return await tools["submit_scenario"]({**scenario, **task})
+
+
+async def _write_scenario(stage: Stage, task: dict[str, Any]) -> None:
+    reply = await _submit(stage, task)
+    assert not reply.get("is_error"), reply
     await _use(stage, SCENARIO_SERVER, "save_scenarios")
 
 
@@ -207,18 +244,30 @@ def runtime(tmp_path: Path, write_endpoints: int) -> Iterator[HostedChatRuntime]
     [
         (0, _build_replay_world, REPLAY_TASK, {}),
         (CLONE_WRITE_ENDPOINTS, _build_clone_world, CLONE_TASK, {"cart_items": 1}),
+        (CLONE_WRITE_ENDPOINTS, _build_clone_world, CLONE_BROWSER_TASK, {"cart_items": 1}),
     ],
-    ids=["replay", "clone"],
+    ids=["replay", "clone", "clone-played-in-the-browser"],
 )
-def test_unattended_website_build_saves_its_scenarios(
+def test_unattended_website_build_saves_its_scenarios_and_is_packaged(
     runtime: HostedChatRuntime,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     build_world: Any,
     task: dict[str, Any],
     tables: dict[str, int],
 ) -> None:
-    async def model(stage: Stage, _opening: str, **_kwargs: Any) -> None:
+    refused: list[str] = []
+
+    async def model(stage: Stage, opening: str, **_kwargs: Any) -> None:
+        # Nothing was submitted, so no text about a submitted repository or its runtime.
+        assert "submitted r" not in opening + stage.spec.system_prompt
         if SCENARIO_SERVER in stage.spec.servers:
+            if task is REPLAY_TASK:
+                wrong = {
+                    **task,
+                    "surface_task": {**task["surface_task"], "start_url": f"{SITE}/start"},
+                }
+                refused.append(str(await _submit(stage, wrong)))
             await _write_scenario(stage, task)
         else:
             await build_world(stage)
@@ -226,6 +275,7 @@ def test_unattended_website_build_saves_its_scenarios(
     monkeypatch.setattr(cli, "_converse", model)
     # The scenario stage writes a suite this small itself instead of handing it to writers.
     monkeypatch.setattr(scenarios, "HANDS_OUT_ABOVE", 5)
+    job = runtime._website_job_spec()
     status = asyncio.run(
         cli._auto(
             SimpleNamespace(
@@ -236,13 +286,18 @@ def test_unattended_website_build_saves_its_scenarios(
                 count=1,
                 model=None,
                 authoring_only=True,
-                job=runtime._website_job_spec(),
+                job=job,
                 runtime_readiness=None,
             )
         )
     )
 
     assert status == 0
+    # A captured site answers at the address it was captured from, never at its own `.test` host.
+    assert all(f"{CAPTURED_SITE}/start" in said for said in refused)
+    assert len(refused) == (task is REPLAY_TASK)
+    # The captured address opens the offline site, whichever way it is built.
+    assert job.metadata["site_host_aliases"]["docs.example.com"] == "docs-example.test"
     manifest = read_manifest(runtime.workspace)
     assert manifest["external_runtime"] is False
     assert manifest["tables"] == tables
@@ -250,6 +305,30 @@ def test_unattended_website_build_saves_its_scenarios(
     assert [step.tool for step in scenario.solution] == [
         step["tool"] for step in task["solution"]
     ]
+
+    # What validation does next, with the real compiler: a website job has no source files.
+    source = tmp_path / "no-source"
+    source.mkdir()
+    bundle = author_bundle_v2(
+        source=source,
+        job=job.model_copy(
+            update={
+                "scenario_count": 1,
+                "metadata": {**job.metadata, "generic_harness_v1": True},
+            }
+        ),
+        authoring=runtime.workspace,
+        output=tmp_path / "bundle",
+    )
+    assert bundle.metadata["packaging"] == WEBSITE_PACKAGING
+    assert bundle.runtime.control_service is None
+    assert [process.name for process in bundle.processes] == ["world-db", "site-server"]
+    migrations = "".join(
+        (tmp_path / "bundle" / path).read_text(encoding="utf-8")
+        for path in bundle.seed.stores[0].migrations
+    )
+    assert ("_alk_replay_cursors" in migrations) is (task is REPLAY_TASK)
+    assert _serves_captured_pages(tmp_path / "bundle") is (task is REPLAY_TASK)
 
 
 def test_replay_site_is_saved_without_tables_in_the_conversation(

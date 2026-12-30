@@ -77,7 +77,7 @@ from .world_roles import (
     WORLD_DATABASE_PARTS,
     database_variable_kept,
 )
-from .browser_environment import remote_cua_surface
+from .browser_environment import is_website_job, remote_cua_surface
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
     BUNDLE_V2_SCHEMA_VERSION,
@@ -102,6 +102,7 @@ from .bundle_v2 import (
     StartedCheck,
     StoreBaseline,
     StoreEntry,
+    WEBSITE_PACKAGING,
     compute_inputs_digest,
     load_bundle_v2,
     readiness_probe_path,
@@ -9735,7 +9736,8 @@ def resolve_environment_plan(
         and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
     )
     is_remote_cua = remote_cua_surface(job) is not None
-    if not (provider_connect_only or is_remote_cua):
+    is_website = is_website_job(job)
+    if not (provider_connect_only or is_remote_cua or is_website):
         if not compose and runtime_model.dockerfile:
             raise BundleAuthorError(
                 "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
@@ -9853,10 +9855,11 @@ def resolve_environment_plan(
             readiness=tuple(readiness),
         )
 
-    if is_remote_cua:
+    if is_remote_cua or is_website:
         # The harness drives the surface itself; there is no customer process to discover or launch.
+        # A website has no agent at all yet: its bundle holds the world, the site and the browser.
         return EnvironmentPlanV2(
-            packaging=REMOTE_CUA_PACKAGING,
+            packaging=REMOTE_CUA_PACKAGING if is_remote_cua else WEBSITE_PACKAGING,
             control_service=None,
             processes=tuple(processes),
             capabilities=capabilities,

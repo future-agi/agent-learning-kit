@@ -1918,6 +1918,31 @@ def test_a_new_bundle_s_migration_must_make_every_harness_column():
 
 
 @real_postgres
+def test_only_a_captured_site_s_seed_makes_the_replay_tables():
+    """The tables a captured site's server writes are the harness's own there, and a stranger's in any other bundle."""
+    seed = author.WORLD_SEED_PREFIX + author.REPLAY_WORLD_SEED_PREFIX + ACTORS_DDL
+    superuser, _migrator, baseline, checked, _before, run = _migrated(seed, "", adopt=False)
+    try:
+        with pytest.raises(pr.ProcessRuntimeError, match="_alk_replay_cursors is named like a harness table"):
+            pr._adopt_harness_tables(**checked, complete=True)
+        run(superuser, baseline, "ALTER TABLE public._alk_replay_cursors ADD COLUMN extra text")
+        with pytest.raises(pr.ProcessRuntimeError, match="_alk_replay_cursors has column extra"):
+            pr._adopt_harness_tables(**checked, complete=True, replay=True)
+        run(superuser, baseline, "ALTER TABLE public._alk_replay_cursors DROP COLUMN extra")
+        pr._adopt_harness_tables(**checked, complete=True, replay=True)
+        assert run(
+            superuser,
+            baseline,
+            "SELECT DISTINCT tableowner FROM pg_tables WHERE tablename LIKE '\\_alk\\_replay\\_%'",
+        ) == [(superuser.username,)]
+        run(superuser, baseline, "DROP TABLE public._alk_replay_misses")
+        with pytest.raises(pr.ProcessRuntimeError, match="_alk_replay_misses is missing"):
+            pr._adopt_harness_tables(**checked, complete=True, replay=True)
+    finally:
+        _dropped(superuser, baseline, run)
+
+
+@real_postgres
 def test_an_old_bundle_s_door_path_refuses_a_world_with_a_system_named_function(door_worlds, tmp_path: Path):
     """R4-5: a bundle sealed before the world's role ran its MCP tools runs them as the door, with `public` on the
     path; a world that defines a function named like a system one is refused there, so it never runs as the door."""
