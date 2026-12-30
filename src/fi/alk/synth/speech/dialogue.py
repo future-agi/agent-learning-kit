@@ -342,6 +342,8 @@ def _select_dialogue_flow(brief: str | None, *, domain: str, seed: int) -> str:
             return "neft_beneficiary_transfer"
         if re.search(r"\b(rtgs|supplier|vendor\s+payout)\b", cue):
             return "rtgs_vendor_payout"
+        if re.search(r"\b(kyc|re[\s_-]*verif)\b", cue):
+            return "kyc_account_reverification"
         if re.search(
             r"\b(gst\s+filing|gstr|gst\s+return|gst\s+credit|gst\s+compliance|gst\s+tax\s+payment|gst\s+correction|gst\s+invoice|tax\s+filing|gst)\b",
             cue,
@@ -349,7 +351,7 @@ def _select_dialogue_flow(brief: str | None, *, domain: str, seed: int) -> str:
             return "gst_filing_correction"
         if re.search(r"\b(tax\s+payment)\b", cue):
             return "corporate_tax_challan"
-        if re.search(r"\b(kyc|re[\s_-]*verif|compliance|limit\s+enhance|account\s+upgrade|onboarding)\b", cue):
+        if re.search(r"\b(compliance|limit\s+enhance|account\s+upgrade|onboarding)\b", cue):
             return "kyc_account_reverification"
     flow_rng = random.Random(int(seed) ^ 0xF10B4A)
     return flow_rng.choice(DIALOGUE_FLOW_IDS)

@@ -1249,7 +1249,7 @@ def test_w3_p1_1_damage_verifier_derives_tax_balance_and_clinical_lab_fields() -
     assert dec_bank.status is Status.PASSED
     assert dec_bank.provenance["details"]["derived_occluded_fields"] == ["closing_balance"]
 
-    # 4. Clinical lab deltas: analyte_ibil = TBIL - DBIL and analyte_glob = TPROT - ALB -> PASS!
+    # 4. W3R2-P1-1: Independently sampled lab analytes (IBIL, GLOB) are NOT falsely derived when occluded -> FAIL!
     lab_ref = {
         "analyte_tbil": "1.20",
         "analyte_dbil": "0.30",
@@ -1265,8 +1265,65 @@ def test_w3_p1_1_damage_verifier_derives_tax_balance_and_clinical_lab_fields() -
             metadata={"occluded_fields": ["analyte_ibil", "analyte_glob"], "pass_threshold": 0.90},
         )
     )
-    assert dec_lab.status is Status.PASSED
-    assert set(dec_lab.provenance["details"]["derived_occluded_fields"]) == {"analyte_ibil", "analyte_glob"}
+    assert dec_lab.status is Status.FAILED
+    assert set(dec_lab.provenance["details"]["hallucinated_occluded_fields"]) == {"analyte_ibil", "analyte_glob"}
+
+    # 5. W3R2-P2-1: When reverse_charge itself is occluded, do NOT derive tax_amount = grand_total - subtotal (0.00)!
+    rcm_occ_ref = {
+        "reverse_charge": None,
+        "subtotal": "100000.00",
+        "tax_amount": None,
+        "grand_total": "100000.00",
+    }
+    dec_rcm_occ = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps({"reverse_charge": None, "subtotal": "100000.00", "tax_amount": "0.00", "grand_total": "100000.00"}),
+            rcm_occ_ref,
+            metadata={"occluded_fields": ["reverse_charge", "tax_amount"], "pass_threshold": 0.75},
+        )
+    )
+    assert dec_rcm_occ.status is Status.FAILED
+    assert "tax_amount" in dec_rcm_occ.provenance["details"]["hallucinated_occluded_fields"]
+
+    # 6. N2 + W3R2-P1-2 + W3R2-P2-2 + P2-a quick unit guards
+    from fi.alk.harness.materialized_runner import _ReadOnlyHybridWorld
+    from fi.alk.harness.world.errors import WorldReadOnly
+    from fi.alk.synth.document.factory import _extract_brief_occlusion_target
+    from fi.alk.synth.multimodal.factory import materialize_visual
+    from fi.alk.synth.speech.dialogue import _select_dialogue_flow
+
+    assert (
+        _extract_brief_occlusion_target(
+            "Apply torn corner on the invoice without occluding grand_total",
+            ("grand_total", "vendor_gstin", "invoice_number"),
+        )
+        is None
+    )
+    assert (
+        _select_dialogue_flow(
+            "KYC re-verification for a GST-registered proprietor",
+            domain="hinglish_support",
+            seed=7,
+        )
+        == "kyc_account_reverification"
+    )
+    vis_imp = materialize_visual(
+        {
+            "domain": "ui",
+            "screen_type": "dashboard",
+            "overlays": ["modal"],
+            "ui_task_types": ["mcq"],
+            "prompt": "Identify the control that is currently blocked by the modal.",
+        },
+        seed=42,
+        split="train",
+    )
+    assert "blocked by the modal" not in vis_imp.prompt.lower()
+
+    ro_world = _ReadOnlyHybridWorld(object())
+    with pytest.raises(WorldReadOnly):
+        ro_world.query("WITH x AS (SELECT 1) DELETE FROM purchase_orders")
+
 
 
 

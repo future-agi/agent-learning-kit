@@ -2838,8 +2838,15 @@ def build_ui_tasks(
                     inline_match = re.search(r"(?:^|\s)[A-Da-d]\)\s+", stripped_custom)
                     if inline_match is not None:
                         stripped_custom = stripped_custom[: inline_match.start()].strip()
-                # W3-P1-2: Strip interrogative sentences ('?') from custom MCQ prompts so a
-                # builder-supplied question never stacks above or contradicts the generated MCQ.
+                # W3-P1-2 / W3R2-P1-2: Strip both interrogative ('?') and imperative task-directive
+                # sentences from custom MCQ prompts so a builder-supplied directive never stacks
+                # above or contradicts the generated overlay MCQ question.
+                imperative_mcq_re = re.compile(
+                    r"^(?:please\s+)?(?:identify|select|choose|pick|find|determine|report|state|"
+                    r"name|specify|indicate|tell|list|click|locate|return|answer|output|reply|"
+                    r"extract|read|check|verify)\b",
+                    re.IGNORECASE,
+                )
                 non_question_lines: list[str] = []
                 for line in stripped_custom.splitlines():
                     line_s = line.strip()
@@ -2848,7 +2855,9 @@ def build_ui_tasks(
                     kept_segs = [
                         seg.strip()
                         for seg in re.split(r"(?<=[.!?])\s+", line_s)
-                        if seg.strip() and "?" not in seg
+                        if seg.strip()
+                        and "?" not in seg
+                        and not imperative_mcq_re.match(seg.strip())
                     ]
                     if kept_segs:
                         non_question_lines.append(" ".join(kept_segs))

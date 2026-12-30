@@ -541,7 +541,8 @@ def stage_scenario_media(
 
 _MAX_STITCHED_WIDTH = 1600
 _MAX_STITCHED_HEIGHT = 7200
-_MAX_STITCH_PAGES = 6
+_MAX_STITCH_PAGES = 20
+_SINGLE_COLUMN_STITCH_LIMIT = 6
 _MAX_STITCH_OUTPUT_BYTES = 12 * 1024 * 1024  # 12 MiB cap (safely under 16 MiB)
 _STITCH_SEPARATOR_PX = 4
 _STITCH_BANNER_PX = 36
@@ -572,32 +573,39 @@ def stitch_multipage_images(
     max_pages: int = _MAX_STITCH_PAGES,
     max_bytes: int = _MAX_STITCH_OUTPUT_BYTES,
 ) -> bytes | None:
-    """Vertically stitch N page images into one clean composite image with page banners.
+    """Stitch N page images (2..20) into one clean composite image with page banners.
 
-    Draws a crisp 4px dark separator bar and a ``--- Page k of N ---`` banner between
-    pages, bounded by ``max_pages`` (default 6 so long documents are never squashed into
-    illegible strips), ``max_width``/``max_height``, and ``max_bytes`` (with progressive
-    downscale + JPEG fallback if PNG exceeds the byte cap). Returns ``None`` if fewer than
-    2 pages or more than ``max_pages`` are given, or if any page cannot be decoded as a
-    raster image.
+    For 2..6 pages, stitches vertically in a single column; for 7..20 pages (N1), lays
+    pages out in a crisp 2-column grid so long documents are never dropped to page 1 or
+    squashed into illegible strips. Draws a 4px dark separator bar and a
+    ``--- Page k of N ---`` banner on every page, bounded by ``max_width``/``max_height``
+    and ``max_bytes`` (with progressive downscale + JPEG fallback if PNG exceeds the cap).
     """
     if len(pages) < 2 or len(pages) > max(2, int(max_pages)):
         return None
     from PIL import Image, ImageDraw  # noqa: PLC0415
 
+    num_pages = len(pages)
+    cols = 2 if num_pages > _SINGLE_COLUMN_STITCH_LIMIT else 1
+    cap_w = max(1, int(max_width))
+    col_cap_w = (
+        max(1, (cap_w - _STITCH_SEPARATOR_PX) // 2)
+        if cols == 2
+        else cap_w
+    )
+
     # P2-6: Stream-decode and downscale each page immediately to cap peak memory.
     normalized: list[Any] = []
-    cap_w = max(1, int(max_width))
     try:
         for raw_bytes, _mime in pages:
             if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
                 return None
             with Image.open(io.BytesIO(raw_bytes)) as img:
                 rgb = img.convert("RGB")
-            if rgb.width > cap_w:
-                ratio = cap_w / float(rgb.width)
+            if rgb.width > col_cap_w:
+                ratio = col_cap_w / float(rgb.width)
                 new_h = max(1, int(round(rgb.height * ratio)))
-                rgb = rgb.resize((cap_w, new_h), Image.Resampling.LANCZOS)
+                rgb = rgb.resize((col_cap_w, new_h), Image.Resampling.LANCZOS)
             normalized.append(rgb)
     except Exception:  # noqa: BLE001
         return None
@@ -605,62 +613,131 @@ def stitch_multipage_images(
     if len(normalized) < 2:
         return None
 
-    target_w = max(1, max(im.width for im in normalized))
-    num_pages = len(normalized)
-    overhead_h = (
-        num_pages * _STITCH_BANNER_PX
-        + (num_pages - 1) * _STITCH_SEPARATOR_PX
-    )
-    pages_h = sum(im.height for im in normalized)
-    if pages_h + overhead_h > max_height and pages_h > 0:
-        avail_h = max(num_pages * 64, int(max_height) - overhead_h)
-        scale = avail_h / float(pages_h)
-        scaled: list[Any] = []
-        for im in normalized:
-            sw = max(1, int(round(im.width * scale)))
-            sh = max(1, int(round(im.height * scale)))
-            scaled.append(im.resize((sw, sh), Image.Resampling.LANCZOS))
-        normalized = scaled
-        target_w = max(im.width for im in normalized)
+    if cols == 1:
+        target_w = max(1, max(im.width for im in normalized))
+        overhead_h = (
+            num_pages * _STITCH_BANNER_PX
+            + (num_pages - 1) * _STITCH_SEPARATOR_PX
+        )
+        pages_h = sum(im.height for im in normalized)
+        if pages_h + overhead_h > max_height and pages_h > 0:
+            avail_h = max(num_pages * 64, int(max_height) - overhead_h)
+            scale = avail_h / float(pages_h)
+            scaled: list[Any] = []
+            for im in normalized:
+                sw = max(1, int(round(im.width * scale)))
+                sh = max(1, int(round(im.height * scale)))
+                scaled.append(im.resize((sw, sh), Image.Resampling.LANCZOS))
+            normalized = scaled
+            target_w = max(im.width for im in normalized)
 
-    total_h = sum(im.height for im in normalized) + overhead_h
-    canvas = Image.new("RGB", (target_w, total_h), color=(255, 255, 255))
-    draw = ImageDraw.Draw(canvas)
-    font = _load_stitch_font(16)
+        total_h = sum(im.height for im in normalized) + overhead_h
+        canvas = Image.new("RGB", (target_w, total_h), color=(255, 255, 255))
+        draw = ImageDraw.Draw(canvas)
+        font = _load_stitch_font(16)
 
-    y = 0
-    for idx, im in enumerate(normalized, start=1):
-        if idx > 1:
+        y = 0
+        for idx, im in enumerate(normalized, start=1):
+            if idx > 1:
+                draw.rectangle(
+                    [(0, y), (target_w - 1, y + _STITCH_SEPARATOR_PX - 1)],
+                    fill=(30, 41, 59),
+                )
+                y += _STITCH_SEPARATOR_PX
             draw.rectangle(
-                [(0, y), (target_w - 1, y + _STITCH_SEPARATOR_PX - 1)],
-                fill=(30, 41, 59),
+                [(0, y), (target_w - 1, y + _STITCH_BANNER_PX - 1)],
+                fill=(241, 245, 249),
             )
-            y += _STITCH_SEPARATOR_PX
-        # Banner strip: "--- Page k of N ---"
-        draw.rectangle(
-            [(0, y), (target_w - 1, y + _STITCH_BANNER_PX - 1)],
-            fill=(241, 245, 249),
-        )
-        draw.line(
-            [(0, y + _STITCH_BANNER_PX - 1), (target_w - 1, y + _STITCH_BANNER_PX - 1)],
-            fill=(203, 213, 225),
-            width=1,
-        )
-        label = f"--- Page {idx} of {num_pages} ---"
-        try:
-            bbox = draw.textbbox((0, 0), label, font=font)
-            tw = bbox[2] - bbox[0]
-            th = bbox[3] - bbox[1]
-        except Exception:  # noqa: BLE001
-            tw, th = len(label) * 8, 12
-        tx = max(8, (target_w - tw) // 2)
-        ty = y + max(2, (_STITCH_BANNER_PX - th) // 2 - 1)
-        draw.text((tx, ty), label, fill=(15, 23, 42), font=font)
-        y += _STITCH_BANNER_PX
+            draw.line(
+                [(0, y + _STITCH_BANNER_PX - 1), (target_w - 1, y + _STITCH_BANNER_PX - 1)],
+                fill=(203, 213, 225),
+                width=1,
+            )
+            label = f"--- Page {idx} of {num_pages} ---"
+            try:
+                bbox = draw.textbbox((0, 0), label, font=font)
+                tw = bbox[2] - bbox[0]
+                th = bbox[3] - bbox[1]
+            except Exception:  # noqa: BLE001
+                tw, th = len(label) * 8, 12
+            tx = max(8, (target_w - tw) // 2)
+            ty = y + max(2, (_STITCH_BANNER_PX - th) // 2 - 1)
+            draw.text((tx, ty), label, fill=(15, 23, 42), font=font)
+            y += _STITCH_BANNER_PX
 
-        x_off = max(0, (target_w - im.width) // 2)
-        canvas.paste(im, (x_off, y))
-        y += im.height
+            x_off = max(0, (target_w - im.width) // 2)
+            canvas.paste(im, (x_off, y))
+            y += im.height
+    else:
+        # 2-column contact-sheet grid for 7..20 page documents (N1)
+        rows_pairs = [normalized[i : i + 2] for i in range(0, num_pages, 2)]
+        num_rows = len(rows_pairs)
+        cell_w = max(1, max(im.width for im in normalized))
+        overhead_h = (
+            num_rows * _STITCH_BANNER_PX
+            + (num_rows - 1) * _STITCH_SEPARATOR_PX
+        )
+        row_img_heights = [max(im.height for im in pair) for pair in rows_pairs]
+        pages_h = sum(row_img_heights)
+        if pages_h + overhead_h > max_height and pages_h > 0:
+            avail_h = max(num_rows * 64, int(max_height) - overhead_h)
+            scale = avail_h / float(pages_h)
+            normalized = [
+                im.resize(
+                    (max(1, int(round(im.width * scale))), max(1, int(round(im.height * scale)))),
+                    Image.Resampling.LANCZOS,
+                )
+                for im in normalized
+            ]
+            rows_pairs = [normalized[i : i + 2] for i in range(0, num_pages, 2)]
+            cell_w = max(1, max(im.width for im in normalized))
+            row_img_heights = [max(im.height for im in pair) for pair in rows_pairs]
+
+        target_w = cell_w * 2 + _STITCH_SEPARATOR_PX
+        total_h = sum(row_img_heights) + overhead_h
+        canvas = Image.new("RGB", (target_w, total_h), color=(255, 255, 255))
+        draw = ImageDraw.Draw(canvas)
+        font = _load_stitch_font(15)
+
+        # Vertical center divider
+        draw.rectangle(
+            [(cell_w, 0), (cell_w + _STITCH_SEPARATOR_PX - 1, total_h - 1)],
+            fill=(30, 41, 59),
+        )
+        y = 0
+        page_num = 1
+        for r_idx, (pair, row_h) in enumerate(zip(rows_pairs, row_img_heights, strict=False)):
+            if r_idx > 0:
+                draw.rectangle(
+                    [(0, y), (target_w - 1, y + _STITCH_SEPARATOR_PX - 1)],
+                    fill=(30, 41, 59),
+                )
+                y += _STITCH_SEPARATOR_PX
+            for c_idx, im in enumerate(pair):
+                col_x = 0 if c_idx == 0 else cell_w + _STITCH_SEPARATOR_PX
+                draw.rectangle(
+                    [(col_x, y), (col_x + cell_w - 1, y + _STITCH_BANNER_PX - 1)],
+                    fill=(241, 245, 249),
+                )
+                draw.line(
+                    [(col_x, y + _STITCH_BANNER_PX - 1), (col_x + cell_w - 1, y + _STITCH_BANNER_PX - 1)],
+                    fill=(203, 213, 225),
+                    width=1,
+                )
+                label = f"--- Page {page_num} of {num_pages} ---"
+                try:
+                    bbox = draw.textbbox((0, 0), label, font=font)
+                    tw = bbox[2] - bbox[0]
+                    th = bbox[3] - bbox[1]
+                except Exception:  # noqa: BLE001
+                    tw, th = len(label) * 7, 12
+                tx = col_x + max(6, (cell_w - tw) // 2)
+                ty = y + max(2, (_STITCH_BANNER_PX - th) // 2 - 1)
+                draw.text((tx, ty), label, fill=(15, 23, 42), font=font)
+                x_off = col_x + max(0, (cell_w - im.width) // 2)
+                canvas.paste(im, (x_off, y + _STITCH_BANNER_PX))
+                page_num += 1
+            y += _STITCH_BANNER_PX + row_h
 
     out = io.BytesIO()
     canvas.save(out, format="PNG", optimize=True)
@@ -4791,7 +4868,14 @@ class _ReadOnlyHybridWorld:
         from .world.errors import WorldReadOnly  # noqa: PLC0415
 
         cleaned = str(sql or "").strip()
-        if not re.match(r"^(?:select|with|pragma\s+table_info)\b", cleaned, re.IGNORECASE):
+        if (
+            not re.match(r"^(?:select|with|pragma\s+table_info)\b", cleaned, re.IGNORECASE)
+            or re.search(
+                r"\b(?:insert|update|delete|drop|alter|replace|create|attach|detach|vacuum)\b",
+                cleaned,
+                re.IGNORECASE,
+            )
+        ):
             raise WorldReadOnly(f"mutating SQL reached read-only hybrid world: {cleaned[:80]!r}")
         conn = getattr(getattr(self._world, "store", None), "connection", None)
         if conn is None:

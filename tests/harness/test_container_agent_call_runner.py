@@ -1397,16 +1397,25 @@ def test_p1_5_http_json_accepts_multiple_files_default_field_and_stitch_bounds(
     assert body["page_count"] == 3
     assert len(body["media_pages"]) == 3
 
-    # Stitch page-count cap (> 6 pages returns None instead of squashing into unreadable strip)
-    seven_pages = [(p1.read_bytes(), "image/png") for _ in range(7)]
-    assert stitch_multipage_images(seven_pages) is None
-
-    # Stitch byte-cap compresses cleanly under max_bytes (downscale + JPEG fallback)
-    noisy_pages = []
+    # N1: 7..20 page docs stitch cleanly into a 2-column contact-sheet grid (never silently dropped to page 1),
+    # while > 20 pages (> MAX_MEDIA_PAGES) returns None.
     import io
     import random
 
     from PIL import Image
+
+    seven_pages = [(p1.read_bytes(), "image/png") for _ in range(7)]
+    stitched_7 = stitch_multipage_images(seven_pages)
+    assert stitched_7 is not None
+    with Image.open(io.BytesIO(stitched_7)) as grid_im:
+        # 2-column grid is wider than a single 120px page and has 4 rows (not 7 stacked)
+        assert grid_im.width == 120 * 2 + 4
+        assert grid_im.height < 7 * (80 + 36)
+    twenty_one_pages = [(p1.read_bytes(), "image/png") for _ in range(21)]
+    assert stitch_multipage_images(twenty_one_pages) is None
+
+    # Stitch byte-cap compresses cleanly under max_bytes (downscale + JPEG fallback)
+    noisy_pages = []
 
     rng = random.Random(7)
     for _ in range(2):

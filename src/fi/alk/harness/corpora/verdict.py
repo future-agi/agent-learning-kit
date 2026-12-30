@@ -2267,6 +2267,8 @@ def _derive_occluded_field_value(
         return None
 
     def _is_rcm_visible() -> bool:
+        if "reverse_charge" in occluded_keys:
+            return True
         rcm_raw = visible_ref.get("reverse_charge")
         if isinstance(rcm_raw, bool):
             return rcm_raw
@@ -2386,28 +2388,6 @@ def _derive_occluded_field_value(
             val = op_b + cr_t - cl_b
             return val if val >= Decimal("0") else None
         return None
-
-    # Clinical pathology derived analyte deltas (IBIL = TBIL - DBIL, GLOB = TPROT - ALB, NHDL = TCHOL - HDL)
-    for whole_k, part_a, part_b in (
-        ("analyte_tbil", "analyte_dbil", "analyte_ibil"),
-        ("analyte_tprot", "analyte_alb", "analyte_glob"),
-        ("analyte_tchol", "analyte_hdl", "analyte_nhdl"),
-    ):
-        if key == part_b:
-            w_v, a_v = _vis_dec(whole_k), _vis_dec(part_a)
-            if w_v is not None and a_v is not None and w_v >= a_v:
-                return w_v - a_v
-            return None
-        if key == part_a:
-            w_v, b_v = _vis_dec(whole_k), _vis_dec(part_b)
-            if w_v is not None and b_v is not None and w_v >= b_v:
-                return w_v - b_v
-            return None
-        if key == whole_k:
-            a_v, b_v = _vis_dec(part_a), _vis_dec(part_b)
-            if a_v is not None and b_v is not None:
-                return a_v + b_v
-            return None
 
     return None
 

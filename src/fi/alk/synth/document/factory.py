@@ -185,6 +185,12 @@ def infer_document_capture_profile_from_brief(text: str | None) -> str | None:
     return None
 
 
+_BRIEF_OCCLUSION_NEGATION_RE = re.compile(
+    r"\b(?:without|not|never|avoid(?:ing)?|no|preserve|preserving|keep(?:ing)?|unoccluded)\b",
+    re.IGNORECASE,
+)
+
+
 def _extract_brief_occlusion_target(
     text: str | None,
     available_keys: Sequence[str],
@@ -196,6 +202,9 @@ def _extract_brief_occlusion_target(
     avail_map = {str(k).lower(): str(k) for k in available_keys}
     for pat in _BRIEF_OCCLUSION_TARGET_PATTERNS:
         for m in pat.finditer(raw):
+            prefix_window = raw[max(0, m.start() - 32) : m.start()]
+            if _BRIEF_OCCLUSION_NEGATION_RE.search(prefix_window):
+                continue
             phrase = re.sub(r"[\s-]+", "_", m.group(1).strip().lower()).strip("_")
             words = phrase.split("_")
             for n_words in range(len(words), 0, -1):
