@@ -1304,8 +1304,14 @@ def test_provider_evidence_uses_explicit_target_api_configuration(monkeypatch) -
     assert livekit._target_evidence_base_url(retell_target) == "https://retell.example"
 
 
-def test_managed_case_dispatches_waits_and_cleans_up(monkeypatch) -> None:
+@pytest.mark.parametrize("target_deletes_room", [False, True])
+def test_managed_case_dispatches_waits_and_cleans_up(
+    monkeypatch, tmp_path, target_deletes_room
+) -> None:
     calls = []
+    clip = tmp_path / "ambience.wav"
+    clip.write_bytes(b"clip")
+    monkeypatch.setattr(livekit, "_BACKGROUND_AUDIO_CLEANUP_TIMEOUT_SECONDS", 1.0)
     audio_kind = livekit.rtc.TrackKind.KIND_AUDIO
 
     class FakeRoom:
@@ -1323,6 +1329,10 @@ def test_managed_case_dispatches_waits_and_cleans_up(monkeypatch) -> None:
                 )
             }
             self.listeners = {}
+            self.connected = True
+
+        def isconnected(self):
+            return self.connected
 
         async def connect(self, url, token):
             calls.append(("connect", url, token))
@@ -1349,6 +1359,7 @@ def test_managed_case_dispatches_waits_and_cleans_up(monkeypatch) -> None:
             calls.append(("create_room", request.name))
 
         async def delete_room(self, request):
+            room.connected = False
             calls.append(("delete_room", request.room))
 
     class FakeDispatchService:
@@ -1406,22 +1417,32 @@ def test_managed_case_dispatches_waits_and_cleans_up(monkeypatch) -> None:
         async def wait_for_inactive(self):
             calls.append(("inactive",))
 
+    class FakePlayer:
+        async def aclose(self):
+            calls.append(("stop_background_audio",))
+            if not room.isconnected():
+                # LiveKit never answers an unpublish on a deleted room.
+                await asyncio.Event().wait()
+
     class FakeCustomerAgent:
+        _stop_background_audio = livekit._TestRunnerAgent._stop_background_audio
+
         def __init__(self):
             self.end_requested = asyncio.Event()
             self.end_requested.set()
+            self._background_player = FakePlayer()
+            self._background_room = room
+            self._background_noise_file = str(clip)
 
         def end_of_call(self):
             pass
-
-        async def _stop_background_audio(self):
-            calls.append(("stop_background_audio",))
 
         async def start_session(self, _room, **_kwargs):
             return FakeSession()
 
         def open_conversation(self):
             calls.append(("open",))
+            room.connected = not target_deletes_room
 
     room = FakeRoom()
     api_client = FakeApiClient()
@@ -1461,8 +1482,9 @@ def test_managed_case_dispatches_waits_and_cleans_up(monkeypatch) -> None:
     # Metadata forwarding is covered by test_dispatch_metadata_* below; only a
     # target that opts in via AgentDefinition.dispatch_metadata gets a payload.
     assert dispatch[3] == ""
-    # An unpublish on a deleted room is never answered, so the caller's sound stops first.
     assert calls.index(("stop_background_audio",)) < calls.index(("delete_room", room_name))
+    assert result.metadata["cleanup_errors"] == []
+    assert not clip.exists()
     assert ("open",) in calls
 
 

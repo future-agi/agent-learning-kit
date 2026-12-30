@@ -3734,6 +3734,7 @@ def _format_validation_detail(value: Any) -> str:
 def _http_error_message(
     status_code: int, payload: Any, raw_text: str = ""
 ) -> str:
+    prefix = f"HTTP target returned status {status_code}"
     detail = _response_error_text(payload)
     if status_code == 422:
         if not detail and raw_text:
@@ -3741,16 +3742,12 @@ def _http_error_message(
         elif not detail and isinstance(payload, (Mapping, list)):
             detail = json.dumps(payload, default=str)
         snippet = " ".join(detail.split())[:500]
-        message = (
-            f"HTTP target returned status 422: {snippet}"
-            if snippet
-            else "HTTP target returned status 422"
-        )
+        message = f"{prefix}: {snippet}" if snippet else prefix
         searchable = f"{snippet}\n{raw_text}".lower()
         if any(marker in searchable for marker in _STRING_TYPE_ERROR_MARKERS):
             message = f"{message}. {_SINGLE_STRING_TEMPLATE_HINT}"
         return message
-    return detail or f"HTTP target returned status {status_code}"
+    return f"{prefix}: {detail}" if detail else prefix
 
 
 def _response_error_text(payload: Any) -> str:

@@ -273,8 +273,6 @@ class HttpChatCallRunner:
                 else None
             )
             detail = sanitize_diagnostic(str(exc), secrets)
-            if isinstance(status, int) and status >= 400:
-                detail = f"HTTP {status}: {detail}"
             wrapped = CallAborted(
                 f"http_chat_target_failed: {type(exc).__name__}: {detail}",
                 code=(

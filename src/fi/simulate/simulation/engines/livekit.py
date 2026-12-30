@@ -175,6 +175,7 @@ _MAX_CLEANUP_TIMEOUT_SECONDS = 60.0
 _CLEANUP_STEP_TIMEOUT_SECONDS = 8.0
 _SESSION_CLEANUP_TIMEOUT_SECONDS = 15.0
 _BACKGROUND_AUDIO_CLEANUP_TIMEOUT_SECONDS = 5.0
+_ROOM_GONE_POLL_SECONDS = 0.25
 _NO_CONVERSATION_TIMEOUT_SECONDS = 120.0
 # How long the side that was meant to speak first is given before the simulated person speaks
 # instead. Both sides are voice agents waiting to be addressed, so when the one that placed the call
@@ -1020,6 +1021,7 @@ class _TestRunnerAgent(Agent):
             )
             await player.start(room=room, agent_session=session)
             self._background_player = player
+            self._background_room = room
         except Exception:
             logger.warning("background audio not started", exc_info=True)
             return
@@ -1175,7 +1177,9 @@ class _TestRunnerAgent(Agent):
         if player is not None:
             self._background_player = None
             try:
-                await player.aclose()
+                await _close_background_player(
+                    player, getattr(self, "_background_room", None)
+                )
             except Exception:
                 logger.warning("background audio not closed cleanly", exc_info=True)
         downloaded = getattr(self, "_background_noise_file", None)
@@ -3417,7 +3421,7 @@ class LiveKitEngine(BaseEngine):
             await call_actors.close()
             if customer_agent is not None:
                 customer_agent.end_of_call()
-                # LiveKit never answers an unpublish on a deleted room, so this comes before the delete.
+                # Before the delete, so the unpublish is answered (_close_background_player).
                 try:
                     await asyncio.wait_for(
                         customer_agent._stop_background_audio(),
@@ -6649,6 +6653,28 @@ async def _dial_sip_participant(
             _remove_room_listener(room, event, listener)
     if ended_reason:
         raise SIPCallEndedError(ended_reason[0])
+
+
+async def _close_background_player(
+    player: BackgroundAudioPlayer, room: rtc.Room | None
+) -> None:
+    """Close the ambience player, giving up its last step, the unpublish, once the room is gone.
+
+    LiveKit never answers an unpublish on a room that was deleted, and a target that hangs up by
+    deleting the room may do it before this starts or while it waits.
+    """
+    closing = asyncio.create_task(player.aclose())
+    try:
+        while not closing.done():
+            await asyncio.wait({closing}, timeout=_ROOM_GONE_POLL_SECONDS)
+            if room is not None and not room.isconnected():
+                break
+    finally:
+        if not closing.done():
+            closing.cancel()
+            await asyncio.wait({closing})
+    if not closing.cancelled():
+        closing.result()
 
 
 async def _close_agent_session(session: AgentSession, *, timeout: float) -> None:
