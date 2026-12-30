@@ -67,11 +67,7 @@ def test_migration_guide_names_the_keys_that_fi_evals_reads(tmp_path: Path):
     """Each key pair in the guide works in a fresh process with the imports the guide gives for it."""
     guide = (REPO_ROOT / "docs/reference/migration.md").read_text(encoding="utf-8")
     entry = re.search(r"- \*\*Environment variables\*\*:(.*?)\n(?:- |\n)", guide, re.DOTALL)[1]
-    pairs = [
-        prefix
-        for prefix in re.findall(r"`(\w+)_API_KEY`", entry)
-        if f"`{prefix}_SECRET_KEY`" in entry
-    ]
+    pairs = re.findall(r"`(\w+)_API_KEY`", entry)
 
     def missing_keys(prefix: str, imports: str) -> bool:
         proc = subprocess.run(
@@ -92,6 +88,8 @@ def test_migration_guide_names_the_keys_that_fi_evals_reads(tmp_path: Path):
         return proc.returncode != 0
 
     assert pairs and pairs[0] == "FI"
+    for prefix in pairs:
+        assert f"`{prefix}_SECRET_KEY`" in entry, f"{prefix}_API_KEY needs its secret key"
     assert not missing_keys("FI", "")
     for prefix in pairs[1:]:
         assert not missing_keys(prefix, "import fi.alk\n"), prefix
