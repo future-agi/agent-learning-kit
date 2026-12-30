@@ -191,6 +191,29 @@ class HttpChatCallRunner:
             getattr(self._context.job, "metadata", None),
             source_key,
         )
+        runtime_meta = runtime.metadata or {}
+        bench_world_runtime = str(runtime_meta.get("world_runtime") or "")
+        bench_obs = runtime_meta.get("benchmark_observation")
+        raw_instruction = document.get("instruction")
+        if bench_world_runtime and not (
+            isinstance(raw_instruction, str) and raw_instruction.strip()
+        ):
+            obs_prompt = ""
+            if isinstance(bench_obs, Mapping):
+                for key in ("prompt", "instruction"):
+                    candidate = bench_obs.get(key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        obs_prompt = candidate.strip()
+                        break
+            fallback_instruction = ""
+            for key in ("prompt", "user_instruction"):
+                candidate = document.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    fallback_instruction = candidate.strip()
+                    break
+            fallback_instruction = fallback_instruction or obs_prompt
+            if fallback_instruction:
+                document = {**document, "instruction": fallback_instruction}
         conversation_scenario = _conversation_scenario(document)
 
         call_execution_id = _clean_call_execution_id(
@@ -254,10 +277,47 @@ class HttpChatCallRunner:
         failure: CallAborted | None = None
         secrets = _sanitized_secrets(self._context, runtime)
 
-        try:
-            transcript = await _drive_conversation(
-                target, conversation_scenario, self._contract, self._context.bundle_dir
+        direct_benchmark_runtimes = {
+            "verifiable_reasoning_world",
+            "function_calling_world",
+            "env_package_world",
+        }
+        is_direct_benchmark = (
+            bench_world_runtime in direct_benchmark_runtimes
+            and not (
+                isinstance(bench_obs, Mapping)
+                and str(bench_obs.get("mode") or "") == "multi_turn"
             )
+        )
+        try:
+            if is_direct_benchmark:
+                import time
+
+                from .run.conversation import Exchange
+
+                direct_prompt = conversation_scenario.instruction
+                t_user = time.time()
+                reply_text = await target.say(direct_prompt)
+                t_agent = time.time()
+                transcript = Transcript(
+                    exchanges=[
+                        Exchange(speaker="user", text=direct_prompt, at=t_user),
+                        Exchange(
+                            speaker="agent",
+                            text=str(reply_text or ""),
+                            at=t_agent,
+                        ),
+                    ],
+                    calls=list(target.received),
+                    ended="benchmark_single_turn",
+                )
+            else:
+                transcript = await _drive_conversation(
+                    target,
+                    conversation_scenario,
+                    self._contract,
+                    self._context.bundle_dir,
+                )
         except CallAborted as exc:
             failure = exc
             raise

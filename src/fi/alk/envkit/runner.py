@@ -1493,13 +1493,14 @@ class PackageTaskRunner:
                 self._active_episode.close()
             finally:
                 self._active_episode = None
-        episode = self.open_episode(task_id, seed=seed)
-        self._active_episode = episode
-        self._current_task_id = episode.task.task_id
+        self._current_task_id = None
         self._agent_messages = []
         self._tool_calls = []
         self._turns_used = 0
         self._terminated = False
+        episode = self.open_episode(task_id, seed=seed)
+        self._active_episode = episode
+        self._current_task_id = episode.task.task_id
         return {
             "task_id": episode.task.task_id,
             "benchmark_id": self.benchmark_id,
@@ -1616,9 +1617,10 @@ class PackageTaskRunner:
         self, verifier_source: str | Path
     ) -> PackagePayload:
         """Load verified held-out ``verifier/package`` strictly after world-child exit."""
-        raw_source = Path(verifier_source).expanduser().resolve()
-        if raw_source.is_symlink() or not raw_source.exists():
+        candidate_source = Path(verifier_source).expanduser()
+        if candidate_source.is_symlink() or not candidate_source.exists():
             raise BenchError(f"invalid verifier_source: {verifier_source}")
+        raw_source = candidate_source.resolve()
 
         temp_dir: tempfile.TemporaryDirectory[str] | None = None
         try:
@@ -1632,17 +1634,12 @@ class PackageTaskRunner:
                         raise BenchError(
                             f"verifier/package not found under verifier_source: {raw_source}"
                         )
-                    _, suite_root, temp_dir = _resolve_unpacked_release_dirs(
-                        raw_source,
-                        suite_archive=sibling_tar,
-                        unpack_suite=True,
-                        auto_discover_suite=False,
-                    )
-                    if suite_root is None:
-                        raise BenchError(
-                            f"failed to unpack suite archive: {sibling_tar}"
-                        )
-                    verifier_pkg_dir = suite_root / "verifier" / "package"
+                    from fi.alk.bench.tau_world_sealing import safe_extract_tar_gz
+
+                    temp_dir = tempfile.TemporaryDirectory(prefix="alk_envpkg_verify_")
+                    extract_root = Path(temp_dir.name)
+                    safe_extract_tar_gz(sibling_tar, extract_root)
+                    verifier_pkg_dir = extract_root / "verifier" / "package"
             else:
                 from fi.alk.bench.tau_world_sealing import safe_extract_tar_gz
 

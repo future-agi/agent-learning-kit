@@ -6050,8 +6050,8 @@ def _seal_harbor_releases(
 
         raw_sc = json.loads(scenario_files[sc_rel].decode("utf-8"))
         raw_sc["split"] = assigned_split
-        raw_sc.setdefault("scenario_key", tid)
-        raw_sc.setdefault("task_id", tid)
+        raw_sc["scenario_key"] = tid
+        raw_sc["task_id"] = tid
         sc_bytes = (
             json.dumps(raw_sc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         ).encode("utf-8")
